@@ -3,11 +3,11 @@
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md). This document replaces its former section on drawing and widgets.
 **Based on:** fdb at commit `dc7b1a1` and measurements on this machine ([appendix A](#appendix-a-measurements-and-tests)).
-**Waiting on you:** [section 9](#9-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
 
-- **Window.** One window with tabs and split views, like a terminal. Each pane shows one app, with controls and 3D graphics mixed ([section 2.1](#21-one-window-with-tabs-and-split-views)).
+- **Windows** with tabs and split views, like a terminal. Each pane shows one app, with controls and 3D graphics mixed ([section 2.1](#21-windows-with-tabs-and-split-views)).
 - **Toolkit.** Each app keeps a tree of UI elements. The code that describes a screen runs once. After that, changes from live queries set single properties of single elements. Nothing is described again and nothing is compared ([section 3](#3-the-toolkit)).
 - **Staging.** Changes wait in the store, already merged, until the app is about to draw. It then takes all of them at once, so a window always shows one state of the database. Edits of the user are staged separately, on top of the data, until they are submitted ([section 4](#4-how-changes-are-staged)).
 - **Drawing.** An app hands over **layers**: finished pictures and where they go. The GPU of the desktop puts them together. Scrolling and moving then need no drawing at all, which is where most of the gain is ([section 5](#5-layers)).
@@ -44,9 +44,9 @@ flowchart LR
 
 The UI service has the display connection and all input, so it is the most valuable target. That is why it neither loads a graphics driver nor interprets drawing commands from apps.
 
-### 2.1 One window with tabs and split views
+### 2.1 Windows with tabs and split views
 
-The window works like a modern terminal: it has tabs, and each tab can be split into **panes**. A pane shows one running app, with ordinary controls and 3D graphics mixed. Panes never overlap.
+A window works like a modern terminal: it has tabs, and each tab can be split into **panes**. A pane shows one running app, with ordinary controls and 3D graphics mixed. Panes never overlap.
 
 ```text
 +--[ Work ]--[ Model ]--[ + ]-------------------------------+
@@ -63,6 +63,10 @@ The window works like a modern terminal: it has tabs, and each tab can be split 
 - **The UI service is the "terminal".** It draws tabs, borders, the title of each pane and the synchronization status, and it decides sizes. An app only knows the size of its own pane, not which other panes exist.
 - **One pane has the focus** and gets the keyboard. The UI service marks it. Shortcuts for tabs and panes never reach an app, so no app can block or imitate them.
 - **An app can ask for another pane**, for example for details. The user or the current layout decides where it goes. The same app can run in several panes.
+- **There can be several windows,** from the first version on. A tab or pane can be dragged into another window or out into a new one, for example the 3D view to a second screen. The app keeps running and only gets a new size, scale and refresh rate.
+  - All windows belong to the same UI service. There is one focus for all, and connected panes work across windows.
+  - Each window has its own frame clock, since screens can differ. If an app has panes in two windows, both draw from the same `LiveTable`s, so they are at most one frame apart. Within a window, a frame still shows one version.
+  - The desktop decides where a window appears. Under Wayland, a program cannot place its own windows, so the runtime remembers the content and size of a window, but not its position.
 - **Hidden tabs cost almost nothing.** The app is frozen and its GPU process ends after a while. The last picture is kept, so the pane is visible at once when the tab returns, and a moment later up to date.
 - **Panes can work together** like programs connected by a pipe: a click in the task list selects the object in the 3D view. This uses the [channels between apps](frt_design_v1.md#54-messages-between-apps), and the user makes the connection.
 - **The layout is stored by the broker**, next to the grants. The UI service still needs no database.
@@ -127,7 +131,7 @@ A binding can read three sources: columns of a live query, **frame state** such 
 | GPUI 0.3 (Apache-2.0) | Fast, proven in the Zed editor | Expects the GPU inside the app |
 | Everything new | Full control | Text input, accessibility and layout alone take years |
 
-**Recommendation: Masonry Core, plus our own bindings, lists and staging on top.** These three are what is new here, and they stay ours if the base has to be replaced. Drawing uses [Vello CPU](https://docs.rs/vello_cpu/latest/vello_cpu/), a renderer in Rust from the same project. I have read Masonry's documentation but not built anything with it.
+**Decided: Masonry Core, plus our own bindings, lists and staging on top.** These three are what is new here, and they stay ours if the base has to be replaced. Drawing uses [Vello CPU](https://docs.rs/vello_cpu/latest/vello_cpu/), a renderer in Rust from the same project. I have read Masonry's documentation but not built anything with it.
 
 This changes my earlier advice to start with Slint. The reasons are the layers and the placeholder for 3D.
 
@@ -202,6 +206,8 @@ In a shared app, a teammate can insert a row just as you click, and you hit the 
 
 "Busy" means that a button is pressed, the pointer moved over the list within the last half second, or a row has the focus. A held list stays in place and offers "3 new". Values keep updating. A row that somebody deleted stays visible in grey, without actions.
 
+Held rows appear when the user clicks the note or leaves the list. Holding is on by default for lists from shared spaces, and an app can switch it off for a list, such as a live log.
+
 Holding affects only which keys the list shows. The data behind it is always at the version of the frame.
 
 ### 4.5 Large changes
@@ -214,7 +220,7 @@ Edits go the other way, and there are two kinds.
 
 **Immediate edits**, such as ticking a checkbox, are sent as a change batch at once. Saving takes about 1.5 ms, so the result is normally there for the next frame. No guess about the result is needed.
 
-**Staged edits** collect several inputs until the user confirms, as in a form or a text field. They lie on top of the data and never change the `LiveTable`:
+**Staged edits** collect several inputs until the user confirms, as in a form or a text field. They are kept in a [staging area](frt_app.md#51-how-it-runs), lie on top of the data and never change the `LiveTable`:
 
 ```rust
 struct StagedEdit {
@@ -238,7 +244,7 @@ struct StagedEdit {
 
 If a [server holds the whole database](frt_design_v1.md#119-server-with-the-whole-database), saving takes a round trip through the network. The same mechanism covers this: the value stays `Submitted` and is marked as such until the server's answer arrives.
 
-**Results that depend on staged edits**, such as the total of an order that is not saved yet, are not in any view. V1 computes them with a pure function in the app. Later, DBSP in the client could run the same view over data plus staged edits.
+**Results that depend on staged edits**, such as the total of an order that is not saved yet, are not in any view. A [view in the app](frt_app.md#45-views-in-the-app) computes them from the data plus the staged edits.
 
 ### 4.7 Time and energy
 
@@ -408,7 +414,13 @@ So 3D graphics is a capability of its own, **off by default** and shown to the u
 A 3D view can be bound like a list. Each object is a row, with a key, a position and a model:
 
 - A bundle changes the entries of the changed keys in the GPU's object buffer. Everything else stays there.
-- Large models and textures are written once and referred to by number. The app reads them from a [large object](frt_store.md#9-large-objects), without loading the whole file first.
+- Meshes and textures are written once and referred to by number.
+- **Models of many GB are loaded in parts** ([store](frt_store.md#9-large-objects)):
+  1. When the camera has moved, a query on the table of parts gives those in view, with the detail level that fits their distance.
+  2. Parts that are missing are read and prepared on other threads, coarse ones first, and handed to the GPU process with a limit per frame. The picture gets sharper without stopping.
+  3. Parts that were not visible for the longest time are removed when the app reaches its limit of video memory.
+
+  The library does this for any table with a box, a level and a part. What a part contains and how it is drawn is code of the app.
 - If neither data nor camera changes, no frame is drawn.
 
 The 3D image and the rest of the window belong to the same commit. If the image is not ready in time, the desktop shows the previous one, and the UI does not wait. An app can request the opposite for a frame if text and image must match.
@@ -443,33 +455,26 @@ So viewers and charts decide the design, and games use the same path. Compatibil
 
 ## 8. Order of work
 
-U1 to U3 are step 3 of the [runtime design](frt_design_v1.md#13-order-of-work). U4 and U5 can follow at any time after its step 4.
+U1 to U4 are step 3 of the [runtime design](frt_design_v1.md#13-order-of-work), because the first app combines a table with a 3D view. U4 depends only on U2, so it can be built next to U3. U5 can follow at any time after step 4.
 
 | Step | Content | Done when |
 | --- | --- | --- |
 | **U1** | Bindings, lists and bundles on Masonry Core, tested without a window. A short test of text input with an input method | A commit that concerns no visible row causes no layout and no drawing. A list and its counter always agree. 500 commits in a burst cause at most one update per frame |
-| **U2** | UI service with tabs, split views, layers, scrolling, popups and status | 10,000 rows scroll at the display's full rate while the app is busy. An unchanged window wakes nobody. Power use is measured |
+| **U2** | UI service with several windows, tabs, split views, layers, scrolling, popups and status | 10,000 rows scroll at the display's full rate while the app is busy. An unchanged window wakes nobody. Power use is measured |
 | **U3** | Staged edits, held rows, drafts | Two users edit the same form, and neither loses an input or clicks a wrong row |
-| **U4** | GPU process per app, locked, with limits. Capturing the pointer | Sample scenes run. A test program with random commands ends at most its own GPU process. A shader that never ends does not stop the desktop for more than a few seconds |
+| **U4** | GPU process per app, locked, with limits. Loading in parts. Capturing the pointer | Sample scenes run. A model larger than the video memory can be viewed without stopping. A test program with random commands ends at most its own GPU process. A shader that never ends does not stop the desktop for more than a few seconds |
 | **U5** | The toolkit draws through U4 in apps with the right to 3D. Then a small game, with sound and gamepad | Energy and memory are compared with step A. The game holds the full rate of the display, and its delay from input to picture is measured |
 
 The greatest uncertainty in U1 is Masonry's maturity, and in U4 the behaviour of the drivers. The freezing test in U4 should run on a second computer.
 
-## 9. Questions for you
-
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | Which **graphics cards** must work? | I could test only NVIDIA's driver. AMD and Intel use a different one | All three, NVIDIA first |
-| 2 | May rows be **held back** while the user is busy with a list? | [Section 4.4](#44-when-rows-move-under-the-pointer) | Yes, as the default for shared lists |
-| 3 | Is it acceptable to build on **Masonry**, although it is young? | [Section 3.4](#34-what-to-build-it-on) | Yes |
-| 4 | Is there always **one window**, or can a tab be moved into a second one, for example on another screen? | UI service | One window first, more later |
-
-**Decided:**
+## 9. Decided
 
 - 3D is mainly for models and data, but also for games.
 - Each app has its own GPU process ([6.4](#64-one-gpu-process-for-all-apps)).
+- The toolkit builds on Masonry Core.
+- Several windows are possible from the first version on.
+- Shared lists hold back moving rows while the user works in them.
+- NVIDIA's driver comes first. AMD and Intel follow before others use the runtime, each tested on a computer of its own.
 - Apps use WebGPU, through the `wgpu` library. Existing programs with Vulkan or OpenGL do not have to run.
 
 ## Appendix A: measurements and tests

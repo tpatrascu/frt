@@ -1,11 +1,11 @@
 # FRT: application runtime design, V1
 
-**Status:** draft for discussion, ninth revision, 2026-12-23. Nothing is implemented.
+**Status:** draft for discussion, tenth revision, 2026-12-23. Nothing is implemented.
 **Details:** one document per component, listed in [1.4](#14-documents). This one explains the whole and the reasons. The others say how each part works.
 **Based on:** your answers in [1.1](#11-what-is-decided), the specifications in `../fdb/specs`, and measurements made for this document at fdb commit `1be4416` ([appendix A](#appendix-a-measurements-and-tests)).
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
 **Assumes:** fdb's [users and permissions](../../fdb/specs/users_permissions.md) as specified ([12.2](#122-what-the-design-needs-from-users-and-permissions)). Their implementation has begun.
-**Waiting on you:** [section 14](#14-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
 ## 1. Summary
 
@@ -17,32 +17,42 @@ Think of the data as **one large database that everybody shares**. No device hol
 
 | Topic | Decision (yours) | What it changed in this revision |
 | --- | --- | --- |
-| Apps | May be hostile | Apps never open the GPU themselves, cannot pass on file handles, and send SQL only with an extra right. The sandbox comes first in the work plan |
+| Apps | May be hostile | Apps never open the GPU themselves, cannot pass on file handles, and need an extra right for SQL that is not part of their package. The sandbox comes first in the work plan |
 | Access | Database, OS resources and other apps only through capabilities | New [section 3](#3-capabilities) and [section 4](#4-access-to-data) |
+| Consent | Every app has a **manifest** with all its permissions and the data of other apps it uses. The user accepts it before the installation. Private data and write access to a shared space are allowed together, and the page shows what could reach whom | [Broker](frt_broker.md#32-installing-and-updating) |
 | Apps to apps | Can send each other messages | New [section 5.4](#54-messages-between-apps) |
-| Network | None for apps, neither internet nor internal | [Section 3.3](#33-no-network) |
-| Purpose | Federated apps that share data with other users. 2PC may be the exception | Every space can be shared. [Section 11](#11-federation) is rebuilt around this |
-| Peers | A team | Teammates' devices are trusted to act for their owner only |
+| Network | None for apps, neither internet nor internal. One named outside service can be allowed through a **connector** | [Section 3.3](#33-no-network) |
+| Purpose | Federated apps that share data with other users. 2PC is the exception: V1 has it only for joint approval | Every space can be shared. [Section 11](#11-federation) is rebuilt around this |
+| Peers | A team, also with hundreds of people in one space | Teammates' devices are trusted to act for their owner only |
 | "Synced" | Both meanings, for different purposes | Two separate states, "Confirmed" and "Received by everyone" ([11.2](#112-four-levels-of-done)) |
-| IPC | Something like Mojo, Linux only | Own transport ([5.3](#53-the-transport)) |
+| IPC | Something like Mojo, Linux only, with our own message format | Own transport ([5.3](#53-the-transport)) and own format ([IPC](frt_ipc.md#32-our-own-format)) |
 | Users and permissions | Implemented in fdb. A user there is an app, never a person | fdb checks what each app may do. What each person may do is checked by the store ([4.2](#42-apps-people-and-their-rights)) |
 | Several apps, one database | Possible, each with access to a part of it | [Section 4.3](#43-several-apps-on-one-database) |
 | Model | One database for everybody, of which each user has a partial view | [Section 11.1](#111-one-database-seen-in-parts) |
 | Synchronization | Several algorithms, such as CRDTs, in the runtime or in the app | An own layer between mailbox and tables ([11.3](#113-three-layers)) |
-| Storage | Normalized as far as possible | One database for all projects instead of one each ([4.1](#41-one-database-many-spaces)) |
+| Storage | Normalized as far as possible. One database per group of related apps | One database for all projects instead of one each ([4.1](#41-one-database-many-spaces)) |
 | Federation | Everything must always work between the devices alone, without any server | No app and no feature may depend on a server |
-| Server | Completely optional, in two forms: a third party that only forwards messages, or a server that holds the whole database | [11.8](#118-server-for-the-mailbox) and [11.9](#119-server-with-the-whole-database) |
-| User interface | One window with tabs and split views, like a terminal, with controls and 3D graphics mixed. Toolkit in retained mode, updated by live queries. 3D mainly for models and data, also for games. Each app has its own GPU process, and existing 3D programs do not have to run | Own document: [user interface](frt_ui.md) |
+| Connections | The team works in one network and in different places. Devices connect directly through `iroh`, without its public servers, or through a relay the team runs | [Sync](frt_sync.md#53-finding-and-connecting) |
+| Server | Completely optional, in two forms: a third party that only forwards messages, or a server that holds the whole database. You offer the first kind for many teams. The second kind is run by the team itself, and only for spaces whose owner chooses it | [11.8](#118-server-for-the-mailbox) and [11.9](#119-server-with-the-whole-database) |
+| User interface | One or more windows with tabs and split views, like a terminal, with controls and 3D graphics mixed. Toolkit in retained mode, updated by live queries. 3D mainly for models and data, also for games. Each app has its own GPU process, and existing 3D programs do not have to run | Own document: [user interface](frt_ui.md) |
+| Application state | Shared memory with query results is read-only for apps. Each app also has writable **staging areas**. Nothing in them is saved until the app commits, and then everything is saved as one transaction | [Section 7.1](#71-why-the-app-should-not-write-its-state-in-shared-memory), [section 10](#10-writes-from-the-ui) |
+| Writes | Changes by key and normal SQL (`INSERT`, `UPDATE`, `DELETE`). Z-sets stay inside the store | [Section 10](#10-writes-from-the-ui) |
+| Versions | All members of a space use the same version of its tables. Until they update, others can only read | [Store](frt_store.md#71-one-schema-version-per-space) |
+| Systems | Linux with systemd. Ubuntu 26.04 first. Fedora, Debian and Arch are tested before the first public release | [Sandbox](frt_sandbox.md#6-how-it-is-built) |
+| App authors | Your team and outside developers, in Rust | Stable interfaces from the first release on ([app library](frt_app.md#91-developers-outside-the-team)) |
+| First app | Shared data with a 3D view next to it. A click in one selects in the other | [Section 13](#13-order-of-work), step 3 |
+| Table size | Ten million rows and more | Large tables have their own rules ([store](frt_store.md#43-tables-with-ten-million-rows)). Other values I test with: 100 commits per second, 20 open apps, 10 open databases |
+| Models | Many GB each and of any kind, including raw data | Objects made of parts. The runtime knows only bytes ([store](frt_store.md#9-large-objects)) |
 | Style | General building blocks instead of special features | [Section 1.3](#13-building-blocks) |
 
 ### 1.2 Where I differ from your sketch
 
 | Your idea | Proposal | Main reason |
 | --- | --- | --- |
-| App edits its state in shared memory and fdb picks up the changes | Shared memory goes one way, from fdb to the app. The app sends changes as explicit batches | fdb cannot see where an edit ends, and must copy the bytes into its WAL and pages anyway ([7.1](#71-why-the-app-should-not-write-its-state-in-shared-memory)) |
-| Write Z-sets into fdb | Yes, inside the store. Apps send keyed changes with preconditions, and the store turns them into Z-sets | A Z-set conflicts when any visible column changed, and does not carry what the user intended ([10](#10-writes-from-the-ui)) |
-| 2PC between peers | 2PC only for changes across two spaces and for joint approval | Under 2PC nothing is saved until everyone agrees, so "saved but not synced" cannot exist |
-| DBSP in the SQL client | Start with DBSP next to fdb. Add it to the client for live filtering and search | A local commit already returns its view changes within one frame ([9.4](#94-where-dbsp-runs)) |
+| App edits its state in shared memory and fdb picks up the changes. *Decided* | The app edits a staging area in shared memory and commits it explicitly. Query results are read-only | fdb cannot see where an edit ends, and must copy the bytes into its WAL and pages anyway ([7.1](#71-why-the-app-should-not-write-its-state-in-shared-memory)) |
+| Write Z-sets into fdb. *Decided* | Yes, inside the store. Apps write SQL or changes by key, and the store turns them into Z-sets | A Z-set conflicts when any visible column changed, and does not carry what the user intended ([10](#10-writes-from-the-ui)) |
+| 2PC between peers. *Decided* | 2PC only for joint approval. Changes across two spaces come later | Under 2PC nothing is saved until everyone agrees, so "saved but not synced" cannot exist |
+| DBSP in the SQL client. *Decided* | As you wanted, from the start. It runs in both places: next to fdb for saved data, in the app for filters, search and staged changes | Views next to fdb are shared, saved and see all rows. Views in the app cost no message and no commit ([9.4](#94-where-dbsp-runs)) |
 
 ### 1.3 Building blocks
 
@@ -99,7 +109,9 @@ flowchart LR
     S1["Store<br/>database Tasks"]
     S2["Store<br/>database Notes"]
     U["UI service<br/>windows, input, prompts"]
-    N["Sync service<br/>the only network access"]
+    N["Sync service<br/>network, for spaces"]
+    K["Connector<br/>network, one outside service"]
+    O["Outside service"]
     P["Teammates / mailbox server"]
     B -. "creates all channels" .-> A1
     B -.-> A2
@@ -112,14 +124,17 @@ flowchart LR
     S1 <--> N
     S2 <--> N
     N <--> P
+    A2 <--> K
+    K <--> O
 ```
 
 | Process | Task | Holds | Does not hold |
 | --- | --- | --- | --- |
 | **Broker** | Starts apps, creates channels, stores all grants except the rights inside databases | Full user rights. Kept small, parses no app data beyond short messages | Network |
-| **Store** | One per open database. Runs fdb, which checks all rights, plus the algorithms, the outbox and the transaction coordinator | The directory of its own database | Other databases, network, display |
+| **Store** | One per open database. Runs fdb, which checks all rights, plus the algorithms and the outbox | The directory of its own database | Other databases, network, display |
 | **UI service** | The window with its tabs and panes, input, clipboard, permission prompts, synchronization status | Display connection | Databases, network |
 | **Sync service** | Moves signed, encrypted messages | Network | Databases, content of messages |
+| **Connector** | One per app and outside service that the user has allowed. Sends the app's requests to that one server ([3.3](#33-no-network)) | Network, the login for that service | Databases, files, display |
 | **GPU process** | One per app that may use 3D. Checks and runs its WebGPU commands ([UI document](frt_ui.md#6-secure-use-of-the-gpu)) | The GPU | Everything else |
 | **App** | Everything else | Only the channels it was given | |
 
@@ -152,8 +167,10 @@ A capability is a channel endpoint to one object, with rights fixed when it was 
 | 3D graphics | WebGPU commands to a GPU process of its own. Off by default | GPU process and UI service |
 | Clipboard | Reading only when the user pastes | UI service |
 | Notifications, sound, camera, microphone, devices | Each on its own, off by default | A service per kind, added when needed |
+| Creating code at run time (JIT) | Off by default | Sandbox launcher |
 | Running in the background | Off by default. The broker freezes hidden apps | Broker, with cgroups |
 | CPU, memory, processes, disk | Always limited | cgroups and store quotas |
+| Outside service | Requests to one named server. Off by default | Connector |
 | Network | Does not exist | [3.3](#33-no-network) |
 
 Folders are left out of V1. They need `openat` in the app, and with it careful path checks.
@@ -164,7 +181,9 @@ Three independent layers, because a single mistake would undo everything:
 
 1. **No interfaces.** The app runs in its own network namespace. It contains at most a loopback interface that leads nowhere.
 2. **No sockets.** The system-call filter refuses `socket`, `connect`, `sendmsg` and `io_uring`. In my test this blocked IPv4, IPv6, Unix, netlink and vsock sockets, while the inherited channels kept working.
-3. **No service acts for the app.** No interface accepts a host, address or URL. The sync service connects only to devices of members and to the configured server, so an app cannot use it to reach the internal network.
+3. **No service acts for the app**, except a connector that the user has allowed. No interface accepts a host, address or complete URL. The sync service connects only to devices of members and to the configured server, so an app cannot use it to reach the internal network.
+
+**Connectors.** Some apps need one outside service, such as a calendar server. The user can allow exactly that one. The app still has no network. It sends requests to a connector, a separate process of the runtime that knows one server and refuses everything else ([details](frt_broker.md#45-connectors-to-outside-services)). This is a real way out for data: whatever the app may read, it can send to that server. The prompt says so, and the check of [data flow](frt_broker.md#44-where-data-can-flow) includes it.
 
 Opening a link in a browser would also be a way out, since the address can carry data. V1 does not offer it. If it is added, the user must see and confirm the full address.
 
@@ -189,7 +208,7 @@ Details: [store](frt_store.md).
 
 ### 4.1 One database, many spaces
 
-All data of one kind is in one database on each device. Ana's database "Tasks" holds her private tasks and those of every project she takes part in. Each row has a `space` column that names the **one** space it belongs to.
+Each **group of related apps** has one database per device. A group is not a feature of its own: one app [defines the database](frt_broker.md#31-content) in its manifest, and others ask to use it. An app nobody shares data with, such as a game, has its own. Queries across groups need a [derived database](#44-derived-databases). Ana's database "Tasks" holds her private tasks and those of every project she takes part in. Each row has a `space` column that names the **one** space it belongs to.
 
 This replaces my earlier choice of one database per space. There, people or labels used in several projects would have been stored again in each of them, and no query could have covered two projects.
 
@@ -297,7 +316,7 @@ Any number of apps can use the same database, each with its own rights and its o
 
 - **Data belongs to the database, not to an app.** Removing the app that created a table does not remove the data.
 - **The user grants access**, for one app and one database at a time, for all spaces or chosen ones. An app can also pass on a narrower copy of its own capability, if its grant allows that ([5.4](#54-messages-between-apps)).
-- **Schemas become a contract.** Other apps depend on the tables they read, so tables only grow by adding columns. An app can also publish a view under a name. Others need only the right to the view, not to the tables behind it, so these can change.
+- **Schemas become a contract.** Other apps depend on the tables they read. A new schema version can break them, so the runtime checks this before a space [switches](frt_store.md#71-one-schema-version-per-space). An app can also publish a view under a name. Others need only the right to the view, not to the tables behind it, so these can change.
 - **Own tables.** An app can add tables if it has that right. Otherwise it keeps its own data in a database of its own. Only its creator, the app that defined it, can change its schema.
 - **Everybody sees changes.** A change by one app reaches the others through their live queries. No messages between the apps are needed.
 - **Limits per app.** fdb can already limit threads and memory per session and cancel a running query. The time limit is part of the store.
@@ -431,7 +450,9 @@ Details for this section and the next: [app library](frt_app.md).
 - **No way back.** When a change is rejected later, the old value is needed. Editing in place destroyed it.
 - **It fits Rust badly.** `String`, `Vec` and `HashMap` contain pointers and cannot live there. Ordinary writes also race with the reader in the other process, so every field would need atomics.
 
-One-way flow keeps the benefit you were after: the app reads its state without copying it. The store can also keep the regions when an app dies, so that a restart shows data at once.
+**What the app may write is a staging area.** It is a piece of shared memory that belongs to the app alone, for example for a form, a drawing or a drag. fdb does not look at it until the app commits. The store then copies the content once, checks the copy and applies it as one transaction. This avoids the problems above: the commit is the boundary, the saved data is untouched until then, and a rejected commit leaves both the old data and the staged changes.
+
+One-way flow for query results keeps the benefit you were after: the app reads its state without copying it. The store can also keep the regions when an app dies, so that a restart shows data at once.
 
 ### 7.2 Four kinds of state
 
@@ -441,6 +462,8 @@ One-way flow keeps the benefit you were after: the app reads its state without c
 | Draft | Half-written text | The app's private space | After a short typing pause, on losing focus and on suspend |
 | Session | Open tabs, scroll position, selection | The app's private space | Same as drafts |
 | Frame | Hover, drag position, animation, IME composition | App memory | Never |
+
+A crash or power failure may cost about the last second of a draft. Confirmed changes are never lost.
 
 Rule of thumb: if losing it in a crash would annoy the user, it belongs in a table. If it changes every frame, it does not.
 
@@ -582,10 +605,20 @@ With `ROW_NUMBER()`, inserting at the top changes the number of every later row.
 
 ### 9.4 Where DBSP runs
 
-- **In the store:** joins, aggregates and filters over base tables. fdb views accept no parameters (`$1`), and one view per list or per user would make every commit slower. So create one view per query shape, and let the store filter its delta for each subscriber. This part is new code. A view contains only what its creator may read, so apps share one only if they have the same rights.
-- **In the client, later:** search text, temporary filters and sorting. Typing in a search field must not create views in the database. For joins across databases, a derived database is the simpler first step.
+In both places, from the first version on:
 
-This is feasible. fdb's `src/dbsp` does not use `crate::db`. It does need `exec`, `sql` and `types`, so the first step is to split fdb into several crates.
+| | In the store, next to fdb | In the app |
+| --- | --- | --- |
+| Input | Tables | Results of live queries, and the staged changes of the app |
+| Good for | Joins, sums and filters over saved data | Search while typing, temporary filters, totals that include changes not committed yet |
+| Saved | Yes | No. Built again when the app starts |
+| Shared by several apps | Yes, if they have the same rights | No |
+| Costs | A little time in every commit | Memory in the app |
+
+- **In the store:** fdb views accept no parameters (`$1`), and one view per list or per user would make every commit slower. So create one view per query shape, and let the store filter its delta for each subscriber. This part is new code. A view contains only what its creator may read, so apps share one only if they have the same rights.
+- **In the app:** a bundle from the store already is a Z-set, so it can go straight into the app's circuit ([app library](frt_app.md#45-views-in-the-app)). The app can compute only with rows it was given, so this needs no new rights. Typing in a search field no longer creates views in the database.
+
+**What it takes in fdb.** DBSP, SQL and execution must become libraries that work without storage. Today, 10 of 21 files in `src/dbsp`, 18 of 90 in `src/exec` and 11 of 40 in `src/sql` name one of the storage, transaction, index or CDC modules directly (tests not counted, commit `58c3c8e`). So the split is possible, but it is real work and comes before everything that uses it. I have not tried it, and do not know yet how much memory a circuit needs in an app.
 
 ## 10. Writes from the UI
 
@@ -594,10 +627,11 @@ fdb applies Z-sets as transactions with `apply_zset`: the change happens exactly
 - `-1 old, +1 new` conflicts if *any* visible column changed, also an unrelated one.
 - The intent is lost. Two people adding 1 to a counter are compatible, but `-5, +6` twice is a conflict.
 
-So apps send a keyed form, and the store converts it:
+So an app collects its changes in a **staging area** and commits them together. The area holds changes by key and SQL statements, in order. A commit is one change batch and one transaction:
 
 ```text
-ChangeBatch { command: name + arguments, done_when, rows: [
+ChangeBatch { command: name + arguments, done_when, steps: [
+  { sql: statement, parameters }  |  // INSERT, UPDATE or DELETE
   { table, key, op: insert | update | delete,  // or a published view
     set:    { column: new value },
     add:    { column: amount },        // for counters, never conflicts
@@ -607,13 +641,17 @@ added by the store, never by the app:
   id: (device, number), person, app, signature
 ```
 
-In one transaction, the store
+There is no `BEGIN` and `COMMIT` over the channel. While an app is staging, no transaction is open, so an app that never commits blocks nobody.
+
+In one transaction, the store does this for each step
 
 1. checks the role of the person in the space of each row,
 2. reads the current row by its key and checks `expect`,
 3. computes the new row from `set` and `add`,
 4. passes `-current, +new` to `apply_zset`,
 5. writes the change to the outbox, together with the exact old and new rows, so that it can be reversed.
+
+**SQL statements** take the place of steps 2 to 4. The store reads the rows that the statement will change, runs it, and notes the difference as changes by key ([store](frt_store.md#62-sql-statements)). Other devices get these changes and never the SQL text: they hold only a part of the rows, so the same statement could change different ones there.
 
 Steps 2 to 4 run as the app, so fdb checks its rights, and an app cannot use `expect` to ask about columns it may not read. Steps 1 and 5 are the store's own and unrestricted, because apps cannot read all of `members`, and the outbox needs the complete rows.
 
@@ -660,7 +698,7 @@ A private space has a single member. Every space can be shared later by adding m
 | **Saved** | Committed on this device | Works | Everything, as the first step |
 | **Confirmed** | The home has given it its place in the order, and it still applies at that place | Needs the home | What must not happen twice: claiming a task, taking a unique name. Exists only with ordered changes |
 | **Received by everyone** | Every member has it stored on at least one device | Waits for each member | Important notices, handing work over, deleting the only original |
-| **Agreed by everyone** | All said yes *before* it takes effect (2PC) | Waits, can be cancelled | Changes across two spaces, joint approval |
+| **Agreed by everyone** | All said yes *before* it takes effect (2PC) | Waits, can be cancelled | Joint approval |
 
 These are your two meanings of "synced", plus one level on each side. All algorithms report these same levels. The system tracks *Confirmed* and *Received* for every change without extra work for the app. Tracking receipts is cheap: each device reports the last log entry it has stored and, for merged data, the last message from each other device. A command declares with `done_when` which level it needs before the app may treat it as finished.
 
@@ -746,21 +784,16 @@ This stays normalized and needs no special storage in fdb. Old rows can be combi
 
 ### 11.7 Agreement (2PC)
 
-With 2PC, a change takes effect only after everybody involved has said yes. There are two uses: joint approval, and changes across two spaces.
+With 2PC, a change takes effect only after everybody involved has said yes. V1 uses this for **joint approval** inside one space, such as a budget: the yes of each person asked is a log entry, and the change takes effect with the last one. The app chooses it for a single command with `done_when = Agreed`.
 
-**Joint approval** inside one space: each member's yes is a log entry, and the change takes effect with the last one.
+**Moving something between two spaces**, such as a task from "Project X" to "Project Y", needs no 2PC in V1. The two have different members and homes, so the store does it in two steps:
 
-**Changes across two spaces**, such as moving a task from "Project X" to "Project Y", which has other members and another home. On Ana's device this is one transaction in one database. But no single home can decide it for the members of both.
+1. Insert the row into Y and wait until the home of Y has confirmed it.
+2. Only then delete it in X.
 
-fdb has no `PREPARE`, and none is needed. The protocol is written into the logs of the spaces involved, so every member sees which rows are reserved and why.
+Until both are done, members of both see the task twice, marked as "moving". If Y refuses, nothing has happened. If X refuses the deletion, for example because Bob has just changed the task, it exists twice and the author decides. It is never lost.
 
-1. The coordinator, which is part of the store that made the change, adds a **prepare** entry with the change to the log of each space. Applying it either reserves the rows or fails, with the same result on every device. That result is the vote.
-2. If all prepares succeeded, the coordinator adds **commit** to the log of the first space, otherwise **abort**. The first such entry in that log is the decision.
-3. The other spaces get the same entry. Devices then apply the change or release the rows. Any device that is a member of both spaces can finish this step.
-
-If the coordinator disappears, any member of the first space can add **abort** after a time limit. The log order decides which entry came first, so there is always exactly one answer. Reserved rows stay blocked only while the home of a space involved, or every device that is a member of both, cannot be reached.
-
-Reserving rows can block others, so it needs its own grant and limits on number and time.
+**Later:** changes across spaces that apply completely or not at all. The protocol for this is prepared in the [sync document](frt_sync.md#8-agreement). It needs rows that are reserved, time limits and a coordinator that survives crashes.
 
 ### 11.8 Server for the mailbox
 
@@ -793,7 +826,7 @@ This replaces my earlier proposal, a view that contains each row once per member
 | --- | --- | --- |
 | Without a connection | Read and edit | Read the last copy |
 | Conflicts | Possible afterwards | Refused immediately |
-| Change across several spaces | Needs 2PC | One ordinary transaction, if the server has all of them |
+| Change across several spaces | One after the other ([11.7](#117-agreement-2pc)). All or nothing only later, with 2PC | One ordinary transaction, if the server has all of them |
 | Time until a change is visible | About 1.5 ms plus messages | One round trip to the server |
 | The server can read the data | No | Yes, so the team has to trust it |
 | If the server is down | Work continues | Nobody can change anything until it is back or the space is switched |
@@ -868,7 +901,7 @@ fdb needs **nothing for people**: no memberships, no roles and no conditions tha
 | Hint sweeper sleeps when idle | Energy. Until then it can be disabled | Soon |
 | 128-bit ID type | IDs across devices | Before synchronization |
 | Cheaper `LIMIT` views when the result does not change | Commit latency | When it hurts |
-| Split into crates (`types`, `exec`, `dbsp`, storage) | DBSP in the client | Later |
+| Split into crates, so that SQL, execution and DBSP work without storage | DBSP in the app ([9.4](#94-where-dbsp-runs)) | In step 1, after the phases for permissions, because both change the same files |
 | Write results directly into a region | Removes the last copy | Later, if a profile shows the need |
 
 No longer needed: `PREPARE`, a durability option per transaction and CPU limits per session. The design solves these outside fdb.
@@ -879,32 +912,16 @@ New code in the store, not in fdb ([details](frt_store.md)): the algorithms, che
 
 The component documents split these steps further. Each step answers the riskiest open question that is left. A test app that tries to break out runs from step 1 on and grows with each step.
 
-1. **Sandboxed data path, no UI.** Broker, one app that has only its channels, one store, registered queries, shared memory, `LiveTable`. *Done when* a change comes back as a delta in under 8 ms p99, an idle system does not wake up, and the test app cannot reach files, the network, another database, or a table, column or row without the right to it.
+1. **Sandboxed data path, no UI.** First fdb is split, so that DBSP runs without storage. Then broker, one app that has only its channels, one store, registered queries, shared memory, `LiveTable`, views in the app. *Done when* a view in the app always equals the same query in fdb, a change comes back as a delta in under 8 ms p99, an idle system does not wake up, and the test app cannot reach files, the network, another database, or a table, column or row without the right to it.
 2. **Two devices share a space, no UI.** Mailbox, the interface for algorithms with ordered changes as the first one, receipts, joining, hash comparison. *Done when* both sides are equal after random disconnections and crashes, and every device refuses a change whose author does not have the role for it.
-3. **One real shared app** with 10,000 rows. UI service, toolkit, synchronization status, prompts (steps U1 to U3 of the [UI document](frt_ui.md#8-order-of-work)). *Done when* 500 commits in a burst cause at most one update per frame, and power use is measured.
-4. **Several apps together.** A second app with fewer rights in the same database, published views, own queries, messages between apps, passing on access, then derived databases. *Done when* the test app cannot read anything outside its rights, even with own queries, nor find an app it was not connected to.
-5. **More algorithms:** merging, one algorithm inside an app, then 2PC. *Done when* killing any process at any step never leaves different results.
-6. **Optional servers.** The mailbox server, also as home and backup, then the server with the whole database. *Done when* a space can switch to a server and back, and everything from steps 1 to 5 still works with all servers switched off.
+3. **One real shared app: a table with 10,000 rows and a 3D view of the same objects.** UI service, toolkit, synchronization status, prompts, GPU process, large objects, relay and mailbox server (steps U1 to U4 of the [UI document](frt_ui.md#8-order-of-work), S5 of the [store](frt_store.md#12-order-of-work) and O1 of the [servers](frt_server.md#10-order-of-work)). The table comes first and is usable alone. *Done when* a click in the table selects the object in the 3D view and the other way round, 500 commits in a burst cause at most one update per frame, and power use is measured.
+4. **Several apps together.** A second app with fewer rights in the same database, published views, own queries, messages between apps, passing on access, connectors, then derived databases. *Done when* a connector reaches no other server than the allowed one, the test app cannot read anything outside its rights, even with own queries, nor find an app it was not connected to.
+5. **More algorithms:** merging, one algorithm inside an app, then joint approval. *Done when* killing any process at any step never leaves different results.
+6. **More for the optional servers.** The mailbox server as home and backup, then the server with the whole database. *Done when* a space can switch to a server and back, and everything from steps 1 to 5 still works with all servers switched off.
 
 ## 14. Questions for you
 
-These concern the whole. Each component document has a few of its own.
-
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | Is "no network" **absolute**? Some apps need one outside service, such as a calendar server | Whether a trusted connector must exist | Absolute in V1 |
-| 2 | May one app hold **private data and write access to a shared space**? It could then leak the private data to the team | Grants | Yes, after a clear warning |
-| 3 | Which data must be **queried together**, such as tasks and a calendar? It should then be in one database | How many databases there are. With rights in fdb, a single one for everything except secrets is possible too, but then all apps share its load and its crashes | One database per group of related apps |
-| 4 | Which data may a **server read**? | Which spaces can use a [server with the whole database](#119-server-with-the-whole-database) | None, unless the owner of a space chooses it |
-| 5 | Which **apps** come first: forms and lists, or text editors, canvases, media? | Drawing with the CPU is enough only for the first group. The others need the [GPU process](frt_ui.md#54-acceleration-in-two-steps) | Forms and lists |
-| 6 | Which data needs **merging** first: text, counters, sets, the order of a list? | Text needs a CRDT library, the others only tables and views | Ordered changes are the default. Counters, sets and fields come next, text last |
-| 7 | Which **languages** should apps be written in? | The sandbox accepts any. The libraries do not | Rust only |
-| 8 | Can members run **different versions** of an app? | Schema rules | Yes, and schemas only grow by adding columns |
-| 9 | Expected **sizes**: rows per view, commits per second, open apps and databases? | Memory, windowed lists | 10,000 rows, 100 commits/s, 20 apps, 10 open databases |
-| 10 | May the last second of a **draft** be lost in a power failure? | Disk syncs, energy | Yes |
-| 11 | May the **UI toolkit** build on an existing base? | [UI document](frt_ui.md#34-what-to-build-it-on) | Yes, on Masonry Core, with our own bindings, lists and staging |
+None about the whole. Your decisions are in [section 1.1](#11-what-is-decided), those about single components at the end of each document.
 
 ## Appendix A: measurements and tests
 

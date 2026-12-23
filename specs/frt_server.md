@@ -3,7 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. Copying from a server's database was tested with fdb. Nothing else is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 11.8 and 11.9.
 **Based on:** fdb at commit `0f5f564` ([appendix A](#appendix-a-tests)).
-**Waiting on you:** [section 11](#11-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
 
 ## 1. Summary
 
@@ -59,6 +59,20 @@ To the devices, it is one more partner in the [exchange](frt_sync.md#51-one-rule
 **What it can see:** which devices exchange data, when, how much, and from which addresses. What it can do wrong: delay or lose messages. Devices notice missing ones, since they are numbered. As home, it decides the order, and could for example favour one side when two people claim the same task.
 
 **Limits:** storage per space, messages per device and hour, number of devices. When storage is used up, it refuses new messages. The devices keep them and exchange them directly.
+
+**One server for many teams.** You offer this kind of server to everybody, and teams can also run their own. The program is the same. For many teams it needs:
+
+| Need | How |
+| --- | --- |
+| **Who may use it** | An account is a public key plus a contact address. The owner of a space registers it with a signature. Members need no account |
+| **Separation** | Every request names a space and is signed by a device on its list. The server has no function that lists spaces, and answers "unknown" for foreign ones |
+| **Fair use** | Limits per account for storage, traffic and connections, so that one team cannot slow down the others. Large objects count separately |
+| **Relaying** | Only between devices of a registered space, so that the server is no open relay for strangers |
+| **Operation** | Updates without losing messages, monitoring without contents, a rule for how long connection data is kept |
+
+It is never entered in advance: a team chooses it by its address, and the runtime contacts no server that nobody has chosen. If it disappears, the devices continue without it or move to another one ([section 8](#8-changing-and-leaving)). Payment is not part of V1.
+
+The server with the whole database is not offered this way. A team runs it itself, because it can read everything.
 
 ## 5. Reading
 
@@ -148,25 +162,22 @@ For an encrypted space, a team can instead make a server an ordinary **member** 
 
 ## 10. Order of work
 
-Step 6 of the [runtime design](frt_design_v1.md#13-order-of-work).
+O1 is part of step 3 of the [runtime design](frt_design_v1.md#13-order-of-work), because teammates also work in different places. The others are its step 6.
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **O1** | Mailbox and relay | Ana sends a change and switches off. Bob switches on and gets it. A copy of the server's disk contains no readable text |
+| **O1** | Mailbox and relay | Ana sends a change and switches off. Bob switches on and gets it. A copy of the server's disk contains no readable text. A device of one team can neither reach nor find a space of another |
 | **O2** | Server as home, backup, large objects | A lost laptop is restored completely with the recovery code |
-| **O3** | Whole database: reading, writing, going offline | 100 devices follow, and a change is visible everywhere within one second. No change is made twice when connections break |
+| **O3** | Whole database: reading, writing, going offline | 1,000 devices follow, and a change is visible everywhere within one second. No change is made twice when connections break |
 | **O4** | Changing and leaving, second server | A space goes through every line of [section 8](#8-changing-and-leaving) while people edit it. Nothing that was confirmed is lost |
 
 O3 depends on neither O1 nor O2. If you want a shared app soon and accept a server for it, O3 could come before the federated synchronization.
 
-## 11. Questions for you
+## 11. Decided
 
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | **Who runs** such servers: each team, or you for many teams? | With many teams, payment, separation and limits become important | Each team its own |
-| 2 | How many devices should **one server** support? | [Section 5](#5-reading). One subscription per device | 100 |
+- You offer the mailbox server for many teams. Teams can also run it themselves.
+- The server with the whole database is run only by the team itself.
+- One server supports 1,000 devices per space.
 
 ## Appendix A: tests
 

@@ -3,7 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 5 and 6.
 **Based on:** tests on this machine ([appendix A](#appendix-a-measurements-and-tests)).
-**Waiting on you:** [section 10](#10-questions-for-you).
+**Waiting on you:** nothing. Your decision is in [section 10](#10-decided).
 
 ## 1. Summary
 
@@ -46,6 +46,7 @@ Interfaces are written in a small text format, which the examples in all documen
 interface Database @3 {                              // 3 = newest version
   Query(query_id: u32, params: [Value]) -> stream Batch
   Submit(change: ChangeBatch) -> Committed(version: u64) | Conflict([Row]) | Rejected(Reason)
+  Preview(change: ChangeBatch) -> [Row] | Rejected(Reason)      // runs it, then rolls back
   PutObject(buffer: BufferId) -> hash: bytes32       @since 2
 }
 ```
@@ -62,30 +63,32 @@ interface Database @3 {                              // 3 = newest version
 
 A generator writes the Rust code for both sides. The broker compares interfaces between two apps by the hash of their definition.
 
-### 3.2 Why not an existing format
+### 3.2 Our own format
 
 | Option | Verdict |
 | --- | --- |
-| Protocol Buffers, FlatBuffers, Cap'n Proto | Mature, but they know nothing about handles, streams or capabilities, except Cap'n Proto, whose references to objects are a second permission system. Their advantage, reading without copying, does not apply to messages we copy on purpose |
+| Protocol Buffers | Would work inside our own frame, which carries handles and streams. It has proven rules for versions and mature decoders. Against it: unknown fields are usually ignored and missing ones become 0, so services would need extra checks |
+| FlatBuffers, Cap'n Proto | Their advantage, reading without copying, does not apply to messages we copy on purpose. Cap'n Proto's references to objects would be a second permission system |
 | Rust types with `serde` and `postcard` | Little work. But the format gives no rules for old and new versions together, and other languages could not follow |
 | Mojo | Only inside Chromium ([5.3](frt_design_v1.md#53-the-transport)) |
-| **Own format** | Chosen. Decoder and generator are small, perhaps 1,500 lines, and can be tested completely |
+| **Own format** | **Decided.** One set of rules for contents, handles and streams. Decoder and generator are small, perhaps 1,500 lines, and can be tested completely |
 
 ### 3.3 Versions
 
 Apps and runtime are updated at different times, so both sides must cope with older partners:
 
 1. Methods, fields and cases are only added, at the end. Numbers are never reused.
-2. A record carries its length. Older code skips fields it does not know, newer code fills missing ones with defaults.
-3. At the start, both sides exchange the highest version they know and use the lower one.
-4. An unknown method returns `NotFound`. An unknown event is ignored.
+2. At the start, both sides exchange the highest version they know. The lower one applies to the whole channel, and both send only what it contains.
+3. **An unknown field, method or case is an error,** since rule 2 rules it out. It is never skipped silently. Otherwise a newer app could send a restriction, and an older service would ignore it.
+4. **A missing field is an error too,** unless the definition marks it as optional or it is newer than the version of the channel. For the second case, every new field states what its absence means.
+5. If an app wants to use something that the channel's version lacks, the library returns `NotSupported` and sends nothing. The app then decides what to do instead.
 
 ## 4. Checking messages
 
 The receiver treats every message as hostile. The generated code does the following before any other code sees it:
 
 1. Copy the message out of the socket. From here on, nobody else can change it.
-2. Check version, kind, method and total length.
+2. Check version, kind, method and total length. Refuse everything that the version of the channel does not contain.
 3. Check every length against the bytes that are left. Never reserve memory for a number that the message only claims.
 4. Check text, cases and nesting. The depth is limited to 8.
 5. Compare the number and kind of handles with the definition, and close all others.
@@ -186,6 +189,8 @@ After sealing, the kernel guarantees that nobody can change the content. This is
 - **Pictures** for the UI service are the exception. They are never sealed, since the app draws into them again. The UI service does not look at their content, so nothing can go wrong there ([5.1](frt_ui.md#51-what-an-app-hands-over)).
 - **Commands for the GPU** are copied before they are checked ([6.3](frt_ui.md#63-the-gpu-process)).
 
+- **Staging areas** ([runtime design](frt_design_v1.md#10-writes-from-the-ui)) stay writable, because the app keeps editing them. At a commit, the store therefore copies the content first and checks only the copy. Small areas are sent inside the message instead.
+
 Buffers count toward the memory limit of the app.
 
 ## 8. What it costs
@@ -202,19 +207,15 @@ A frame at 120 Hz lasts 8.3 ms. Messages are therefore not the bottleneck, and I
 ## 9. Testing
 
 - **Random input** for the decoder of every interface, continuously. It must never crash, reserve too much memory or accept something that the encoder would not write.
-- **Old with new:** each released version is tested against the current one, in both directions.
+- **Old with new:** each released version is tested against the current one, in both directions. A field from a newer version must always be refused.
 - **A hostile partner** for every service: sends nonsense, sends too much, never reads, never returns memory, changes a buffer during the check, closes the channel at every possible point.
 - **Leaks:** after 100,000 connections, a service has as many open handles as before.
 
 **Done when** the four points above run automatically for all interfaces. This is part of step 1 of the [runtime design](frt_design_v1.md#13-order-of-work).
 
-## 10. Questions for you
+## 10. Decided
 
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | Is an **own format** for messages acceptable, or do you prefer an existing one? | [Section 3.2](#32-why-not-an-existing-format) | Own format |
+- Messages use our own format, not Protocol Buffers or another existing one.
 
 ## Appendix A: measurements and tests
 

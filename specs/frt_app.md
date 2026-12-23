@@ -3,7 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 7 and 8. Everything visible is in the [UI document](frt_ui.md).
 **Based on:** a benchmark of the two indexes ([appendix A](#appendix-a-measurements)).
-**Waiting on you:** [section 11](#11-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
 
 ## 1. Summary
 
@@ -12,7 +12,7 @@ This is what the author of an app works with: a Rust library and a command line 
 - An app consists of **queries, commands and elements**. It contains no code for storage, networks, permissions or synchronization ([section 2](#2-an-app)).
 - **Queries are checked when the app is compiled**, against the schema. Rows look like structs, but their values lie in shared memory ([section 3](#3-queries)).
 - **`LiveTable`** holds the result of a live query and finds rows by key and by position. A thousand changed rows in a list of 100,000 take about 1.5 ms ([section 4](#4-livetable)).
-- **Commands** change data. What a command reads is remembered as its precondition, so conflicts are noticed without extra code ([section 5](#5-commands)).
+- **Commands** change data. They collect changes in a staging area, by key or with SQL, and commit them as one transaction. What a command reads is remembered as its precondition ([section 5](#5-commands)).
 - **Everything can be tested without a window**, including a second device and lost connections ([section 9](#9-testing-and-tools)).
 
 The library is a convenience, not a protection. A hostile app can leave it out and speak to the channels directly.
@@ -23,6 +23,7 @@ The library is a convenience, not a protection. A hostile app can leave it out a
 tasks/
   frt.toml             name, publisher, what it needs beyond its queries
   schema.sql           tables, with the algorithm for each (sync ordered, merge, ...)
+  migrations/          one file per schema version, moves the rows of a space
   src/
     main.rs            starts the app, opens panes
     queries.rs         live_query! and query!
@@ -113,39 +114,73 @@ AllEvents() -> EventRow { key: (space, id), order: at, window: at }
 
 The library then asks only for the range around the visible part, and moves it while scrolling. The scroll bar needs the total number, which comes from a second query with `COUNT(*)`.
 
+### 4.5 Views in the app
+
+The library contains fdb's SQL and DBSP parts without storage. A view in the app reads live queries and staged changes instead of tables:
+
+```rust
+local_view! {
+    Found(text: String) -> FoundRow { key: (space, id), order: pos }
+    = "SELECT space, id, title, pos FROM OpenTasks WHERE title ILIKE '%' || $text || '%'"
+}
+```
+
+- **Input** is the bundle from the store. It contains rows added and removed, which is what DBSP expects. Staged changes by key enter the same way, so a total can include a form that is not committed yet.
+- **Result** is a `LiveTable` like any other. All views of a frame are computed from the same version.
+- **A new parameter,** such as the next letter in a search field, computes that view again from the rows in memory. Only changes of the data are incremental.
+- **Joins and sums keep state** in the app's memory and count toward its limit. Large ones belong in the store.
+- **Rights do not change.** The app computes only with rows that it was given.
+
+The example is a design. What a circuit costs in an app is not measured.
+
 ## 5. Commands
+
+A command is one user action. It collects changes in a **staging area**, and they are committed together as a single transaction.
 
 ```rust
 #[command(done_when = Confirmed)]
-fn claim_task(tx: &mut Tx, id: TaskId, me: UserId) -> Result<()> {
+fn claim_task(tx: &mut Stage, id: TaskId, me: UserId) -> Result<()> {
     let task = tx.tasks().get(id)?;
     ensure!(task.owner().is_none(), "already taken");
-    tx.tasks().update(id, |t| t.owner = Some(me))
+    tx.tasks().update(id, |t| t.owner = Some(me))?;                          // by key
+    tx.sql("INSERT INTO history (task, who) VALUES (?, ?)", (id, me))        // or SQL
 }
 ```
 
 ### 5.1 How it runs
 
 1. The library runs the function on the thread for commands, one after the other. The UI never waits for it.
-2. `get` asks the store, about 0.03 ms per call. Each column that the function reads is noted with its value.
-3. Nothing is written yet. `update` only collects.
-4. At the end, everything is sent as **one** change batch. The noted values become `expect`.
+2. `get` asks the store for the saved row, about 0.03 ms per call. Each column that the function reads is noted with its value.
+3. Nothing is written yet. `update` and `sql` only add to the staging area.
+4. When the function ends, the area is committed as **one** change batch. The noted values become `expect`. If the function returns an error, the area is dropped.
 
 The store then checks them again within its transaction. So it does not matter if something changed in between: the answer is a conflict, never a wrong write.
 
-**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`. That never conflicts, while `t.votes = 6` means exactly 6.
+**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`, or in SQL as `SET votes = votes + 1`. That never conflicts, while `t.votes = 6` means exactly 6.
+
+**Staging over a longer time.** A form or an editor keeps its area open over many inputs and commits when the user confirms:
+
+```rust
+let stage = cx.stage::<TaskForm>(key);     // survives until commit or drop, also as a draft
+stage.tasks().update(id, |t| t.title = text);
+stage.commit()?;                           // everything, as one transaction
+```
+
+Each area is separate, so two forms can be committed independently. Changes by key are shown on top of the saved data at once ([UI](frt_ui.md#46-edits-by-the-user)). The effect of an SQL statement is known only to the store: it shows after the commit, or before it with `stage.preview()`.
+
+**SQL is checked when the app is compiled** and is part of the package, like the queries. Statements that an app puts together at run time need the extra right for own SQL.
 
 ### 5.2 What can come back
 
 | Result | What the library does | What the app can do |
 | --- | --- | --- |
 | Saved | Nothing more | |
-| Conflict | Runs the function again with the new values, at most three times | Forbid it with `retry = never`. If the last attempt fails too, the user is asked |
+| Conflict | Shows it to the user: what they wanted, and what is there now | Allow repeating with `#[command(retry)]`. The library then runs the function again with the new values, at most three times, before it asks the user |
 | `ensure!` failed | Shows the text at the element that started the command | Handle it |
 | Rejected | Shows the reason | Handle it |
 | Waiting for `done_when` | Shows "Waiting for Bob and Eva" after two seconds | Draw it differently |
 
-A command must therefore have no effects outside of `tx`. It can run several times.
+**Repeating is off by default.** Whoever switches it on states that the checks in the command are complete. Such a command must have no effects outside of `tx`, because it can run several times. `frt check` lists commands that could be repeated but never check anything.
 
 ### 5.3 Undo
 
@@ -155,7 +190,7 @@ The answer to a change batch contains the reversed batch. The library keeps the 
 
 | Kind | In code | Where it is |
 | --- | --- | --- |
-| Draft | `cx.draft::<TaskForm>(key)` | Table in the private space, saved after 0.5 s without input |
+| Draft | `cx.draft::<TaskForm>(key)` | Table in the private space, saved after 0.5 s without input, and once per second during continuous typing |
 | Session | `cx.session(Scroll)` | The same |
 | Frame | `cx.state(Hover)` | Memory only |
 
@@ -211,31 +246,42 @@ fn two_people_claim_the_same_task(t: &mut Test) {
 | `frt new`, `frt build`, `frt test` | Create, build and sign, test |
 | `frt run` | Starts the app in the real sandbox and restarts it when a file changes. State survives, because it is in tables |
 | `frt inspect` | Shows for a running app: live queries, waiting changes, cost of each commit, redrawn areas, refused system calls |
-| `frt check` | Compares the schema with the last published version, and lists expensive queries |
+| `frt check` | Compares the schema with the last published version, tests the migration on random data, and lists expensive queries |
 
 **`frt run` uses the same sandbox as real use.** Otherwise developers would notice missing rights only at their users.
+
+### 9.1 Developers outside the team
+
+Apps are written in Rust, also by people outside the team, from the first release on. Until then, everything may change. With it, these promises begin:
+
+| Promise | How it is kept |
+| --- | --- |
+| **An installed app keeps running** after an update of the runtime | Channels have versions, and only the interfaces count, not the library. The runtime answers all versions since the first release ([IPC](frt_ipc.md#33-versions)) |
+| **The library follows semantic versioning** | A tool compares the public functions with the last release and stops the build if one is missing |
+| **SQL keeps its meaning** | The queries of all known packages are a test for every new version of fdb |
+| **Errors explain themselves** | Each error of `live_query!`, the manifest and the sandbox names the cause and a way to fix it. A refused system call is reported as such, not as a crash |
+| **Everything needed is documented** | A guide from an empty folder to a shared app, a reference, and three example apps that are tested with every build |
+
+The library must therefore contain no secrets and no checks that protect anything: whoever writes an app can replace it.
 
 ## 10. Order of work
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **A1** | `live_query!`, `LiveTable`, commands, without UI | For random bundles, a `LiveTable` always equals the query. A wrong column name does not compile |
+| **A1** | `live_query!`, `LiveTable`, `local_view!`, commands, without UI. Needs the split of fdb | For random bundles, a `LiveTable` always equals the query, and a view in the app equals the same query in fdb. A wrong column name does not compile |
 | **A2** | `frt test` with two devices, `frt build` | The example above passes in 1,000 shuffled runs |
 | **A3** | Drafts, session, undo, repeating | Ending the app at any moment loses at most the last second of input |
 | **A4** | `frt run`, `frt inspect`, `frt check` | A new developer builds the task list from this document within a day |
+| **A5** | Guide, reference, examples, stable versions | Somebody outside the team builds and installs an app without asking a question. An app from the first release runs on the newest runtime |
 
-A1 belongs to step 1 of the [runtime design](frt_design_v1.md#13-order-of-work), A2 to step 2, the others to step 3.
+A1 belongs to step 1 of the [runtime design](frt_design_v1.md#13-order-of-work), A2 to step 2, A3 and A4 to step 3. A5 comes before the first release, after step 4.
 
-## 11. Questions for you
+## 11. Decided
 
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | Who **writes the apps**: only you and your team, or also others? | How much documentation, stability and error handling the library needs | At first your team |
-| 2 | May a command be **repeated automatically** after a conflict? | [Section 5.2](#52-what-can-come-back) | Yes, unless it says `retry = never` |
-
-The question about languages is number 7 of the [runtime design](frt_design_v1.md#14-questions-for-you).
+- Apps are written in Rust, also by outside developers.
+- Changes are staged and committed as one transaction, by key or with SQL.
+- DBSP runs in the app from the first version on.
+- After a conflict, a command is repeated only if the app allows it.
 
 ## Appendix A: measurements
 

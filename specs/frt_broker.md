@@ -3,7 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 2, 3 and 5.4.
 **Based on:** tests on this machine ([appendix A](#appendix-a-tests)).
-**Waiting on you:** [section 9](#9-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
 
@@ -47,6 +47,7 @@ tasks.frt/
   signature            over the hashes of all files
   bin/app              the program
   schema.sql           tables of the databases it defines
+  migrations/          how rows get from one schema version to the next
   queries.sql          registered queries and their indexes, written by the build tool
   interfaces/          definitions of the interfaces it provides or wants
   assets/              icons, fonts, models
@@ -72,19 +73,45 @@ interface = "select.Object"
 optional  = true
 
 [rights]
-optional = ["3d", "notifications"]
+optional = ["3d", "notifications"]   # also possible: "jit", "background"
 ```
 
 - **The identity of an app is publisher and name.** Two apps called "Tasks" from different publishers are different apps. The prompt shows this.
 - **Needs come from the queries and commands.** The build tool lists the tables and columns they use. A need that no query explains is marked in the prompt.
+- **Every package is signed,** also while it is being developed. The build tool creates the publisher's key on first use and reminds the developer to back it up. Without the key, there can be no more updates under the same identity.
 - **No scripts run at installation.** The broker only copies files.
 
 ### 3.2 Installing and updating
 
-1. The user picks a package file, or opens one that a teammate sent. Sharing a space never installs anything.
+1. The user picks a package file, or opens one that a teammate sent. Sharing a space never installs anything. When a space [switches](frt_store.md#71-one-schema-version-per-space) to a new version, the package is offered to the members, and each one decides.
 2. The broker checks signature and hashes, unpacks into a new folder named after the hash, and makes it read-only. File names with `..`, links and special files are refused.
-3. The [store](frt_store.md#4-registered-queries) prepares the queries. If one does not fit the schema, the installation stops.
-4. The user sees one page with the needs and the [flow of data](#44-where-data-can-flow), and accepts or declines.
+3. The [store](frt_store.md#4-registered-queries) checks whether the queries fit the schema, without changing anything. If one does not, the installation stops.
+4. The user sees **one page with everything in the manifest** and accepts or declines. Until then, the app has not run and no database has changed.
+5. After that, the store sets the rights and prepares the queries.
+
+The page for an app that reports on tasks could look like this:
+
+```text
+Install "Reports", version 3, by Eva (key 9f3c...)?
+
+  Data of other apps
+    Tasks       read: tasks, lists           in: [all projects v]
+    Notes       read: titles                 in: [Private notes v]
+  Own data
+    Reports     read and change              in: [Project X v]
+  Optional
+    [ ] 3D graphics
+    [ ] calendar.example.com                 sends data out of this computer
+
+  What this makes possible
+    Data from Private notes (only you) could reach Project X (5 people).
+
+                                             [Decline]  [Install]
+```
+
+The user can choose the projects and leave out optional items, but not the needs. The last part comes from the runtime, not from the app.
+
+**Packages are passed on as files.** There is no store and no catalog in V1. The signature proves that an update comes from the same publisher as the installed version. It does not say whether that publisher can be trusted, and the page says so when a publisher is new on this device. The broker has no network, so the user or a teammate has to bring the new file.
 
 **Updates** must be signed with the same key and have a higher version. If the needs are unchanged, nobody is asked. If they grow, the app continues with the old version until the user agrees. A running app changes to the new version at its next start.
 
@@ -98,7 +125,7 @@ optional = ["3d", "notifications"]
 struct Grant {
     id:     GrantId,
     holder: AppId,
-    object: Object,           // database, app interface, file, 3D, camera, ...
+    object: Object,           // database, app interface, file, outside service, 3D, ...
     rights: Rights,           // depends on the kind of object
     from:   Source,           // Install | Prompt | Picked | PassedOnBy(GrantId)
     until:  Until,            // Revoked | Date | AppCloses | Once
@@ -113,8 +140,8 @@ For a database, `rights` only says that a grant exists. The details are stored i
 
 | Situation | What happens |
 | --- | --- |
-| Needed, and in the manifest | Asked once, at installation |
-| Optional in the manifest | Asked when the app first uses it, with a reason the app can add |
+| Needed, and in the manifest | Accepted before the installation |
+| Optional in the manifest | Listed on the same page. If the user left it out, the app may ask once more when it first needs it, with a reason |
 | Not in the manifest | Refused without a prompt |
 | A single file | No prompt. Picking the file is the consent |
 | Denied | The app gets `Denied`. After the second time it cannot ask again until the user changes it in the settings |
@@ -141,12 +168,47 @@ A permission is hard to judge alone. "May read notes" is harmless until the same
 - **Sources** are spaces and files that an app may read. Each has an **audience**, the people who can see it.
 - **Drains** are spaces that an app may write to, also with an audience.
 - **Links** are channels between apps.
+- **A connector is a drain too.** Its audience is "everybody who can see the data at calendar.example.com", which the runtime cannot know. So every source that reaches it is shown.
 
 If a path leads from a source to a drain whose audience contains people who cannot see the source, the broker shows it:
 
 > With this permission, data from **Private notes** (only you) could reach **Project X** (5 people), through **Reports** and **Tasks**.
 
 The same check runs when a member joins a space, because then its audience grows. The result says what is possible, not what an app does. An app could still pass data on by means that the runtime does not see ([3.5](frt_design_v1.md#35-what-a-hostile-app-can-still-do)).
+
+### 4.5 Connectors to outside services
+
+An app can name one or more servers in its manifest. The user allows each one separately, or enters the address if it differs per user:
+
+```toml
+[[outside]]
+server   = "https://calendar.example.com"     # or "ask", for an address the user enters
+optional = true
+```
+
+For each allowed server, the broker starts a **connector**, a process of the runtime with its own sandbox:
+
+```text
+interface Connector {
+  Fetch(method, path, headers, body) -> stream Answer | Refused(reason) | Offline
+}
+```
+
+| Rule | Why |
+| --- | --- |
+| The app gives only a path. Scheme, server and port come from the grant | It cannot choose another target |
+| HTTPS only, certificates are always checked | Nobody in between can read or change data |
+| Redirects to another server are refused | The allowed server must not lead elsewhere |
+| The connector looks up the name itself. Internal addresses are refused, unless the user entered that server as an internal one | A name on the internet could point to a machine in your network |
+| The user enters the login in a prompt of the runtime. The connector adds it, and removes it from answers | The app never sees the password |
+| Only listed headers pass, with limits on size and requests per minute | Less room for abuse |
+| Every request is recorded with time, path and size | You can see what an app sends |
+
+**What this does not prevent:** the app can send everything it may read to this server, also hidden in a path. The prompt therefore names the sources: "This app can read **Project X** and send it to **calendar.example.com**."
+
+**If a connector is taken over,** it can reach the network like any program of the user, since systemd's address filters have no effect without administrator rights ([tested](#appendix-a-tests)). It has no database, no files and only one login.
+
+A hidden app is frozen and fetches nothing, unless it may run in the background. Connectors are a matter of one device: sharing between teammates never depends on them.
 
 ## 5. Interface
 
@@ -247,16 +309,14 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 | **B3** | Freezing, limits, restart after crashes | 20 hidden apps use no processor time. Killing any process leaves the others working |
 | **B4** | Prompts and the flow of data | For random sets of grants, the shown paths equal those of a simple, slow reference program |
 | **B5** | Channels between apps, passing on, buffers | An app can neither see nor guess which other apps are installed |
+| **B6** | Connectors | Redirects, foreign names, internal addresses and wrong certificates are refused in tests with a hostile server |
 
-## 9. Questions for you
+## 9. Decided
 
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | **How do packages reach other people?** As a file, from a folder in a shared space, or from a store of apps? | Section 3.2 | As a file. A folder in a space can follow, since installing stays a separate decision |
-| 2 | Must every package be **signed**, also while developing? | Build tool | Yes. The tool creates a key for the developer |
-| 3 | May the runtime depend on **systemd**? | Section 7. Without it, starting, limits and freezing are our own code | Yes |
+- Every app has a manifest with everything it uses, and the user accepts it before the installation.
+- Packages are passed on as files and are always signed.
+- An app can reach single outside services through connectors.
+- The runtime depends on systemd.
 
 ## Appendix A: tests
 
@@ -268,5 +328,7 @@ Made on 2026-12-23 as a normal user, kernel 7.0, systemd 259, bubblewrap 0.11.1.
 - **Freezing** by writing to `cgroup.freeze` of the unit, 20 times: frozen after 0.21 ms (median) and 27 ms (longest), no processor time while frozen, running again after 0.12 ms and 3.9 ms. Stopping the unit ended all processes in it.
 - **Available to a normal user** are the controllers `cpu`, `memory` and `pids`. `io` is missing.
 - Start of a store: from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
+
+- **Limiting addresses:** `IPAddressDeny=any` on a user unit had no effect. A request to a server on the same computer still succeeded.
 
 **Not tested:** everything about packages, grants and prompts, and the file descriptor store.

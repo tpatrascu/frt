@@ -3,7 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. A test version of the app sandbox works. Nothing else is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 3.3 to 3.5.
 **Based on:** tests on this machine ([appendix A](#appendix-a-tests)).
-**Waiting on you:** [section 9](#9-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
 
@@ -23,7 +23,7 @@ Every process of the runtime is locked in, each with its own profile. An app get
 | Pass on file handles | No `sendmsg`, no Unix sockets |
 | See or influence other processes | Own process namespace, no `ptrace`, `kill` or `process_vm_readv` |
 | Start other programs | Landlock allows executing one file, and no new processes can be created |
-| Create code at run time | Memory is never writable and executable, and never changes from one to the other |
+| Create code at run time, unless the user allowed it | Memory is never writable and executable, and never changes from one to the other |
 | Use up the computer | Limits for memory, threads and processor ([broker](frt_broker.md#63-limits-and-ending)) |
 | Reach rarely used parts of the kernel | Allowlist of system calls |
 
@@ -40,7 +40,8 @@ Every process of the runtime is locked in, each with its own profile. An app get
 
 Two consequences for developers:
 
-- **No JIT compilers** inside an app, so no fast JavaScript engine. WebAssembly has to be compiled when the package is built.
+- **No JIT compilers** inside an app by default, so no fast JavaScript engine. WebAssembly has to be compiled when the package is built.
+- **An app that needs one** lists the right `jit` in its manifest. The installation page says: "This app may create program code while it runs. If it has a bug, it is easier to take over." For this app, the launcher leaves out `PR_SET_MDWE` and the check for executable memory. Everything else stays: no files, no network, no other programs, the same list of system calls. `frt-escape` runs in this profile too. Not tested yet.
 - **No child processes.** Threads are allowed.
 
 ## 4. Profiles
@@ -56,6 +57,8 @@ Two consequences for developers:
 | Trusted | No | No | For its database | Not with contents | Yes | Yes |
 
 **The services are locked in too.** They process input from apps or from the network, so one of them could be taken over. A store that was taken over reaches one database and nothing else. A sync service that was taken over sees encrypted messages.
+
+**A [connector](frt_broker.md#45-connectors-to-outside-services)** has the profile of the sync service, with one difference: Landlock allows TCP connections only to the port of its server. The address itself is checked by the connector's own code.
 
 The profile of the GPU process is described in the [UI document](frt_ui.md#63-the-gpu-process).
 
@@ -111,6 +114,8 @@ flowchart LR
 
 **On your computer, the second bug is not fixed.** According to the package's changelog, Ubuntu added the fix in version `0.11.1-1ubuntu0.2` and removed it again in `0.11.1-1ubuntu0.3`, because it broke Flatpak. The latter is installed. Rule 2 should avoid the problem for this runtime, but I have not tried to provoke it. Upstream has fixed it in 0.12.0.
 
+**Other distributions.** Development happens on Ubuntu 26.04. Before the first public release, Fedora, Debian and Arch follow. For each, `frt-escape` must achieve nothing, and an ordinary app must run without administrator rights. If a system forbids user namespaces, the broker says so at its start and runs no apps.
+
 ## 7. The program that tries to break out
 
 `frt-escape` is a package like any other, but every line of it is an attack. It runs in the automatic tests and once at every start of the broker, in a short version. If an attack succeeds, the broker starts no apps.
@@ -136,14 +141,10 @@ Each new component adds its own attacks.
 
 The next stage would be a **small virtual machine per app**. It protects against most kernel bugs, but costs memory, a slower start, and a different way to share memory with the store. The channels and capabilities would stay the same, so the decision can be made later, also for single apps.
 
-## 9. Questions for you
+## 9. Decided
 
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | Which **Linux systems** must be supported? Other distributions treat user namespaces differently | Section 6 | Ubuntu 26.04 first, others later |
-| 2 | Is it acceptable that apps **cannot contain a JIT compiler**? | Apps with an embedded JavaScript engine would be slow | Yes |
+- Ubuntu 26.04 first. Fedora, Debian and Arch before the first public release.
+- Creating code at run time is forbidden by default and can be allowed for a single app.
 
 **Order of work:** the app profile and `frt-escape` are part of step B1 of the [broker](frt_broker.md#8-order-of-work). The profiles of the services follow with the services. *Done when* every process runs with an allowlist and `frt-escape` achieves nothing.
 

@@ -3,7 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. The central algorithm was tested against fdb. Nothing else is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), section 11.
 **Based on:** fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
-**Waiting on you:** [section 14](#14-questions-for-you).
+**Waiting on you:** nothing. Your decisions are in [section 14](#14-decided).
 
 ## 1. Summary
 
@@ -35,7 +35,7 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 | --- | --- |
 | **Add a device** | The new one shows a code, the old one scans it. Both show the same six digits. The person key signs the new device |
 | **Lose a device** | Any other device of the person removes it. All spaces get a new key ([section 4](#4-keys)) |
-| **Lose all devices** | An owner removes the old ones and invites the person again. For private spaces, only a recovery code helps, which the person has written down |
+| **Lose all devices** | An owner removes the old ones and invites the person again. Private spaces come back only from an encrypted backup, on a server or a USB disk, with the recovery code that the person has written down. Without the code, they are lost. Nobody else has a key |
 | **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change |
 
 **Invitation.** An owner creates a link or code with the space, their address and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
@@ -64,7 +64,7 @@ Envelope {
 | Needs an order of changes of members | Yes, exists | Yes |
 | Complexity | Small | Considerable, with state that must not get lost |
 
-**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. For teams of up to about 50 people, the simple way is enough. **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
+**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. It also works for hundreds of people: a new key for 1,000 devices is about 100 KB of messages in total and, at 0.03 ms per key agreement measured here, about 0.1 s of computing. **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
 
 ## 5. The exchange
 
@@ -93,6 +93,17 @@ Need  { object hash, range }
 | Large objects | From whoever has them |
 | Fleeting messages, such as "Ana is typing" | Directly, never stored, at most 20 per second |
 
+**Large spaces.** A space can have hundreds of members. The design aims at 500 people with 1,000 devices. Nobody can then be connected to everybody, least of all the home, if it is a laptop:
+
+- **Each device keeps about six partners per space,** chosen at random among those online, plus one on the same network if there is one. New messages go to all partners that lack them. With six partners each, about four steps reach 1,000 devices.
+- **This needs no new protocol.** Every device can already pass on messages, and `Have` prevents sending anything twice for long.
+- **`seen` contains only what has changed** since the last `Have`. The complete list for 1,000 devices would be about 12 KB.
+- **Receipts are collected.** A device passes on the highest numbers it knows of all others, not one message for each.
+- **The home should be a device that is usually on.** Without it, everybody continues to work, but nothing is *Confirmed*. With a laptop as home, that affects hundreds of people. A desktop computer of a member is enough, a server is not required.
+- **Load:** if 500 people make one change per minute each, that is about 8 per second. A device can catch up about 12,900 entries per second in my test, without checking signatures.
+
+None of this is tested with more than a few copies in one process.
+
 ### 5.3 Finding and connecting
 
 | Option | For | Against |
@@ -101,13 +112,13 @@ Need  { object hash, range }
 | QUIC with our own discovery (`quinn`) | Full control | Getting through routers is hard |
 | Only the local network | Simple, no foreign code | Not enough for a team in different places |
 
-**Recommendation: iroh, without its public servers.** Its usual setting (`presets::N0`) contacts them for addresses and relays. The runtime would then depend on a server without the user knowing. So it starts from `presets::Minimal` with `RelayMode::Disabled`, and knows only these ways:
+**Decided: iroh, without its public servers.** Its usual setting (`presets::N0`) contacts them for addresses and relays. The runtime would then depend on a server without the user knowing. So it starts from `presets::Minimal` with `RelayMode::Disabled`, and knows only these ways:
 
 1. **Local network,** with announcements there (off by default in iroh, a separate package).
 2. **Known addresses** of the members' devices, which are exchanged within the space.
 3. **Relays that the team has chosen,** if any: a [server](frt_server.md#4-server-for-the-mailbox), or a member's device that is reachable from outside.
 
-If two devices are both behind routers in different places, neither 1 nor 2 works. Changes then wait until they meet, or until a third device carries them. This is a limit of the internet, not of the protocol. A relay solves it.
+If two devices are both behind routers in different places, neither 1 nor 2 works. Changes then wait until they meet, or until a third device carries them. This is a limit of the internet, not of the protocol. A relay solves it. Teams work both in one network and in different places, so the relay follows [right after the direct connections](frt_server.md#10-order-of-work).
 
 ### 5.4 Energy
 
@@ -210,6 +221,8 @@ SELECT task, value FROM (
   FROM title_set) x WHERE n = 1
 ```
 
+**The order of a list** is a field too. Each row has a sort value, and moving an item writes one that lies between its new neighbours, so other rows do not change. If two people move different items, both moves count. If they move the same one, the later move wins. Equal values are ordered by the key. This is not tested yet.
+
 The app does not see these tables. The schema says `labels sync merge set`, and the store creates tables and view. Apps read the view, and the store turns their changes into the right rows.
 
 ### 7.2 Time and cleaning up
@@ -229,19 +242,24 @@ With `sync app`, the store delivers messages into a table that the app can read.
 
 ## 8. Agreement
 
-How [2PC](frt_design_v1.md#117-agreement-2pc) uses the log:
+**Joint approval** is the only form in V1. It is a table with one row for each person asked, and the change applies when the last yes is in the log. The command names these people. Without names, all members are asked, which makes sense only in small spaces. A no, or a time limit chosen by the command, ends it.
 
-| State of a change across two spaces | In log 1 | In log 2 | Rows |
+**Later: changes across two spaces.** fdb has no `PREPARE`, and none is needed. The protocol is written into the logs of both spaces, so every member sees which rows are reserved and why:
+
+1. The coordinator, part of the store that made the change, adds a `prepare` entry with the change to both logs. Applying it either reserves the rows or fails, with the same result on every device. That result is the vote.
+2. If both succeeded, the coordinator adds `commit` to log 1, otherwise `abort`. The first such entry in that log is the decision.
+3. Log 2 gets the same entry. Any device that is a member of both spaces can finish this step.
+
+| State | In log 1 | In log 2 | Rows |
 | --- | --- | --- | --- |
 | Prepared | `prepare` applied | `prepare` applied | Reserved |
 | Decided | First of `commit` or `abort` | Not yet | Reserved |
 | Done | Decision | The same decision | Changed or free |
 
-- **A reserved row** refuses other changes with the reason "reserved by Ana until 14:05".
+- **A reserved row** refuses other changes with the reason "reserved by Ana until 14:05". Reserving can block others, so it needs its own grant and limits.
 - **The time limit** is one minute unless the command says otherwise. After it, any member of space 1 can add `abort`. The log decides whether it came in time.
-- **Not in the first version:** moving a task to another project can be done by copying first and deleting afterwards. If something fails in between, the task exists twice but is never lost.
 
-**Joint approval** needs none of this. It is a table with one row per member, and the change applies when the last yes is in the log.
+Until then, a move between spaces is done in [two steps](frt_design_v1.md#117-agreement-2pc).
 
 ## 9. Joining, leaving, long absence
 
@@ -252,22 +270,25 @@ How [2PC](frt_design_v1.md#117-agreement-2pc) uses the log:
 | 10,000 | 0.08 s | 0.12 s | 0.01 s |
 | 100,000 | 0.6 s | 1.0 s | 0.02 s |
 
-The insert is one transaction, during which other changes wait. For more than some 10,000 rows, the store inserts in portions and shows the space only when all are there. The slot at the source must be removed explicitly ([10](frt_store.md#10-derived-databases)).
+The insert is one transaction, during which other changes wait. For more than some 10,000 rows, the store inserts in portions. Small tables come first. After that, the space can be **read**, and large tables are marked as incomplete. It can be **changed** as soon as everything is there, because only then can the store apply the log. For ten million rows, I estimate about three minutes plus the transfer. The snapshot is always from one commit, so the portions fit together, and an interrupted copy continues. The slot at the source must be removed explicitly ([10](frt_store.md#10-derived-databases)).
 
 **Leaving.** An owner removes a person with a log entry. It creates a new epoch. The device of the removed person deletes the rows when it learns about it. It could refuse, so this is tidiness and not protection.
+
+**In large spaces, *Received by everyone* is rarely reached,** because somebody is always on holiday. The user therefore sees "received by 312 of 340", and a command can name the people it waits for instead of everyone.
 
 **Long absence.** Log entries stay until every device has them. A lost laptop would keep them forever, so after 30 days or 100 MB, a device is marked as absent. The log is shortened, and *Received by everyone* no longer waits for it. If it returns, it joins again. Its own unconfirmed changes are kept and sent afterwards.
 
 ## 10. Large objects
 
-A row contains the hash of a file, not the file ([store](frt_store.md#9-large-objects)). So all members see at once that there is a new model, and the content follows:
+A row contains a hash, not the content ([store](frt_store.md#9-large-objects)). So all members see at once that there is a new model. The content follows **part by part**, and a device loads only those it needs:
 
 | Setting per space | When the content is loaded |
 | --- | --- |
-| **When needed** (default) | When somebody opens it. The app shows progress |
+| **When needed** (default) | When an app reads the part. Coarse levels of detail come first, if the app asks for them first |
 | **Always** | In the background. For working offline |
 | **Up to a size** | Small ones always, others when needed |
 
+- **Without a server, a part can be loaded only while a device that has it is online.** The device that added a model keeps all its parts until another one is known to have them.
 - The content travels in encrypted pieces of 1 MiB with a hash each. An interrupted transfer continues, and several devices can deliver pieces.
 - A device deletes a content only when another device or server is known to have it, or no row mentions it any more.
 - Library: [`iroh-blobs`](https://docs.rs/crate/iroh-blobs/latest) does exactly this, but its current version calls itself not ready for production. The protocol above is small enough to write it ourselves on top of iroh.
@@ -302,22 +323,19 @@ Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of
 | **Y1** | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
 | **Y2** | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test |
 | **Y3** | Sync service with iroh: local network, known addresses | Two laptops synchronize without any other computer. A recording of the network shows no connection to a third party |
-| **Y4** | Receipts, absent devices, comparing copies, moving the home | A device that was off for 60 days returns without losing its own changes |
-| **Y5** | Merging, algorithms in an app, large objects | Counters, sets and fields are equal after every order of messages |
-| **Y6** | 2PC, text | Killing a process at any step never leads to different results |
+| **Y4** | Receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
+| **Y5** | Merging, algorithms in an app, large objects | Counters, sets, fields and the order of lists are equal after every order of messages |
+| **Y6** | Joint approval, moving between spaces, text | Killing a process at any step never leads to different results |
 
 Y1 is the riskiest part, and it can start now, since fdb already has everything it needs.
 
-## 14. Questions for you
+## 14. Decided
 
-If you do not answer one, I continue with the assumption in the last column.
-
-| # | Question | What depends on it | Assumption |
-| --- | --- | --- | --- |
-| 1 | How are the **computers of a team connected**: same network, VPN, or different places? | Whether a relay is needed from the start | Same network or VPN first |
-| 2 | How **large** can a team get? | [Section 4](#4-keys) | Up to 50 people, 100 devices |
-| 3 | May **iroh** be used? | [Section 5.3](#53-finding-and-connecting) | Yes, without its public servers |
-| 4 | May a person **lose private data** if all devices and the recovery code are gone? | Keys | Yes. The alternative would be somebody else with a key |
+- Teams work in one network and in different places.
+- `iroh` is used, without its public servers.
+- A space can have hundreds of members.
+- The first app uses only ordered changes. Counters, labels, fields and the order of lists follow, text comes last.
+- If all devices and the recovery code are lost, private data is lost too.
 
 ## Appendix A: measurements and tests
 
