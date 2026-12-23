@@ -754,8 +754,8 @@ This is the default for tables. One device or the server is the **home** of a sp
 2. The sync service sends it to the home at once, directly or through the [server](#118-server-for-the-mailbox), and repeats until it is acknowledged. With a server, Ana does not have to wait until Bob opens his laptop.
 3. The home gives it the next number and sends it to all members. It does not need to read the change for this, so a server can do it with encrypted data.
 4. Every device applies the log in order, with the same checks: signature, role of the author, `expect`, unique keys. The store also makes sure that an entry only changes rows of its own space. The rights of the *app* were checked on the author's device and play no role elsewhere, because other devices do not know that grant. The same input in the same order gives the same result everywhere.
-5. A device does this in **one** local transaction: undo its own unconfirmed changes, apply the new log entries, apply its own again. I [tested](frt_sync.md#63-every-device) this with fdb: with 100 own changes it takes about 4 ms. Undoing means passing the reversed Z-set to `apply_zset`, newest change first. It fails if a row is not exactly as the change left it, so a mistake shows up at once. Undoing does not check roles, since the author may have lost theirs in the meantime. fdb merges changes within a transaction, so if nothing conflicts, the UI sees only the new data and does not flicker.
-6. A change that no longer applies becomes a conflict and is shown to its author. It is never dropped silently.
+5. A device does this in **one** local transaction: undo its own unconfirmed changes, apply the new log entries, apply its own again. I [tested](frt_sync.md#63-every-device) this with fdb: with 100 own changes it takes about 4 ms. Undoing means putting the old rows back, newest change first. It fails if a row is not exactly as the change left it, so a mistake shows up at once. All of this happens in memory, and only the difference is written with `apply_zset`. Undoing does not check roles, since the author may have lost theirs in the meantime. fdb merges changes within a transaction, so if nothing conflicts, the UI sees only the new data and does not flicker.
+6. If an own change no longer applies, it is **blocked** and shown to its author. It is still sent, because only its place in the common order [decides](frt_sync.md#63-every-device) whether it becomes a conflict. It is never dropped silently.
 
 If the home is offline, everybody can continue to work. Changes stay *Saved*. Synchronization is done by the stores and the sync service, so it does not need the app to run.
 
@@ -841,10 +841,13 @@ stateDiagram-v2
     Saved --> Confirmed: ordered by the home
     Confirmed --> Received: stored by every member
     Saved --> Received: merged data, no order needed
-    Saved --> Conflict: no longer applies
+    Saved --> Blocked: does not apply here at the moment
+    Blocked --> Saved: applies again
+    Saved --> Conflict: does not apply at its place in the order
+    Blocked --> Conflict: does not apply at its place in the order
+    Blocked --> Confirmed: applies there after all
     Conflict --> Saved: user edits or retries
     Conflict --> [*]: user discards
-    Saved --> [*]: user withdraws
 ```
 
 The state is data: a view over the outbox, the log and the receipts, keyed by `(table, key)`. Apps can use it like any other column. A hostile app could hide or fake it, so the **UI service draws the important part itself**, outside the app's area: the space, its members, and how far changes have come.
@@ -898,6 +901,7 @@ fdb needs **nothing for people**: no memberships, no roles and no conditions tha
 | Change | For | When |
 | --- | --- | --- |
 | Limit for the size of a database. I found none in the documentation | Hostile apps filling the disk. Until then the [store](frt_store.md#8-limits-per-app) counts what each app adds | Soon |
+| A synchronous view that fails, for example by dividing by zero, stops itself and not the commit. Asynchronous views already do that | One app's view can otherwise block all writes and the synchronization of its database. I tested this at `3f05cbb` | Before the store runs views of apps |
 | Hint sweeper sleeps when idle | Energy. Until then it can be disabled | Soon |
 | 128-bit ID type | IDs across devices | Before synchronization |
 | Cheaper `LIMIT` views when the result does not change | Commit latency | When it hurts |

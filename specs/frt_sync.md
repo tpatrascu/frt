@@ -36,7 +36,7 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 | **Add a device** | The new one shows a code, the old one scans it. Both show the same six digits. The person key signs the new device |
 | **Lose a device** | Any other device of the person removes it. All spaces get a new key ([section 4](#4-keys)) |
 | **Lose all devices** | An owner removes the old ones and invites the person again. Private spaces come back only from an encrypted backup, on a server or a USB disk, with the recovery code that the person has written down. Without the code, they are lost. Nobody else has a key |
-| **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change |
+| **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change. If this happens unnoticed, for example because a disk lost its last commits, the [exchange](#51-one-rule-for-everything) detects it |
 
 **Invitation.** An owner creates a link or code with the space, their address and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
 
@@ -74,13 +74,19 @@ When two devices connect, each says what it has. Each then sends what the other 
 
 ```text
 Have  { space, epoch,
-        log:  (term, number),               // ordered changes: complete up to here
+        log:  (term, number, hash),         // ordered changes: complete up to here
         seen: [device -> number] }          // all other messages: complete up to here, per author
 Send  { envelopes, log entries }
 Need  { object hash, range }
 ```
 
 `Have` is sent at the start and after each batch that was **saved**. It is therefore also the receipt. If a connection breaks, the next `Have` shows exactly what is missing. Nothing is sent twice for long, and duplicates have no effect, because the numbers are stored in the same transaction as the change.
+
+**Nothing is sent before it is safely on disk.** Otherwise a power failure could take back a change that others already have, and its number would be given out again.
+
+**Old copies are detected.** `hash` is a running hash: each log entry includes that of the entry before it, so two devices with the same hash have the same history. The device with the longer log compares it at the number of the other. A device also compares each of its own entries that comes back in the log with what it sent. In both cases, a difference stops the synchronization of this space with an error, and nothing is overwritten. If the home learns that somebody has more entries of its term than itself, it first fetches these before it gives out new numbers.
+
+In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
 **Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed.
 
@@ -134,9 +140,9 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, epoch, key, schema_version, row_hash, hash_at)
-frt_outbox  (space, number, change, old_rows, new_rows, state)      -- own changes without a place in the log
-frt_log     (space, number, term, device, device_number, change)    -- the common order
+frt_space   (space, home, term, epoch, key, schema_version, next_number, log_number, log_hash, row_hash)
+frt_outbox  (space, number, change, effect, state)                  -- own changes without a place in the log
+frt_log     (space, number, term, device, device_number, change, applied, hash)  -- the common order
 frt_seen    (space, device, number)                                 -- newest message applied, per author
 frt_receipt (space, device, log_number, seen)                       -- what other devices have saved
 ```
@@ -157,15 +163,16 @@ The home does not check whether a change makes sense. It could not agree with de
 
 ```text
 on new log entries E, in one transaction:
-    for own changes in the outbox, newest first:  apply_zset(-new, +old)
+    for own changes in the outbox, newest first:  put the old rows back
     for each entry in E, in order:
         check signature, role of the author, space of all rows, schema version
-        if own change: take it out of the outbox
         apply it, or note "no longer applies"          // the same result on every device
+        if own change: take it out of the outbox, state = applied or conflict
         add to the hash of the space
     for the remaining own changes, oldest first:
         apply again, with `expect`
-        if that fails: state = conflict, and do not repeat it
+        if that fails: state = blocked. It stays in the outbox
+    write the difference between the rows before and after, with one apply_zset
 ```
 
 **Tested with fdb.** 1,000 own changes to 1,000 rows were undone and repeated around one foreign change. The view reported **one** change with two rows, the old and new version of the foreign row. So nothing flickers.
@@ -180,15 +187,21 @@ on new log entries E, in one transaction:
 | 100 | 1,000 | 31 ms |
 | 1,000 | 1,000 | 65 ms |
 
-That is about 0.04 ms per own change and 0.03 ms per new entry. Three rules follow:
+That is about 0.04 ms per own change and 0.03 ms per new entry, with every step written to fdb. **Working in memory and writing only the difference is faster:** in a later test with 100 own changes and one new entry, 1.3 instead of 9.4 ms, on a computer that was busy with other work. It also means that only our code decides whether a change applies, and never fdb. A disk that is full, or a view that fails, is a problem of this device and is never recorded as "no longer applies".
+
+Three rules follow:
 
 - **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long.
 - **Wait a moment when working offline for long.** With 1,000 own changes, each foreign entry costs 41 ms. The store therefore collects foreign entries for up to a second in that case.
-- **Conflicts leave the outbox.** Otherwise every new entry would try them again.
+- **Only the log decides.** A change that fails on its author's device is *blocked*, not lost: it keeps its number, is sent like any other, and gets its final result at its place in the order.
+
+**Correction.** An earlier version took such changes out of the outbox. That leaves a gap in the numbers if the home has not received them yet, and the home then waits for the missing number forever. In a model with 10,000 random runs, 9,143 got stuck that way. With the rule above, none did. In 672 runs, a change that was already marked as a conflict even applied in the end, because somebody had restored the old value.
 
 ### 6.4 Which changes conflict
 
 A change applies if all columns in `expect` have the expected value, the row exists, and no unique value is taken twice. So two people can change title and date of the same task at the same time. Commands note only [the columns they read](frt_app.md#51-how-it-runs).
+
+A blocked change is shown at once, as "will probably not apply", because the home may be offline for days. The user can already react with a new change. The result is final when the log contains the first one.
 
 The user sees a conflict with both values, in the app or, if it is closed, in the list of the UI service.
 
@@ -320,7 +333,7 @@ Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **Y1** | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
+| **Y1** ([plan](../plans/sync_two_stores_plan.md)) | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
 | **Y2** | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test |
 | **Y3** | Sync service with iroh: local network, known addresses | Two laptops synchronize without any other computer. A recording of the network shows no connection to a third party |
 | **Y4** | Receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
@@ -344,6 +357,16 @@ Made on 2026-12-23 on an i7-1165G7, clean copy of fdb `0f5f564`, release build w
 **Undoing and repeating.** 100,000 tasks, one filter view, no disk sync. Own changes add 1 to a counter, each in another row. Foreign changes set the title of other rows. Every step reads the row, checks the role and uses `apply_zset`. The table in [6.3](#63-every-device) shows the median of 25 rounds, or 5 for the large cases. The view delivered exactly one change with two rows per foreign entry in each case.
 
 **Catching up** with one transaction per entry and no own changes: 12,900 entries per second.
+
+**Rules without a database.** A small model in Python, 10,000 random runs per case, with lost, repeated and delayed messages:
+
+| Case | Result |
+| --- | --- |
+| Three devices, a change that fails locally leaves the outbox | 9,143 runs got stuck, 672 had a "conflict" that applied in the end |
+| The same, only the log decides | All copies equal, nothing lost |
+| The home returns to an older copy, no checks | 9,521 runs ended with different histories, unnoticed |
+| Another device does, no checks | 3,480 runs silently lost changes made afterwards |
+| Both, with the checks of [5.1](#51-one-rule-for-everything) | Nothing lost or different unnoticed. Synchronization stopped with an error in 5,290 and 7,688 runs |
 
 **Merging.** Three devices with 700 messages each: counters, labels with removal, titles. Applied in four different orders, in which only the messages of the same device kept theirs. All views were equal. Median 0.11 ms per message with SQL and four views. A device removed only labels that it had added itself.
 

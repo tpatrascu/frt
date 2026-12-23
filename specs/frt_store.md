@@ -237,6 +237,8 @@ An app that uses the tables of another app names the schema version in its manif
 
 Indexes follow the rules of the [runtime design](frt_design_v1.md#42-apps-people-and-their-rights). The store keeps a list of which app needs which ordinary index, and removes an index with the last one.
 
+**Text columns in shared tables have a maximum length.** fdb limits the length of an index key, depending on the page size of the database. Since devices have different additional indexes, a long text could otherwise be accepted on one device and refused on another. Columns without such a length cannot be in an index.
+
 None of section 7 is tested yet.
 
 ## 8. Limits per app
