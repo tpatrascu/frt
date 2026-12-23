@@ -1,0 +1,6 @@
+[package]
+name = "frt-sync"
+description = "Rules for ordered changes between the devices of a space"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true

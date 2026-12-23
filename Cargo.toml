@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/frt-sync", "crates/frt-sim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+frt-sync = { path = "crates/frt-sync" }
+
+# The random runs should notice an overflow instead of continuing with a wrong number.
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,17 @@
+//! Rules for ordered changes between the devices of a space.
+//!
+//! Every device applies the same changes in the same order and must reach the same decision about
+//! each of them. The rules therefore depend only on the change and on the rows, never on the
+//! database underneath, which they see through the trait [`tx::Tx`].
+
+pub mod apply;
+pub mod change;
+pub mod errors;
+pub mod rows;
+pub mod schema;
+pub mod tx;
+pub mod tx_mem;
+pub mod value;
+
+#[cfg(test)]
+mod test_tables;
