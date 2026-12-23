@@ -1,7 +1,7 @@
 # Implementation plan: synchronization between two stores
 
 - **Specification:** [synchronization](../specs/frt_sync.md), sections 5.1, 6 and 11. This is step Y1 of its [order of work](../specs/frt_sync.md#13-order-of-work)
-- **Database:** fdb at `3f05cbb`
+- **Database:** fdb at `7017bb2`
 - **Results:** record them in `sync_two_stores_results.md` in this directory
 
 ## 1. Goal
@@ -36,17 +36,19 @@ More than two stores are included because some mistakes need a third one, for ex
 
 I tested the rules in a small model, and fdb with a separate test program. The computer was busy with other work, so the times are too high, but comparable with each other.
 
+**Checked again at `7017bb2`.** Most of the ten commits since `3f05cbb` add the [rights of users](../../fdb/specs/users_permissions.md), and a user in fdb is an app. A new test program ran on both commits, and all facts about fdb in this section still hold. Three things are new for this plan: the order in which files are copied, four more errors, and that fdb now documents the problem with failing views.
+
 | Fact | Consequence |
 | --- | --- |
 | **The spec had a mistake.** A change that failed locally left the outbox. If the home had not received it yet, its number was missing forever. 9,143 of 10,000 runs of the model got stuck | Only the log decides. A failing change is *blocked* and stays in the outbox. The spec is corrected |
 | **A home that returns to an older copy** gave out numbers twice. 9,521 of 10,000 runs ended with different histories, unnoticed | Running hash over the log, compared at every exchange (phase D) |
-| **A change can succeed and the commit still fail,** if a synchronous materialized view divides by zero or overflows. Asynchronous views only stop themselves | One app's view could block synchronization on a device. This never counts as "does not apply" (phase B). fdb should change this before the store runs views of apps |
-| **The longest index key depends on the page size:** 8,160 bytes at 32 KiB. Devices can have different additional indexes | A long text could be accepted here and refused there. Every text column gets a maximum length (phase A) |
+| **A change can succeed and the commit still fail,** if a synchronous materialized view divides by zero or overflows. Asynchronous views only stop themselves | One app's view could block synchronization on a device. This never counts as "does not apply" (phase B). fdb now [documents this](../../fdb/docs/OPERATIONS.md#run-the-sql-of-several-apps) and advises to drop the view. It should change this before the store runs views of apps |
+| **The longest index key depends on the page size:** 2,016 bytes at 8 KiB, 4,064 at 16 KiB, 8,160 at 32 KiB. Devices can have different additional indexes | A long text could be accepted here and refused there. Every text column gets a maximum length (phase A) |
 | fdb accepts a value of 40 MB | We need a limit of our own (phase A) |
 | After each of 8 kinds of refused changes, the transaction could continue. `NULL` in a `NOT NULL` column is refused even before the call | One bad change cannot end the transaction. We still check everything ourselves before that |
 | `index_get` also returns rows that are no longer visible | Always read the row and compare the key (phase B) |
 | 40,000 transactions on the same five rows did not get slower | No cleaning up needed during a run |
-| A copy of the files of an open database contains what was committed, and not the rest | Crashes can be simulated by copying, as fdb's own tests do |
+| A copy of the files of an open database contains what was committed, and not the rest. **The order matters,** because threads of fdb write during the copy. With an asynchronous view and a durable slot, 1 of 200 copies failed in any order, and none in the order of fdb's tests | Crashes can be simulated by copying, but only in that order (phase E) |
 
 **Writing each step or only the difference?** Undoing own changes, applying new ones and repeating the own ones can be written to fdb step by step, or worked out in memory first. Median of 12 rounds, table with 20,000 rows and one live view:
 
@@ -60,6 +62,8 @@ I tested the rules in a small model, and fdb with a separate test program. The c
 | None | 1,000 | 121 ms | 126 ms |
 
 In both cases, the view reported exactly the rows that had really changed. Reading the outbox is not included.
+
+These times are from `3f05cbb`. The new test program ran four times on each commit, on an idle computer. The medians of both commits differ by at most 7 %, and writing only the difference was faster in every row, also in the last one: 0.5 instead of 2.9 ms in the first, 142 instead of 153 ms in the last.
 
 **Decision: only the difference.** It is faster where it matters, and simpler: our code alone decides whether a change applies, and fdb only stores the result. So neither local indexes nor the errors of an fdb version can lead to different decisions.
 
@@ -84,6 +88,7 @@ frt/
     frt-sim/                 the test program
       src/reference.rs       the simple version to compare with
       src/world.rs           devices, messages, crashes
+      src/crash_copy.rs      copies the files of an open database, taken from fdb's tests
       src/script.rs          random scripts from a seed, shortening them
       src/main.rs
 ```
@@ -103,7 +108,7 @@ trait Tx {
 }
 ```
 
-**fdb is pinned** with `git` and `rev`, not used as a path, because its working copy changes every day. `3f05cbb` is already on `origin/main`. A newer commit is taken deliberately at the start of a phase, and all tests run again.
+**fdb is pinned** with `git` and `rev`, not used as a path, because its working copy changes every day. `7017bb2` is already on `origin/main`. A newer commit is taken deliberately at the start of a phase, and all tests run again.
 
 ## 4. A — Changes, and the rules in memory
 
@@ -124,7 +129,7 @@ No database yet.
    ```
 
 3. Write the encoding by hand, following the [IPC document](../specs/frt_ipc.md#31-the-language): fixed sizes, little-endian, lengths first. **Each change has exactly one encoding,** because hashes are compared. The decoder refuses unknown tables, columns and types, columns twice or in the wrong order, and bytes left over.
-4. Set limits, the same for all devices: 10,000 rows and 4 MB per change, and a maximum length for every text column. Columns that can be in an index, including the indexes that apps add on a single device, together stay below 4,064 bytes as fdb encodes them. That is the limit at its smallest page size of 16 KiB.
+4. Set limits, the same for all devices: 10,000 rows and 4 MB per change, and a maximum length for every text column. Columns that can be in an index, including the indexes that apps add on a single device, together take at most 4,064 bytes as fdb encodes them, including 8 bytes for the row ID. That is the limit at a page size of 16 KiB. fdb also allows 8 KiB, where it is only 2,016 bytes, so the store does not open such a database.
 5. Write `rows.rs`: rows that were read or changed, on top of a `Tx`. At the end, it gives the difference between start and end for each row. Rows that are the same again are not in it.
 6. Write `apply_change`. It works on a layer of its own that is merged only if everything succeeds. A change does not apply if:
    - `expect` does not match. Compare as fdb does: `NULL` equals `NULL`, `-0.0` differs from `0.0`.
@@ -148,13 +153,13 @@ No database yet.
    ```
 
    `next_number` is stored. It must never be derived from the outbox, which is empty once everything is confirmed. The columns `term`, `epoch` and `key` of the spec follow with the steps that need them.
-2. Write `tx_fdb.rs`. `write` makes one `apply_zset` call with one delta per table, and writes its own tables in the same transaction.
+2. Write `tx_fdb.rs`. `write` makes one `apply_zset` call with one delta per table, and writes its own tables in the same transaction. It uses `OwnedTransaction::apply_zset`, which has no user, so fdb checks no rights. They belong to the apps of one device and must not decide whether an entry applies.
 3. Write `errors.rs`: one function without a wildcard, so that a new error in a later version of fdb stops the build until somebody decides.
 
    | Class | Examples | Consequence |
    | --- | --- | --- |
-   | **Problem of this device** | Disk, memory, a view that fails, a conflict with another transaction | End the transaction, record nothing, try again later |
-   | **Mistake in our code** | `IngestConflict`, `IngestRejected`, `IndexKeyTooLarge`, since we have checked all of this before | Stop the space and report it |
+   | **Problem of this device** | Disk, memory, a view that fails, a conflict with another transaction. `IngestTargetInvalid` and `StatementInvalidated`, if an index or a view was created or dropped meanwhile | End the transaction, record nothing, try again later |
+   | **Mistake in our code** | `IngestConflict`, `IngestRejected`, `IndexKeyTooLarge`, since we have checked all of this before. `AccessDenied`, `RightsChanged` and `Withheld`, since the store works without a user | Stop the space and report it |
 
    **There is no third class** "the change does not apply". If a full disk or a view of one app were recorded like that, this device would differ from all others from then on.
 
@@ -219,7 +224,7 @@ A stopped space keeps its data and can still be read. Repairing it is part of Y4
 
 1. **World.** Everything runs in one thread and depends only on the seed, without a clock and without the random order of hash maps. A step is one of: change something, meet, deliver any waiting message, lose it, deliver it twice, separate or reconnect a device, crash and reopen.
 2. **Changes that collide.** Few rows and few values: one to four steps per change, titles that move between tasks, deleting and inserting the same key, counters, outdated `expect` values.
-3. **Crashes.** Copy the files at that moment and continue with the copy. This covers a killed process. What a power failure does to the disk is tested by fdb itself, and its worst result for us is an old copy.
+3. **Crashes.** Copy the files at that moment and continue with the copy. Take `tests/support/crash_copy.rs` from fdb for this: it copies each `manifest.current` before the files next to it, `wal.log` last, and skips files that disappear meanwhile. Otherwise, a run could fail by chance, and the same seed would not fail again. There must be no checkpoint during the copy, and fdb never starts one by itself. This covers a killed process. What a power failure does to the disk is tested by fdb itself, and its worst result for us is an old copy.
 4. **Old copies.** In separate runs, a device or the home continues with files from an earlier step. The run passes if it ends equal or stops with one of the errors of phase D. **It must never be different without an error.**
 5. **At the end,** everybody is connected and nothing is lost any more. Then all logs and rows are equal and match the reference, every outbox is empty, every change that was reported as saved is in the log exactly once and in the order of its device, and all devices agree on each result.
 6. **Count what happened.** 10,000 runs must contain at least 1,000 each of: conflicts, blocked changes that applied in the end, unique values that moved, lost and repeated messages, and crashes at every point. Otherwise the test fails, because it did not test what it claims.
@@ -280,7 +285,7 @@ Each phase leaves all of this passing and can be one commit. Every random test p
 | --- | --- | --- |
 | Two devices decide differently about the same entry | E, `RowsDiffer` | The decision depends only on the change and on confirmed rows of its space. Look for anything local in `apply.rs`. |
 | Our check of unique values differs from fdb's | B, as a mistake in our code | Compare with fdb for all column types, `NULL`, `-0.0` and texts with zero bytes. |
-| The view of an app blocks synchronization | B | Recorded as a problem of the device. fdb needs a change: a view that fails stops itself, not the commit. |
+| The view of an app blocks synchronization | B | Recorded as a problem of the device. fdb still needs [a change](../specs/frt_design_v1.md#123-other-changes-needed): a view that fails stops itself, not the commit. |
 | The reference has the same mistake as the code | F | It shares no code with it, and the planted mistakes show whether it notices anything. |
 | The random runs miss the hard cases | E, step 6 | Counters with a minimum for each case. |
 | fdb changes while this is being built | Every phase | Pinned commit, updated deliberately. |

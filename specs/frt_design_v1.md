@@ -1,10 +1,10 @@
 # FRT: application runtime design, V1
 
-**Status:** draft for discussion, tenth revision, 2026-12-23. Nothing is implemented.
+**Status:** draft for discussion, eleventh revision, 2026-12-23. Nothing is implemented.
 **Details:** one document per component, listed in [1.4](#14-documents). This one explains the whole and the reasons. The others say how each part works.
 **Based on:** your answers in [1.1](#11-what-is-decided), the specifications in `../fdb/specs`, and measurements made for this document at fdb commit `1be4416` ([appendix A](#appendix-a-measurements-and-tests)).
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
-**Assumes:** fdb's [users and permissions](../../fdb/specs/users_permissions.md) as specified ([12.2](#122-what-the-design-needs-from-users-and-permissions)). Their implementation has begun.
+**Also builds on:** fdb's [users and permissions](../../fdb/specs/users_permissions.md), which are complete at commit `7017bb2` ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
 **Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
 ## 1. Summary
@@ -233,11 +233,11 @@ Nobody edits the last three directly, so they cannot contradict the data.
 
 **Separation inside a database** is the task of fdb's users and permissions. Views alone are not enough for it. When I tested a view that filters rows, at a commit without permissions:
 
-- Its rows did not leak in any of eleven attempts to provoke an error that depends on a hidden row. Later tests did find two ways, one for views that use a second table and one for queries with more than 16 conditions ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
+- Its rows did not leak in any of eleven attempts to provoke an error that depends on a hidden row. Later tests did find two ways, one for views that use a second table and one for queries with more than 16 conditions. Both are closed for apps ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
 - But `EXPLAIN ANALYZE` reported `rows_scanned=1` when a hidden row matched a guess and `0` when not. A duplicate key error reveals hidden rows too, and `SHOW TABLES` lists everything.
 - One query kept 7.7 of 8 cores busy until I killed it.
 
-Rights do not stop the last one, so limits on time and memory are still needed. Data that must stay secret from an app belongs in **another database**, run by another process. Passwords and tasks should never share one.
+Rights solve the second point, except that a key can still turn out to be taken. They do not stop the last one, so limits on time and memory are still needed. Data that must stay secret from an app belongs in **another database**, run by another process. Passwords and tasks should never share one.
 
 ### 4.2 Apps, people and their rights
 
@@ -276,13 +276,16 @@ GRANT SELECT (space, id, title, done, due), UPDATE (done) ON tasks TO reports
     WHERE space = 'Project X' AND NOT archived;
 GRANT SELECT (space, id, name) ON lists TO reports
     WHERE space = 'Project X';
+GRANT CREATE VIEW ON DATABASE TO reports;     -- every app with live queries needs this
 ```
 
-When the app is removed, `DROP USER` deletes its rights and views. Its tables stay.
+The last line is there because a live query is a view, and a view shows what its creator may read. So the store creates it as the app ([store](frt_store.md#42-one-view-for-many-parameters)). The app itself never sends `CREATE VIEW`.
+
+When the app is removed, `DROP USER` deletes its rights and views. Its tables stay. If another app has a view on one of its views, fdb refuses, so the store removes that one first.
 
 **Queries are registered.** An app's package contains its queries. The store prepares each one at installation in a session of that app, and fdb refuses it if a table or column is not allowed. At run time the app sends only a query number and typed parameters. This is no longer needed to protect the data, but it still has three advantages: a hostile app cannot attack fdb's parser and optimizer, the cost of each query is known, and apps can share views.
 
-**Own queries** are a separate right, off by default. With it, an app can send any single `SELECT`. fdb checks it like every other query, and the limits of the session apply. `EXPLAIN`, `SHOW`, `SET` and DDL are never available to apps.
+**Own queries** are a separate right, off by default. With it, an app can send any single `SELECT`. fdb checks it like every other query, and the limits of the session apply. `EXPLAIN`, `SHOW`, `SET` and DDL are never available to apps. **The store makes sure of that,** because fdb accepts more from an app: also `SHOW TABLES`, `COMMIT`, `CREATE VIEW` and writes within its rights. Writes sent this way would avoid the role check and the outbox.
 
 **Indexes come from the apps that need them.** Next to its queries, a package lists the indexes they need, such as `tasks(due)`. There are two kinds:
 
@@ -306,7 +309,8 @@ Apps that need the same index share it. An app can only ask for columns it may r
 
 **What rights do not cover**
 
-- **Hints.** An app could still learn something from response times, or from inserting a key that a hidden row already has. For real secrets, use a separate or [derived database](#44-derived-databases).
+- **Hints.** An app could still learn something from response times, or from inserting a key that a hidden row already has. It can only try keys that it may insert, and all keys begin with `space`. For real secrets, use a separate or [derived database](#44-derived-databases).
+- **Writing can show more.** If an app may read a view and also change a column that the view filters by, it can bring rows into the view and read them there. Each right alone is respected. fdb advises not to grant this if the view is meant to hide those rows.
 - **Mistakes in fdb.** Its checks now stand alone between an app and the rest of the database. Attempts to get around them belong in fdb's own tests.
 - **Other devices.** The rights of an app apply on this device only. What a teammate may change is checked by every device itself ([11.1](#111-one-database-seen-in-parts)).
 
@@ -317,7 +321,7 @@ Any number of apps can use the same database, each with its own rights and its o
 - **Data belongs to the database, not to an app.** Removing the app that created a table does not remove the data.
 - **The user grants access**, for one app and one database at a time, for all spaces or chosen ones. An app can also pass on a narrower copy of its own capability, if its grant allows that ([5.4](#54-messages-between-apps)).
 - **Schemas become a contract.** Other apps depend on the tables they read. A new schema version can break them, so the runtime checks this before a space [switches](frt_store.md#71-one-schema-version-per-space). An app can also publish a view under a name. Others need only the right to the view, not to the tables behind it, so these can change.
-- **Own tables.** An app can add tables if it has that right. Otherwise it keeps its own data in a database of its own. Only its creator, the app that defined it, can change its schema.
+- **Own tables.** An app can add tables if it has that right. Otherwise it keeps its own data in a database of its own. Only its creator, the app that defined it, can change its schema. If that app is removed, the table belongs to the store.
 - **Everybody sees changes.** A change by one app reaches the others through their live queries. No messages between the apps are needed.
 - **Limits per app.** fdb can already limit threads and memory per session and cancel a running query. The time limit is part of the store.
 
@@ -333,10 +337,10 @@ It is filled with the rights of the app it was made for, so it cannot contain mo
 
 It uses one or more [subscriptions](../../fdb/specs/zset_ingestion.md) to the other databases. fdb brings the first load, following the source commit by commit, restart after a crash and write protection of the copied tables. The runtime adds a `ReplicationSource` that sends fdb's frames through a channel. The rules that follow from the specification:
 
-- **Tables or views.** Copies with all columns use the scope `Tables`, with an optional row condition. Leaving out columns, or copying a join, needs a materialized view in the source and the scope `View`.
+- **Tables or views.** Copies with all columns use the scope `Tables`, with an optional row condition. Leaving out columns, or copying a join, needs a materialized view in the source and the scope `View`. If the app may read only some columns of a table, fdb refuses the scope `Tables`.
 - **Consistency.** All tables of one subscription show the same source commit. Each view needs its own subscription, and so does each source database. They can be some commits apart. A report that needs an exact match should use the scope `Tables` or one joined view.
 - **Own indexes and views.** The copy starts with primary keys only. The app adds the ordinary indexes and views that its reports need, also later and without slowing down the original. Unique indexes are not possible while the subscription runs.
-- **Revoking** is `drop_subscription` with `OnDrop::Drop`, which removes the copied tables.
+- **Revoking.** Once the right to a copied table changes, also to a larger one, fdb ends the subscription with `RightsChanged`. The copy stays as it is. The store removes it with `drop_subscription` and `OnDrop::Drop`, and creates it again if the app may still have one.
 - **Unused copies are deleted**, because the source has to keep its history for each subscriber up to a limit. A derived database can always be built again.
 - **No disk sync per commit.** For the same reason it can run with `sync_on_commit = false`. fdb still syncs before it acknowledges, so nothing is lost for good.
 
@@ -492,7 +496,7 @@ struct LiveTable<R: Row> {
 Two consequences for schemas:
 
 - **Every subscription needs a key.** fdb's view changes contain no row ID. An update arrives as `-1 old row, +1 new row`, and only a key shows that they belong together. Without a key the UI would destroy and recreate the widget, losing focus and cursor. Registering a query without a unique key should be an error.
-- **IDs must be unique across devices without coordination.** A 16-byte UUID is the obvious choice, but fdb stores only strings up to 12 bytes inline and has no 128-bit type. I would add one. Until then use two `UINT64` columns: a random device number and a counter.
+- **IDs must be unique across devices without coordination.** Use two `UINT64` columns: a random device number and a counter. A `BLOB` of 16 bytes is [almost as fast](../../fdb/specs/frt_improvements.md#5-checked-no-change-needed). fdb needs no new type for this.
 
 ## 8. How application code is organized
 
@@ -618,7 +622,7 @@ In both places, from the first version on:
 - **In the store:** fdb views accept no parameters (`$1`), and one view per list or per user would make every commit slower. So create one view per query shape, and let the store filter its delta for each subscriber. This part is new code. A view contains only what its creator may read, so apps share one only if they have the same rights.
 - **In the app:** a bundle from the store already is a Z-set, so it can go straight into the app's circuit ([app library](frt_app.md#45-views-in-the-app)). The app can compute only with rows it was given, so this needs no new rights. Typing in a search field no longer creates views in the database.
 
-**What it takes in fdb.** DBSP, SQL and execution must become libraries that work without storage. Today, 10 of 21 files in `src/dbsp`, 18 of 90 in `src/exec` and 11 of 40 in `src/sql` name one of the storage, transaction, index or CDC modules directly (tests not counted, commit `58c3c8e`). So the split is possible, but it is real work and comes before everything that uses it. I have not tried it, and do not know yet how much memory a circuit needs in an app.
+**What it takes in fdb.** DBSP, SQL and execution must become libraries that work without storage. Today, 10 of 21 files in `src/dbsp`, 18 of 90 in `src/exec` and 11 of 42 in `src/sql` name one of the storage, transaction, index or CDC modules directly (tests not counted, commit `7017bb2`). Another 8 files in `src/sql` name the new module for rights, which uses these modules itself. So the split is possible, but it is real work and comes before everything that uses it. I have not tried it, and do not know yet how much memory a circuit needs in an app.
 
 ## 10. Writes from the UI
 
@@ -876,7 +880,7 @@ All of this is implemented, and the tests for the component documents used it.
 
 ### 12.2 What the design needs from users and permissions
 
-A user in fdb is an app ([4.2](#42-apps-people-and-their-rights)). The [specification](../../fdb/specs/users_permissions.md) covers all of these points, and its appendix says where. The last column is the step in the [order of work](#13-order-of-work) that needs it first.
+A user in fdb is an app ([4.2](#42-apps-people-and-their-rights)). All of these points are implemented. The appendix of the [specification](../../fdb/specs/users_permissions.md) says where each one is described. The last column is the step in the [order of work](#13-order-of-work) that needs it first.
 
 | # | Requirement | Why | Step |
 | --- | --- | --- | --- |
@@ -894,18 +898,27 @@ A user in fdb is an app ([4.2](#42-apps-people-and-their-rights)). The [specific
 
 fdb needs **nothing for people**: no memberships, no roles and no conditions that look into `members`.
 
-**State of the work:** the first of eight phases is in fdb since commit `58c3c8e`. It fixes the order in which conditions run. Before, a query with more than 16 conditions could evaluate its own before those of a view, and `WHERE 1 / (amount - 777) ...` then failed only if a hidden row contained 777. For views that use a second table, the protection is built but still switched off until the third phase. The [bug report](../../fdb/review/b01b069/FILTER_ORDER_BUG.md) describes both causes. FRT needs phases 1 to 5 of the [plan](../../fdb/plans/user_permissions_plan.md).
+**State of the work:** all eight phases are in fdb at commit `7017bb2`. The main test there compares two databases that differ only in what an app must not see. A million random statements gave the same result or the same error in both. That includes the two old ways to learn about hidden rows, described in the [bug report](../../fdb/review/b01b069/FILTER_ORDER_BUG.md). I tried the grant of [4.2](#42-apps-people-and-their-rights) and what depends on it ([store](frt_store.md#appendix-a-measurements-and-tests)).
+
+**What the store has to do itself,** because fdb leaves it to the program that opened the database:
+
+| Task | Why |
+| --- | --- |
+| Pass on only the kinds of statements that the runtime allows | An app could otherwise end the transaction of the store with `COMMIT` |
+| Decide which app gets the changes of a view | fdb gives them only to the store. It does not notice when an app that shares a view of another one loses its rights ([sharing](frt_store.md#42-one-view-for-many-parameters)) |
+| Prepare all queries again after a change of rights | It ends the prepared statements of **all** apps |
+| Create its own tables first | All tables and views share one namespace |
+| Keep the original error to itself | It can name hidden things. fdb gives it separately, for the log |
 
 ### 12.3 Other changes needed
 
 | Change | For | When |
 | --- | --- | --- |
 | Limit for the size of a database. I found none in the documentation | Hostile apps filling the disk. Until then the [store](frt_store.md#8-limits-per-app) counts what each app adds | Soon |
-| A synchronous view that fails, for example by dividing by zero, stops itself and not the commit. Asynchronous views already do that | One app's view can otherwise block all writes and the synchronization of its database. I tested this at `3f05cbb` | Before the store runs views of apps |
+| A synchronous view that fails, for example by dividing by zero, stops itself and not the commit. Asynchronous views already do that | One app's view can otherwise block all writes to the rows it reads, and the synchronization of its database. Still so at `7017bb2`. fdb [documents it](../../fdb/docs/OPERATIONS.md#run-the-sql-of-several-apps) and advises to drop the view | Before the store runs views of apps |
 | Hint sweeper sleeps when idle | Energy. Until then it can be disabled | Soon |
-| 128-bit ID type | IDs across devices | Before synchronization |
 | Cheaper `LIMIT` views when the result does not change | Commit latency | When it hurts |
-| Split into crates, so that SQL, execution and DBSP work without storage | DBSP in the app ([9.4](#94-where-dbsp-runs)) | In step 1, after the phases for permissions, because both change the same files |
+| Split into crates, so that SQL, execution and DBSP work without storage | DBSP in the app ([9.4](#94-where-dbsp-runs)) | In step 1. It can start now: the work on permissions changed the same files and is finished |
 | Write results directly into a region | Removes the last copy | Later, if a profile shows the need |
 
 No longer needed: `PREPARE`, a durability option per transaction and CPU limits per session. The design solves these outside fdb.
@@ -969,7 +982,7 @@ The table in [9.3](#93-drawing-and-widgets) shows the p50 of a single run with 4
 
 **Filtering view.** Used the release `fdb-sql` from your working tree. Eleven queries would have failed on a value in the hidden row if fdb had evaluated it, and none failed. `EXPLAIN ANALYZE` showed whether a hidden row matched. The runaway query was a cross join of three tables with 20,000 rows, stopped after 8 seconds.
 
-The component documents have further measurements, made with fdb `0f5f564`: [writing](frt_store.md#appendix-a-measurements-and-tests), [undoing and repeating](frt_sync.md#appendix-a-measurements-and-tests), [copies from a server](frt_server.md#appendix-a-tests), [shared memory](frt_ipc.md#appendix-a-measurements-and-tests), [indexes in the app](frt_app.md#appendix-a-measurements) and the [complete sandbox](frt_sandbox.md#appendix-a-tests).
+The component documents have further measurements, made with fdb `0f5f564`, except for the tests of rights in the store document (`7017bb2`): [writing](frt_store.md#appendix-a-measurements-and-tests), [undoing and repeating](frt_sync.md#appendix-a-measurements-and-tests), [copies from a server](frt_server.md#appendix-a-tests), [shared memory](frt_ipc.md#appendix-a-measurements-and-tests), [indexes in the app](frt_app.md#appendix-a-measurements) and the [complete sandbox](frt_sandbox.md#appendix-a-tests).
 
 **Not measured:** power use, frame times, network synchronization, many apps at once, and what checking rights in fdb costs. All times above are without it.
 

@@ -2,7 +2,7 @@
 
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md). This document replaces its former section on drawing and widgets.
-**Based on:** fdb at commit `dc7b1a1` and measurements on this machine ([appendix A](#appendix-a-measurements-and-tests)).
+**Based on:** fdb, read at commit `dc7b1a1` and compared with `7017bb2`, and measurements on this machine ([appendix A](#appendix-a-measurements-and-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
@@ -515,7 +515,7 @@ An earlier version of this document gave 196 MiB per process as a fixed cost. Th
 
 **Limits for GPU memory.** The kernel has the `dmem` controller, but `/sys/fs/cgroup/dmem.capacity` is empty, so no driver here takes part.
 
-**fdb.** Read in the code and documentation at `dc7b1a1`: view changes carry their commit number, and synchronous views are published in commit order. I did not test bundles over several views. The times for saving and messages come from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
+**fdb.** Read in the code and documentation at `dc7b1a1`: view changes carry their commit number, and synchronous views are published in commit order. The changes up to `7017bb2` leave this as it is. They only add that a view ends when its creator loses a right. I did not test bundles over several views. The times for saving and messages come from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
 
 **Not measured:** power use, the extra cost of sending WebGPU commands to another process, layout, applying bundles, the work of the desktop, AMD and Intel graphics, a sandboxed GPU process with a complete filter, and what a shader that never ends does to the desktop.
 

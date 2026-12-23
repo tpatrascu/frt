@@ -130,6 +130,7 @@ Region 1                                              Region 2
 - **Sealed before it is handed over:** the size is fixed, and nobody can create a new writable mapping (`F_SEAL_FUTURE_WRITE`). The app can therefore never write, and never crash because the memory became smaller.
 - **One region belongs to one app and one set of rights.** After a change of rights, new regions are used. Memory never moves from one app to another.
 - **A finished batch never changes.**
+- **It contains only the values of its rows.** Memory that fdb returns to the store can also hold rows that a filter has removed, or a value behind a `NULL`. An app would see it in the region. So the store copies each batch with `ExecBatch::detached` first, unless it builds it row by row. What fdb returns to a session with an app is already such a copy, but the store reads the changes of views itself.
 - **A snapshot larger than 1 MiB gets a region of its own,** so its memory can be returned completely.
 - **Each buffer in a batch starts at a multiple of 64 bytes,** as Arrow recommends.
 

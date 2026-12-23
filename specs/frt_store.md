@@ -2,8 +2,7 @@
 
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
-**Based on:** fdb at commit `0f5f564`, where Z-set ingestion is implemented, and tests against it ([appendix A](#appendix-a-measurements-and-tests)).
-**Assumes:** fdb's [users and permissions](../../fdb/specs/users_permissions.md) as specified. Their implementation has begun.
+**Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -42,14 +41,21 @@ flowchart TB
 | `sync_on_commit` | On, except for derived databases | "Saved" must mean saved |
 | `worker_threads` | 1 for apps, more for the store itself | One app must not occupy all cores |
 | `memory_limit_bytes` | 256 MiB | Below the limit of the process |
+| `in_memory_view_budget_bytes` | Open, measured in [S2](#12-order-of-work) | Live views have their own memory, on top of the line above. Each reserves its limit, 64 MiB unless the store sets `limit_bytes`. The default budget of 256 MiB is enough for only four such views |
 
-Tables whose names begin with `frt_` belong to the store. Apps have no rights to them, so to an app they do not exist.
+Tables whose names begin with `frt_` belong to the store. Apps have no rights to them, so to an app they do not exist. They are created together with the database, before any app gets rights, because all tables and views share one namespace.
 
 ## 3. Sessions and rights
 
 An app gets one session per database. The store sets the app as its user, and the app cannot change that.
 
-**From grant to rights.** The broker sends the approved grant. The store changes all rights of the app in one step (`change_rights`), so there is never a moment with half of them. It then creates missing indexes.
+**From grant to rights.** The broker sends the approved grant. The store changes all rights of the app in one step (`change_rights`), so there is never a moment with half of them. It then creates missing indexes. Every app with live queries also gets the right `CREATE VIEW` ([4.2](#42-one-view-for-many-parameters)).
+
+**A change of rights affects all apps.** Prepared statements then fail with `RightsChanged` and Z-set targets with `IngestTargetInvalid`, also those of apps whose rights stayed the same. The store prepares them again and repeats the call, so the app notices nothing.
+
+**fdb accepts more than an app may send.** Within its rights, an app could also run `COMMIT`, `SHOW TABLES`, `CREATE VIEW` or a write that nobody records. So the store looks at the kind of statement before fdb sees it: a single `SELECT` as a query, and `INSERT`, `UPDATE` or `DELETE` as a step of a change.
+
+**Errors.** What fdb returns to a session with an app names nothing hidden, and is sometimes only `Withheld`. The original (`last_original_error`) goes to the log of the store and never to the app.
 
 **Two checks for each change**
 
@@ -58,9 +64,11 @@ An app gets one session per database. The store sets the app as its user, and th
 | May this **app** do that? | fdb | Rights from the grant on this device |
 | May this **person** do that? | Store | Role in `members`, for each space that is touched |
 
-**When rights shrink,** fdb ends the live queries that depended on them with `RightsChanged`. The store tells the app `Revoked`, starts new regions, and offers what is still allowed.
+**When the right to read a table changes,** also to a larger one, fdb drops the materialized views that the app has created on it. Their readers fail with `RightsChanged`, and nothing more is delivered once the change has returned. The store starts new regions and creates what is still allowed again. If the app has lost something, it is told `Revoked`.
 
-The store itself works without a user, so it may do everything. Such code exists in only four places: the role check, the outbox, applying changes from other devices, and housekeeping. They belong in one module, so that they can be reviewed together.
+**This does not cover shared views.** fdb knows only the app that created a view. If another app uses it too and loses its rights, fdb goes on delivering changes. The store therefore ends the live queries of **every** app whose rights change itself, before it changes them in fdb.
+
+The store itself works without a user, so it may do everything. Such code exists in only five places: the role check, the outbox, applying changes from other devices, delivering live queries, and housekeeping. They belong in one module, so that they can be reviewed together.
 
 ## 4. Registered queries
 
@@ -68,7 +76,7 @@ The store itself works without a user, so it may do everything. Such code exists
 
 The store prepares each query of a package once, in a session of that app:
 
-1. **fdb checks the rights.** A forbidden column ends the installation.
+1. **fdb checks the rights.** A forbidden table or column looks as if it did not exist, and ends the installation.
 2. **Take out the parameters** ([4.2](#42-one-view-for-many-parameters)).
 3. **Find the key.** Each live query needs columns that identify a row: the primary key of its table, or the grouping columns. Without them it is refused.
 4. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape, such as `ROW_NUMBER()` over a whole table, gives a warning to the developer.
@@ -93,7 +101,9 @@ SELECT space, list, id, title FROM tasks WHERE NOT done
 | In a total: `SELECT COUNT(*) ... WHERE list = $1` | Groups the view by that column. The subscriber gets its group |
 | Anywhere else, for example within a join condition | Refused for live queries. Allowed as a one-off query |
 
-**Sharing.** Two live queries use the same view if the rest of their text and the rights of their apps are equal. Views live in memory (`IN MEMORY REFRESH SYNC`), are created at first use and removed some minutes after the last.
+**Whose view is it?** The store creates the view in a session of the app that needs it first. fdb then builds the rights of this app into it, so it cannot contain more than the app may read. It lives in memory (`IN MEMORY REFRESH SYNC`) and is removed some minutes after the last use.
+
+**Sharing.** Two live queries use the same view if the rest of their text and the rights of their apps are equal. fdb does not check that: only the store can read the changes of a view, and it decides which app gets them. If the app that created the view is removed or its rights change, the view is gone. The store creates it again as one of the other apps, which get a `Reset`.
 
 **A possible later saving:** a view that only filters one table keeps a second copy of these rows in memory. Such queries could read the change log of the table instead. The store would then have to apply the rights itself, so I would do it only if memory becomes a problem.
 
@@ -152,13 +162,15 @@ begin
 commit                                                     one disk sync
 ```
 
+fdb applies the rights per call and not per transaction. So the store switches between the app and itself with `set_user` while the transaction is open. In step 5, it reads the complete rows itself, because the app may not see all columns.
+
 | Measured, 20,000 tasks, one view | Median | p99 |
 | --- | --- | --- |
 | All five steps, with disk sync, until the view change is read | 1.3 ms | 2.5 ms |
 | Only an update, the same way | 1.1 ms | 2.0 ms |
 | All five steps, without disk sync | 0.06 ms | 0.18 ms |
 
-The safety steps cost about 0.04 ms. The rest is the disk.
+The safety steps cost about 0.04 ms. The rest is the disk. These tests ran without rights. According to fdb's own measurements, checking them adds 2 to 10 µs per written row.
 
 **One writer thread** handles changes of apps, changes from other devices and housekeeping, one after the other. This avoids conflicts between them and makes the order clear. About 750 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put many rows into one batch.
 
@@ -250,6 +262,7 @@ None of section 7 is tested yet.
 | Threads per query | 1 | `worker_threads` |
 | Queries at the same time | 4 | Further ones wait |
 | Live queries | 100 | Store |
+| Memory of live views | Open, measured in S2 | Store, with `limit_bytes` for each view. All apps share one budget, and fdb does not divide it |
 | Rows per change batch | 10,000, more for importers | Store |
 | Changes per second | 50 on average, short bursts allowed | Store |
 | Indexes | 3 | Grant |
@@ -310,7 +323,9 @@ None of this is tested yet, in particular the speed of importing and reading.
 They follow the [runtime design](frt_design_v1.md#44-derived-databases). The store of the copy uses fdb's `Subscription`. The store of the original provides the other end:
 
 - A `ReplicationSource` turns fdb's calls into messages on a channel and carries the frames in shared memory.
-- `restrict_scope` adds the rights of the app to the subscription, and `check` ends it when they change.
+- `restrict_scope` adds the rights of the app to the subscription. After the slot is created, and again after each restart, `slot_rights` compares it with the rights of that moment.
+- `SlotRights::check` is called **for every event, after reading it and before sending it.** It fails with `RightsChanged` once the rights have changed, also to larger ones. The store then removes the copy and creates it again if that is still allowed.
+- Every batch is copied with `ExecBatch::detached` before it is written to shared memory ([why](frt_ipc.md#61-layout)). `DatabaseSource::with_user` does all of this already, but only within one process. It is the model for our own source.
 - When a derived database is deleted, **its slot in the original must be removed too**. My test showed that `drop_subscription` leaves it behind if the source is no longer attached, and reports that. A forgotten slot keeps old changes on the disk.
 
 ## 11. Lifetime
@@ -321,7 +336,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **Crash.** Everything committed is there again. Live queries start with `Reset` and a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 
-**Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait.
+**Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. **This needs [FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps) in fdb.** At `7017bb2`, `VACUUM`, a checkpoint and creating an index cannot be split yet, and each blocked writes for 0.24 to 0.33 s at 300,000 rows.
 
 **Backup.** fdb has no backup while a database is in use. For private data on one device, the store can keep a copy on another disk as a subscription. Shared spaces already have a copy on each member's device.
 
@@ -345,7 +360,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 Made on 2026-12-23 on an i7-1165G7 with a local ext4 disk, kernel 7.0. Clean copy of fdb `0f5f564`, release build with LTO off, fdb inside the test process, hint sweeper off.
 
-**Writing.** 20,000 tasks with seven columns and a primary key of two, one filter view, 1,500 changes per case, single run. The change is `apply_zset` with the old and new row. fdb checked no rights, because these do not exist yet:
+**Writing.** 20,000 tasks with seven columns and a primary key of two, one filter view, 1,500 changes per case, single run. The change is `apply_zset` with the old and new row. fdb checked no rights, because they did not exist at that commit:
 
 | Disk sync | Case | p50 | p99 | Longest |
 | --- | --- | --- | --- | --- |
@@ -362,4 +377,29 @@ The [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests) has slo
 
 **`UNION ALL`** of two tables can be a synchronous materialized view. The [server](frt_server.md#5-reading) with the whole database needs this.
 
-**Not tested:** splitting queries, live groups, large objects, switching schemas, and what checking rights costs.
+**Rights of apps,** at `7017bb2`, debug build. I used the grant from the [runtime design](frt_design_v1.md#42-apps-people-and-their-rights):
+
+| Tried | Result |
+| --- | --- |
+| Reading as the app | One of three rows. A hidden column is unknown, a hidden table is not found |
+| Creating a live view as the app | Refused without the right `CREATE VIEW`. With it, the view contains only the rows of the app |
+| Change of the app and outbox entry of the store in one transaction | Worked. A refused change before it did no harm, and the hidden column kept its value |
+| Taking the rights from a second app that uses the same view | The view goes on delivering changes |
+| The same, for the prepared statements and targets of the first app | Both became invalid |
+| Giving the creator of the view one more column | The view is gone, its reader fails with `RightsChanged` |
+| Statements of the app | `COMMIT` ended the transaction of the store. `SHOW TABLES` and `CREATE VIEW` worked. `EXPLAIN` and `SET` were refused |
+| View of the app that divides by zero for a new row | The commit of the store failed. For a row that the app may not read, it worked |
+| Removing an app while another one has a view on its view | Refused. It worked after removing that view |
+| Derived database | Refused for a right to some columns. With a right to whole rows, the copy had only the permitted ones. After a change of rights, it ended with `RightsChanged` and kept its rows |
+
+**What rights cost,** measured by [fdb](../../fdb/plans/user_permissions_results.md#24-u8--measurements), median, no disk sync:
+
+| | Without a user | User | User with a condition |
+| --- | --- | --- | --- |
+| Reading by primary key, prepared | 7.1 µs | 7.2 µs | 10.4 µs |
+| Z-set that updates one row | 19.1 µs | 26.2 µs | 29.6 µs |
+| The same with a filter view of the user in memory | 53.3 µs | 59.3 µs | 63.9 µs |
+
+A change of rights took about 1 to 2 ms.
+
+**Not tested:** splitting queries, live groups, large objects and switching schemas.

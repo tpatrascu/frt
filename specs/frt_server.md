@@ -119,7 +119,7 @@ sequenceDiagram
     L-->>A: Committed, together with the rows
 ```
 
-- **Two checks in two places.** Only the device knows the rights of the app, and only the server decides about the role of the person.
+- **Two checks in two places.** Only the device knows the rights of the app, and only the server decides about the role of the person. fdb's `check_zset` is made for the first one: it changes nothing, and it accepts tables that only the subscription may change.
 - **The answer waits for the rows.** The app gets `Committed` only when its copy contains the change. So it never sees "saved" next to an old value.
 - **A lost connection** leaves open whether a change was saved. The device sends it again with the same number. The server remembers the numbers and answers as the first time.
 - **Offline,** `Submit` returns `Offline` at once. Drafts continue to work.
