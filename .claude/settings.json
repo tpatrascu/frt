@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./proompts/**)",
+      "Edit(./proompts/**)",
+      "Grep(./proompts/**)",
+      "Bash(*proompts*)"
+    ]
+  }
+}

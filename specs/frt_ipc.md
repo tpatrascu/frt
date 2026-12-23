@@ -1,0 +1,237 @@
+# FRT: IPC and shared memory, V1
+
+**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Belongs to:** the [runtime design](frt_design_v1.md), sections 5 and 6.
+**Based on:** tests on this machine ([appendix A](#appendix-a-measurements-and-tests)).
+**Waiting on you:** [section 10](#10-questions-for-you).
+
+## 1. Summary
+
+Processes exchange two things in two different ways:
+
+- **Messages** are short, typed and copied. They go through a **channel**, a Unix socket that the broker creates ([section 2](#2-channels)). The code for them is generated from a definition ([section 3](#3-interface-definitions)).
+- **Data** is large and not copied. It is in **shared memory** that the receiver can only read ([section 6](#6-regions-from-the-store-to-the-app)). Messages say where.
+
+Two rules shape everything else: a service never waits for an app, and a service never trusts a byte that an app can still change.
+
+While writing this, I found a gap in the runtime design: an app reported only the *oldest version* it still uses, so one old block would have kept everything newer in memory. Apps now report each block they no longer need ([6.2](#62-giving-memory-back)). I have corrected the design.
+
+## 2. Channels
+
+A channel is a pair of connected sockets of the type `SOCK_SEQPACKET`. It keeps message boundaries and order, and both sides notice when the other one disappears.
+
+- **One channel is one object with one interface.** Holding the endpoint is the permission. There are no object numbers inside a channel that an app could guess.
+- **The broker creates all channels** and gives each side its end. Services can create further ones for their apps.
+- **Services can send handles, apps cannot.** The [sandbox](frt_sandbox.md#5-system-calls-for-apps) refuses the call that would do it.
+
+```text
+Header (16 bytes)
+  version  u8        kind    u8     Call | Reply | Event | Cancel | Credit
+  method   u16       call    u32    connects a reply with its call
+  handles  u8        flags   u8     reserved u16
+  credit   u32                      see section 5
+```
+
+A message has at most **64 KiB**. Larger contents belong in shared memory.
+
+**Errors** are a fixed list: `Denied`, `NotFound`, `Invalid`, `Busy`, `Conflict`, `TooLarge`, `Timeout`, `Revoked`, `Closed`, `Internal`. They contain no free text about other apps or hidden data. A detailed reason goes to the log of the service.
+
+## 3. Interface definitions
+
+### 3.1 The language
+
+Interfaces are written in a small text format, which the examples in all documents already use:
+
+```text
+interface Database @3 {                              // 3 = newest version
+  Query(query_id: u32, params: [Value]) -> stream Batch
+  Submit(change: ChangeBatch) -> Committed(version: u64) | Conflict([Row]) | Rejected(Reason)
+  PutObject(buffer: BufferId) -> hash: bytes32       @since 2
+}
+```
+
+| Type | On the wire |
+| --- | --- |
+| `bool`, `u8` to `u64`, `i32`, `i64`, `f32`, `f64` | Fixed size, little-endian |
+| `text`, `bytes` | Length as `u32`, then content. Text is checked for UTF-8 |
+| `[T]` | Number as `u32`, then the elements |
+| `T?` | One byte, then the value |
+| Record | Length as `u32`, then the fields in order |
+| `A \| B` | Number of the case as `u16`, then a record |
+| `handle<kind>` | Position in the list of handles that came with the message |
+
+A generator writes the Rust code for both sides. The broker compares interfaces between two apps by the hash of their definition.
+
+### 3.2 Why not an existing format
+
+| Option | Verdict |
+| --- | --- |
+| Protocol Buffers, FlatBuffers, Cap'n Proto | Mature, but they know nothing about handles, streams or capabilities, except Cap'n Proto, whose references to objects are a second permission system. Their advantage, reading without copying, does not apply to messages we copy on purpose |
+| Rust types with `serde` and `postcard` | Little work. But the format gives no rules for old and new versions together, and other languages could not follow |
+| Mojo | Only inside Chromium ([5.3](frt_design_v1.md#53-the-transport)) |
+| **Own format** | Chosen. Decoder and generator are small, perhaps 1,500 lines, and can be tested completely |
+
+### 3.3 Versions
+
+Apps and runtime are updated at different times, so both sides must cope with older partners:
+
+1. Methods, fields and cases are only added, at the end. Numbers are never reused.
+2. A record carries its length. Older code skips fields it does not know, newer code fills missing ones with defaults.
+3. At the start, both sides exchange the highest version they know and use the lower one.
+4. An unknown method returns `NotFound`. An unknown event is ignored.
+
+## 4. Checking messages
+
+The receiver treats every message as hostile. The generated code does the following before any other code sees it:
+
+1. Copy the message out of the socket. From here on, nobody else can change it.
+2. Check version, kind, method and total length.
+3. Check every length against the bytes that are left. Never reserve memory for a number that the message only claims.
+4. Check text, cases and nesting. The depth is limited to 8.
+5. Compare the number and kind of handles with the definition, and close all others.
+
+The code of the service then checks the *meaning*: whether the query exists, or whether a row may be changed.
+
+**Handles from services** are also checked by apps, although less depends on it: kind, size, seals and read-only mode.
+
+If a message is malformed, the channel is closed at once. A correct app never sends one, because it uses the same generated code.
+
+## 5. Flow control
+
+**A service never waits for an app.** The app could be frozen, slow or hostile.
+
+| Direction | Rule |
+| --- | --- |
+| App calls a service | At most 32 open calls per channel. The next one gets `Busy` |
+| Service replies | The number of open calls limits what can pile up. Above 1 MiB of unread replies, the channel is closed |
+| Service sends events | Only events that need no queue. `Changed` is sent once and repeated only after the app has reacted |
+| Streams | The receiver grants **credit** in bytes. Without credit, the sender pauses the query |
+| App to app | Both are limited by the socket buffer of 256 KiB. A full buffer gives `Busy` to the sender |
+
+- **Every call has a time limit,** set by the service. `Cancel` ends a call early. The service still sends a last reply, so that both sides agree on which calls are open.
+- **A broken channel is final.** The app asks the broker for a new one. Calls without an answer have an unknown result, so changes carry a number and can be [repeated safely](frt_store.md#6-writing).
+
+**Threads.** A service has one thread that waits for all its channels with `epoll` and passes checked messages on. An app has one thread for its channels, which wakes the UI thread. With nothing to do, all of them sleep.
+
+## 6. Regions: from the store to the app
+
+### 6.1 Layout
+
+A **region** is a piece of memory (`memfd`) that the store can write and the app can only read, normally 4 MiB. The store fills it with **batches** from front to back:
+
+```text
+Region 1                                              Region 2
+[ batch 40 | batch 41 | batch 42 | free ......... ]   [ batch 43 (large snapshot) ]
+```
+
+- **Sealed before it is handed over:** the size is fixed, and nobody can create a new writable mapping (`F_SEAL_FUTURE_WRITE`). The app can therefore never write, and never crash because the memory became smaller.
+- **One region belongs to one app and one set of rights.** After a change of rights, new regions are used. Memory never moves from one app to another.
+- **A finished batch never changes.**
+- **A snapshot larger than 1 MiB gets a region of its own,** so its memory can be returned completely.
+- **Each buffer in a batch starts at a multiple of 64 bytes,** as Arrow recommends.
+
+### 6.2 Giving memory back
+
+Each batch has a number. With every `Take`, the app sends the numbers of the batches it no longer uses:
+
+```text
+Take(released: [BatchId]) -> Bundle
+```
+
+When all batches of a region are released, the store writes to it again from the front.
+
+**Why not just the oldest version?** A list of 10,000 rows may live for hours in the first snapshot, while thousands of small changes follow. If the app could only say "I still need version 100", all later changes would stay in memory too.
+
+**Small changes are copied by the app.** Copying 64 KiB takes about 6 µs. So the [app library](frt_app.md#4-livetable) copies batches below that size at once and releases them. Only large ones are read in place. This keeps long-lived rows from blocking nearly empty regions.
+
+A wrong report harms only the app itself: it would see its own data being overwritten.
+
+### 6.3 Cost of first use
+
+The kernel provides the pages of new memory only on first access. That is more expensive than copying:
+
+| 4 MiB | Time |
+| --- | --- |
+| Store writes, first time | 1.45 ms |
+| Store writes again into the same memory | 0.19 ms |
+| App reads, first time | 0.27 ms |
+| App reads again | 0.10 ms |
+| App maps all pages in advance (`MAP_POPULATE`) | 0.10 ms |
+
+So regions are **reused, not recreated**, and the app maps them with all pages at once. The store keeps one prepared region in reserve.
+
+### 6.4 Limits
+
+An app may keep 64 MiB of regions per database. This is a starting value. Above it, the store sends no more changes but `Reset` for the largest live query. The app drops its copy and gets a new snapshot. The store never waits for memory that an app does not return.
+
+## 7. Buffers: from the app to a service or another app
+
+Here the writer is the one who is not trusted, so the direction is reversed:
+
+```mermaid
+sequenceDiagram
+    participant A as App
+    participant S as Service
+    A->>S: NewBuffer(size)
+    S-->>A: BufferId and handle, writable
+    A->>A: Fill, then unmap
+    A->>S: Use(BufferId)
+    S->>S: Seal against all writes. Fails while anybody has it mapped for writing
+    S->>S: Check and use in place
+```
+
+After sealing, the kernel guarantees that nobody can change the content. This is the only situation in which a service reads data of an app without copying it first. I tested that the seal is refused as long as the app still has the buffer mapped, and accepted afterwards.
+
+- **Between two apps,** the broker is the service. It seals the buffer and gives the receiver a read-only handle.
+- **Pictures** for the UI service are the exception. They are never sealed, since the app draws into them again. The UI service does not look at their content, so nothing can go wrong there ([5.1](frt_ui.md#51-what-an-app-hands-over)).
+- **Commands for the GPU** are copied before they are checked ([6.3](frt_ui.md#63-the-gpu-process)).
+
+Buffers count toward the memory limit of the app.
+
+## 8. What it costs
+
+| | Time here |
+| --- | --- |
+| Round trip, processes in use | 8 µs |
+| Round trip after a pause, as in a UI | 25 to 35 µs, p99 below 0.2 ms |
+| Copying a result of 64 KiB into a region | 6 µs |
+| Copying a result of 1 MiB | About 0.1 ms, or 0.35 ms into new memory |
+
+A frame at 120 Hz lasts 8.3 ms. Messages are therefore not the bottleneck, and I would not make them faster at the cost of safety. In particular, no waiting in a loop on shared memory, which would save some microseconds and cost energy all the time.
+
+## 9. Testing
+
+- **Random input** for the decoder of every interface, continuously. It must never crash, reserve too much memory or accept something that the encoder would not write.
+- **Old with new:** each released version is tested against the current one, in both directions.
+- **A hostile partner** for every service: sends nonsense, sends too much, never reads, never returns memory, changes a buffer during the check, closes the channel at every possible point.
+- **Leaks:** after 100,000 connections, a service has as many open handles as before.
+
+**Done when** the four points above run automatically for all interfaces. This is part of step 1 of the [runtime design](frt_design_v1.md#13-order-of-work).
+
+## 10. Questions for you
+
+If you do not answer one, I continue with the assumption in the last column.
+
+| # | Question | What depends on it | Assumption |
+| --- | --- | --- | --- |
+| 1 | Is an **own format** for messages acceptable, or do you prefer an existing one? | [Section 3.2](#32-why-not-an-existing-format) | Own format |
+
+## Appendix A: measurements and tests
+
+Made on 2026-12-23 on an i7-1165G7, kernel 7.0. The computer is a virtual machine.
+
+**Shared memory.** Median of 41 rounds, each with a new region sealed like in section 6.1. Reading touches every 64th byte:
+
+| Size | First write | Second write | First read by a second mapping | Second read | Mapping with all pages |
+| --- | --- | --- | --- | --- | --- |
+| 1 MiB | 0.35 ms | 0.04 ms | 0.05 ms | 0.01 ms | 0.02 ms |
+| 4 MiB | 1.45 ms | 0.19 ms | 0.27 ms | 0.10 ms | 0.10 ms |
+| 16 MiB | 6.95 ms | 0.98 ms | 1.59 ms | 1.01 ms | 0.36 ms |
+
+Both mappings were in one process. A compiler ran in the background, so the values are rather too high.
+
+**Seals.** `F_SEAL_WRITE` on a buffer that is still mapped for writing: refused with "Device or resource busy". After unmapping: accepted.
+
+**Round trips** and the tests with handles: from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
+
+**Not tested:** the format itself, regions with many batches, and flow control.

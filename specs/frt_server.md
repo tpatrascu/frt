@@ -1,0 +1,181 @@
+# FRT: optional servers, V1
+
+**Status:** draft for discussion, 2026-12-23. Copying from a server's database was tested with fdb. Nothing else is implemented.
+**Belongs to:** the [runtime design](frt_design_v1.md), sections 11.8 and 11.9.
+**Based on:** fdb at commit `0f5f564` ([appendix A](#appendix-a-tests)).
+**Waiting on you:** [section 11](#11-questions-for-you).
+
+## 1. Summary
+
+**No server is ever required.** Every function works between the devices of a team ([synchronization](frt_sync.md)). A team can add a server, per space, and remove it again. There are two kinds:
+
+| | **Mailbox server** | **Server with the whole database** |
+| --- | --- | --- |
+| Purpose | Nobody has to wait until another device is switched on | One place decides, and nothing conflicts afterwards |
+| Sees contents | No | Yes, so the team has to trust it |
+| If it fails | Slower, everything continues | Spaces on it can only be read |
+| Editing without a connection | Yes | No |
+
+Both are the same program, `frt-server`, with different settings. It consists of parts that exist on every device anyway: the sync service, and for the second kind also the [store](frt_store.md).
+
+**One thing is simpler than in the earlier design:** each device now subscribes with a list of its spaces instead of reading a view that contains each row once per person ([section 5](#5-reading)). I tested this and have changed the runtime design accordingly.
+
+## 2. Rules for both
+
+1. **Chosen by an owner,** per space, through an entry that all members see. An app cannot ask for a server or notice whether there is one.
+2. **No account.** A device proves with its key who it is.
+3. **Leaving is always possible,** also if the server is gone ([section 8](#8-changing-and-leaving)).
+4. **Run by anybody.** One program, one folder, one port. A small computer at the office is enough. If a company offers it as a service, the protocol is the same.
+5. **A test switches all servers off** and repeats all other tests. This is how "optional" stays true.
+
+## 3. What a server is made of
+
+```mermaid
+flowchart LR
+    D["Devices of the team"] <--> N["Sync service<br/>+ relay"]
+    subgraph srv["frt-server"]
+        N --> M["Mailbox<br/>encrypted messages"]
+        N -.-> S["Store<br/>only for whole databases"]
+        S --> F["fdb"]
+    end
+```
+
+It has no UI service, no apps and no GPU. The profiles of the [sandbox](frt_sandbox.md#4-profiles) are the same.
+
+## 4. Server for the mailbox
+
+To the devices, it is one more partner in the [exchange](frt_sync.md#51-one-rule-for-everything): it says what it has and receives and sends what is missing. It just cannot read any of it.
+
+| Task | How |
+| --- | --- |
+| **Keep messages** | Until all devices on the list have confirmed them, at most 30 days |
+| **Relay** | Runs iroh's relay server, so devices behind routers find each other. It sees only encrypted packets |
+| **Home of a space** | Gives numbers to envelopes and signs the order. It cannot check the role of the author. The devices do that |
+| **Backup** | Keeps encrypted snapshots, made by a device whenever the log has grown by 50 MB or once a week |
+| **Large objects** | Keeps encrypted pieces, so that a model can be loaded while its author is offline |
+
+**Who may do what.** An owner gives the server a signed list of connection keys for each space. It serves only these. The space has a hidden name that changes when a member leaves.
+
+**What it can see:** which devices exchange data, when, how much, and from which addresses. What it can do wrong: delay or lose messages. Devices notice missing ones, since they are numbered. As home, it decides the order, and could for example favour one side when two people claim the same task.
+
+**Limits:** storage per space, messages per device and hour, number of devices. When storage is used up, it refuses new messages. The devices keep them and exchange them directly.
+
+## 5. Reading
+
+This and the next two sections are about the server with the whole database.
+
+The server's store has all rows of all spaces that use it. Each device holds a copy of the rows its person may see, and apps read only from this copy.
+
+**Each device has one subscription,** whose condition lists the spaces of the person:
+
+```text
+scope:  tasks   where space IN (1, 3)
+        labels  where space IN (1, 3)
+```
+
+The store computes the list from `members`. The device cannot influence it.
+
+| | One view with a row for each person (before) | **List of spaces** (now) |
+| --- | --- | --- |
+| Storage on the server | Each row once per member | Each row once |
+| Different tables agree | No, each view needs its own subscription | **Yes, always the same commit** |
+| Work per commit | Grows with the number of members | One condition per device |
+| Joining or leaving a space | Rows are added or removed automatically | The copy is created again |
+| Hiding a column | Possible | Needs a second table, as everywhere else |
+
+**When the list changes,** the device creates a second copy with the new list next to the old one, and then switches. In my test, a first copy of 40,000 rows took 0.25 s without a network. People rarely join or leave a space, so this is acceptable. When somebody **leaves**, the server ends the subscription at once, before the new copy exists.
+
+**How fast is it?** Within one process, a commit on the server could be read in the copy after 1.2 ms (p99 2.1 ms). Over a network, the time for the way is added.
+
+**One table for apps.** Rows from the server are in tables that only the subscription may change. Rows of other spaces are in the ordinary ones. The store combines both with `UNION ALL` in the views it builds for [registered queries](frt_store.md#4-registered-queries). fdb can keep such a view up to date.
+
+## 6. Writing
+
+```mermaid
+sequenceDiagram
+    participant A as App
+    participant L as Store on the device
+    participant S as Store on the server
+    A->>L: Submit(change)
+    L->>L: check_zset: may this app do that?
+    L->>S: Change, signed, with number
+    S->>S: Role of the person, expect, commit
+    S-->>L: Committed(version) or Conflict
+    S-->>L: The new rows, through the subscription
+    L-->>A: Committed, together with the rows
+```
+
+- **Two checks in two places.** Only the device knows the rights of the app, and only the server decides about the role of the person.
+- **The answer waits for the rows.** The app gets `Committed` only when its copy contains the change. So it never sees "saved" next to an old value.
+- **A lost connection** leaves open whether a change was saved. The device sends it again with the same number. The server remembers the numbers and answers as the first time.
+- **Offline,** `Submit` returns `Offline` at once. Drafts continue to work.
+- **Several spaces in one change** are one transaction, if all are on this server.
+
+There are no unconfirmed changes, no undoing and no merging. That makes this the simplest form of sharing, at the price of depending on a connection.
+
+## 7. Search and reports
+
+A server with all data can do what a single device cannot, such as searching the archive or reports over all projects.
+
+An app sends a registered query with the mark `on server`. The server's store runs it with a condition for the spaces of the person and returns the result as a stream. The limits are those of the [store](frt_store.md#8-limits-per-app). If a space does not use such a server, the query runs over the local rows, and the app learns that.
+
+For an encrypted space, a team can instead make a server an ordinary **member** with the role of reader. It then has the key, and all members can see it in the list.
+
+## 8. Changing and leaving
+
+| From | To | How |
+| --- | --- | --- |
+| No server | Mailbox | An owner enters it. Devices send it what is missing |
+| Mailbox | No server | An owner removes it. If it was the home, a device takes over with a higher term |
+| Federated | Whole database | The home sends a snapshot. An entry in the log ends the old order. Unconfirmed changes are sent as new ones |
+| Whole database | Federated | An owner names a device as home. Its copy moves into the ordinary tables, as when [joining](frt_sync.md#9-joining-leaving-long-absence) |
+
+**If the server has disappeared,** the last row still works, because every device has a copy. The owner's device compares the last known commit of all reachable devices and starts from the newest copy. Changes that no device had received are lost.
+
+**The store checks this regularly:** each week, a device compares a random part of its copy with the server.
+
+## 9. Operation
+
+| | |
+| --- | --- |
+| **Installation** | One program or container, a folder, a port for QUIC, and optionally a name with a certificate for the relay |
+| **First start** | Shows a code. An owner scans it, and it is entered in the space |
+| **Backup** | Mailbox: not needed, devices have everything. Whole database: a second `frt-server` that follows with a subscription and can take over |
+| **Updates** | Servers first, then devices. Both understand the previous version of the protocol ([versions](frt_ipc.md#33-versions)) |
+| **Monitoring** | Number of devices, storage, oldest message that was not collected, lag of each copy. No contents, no names |
+
+**A long query must not run on a server that others follow.** fdb's documentation says that a long query on a copy delays replication. Reports therefore belong on a derived database.
+
+## 10. Order of work
+
+Step 6 of the [runtime design](frt_design_v1.md#13-order-of-work).
+
+| Step | Content | Done when |
+| --- | --- | --- |
+| **O1** | Mailbox and relay | Ana sends a change and switches off. Bob switches on and gets it. A copy of the server's disk contains no readable text |
+| **O2** | Server as home, backup, large objects | A lost laptop is restored completely with the recovery code |
+| **O3** | Whole database: reading, writing, going offline | 100 devices follow, and a change is visible everywhere within one second. No change is made twice when connections break |
+| **O4** | Changing and leaving, second server | A space goes through every line of [section 8](#8-changing-and-leaving) while people edit it. Nothing that was confirmed is lost |
+
+O3 depends on neither O1 nor O2. If you want a shared app soon and accept a server for it, O3 could come before the federated synchronization.
+
+## 11. Questions for you
+
+If you do not answer one, I continue with the assumption in the last column.
+
+| # | Question | What depends on it | Assumption |
+| --- | --- | --- | --- |
+| 1 | **Who runs** such servers: each team, or you for many teams? | With many teams, payment, separation and limits become important | Each team its own |
+| 2 | How many devices should **one server** support? | [Section 5](#5-reading). One subscription per device | 100 |
+
+## Appendix A: tests
+
+Made on 2026-12-23 on an i7-1165G7, clean copy of fdb `0f5f564`, both databases in one process, disk sync on. Single runs.
+
+- **Copy with a list of spaces.** Source with 5 spaces of 20,000 tasks each and a second table. Subscription with `space IN (1, 3)` for both tables: 40,000 tasks and 2 labels arrived in 0.25 s.
+- **Following.** 300 single inserts, from commit at the source until they could be read in the copy: median 1.2 ms, p99 2.1 ms, longest 5.3 ms. According to its documentation, fdb syncs such copied commits to disk about once per second.
+- **Separation.** An insert into space 2 did not arrive in the copy.
+- **Protection.** A `DELETE` on the copy failed: only the subscription may change it.
+- **`UNION ALL`** of a local and a copied table works as a synchronous view. This used two ordinary tables.
+
+**Not tested:** more than one device per server, networks, writing through a server, changing between the kinds, and the mailbox.

@@ -1,0 +1,251 @@
+# FRT: app library, V1
+
+**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Belongs to:** the [runtime design](frt_design_v1.md), sections 7 and 8. Everything visible is in the [UI document](frt_ui.md).
+**Based on:** a benchmark of the two indexes ([appendix A](#appendix-a-measurements)).
+**Waiting on you:** [section 11](#11-questions-for-you).
+
+## 1. Summary
+
+This is what the author of an app works with: a Rust library and a command line tool, both called `frt`.
+
+- An app consists of **queries, commands and elements**. It contains no code for storage, networks, permissions or synchronization ([section 2](#2-an-app)).
+- **Queries are checked when the app is compiled**, against the schema. Rows look like structs, but their values lie in shared memory ([section 3](#3-queries)).
+- **`LiveTable`** holds the result of a live query and finds rows by key and by position. A thousand changed rows in a list of 100,000 take about 1.5 ms ([section 4](#4-livetable)).
+- **Commands** change data. What a command reads is remembered as its precondition, so conflicts are noticed without extra code ([section 5](#5-commands)).
+- **Everything can be tested without a window**, including a second device and lost connections ([section 9](#9-testing-and-tools)).
+
+The library is a convenience, not a protection. A hostile app can leave it out and speak to the channels directly.
+
+## 2. An app
+
+```text
+tasks/
+  frt.toml             name, publisher, what it needs beyond its queries
+  schema.sql           tables, with the algorithm for each (sync ordered, merge, ...)
+  src/
+    main.rs            starts the app, opens panes
+    queries.rs         live_query! and query!
+    commands.rs        #[command]
+    screens/*.rs       elements
+  tests/
+```
+
+```rust
+#[frt::app]
+fn tasks(app: &mut App) {
+    app.pane("tasks", |cx| task_list(cx, cx.arg::<ListId>()));
+    app.provide::<share::Receive>(|text| CreateTask { title: text });
+}
+```
+
+`frt build` compiles the program, writes `queries.sql` and the list of needs, and signs the package.
+
+**Threads.** The library starts three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
+
+## 3. Queries
+
+```rust
+live_query! {
+    OpenTasks(list: ListId) -> TaskRow { key: (space, id), order: pos }
+    = "SELECT space, id, title, done, due, pos FROM tasks
+       WHERE space = $list.space AND list = $list.id AND NOT done"
+}
+```
+
+The macro asks fdb's parser at compile time, using `schema.sql`. Wrong names and types are errors of the compiler. It creates:
+
+- the type `TaskRow<'a>` with a function for each column. `title()` returns a `&str` into shared memory. A column that can be `NULL` returns an `Option`,
+- the type of the key, and the parameters,
+- the entry in `queries.sql`, with the conditions the store may [take out](frt_store.md#42-one-view-for-many-parameters).
+
+`query!` is the same without following changes, for a search or an export. Its result arrives as a stream.
+
+**Rules that the macro enforces:** a live query needs a key, and `ORDER BY` without `LIMIT` is refused, with a hint to use `order:` instead. The reason is in the [runtime design](frt_design_v1.md#93-drawing-and-widgets).
+
+## 4. `LiveTable`
+
+### 4.1 Structure
+
+```rust
+struct LiveTable<R: Row> {
+    chunks:  Vec<Chunk>,          // large ones in shared memory, small ones copied
+    by_key:  HashMap<R::Key, RowRef>,
+    order:   CountedBTree<SortKey, R::Key>,
+    version: Version,
+}
+```
+
+| Question | Answered by | Time at 100,000 rows |
+| --- | --- | --- |
+| Which row has this key? | `by_key` | Below 0.1 µs, not measured alone |
+| Which row is at position 4,711? | `order` | 0.16 µs |
+| At which position is this row? | `order` | About the same |
+| What has changed? | List from the last bundle | |
+
+### 4.2 Applying a bundle
+
+1. Batches below 64 KiB are copied into the app's memory. Larger ones become a chunk in shared memory.
+2. For each changed row, set the new place in `by_key`. If the sort value changed, move it in `order`.
+3. Note key and changed columns for the [bindings](frt_ui.md#31-retained-tree-with-bindings).
+4. If less than a quarter of a chunk is still in use, copy the rest out and release the batch with the next `Take`.
+
+| Rows changed and moved at once | 10,000 rows in the list | 100,000 rows | 1,000,000 rows |
+| --- | --- | --- | --- |
+| 100 | 0.04 ms | 0.16 ms | 0.5 ms |
+| 1,000 | 0.4 ms | 1.5 ms | 4 ms |
+| 10,000 | 4 ms | 15 ms | 30 ms |
+| Build both indexes from a snapshot | 0.9 ms | 11 ms | 270 ms |
+
+This answers the open question in the [UI document](frt_ui.md#45-large-changes): **up to about 1,000 changed rows, the UI thread does the work itself.** Above that, and for snapshots of more than about 10,000 rows, a second thread prepares the new version.
+
+### 4.3 Lifetime of rows
+
+A `TaskRow<'a>` borrows from the `LiveTable`. The compiler prevents keeping it beyond the next bundle, so no code can read memory that has been released. Whoever needs a value longer copies it, usually the key.
+
+### 4.4 Long lists
+
+Up to some 10,000 rows, the app takes everything. Above that, `window:` in the query names a column for a range:
+
+```rust
+AllEvents() -> EventRow { key: (space, id), order: at, window: at }
+```
+
+The library then asks only for the range around the visible part, and moves it while scrolling. The scroll bar needs the total number, which comes from a second query with `COUNT(*)`.
+
+## 5. Commands
+
+```rust
+#[command(done_when = Confirmed)]
+fn claim_task(tx: &mut Tx, id: TaskId, me: UserId) -> Result<()> {
+    let task = tx.tasks().get(id)?;
+    ensure!(task.owner().is_none(), "already taken");
+    tx.tasks().update(id, |t| t.owner = Some(me))
+}
+```
+
+### 5.1 How it runs
+
+1. The library runs the function on the thread for commands, one after the other. The UI never waits for it.
+2. `get` asks the store, about 0.03 ms per call. Each column that the function reads is noted with its value.
+3. Nothing is written yet. `update` only collects.
+4. At the end, everything is sent as **one** change batch. The noted values become `expect`.
+
+The store then checks them again within its transaction. So it does not matter if something changed in between: the answer is a conflict, never a wrong write.
+
+**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`. That never conflicts, while `t.votes = 6` means exactly 6.
+
+### 5.2 What can come back
+
+| Result | What the library does | What the app can do |
+| --- | --- | --- |
+| Saved | Nothing more | |
+| Conflict | Runs the function again with the new values, at most three times | Forbid it with `retry = never`. If the last attempt fails too, the user is asked |
+| `ensure!` failed | Shows the text at the element that started the command | Handle it |
+| Rejected | Shows the reason | Handle it |
+| Waiting for `done_when` | Shows "Waiting for Bob and Eva" after two seconds | Draw it differently |
+
+A command must therefore have no effects outside of `tx`. It can run several times.
+
+### 5.3 Undo
+
+The answer to a change batch contains the reversed batch. The library keeps the last hundred per pane. **Undo is a new change**, with the values that the first one wrote as precondition. If Bob has changed the same field since, undo reports a conflict instead of removing his work.
+
+## 6. State that is not shared data
+
+| Kind | In code | Where it is |
+| --- | --- | --- |
+| Draft | `cx.draft::<TaskForm>(key)` | Table in the private space, saved after 0.5 s without input |
+| Session | `cx.session(Scroll)` | The same |
+| Frame | `cx.state(Hover)` | Memory only |
+
+When the app is hidden, it gets [100 ms](frt_broker.md#62-hiding-and-freezing) to save. The library does that alone. An app that is ended and started again shows the same screen with the same drafts.
+
+**Apps with a model of their own,** such as editors and games, keep it in memory and save steps or snapshots. The library offers a table of steps with automatic snapshots. For text that several people edit at once, see [merging](frt_sync.md#73-text).
+
+## 7. Other apps and files
+
+```rust
+cx.request::<select::Object>().send(ObjectRef { model, part });   // to the connected pane
+let file = cx.pick_file(&["csv"]).await?;                          // the user chooses
+let model = row.model().open()?;                                   // large object, read in place
+```
+
+- What arrives from another app is checked for form by the generated code. **The meaning is up to the app.** A received key can point to anything.
+- `open()` returns a `&[u8]` over the file. Nothing is loaded before it is read.
+
+## 8. What can go wrong
+
+The library handles most of it. These cases reach the app, and the compiler demands an answer to those marked with `Result`:
+
+| Case | Library | App |
+| --- | --- | --- |
+| Too many changes waited (`Reset`) | Loads a snapshot, keeps scroll position and focus | Notices nothing |
+| Store ended | Connects again, repeats changes that had no answer | Notices nothing |
+| Right revoked | Empties the affected lists and explains why | Can offer something else |
+| Row deleted while it is displayed | Shows it in grey ([4.4](frt_ui.md#44-when-rows-move-under-the-pointer)) | |
+| Reference leads nowhere | `Option` in the row type | Must decide what to show |
+| [Server](frt_server.md) cannot be reached | Marks the pane as offline, keeps drafts | |
+| GPU process ended | Reports "device lost" | Creates its 3D resources again |
+
+## 9. Testing and tools
+
+**Tests** start a real store in a temporary folder, without a window and without the broker:
+
+```rust
+#[frt::test]
+fn two_people_claim_the_same_task(t: &mut Test) {
+    let (ana, bob) = t.two_devices("Project X");
+    t.disconnect(&bob);
+    ana.run(ClaimTask { id: 1, me: ana.id });
+    bob.run(ClaimTask { id: 1, me: bob.id });
+    t.connect(&bob);
+    assert_eq!(t.conflicts(&bob).len(), 1);       // Ana was first
+}
+```
+
+`t.shuffle()` repeats a test with other orders of messages, delays and crashes. Clicks and texts can be simulated through the element tree.
+
+| Command | Does |
+| --- | --- |
+| `frt new`, `frt build`, `frt test` | Create, build and sign, test |
+| `frt run` | Starts the app in the real sandbox and restarts it when a file changes. State survives, because it is in tables |
+| `frt inspect` | Shows for a running app: live queries, waiting changes, cost of each commit, redrawn areas, refused system calls |
+| `frt check` | Compares the schema with the last published version, and lists expensive queries |
+
+**`frt run` uses the same sandbox as real use.** Otherwise developers would notice missing rights only at their users.
+
+## 10. Order of work
+
+| Step | Content | Done when |
+| --- | --- | --- |
+| **A1** | `live_query!`, `LiveTable`, commands, without UI | For random bundles, a `LiveTable` always equals the query. A wrong column name does not compile |
+| **A2** | `frt test` with two devices, `frt build` | The example above passes in 1,000 shuffled runs |
+| **A3** | Drafts, session, undo, repeating | Ending the app at any moment loses at most the last second of input |
+| **A4** | `frt run`, `frt inspect`, `frt check` | A new developer builds the task list from this document within a day |
+
+A1 belongs to step 1 of the [runtime design](frt_design_v1.md#13-order-of-work), A2 to step 2, the others to step 3.
+
+## 11. Questions for you
+
+If you do not answer one, I continue with the assumption in the last column.
+
+| # | Question | What depends on it | Assumption |
+| --- | --- | --- | --- |
+| 1 | Who **writes the apps**: only you and your team, or also others? | How much documentation, stability and error handling the library needs | At first your team |
+| 2 | May a command be **repeated automatically** after a conflict? | [Section 5.2](#52-what-can-come-back) | Yes, unless it says `retry = never` |
+
+The question about languages is number 7 of the [runtime design](frt_design_v1.md#14-questions-for-you).
+
+## Appendix A: measurements
+
+Made on 2026-12-23 on an i7-1165G7, one thread, release build. The program contains only the two indexes: Rust's `HashMap` with a key of two numbers, and a sorted list in blocks of up to 64 entries with counts. Rows get a new random sort value, so every one of them moves. Median of 60 rounds, or 15 for 10,000 rows. A compiler was running at the same time.
+
+| Rows | Build `by_key` | Build `order` | 1 row | 100 rows | 1,000 rows | 10,000 rows | Row at a position |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 2,000 | 0.06 ms | 0.07 ms | Below 1 µs | 0.03 ms | 0.27 ms | | 0.05 µs |
+| 10,000 | 0.35 ms | 0.51 ms | 1 µs | 0.04 ms | 0.41 ms | 4.2 ms | 0.07 µs |
+| 100,000 | 4.2 ms | 6.7 ms | 4 µs | 0.16 ms | 1.5 ms | 15 ms | 0.16 µs |
+| 1,000,000 | 184 ms | 90 ms | 7 µs | 0.49 ms | 4.0 ms | 30 ms | 0.25 µs |
+
+**Not included:** reading keys and sort values out of Arrow columns, bindings and layout. **Not tested:** all macros, windows over long lists, and the tools.

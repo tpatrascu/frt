@@ -1,0 +1,343 @@
+# FRT: synchronization, V1
+
+**Status:** draft for discussion, 2026-12-23. The central algorithm was tested against fdb. Nothing else is implemented.
+**Belongs to:** the [runtime design](frt_design_v1.md), section 11.
+**Based on:** fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
+**Waiting on you:** [section 14](#14-questions-for-you).
+
+## 1. Summary
+
+Everything here works between the devices of a team alone. No step needs a server. [Servers](frt_server.md) are optional helpers that speak the same protocol.
+
+- **Two devices compare what they have and send each other what is missing.** This single exchange covers new changes, lost connections, long absences and forwarding for others ([section 5](#5-the-exchange)).
+- **Every change is signed by its author's device and encrypted for the space.** Any device can therefore carry messages of others without being trusted ([section 4](#4-keys)).
+- **Ordered changes** are tested: undoing up to 1,000 own changes, applying new ones and repeating the own ones happens in one transaction, and the app sees **only what is really new** ([section 6](#6-ordered-changes)).
+- **Merged data** is tested: devices that got 2,100 messages in four different orders had the same content ([section 7](#7-merging)).
+
+## 2. Who does what
+
+| | Store | Sync service |
+| --- | --- | --- |
+| Holds | Database, keys of its spaces | Network, its own connection key, addresses |
+| Does | Decides, signs, encrypts, applies, remembers what is confirmed | Finds devices, connects, transports, repeats, saves energy |
+| Sees | Contents | Sizes, times, addresses. **No contents** |
+| If taken over | One database is lost | Messages can be delayed or dropped, but neither read nor forged |
+
+The sync service has no list of what is missing. It asks the store. If it crashes, nothing is lost.
+
+## 3. People and devices
+
+- **A person** has a key pair. It signs only two things: which devices belong to the person, and decisions of an owner.
+- **A device** has a key pair, signed by its person. It signs changes.
+- **The sync service** has a separate connection key, signed by the device. It faces the network, so it must not be able to sign changes.
+
+| Event | What happens |
+| --- | --- |
+| **Add a device** | The new one shows a code, the old one scans it. Both show the same six digits. The person key signs the new device |
+| **Lose a device** | Any other device of the person removes it. All spaces get a new key ([section 4](#4-keys)) |
+| **Lose all devices** | An owner removes the old ones and invites the person again. For private spaces, only a recovery code helps, which the person has written down |
+| **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change |
+
+**Invitation.** An owner creates a link or code with the space, their address and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
+
+## 4. Keys
+
+Contents are encrypted with a key that all devices of a space know. It has a number, the **epoch**. Whenever a member or device leaves, an owner's device creates a new key and sends it to each remaining device, encrypted for that device only (HPKE).
+
+```text
+Envelope {
+  space: hidden name    epoch    from: device    number, count
+  body:  encrypted changes          // XChaCha20-Poly1305
+  signature of the device over everything above
+}
+```
+
+- **One signature covers a whole envelope,** which can contain many changes. Checking a signature took 0.25 ms here, so signing each change would slow down catching up.
+- **The number counts per device and space.** Otherwise Bob could not tell a lost message from one for a space that he does not know.
+- **The hidden name** changes with the epoch. Servers cannot connect it with a project name.
+
+| | Shared key per epoch | Messaging Layer Security ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420.html), library OpenMLS) |
+| --- | --- | --- |
+| A removed member cannot read new data | Yes | Yes |
+| A stolen key does not reveal old messages | No | Yes |
+| Cost of a change of members | One small message per device | Less in large groups |
+| Needs an order of changes of members | Yes, exists | Yes |
+| Complexity | Small | Considerable, with state that must not get lost |
+
+**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. For teams of up to about 50 people, the simple way is enough. **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
+
+## 5. The exchange
+
+### 5.1 One rule for everything
+
+When two devices connect, each says what it has. Each then sends what the other lacks:
+
+```text
+Have  { space, epoch,
+        log:  (term, number),               // ordered changes: complete up to here
+        seen: [device -> number] }          // all other messages: complete up to here, per author
+Send  { envelopes, log entries }
+Need  { object hash, range }
+```
+
+`Have` is sent at the start and after each batch that was **saved**. It is therefore also the receipt. If a connection breaks, the next `Have` shows exactly what is missing. Nothing is sent twice for long, and duplicates have no effect, because the numbers are stored in the same transaction as the change.
+
+**Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed.
+
+### 5.2 Who connects to whom
+
+| Data | Way |
+| --- | --- |
+| Ordered changes | Author to the home. From there to everybody |
+| Merged changes | Author to every device that is reachable. The others get them later from anyone |
+| Large objects | From whoever has them |
+| Fleeting messages, such as "Ana is typing" | Directly, never stored, at most 20 per second |
+
+### 5.3 Finding and connecting
+
+| Option | For | Against |
+| --- | --- | --- |
+| **[iroh](https://docs.rs/iroh/latest/iroh/)** 1.7 (MIT or Apache-2.0) | Connects to a public key instead of an address. Encrypted (QUIC), changes from relay to direct by itself. Stable since June 2026. Its relay server can be run by oneself | Its usual setting uses servers of the company behind it |
+| QUIC with our own discovery (`quinn`) | Full control | Getting through routers is hard |
+| Only the local network | Simple, no foreign code | Not enough for a team in different places |
+
+**Recommendation: iroh, without its public servers.** Its usual setting (`presets::N0`) contacts them for addresses and relays. The runtime would then depend on a server without the user knowing. So it starts from `presets::Minimal` with `RelayMode::Disabled`, and knows only these ways:
+
+1. **Local network,** with announcements there (off by default in iroh, a separate package).
+2. **Known addresses** of the members' devices, which are exchanged within the space.
+3. **Relays that the team has chosen,** if any: a [server](frt_server.md#4-server-for-the-mailbox), or a member's device that is reachable from outside.
+
+If two devices are both behind routers in different places, neither 1 nor 2 works. Changes then wait until they meet, or until a third device carries them. This is a limit of the internet, not of the protocol. A relay solves it.
+
+### 5.4 Energy
+
+- Own changes are collected for about 50 ms and sent together. While others are watching, at once.
+- Without connections, attempts become rarer: after 1, 2, 4 seconds and so on, up to every 15 minutes. A change of network starts again at the beginning.
+- One connection per device, for all spaces and databases.
+- On battery and without a visible app, once every few minutes is enough. The user can change this per space.
+
+## 6. Ordered changes
+
+The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here are the details.
+
+### 6.1 Tables
+
+```sql
+frt_space   (space, home, term, epoch, key, schema_version, row_hash, hash_at)
+frt_outbox  (space, number, change, old_rows, new_rows, state)      -- own changes without a place in the log
+frt_log     (space, number, term, device, device_number, change)    -- the common order
+frt_seen    (space, device, number)                                 -- newest message applied, per author
+frt_receipt (space, device, log_number, seen)                       -- what other devices have saved
+```
+
+### 6.2 The home
+
+```text
+on envelope from device d:
+    if the number does not follow the last one of d: ignore, ask with Have
+    give the changes the next numbers, in one transaction with frt_seen
+    sign { space, term, first number, hash of the envelopes }
+    send to all
+```
+
+The home does not check whether a change makes sense. It could not agree with devices that see it differently, and a [server](frt_server.md) as home cannot even read it.
+
+### 6.3 Every device
+
+```text
+on new log entries E, in one transaction:
+    for own changes in the outbox, newest first:  apply_zset(-new, +old)
+    for each entry in E, in order:
+        check signature, role of the author, space of all rows, schema version
+        if own change: take it out of the outbox
+        apply it, or note "no longer applies"          // the same result on every device
+        add to the hash of the space
+    for the remaining own changes, oldest first:
+        apply again, with `expect`
+        if that fails: state = conflict, and do not repeat it
+```
+
+**Tested with fdb.** 1,000 own changes to 1,000 rows were undone and repeated around one foreign change. The view reported **one** change with two rows, the old and new version of the foreign row. So nothing flickers.
+
+| Own unconfirmed changes | New entries | Time for the transaction |
+| --- | --- | --- |
+| 0 | 1 | 0.07 ms |
+| 10 | 1 | 0.6 ms |
+| 100 | 1 | 3.7 ms |
+| 1,000 | 1 | 41 ms |
+| 0 | 1,000 | 28 ms |
+| 100 | 1,000 | 31 ms |
+| 1,000 | 1,000 | 65 ms |
+
+That is about 0.04 ms per own change and 0.03 ms per new entry. Three rules follow:
+
+- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long.
+- **Wait a moment when working offline for long.** With 1,000 own changes, each foreign entry costs 41 ms. The store therefore collects foreign entries for up to a second in that case.
+- **Conflicts leave the outbox.** Otherwise every new entry would try them again.
+
+### 6.4 Which changes conflict
+
+A change applies if all columns in `expect` have the expected value, the row exists, and no unique value is taken twice. So two people can change title and date of the same task at the same time. Commands note only [the columns they read](frt_app.md#51-how-it-runs).
+
+The user sees a conflict with both values, in the app or, if it is closed, in the list of the UI service.
+
+### 6.5 Changing the home
+
+Only an owner can name a new home, by a signed entry with a higher term. Devices follow the highest term they have seen. Entries of the old home that the new one does not have become unconfirmed changes of their authors again, and are sent again.
+
+If two owners name different homes at the same time, the one with the higher key wins, by a fixed rule. The other owner sees that.
+
+**Which device should it be?** The one that is reachable most of the time. The UI service suggests one and shows when the home has been unreachable for long.
+
+## 7. Merging
+
+For data without conflicts. Rows are only added, or belong to one device, and a view calculates what is visible. I tested all three kinds below in fdb, as synchronous views. With all of them together, applying one message took about 0.1 ms.
+
+### 7.1 Counters, sets, fields
+
+```sql
+-- counter: each device has one row and changes only that one
+SELECT task, SUM(amount) AS n FROM votes GROUP BY task
+
+-- set: a removal names the additions that it removes
+SELECT DISTINCT a.task, a.label FROM label_add a
+ WHERE NOT EXISTS (SELECT 1 FROM label_del d WHERE d.device = a.device AND d.num = a.num)
+
+-- field: the latest value wins
+SELECT task, value FROM (
+  SELECT task, value,
+         ROW_NUMBER() OVER (PARTITION BY task ORDER BY clock DESC, device DESC) AS n
+  FROM title_set) x WHERE n = 1
+```
+
+The app does not see these tables. The schema says `labels sync merge set`, and the store creates tables and view. Apps read the view, and the store turns their changes into the right rows.
+
+### 7.2 Time and cleaning up
+
+- **The clock** is a hybrid of time and counter: at least the own time, and always higher than everything seen so far. If a device is an hour ahead, it wins for up to an hour. Values more than five minutes in the future are refused until that time has come.
+- **Cleaning up:** when all devices have received a value and a newer one, the older row can go. The receipts say when that is the case.
+
+### 7.3 Text
+
+Several people in one text need a special data structure. The candidates in Rust are [Loro](https://docs.rs/loro/latest/loro/) 1.21, [Yrs](https://docs.rs/yrs/latest/yrs/) 0.28 and [Automerge](https://docs.rs/automerge/latest/automerge/) 0.13, all with the MIT licence. They differ in size, speed and functions such as rich text. I have compared none of them myself, and the published numbers contradict each other.
+
+They fit into the design in the same way: each change is a row with `VARBYTES`, the app holds the open text in memory, and a combined snapshot replaces old rows. So the choice can wait until an app needs it.
+
+### 7.4 Algorithms of an app
+
+With `sync app`, the store delivers messages into a table that the app can read. The app applies each one with a change batch that also removes the message. Only one instance of the app does this at a time. The store has checked signature and membership.
+
+## 8. Agreement
+
+How [2PC](frt_design_v1.md#117-agreement-2pc) uses the log:
+
+| State of a change across two spaces | In log 1 | In log 2 | Rows |
+| --- | --- | --- | --- |
+| Prepared | `prepare` applied | `prepare` applied | Reserved |
+| Decided | First of `commit` or `abort` | Not yet | Reserved |
+| Done | Decision | The same decision | Changed or free |
+
+- **A reserved row** refuses other changes with the reason "reserved by Ana until 14:05".
+- **The time limit** is one minute unless the command says otherwise. After it, any member of space 1 can add `abort`. The log decides whether it came in time.
+- **Not in the first version:** moving a task to another project can be done by copying first and deleting afterwards. If something fails in between, the task exists twice but is never lost.
+
+**Joint approval** needs none of this. It is a table with one row per member, and the change applies when the last yes is in the log.
+
+## 9. Joining, leaving, long absence
+
+**Joining** follows the [runtime design](frt_design_v1.md#111-one-database-seen-in-parts). Measured with one index and one view, both databases in one process:
+
+| Rows | Load the copy | Insert into the real table | Remove the temporary tables |
+| --- | --- | --- | --- |
+| 10,000 | 0.08 s | 0.12 s | 0.01 s |
+| 100,000 | 0.6 s | 1.0 s | 0.02 s |
+
+The insert is one transaction, during which other changes wait. For more than some 10,000 rows, the store inserts in portions and shows the space only when all are there. The slot at the source must be removed explicitly ([10](frt_store.md#10-derived-databases)).
+
+**Leaving.** An owner removes a person with a log entry. It creates a new epoch. The device of the removed person deletes the rows when it learns about it. It could refuse, so this is tidiness and not protection.
+
+**Long absence.** Log entries stay until every device has them. A lost laptop would keep them forever, so after 30 days or 100 MB, a device is marked as absent. The log is shortened, and *Received by everyone* no longer waits for it. If it returns, it joins again. Its own unconfirmed changes are kept and sent afterwards.
+
+## 10. Large objects
+
+A row contains the hash of a file, not the file ([store](frt_store.md#9-large-objects)). So all members see at once that there is a new model, and the content follows:
+
+| Setting per space | When the content is loaded |
+| --- | --- |
+| **When needed** (default) | When somebody opens it. The app shows progress |
+| **Always** | In the background. For working offline |
+| **Up to a size** | Small ones always, others when needed |
+
+- The content travels in encrypted pieces of 1 MiB with a hash each. An interrupted transfer continues, and several devices can deliver pieces.
+- A device deletes a content only when another device or server is known to have it, or no row mentions it any more.
+- Library: [`iroh-blobs`](https://docs.rs/crate/iroh-blobs/latest) does exactly this, but its current version calls itself not ready for production. The protocol above is small enough to write it ourselves on top of iroh.
+
+## 11. Do the copies agree?
+
+For each space, the store keeps the sum of the hashes of all its rows and updates it with each change. `Have` contains this sum for a certain log number. If two devices have the same number and different sums, something is wrong: a bug, a damaged disk or a manipulated device.
+
+The user then sees "Your copy of Project X differs from Bob's". Two devices find the rows in question by comparing sums of ever smaller ranges of keys. The copy can then be loaded again.
+
+For merged data, the comparison is only possible when both have seen the same messages.
+
+## 12. What a hostile member can do
+
+Apps are hostile, members are trusted within their role. But a device can be stolen or taken over:
+
+| Attempt | Result |
+| --- | --- |
+| Change something without the role | Every device refuses it |
+| Send a change in Ana's name | The signature does not match |
+| Send different things to Ana and Bob | Ordered changes: only the home decides, and the hashes show a difference. Merged data: the next exchange finds two envelopes with the same number. The author is blocked, and the owner is informed |
+| As home, delay or leave out changes | Possible. The author sees that a change stays unconfirmed. An owner can move the home |
+| Flood the space | Limits per device. The owner can remove it |
+| Read data that they may see, and pass it on | Cannot be prevented |
+
+## 13. Order of work
+
+Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of steps 5 and 6.
+
+| Step | Content | Done when |
+| --- | --- | --- |
+| **Y1** | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
+| **Y2** | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test |
+| **Y3** | Sync service with iroh: local network, known addresses | Two laptops synchronize without any other computer. A recording of the network shows no connection to a third party |
+| **Y4** | Receipts, absent devices, comparing copies, moving the home | A device that was off for 60 days returns without losing its own changes |
+| **Y5** | Merging, algorithms in an app, large objects | Counters, sets and fields are equal after every order of messages |
+| **Y6** | 2PC, text | Killing a process at any step never leads to different results |
+
+Y1 is the riskiest part, and it can start now, since fdb already has everything it needs.
+
+## 14. Questions for you
+
+If you do not answer one, I continue with the assumption in the last column.
+
+| # | Question | What depends on it | Assumption |
+| --- | --- | --- | --- |
+| 1 | How are the **computers of a team connected**: same network, VPN, or different places? | Whether a relay is needed from the start | Same network or VPN first |
+| 2 | How **large** can a team get? | [Section 4](#4-keys) | Up to 50 people, 100 devices |
+| 3 | May **iroh** be used? | [Section 5.3](#53-finding-and-connecting) | Yes, without its public servers |
+| 4 | May a person **lose private data** if all devices and the recovery code are gone? | Keys | Yes. The alternative would be somebody else with a key |
+
+## Appendix A: measurements and tests
+
+Made on 2026-12-23 on an i7-1165G7, clean copy of fdb `0f5f564`, release build with LTO off, fdb inside the test process. No network, no encryption, no signatures.
+
+**Undoing and repeating.** 100,000 tasks, one filter view, no disk sync. Own changes add 1 to a counter, each in another row. Foreign changes set the title of other rows. Every step reads the row, checks the role and uses `apply_zset`. The table in [6.3](#63-every-device) shows the median of 25 rounds, or 5 for the large cases. The view delivered exactly one change with two rows per foreign entry in each case.
+
+**Catching up** with one transaction per entry and no own changes: 12,900 entries per second.
+
+**Merging.** Three devices with 700 messages each: counters, labels with removal, titles. Applied in four different orders, in which only the messages of the same device kept theirs. All views were equal. Median 0.11 ms per message with SQL and four views. A device removed only labels that it had added itself.
+
+**Joining.** Source with two spaces, subscription to three tables with `space = 1`, then `INSERT INTO ... SELECT` into a table with 5,000 other rows. Single run. Only rows of the right space arrived.
+
+**Cryptography** with OpenSSL 4.1.1: Ed25519 signing 0.07 ms, checking 0.25 ms. ChaCha20-Poly1305 encrypts 2.5 GB/s in blocks of 1 KiB. Other libraries may be faster at signatures.
+
+**Not tested:** network, iroh, everything with keys, changing the home, conflicts among repeated changes, absent devices and large objects.
+
+## Appendix B: sources
+
+- iroh: [presets](https://docs.rs/iroh/latest/iroh/endpoint/presets/index.html) and [`RelayMode`](https://docs.rs/iroh/latest/iroh/endpoint/enum.RelayMode.html) of version 1.7.0, [release of 1.0](https://iroh.computer/blog/v1), [local discovery](https://docs.iroh.computer/connecting/local-discovery), [own relays](https://docs.iroh.computer/iroh-services/relays/self-hosted)
+- [RFC 9750](https://www.rfc-editor.org/rfc/rfc9750.html), section 5.2: groups with MLS need an agreed order for changes of members, or rules for choosing between two
+- Versions and licences of the libraries: crates.io, 2026-12-23
+- The method of ordered changes: see the [runtime design](frt_design_v1.md#appendix-b-sources)
