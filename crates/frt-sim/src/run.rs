@@ -4,10 +4,12 @@ use std::collections::BTreeMap;
 
 use frt_sync::apply::{Outcome, Problem, Reason, apply_change};
 use frt_sync::change::Change;
+use frt_sync::errors::Stop;
 use frt_sync::rows::Rows;
 use frt_sync::schema::Schema;
 use frt_sync::tx::{
-    DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange,
+    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
+    RowChange,
 };
 use frt_sync::tx_mem::MemTx;
 
@@ -160,7 +162,16 @@ impl Kept {
             log_number: 0,
             log_hash: Hash::default(),
             row_hash: Hash::default(),
+            stopped: None,
         });
+        let (device, number) = (DeviceId(rng.next()), rng.next());
+        meta.stopped = *rng.pick(&[
+            None,
+            Some(Stop::NumberUsedTwice { device, number }),
+            Some(Stop::NumberMissing { device, number }),
+            Some(Stop::HistoriesDiffer { number }),
+            Some(Stop::RowsDiffer { number }),
+        ]);
         for (change, state) in changes {
             let device = DeviceId(rng.below(3) as u64);
             if rng.percent(60) {
@@ -215,8 +226,8 @@ fn same<T: Store>(tx: &T, reference: &Reference, kept: &Kept) -> Result<(), Stri
             (tx.all_rows()? == *reference.tables(), "rows"),
             (tx.meta()? == kept.meta, "numbers and hashes"),
             (tx.outbox()? == outbox, "outbox"),
-            (tx.log(0, usize::MAX)? == kept.log, "log"),
-            (tx.log(middle, 2)? == some, "part of the log"),
+            (tx.log(0, Limit::NONE)? == kept.log, "log"),
+            (tx.log(middle, Limit::count(2))? == some, "part of the log"),
             (tx.seen()? == kept.seen, "numbers of the devices"),
         ])
     };

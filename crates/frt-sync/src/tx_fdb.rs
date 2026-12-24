@@ -15,10 +15,11 @@ use fdb::{
 };
 
 use crate::change::{Change, decode_effect, encode_effect};
-use crate::errors::{Error, Result, committed};
+use crate::errors::{Error, Result, Stop, committed};
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
-    DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
+    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
+    RowChange, Tx,
 };
 use crate::value::{Key, Row, Value};
 
@@ -35,7 +36,7 @@ struct Ids {
 
 /// The tables of the store itself. Their names begin with `frt_`, and apps cannot see them.
 struct OwnTables {
-    /// `(space, home, next_number, log_number, log_hash, row_hash)`
+    /// `(space, home, next_number, log_number, log_hash, row_hash, stopped)`
     space: Ids,
     /// `(space, number, change, effect, state)`
     outbox: Ids,
@@ -45,6 +46,7 @@ struct OwnTables {
     seen: Ids,
 }
 
+const LOG_CHANGE: usize = 4;
 const OUTBOX_EFFECT: usize = 3;
 const OUTBOX_STATE: usize = 4;
 const STATE_APPLIED: i32 = 0;
@@ -63,7 +65,18 @@ pub struct FdbStore {
 
 impl FdbStore {
     /// Create the tables that are missing and check the others.
+    ///
+    /// The database must put every commit safely on disk. Otherwise a power failure could take back
+    /// a change that others already have, and its number would be given out again.
     pub fn open(db: Arc<Database>, schema: Schema) -> Result<Self> {
+        if !db.config().sync_on_commit {
+            return Err(Error::Bug("the database does not sync its commits".into()));
+        }
+        Self::open_unsynced(db, schema)
+    }
+
+    /// The same without that condition. Only for tests, which do not simulate a power failure.
+    pub fn open_unsynced(db: Arc<Database>, schema: Schema) -> Result<Self> {
         let page_size = db.config().page_size;
         if page_size < MIN_PAGE_SIZE {
             return Err(Error::Bug(format!(
@@ -88,6 +101,7 @@ impl FdbStore {
                     ("log_number", DataType::UInt64),
                     ("log_hash", DataType::VarBytes),
                     ("row_hash", DataType::VarBytes),
+                    ("stopped", DataType::VarBytes),
                 ],
                 1,
             )?,
@@ -189,10 +203,10 @@ fn open_shared(db: &Database, schema: &Schema, no: TableNo, table: &Table) -> Re
     open_table(db, &table.name, columns, indexes)
 }
 
-/// Open a table of the store. Its key are the first columns, and only `effect` can be `NULL`.
+/// Open a table of the store. Its key are the first columns.
 fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize) -> Result<Ids> {
     let columns = (columns.iter())
-        .map(|&(column, ty)| ColumnDef::new(column, ty, column == "effect"))
+        .map(|&(column, ty)| ColumnDef::new(column, ty, matches!(column, "effect" | "stopped")))
         .collect();
     open_table(db, name, columns, vec![key_index(name, (0..key).collect())])
 }
@@ -375,11 +389,15 @@ impl<'a> FdbTx<'a> {
     }
 
     /// Visible rows of this space in an own table, by the second column of its key.
-    fn own_rows(&self, ids: Ids, from: u64, limit: usize) -> Result<Vec<Vec<fdb::Value>>> {
+    ///
+    /// `goes_on` sees each row and tells whether to take it and go on.
+    fn own_rows(
+        &self,
+        ids: Ids,
+        from: u64,
+        mut goes_on: impl FnMut(&[fdb::Value]) -> bool,
+    ) -> Result<Vec<Vec<fdb::Value>>> {
         let mut rows = Vec::new();
-        if limit == 0 {
-            return Ok(rows);
-        }
         let space = [fdb::Value::UInt64(self.space)];
         let from = fdb::Value::UInt64(from);
         let (lower, upper) = encode_scan_bounds(&space, Some((&from, true)), None)
@@ -389,10 +407,14 @@ impl<'a> FdbTx<'a> {
         txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
             // The key of a row in these tables never changes, so a visible row has the one from
             // the index.
-            if let Some(row) = txn.get(ids.table, id)? {
+            let Some(row) = txn.get(ids.table, id)? else {
+                return Ok(true);
+            };
+            let taken = goes_on(&row.values);
+            if taken {
                 rows.push(row.values);
             }
-            Ok(rows.len() < limit)
+            Ok(taken)
         })?;
         Ok(rows)
     }
@@ -498,6 +520,7 @@ impl<'a> FdbTx<'a> {
                 UInt64(meta.log_number),
                 VarBytes(meta.log_hash.0.into()),
                 VarBytes(meta.row_hash.0.into()),
+                (meta.stopped).map_or(fdb::Value::Null, |stop| VarBytes(encode_stop(stop))),
             ];
             self.put(own.space, &[self.space], others)?;
         }
@@ -567,7 +590,7 @@ impl Tx for FdbTx<'_> {
     }
 
     fn meta(&self) -> Result<Option<Meta>> {
-        use fdb::Value::{UInt64, VarBytes};
+        use fdb::Value::{Null, UInt64, VarBytes};
 
         let Some((_, row)) = self.find_own(self.store.own.space, &[self.space])? else {
             return Ok(None);
@@ -579,6 +602,7 @@ impl Tx for FdbTx<'_> {
             UInt64(log_number),
             VarBytes(log),
             VarBytes(rows),
+            stopped,
         ] = &row[..]
         else {
             return Err(damaged("frt_space"));
@@ -589,6 +613,11 @@ impl Tx for FdbTx<'_> {
             log_number: *log_number,
             log_hash: hash(log).ok_or_else(|| damaged("frt_space"))?,
             row_hash: hash(rows).ok_or_else(|| damaged("frt_space"))?,
+            stopped: match stopped {
+                Null => None,
+                VarBytes(stop) => Some(decode_stop(stop).ok_or_else(|| damaged("frt_space"))?),
+                _ => return Err(damaged("frt_space")),
+            },
         }))
     }
 
@@ -596,7 +625,7 @@ impl Tx for FdbTx<'_> {
         use fdb::Value::{Int32, Null, UInt64, VarBytes};
 
         let schema = &self.store.schema;
-        let rows = self.own_rows(self.store.own.outbox, 0, usize::MAX)?;
+        let rows = self.own_rows(self.store.own.outbox, 0, |_| true)?;
         let entry = |row: Vec<fdb::Value>| {
             let [_, UInt64(number), VarBytes(change), effect, Int32(state)] = &row[..] else {
                 return None;
@@ -618,10 +647,20 @@ impl Tx for FdbTx<'_> {
             .collect()
     }
 
-    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>> {
+    fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>> {
         use fdb::Value::{Bool, UInt64, VarBytes};
 
-        let rows = self.own_rows(self.store.own.log, from, limit)?;
+        let (mut count, mut bytes) = (0, 0);
+        let rows = self.own_rows(self.store.own.log, from, |row| {
+            let len = match &row[LOG_CHANGE] {
+                VarBytes(change) => change.len(),
+                _ => 0,
+            };
+            let fits = limit.fits(count, bytes, len);
+            count += 1;
+            bytes = bytes.saturating_add(len);
+            fits
+        })?;
         let entry = |row: Vec<fdb::Value>| {
             let [
                 _,
@@ -650,7 +689,7 @@ impl Tx for FdbTx<'_> {
     }
 
     fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
-        let rows = self.own_rows(self.store.own.seen, 0, usize::MAX)?;
+        let rows = self.own_rows(self.store.own.seen, 0, |_| true)?;
         (rows.into_iter())
             .map(|row| match row[..] {
                 [_, fdb::Value::UInt64(device), fdb::Value::UInt64(number)] => {
@@ -686,4 +725,30 @@ impl Drop for FdbTx<'_> {
 
 fn hash(bytes: &[u8]) -> Option<Hash> {
     bytes.try_into().ok().map(Hash)
+}
+
+/// Never leaves the device.
+fn encode_stop(stop: Stop) -> Vec<u8> {
+    let (case, device, number) = match stop {
+        Stop::NumberUsedTwice { device, number } => (0, device.0, number),
+        Stop::NumberMissing { device, number } => (1, device.0, number),
+        Stop::HistoriesDiffer { number } => (2, 0, number),
+        Stop::RowsDiffer { number } => (3, 0, number),
+    };
+    [case, device, number].map(u64::to_le_bytes).concat()
+}
+
+fn decode_stop(bytes: &[u8]) -> Option<Stop> {
+    let (numbers, []) = bytes.as_chunks::<8>() else {
+        return None;
+    };
+    let [case, device, number] = <[_; 3]>::try_from(numbers).ok()?.map(u64::from_le_bytes);
+    let device = DeviceId(device);
+    Some(match case {
+        0 => Stop::NumberUsedTwice { device, number },
+        1 => Stop::NumberMissing { device, number },
+        2 => Stop::HistoriesDiffer { number },
+        3 => Stop::RowsDiffer { number },
+        _ => return None,
+    })
 }

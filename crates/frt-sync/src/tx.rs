@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::change::Change;
-use crate::errors::Result;
+use crate::errors::{Result, Stop};
 use crate::schema::{IndexNo, TableNo};
 use crate::value::{Key, Row, Value};
 
@@ -38,6 +38,8 @@ pub struct Meta {
     pub log_hash: Hash,
     /// Hash of all confirmed rows.
     pub row_hash: Hash,
+    /// Why the space takes no more changes until it is repaired.
+    pub stopped: Option<Stop>,
 }
 
 /// An own change without a place in the log.
@@ -68,6 +70,28 @@ pub struct LogEntry {
     pub applied: bool,
     /// Hash over the log up to this entry.
     pub hash: Hash,
+}
+
+/// How much to read or send at once. The first element always counts as fitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limit {
+    pub count: usize,
+    /// For all encoded changes together.
+    pub bytes: usize,
+}
+
+impl Limit {
+    pub const NONE: Limit = Limit::count(usize::MAX);
+
+    pub const fn count(count: usize) -> Self {
+        let bytes = usize::MAX;
+        Self { count, bytes }
+    }
+
+    /// Whether another change of `len` bytes fits behind `count` others with `bytes`.
+    pub fn fits(self, count: usize, bytes: usize, len: usize) -> bool {
+        count < self.count && (count == 0 || bytes.saturating_add(len) <= self.bytes)
+    }
 }
 
 /// What is written together with the rows. Whatever is not in it stays as it is.
@@ -106,8 +130,8 @@ pub trait Tx {
     /// All own changes without a place in the log, by number.
     fn outbox(&self) -> Result<Vec<OutboxEntry>>;
 
-    /// At most `limit` entries of the log, beginning with the number `from`.
-    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>>;
+    /// Entries of the log, beginning with the number `from`.
+    fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>>;
 
     /// The number of the last change that was taken from each device.
     fn seen(&self) -> Result<BTreeMap<DeviceId, u64>>;

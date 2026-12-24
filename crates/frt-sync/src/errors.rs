@@ -34,6 +34,11 @@ pub enum Stop {
     NumberUsedTwice { device: DeviceId, number: u64 },
     /// The home has left out a change of a device.
     NumberMissing { device: DeviceId, number: u64 },
+    /// The logs are different up to this entry.
+    HistoriesDiffer { number: u64 },
+    /// The logs are the same up to this entry, but the rows are not. So a device has made a
+    /// mistake, or its files are damaged.
+    RowsDiffer { number: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

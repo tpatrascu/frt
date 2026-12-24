@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use fdb::{CdcEntry, CdcReader, Database, DbConfig, SqlSession};
 use frt_sync::errors::{Error, Result};
 use frt_sync::schema::{IndexNo, Schema, TableNo};
-use frt_sync::tx::{DeviceId, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx};
+use frt_sync::tx::{DeviceId, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx};
 use frt_sync::tx_fdb::{FdbStore, FdbTx, Hook, Point, row_from_fdb};
 use frt_sync::tx_mem::MemTx;
 use frt_sync::value::{Key, Row, Value};
@@ -94,7 +94,7 @@ impl<T: Tx> Tx for Faulty<'_, T> {
         self.inner.outbox()
     }
 
-    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>> {
+    fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>> {
         self.call()?;
         self.inner.log(from, limit)
     }
@@ -257,5 +257,5 @@ pub fn open(path: &Path, schema: &Schema) -> Result<FdbStore> {
         sync_on_commit: false,
         ..DbConfig::default()
     };
-    FdbStore::open(Arc::new(Database::open(path, config)?), schema.clone())
+    FdbStore::open_unsynced(Arc::new(Database::open(path, config)?), schema.clone())
 }

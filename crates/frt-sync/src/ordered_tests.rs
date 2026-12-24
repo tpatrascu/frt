@@ -9,7 +9,7 @@ use crate::schema::Schema;
 use crate::test_tables::{
     TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
-use crate::tx::{DeviceId, OutboxState, RowChange, Tx};
+use crate::tx::{DeviceId, Limit, OutboxState, RowChange, Tx};
 use crate::tx_mem::MemTx;
 use crate::value::{Row, Value};
 
@@ -70,7 +70,7 @@ impl<'a> Test<'a> {
 
     /// The device, its number and the result of each entry.
     fn log(&self) -> Vec<(DeviceId, u64, bool)> {
-        let entries = self.tx.log(1, usize::MAX).unwrap().into_iter();
+        let entries = self.tx.log(1, Limit::NONE).unwrap().into_iter();
         entries
             .map(|entry| (entry.device, entry.device_number, entry.applied))
             .collect()
@@ -86,7 +86,7 @@ impl<'a> Test<'a> {
     fn unchanged<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
         let read = |test: &Self| {
             let tx = &test.tx;
-            let records = (tx.meta(), tx.outbox(), tx.log(1, usize::MAX), tx.seen());
+            let records = (tx.meta(), tx.outbox(), tx.log(1, Limit::NONE), tx.seen());
             (tx.rows().clone(), records)
         };
         let before = read(self);
@@ -313,11 +313,45 @@ fn only_the_home_orders_and_a_space_begins_once() {
             Err(Error::Bug(_))
         ));
     });
-    let mut home = Test::new(&schema, HOME);
-    let first = entry(OTHER, 1, vec![insert(1, "a")]);
-    let result = home.unchanged(|home| home.receive(1, &[first]));
-    assert!(matches!(result, Err(Error::Bug(_))));
     let mut nowhere = MemTx::new(&schema);
     let result = test.member.local(&mut nowhere, &changes[0]);
     assert!(matches!(result, Err(Error::Bug(_))));
+}
+
+/// Its files are an old copy, and others still have the rest of the log.
+#[test]
+fn the_home_takes_back_entries_and_continues_after_its_own_numbers() {
+    let schema = schema();
+    let mut home = Test::new(&schema, HOME);
+    assert!(home.local(vec![insert(1, "a")]));
+    let lost = [
+        entry(OTHER, 1, vec![insert(2, "b")]),
+        entry(HOME, 2, vec![insert(3, "c")]),
+        entry(HOME, 3, vec![insert(1, "x")]),
+    ];
+    assert_eq!(home.receive(2, &lost), Ok(Taken::UpTo(4)));
+    assert_eq!(home.outbox(), []);
+    assert_eq!(home.log()[3], (HOME, 3, false));
+    assert!(home.confirmed(&[task(1, "a", 0), task(2, "b", 0), task(3, "c", 0)]));
+    assert!(home.local(vec![delete(1)]));
+    assert_eq!(home.log()[4], (HOME, 4, true));
+}
+
+#[test]
+fn a_stopped_space_can_be_read_but_not_changed() {
+    let schema = schema();
+    let stop = Stop::HistoriesDiffer { number: 1 };
+    for device in [HOME, ME] {
+        let mut test = Test::new(&schema, device);
+        assert!(test.local(vec![insert(1, "a")]));
+        test.member.stop(&mut test.tx, stop).unwrap();
+        test.unchanged(|test| {
+            let stopped = Err(Error::Stop(stop));
+            let first = entry(OTHER, 1, vec![insert(2, "b")]);
+            assert_eq!(test.receive(1, &[first]), stopped);
+            let local = test.member.local(&mut test.tx, &change(vec![delete(1)]));
+            assert_eq!(local, Err(Error::Stop(stop)));
+            assert_eq!(test.title(1), Some(text("a")));
+        });
+    }
 }

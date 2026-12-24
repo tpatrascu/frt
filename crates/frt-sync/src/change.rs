@@ -24,7 +24,7 @@
 use std::fmt;
 
 use crate::schema::{ColumnNo, Schema, Table, TableNo};
-use crate::tx::RowChange;
+use crate::tx::{DeviceId, RowChange};
 use crate::value::{Key, Row, Value};
 
 /// Each step changes one row, so this is also the largest number of rows.
@@ -112,11 +112,18 @@ pub enum Malformed {
     SetAndAdd(ColumnNo),
     /// `add` or `expect` in an insert, `set` or `add` in a delete.
     NotForOperation(Op),
+    UnknownMessage(u16),
+    /// More changes or entries than a message may have, or none.
+    WrongCount(usize),
+    /// Numbers of changes and entries begin with 1 and end before the largest number.
+    WrongNumber(u64),
+    /// A device appears twice or in the wrong order.
+    DeviceOrder(DeviceId),
 }
 
 impl fmt::Display for Malformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "malformed change: {self:?}")
+        write!(f, "malformed message: {self:?}")
     }
 }
 
@@ -171,8 +178,17 @@ impl Change {
             return Err(Malformed::TooLarge);
         }
         let mut input = Reader(bytes);
-        let mut content = input.record()?;
+        let change = Self::read(schema, &mut input)?;
         input.end()?;
+        Ok(change)
+    }
+
+    /// The same as [`Change::decode`] for a change inside a message.
+    pub(crate) fn read(schema: &Schema, input: &mut Reader) -> Result<Self, Malformed> {
+        let mut content = input.record()?;
+        if LENGTH + content.0.len() > MAX_CHANGE_BYTES {
+            return Err(Malformed::TooLarge);
+        }
         let count = content.length()?;
         if count > MAX_STEPS {
             return Err(Malformed::TooManySteps);
@@ -447,19 +463,20 @@ pub(crate) fn decode_effect(schema: &Schema, bytes: &[u8]) -> Result<Vec<RowChan
     Ok(effect)
 }
 
-struct Writer(Vec<u8>);
+/// Writes the parts of a message.
+pub(crate) struct Writer(pub(crate) Vec<u8>);
 
 impl Writer {
-    fn bytes(&mut self, bytes: &[u8]) {
+    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
 
-    fn number(&mut self, number: u16) {
+    pub(crate) fn number(&mut self, number: u16) {
         self.bytes(&number.to_le_bytes());
     }
 
     /// A length in bytes or a number of elements.
-    fn length(&mut self, length: usize) {
+    pub(crate) fn length(&mut self, length: usize) {
         let length = u32::try_from(length).expect("a change has at most MAX_CHANGE_BYTES");
         self.bytes(&length.to_le_bytes());
     }
@@ -475,26 +492,26 @@ impl Writer {
 }
 
 /// The bytes that were not read yet.
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
         let (array, rest) = self.0.split_first_chunk().ok_or(Malformed::Truncated)?;
         self.0 = rest;
         Ok(*array)
     }
 
-    fn number(&mut self) -> Result<u16, Malformed> {
+    pub(crate) fn number(&mut self) -> Result<u16, Malformed> {
         Ok(u16::from_le_bytes(self.array()?))
     }
 
-    fn length(&mut self) -> Result<usize, Malformed> {
+    pub(crate) fn length(&mut self) -> Result<usize, Malformed> {
         let length = u32::from_le_bytes(self.array()?);
         usize::try_from(length).map_err(|_| Malformed::Truncated)
     }
 
     /// Read a length and return that many bytes behind it.
-    fn record(&mut self) -> Result<Reader<'a>, Malformed> {
+    pub(crate) fn record(&mut self) -> Result<Reader<'a>, Malformed> {
         let length = self.length()?;
         let (record, rest) = self
             .0
@@ -505,7 +522,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Read `count` elements that take at least `min_len` bytes each.
-    fn list<T>(
+    pub(crate) fn list<T>(
         &mut self,
         count: usize,
         min_len: usize,
@@ -532,7 +549,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn end(&self) -> Result<(), Malformed> {
+    pub(crate) fn end(&self) -> Result<(), Malformed> {
         if self.0.is_empty() {
             Ok(())
         } else {

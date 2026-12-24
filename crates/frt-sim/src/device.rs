@@ -10,7 +10,9 @@ use frt_sync::errors::{Error, Result, Stop};
 use frt_sync::hash::{RowSum, after_entry};
 use frt_sync::ordered::{Entry, Member, Taken};
 use frt_sync::schema::Schema;
-use frt_sync::tx::{DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, RowChange, Tx};
+use frt_sync::tx::{
+    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, RowChange, Tx,
+};
 use frt_sync::tx_mem::MemTx;
 use frt_sync::value::Value;
 
@@ -73,7 +75,7 @@ fn content<T: Store>(tx: &T) -> Result<Content> {
         rows: tx.all_rows()?,
         meta: tx.meta()?,
         outbox: tx.outbox()?,
-        log: tx.log(0, usize::MAX)?,
+        log: tx.log(0, Limit::NONE)?,
         seen: tx.seen()?,
     })
 }
@@ -132,6 +134,7 @@ impl<'a> Model<'a> {
                 log_number: self.log.len() as u64,
                 log_hash: self.log_hash(),
                 row_hash: RowSum::of(confirmed).0,
+                stopped: None,
             }),
             outbox,
             log: self.log.clone(),

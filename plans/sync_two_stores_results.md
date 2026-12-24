@@ -88,7 +88,7 @@ The rows are shorter than in the plan's table, so only the ratio can be compared
 
 - **C:** Nothing prevents another unique index from being created **while** a store is open. The next `write` that violates it would be reported as our mistake. The store has to refuse such an index for shared tables. *Done in phase C.*
 - **C:** From phase A: nothing checks yet that all steps of a change belong to the space of its log. *Done in phase C.*
-- **D:** `FdbStore::open` accepts `sync_on_commit = false`. Rule 7 of phase D has to refuse it, except in tests.
+- **D:** `FdbStore::open` accepts `sync_on_commit = false`. Rule 7 of phase D has to refuse it, except in tests. *Done in phase D.*
 - **E:** A run with fdb takes 11 ms alone, but took 37 ms with five processes at once, while other tests were running too. The processes used only a quarter of a core each, so they probably waited for the disk. A directory in memory could help, since the runs do not simulate a power failure. I have not tried it.
 
 ## C — One store
@@ -126,7 +126,51 @@ These runs contain 4,414 blocked changes that applied in the end. At first, ther
 
 ### Open for the next phases
 
-- **D:** `receive` refuses to run on the home. Rule 6, by which a home takes back entries that it has lost, needs it.
-- **D:** `HistoriesDiffer` and `RowsDiffer` become further cases of `Stop`.
+- **D:** `receive` refuses to run on the home. Rule 6, by which a home takes back entries that it has lost, needs it. *Done in phase D.*
+- **D:** `HistoriesDiffer` and `RowsDiffer` become further cases of `Stop`. *Done in phase D.*
 - **G:** `receive` reads the whole outbox every time. With many own changes, this counts in the measurements.
 - **S1:** A unique index that fdb is still building is not tested. The store should not let apps create one on a shared table at all.
+
+## D — Two stores
+
+**Done** on 2026-12-24 with fdb `8366dba`.
+
+The tests use three devices, which make seven changes apart from each other, two of them in conflict. Then they meet. In the end, all logs, rows and hashes must be equal and all outboxes empty. Every message is encoded and decoded on its way.
+
+| Exit check | Result |
+| --- | --- |
+| A test for each rule | 27 new tests, 78 in `frt-sync` altogether |
+| Both sides send at once | Passes in memory and with three fdb databases |
+| Every message twice, and the latest one first | Passes |
+| Cut into other portions that overlap, mixed with loss, repetition and any order | 300 random runs |
+| A lost answer | Each message is lost once. The next contact makes up for it |
+| An entry through a third store | Passes, also for changes that come before the home is there |
+| The exchange comes to rest | Yes. If nobody lacks anything, a new contact costs one message in each direction |
+
+Two more cases: every call of the database fails once during the exchange, on each device. And the home returns to an old copy, fetches what it has lost, and only then gives out numbers.
+
+The runs of phases A and C were repeated because shared code has changed: 100,000 runs of changes and 50,000 of one device in memory, 500 of each with fdb, and 20 with a copy at every write. No difference.
+
+**A mistake in the first version:** the home answered a device that was behind with entries and also with its own `Have`. If the `Have` always came first, the device answered that it still lacked the entries, without end. The test with the latest message first found it. Now whoever sends entries sends nothing else.
+
+**Planted mistakes.** I tried 27 in copies of the code, among them number 12 of the plan. The first tests missed five: a missing answer after a gap, a gap in the own changes that is not noticed, devices in the wrong order in a message, and two that only cost more messages. With three more tests and one that was extended, all 27 are found. Number 13, a message before the commit, is left for phase E: a session returns messages only after saving, so only the program around it could make this mistake.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **`Entries` contains the hash of the log before its first entry** | So a device notices a different history from the entries alone, even if a `Have` was lost |
+| **`Have` contains the hash of the rows** | Rule 4 needs it |
+| **The reason for a stop is saved** | Otherwise the space would go on after a restart |
+| **While the home fetches lost entries, it refuses changes of its user** as a problem of this device, and ignores those of others | Their numbers may be used already. The others send theirs again afterwards |
+| **A device that finds its own number too low stops at once,** even without a new change | It is an old copy, and its next change would use a number twice |
+| **A session remembers only its partners** and how far the home is behind | After a restart, it simply says again what it has |
+| **`FdbStore::open_unsynced`** for tests | `open` refuses a database that does not sync its commits |
+
+### Open for the next phases
+
+- **E:** The exchange with fdb is only tested with a short sequence so far. Crashes between saving and sending are missing.
+- **G:** `changes` reads the whole outbox for each message.
+- **Y4:** A device that stops does not tell the others. If it is the only one with the lost entries of the home, the home waits for them and takes no changes until it is restarted.
+- **Y4:** If the home returns to an old copy and its user makes a change before it meets anybody, the histories differ and the space stops. This is noticed, but not repaired.
+- **Y2:** Nothing is signed yet, so a device with a mistake can stop the space on others.

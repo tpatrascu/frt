@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::errors::{Error, Result};
 use crate::schema::{IndexNo, Schema, TableNo};
-use crate::tx::{DeviceId, LogEntry, Meta, OutboxEntry, OutboxWrite, Records, RowChange, Tx};
+use crate::tx::{
+    DeviceId, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite, Records, RowChange, Tx,
+};
 use crate::value::{Key, Row, Value};
 
 #[derive(Debug, Clone)]
@@ -105,9 +107,18 @@ impl Tx for MemTx<'_> {
         Ok(self.outbox.values().cloned().collect())
     }
 
-    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>> {
-        let entries = self.log.range(from..).take(limit);
-        Ok(entries.map(|(_, entry)| entry.clone()).collect())
+    fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>> {
+        let mut entries = Vec::new();
+        let mut bytes = 0;
+        for entry in self.log.range(from..).map(|(_, entry)| entry) {
+            let len = entry.change.encoded_len();
+            if !limit.fits(entries.len(), bytes, len) {
+                break;
+            }
+            bytes += len;
+            entries.push(entry.clone());
+        }
+        Ok(entries)
     }
 
     fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {

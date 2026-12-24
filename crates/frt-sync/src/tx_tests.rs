@@ -20,17 +20,18 @@ use crate::test_tables::{
     NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
 use crate::tx::{
-    DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
+    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
+    RowChange, Tx,
 };
 use crate::tx_fdb::{FdbStore, FdbTx, Point};
 use crate::tx_mem::MemTx;
 use crate::value::{Key, Row, Value};
 
 /// A new directory that is deleted in the end.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("frt_sync_{}_{number}", std::process::id());
@@ -57,8 +58,8 @@ fn database(path: &Path, config: DbConfig) -> Arc<Database> {
     Arc::new(Database::open(path, config).unwrap())
 }
 
-fn open(dir: &TempDir) -> FdbStore {
-    FdbStore::open(database(&dir.0, config()), schema()).unwrap()
+pub(crate) fn open(dir: &TempDir) -> FdbStore {
+    FdbStore::open_unsynced(database(&dir.0, config()), schema()).unwrap()
 }
 
 /// The space of the rows in [`crate::test_tables`].
@@ -84,6 +85,7 @@ fn meta(next_number: u64) -> Meta {
         log_number: 2,
         log_hash: Hash([1; 32]),
         row_hash: Hash([2; 32]),
+        stopped: None,
     }
 }
 
@@ -136,7 +138,7 @@ fn content(tx: &dyn Tx) -> Result<Content> {
             .collect::<Result<_>>()?,
         tx.meta()?,
         tx.outbox()?,
-        tx.log(0, usize::MAX)?,
+        tx.log(0, Limit::NONE)?,
         tx.seen()?,
     ))
 }
@@ -182,9 +184,9 @@ fn rows_and_records_are_written_together() {
             BTreeMap::from([(DeviceId(3), 13), (DeviceId(4), 1), (DeviceId(5), 0)]),
         );
         assert_eq!(content(tx).unwrap(), expected);
-        assert_eq!(tx.log(2, 1).unwrap(), [entry(2)]);
-        assert_eq!(tx.log(4, 9).unwrap(), []);
-        assert_eq!(tx.log(1, 0).unwrap(), []);
+        assert_eq!(tx.log(2, Limit::count(1)).unwrap(), [entry(2)]);
+        assert_eq!(tx.log(4, Limit::count(9)).unwrap(), []);
+        assert_eq!(tx.log(1, Limit::count(0)).unwrap(), []);
 
         // Whatever is not mentioned stays.
         tx.write(&[], &Records::default()).unwrap();
@@ -253,7 +255,7 @@ fn spaces_have_records_of_their_own_and_everything_survives_closing() {
             let other = store.space(space);
             assert_eq!(other.meta().unwrap(), None);
             assert_eq!(other.outbox().unwrap(), []);
-            assert_eq!(other.log(0, 9).unwrap(), []);
+            assert_eq!(other.log(0, Limit::count(9)).unwrap(), []);
             assert_eq!(other.seen().unwrap(), BTreeMap::new());
             drop(other);
             let empty = Records {
@@ -267,7 +269,10 @@ fn spaces_have_records_of_their_own_and_everything_survives_closing() {
     };
     let store = open(&dir);
     assert_eq!(content(&store.space(SPACE)).unwrap(), before);
-    assert_eq!(store.space(SPACE + 1).log(0, 9).unwrap(), [entry(1)]);
+    assert_eq!(
+        store.space(SPACE + 1).log(0, Limit::count(9)).unwrap(),
+        [entry(1)]
+    );
 }
 
 /// Reads, applies a change and writes, as the store will.
@@ -393,7 +398,7 @@ fn a_full_database_is_a_problem_of_this_device() {
         max_database_bytes: Some(512 * 32 * 1024),
         ..config()
     };
-    let store = FdbStore::open(database(&dir.0, config), schema()).unwrap();
+    let store = FdbStore::open_unsynced(database(&dir.0, config), schema()).unwrap();
     let mut tx = store.space(SPACE);
     let mut long = task(0, "", 0);
     long[usize::from(NOTE.0)] = text(&"x".repeat(1_000_000));
@@ -507,7 +512,8 @@ fn tables_with_other_unique_indexes_are_refused() {
     tx.write(&[row(2, None, Some("b"))], &Records::default())
         .unwrap();
     drop(tx);
-    let again = |store: &FdbStore| FdbStore::open(Arc::clone(store.db()), schema()).map(|_| ());
+    let again =
+        |store: &FdbStore| FdbStore::open_unsynced(Arc::clone(store.db()), schema()).map(|_| ());
     again(&store).unwrap();
     sql(&store, "CREATE UNIQUE INDEX only_once ON tasks (id)").unwrap();
     assert!(matches!(again(&store), Err(Error::Bug(_))));
@@ -616,7 +622,7 @@ fn fdb_and_we_agree_which_values_are_equal() {
     let schema = one_table_per_type();
     assert_eq!(schema.tables().count(), values.len());
     let dir = TempDir::new();
-    let store = FdbStore::open(database(&dir.0, config()), schema.clone()).unwrap();
+    let store = FdbStore::open_unsynced(database(&dir.0, config()), schema.clone()).unwrap();
     // Each pair gets a space, so that it has nothing to do with the others.
     let mut space = 0;
     for (no, mut values) in (0..).zip(values) {
@@ -687,7 +693,7 @@ fn the_longest_key_of_a_schema_fits() {
             page_size,
             ..config()
         };
-        let store = FdbStore::open(database(&dir.0, config), schema.clone());
+        let store = FdbStore::open_unsynced(database(&dir.0, config), schema.clone());
         let Ok(store) = store else {
             assert_eq!(page_size, 8 * 1024);
             continue;
@@ -704,4 +710,14 @@ fn the_longest_key_of_a_schema_fits() {
         tx.write(&[change], &Records::default()).unwrap();
         assert_eq!(tx.get(TableNo(0), &key).unwrap(), Some(key.0));
     }
+}
+
+/// A power failure could take back what others already have.
+#[test]
+fn a_database_that_does_not_sync_its_commits_is_refused() {
+    let dir = TempDir::new();
+    let unsynced = FdbStore::open(database(&dir.0, config()), schema());
+    assert!(matches!(unsynced.map(|_| ()), Err(Error::Bug(_))));
+    let dir = TempDir::new();
+    FdbStore::open(database(&dir.0, DbConfig::default()), schema()).unwrap();
 }

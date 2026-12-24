@@ -250,7 +250,7 @@ mod tests {
         LARGE, NOTE, SMALL, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text,
         update,
     };
-    use crate::tx::{DeviceId, LogEntry, Meta, OutboxEntry, Records};
+    use crate::tx::{DeviceId, Limit, LogEntry, Meta, OutboxEntry, Records};
     use crate::tx_mem::MemTx;
 
     /// Two tasks, `1: a` and `2: b`.
@@ -494,7 +494,7 @@ mod tests {
             unreachable!()
         }
 
-        fn log(&self, _: u64, _: usize) -> Result<Vec<LogEntry>> {
+        fn log(&self, _: u64, _: Limit) -> Result<Vec<LogEntry>> {
             unreachable!()
         }
 

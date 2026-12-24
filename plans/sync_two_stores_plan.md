@@ -85,7 +85,8 @@ frt/
       src/tx_fdb.rs          Tx on an fdb transaction
       src/errors.rs          what each error of fdb means
       src/ordered.rs         outbox, log, home, undo and repeat
-      src/exchange.rs        Have, Changes, Entries
+      src/message.rs         Have, Changes, Entries, and their encoding
+      src/exchange.rs        who sends what, and when
       src/hash.rs            running hash of the log, hash of the rows
     frt-sim/                 the test program
       src/reference.rs       the simple version to compare with
@@ -217,15 +218,15 @@ Crash before and after every write inside each function, and repeat the check wi
 
 ## 7. D — Two stores
 
-Work on `exchange.rs`. There are three messages:
+Work on `message.rs` and `exchange.rs`. There are three messages:
 
 ```text
-Have    { space, log: (number, hash), seen: [(device, number)] }
+Have    { space, log: (number, hash), row_hash, seen: [(device, number)] }
 Changes { space, device, first_number, [change] }                      // only to the home
-Entries { space, first_number, [(device, device_number, change)] }
+Entries { space, first_number, hash_before, [(device, device_number, change)] }
 ```
 
-1. On `Have`, answer with what the partner lacks: entries after its number, and changes from the outbox after `seen` if it is the home. At most 500 entries or 4 MB per message.
+1. On `Have`, answer with what the partner lacks: entries after its number, and changes from the outbox after `seen` if it is the home. At most 500 entries or 4 MB per message. Whoever sends entries sends no `Have` with them: it could overtake them, and the partner would answer that it still lacks them, without end.
 2. After each batch that was saved, send a new `Have`. There is no other acknowledgement.
 3. Compare the running hashes at the number of the shorter log. If they differ, stop the space with `HistoriesDiffer`.
 4. If both logs have the same number, compare the hashes of the rows too. If they differ, stop with `RowsDiffer`.

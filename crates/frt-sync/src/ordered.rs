@@ -62,6 +62,7 @@ impl Member<'_> {
             log_number: 0,
             log_hash: Hash::default(),
             row_hash: Hash::default(),
+            stopped: None,
         };
         let records = Records {
             meta: Some(meta),
@@ -145,16 +146,15 @@ impl Member<'_> {
         Ok(Taken::UpTo(number))
     }
 
-    /// On all other devices: take entries of the log. The first of them has the number `first`, and
-    /// the others follow.
+    /// Take entries of the log. The first of them has the number `first`, and the others follow.
+    ///
+    /// The home needs this only if it has returned to an older copy of its files. Then others still
+    /// have the entries that it has lost.
     ///
     /// Takes only a part of many entries, so that the user can make a change in between. Call it
     /// again until it has reached the last one.
     pub fn receive<T: Tx>(&self, tx: &mut T, first: u64, entries: &[Entry]) -> Result<Taken> {
         let mut meta = self.meta(tx)?;
-        if meta.home == self.device {
-            return Err(Error::Bug("the home itself decides the order".into()));
-        }
         let Some(new) = after(meta.log_number, first, entries) else {
             let next = meta.log_number + 1;
             return Ok(Taken::Gap { next });
@@ -175,8 +175,8 @@ impl Member<'_> {
         // Only confirmed changes are left in `rows` now.
         let mut records = Records::default();
         for entry in new {
-            self.check_number(&meta, &seen, &mut outbox, entry)?;
-            if entry.device == self.device {
+            self.check_number(&mut meta, &seen, &mut outbox, entry)?;
+            if entry.device == self.device && meta.home != self.device {
                 (records.outbox).insert(entry.device_number, OutboxWrite::Remove);
             }
             seen.insert(entry.device, entry.device_number);
@@ -201,15 +201,31 @@ impl Member<'_> {
         Ok(Taken::UpTo(number))
     }
 
-    fn meta<T: Tx>(&self, tx: &T) -> Result<Meta> {
-        tx.meta()?
-            .ok_or_else(|| Error::Bug(format!("space {} does not exist", self.space)))
+    /// The state of the space, if it still takes changes.
+    pub(crate) fn meta<T: Tx>(&self, tx: &T) -> Result<Meta> {
+        let meta = (tx.meta()?)
+            .ok_or_else(|| Error::Bug(format!("space {} does not exist", self.space)))?;
+        match meta.stopped {
+            Some(stop) => Err(Error::Stop(stop)),
+            None => Ok(meta),
+        }
+    }
+
+    /// Take no more changes from now on, also after a restart. The space can still be read.
+    pub fn stop<T: Tx>(&self, tx: &mut T, stop: Stop) -> Result<()> {
+        let mut meta = self.meta(tx)?;
+        meta.stopped = Some(stop);
+        let records = Records {
+            meta: Some(meta),
+            ..Records::default()
+        };
+        tx.write(&[], &records)
     }
 
     /// Check that an entry continues the changes of its author. An own one leaves `outbox`.
     fn check_number(
         &self,
-        meta: &Meta,
+        meta: &mut Meta,
         seen: &BTreeMap<DeviceId, u64>,
         outbox: &mut VecDeque<OutboxEntry>,
         entry: &Entry,
@@ -226,6 +242,11 @@ impl Member<'_> {
             return Err(Error::Stop(Stop::NumberMissing { device, number }));
         }
         if device != self.device {
+            return Ok(());
+        }
+        if meta.home == self.device {
+            // It has no outbox. All its changes are in the log, so it has lost this one.
+            meta.next_number = number + 1;
             return Ok(());
         }
         if number >= meta.next_number {
