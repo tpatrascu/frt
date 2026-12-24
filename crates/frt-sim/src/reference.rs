@@ -41,13 +41,19 @@ impl<'a> Reference<'a> {
     /// Apply the next change of the log, or say why it does not apply.
     pub fn apply(&mut self, change: &Change) -> Result<(), Reason> {
         let mut tables = self.tables.clone();
+        let mut sizes = Vec::new();
         for (number, step) in change.steps().iter().enumerate() {
             let table = self.schema.table(step.table).unwrap();
             let rows = tables.get_mut(&step.table).unwrap();
+            sizes.push(size(rows.get(&step.key)));
             apply_step(table, rows, step).map_err(|problem| Reason::Step {
                 step: number,
                 problem,
             })?;
+            sizes.push(size(rows.get(&step.key)));
+            if number >= 1 && sizes.iter().sum::<usize>() > self.schema.row_limit() {
+                return Err(Reason::RowsTooLarge { step: number });
+            }
         }
         if let Some(index) = duplicate(self.schema, &tables) {
             return Err(Reason::UniqueTaken(index));
@@ -55,6 +61,21 @@ impl<'a> Reference<'a> {
         self.tables = tables;
         Ok(())
     }
+}
+
+/// Eight bytes for each value, and whatever a text or bytes contain.
+fn size(row: Option<&Row>) -> usize {
+    let mut size = 0;
+    for value in row.into_iter().flatten() {
+        size += 8;
+        if let Value::Text(text) = value {
+            size += text.len();
+        }
+        if let Value::Bytes(bytes) = value {
+            size += bytes.len();
+        }
+    }
+    size
 }
 
 fn apply_step(table: &Table, rows: &mut BTreeMap<Key, Row>, step: &Step) -> Result<(), Problem> {

@@ -144,7 +144,7 @@ No database yet.
    ```
 
 3. Write the encoding by hand, following the [IPC document](../specs/frt_ipc.md#31-the-language): fixed sizes, little-endian, lengths first. **Each change has exactly one encoding,** because hashes are compared. The decoder refuses unknown tables, columns and types, columns twice or in the wrong order, and bytes left over.
-4. Set limits, the same for all devices: 10,000 rows and 4 MB per change, and a maximum length for every text column. Columns that can be in an index, including the indexes that apps add on a single device, together take at most 4,064 bytes as fdb encodes them, including 8 bytes for the row ID. That is the limit at a page size of 16 KiB. fdb also allows 8 KiB, where it is only 2,016 bytes, so the store does not open such a database.
+4. Set limits, the same for all devices: 10,000 rows and 4 MB per change, 32 MB for the rows that it touches (added in [phase G](sync_two_stores_results.md#g--measurements-and-decision)), and a maximum length for every text column. Columns that can be in an index, including the indexes that apps add on a single device, together take at most 4,064 bytes as fdb encodes them, including 8 bytes for the row ID. That is the limit at a page size of 16 KiB. fdb also allows 8 KiB, where it is only 2,016 bytes, so the store does not open such a database.
 5. Write `rows.rs`: rows that were read or changed, on top of a `Tx`. At the end, it gives the difference between start and end for each row. Rows that are the same again are not in it.
 6. Write `apply_change`. It works on a layer of its own that is merged only if everything succeeds. A change does not apply if:
    - `expect` does not match. Compare as fdb does: `NULL` equals `NULL`, `-0.0` differs from `0.0`.
@@ -300,7 +300,7 @@ cargo run --locked --release -p frt-sim -- --store fdb --runs 500         # from
 cargo run --locked --release -p frt-sim -- --test crashes --store fdb --runs 20   # from C
 ```
 
-After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Without `--test`, the program runs the changes of phase A, the device of phase C, and the worlds of phase E without and with old copies (`changes`, `device`, `world`, `old-copies`). With `TMPDIR` in memory, such as `/dev/shm/frt`, the runs with fdb do not wait for the disk. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
+After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Without `--test`, the program runs the changes of phase A, the device of phase C, and the worlds of phase E without and with old copies (`changes`, `device`, `world`, `old-copies`). With `TMPDIR` in memory, such as `/dev/shm/frt`, the runs with fdb do not wait for the disk. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. The times of phase G come from `cargo run --release -p frt-sim --example times`, on an idle computer and with `TMPDIR` on a disk. Delete `/var/tmp/frt` after the last phase.
 
 ## 12. Main risks
 

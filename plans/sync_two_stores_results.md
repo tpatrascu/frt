@@ -281,3 +281,102 @@ With these improvements, the runs without planted mistakes were repeated, with n
 The library did not change in this phase, so the 10,000 runs with fdb and the million in memory from phase E were not repeated.
 
 Nothing new is open. The points for G and Y4 from phase E remain.
+
+## G — Measurements and decision
+
+**Done** on 2026-12-25 with fdb `8366dba`.
+
+**The design holds, with one new rule.** Of the three reasons to change it before Y2, one applied:
+
+| Question | Answer |
+| --- | --- |
+| Does receiving an entry take more than 16 ms with 100 own changes? | **No.** 2.3 ms, and less than 3.2 ms in 95 % of all cases |
+| Can one change still block a space for everybody? | **It could,** by using up the memory of every device. A new limit prevents that, see below |
+| Does the exchange come to rest? | **Yes,** in all random runs. 10,000 entries need 44 messages in total |
+
+### The new rule
+
+A change was limited to 10,000 steps and 4 MB, but not in what it touches. A short change can add 1 to a counter in many rows with long texts, and every device has to load these rows, about eight times:
+
+| Change | Rows | Before | With the limit |
+| --- | --- | --- | --- |
+| 28 KB, 400 steps | 200 MB | 1.5 GB of additional memory, 16 s on a busy computer | Does not apply. No additional memory, 0.1 s |
+
+With 10,000 such rows, it would have been about 40 GB. Every device would have failed, again after each restart, because the change has its place in the log.
+
+- **The rows of a change may have 32 MB together,** counted before and after each step: 8 bytes for each value, plus the length of texts and bytes. This depends only on the change and the confirmed rows, so all devices decide the same. The reason is `RowsTooLarge`.
+- **The first step always counts as fitting.** Otherwise nobody could change or delete a very long row.
+- **A transaction takes no further entry after 32 MB of rows.** Many allowed changes could fill the memory too. Devices may differ here, because it changes no result.
+- **Random runs reach the limit,** because their tables have one of 1,000 bytes. The simple version contains the rule too, written separately. One in 200 changes is refused because of it.
+
+**Checked again,** because the rules have changed: with fdb, 10,000 runs with several devices, 1,000 with old copies, 300 with one device and 10 with a crash at every write, and 32,000 in memory. No failure. Seven planted mistakes in the new code were all found by unit tests, two of them also by the random runs.
+
+### Times
+
+`crates/frt-sim/examples/times.rs` measures with the real code, from the bytes of a message to the bytes of the answer. Every commit is on disk before the answer. 100,000 tasks, one live view of all of them in memory, a cache of 16 MiB (fdb's default), an i7-1165G7. Syncing the disk alone takes 1.1 ms. Other programs used less than a fifth of the processor, unless noted otherwise. Disturbed runs were repeated.
+
+| Own changes | New entries | Median | 95 % are faster than | Median with 128 MiB cache |
+| --- | --- | --- | --- | --- |
+| 0 | 1 | 1.4 ms | 2.4 ms | 1.4 ms |
+| 10 | 1 | 1.5 ms | 2.4 ms | 1.5 ms |
+| **100** | **1** | **2.3 ms** | **3.2 ms** | 2.9 ms |
+| 100, all on one row | 1 | 1.8 ms | 2.5 ms | 1.9 ms |
+| 1,000 | 1 | 20 ms | 21 ms | 13 ms |
+| 1,000, all on one row | 1 | 4.6 ms | 5.7 ms | 4.9 ms |
+| 0 | 1,000 | 82 ms | | 58 ms |
+| 100 | 1,000 | 90 ms | | 68 ms |
+| 1,000 | 1,000 | 166 ms | | 70 ms |
+
+An own change of the user takes 1.3 ms, no matter how many are waiting.
+
+**Ten million tasks,** 3.2 GB, of which 100,000 are in the live view, with the same cache of 16 MiB. The changed rows are spread over the whole table:
+
+| Own changes | New entries | Median | 95 % are faster than |
+| --- | --- | --- | --- |
+| 0 | 1 | 2.3 ms | 3.4 ms |
+| 100 | 1 | 3.3 ms | 5.1 ms |
+| 1,000 | 1 | 32 ms | 33 ms |
+| 0 | 1,000 | 0.60 s | |
+| 1,000 | 1,000 | 0.52 s | |
+
+An own change takes 1.8 ms. So a single entry hardly depends on the size of the table, but many entries for scattered rows take six times as long as in the small one. Almost every row is on a page of its own then, and fdb read and wrote about 200 KB per entry.
+
+In earlier attempts, one in twenty transactions took 17 to 18 ms, and one round of 1,000 entries 13 s. Before those, the program had just copied the 3.2 GB, and the system was still writing them. Now it waits for that first, and the slow ones are gone. **On a real device, the same can happen when another program writes a lot.**
+
+**Long absence.** Both sides in one process, until nobody has anything more to say:
+
+| Entries missed | Own changes | Total | Longest message |
+| --- | --- | --- | --- |
+| 10,000 | 0 | 0.8 s | 44 ms |
+| 10,000 | 100 | 1.0 s | 51 ms |
+| 10,000 | 1,000 | 1.8 s | 84 ms |
+| 0 | 1,000 | 0.1 s | 24 ms |
+| 0 | 10,000 | 3.9 s, while other programs used a third of the processor | 0.25 s |
+
+During the longest message, changes of the user wait. `changes` and `receive` read the whole outbox each time. That takes 2 ms for 1,000 own changes and 25 ms for 10,000, so it stays as it is. Somebody who works offline long enough for more than that would notice it.
+
+**100,000 changes to the same five rows do not get slower:** 0.18 to 0.19 ms each from beginning to end, without waiting for the disk. Changes to 100,000 different rows took 0.24 to 0.26 ms. The files grew by 30 MB in both cases, evenly.
+
+**The largest allowed changes:**
+
+| Change | Receive | Own change | An entry while it is unconfirmed |
+| --- | --- | --- | --- |
+| 10,000 steps, 0.7 MB | 0.33 s | 0.33 s | 0.10 s |
+| 1,900 long texts, 3.9 MB | 0.33 s | 0.08 s | 0.06 s |
+
+### Bytes per change
+
+| | Change itself | Old and new rows in the outbox | Files, with its entry in the log | Files, while it is in the outbox |
+| --- | --- | --- | --- | --- |
+| Add to a counter | 78 | 249 | 307 | 569 |
+| New title | 169 | 249 | 589 | 851 |
+| New task | 171 | 135 | 746 | 858 |
+
+The files include the row itself, its older versions and the indexes. **The encoding stays as it is.** Phase A left open whether its 6 bytes per value and 4 per record matter. For the smallest change, they are more than half of the 78 bytes, but the files need four times as much anyway.
+
+### Open for the next steps
+
+- **Y2:** Signatures and encryption are not in any of these times. Checking one signature took 0.25 ms in an earlier test, so it will cost more than applying the entry.
+- **Y3:** Reading the outbox only from a certain number would save time for somebody with many thousands of own changes.
+- **S1:** The store must tell the user when a change is refused because its rows are too large. An app can then divide it.
+- **Y4** and **S1:** The points from earlier phases remain.

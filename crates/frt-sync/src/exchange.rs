@@ -197,7 +197,15 @@ impl<'a> Session<'a> {
         if meta.home != me || changes.device == me || self.has_lost_entries(meta) {
             return Ok(vec![]);
         }
-        let taken = (self.member).order(tx, changes.device, changes.first, &changes.changes)?;
+        let last = changes.first - 1 + changes.changes.len() as u64;
+        let order =
+            |tx: &mut T| (self.member).order(tx, changes.device, changes.first, &changes.changes);
+        let mut taken = order(tx)?;
+        while let Taken::UpTo(number) = taken
+            && number < last
+        {
+            taken = order(tx)?;
+        }
         self.after(tx, meta, from, taken)
     }
 

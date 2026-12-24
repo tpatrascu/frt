@@ -2,7 +2,7 @@
 
 **Status:** draft for discussion, 2026-12-23. The central algorithm was tested against fdb. Nothing else is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), section 11.
-**Based on:** measurements with fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)). The facts that ordered changes rely on were checked again at `7017bb2` ([plan](../plans/sync_two_stores_plan.md#2-what-was-checked-beforehand)).
+**Based on:** measurements with fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)). The facts that ordered changes rely on were checked again at `7017bb2` ([plan](../plans/sync_two_stores_plan.md#2-what-was-checked-beforehand)). Step Y1 is built and measured with fdb `8366dba` ([results](../plans/sync_two_stores_results.md)).
 **Waiting on you:** nothing. Your decisions are in [section 14](#14-decided).
 
 ## 1. Summary
@@ -106,7 +106,7 @@ In a model with 10,000 random runs in which the home went back to an older copy,
 - **`seen` contains only what has changed** since the last `Have`. The complete list for 1,000 devices would be about 12 KB.
 - **Receipts are collected.** A device passes on the highest numbers it knows of all others, not one message for each.
 - **The home should be a device that is usually on.** Without it, everybody continues to work, but nothing is *Confirmed*. With a laptop as home, that affects hundreds of people. A desktop computer of a member is enough, a server is not required.
-- **Load:** if 500 people make one change per minute each, that is about 8 per second. A device can catch up about 12,900 entries per second in my test, without checking signatures.
+- **Load:** if 500 people make one change per minute each, that is about 8 per second. A device can catch up about 12,000 entries per second in my test, without checking signatures.
 
 None of this is tested with more than a few copies in one process.
 
@@ -177,22 +177,23 @@ on new log entries E, in one transaction:
 
 **Tested with fdb.** 1,000 own changes to 1,000 rows were undone and repeated around one foreign change. The view reported **one** change with two rows, the old and new version of the foreign row. So nothing flickers.
 
-| Own unconfirmed changes | New entries | Time for the transaction |
-| --- | --- | --- |
-| 0 | 1 | 0.07 ms |
-| 10 | 1 | 0.6 ms |
-| 100 | 1 | 3.7 ms |
-| 1,000 | 1 | 41 ms |
-| 0 | 1,000 | 28 ms |
-| 100 | 1,000 | 31 ms |
-| 1,000 | 1,000 | 65 ms |
+| Own unconfirmed changes | New entries | Median | 95 % are faster than |
+| --- | --- | --- | --- |
+| 0 | 1 | 1.4 ms | 2.4 ms |
+| 10 | 1 | 1.5 ms | 2.4 ms |
+| 100 | 1 | 2.3 ms | 3.2 ms |
+| 1,000 | 1 | 20 ms | 21 ms |
+| 1,000, all on one row | 1 | 4.6 ms | 5.7 ms |
+| 0 | 1,000 | 82 ms | |
+| 100 | 1,000 | 90 ms | |
+| 1,000 | 1,000 | 166 ms | |
 
-That is about 0.04 ms per own change and 0.03 ms per new entry, with every step written to fdb. **Working in memory and writing only the difference is faster:** in a later test with 100 own changes and one new entry, 1.3 instead of 9.4 ms, on a computer that was busy with other work, and 0.5 instead of 2.9 ms on an idle one at `7017bb2`. It also means that only our code decides whether a change applies, and never fdb. The store applies entries without the rights of any app, since these differ between devices. A disk or database that is full, or a view that makes the commit fail, is a problem of this device and is never recorded as "no longer applies". Live queries of apps cannot cause this anymore: fdb gives up a [view in memory](frt_store.md#8-limits-per-app) that fails, and the commit goes on.
+These are the times of the [real code](../plans/sync_two_stores_results.md#g--measurements-and-decision), from the bytes of a message to the bytes of the answer, with a live view and with every commit safely on disk. About 1.3 ms of each transaction is that commit. An own change costs about 0.02 ms, or less with a larger cache. With ten million rows instead of 100,000, 100 own changes and one new entry take 3.3 ms, but 1,000 entries for scattered rows take 0.6 s. **All steps happen in memory, and only the difference is written.** Writing every step to fdb took about ten times as long. It also means that only our code decides whether a change applies, and never fdb. The store applies entries without the rights of any app, since these differ between devices. A disk or database that is full, or a view that makes the commit fail, is a problem of this device and is never recorded as "no longer applies". Live queries of apps cannot cause this anymore: fdb gives up a [view in memory](frt_store.md#8-limits-per-app) that fails, and the commit goes on.
 
 Three rules follow:
 
-- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long.
-- **Wait a moment when working offline for long.** With 1,000 own changes, each foreign entry costs 41 ms. The store therefore collects foreign entries for up to a second in that case.
+- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long. A transaction also ends after 32 MB of rows, so that long rows do not fill the memory.
+- **Wait a moment when working offline for long.** With 1,000 own changes, a single foreign entry costs 20 ms. The store therefore collects foreign entries for up to a second in that case.
 - **Only the log decides.** A change that fails on its author's device is *blocked*, not lost: it keeps its number, is sent like any other, and gets its final result at its place in the order.
 
 **Correction.** An earlier version took such changes out of the outbox. That leaves a gap in the numbers if the home has not received them yet, and the home then waits for the missing number forever. In a model with 10,000 random runs, 9,143 got stuck that way. With the rule above, none did. In 672 runs, a change that was already marked as a conflict even applied in the end, because somebody had restored the old value.
@@ -200,6 +201,8 @@ Three rules follow:
 ### 6.4 Which changes conflict
 
 A change applies if all columns in `expect` have the expected value, the row exists, and no unique value is taken twice. So two people can change title and date of the same task at the same time. Commands note only [the columns they read](frt_app.md#51-how-it-runs).
+
+**The size of a change is limited,** and all devices use the same limits: 10,000 steps, 4 MB for the change itself, and **32 MB for the rows it touches**, counted before and after each step. The last limit is necessary because a short change can touch many long rows. In a test, 28 KB changed 200 MB of rows, and the device needed about 1.5 GB of memory for that. With more rows, every device of the space would have run out of memory, again after each restart. A change above the limit does not apply. A single row can always be changed, however long it is.
 
 A blocked change is shown at once, as "will probably not apply", because the home may be offline for days. The user can already react with a new change. The result is final when the log contains the first one.
 
@@ -325,6 +328,7 @@ Apps are hostile, members are trusted within their role. But a device can be sto
 | Send different things to Ana and Bob | Ordered changes: only the home decides, and the hashes show a difference. Merged data: the next exchange finds two envelopes with the same number. The author is blocked, and the owner is informed |
 | As home, delay or leave out changes | Possible. The author sees that a change stays unconfirmed. An owner can move the home |
 | Flood the space | Limits per device. The owner can remove it |
+| Stop all devices with one short change to many long rows | The change [does not apply](#64-which-changes-conflict) |
 | Read data that they may see, and pass it on | Cannot be prevented |
 
 ## 13. Order of work
@@ -333,14 +337,14 @@ Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **Y1** ([plan](../plans/sync_two_stores_plan.md)) | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
+| **Y1**, done ([plan](../plans/sync_two_stores_plan.md), [results](../plans/sync_two_stores_results.md)) | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
 | **Y2** | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test |
 | **Y3** | Sync service with iroh: local network, known addresses | Two laptops synchronize without any other computer. A recording of the network shows no connection to a third party |
 | **Y4** | Receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
 | **Y5** | Merging, algorithms in an app, large objects | Counters, sets, fields and the order of lists are equal after every order of messages |
 | **Y6** | Joint approval, moving between spaces, text | Killing a process at any step never leads to different results |
 
-Y1 is the riskiest part, and it can start now, since fdb already has everything it needs.
+Y1 was the riskiest part. The design held, with one new rule: a [limit for the rows of a change](#64-which-changes-conflict).
 
 ## 14. Decided
 
@@ -354,9 +358,9 @@ Y1 is the riskiest part, and it can start now, since fdb already has everything 
 
 Made on 2026-12-23 on an i7-1165G7, clean copy of fdb `0f5f564`, release build with LTO off, fdb inside the test process. No network, no encryption, no signatures.
 
-**Undoing and repeating.** 100,000 tasks, one filter view, no disk sync. Own changes add 1 to a counter, each in another row. Foreign changes set the title of other rows. Every step reads the row, checks the role and uses `apply_zset`. The table in [6.3](#63-every-device) shows the median of 25 rounds, or 5 for the large cases. The view delivered exactly one change with two rows per foreign entry in each case.
+**Undoing and repeating.** 100,000 tasks, one filter view, no disk sync. Own changes add 1 to a counter, each in another row. Foreign changes set the title of other rows. Every step reads the row, checks the role and uses `apply_zset`. The view delivered exactly one change with two rows per foreign entry in each case. The times of this first test are replaced by those of the real code in [6.3](#63-every-device).
 
-**Catching up** with one transaction per entry and no own changes: 12,900 entries per second.
+**Catching up** with one transaction per entry, no own changes and no disk sync: 12,900 entries per second. The real code gets 12,000 with everything on disk, in portions of 100.
 
 **Rules without a database.** A small model in Python, 10,000 random runs per case, with lost, repeated and delayed messages:
 

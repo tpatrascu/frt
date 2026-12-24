@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use crate::errors::{Error, Result};
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::tx::{RowChange, Tx};
-use crate::value::{Key, Row, Value};
+use crate::value::{Key, Row, Value, row_bytes};
 
 /// A row that was read or changed.
 struct Cell {
@@ -23,6 +23,7 @@ pub struct Rows<'a, T> {
     cells: BTreeMap<TableNo, BTreeMap<Key, Cell>>,
     /// The unique values of the rows that were changed, as they are now.
     owners: BTreeMap<IndexNo, BTreeMap<Vec<Value>, Key>>,
+    bytes: usize,
 }
 
 impl<'a, T: Tx> Rows<'a, T> {
@@ -33,11 +34,17 @@ impl<'a, T: Tx> Rows<'a, T> {
             tx,
             cells: BTreeMap::new(),
             owners: BTreeMap::new(),
+            bytes: 0,
         }
     }
 
     pub fn schema(&self) -> &'a Schema {
         self.schema
+    }
+
+    /// The size of everything that was read or replaced so far. It only grows.
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     fn cell(&self, table: TableNo, key: &Key) -> Option<&Cell> {
@@ -49,6 +56,7 @@ impl<'a, T: Tx> Rows<'a, T> {
         let cells = self.cells.entry(table).or_default();
         if !cells.contains_key(key) {
             let row = self.tx.get(table, key)?;
+            self.bytes += row.as_ref().map_or(0, row_bytes);
             let cell = Cell {
                 start: row.clone(),
                 now: row,
@@ -103,6 +111,7 @@ impl<'a, T: Tx> Rows<'a, T> {
                     owners.insert(values, change.key.clone());
                 }
             }
+            self.bytes += change.new.as_ref().map_or(0, row_bytes);
             let cells = self.cells.entry(change.table).or_default();
             let cell = cells.get_mut(&change.key).expect("read above");
             cell.now.clone_from(&change.new);

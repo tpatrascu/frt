@@ -7,6 +7,9 @@ pub const TASKS: TableNo = TableNo(1);
 pub const SAMPLES: TableNo = TableNo(2);
 pub const TASK_TITLE: ColumnNo = ColumnNo(3);
 
+/// The most bytes of the rows of a change. So small that random changes reach it.
+const ROW_LIMIT: usize = 1_000;
+
 /// `lists`, `tasks` with a unique title, and `samples` with every column type, each of them also in
 /// a unique index.
 pub fn schema() -> Schema {
@@ -59,7 +62,8 @@ pub fn schema() -> Schema {
         unique("samples_float", SAMPLES, &[0, 7, 6]),
         unique("samples_text", SAMPLES, &[0, 9, 10]),
     ];
-    Schema::new(tables, unique).expect("the tables of the test program can be shared")
+    let schema = Schema::new(tables, unique);
+    (schema.expect("the tables of the test program can be shared")).with_row_limit(ROW_LIMIT)
 }
 
 fn table(name: &str, columns: &[(&str, ColumnType, &str)]) -> Table {

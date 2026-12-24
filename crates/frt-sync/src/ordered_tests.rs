@@ -4,14 +4,14 @@ use crate::apply::{Outcome, Reason};
 use crate::change::{Change, Step};
 use crate::errors::{Error, Result, Stop};
 use crate::hash::RowSum;
-use crate::ordered::{Entry, MIN_PORTION, Member, Taken};
+use crate::ordered::{Entry, MAX_PORTION_ROW_BYTES, MIN_PORTION, Member, Taken};
 use crate::schema::Schema;
 use crate::test_tables::{
-    TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
+    NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
 use crate::tx::{DeviceId, Limit, OutboxState, RowChange, Tx};
 use crate::tx_mem::MemTx;
-use crate::value::{Row, Value};
+use crate::value::{Row, Value, row_bytes};
 
 const HOME: DeviceId = DeviceId(1);
 const ME: DeviceId = DeviceId(2);
@@ -297,6 +297,51 @@ fn many_entries_are_taken_in_portions() {
     let all = entries.len() as u64;
     assert_eq!(test.receive(1, &entries), Ok(Taken::UpTo(all)));
     assert_eq!(test.log().len(), entries.len());
+}
+
+/// Short changes to long rows. Each reads and writes about 8 MB.
+#[test]
+fn a_transaction_takes_no_more_after_too_many_bytes_of_rows() {
+    let schema = schema();
+    let long = "x".repeat(3_900_000);
+    for device in [HOME, ME] {
+        let mut test = Test::new(&schema, device);
+        for id in 1..=6 {
+            let steps = vec![insert(id, &id.to_string()), {
+                update(id, &[(NOTE, text(&long))])
+            }];
+            let taken = if device == HOME {
+                let changes = [change(steps)];
+                (test.member).order(&mut test.tx, OTHER, id, &changes)
+            } else {
+                test.receive(id, &[entry(OTHER, id, steps)])
+            };
+            assert_eq!(taken, Ok(Taken::UpTo(id)));
+        }
+        let small = |id: u64| vec![update(id, &[(TITLE, text(&format!("x{id}")))])];
+        // The last one does not apply, but reads a row too.
+        let mut steps: Vec<_> = (1..=6).map(small).collect();
+        steps[4].push(insert(5, "a"));
+        let take = |test: &mut Test| {
+            if device == HOME {
+                let changes: Vec<_> = steps.iter().cloned().map(change).collect();
+                (test.member).order(&mut test.tx, OTHER, 7, &changes)
+            } else {
+                let entries: Vec<_> = (7..).zip(steps.clone()).collect();
+                let entries = entries
+                    .into_iter()
+                    .map(|(no, steps)| entry(OTHER, no, steps));
+                test.receive(7, &entries.collect::<Vec<_>>())
+            }
+        };
+        let bytes = 4 * 2 * row_bytes(&vec![text(&long)]);
+        assert!((MAX_PORTION_ROW_BYTES - 5_000_000..MAX_PORTION_ROW_BYTES).contains(&bytes));
+        assert_eq!(take(&mut test), Ok(Taken::UpTo(11)));
+        assert_eq!(take(&mut test), Ok(Taken::UpTo(12)));
+        let applied: Vec<_> = test.log().iter().map(|entry| entry.2).collect();
+        let expected: Vec<_> = (1..=12).map(|number| number != 11).collect();
+        assert_eq!(applied, expected);
+    }
 }
 
 #[test]

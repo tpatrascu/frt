@@ -10,6 +10,12 @@ use crate::value::{Key, Row, Value};
 /// The most bytes that fdb accepts for one entry of an index at a page size of 16 KiB, including
 /// the row ID. Smaller pages allow less, so the store does not open databases that have them.
 pub const MAX_INDEX_ENTRY_BYTES: usize = 4_064;
+
+/// The most bytes that the rows of one change may have together, before and after each step.
+///
+/// A short change can touch many long rows, and every device must have all of them in memory at
+/// once, about eight times. Without a limit, one change could stop the space on all devices.
+pub const MAX_CHANGE_ROW_BYTES: usize = 32_000_000;
 /// The row ID at the end of each entry of an index.
 const ROW_ID_BYTES: usize = 8;
 /// The column that every key and every unique index begins with.
@@ -116,10 +122,13 @@ fn values_of(row: &Row, columns: &[ColumnNo]) -> Vec<Value> {
 
 /// Tables and unique indexes that were checked together. The key of a table is not in the list of
 /// unique indexes.
+///
+/// All devices of a space must have the same one, since it decides whether a change applies.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     tables: Vec<Table>,
     unique: Vec<UniqueIndex>,
+    row_limit: usize,
 }
 
 /// Why tables cannot be shared.
@@ -173,7 +182,20 @@ impl Schema {
             })?;
             check_index_columns(table, &format!("index '{}'", index.name), &index.columns)?;
         }
-        Ok(Self { tables, unique })
+        Ok(Self {
+            tables,
+            unique,
+            row_limit: MAX_CHANGE_ROW_BYTES,
+        })
+    }
+
+    /// Another limit than [`MAX_CHANGE_ROW_BYTES`]. For tests, which reach it with short rows.
+    pub fn with_row_limit(self, row_limit: usize) -> Self {
+        Self { row_limit, ..self }
+    }
+
+    pub fn row_limit(&self) -> usize {
+        self.row_limit
     }
 
     pub fn table(&self, no: TableNo) -> Option<&Table> {

@@ -24,6 +24,10 @@ use crate::value::Value;
 /// as own changes, it is about half of the work.
 pub const MIN_PORTION: usize = 100;
 
+/// After so many bytes of rows, a transaction takes no further change of others. Together with the
+/// limit for a single change, this limits the memory. Devices may differ here.
+pub const MAX_PORTION_ROW_BYTES: usize = 32_000_000;
+
 /// One device and one space.
 #[derive(Debug, Clone, Copy)]
 pub struct Member<'a> {
@@ -118,6 +122,8 @@ impl Member<'_> {
     ///
     /// A change that does not apply gets its place too. Otherwise its author would wait for it
     /// forever.
+    ///
+    /// Takes only a part if the rows are large. Call it again until it has reached the last one.
     pub fn order<T: Tx>(
         &self,
         tx: &mut T,
@@ -142,6 +148,9 @@ impl Member<'_> {
         let mut records = Records::default();
         let mut number = last;
         for change in new {
+            if number > last && rows.bytes() > MAX_PORTION_ROW_BYTES {
+                break;
+            }
             number += 1;
             let outcome = self.apply(&mut rows, change)?;
             let entry = Entry {
@@ -184,8 +193,12 @@ impl Member<'_> {
             }
         }
         // Only confirmed changes are left in `rows` now.
+        let own_bytes = rows.bytes();
         let mut records = Records::default();
-        for entry in new {
+        for (taken, entry) in new.iter().enumerate() {
+            if taken > 0 && rows.bytes() - own_bytes > MAX_PORTION_ROW_BYTES {
+                break;
+            }
             self.check_number(&mut meta, &seen, &mut outbox, entry)?;
             if entry.device == self.device && meta.home != self.device {
                 (records.outbox).insert(entry.device_number, OutboxWrite::Remove);

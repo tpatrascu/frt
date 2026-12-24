@@ -81,6 +81,16 @@ impl Eq for Value {}
 /// All values of a row, in the order of the columns of its table.
 pub type Row = Vec<Value>;
 
+/// The size of a row for the limits: 8 bytes for each value, and the length of texts and bytes.
+pub fn row_bytes(row: &Row) -> usize {
+    let long = |value: &Value| match value {
+        Value::Text(text) => text.len(),
+        Value::Bytes(bytes) => bytes.len(),
+        _ => 0,
+    };
+    row.iter().map(|value| 8 + long(value)).sum()
+}
+
 /// The values of the key columns, in the order of the key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Key(pub Vec<Value>);

@@ -28,8 +28,9 @@ pub struct Counts {
 }
 
 /// Every outcome. A new one does not compile until it is added here or in [`name`].
-const OUTCOMES: [&str; 10] = [
+const OUTCOMES: [&str; 11] = [
     "applied",
+    "rows too large",
     "unique value taken",
     "row missing",
     "row exists",
@@ -44,6 +45,7 @@ const OUTCOMES: [&str; 10] = [
 fn name(outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::Applied(_) => "applied",
+        Outcome::DoesNotApply(Reason::RowsTooLarge { .. }) => "rows too large",
         Outcome::DoesNotApply(Reason::UniqueTaken(_)) => "unique value taken",
         // Only the rules for the log know about the space.
         Outcome::DoesNotApply(Reason::OtherSpace { .. }) => "other space",

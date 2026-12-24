@@ -650,6 +650,29 @@ fn many_entries_are_taken_at_once_and_known_ones_are_not_answered() {
     assert_eq!(answers(&mut world, HOME, ANA, &message), 0);
 }
 
+/// The home needs several transactions for one message, because the rows are long.
+#[test]
+fn changes_to_long_rows_are_all_ordered_at_once() {
+    let schema = schema();
+    let mut world = in_memory(&schema);
+    let long = "x".repeat(3_900_000);
+    connect_all(&mut world);
+    for id in 1..=6 {
+        world.local(HOME, vec![insert(id, &id.to_string())]);
+        world.local(HOME, vec![update(id, &[(NOTE, text(&long))])]);
+    }
+    world.settle().unwrap();
+    let changes = (1..=6).map(|id| change(vec![update(id, &[(TITLE, text(&format!("x{id}")))])]));
+    let message = Message::Changes(Changes {
+        space: 7,
+        device: ANA,
+        first: 1,
+        changes: changes.collect(),
+    });
+    assert_eq!(answers(&mut world, ANA, HOME, &message), 2);
+    assert_eq!(world.meta(HOME).log_number, 18);
+}
+
 /// Whoever gets something with a gap says at once what it has, so that nothing waits for the next
 /// contact.
 #[test]

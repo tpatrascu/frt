@@ -7,7 +7,7 @@ use crate::errors::Result;
 use crate::rows::Rows;
 use crate::schema::{Column, ColumnNo, ColumnType, IndexNo, Table, TableNo};
 use crate::tx::{RowChange, Tx};
-use crate::value::{Key, Row, Value};
+use crate::value::{Key, Row, Value, row_bytes};
 
 /// What a change did. It depends only on the change and the rows, so all devices agree on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,11 +22,16 @@ pub enum Outcome {
 ///
 /// Steps are checked in their order. Within a step, the order is: the values of the key, whether
 /// the row exists, `expect`, `set`, `add`, each by column. An insert is also checked for the columns
-/// that it leaves out. Unique values come after the last step, in the order of the indexes.
+/// that it leaves out. The size of the rows is checked after each step. Unique values come after the
+/// last one, in the order of the indexes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     /// The step cannot be done. Steps count from 0.
     Step { step: usize, problem: Problem },
+    /// With this step, the rows of the change are larger than the
+    /// [limit](crate::schema::MAX_CHANGE_ROW_BYTES). Never the first step, so that every row can
+    /// still be changed on its own.
+    RowsTooLarge { step: usize },
     /// Another row has the same values in this index.
     UniqueTaken(IndexNo),
     /// The step is about a row of another space. Comes before all other reasons, see
@@ -63,12 +68,20 @@ type Layer = BTreeMap<TableNo, BTreeMap<Key, Option<Row>>>;
 /// If the change was made for another schema than that of `rows`.
 pub fn apply_change<T: Tx>(rows: &mut Rows<'_, T>, change: &Change) -> Result<Outcome> {
     let mut layer = Layer::new();
+    let mut bytes = 0;
     for (step_no, step) in change.steps().iter().enumerate() {
-        if let Err(problem) = apply_step(rows, &mut layer, step)? {
-            return Ok(Outcome::DoesNotApply(Reason::Step {
-                step: step_no,
-                problem,
-            }));
+        match apply_step(rows, &mut layer, step)? {
+            Ok(more) => bytes += more,
+            Err(problem) => {
+                return Ok(Outcome::DoesNotApply(Reason::Step {
+                    step: step_no,
+                    problem,
+                }));
+            }
+        }
+        if step_no > 0 && bytes > rows.schema().row_limit() {
+            let reason = Reason::RowsTooLarge { step: step_no };
+            return Ok(Outcome::DoesNotApply(reason));
         }
     }
     if let Some(index) = find_taken(rows, &layer)? {
@@ -93,11 +106,12 @@ pub fn apply_change<T: Tx>(rows: &mut Rows<'_, T>, change: &Change) -> Result<Ou
     Ok(Outcome::Applied(effect))
 }
 
+/// Returns the size of the row before and after the step.
 fn apply_step<T: Tx>(
     rows: &mut Rows<'_, T>,
     layer: &mut Layer,
     step: &Step,
-) -> Result<std::result::Result<(), Problem>> {
+) -> Result<std::result::Result<usize, Problem>> {
     let table = (rows.schema().table(step.table)).expect("the change was made for this schema");
     // Before the database sees them, which could fail for a value of the wrong type.
     for (&no, value) in table.key.iter().zip(&step.key.0) {
@@ -112,8 +126,9 @@ fn apply_step<T: Tx>(
     };
     Ok(match next_row(table, step, current) {
         Ok(next) => {
+            let bytes = [current, next.as_ref()].map(|row| row.map_or(0, row_bytes));
             changed.insert(step.key.clone(), next);
-            Ok(())
+            Ok(bytes.iter().sum())
         }
         Err(problem) => Err(problem),
     })
@@ -307,6 +322,39 @@ mod tests {
             Problem::RowExists
         );
         assert!(applies(vec![insert(3, "c"), update(3, &[]), delete(3)]));
+    }
+
+    #[test]
+    fn the_rows_of_a_change_have_a_limit_but_not_a_single_row() {
+        // Two rows of 7 values with one letter each, before and after.
+        let two_votes = 4 * (7 * 8 + 1);
+        let schema = |limit| schema().with_row_limit(limit);
+        let vote = |id| Step {
+            add: vec![(VOTES, 1)],
+            ..update(id, &[])
+        };
+        let outcome = |schema: &Schema, steps| {
+            let tx = two_tasks(schema);
+            let mut rows = Rows::new(schema, &tx);
+            let change = Change::new(schema, steps).unwrap();
+            let outcome = apply_change(&mut rows, &change).unwrap();
+            assert!(matches!(outcome, Outcome::Applied(_)) || rows.difference().is_empty());
+            outcome
+        };
+        let applied = |outcome| matches!(outcome, Outcome::Applied(_));
+        let refused = |step| Outcome::DoesNotApply(Reason::RowsTooLarge { step });
+        let both = vec![vote(1), vote(2)];
+        assert!(applied(outcome(&schema(two_votes), both.clone())));
+        assert_eq!(outcome(&schema(two_votes - 1), both), refused(1));
+        assert!(applied(outcome(&schema(0), vec![vote(1)])));
+        assert!(applied(outcome(&schema(0), vec![delete(1)])));
+        // The same row counts again with each step.
+        let again = vec![vote(1), vote(1), vote(1)];
+        assert_eq!(outcome(&schema(two_votes), again), refused(2));
+        let missing = vec![vote(1), vote(3)];
+        let problem = Problem::RowMissing;
+        let reason = Reason::Step { step: 1, problem };
+        assert_eq!(outcome(&schema(0), missing), Outcome::DoesNotApply(reason));
     }
 
     #[test]
