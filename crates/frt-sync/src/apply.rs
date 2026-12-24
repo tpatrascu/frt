@@ -247,6 +247,7 @@ mod tests {
         LARGE, NOTE, SMALL, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text,
         update,
     };
+    use crate::tx::{DeviceId, LogEntry, Meta, OutboxEntry, Records};
     use crate::tx_mem::MemTx;
 
     /// Two tasks, `1: a` and `2: b`.
@@ -258,7 +259,7 @@ mod tests {
             old: None,
             new: Some(task(id, title, 0)),
         });
-        tx.write(&tasks).unwrap();
+        tx.write(&tasks, &Records::default()).unwrap();
         tx
     }
 
@@ -481,9 +482,25 @@ mod tests {
             self.tx.unique_owner(index, values)
         }
 
-        fn write(&mut self, difference: &[RowChange]) -> Result<()> {
-            self.call()?;
-            self.tx.write(difference)
+        // Applying a change needs nothing else.
+        fn meta(&self) -> Result<Option<Meta>> {
+            unreachable!()
+        }
+
+        fn outbox(&self) -> Result<Vec<OutboxEntry>> {
+            unreachable!()
+        }
+
+        fn log(&self, _: u64, _: usize) -> Result<Vec<LogEntry>> {
+            unreachable!()
+        }
+
+        fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+            unreachable!()
+        }
+
+        fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {
+            unreachable!()
         }
     }
 

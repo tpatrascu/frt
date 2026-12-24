@@ -9,6 +9,8 @@ publish = false
 
 [workspace.dependencies]
 frt-sync = { path = "crates/frt-sync" }
+# Always the latest commit: run `cargo update fdb` before the checks.
+fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
 
 # The random runs should notice an overflow instead of continuing with a wrong number.
 [profile.release]

@@ -24,7 +24,8 @@
 use std::fmt;
 
 use crate::schema::{ColumnNo, Schema, Table, TableNo};
-use crate::value::{Key, Value};
+use crate::tx::RowChange;
+use crate::value::{Key, Row, Value};
 
 /// Each step changes one row, so this is also the largest number of rows.
 pub const MAX_STEPS: usize = 10_000;
@@ -101,6 +102,8 @@ pub enum Malformed {
     InvalidText,
     /// The key does not have as many values as the key of the table.
     WrongKeyLength,
+    /// A stored row does not have as many values as its table has columns.
+    WrongRowLength,
     /// A column appears twice or in the wrong order.
     ColumnOrder(ColumnNo),
     /// The key is given separately and cannot be changed.
@@ -370,6 +373,63 @@ impl Value {
     }
 }
 
+/// Encode what a change did, for the outbox. This never leaves the device.
+///
+/// ```text
+/// Effect = [record { table: u16, old: [Value], new: [Value] }]
+/// ```
+///
+/// A row that did not exist has no values. The key is part of the row.
+pub(crate) fn encode_effect(effect: &[RowChange]) -> Vec<u8> {
+    let mut out = Writer(Vec::new());
+    out.length(effect.len());
+    for change in effect {
+        let rows = [&change.old, &change.new].map(|row| row.as_deref().unwrap_or_default());
+        let values = rows.iter().copied().flatten().map(Value::encoded_len);
+        out.length(NUMBER + 2 * LENGTH + values.sum::<usize>());
+        out.number(change.table.0);
+        for row in rows {
+            out.length(row.len());
+            for value in row {
+                value.encode(&mut out);
+            }
+        }
+    }
+    out.0
+}
+
+/// Read what [`encode_effect`] has written. An error means that the stored bytes are damaged.
+pub(crate) fn decode_effect(schema: &Schema, bytes: &[u8]) -> Result<Vec<RowChange>, Malformed> {
+    let mut input = Reader(bytes);
+    let count = input.length()?;
+    let effect = input.list(count, 2 * LENGTH + NUMBER + LENGTH, |input| {
+        let mut input = input.record()?;
+        let no = TableNo(input.number()?);
+        let table = schema.table(no).ok_or(Malformed::UnknownTable(no))?;
+        let mut row = || -> Result<Option<Row>, Malformed> {
+            let count = input.length()?;
+            if count != 0 && count != table.columns.len() {
+                return Err(Malformed::WrongRowLength);
+            }
+            let row = input.list(count, CASE, Value::decode)?;
+            Ok((!row.is_empty()).then_some(row))
+        };
+        let (old, new) = (row()?, row()?);
+        input.end()?;
+        let key = (old.as_ref().or(new.as_ref()))
+            .map(|row| table.key_of(row))
+            .ok_or(Malformed::WrongRowLength)?;
+        Ok(RowChange {
+            table: no,
+            key,
+            old,
+            new,
+        })
+    })?;
+    input.end()?;
+    Ok(effect)
+}
+
 struct Writer(Vec<u8>);
 
 impl Writer {
@@ -467,7 +527,9 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_tables::{NOTE, TITLE, VOTES, delete, insert, schema, text, update};
+    use crate::test_tables::{
+        NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
+    };
 
     fn change(steps: Vec<Step>) -> Change {
         Change::new(&schema(), steps).unwrap()
@@ -638,5 +700,27 @@ mod tests {
         assert_eq!(malformed(larger.clone()), Malformed::TooLarge);
         bytes = Change { steps: larger }.encode();
         assert_eq!(Change::decode(&schema, &bytes), Err(Malformed::TooLarge));
+    }
+
+    #[test]
+    fn an_effect_decodes_to_itself() {
+        let row = |id, old: Option<&str>, new: Option<&str>| RowChange {
+            table: TASKS,
+            key: task_key(id),
+            old: old.map(|title| task(id, title, 0)),
+            new: new.map(|title| task(id, title, 0)),
+        };
+        let effect = [
+            row(1, None, Some("a")),
+            row(2, Some("b"), Some("")),
+            row(3, Some("c"), None),
+        ];
+        let schema = schema();
+        let bytes = encode_effect(&effect);
+        assert_eq!(decode_effect(&schema, &bytes).unwrap(), effect);
+        assert_eq!(decode_effect(&schema, &encode_effect(&[])).unwrap(), []);
+        for len in 0..bytes.len() {
+            assert!(decode_effect(&schema, &bytes[..len]).is_err());
+        }
     }
 }

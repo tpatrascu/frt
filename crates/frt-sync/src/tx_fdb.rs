@@ -1,0 +1,661 @@
+//! A database of fdb.
+//!
+//! fdb only stores what the rules have decided. Everything is checked before, so a refusal is never
+//! a result of a change, see [`Error`].
+
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use fdb::exec::batch::rows_to_record_batch;
+use fdb::index::key::encode_scan_bounds;
+use fdb::{
+    ColumnDef, DataType, Database, ExecBatch, IndexId, IngestDelta, OwnedTransaction, RowId,
+    TableId,
+};
+
+use crate::change::{Change, decode_effect, encode_effect};
+use crate::errors::{Error, Result, committed};
+use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
+use crate::tx::{
+    DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
+};
+use crate::value::{Key, Row, Value};
+
+/// Smaller pages would refuse keys that the schema allows, see
+/// [`MAX_INDEX_ENTRY_BYTES`](crate::schema::MAX_INDEX_ENTRY_BYTES).
+const MIN_PAGE_SIZE: usize = 16 * 1024;
+
+/// A table together with the index of its key.
+#[derive(Debug, Clone, Copy)]
+struct Ids {
+    table: TableId,
+    key: IndexId,
+}
+
+/// The tables of the store itself. Their names begin with `frt_`, and apps cannot see them.
+struct OwnTables {
+    /// `(space, home, next_number, log_number, log_hash, row_hash)`
+    space: Ids,
+    /// `(space, number, change, effect, state)`
+    outbox: Ids,
+    /// `(space, number, device, device_number, change, applied, hash)`
+    log: Ids,
+    /// `(space, device, number)`
+    seen: Ids,
+}
+
+const OUTBOX_EFFECT: usize = 3;
+const OUTBOX_STATE: usize = 4;
+const STATE_APPLIED: i32 = 0;
+const STATE_BLOCKED: i32 = 1;
+
+/// A database with the shared tables and those of the store.
+pub struct FdbStore {
+    db: Arc<Database>,
+    schema: Schema,
+    /// In the order of the schema.
+    tables: Vec<Ids>,
+    /// In the order of the schema.
+    unique: Vec<IndexId>,
+    own: OwnTables,
+}
+
+impl FdbStore {
+    /// Create the tables that are missing and check the others.
+    pub fn open(db: Arc<Database>, schema: Schema) -> Result<Self> {
+        let page_size = db.config().page_size;
+        if page_size < MIN_PAGE_SIZE {
+            return Err(Error::Bug(format!(
+                "the database has pages of {page_size} bytes, less than {MIN_PAGE_SIZE}"
+            )));
+        }
+        let mut tables = Vec::new();
+        for (no, table) in schema.tables() {
+            tables.push(open_shared(&db, &schema, no, table)?);
+        }
+        let unique = (schema.unique())
+            .map(|(_, index)| Ok(db.index_by_name(&index.name)?.index_id))
+            .collect::<Result<_>>()?;
+        let own = OwnTables {
+            space: open_own(
+                &db,
+                "frt_space",
+                &[
+                    ("space", DataType::UInt64),
+                    ("home", DataType::UInt64),
+                    ("next_number", DataType::UInt64),
+                    ("log_number", DataType::UInt64),
+                    ("log_hash", DataType::VarBytes),
+                    ("row_hash", DataType::VarBytes),
+                ],
+                1,
+            )?,
+            outbox: open_own(
+                &db,
+                "frt_outbox",
+                &[
+                    ("space", DataType::UInt64),
+                    ("number", DataType::UInt64),
+                    ("change", DataType::VarBytes),
+                    ("effect", DataType::VarBytes),
+                    ("state", DataType::Int32),
+                ],
+                2,
+            )?,
+            log: open_own(
+                &db,
+                "frt_log",
+                &[
+                    ("space", DataType::UInt64),
+                    ("number", DataType::UInt64),
+                    ("device", DataType::UInt64),
+                    ("device_number", DataType::UInt64),
+                    ("change", DataType::VarBytes),
+                    ("applied", DataType::Bool),
+                    ("hash", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            seen: open_own(
+                &db,
+                "frt_seen",
+                &[
+                    ("space", DataType::UInt64),
+                    ("device", DataType::UInt64),
+                    ("number", DataType::UInt64),
+                ],
+                2,
+            )?,
+        };
+        Ok(Self {
+            db,
+            schema,
+            tables,
+            unique,
+            own,
+        })
+    }
+
+    pub fn db(&self) -> &Arc<Database> {
+        &self.db
+    }
+
+    pub fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    /// Transactions on one space.
+    pub fn space(&self, space: u64) -> FdbTx<'_> {
+        FdbTx {
+            store: self,
+            space,
+            txn: OnceCell::new(),
+            #[cfg(test)]
+            calls_left: std::cell::Cell::new(usize::MAX),
+        }
+    }
+}
+
+fn data_type(ty: ColumnType) -> DataType {
+    match ty {
+        ColumnType::Bool => DataType::Bool,
+        ColumnType::Int32 => DataType::Int32,
+        ColumnType::Int64 => DataType::Int64,
+        ColumnType::UInt64 => DataType::UInt64,
+        ColumnType::Float32 => DataType::Float32,
+        ColumnType::Float64 => DataType::Float64,
+        ColumnType::Timestamp => DataType::Timestamp,
+        ColumnType::Text { .. } => DataType::VarChar,
+        ColumnType::Bytes { .. } => DataType::VarBytes,
+    }
+}
+
+fn positions(columns: &[ColumnNo]) -> Vec<usize> {
+    columns.iter().map(|no| usize::from(no.0)).collect()
+}
+
+/// `(name, columns, unique, primary)`, as fdb wants it.
+type IndexSpec = (String, Vec<usize>, bool, bool);
+
+fn open_shared(db: &Database, schema: &Schema, no: TableNo, table: &Table) -> Result<Ids> {
+    let columns = (table.columns.iter())
+        .map(|column| ColumnDef::new(&column.name, data_type(column.ty), column.nullable))
+        .collect();
+    let mut indexes = vec![key_index(&table.name, positions(&table.key))];
+    for (_, index) in schema.unique_of(no) {
+        let columns = positions(&index.columns);
+        indexes.push((index.name.clone(), columns, true, false));
+    }
+    open_table(db, &table.name, columns, indexes)
+}
+
+/// Open a table of the store. Its key are the first columns, and only `effect` can be `NULL`.
+fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize) -> Result<Ids> {
+    let columns = (columns.iter())
+        .map(|&(column, ty)| ColumnDef::new(column, ty, column == "effect"))
+        .collect();
+    open_table(db, name, columns, vec![key_index(name, (0..key).collect())])
+}
+
+fn key_index(table: &str, columns: Vec<usize>) -> IndexSpec {
+    (format!("{table}_key"), columns, true, true)
+}
+
+/// Create a table, or check that it is as expected. The first index is the one of the key.
+fn open_table(
+    db: &Database,
+    name: &str,
+    columns: Vec<ColumnDef>,
+    indexes: Vec<IndexSpec>,
+) -> Result<Ids> {
+    if !db.table_exists(name) {
+        let (table, ids) = db.create_table_with_indexes(name, columns, indexes)?;
+        return Ok(Ids { table, key: ids[0] });
+    }
+    let table = db.table_id(name)?;
+    let same_columns = {
+        let stored = db.table_schema(table)?.columns;
+        let form = |column: &ColumnDef| (column.name.clone(), column.data_type, column.nullable);
+        stored.iter().map(form).eq(columns.iter().map(form))
+    };
+    // Another unique index could refuse a change that all other devices accept. Ordinary indexes
+    // may differ, because apps add them on a single device.
+    let stored = db.list_indexes(table)?;
+    let mut unique: Vec<IndexSpec> = (stored.iter())
+        .filter(|index| index.unique)
+        .map(|index| {
+            let columns = index.column_indices.clone();
+            (index.name.clone(), columns, true, index.is_primary)
+        })
+        .collect();
+    let key = (stored.iter())
+        .find(|index| index.is_primary)
+        .map(|index| index.index_id);
+    let mut expected = indexes;
+    unique.sort();
+    expected.sort();
+    match key {
+        Some(key) if same_columns && unique == expected => Ok(Ids { table, key }),
+        _ => Err(Error::Bug(format!(
+            "table '{name}' has other columns or unique indexes than the schema"
+        ))),
+    }
+}
+
+fn to_fdb(value: &Value) -> fdb::Value {
+    match value {
+        Value::Null => fdb::Value::Null,
+        Value::Bool(value) => fdb::Value::Bool(*value),
+        Value::Int32(value) => fdb::Value::Int32(*value),
+        Value::Int64(value) => fdb::Value::Int64(*value),
+        Value::UInt64(value) => fdb::Value::UInt64(*value),
+        Value::Float32(value) => fdb::Value::Float32(*value),
+        Value::Float64(value) => fdb::Value::Float64(*value),
+        Value::Timestamp(value) => fdb::Value::Timestamp(*value),
+        Value::Text(text) => fdb::Value::VarChar(text.clone()),
+        Value::Bytes(bytes) => fdb::Value::VarBytes(bytes.clone()),
+    }
+}
+
+fn from_fdb(value: fdb::Value) -> Result<Value> {
+    Ok(match value {
+        fdb::Value::Null => Value::Null,
+        fdb::Value::Bool(value) => Value::Bool(value),
+        fdb::Value::Int32(value) => Value::Int32(value),
+        fdb::Value::Int64(value) => Value::Int64(value),
+        fdb::Value::UInt64(value) => Value::UInt64(value),
+        fdb::Value::Float32(value) => Value::Float32(value),
+        fdb::Value::Float64(value) => Value::Float64(value),
+        fdb::Value::Timestamp(value) => Value::Timestamp(value),
+        fdb::Value::VarChar(text) => Value::Text(text),
+        fdb::Value::VarBytes(bytes) => Value::Bytes(bytes),
+        fdb::Value::List { .. } => {
+            return Err(Error::Bug("a shared table contains an array".into()));
+        }
+    })
+}
+
+fn row_from_fdb(values: Vec<fdb::Value>) -> Result<Row> {
+    values.into_iter().map(from_fdb).collect()
+}
+
+/// For a row that this module cannot have written.
+fn damaged(table: &str) -> Error {
+    Error::Device(format!("a row of '{table}' is damaged"))
+}
+
+/// Transactions on one space of a database, see [`Tx`].
+pub struct FdbTx<'a> {
+    store: &'a FdbStore,
+    space: u64,
+    /// Begins with the first call after a write.
+    txn: OnceCell<OwnedTransaction>,
+    /// Calls of fdb until one fails.
+    #[cfg(test)]
+    calls_left: std::cell::Cell<usize>,
+}
+
+impl<'a> FdbTx<'a> {
+    fn txn(&self) -> &OwnedTransaction {
+        self.txn.get_or_init(|| self.store.db.begin_owned_txn())
+    }
+
+    fn txn_mut(&mut self) -> &mut OwnedTransaction {
+        self.txn();
+        self.txn.get_mut().expect("begun above")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_after(&self, calls: usize) {
+        self.calls_left.set(calls);
+    }
+
+    /// Stands before every call of fdb, so that a test can let each of them fail.
+    fn call(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            let left = self.calls_left.get();
+            self.calls_left.set(left.saturating_sub(1));
+            if left == 0 {
+                return Err(Error::Device("simulated".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The visible row that has these values in an index.
+    ///
+    /// The index also returns rows that were deleted, or have other values by now. So only the row
+    /// itself decides.
+    fn find(
+        &self,
+        table: TableId,
+        index: IndexId,
+        values: &[fdb::Value],
+        matches: impl Fn(&[fdb::Value]) -> bool,
+    ) -> Result<Option<(RowId, Vec<fdb::Value>)>> {
+        self.call()?;
+        for id in self.txn().index_get(index, values)? {
+            self.call()?;
+            if let Some(row) = self.txn().get(table, id)?
+                && matches(&row.values)
+            {
+                return Ok(Some((id, row.values)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The row of a shared table that has these values in an index.
+    fn find_shared(
+        &self,
+        table: TableId,
+        index: IndexId,
+        columns: &[ColumnNo],
+        values: &[Value],
+    ) -> Result<Option<Row>> {
+        let wanted: Vec<_> = values.iter().map(to_fdb).collect();
+        let matches = |row: &[fdb::Value]| {
+            (columns.iter().zip(values)).all(|(no, value)| {
+                from_fdb(row[usize::from(no.0)].clone()).is_ok_and(|stored| stored == *value)
+            })
+        };
+        let row = self.find(table, index, &wanted, matches)?;
+        row.map(|(_, row)| row_from_fdb(row)).transpose()
+    }
+
+    /// The row of an own table that has these numbers in its first columns.
+    fn find_own(&self, ids: Ids, key: &[u64]) -> Result<Option<(RowId, Vec<fdb::Value>)>> {
+        let values: Vec<_> = key.iter().copied().map(fdb::Value::UInt64).collect();
+        self.find(ids.table, ids.key, &values, |row| row.starts_with(&values))
+    }
+
+    /// Visible rows of this space in an own table, by the second column of its key.
+    fn own_rows(&self, ids: Ids, from: u64, limit: usize) -> Result<Vec<Vec<fdb::Value>>> {
+        let mut rows = Vec::new();
+        if limit == 0 {
+            return Ok(rows);
+        }
+        let space = [fdb::Value::UInt64(self.space)];
+        let from = fdb::Value::UInt64(from);
+        let (lower, upper) = encode_scan_bounds(&space, Some((&from, true)), None)
+            .expect("neither of the two is NULL");
+        self.call()?;
+        let txn = self.txn();
+        txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
+            // The key of a row in these tables never changes, so a visible row has the one from
+            // the index.
+            if let Some(row) = txn.get(ids.table, id)? {
+                rows.push(row.values);
+            }
+            Ok(rows.len() < limit)
+        })?;
+        Ok(rows)
+    }
+
+    /// All rows of the shared tables, in all spaces.
+    pub fn all_rows(&self) -> Result<BTreeMap<TableNo, BTreeMap<Key, Row>>> {
+        let mut tables = BTreeMap::new();
+        for ((no, table), ids) in self.store.schema.tables().zip(&self.store.tables) {
+            let mut values = Vec::new();
+            self.call()?;
+            for batch in self.txn().scan_all_arrow(ids.table, None)? {
+                ExecBatch::new(batch.into_record_batch()).append_rows(&mut values)?;
+            }
+            let mut rows = BTreeMap::new();
+            for row in values {
+                let row = row_from_fdb(row)?;
+                if let Some(twice) = rows.insert(table.key_of(&row), row) {
+                    return Err(Error::Bug(format!("two rows have the key of {twice:?}")));
+                }
+            }
+            tables.insert(no, rows);
+        }
+        Ok(tables)
+    }
+
+    fn write_rows(&mut self, difference: &[RowChange]) -> Result<()> {
+        let mut tables: BTreeMap<TableNo, (Vec<Vec<fdb::Value>>, Vec<i64>)> = BTreeMap::new();
+        for change in difference {
+            let (rows, weights) = tables.entry(change.table).or_default();
+            for (row, weight) in [(&change.old, -1), (&change.new, 1)] {
+                if let Some(row) = row {
+                    rows.push(row.iter().map(to_fdb).collect());
+                    weights.push(weight);
+                }
+            }
+        }
+        let mut delta = Vec::new();
+        for (no, (rows, weights)) in tables {
+            let table = (self.store.schema.table(no))
+                .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
+            // Another index makes a target invalid, so it is not kept.
+            self.call()?;
+            let target = self.store.db.ingest_target(&table.name)?;
+            let batch = rows_to_record_batch(target.schema(), &rows)?;
+            let rows = ExecBatch::with_weights(batch, weights.into())?;
+            delta.push(IngestDelta { target, rows });
+        }
+        if !delta.is_empty() {
+            self.call()?;
+            self.txn_mut().apply_zset(&delta)?;
+        }
+        Ok(())
+    }
+
+    /// Insert a row into an own table, or replace all of it.
+    fn put(&mut self, ids: Ids, key: &[u64], others: Vec<fdb::Value>) -> Result<()> {
+        let old = self.find_own(ids, key)?;
+        self.call()?;
+        if let Some((id, _)) = old {
+            let others: Vec<_> = (key.len()..).zip(others).collect();
+            self.txn_mut().update(ids.table, id, &others)?;
+        } else {
+            let key = key.iter().copied().map(fdb::Value::UInt64);
+            let row = key.chain(others).collect();
+            self.txn_mut().insert(ids.table, row)?;
+        }
+        Ok(())
+    }
+
+    fn write_records(&mut self, records: &Records) -> Result<()> {
+        use fdb::Value::{Bool, Int32, UInt64, VarBytes};
+
+        let store: &'a FdbStore = self.store;
+        let own = &store.own;
+        if let Some(meta) = &records.meta {
+            let others = vec![
+                UInt64(meta.home.0),
+                UInt64(meta.next_number),
+                UInt64(meta.log_number),
+                VarBytes(meta.log_hash.0.into()),
+                VarBytes(meta.row_hash.0.into()),
+            ];
+            self.put(own.space, &[self.space], others)?;
+        }
+        for (&number, write) in &records.outbox {
+            let state = |state: &OutboxState| match state {
+                OutboxState::Applied(effect) => {
+                    (VarBytes(encode_effect(effect)), Int32(STATE_APPLIED))
+                }
+                OutboxState::Blocked => (fdb::Value::Null, Int32(STATE_BLOCKED)),
+            };
+            if let OutboxWrite::Add(change, new) = write {
+                let (effect, state) = state(new);
+                let change = VarBytes(change.encode());
+                let row = vec![UInt64(self.space), UInt64(number), change, effect, state];
+                self.call()?;
+                self.txn_mut().insert(own.outbox.table, row)?;
+                continue;
+            }
+            let Some((id, _)) = self.find_own(own.outbox, &[self.space, number])? else {
+                return Err(Error::Bug(format!("the outbox has no change {number}")));
+            };
+            self.call()?;
+            if let OutboxWrite::SetState(new) = write {
+                let (effect, state) = state(new);
+                let new = [(OUTBOX_EFFECT, effect), (OUTBOX_STATE, state)];
+                self.txn_mut().update(own.outbox.table, id, &new)?;
+            } else {
+                self.txn_mut().delete(own.outbox.table, id)?;
+            }
+        }
+        for entry in &records.log {
+            let row = vec![
+                UInt64(self.space),
+                UInt64(entry.number),
+                UInt64(entry.device.0),
+                UInt64(entry.device_number),
+                VarBytes(entry.change.encode()),
+                Bool(entry.applied),
+                VarBytes(entry.hash.0.into()),
+            ];
+            self.call()?;
+            self.txn_mut().insert(own.log.table, row)?;
+        }
+        for (device, &number) in &records.seen {
+            let key = [self.space, device.0];
+            self.put(own.seen, &key, vec![UInt64(number)])?;
+        }
+        Ok(())
+    }
+}
+
+impl Tx for FdbTx<'_> {
+    fn get(&self, table: TableNo, key: &Key) -> Result<Option<Row>> {
+        let no = usize::from(table.0);
+        let ids = self.store.tables[no];
+        let columns = &self.store.schema.table(table).expect("has an ID").key;
+        self.find_shared(ids.table, ids.key, columns, &key.0)
+    }
+
+    fn unique_owner(&self, no: IndexNo, values: &[Value]) -> Result<Option<Key>> {
+        let index = self.store.schema.index(no).expect("an index of the schema");
+        let table = (self.store.schema.table(index.table)).expect("an index has a table");
+        let ids = self.store.tables[usize::from(index.table.0)];
+        let id = self.store.unique[usize::from(no.0)];
+        let row = self.find_shared(ids.table, id, &index.columns, values)?;
+        Ok(row.map(|row| table.key_of(&row)))
+    }
+
+    fn meta(&self) -> Result<Option<Meta>> {
+        use fdb::Value::{UInt64, VarBytes};
+
+        let Some((_, row)) = self.find_own(self.store.own.space, &[self.space])? else {
+            return Ok(None);
+        };
+        let [
+            _,
+            UInt64(home),
+            UInt64(next_number),
+            UInt64(log_number),
+            VarBytes(log),
+            VarBytes(rows),
+        ] = &row[..]
+        else {
+            return Err(damaged("frt_space"));
+        };
+        Ok(Some(Meta {
+            home: DeviceId(*home),
+            next_number: *next_number,
+            log_number: *log_number,
+            log_hash: hash(log).ok_or_else(|| damaged("frt_space"))?,
+            row_hash: hash(rows).ok_or_else(|| damaged("frt_space"))?,
+        }))
+    }
+
+    fn outbox(&self) -> Result<Vec<OutboxEntry>> {
+        use fdb::Value::{Int32, Null, UInt64, VarBytes};
+
+        let schema = &self.store.schema;
+        let rows = self.own_rows(self.store.own.outbox, 0, usize::MAX)?;
+        let entry = |row: Vec<fdb::Value>| {
+            let [_, UInt64(number), VarBytes(change), effect, Int32(state)] = &row[..] else {
+                return None;
+            };
+            Some(OutboxEntry {
+                number: *number,
+                change: Change::decode(schema, change).ok()?,
+                state: match (effect, *state) {
+                    (VarBytes(effect), STATE_APPLIED) => {
+                        OutboxState::Applied(decode_effect(schema, effect).ok()?)
+                    }
+                    (Null, STATE_BLOCKED) => OutboxState::Blocked,
+                    _ => return None,
+                },
+            })
+        };
+        (rows.into_iter())
+            .map(|row| entry(row).ok_or_else(|| damaged("frt_outbox")))
+            .collect()
+    }
+
+    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>> {
+        use fdb::Value::{Bool, UInt64, VarBytes};
+
+        let rows = self.own_rows(self.store.own.log, from, limit)?;
+        let entry = |row: Vec<fdb::Value>| {
+            let [
+                _,
+                UInt64(number),
+                UInt64(device),
+                UInt64(device_number),
+                VarBytes(change),
+                Bool(applied),
+                VarBytes(entry_hash),
+            ] = &row[..]
+            else {
+                return None;
+            };
+            Some(LogEntry {
+                number: *number,
+                device: DeviceId(*device),
+                device_number: *device_number,
+                change: Change::decode(&self.store.schema, change).ok()?,
+                applied: *applied,
+                hash: hash(entry_hash)?,
+            })
+        };
+        (rows.into_iter())
+            .map(|row| entry(row).ok_or_else(|| damaged("frt_log")))
+            .collect()
+    }
+
+    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        let rows = self.own_rows(self.store.own.seen, 0, usize::MAX)?;
+        (rows.into_iter())
+            .map(|row| match row[..] {
+                [_, fdb::Value::UInt64(device), fdb::Value::UInt64(number)] => {
+                    Ok((DeviceId(device), number))
+                }
+                _ => Err(damaged("frt_seen")),
+            })
+            .collect()
+    }
+
+    fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
+        // Whatever happens, the next call begins a new transaction. Dropping this one undoes it.
+        self.txn();
+        let written = (self.write_rows(difference))
+            .and_then(|()| self.write_records(records))
+            .and_then(|()| self.call());
+        let txn = self.txn.take().expect("begun above");
+        written?;
+        committed(txn.commit())
+    }
+}
+
+impl Drop for FdbTx<'_> {
+    fn drop(&mut self) {
+        // It has only read. Unlike undoing it, this writes nothing to the log, and it cannot fail
+        // without having written.
+        if let Some(txn) = self.txn.take() {
+            let _ = txn.finish_readonly();
+        }
+    }
+}
+
+fn hash(bytes: &[u8]) -> Option<Hash> {
+    bytes.try_into().ok().map(Hash)
+}

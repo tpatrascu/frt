@@ -3,6 +3,7 @@
 **Status:** draft for discussion, 2026-12-23. Nothing is implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
+**Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -37,11 +38,16 @@ flowchart TB
 
 | Setting of fdb | Value | Why |
 | --- | --- | --- |
-| `hint_sweeper` | Off | It wakes up ten times per second ([9.2](frt_design_v1.md#92-what-saves-energy)) |
+| `hint_sweeper` | Default | It no longer wakes up while the database is idle, so there is no reason to turn it off |
 | `sync_on_commit` | On, except for derived databases | "Saved" must mean saved |
 | `worker_threads` | 1 for apps, more for the store itself | One app must not occupy all cores |
 | `memory_limit_bytes` | 256 MiB | Below the limit of the process |
-| `in_memory_view_budget_bytes` | Open, measured in [S2](#12-order-of-work) | Live views have their own memory, on top of the line above. Each reserves its limit, 64 MiB unless the store sets `limit_bytes`. The default budget of 256 MiB is enough for only four such views |
+| `in_memory_view_budget_bytes` | Open, measured in [S2](#12-order-of-work) | Live views have their own memory, on top of the line above. It must hold one pool per app that has live queries |
+| `in_memory_view_user_budget_bytes` | 64 MiB, checked in S2 | All live views of an app share this pool. 100 views with 200 rows and a reader each used 15 MiB. An app that fills it loses only views of its own |
+| `in_memory_view_default_limit_step_ms` | Open, measured in S2 | The longest that one view may hold up a commit. An app cannot exceed it |
+| `in_memory_view_user_limit_step_ms` | Open, measured in S2 | The same for all views of an app together |
+| `user_views_in_memory_only` | On | A durable view of an app could make the commits of everybody fail |
+| `max_database_bytes` | From the space that the user allows | Limit for all files of the database together |
 
 Tables whose names begin with `frt_` belong to the store. Apps have no rights to them, so to an app they do not exist. They are created together with the database, before any app gets rights, because all tables and views share one namespace.
 
@@ -53,7 +59,7 @@ An app gets one session per database. The store sets the app as its user, and th
 
 **A change of rights affects all apps.** Prepared statements then fail with `RightsChanged` and Z-set targets with `IngestTargetInvalid`, also those of apps whose rights stayed the same. The store prepares them again and repeats the call, so the app notices nothing.
 
-**fdb accepts more than an app may send.** Within its rights, an app could also run `COMMIT`, `SHOW TABLES`, `CREATE VIEW` or a write that nobody records. So the store looks at the kind of statement before fdb sees it: a single `SELECT` as a query, and `INSERT`, `UPDATE` or `DELETE` as a step of a change.
+**fdb accepts more than an app may send.** Within its rights, an app could also run `COMMIT`, `SHOW TABLES`, `CREATE VIEW` or a write that nobody records. The store therefore tells fdb which kinds it allows, with [`set_allowed`](../../fdb/docs/RUST_API.md#allow-only-some-statements): `Query` for a query, and `Write` for a step of a change. `Write` also includes `MERGE` and `TRUNCATE`. The store refuses these two itself, since it reads the SQL of a step anyway ([6.2](#62-sql-statements)). It allows `Schema` only while it creates a view for a live query itself.
 
 **Errors.** What fdb returns to a session with an app names nothing hidden, and is sometimes only `Withheld`. The original (`last_original_error`) goes to the log of the store and never to the app.
 
@@ -66,9 +72,9 @@ An app gets one session per database. The store sets the app as its user, and th
 
 **When the right to read a table changes,** also to a larger one, fdb drops the materialized views that the app has created on it. Their readers fail with `RightsChanged`, and nothing more is delivered once the change has returned. The store starts new regions and creates what is still allowed again. If the app has lost something, it is told `Revoked`.
 
-**This does not cover shared views.** fdb knows only the app that created a view. If another app uses it too and loses its rights, fdb goes on delivering changes. The store therefore ends the live queries of **every** app whose rights change itself, before it changes them in fdb.
+**The same holds for shared views,** if each app follows them with a [reader of its own](../../fdb/docs/RUST_API.md#follow-a-view-with-the-rights-of-a-user). fdb then ends the reader of an app that loses its rights, and those of the others go on. The store no longer has to end live queries before it changes rights. The view itself is still dropped together with the user that created it ([4.2](#42-one-view-for-many-parameters)).
 
-The store itself works without a user, so it may do everything. Such code exists in only five places: the role check, the outbox, applying changes from other devices, delivering live queries, and housekeeping. They belong in one module, so that they can be reviewed together.
+The store itself works without a user, so it may do everything. Such code exists in only four places: the role check, the outbox, applying changes from other devices, and housekeeping. Live queries are no longer among them, because their changes come from readers with the rights of the app. They belong in one module, so that they can be reviewed together.
 
 ## 4. Registered queries
 
@@ -103,7 +109,7 @@ SELECT space, list, id, title FROM tasks WHERE NOT done
 
 **Whose view is it?** The store creates the view in a session of the app that needs it first. fdb then builds the rights of this app into it, so it cannot contain more than the app may read. It lives in memory (`IN MEMORY REFRESH SYNC`) and is removed some minutes after the last use.
 
-**Sharing.** Two live queries use the same view if the rest of their text and the rights of their apps are equal. fdb does not check that: only the store can read the changes of a view, and it decides which app gets them. If the app that created the view is removed or its rights change, the view is gone. The store creates it again as one of the other apps, which get a `Reset`.
+**Sharing.** Two live queries use the same view if the rest of their text and the rights of their apps are equal. fdb checks the rights: each app follows the view with a [reader of its own](../../fdb/docs/RUST_API.md#follow-a-view-with-the-rights-of-a-user), which is refused if its rights differ from those of the creator. The store only compares the texts. If the app that created the view is removed or its rights change, the view is gone for all of them. The store creates it again as one of the other apps, which get a `Reset`. A technical user with the same rights as the apps, which stays, would avoid that.
 
 **A possible later saving:** a view that only filters one table keeps a second copy of these rows in memory. Such queries could read the change log of the table instead. The store would then have to apply the rights itself, so I would do it only if memory becomes a problem.
 
@@ -115,7 +121,7 @@ The largest tables can have ten million rows or more, for example long series of
 | --- | --- | --- |
 | Changing a row, reading by key | Hardly slower | None |
 | A list in an app | Only the range around the visible part is loaded ([4.4](frt_app.md#44-long-lists)) | `live_query!` demands `window:` for tables marked `large` in the schema |
-| Creating an index | Minutes, during which nobody can write | Large tables get their indexes at the start. Later ones only after asking the user |
+| Creating an index | Minutes. Others can write meanwhile, but the log grows by about 190 bytes per row until the index is complete | Large tables get their indexes at the start. Later ones only after asking the user, and not on the writer thread |
 | First copy on a new device | About three minutes, plus the transfer | In portions, readable before it is complete ([joining](frt_sync.md#9-joining-leaving-long-absence)) |
 | A new schema version of this table | Minutes, and twice the disk space | Tables that do not change are not copied ([7.2](#72-two-versions-on-one-device)) |
 | A view over the whole table | Kept up to date step by step, but slow to create | Created during the installation, with progress |
@@ -172,7 +178,7 @@ fdb applies the rights per call and not per transaction. So the store switches b
 
 The safety steps cost about 0.04 ms. The rest is the disk. These tests ran without rights. According to fdb's own measurements, checking them adds 2 to 10 µs per written row.
 
-**One writer thread** handles changes of apps, changes from other devices and housekeeping, one after the other. This avoids conflicts between them and makes the order clear. About 750 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put many rows into one batch.
+**One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 750 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put many rows into one batch.
 
 ### 6.2 SQL statements
 
@@ -257,17 +263,22 @@ None of section 7 is tested yet.
 
 | Resource | Starting value | How |
 | --- | --- | --- |
-| Time per query | 2 s | The store cancels it. In my test, a heavy query ended 0.2 ms (at most 1.4 ms) after the request |
+| Time per statement | 2 s | The store cancels it with [`set_cancel_token`](../../fdb/docs/RUST_API.md#cancel-a-statement), which works for every kind of statement, also for creating a view |
 | Memory per query | 64 MiB | `statement_memory_limit_bytes`. Large sorts then use the disk |
 | Threads per query | 1 | `worker_threads` |
 | Queries at the same time | 4 | Further ones wait |
 | Live queries | 100 | Store |
-| Memory of live views | Open, measured in S2 | Store, with `limit_bytes` for each view. All apps share one budget, and fdb does not divide it |
+| Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
+| Time of live views in a commit | Open, measured in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | Rows per change batch | 10,000, more for importers | Store |
 | Changes per second | 50 on average, short bursts allowed | Store |
 | Indexes | 3 | Grant |
-| Disk space for rows | 1 GiB | Store counts the bytes that an app adds. fdb has no limit of its own |
+| Disk space for rows | 1 GiB | Store counts the bytes that an app adds. fdb only limits the [whole database](../../fdb/docs/OPERATIONS.md#a-full-database), so one app could use up the room of the others |
 | Disk space for large objects | 10 GiB, more after asking the user | Store. It always leaves 10% of the disk free |
+
+**When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`, also those of other apps that share it. The store writes the reason to its log and tells the apps. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
+
+**Large imports** need more time in a view than an ordinary change. For them, the store can raise the time limit for one transaction (`set_view_step_limit`).
 
 The limit for writing also protects teammates, because every change to a shared space reaches all of their devices.
 
@@ -336,7 +347,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **Crash.** Everything committed is there again. Live queries start with `Reset` and a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 
-**Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. **This needs [FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps) in fdb.** At `7017bb2`, `VACUUM`, a checkpoint and creating an index cannot be split yet, and each blocked writes for 0.24 to 0.33 s at 300,000 rows.
+**Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. fdb does the first, the second and the creation of indexes in short steps ([FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps)), and [`vacuum_step`](../../fdb/docs/OPERATIONS.md#run-maintenance-checkpoint-vacuum-and-hint-sweeps) ends after a few pages, so the store need not split this work itself. Writes can still wait when the disk is slow: at 1,000,000 rows, the longest wait was below 10 ms in only some of the runs ([results](../../fdb/plans/frt_improvements_results.md)). A unique index also waits for open transactions, so it must not be created on the writer thread.
 
 **Backup.** fdb has no backup while a database is in use. For private data on one device, the store can keep a copy on another disk as a subscription. Shared spaces already have a copy on each member's device.
 
@@ -345,7 +356,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 | Step | Content | Done when |
 | --- | --- | --- |
 | **S1** | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
-| **S2** | Registered queries with parameters, live groups, regions | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
+| **S2** | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
 | **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |
 | **S5** | Large objects | A model of 20 GB opens on a computer with 16 GB of memory, only the parts in use are read, and an app cannot read one without the right to its row |
@@ -391,6 +402,12 @@ The [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests) has slo
 | View of the app that divides by zero for a new row | The commit of the store failed. For a row that the app may not read, it worked |
 | Removing an app while another one has a view on its view | Refused. It worked after removing that view |
 | Derived database | Refused for a right to some columns. With a right to whole rows, the copy had only the permitted ones. After a change of rights, it ended with `RightsChanged` and kept its rows |
+
+**Three of these results are out of date** since the [improvements](../../fdb/specs/frt_improvements.md). I did not repeat the tests:
+
+- A second app that shares a view gets a reader of its own, which ends when it loses its rights (FI-4).
+- `COMMIT`, `SHOW TABLES` and `CREATE VIEW` are refused if the store does not allow their kinds (FI-5).
+- A view in memory that divides by zero is given up, and the commit succeeds (FI-1).
 
 **What rights cost,** measured by [fdb](../../fdb/plans/user_permissions_results.md#24-u8--measurements), median, no disk sync:
 

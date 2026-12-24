@@ -187,7 +187,7 @@ on new log entries E, in one transaction:
 | 100 | 1,000 | 31 ms |
 | 1,000 | 1,000 | 65 ms |
 
-That is about 0.04 ms per own change and 0.03 ms per new entry, with every step written to fdb. **Working in memory and writing only the difference is faster:** in a later test with 100 own changes and one new entry, 1.3 instead of 9.4 ms, on a computer that was busy with other work, and 0.5 instead of 2.9 ms on an idle one at `7017bb2`. It also means that only our code decides whether a change applies, and never fdb. The store applies entries without the rights of any app, since these differ between devices. A disk that is full, or a view that fails, is a problem of this device and is never recorded as "no longer applies".
+That is about 0.04 ms per own change and 0.03 ms per new entry, with every step written to fdb. **Working in memory and writing only the difference is faster:** in a later test with 100 own changes and one new entry, 1.3 instead of 9.4 ms, on a computer that was busy with other work, and 0.5 instead of 2.9 ms on an idle one at `7017bb2`. It also means that only our code decides whether a change applies, and never fdb. The store applies entries without the rights of any app, since these differ between devices. A disk or database that is full, or a view that makes the commit fail, is a problem of this device and is never recorded as "no longer applies". Live queries of apps cannot cause this anymore: fdb gives up a [view in memory](frt_store.md#8-limits-per-app) that fails, and the commit goes on.
 
 Three rules follow:
 

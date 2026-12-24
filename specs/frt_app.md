@@ -116,7 +116,7 @@ The library then asks only for the range around the visible part, and moves it w
 
 ### 4.5 Views in the app
 
-The library contains fdb's SQL and DBSP parts without storage. A view in the app reads live queries and staged changes instead of tables:
+The library contains fdb's SQL and DBSP parts without storage. They will be the crate `fdb-query`, which is [specified](../../fdb/specs/crates.md) but not built yet. A view in the app reads live queries and staged changes instead of tables:
 
 ```rust
 local_view! {
@@ -128,10 +128,11 @@ local_view! {
 - **Input** is the bundle from the store. It contains rows added and removed, which is what DBSP expects. Staged changes by key enter the same way, so a total can include a form that is not committed yet.
 - **Result** is a `LiveTable` like any other. All views of a frame are computed from the same version.
 - **A new parameter,** such as the next letter in a search field, computes that view again from the rows in memory. Only changes of the data are incremental.
-- **Joins and sums keep state** in the app's memory and count toward its limit. Large ones belong in the store.
+- **Joins and sums keep state** in the app's memory and count toward its limit. Large ones belong in the store. Creating a view needs up to three times as much memory as keeping it, or more for sums.
+- **If a change fails,** for example because the memory is used up, the view stays as it was but now misses this change. The library must create it again before it shows new data.
 - **Rights do not change.** The app computes only with rows that it was given.
 
-The example is a design. What a circuit costs in an app is not measured.
+The example is a design. In a [trial of fdb](../../fdb/specs/crates.md#appendix-a-the-trial) with 10,000 rows, a search was created in less than 2 ms and a join in 22 ms, and a change of one row took 4 to 62 µs. So a new letter in a search field fits into a frame, but a new parameter for a join may not. The library adds about 15 MB to a program.
 
 ## 5. Commands
 
@@ -268,7 +269,7 @@ The library must therefore contain no secrets and no checks that protect anythin
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **A1** | `live_query!`, `LiveTable`, `local_view!`, commands, without UI. Needs the split of fdb | For random bundles, a `LiveTable` always equals the query, and a view in the app equals the same query in fdb. A wrong column name does not compile |
+| **A1** | `live_query!`, `LiveTable`, `local_view!`, commands, without UI. Needs the [split of fdb](../../fdb/specs/crates.md) | For random bundles, a `LiveTable` always equals the query, and a view in the app equals the same query in fdb. A wrong column name does not compile |
 | **A2** | `frt test` with two devices, `frt build` | The example above passes in 1,000 shuffled runs |
 | **A3** | Drafts, session, undo, repeating | Ending the app at any moment loses at most the last second of input |
 | **A4** | `frt run`, `frt inspect`, `frt check` | A new developer builds the task list from this document within a day |

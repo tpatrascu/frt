@@ -10,8 +10,11 @@ pub mod errors;
 pub mod rows;
 pub mod schema;
 pub mod tx;
+pub mod tx_fdb;
 pub mod tx_mem;
 pub mod value;
 
 #[cfg(test)]
 mod test_tables;
+#[cfg(test)]
+mod tx_tests;

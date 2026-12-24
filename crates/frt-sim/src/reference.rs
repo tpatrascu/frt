@@ -29,6 +29,10 @@ impl<'a> Reference<'a> {
         }
     }
 
+    pub fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
     pub fn tables(&self) -> &Tables {
         &self.tables
     }

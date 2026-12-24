@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use fdb::Error as Fdb;
+
 /// A failure that says nothing about the change.
 ///
 /// There is deliberately no case for "the change does not apply". That is a result, see
@@ -9,9 +11,13 @@ use std::fmt;
 /// were recorded like that, this device would differ from all others from then on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// A problem of this device, such as a full disk. Record nothing and try again later.
+    /// A problem of this device, such as a full disk. Nothing was written. Record nothing and try
+    /// again later.
     Device(String),
-    /// A mistake in our code. Stop the space and report it.
+    /// Nobody knows whether the last transaction was written. Open the database again and look
+    /// before anything else, because a second attempt could write it twice.
+    Unknown(String),
+    /// A mistake in our code. Nothing was written. Stop the space and report it.
     Bug(String),
 }
 
@@ -21,9 +27,181 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Device(text) => write!(f, "problem of this device: {text}"),
+            Error::Unknown(text) => write!(f, "unknown whether it was written: {text}"),
             Error::Bug(text) => write!(f, "mistake in the code: {text}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
+
+/// What an error of fdb means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Device,
+    /// Evaluating the query of a view can report it, and that happens only while committing. Then
+    /// it is a problem of this device. Anywhere else, we have passed something wrong to fdb.
+    View,
+    Bug,
+    Unknown,
+    /// The transaction was written, but the log for readers of changes is damaged until the
+    /// database is opened again.
+    Written,
+}
+
+/// There is no wildcard, so that a new error of fdb stops the build until somebody decides.
+fn class(err: &Fdb) -> Class {
+    match err {
+        // The disk, damaged files, and memory.
+        Fdb::Io(_)
+        | Fdb::CorruptPage { .. }
+        | Fdb::CorruptWal { .. }
+        | Fdb::CdcCorrupt { .. }
+        | Fdb::SpillCorrupt { .. }
+        | Fdb::ViewCheckpointCorrupt { .. }
+        | Fdb::UnsupportedFileFormat { .. }
+        | Fdb::UnsupportedFormatVersion { .. }
+        | Fdb::RecoveryRequired(_)
+        | Fdb::CdcRepairRequired { .. }
+        | Fdb::DatabaseFull { .. }
+        | Fdb::SpillLimitExceeded { .. }
+        | Fdb::MemoryLimitExceeded { .. }
+        | Fdb::BufferPoolFull
+        | Fdb::PagePinned(_)
+        | Fdb::PageFull { .. }
+        | Fdb::PageVersionChainFull { .. }
+        | Fdb::ScanCursorFailed => Class::Device,
+
+        // Something else happened to the database at the same time.
+        Fdb::WriteConflict { .. }
+        | Fdb::CdcConsumerRaced { .. }
+        | Fdb::TransactionsActive(_)
+        | Fdb::IndexBeingBuilt { .. }
+        | Fdb::IngestTargetInvalid(_)
+        | Fdb::StatementInvalidated(_)
+        | Fdb::Cancelled => Class::Device,
+
+        // The views of apps.
+        Fdb::ViewMemoryExceeded { .. } | Fdb::ViewTooSlow { .. } | Fdb::ViewEvicted { .. } => {
+            Class::Device
+        }
+        Fdb::Arrow(_)
+        | Fdb::InvalidConfig(_)
+        | Fdb::InvalidSchema(_)
+        | Fdb::TypeMismatch { .. }
+        | Fdb::NotNullViolation { .. }
+        | Fdb::IndexKeyTooLarge { .. }
+        | Fdb::Unsupported(_)
+        | Fdb::SqlParse(_)
+        | Fdb::SqlPlan(_)
+        | Fdb::SqlExec(_)
+        | Fdb::DuplicateRecursiveKey { .. }
+        | Fdb::RecursionLimitExceeded { .. }
+        | Fdb::ViewNotIncremental(_)
+        | Fdb::LateEvent { .. } => Class::View,
+
+        // We have checked the change and the rows before.
+        Fdb::IngestConflict { .. }
+        | Fdb::IngestRejected { .. }
+        | Fdb::UniqueViolation { .. }
+        | Fdb::TxnNotActive(_)
+        | Fdb::TxnNeedsAbort(_) => Class::Bug,
+
+        // Our tables and indexes are gone, or a subscription owns them.
+        Fdb::TableNotFound(_)
+        | Fdb::TableIdNotFound(_)
+        | Fdb::TableAlreadyExists(_)
+        | Fdb::IndexNotFound(_)
+        | Fdb::IndexIdNotFound(_)
+        | Fdb::IndexAlreadyExists(_)
+        | Fdb::ReplicatedTableReadOnly { .. } => Class::Bug,
+
+        // The store works without a user.
+        Fdb::UserNotFound(_)
+        | Fdb::AccessDenied { .. }
+        | Fdb::StatementNotAllowed(_)
+        | Fdb::RightsChanged(_)
+        | Fdb::Withheld => Class::Bug,
+
+        // Nothing here uses slots, streams or subscriptions.
+        Fdb::CdcSlotExpired { .. }
+        | Fdb::CdcSlotNotFound(_)
+        | Fdb::CdcSlotAlreadyExists(_)
+        | Fdb::CdcInvalidSubscription(_)
+        | Fdb::CdcBootstrapPending(_)
+        | Fdb::CdcStaleGeneration(_)
+        | Fdb::CdcInvalidAck { .. }
+        | Fdb::IngestSequence { .. }
+        | Fdb::IngestStreamFenced(_)
+        | Fdb::IngestFrameCorrupt(_)
+        | Fdb::SubscriptionNotReady(_)
+        | Fdb::SubscriptionNotFound(_)
+        | Fdb::SubscriptionAlreadyExists(_)
+        | Fdb::SubscriptionInvalid(_) => Class::Bug,
+
+        Fdb::CommitOutcomeUnknown { .. } => Class::Unknown,
+        Fdb::CommittedWithDegradedCdc { .. } => Class::Written,
+    }
+}
+
+/// For every call except committing.
+impl From<Fdb> for Error {
+    fn from(err: Fdb) -> Self {
+        let text = err.to_string();
+        match class(&err) {
+            Class::Device => Error::Device(text),
+            Class::Unknown => Error::Unknown(text),
+            Class::View | Class::Bug | Class::Written => Error::Bug(text),
+        }
+    }
+}
+
+/// What the result of a commit means.
+///
+/// If only the log for readers of changes is damaged, the transaction counts as written.
+/// [`Database::cdc_degradation`](fdb::Database::cdc_degradation) tells that the database has to be
+/// opened again.
+pub(crate) fn committed(result: fdb::Result<u64>) -> Result<()> {
+    let Err(err) = result else {
+        return Ok(());
+    };
+    let text = err.to_string();
+    match class(&err) {
+        Class::Written => Ok(()),
+        Class::Device | Class::View => Err(Error::Device(text)),
+        Class::Unknown => Err(Error::Unknown(text)),
+        Class::Bug => Err(Error::Bug(text)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fdb::TxnId;
+
+    use super::*;
+
+    #[test]
+    fn a_failing_view_is_a_problem_of_the_device_only_while_committing() {
+        let err = || Fdb::SqlExec("division by zero".into());
+        assert!(matches!(committed(Err(err())), Err(Error::Device(_))));
+        assert!(matches!(Error::from(err()), Error::Bug(_)));
+    }
+
+    /// Trying again would write the change twice.
+    #[test]
+    fn a_commit_that_may_have_succeeded_is_not_a_failure() {
+        let full = || Box::new(Fdb::Io(std::io::Error::other("full")));
+        let written = Fdb::CommittedWithDegradedCdc {
+            txn_id: TxnId(1),
+            commit_ts: 1,
+            source: full(),
+        };
+        assert_eq!(committed(Err(written)), Ok(()));
+        let unknown = Fdb::CommitOutcomeUnknown {
+            txn_id: TxnId(1),
+            commit_error: full(),
+            abort_error: full(),
+        };
+        assert!(matches!(committed(Err(unknown)), Err(Error::Unknown(_))));
+    }
+}

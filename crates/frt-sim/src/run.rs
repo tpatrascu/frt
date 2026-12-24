@@ -6,13 +6,16 @@ use frt_sync::apply::{Outcome, Problem, Reason, apply_change};
 use frt_sync::change::Change;
 use frt_sync::rows::Rows;
 use frt_sync::schema::Schema;
-use frt_sync::tx::{RowChange, Tx};
+use frt_sync::tx::{
+    DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange,
+};
 use frt_sync::tx_mem::MemTx;
 
 use crate::bytes::{self, Decoded};
 use crate::reference::{Reference, Tables};
 use crate::rng::Rng;
 use crate::script::random_change;
+use crate::store::{self, Store, StoreKind, TempDir};
 
 /// What happened in all runs. Without it, a test could pass because it never tried anything.
 #[derive(Debug, Default)]
@@ -77,16 +80,162 @@ impl Counts {
     }
 }
 
-/// Apply 5 to 20 random changes in portions, and compare after each change and each portion.
-pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result<(), String> {
-    let rng = &mut Rng::new(seed);
+/// The space whose records are written. The rows belong to others too.
+const SPACE: u64 = 1;
+
+pub fn run(kind: StoreKind, schema: &Schema, seed: u64, counts: &mut Counts) -> Result<(), String> {
     let mut reference = Reference::new(schema);
-    let mut tx = MemTx::new(schema);
+    let mut kept = Kept::default();
+    match kind {
+        StoreKind::Memory => {
+            let mut tx = MemTx::new(schema);
+            run_with(&mut tx, seed, &mut reference, &mut kept, counts)
+        }
+        StoreKind::Fdb => {
+            let dir = TempDir::new();
+            let open = || store::open(dir.path(), schema).map_err(|err| err.to_string());
+            let mut result = {
+                let store = open()?;
+                run_with(
+                    &mut store.space(SPACE),
+                    seed,
+                    &mut reference,
+                    &mut kept,
+                    counts,
+                )
+            };
+            // Everything must still be there after closing the database.
+            if result.is_ok() {
+                let store = open()?;
+                result = same(&store.space(SPACE), &reference, &kept)
+                    .map_err(|err| format!("after opening the database again: {err}"));
+            }
+            result
+        }
+    }
+}
+
+/// The records that a store must have.
+#[derive(Debug, Default)]
+struct Kept {
+    meta: Option<Meta>,
+    outbox: BTreeMap<u64, OutboxEntry>,
+    log: Vec<LogEntry>,
+    seen: BTreeMap<DeviceId, u64>,
+}
+
+impl Kept {
+    /// Write some records for changes that were just applied. They have no meaning yet, but every
+    /// kind of writing occurs.
+    fn random_records(&mut self, rng: &mut Rng, changes: &[(Change, OutboxState)]) -> Records {
+        let mut records = Records::default();
+        for number in self.outbox.keys().copied().collect::<Vec<_>>() {
+            let entry = self.outbox.get_mut(&number).expect("one of its keys");
+            match rng.below(4) {
+                0 => {
+                    self.outbox.remove(&number);
+                    records.outbox.insert(number, OutboxWrite::Remove);
+                }
+                1 => {
+                    entry.state = rng.pick(changes).1.clone();
+                    let write = OutboxWrite::SetState(entry.state.clone());
+                    records.outbox.insert(number, write);
+                }
+                _ => {}
+            }
+        }
+        let mut meta = self.meta.clone().unwrap_or(Meta {
+            home: DeviceId(rng.next()),
+            next_number: 1,
+            log_number: 0,
+            log_hash: Hash::default(),
+            row_hash: Hash::default(),
+        });
+        for (change, state) in changes {
+            let device = DeviceId(rng.below(3) as u64);
+            if rng.percent(60) {
+                let number = meta.next_number;
+                meta.next_number += 1;
+                let entry = OutboxEntry {
+                    number,
+                    change: change.clone(),
+                    state: state.clone(),
+                };
+                self.outbox.insert(number, entry);
+                let write = OutboxWrite::Add(change.clone(), state.clone());
+                records.outbox.insert(number, write);
+            } else {
+                meta.log_number += 1;
+                meta.log_hash.0[rng.below(32)] ^= rng.next() as u8;
+                let device_number = rng.next();
+                let entry = LogEntry {
+                    number: meta.log_number,
+                    device,
+                    device_number,
+                    change: change.clone(),
+                    applied: matches!(state, OutboxState::Applied(_)),
+                    hash: meta.log_hash,
+                };
+                self.log.push(entry.clone());
+                records.log.push(entry);
+                self.seen.insert(device, device_number);
+                records.seen.insert(device, device_number);
+            }
+        }
+        // Whatever is left out must stay as it is. The first transaction creates the space.
+        if self.meta.as_ref() != Some(&meta) {
+            self.meta = Some(meta.clone());
+            records.meta = Some(meta);
+        }
+        records
+    }
+}
+
+/// Compare everything in a store with what must be there.
+fn same<T: Store>(tx: &T, reference: &Reference, kept: &Kept) -> Result<(), String> {
+    let read = || -> frt_sync::errors::Result<_> {
+        let outbox: Vec<_> = kept.outbox.values().cloned().collect();
+        let middle = kept.log.len() as u64 / 2 + 1;
+        let some: Vec<_> = (kept.log.iter())
+            .filter(|entry| entry.number >= middle)
+            .take(2)
+            .cloned()
+            .collect();
+        Ok([
+            (tx.all_rows()? == *reference.tables(), "rows"),
+            (tx.meta()? == kept.meta, "numbers and hashes"),
+            (tx.outbox()? == outbox, "outbox"),
+            (tx.log(0, usize::MAX)? == kept.log, "log"),
+            (tx.log(middle, 2)? == some, "part of the log"),
+            (tx.seen()? == kept.seen, "numbers of the devices"),
+        ])
+    };
+    for (equal, name) in read().map_err(|err| err.to_string())? {
+        if !equal {
+            return Err(format!("the store has other content than expected: {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// Apply 5 to 20 random changes in portions, and compare after each change and each portion.
+fn run_with<T: Store>(
+    tx: &mut T,
+    seed: u64,
+    reference: &mut Reference,
+    kept: &mut Kept,
+    counts: &mut Counts,
+) -> Result<(), String> {
+    let schema = reference.schema();
+    let rng = &mut Rng::new(seed);
+    // Of its own, so that the changes do not depend on the records.
+    let record_rng = &mut Rng::new(!seed);
     let mut log = Vec::new();
     let total = 5 + rng.below(16);
     while log.len() < total {
         let start = reference.tables().clone();
-        let mut rows = Rows::new(schema, &tx);
+        let mut rows = Rows::new(schema, &*tx);
+        let mut portion = Vec::new();
         for _ in 0..=rng.below(4) {
             let change = random_change(rng, schema, reference.tables());
             bytes::check(rng, schema, &change, &mut counts.decoded)?;
@@ -105,16 +254,20 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result<(), String
             }
             counts.changes += 1;
             *counts.outcomes.entry(name(&outcome)).or_default() += 1;
+            let state = match outcome {
+                Outcome::Applied(effect) => OutboxState::Applied(effect),
+                Outcome::DoesNotApply(_) => OutboxState::Blocked,
+            };
+            portion.push((change.clone(), state));
         }
         let written = rows.difference();
         if written != difference(&start, reference.tables()) {
             let text = format!("wrong difference after the last portion: {written:#?}");
             return Err(failure(&log, &text));
         }
-        tx.write(&written).map_err(|err| failure(&log, &err))?;
-        if tx.rows() != reference.tables() {
-            return Err(failure(&log, &"the rows differ after writing"));
-        }
+        let records = kept.random_records(record_rng, &portion);
+        (tx.write(&written, &records)).map_err(|err| failure(&log, &err))?;
+        same(tx, reference, kept).map_err(|err| failure(&log, &err))?;
     }
     Ok(())
 }
@@ -155,8 +308,20 @@ mod tests {
         let schema = tables::schema();
         let mut counts = Counts::default();
         for seed in 0..1_000 {
-            run(&schema, seed, &mut counts).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+            run(StoreKind::Memory, &schema, seed, &mut counts)
+                .unwrap_or_else(|err| panic!("seed {seed}: {err}"));
         }
         assert_eq!(counts.too_rare(), Vec::<&str>::new(), "{counts:?}");
+    }
+
+    /// Only a few, because each run creates a database. The program does the rest.
+    #[test]
+    fn fdb_gives_the_same_results() {
+        let schema = tables::schema();
+        let mut counts = Counts::default();
+        for seed in 0..20 {
+            run(StoreKind::Fdb, &schema, seed, &mut counts)
+                .unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        }
     }
 }

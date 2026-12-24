@@ -6,6 +6,7 @@ mod reference;
 mod rng;
 mod run;
 mod script;
+mod store;
 mod tables;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,10 +14,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use run::Counts;
+use store::StoreKind;
 
-const USAGE: &str = "usage: frt-sim [--store memory] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 struct Options {
+    store: StoreKind,
     runs: u64,
     /// The seed of the first run. Each further one adds 1.
     seed: u64,
@@ -24,6 +27,7 @@ struct Options {
 
 fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
+        store: StoreKind::Memory,
         runs: 1_000,
         seed: 1,
     };
@@ -31,8 +35,12 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
         let value = arguments.next().ok_or(USAGE)?;
         let number = || value.parse().map_err(|_| format!("{name} needs a number"));
         match name.as_str() {
-            "--store" if value == "memory" => {}
-            "--store" => return Err(format!("unknown store '{value}'. So far there is: memory")),
+            "--store" => {
+                options.store = [StoreKind::Memory, StoreKind::Fdb]
+                    .into_iter()
+                    .find(|store| store.name() == value)
+                    .ok_or_else(|| format!("unknown store '{value}'"))?;
+            }
             "--runs" => options.runs = number()?,
             "--seed" => options.seed = number()?,
             _ => return Err(USAGE.into()),
@@ -55,15 +63,22 @@ fn run_all(options: &Options) -> Result<(), String> {
     let schema = tables::schema();
     let mut counts = Counts::default();
     let start = Instant::now();
-    println!("{} runs from seed {}", options.runs, options.seed);
+    let store = options.store;
+    let name = store.name();
+    println!(
+        "{} runs from seed {} with {name}",
+        options.runs, options.seed
+    );
     for number in 0..options.runs {
         let seed = options.seed.wrapping_add(number);
         // A panic of the library is a failure too, and must not hide the seed.
-        catch_unwind(AssertUnwindSafe(|| run::run(&schema, seed, &mut counts)))
-            .unwrap_or_else(|_| Err("panic, see above".into()))
-            .map_err(|err| {
-                format!("{err}\n\nfailed. Repeat it with: --store memory --runs 1 --seed {seed}")
-            })?;
+        catch_unwind(AssertUnwindSafe(|| {
+            run::run(store, &schema, seed, &mut counts)
+        }))
+        .unwrap_or_else(|_| Err("panic, see above".into()))
+        .map_err(|err| {
+            format!("{err}\n\nfailed. Repeat it with: --store {name} --runs 1 --seed {seed}")
+        })?;
     }
     println!("{} changes in {:.1?}", counts.changes, start.elapsed());
     for (name, count) in counts.outcomes() {

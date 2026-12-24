@@ -134,6 +134,7 @@ impl<'a, T: Tx> Rows<'a, T> {
 mod tests {
     use super::*;
     use crate::test_tables::{TASKS, schema, task, task_key};
+    use crate::tx::Records;
     use crate::tx_mem::MemTx;
 
     fn row(id: u64, old: Option<&str>, new: Option<&str>) -> RowChange {
@@ -154,8 +155,8 @@ mod tests {
     fn the_difference_leaves_out_rows_that_are_the_same_again() {
         let schema = schema();
         let mut tx = MemTx::new(&schema);
-        tx.write(&[row(1, None, Some("a")), row(2, None, Some("b"))])
-            .unwrap();
+        let start = [row(1, None, Some("a")), row(2, None, Some("b"))];
+        tx.write(&start, &Records::default()).unwrap();
         let mut rows = Rows::new(&schema, &tx);
         rows.replace(&[row(1, Some("a"), Some("x")), row(2, Some("b"), None)])
             .unwrap();
@@ -169,8 +170,8 @@ mod tests {
     fn a_unique_value_belongs_to_the_row_that_has_it_now() {
         let schema = schema();
         let mut tx = MemTx::new(&schema);
-        tx.write(&[row(1, None, Some("a")), row(2, None, Some("b"))])
-            .unwrap();
+        let start = [row(1, None, Some("a")), row(2, None, Some("b"))];
+        tx.write(&start, &Records::default()).unwrap();
         let mut rows = Rows::new(&schema, &tx);
         assert_eq!(owner(&rows, "a"), Some(task_key(1)));
         rows.get(TASKS, &task_key(1)).unwrap();

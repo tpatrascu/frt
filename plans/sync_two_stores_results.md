@@ -33,6 +33,60 @@ The changes of a run collide often. In the first 1.35 million, 55 % applied. Eac
 
 ### Open for the next phases
 
-- **B:** `Tx` has only `get`, `unique_owner` and `write` for rows. Outbox, log and numbers are added with their tables.
-- **B:** Arrays are missing. fdb has them, and `samples` should contain every column type. Either they are added, or shared tables do not allow them.
+- **B:** `Tx` has only `get`, `unique_owner` and `write` for rows. Outbox, log and numbers are added with their tables. *Done in phase B.*
+- **B:** Arrays are missing. fdb has them, and `samples` should contain every column type. Either they are added, or shared tables do not allow them. *Decided in phase B: not allowed for now.*
 - **C:** Nothing checks yet that all steps of a change belong to the space of its log. [Synchronization](../specs/frt_sync.md#63-every-device) requires it, but the list in phase A does not contain it.
+
+## B — The same rules on fdb
+
+**Done** on 2026-12-24 with fdb `867cf71`. The final checks ran with `5025b4a`, which only changes documents.
+
+| Exit check | Result |
+| --- | --- |
+| The cases of phase A give the same rows and results in fdb | 100,000 runs with 1,349,281 changes, no difference. These are all seeds of the 100,000 runs in memory, and every outcome occurred exactly as often. Five processes took 12 minutes at the same time, instead of the ten that were planned |
+| A simulated problem at every call leaves nothing behind | A test lets each call of fdb fail in turn, from the first read to the commit. Rows and records are unchanged every time, and the next attempt succeeds |
+| A view on disk that divides by zero | `write` reports a problem of this device, also the second time. After the view is dropped, the same call succeeds |
+| The same view in memory | `write` succeeds at once, and the view is given up |
+
+Each run also writes random records to the outbox, the log and the numbers, compares them, and compares everything again after closing and opening the database.
+
+Further tests cover the risks of the plan:
+
+- **Equal values.** For all column types, our check and fdb agree on every pair of values, among them `NULL`, `-0.0`, several kinds of `NaN`, and texts with zero bytes.
+- **Longest keys.** The longest key that a schema allows, made of zero bytes, fits at 16, 32 and 64 KiB pages. A database with 8 KiB is refused.
+- **A full database** is a problem of this device, and removing rows still works. So is another transaction on the same row.
+
+**Facts about fdb.** Those that this plan relies on hold, and they are tests now. The program for the times is one of them, see `times` in `fdb_facts.rs`. Medians of 12 rounds on an idle computer, 20,000 short rows and one live view in memory:
+
+| Own changes | New entries | Every step written | Only the difference written |
+| --- | --- | --- | --- |
+| 100, different rows | 1 | 2.2 ms | 0.23 ms |
+| 100, all on one row | 1 | 2.3 ms | 0.07 ms |
+| 1,000, different rows | 1 | 20 ms | 1.8 ms |
+| 1,000, all on one row | 1 | 22 ms | 0.10 ms |
+| 1,000, different rows | 1,000 | 32 ms | 12 ms |
+| None | 1,000 | 11 ms | 10 ms |
+
+The rows are shorter than in the plan's table, so only the ratio can be compared with it. Reading the outbox and checking the rules are not included. 40,000 transactions on the same five rows again did not get slower.
+
+**Planted mistakes.** I tried 14 in copies of the code. The tests found 13 at first. Nobody noticed when the row behind an index entry was not compared with the value searched for: `apply_zset` gives a row a new identity when a unique value changes, so our own writes never cause that case. An `UPDATE` in place does. The test now contains one and finds the mistake. A hundred random runs alone find only 6 of the 14, because the others need a failure, a second space or another schema.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **A third class of error: unknown whether it was written** | After `CommitOutcomeUnknown`, trying again could write a change twice. The database has to be opened again first |
+| **`CommittedWithDegradedCdc` counts as success** | The transaction was written. Only the log for readers of changes is damaged until the database is opened again. The store has to look at `cdc_degradation()` |
+| **An error in evaluating a query is a problem of this device only while committing** | Only a view can cause it there. In any other call, we have passed something wrong to fdb |
+| **Shared tables do not allow arrays for now** | They would need rules for their length, for `expect` and in the encoding, and nothing needs them yet. They can be added later without changing existing changes |
+| **Other unique indexes on a shared table are refused** when the store opens it. Ordinary ones are allowed | A unique index on one device could refuse what all others accept |
+| Reading begins a transaction, and `write` ends it | Everything read since the last write belongs to the same moment |
+| The effect of an own change is stored as encoded rows, which never leave the device | |
+| `term`, `epoch`, `key` and `schema_version` are not in the tables yet | They follow with the steps that need them |
+
+### Open for the next phases
+
+- **C:** Nothing prevents another unique index from being created **while** a store is open. The next `write` that violates it would be reported as our mistake. The store has to refuse such an index for shared tables.
+- **C:** From phase A: nothing checks yet that all steps of a change belong to the space of its log.
+- **D:** `FdbStore::open` accepts `sync_on_commit = false`. Rule 7 of phase D has to refuse it, except in tests.
+- **E:** A run with fdb takes 11 ms alone, but took 37 ms with five processes at once, while other tests were running too. The processes used only a quarter of a core each, so they probably waited for the disk. A directory in memory could help, since the runs do not simulate a power failure. I have not tried it.

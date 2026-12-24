@@ -1,7 +1,7 @@
 # Implementation plan: synchronization between two stores
 
 - **Specification:** [synchronization](../specs/frt_sync.md), sections 5.1, 6 and 11. This is step Y1 of its [order of work](../specs/frt_sync.md#13-order-of-work)
-- **Database:** fdb at `7017bb2`
+- **Database:** always the latest `main` of fdb ([section 3](#3-structure)). The checks in section 2 were made at `7017bb2`
 - **Results:** record them in `sync_two_stores_results.md` in this directory
 
 ## 1. Goal
@@ -38,11 +38,13 @@ I tested the rules in a small model, and fdb with a separate test program. The c
 
 **Checked again at `7017bb2`.** Most of the ten commits since `3f05cbb` add the [rights of users](../../fdb/specs/users_permissions.md), and a user in fdb is an app. A new test program ran on both commits, and all facts about fdb in this section still hold. Three things are new for this plan: the order in which files are copied, four more errors, and that fdb now documents the problem with failing views.
 
+**Checked again at `867cf71`** in phase B, after the [improvements for FRT](../../fdb/specs/frt_improvements.md). One fact has changed: a failing view in memory no longer stops the commit. The checks are now tests, in `crates/frt-sim/tests/fdb_facts.rs` and `crates/frt-sync/src/tx_tests.rs`, so every later update of fdb repeats them. The new times are in the [results](sync_two_stores_results.md#b--the-same-rules-on-fdb).
+
 | Fact | Consequence |
 | --- | --- |
 | **The spec had a mistake.** A change that failed locally left the outbox. If the home had not received it yet, its number was missing forever. 9,143 of 10,000 runs of the model got stuck | Only the log decides. A failing change is *blocked* and stays in the outbox. The spec is corrected |
 | **A home that returns to an older copy** gave out numbers twice. 9,521 of 10,000 runs ended with different histories, unnoticed | Running hash over the log, compared at every exchange (phase D) |
-| **A change can succeed and the commit still fail,** if a synchronous materialized view divides by zero or overflows. Asynchronous views only stop themselves | One app's view could block synchronization on a device. This never counts as "does not apply" (phase B). fdb now [documents this](../../fdb/docs/OPERATIONS.md#run-the-sql-of-several-apps) and advises to drop the view. It should change this before the store runs views of apps |
+| **A change can succeed and the commit still fail,** if a synchronous materialized view divides by zero or overflows. Asynchronous views only stop themselves | One app's view could block synchronization on a device. This never counts as "does not apply" (phase B). With the latest fdb, this is only true for views saved on disk. A view in memory is given up instead, and apps get [only those](../specs/frt_store.md#2-structure) |
 | **The longest index key depends on the page size:** 2,016 bytes at 8 KiB, 4,064 at 16 KiB, 8,160 at 32 KiB. Devices can have different additional indexes | A long text could be accepted here and refused there. Every text column gets a maximum length (phase A) |
 | fdb accepts a value of 40 MB | We need a limit of our own (phase A) |
 | After each of 8 kinds of refused changes, the transaction could continue. `NULL` in a `NOT NULL` column is refused even before the call | One bad change cannot end the transaction. We still check everything ourselves before that |
@@ -71,7 +73,7 @@ These times are from `3f05cbb`. The new test program ran four times on each comm
 
 ```text
 frt/
-  Cargo.toml                 workspace, fdb pinned to a commit
+  Cargo.toml                 workspace, fdb from its main branch
   crates/
     frt-sync/                the library, later part of the store
       src/change.rs          change, its encoding, limits
@@ -87,10 +89,12 @@ frt/
       src/hash.rs            running hash of the log, hash of the rows
     frt-sim/                 the test program
       src/reference.rs       the simple version to compare with
+      src/store.rs           opens either of the two databases
       src/world.rs           devices, messages, crashes
       src/crash_copy.rs      copies the files of an open database, taken from fdb's tests
       src/script.rs          random scripts from a seed, shortening them
       src/main.rs
+      tests/fdb_facts.rs     what we rely on in fdb, and a measurement
 ```
 
 **The rules do not know fdb.** They work on the trait `Tx`, which has two implementations. The one in memory is much faster, so it can try millions of scripts and finds mistakes in the *rules*. The one with fdb finds mistakes in the *use of the database*. Both run the same scripts.
@@ -100,15 +104,22 @@ trait Tx {
     fn get(&self, table: TableNo, key: &Key) -> Result<Option<Row>>;
     /// The key of the visible row that has these values in a unique index.
     fn unique_owner(&self, index: IndexNo, values: &[Value]) -> Result<Option<Key>>;
-    /// Rows, outbox, log and numbers together. Everything or nothing.
-    fn write(&mut self, difference: &Difference, records: &Records) -> Result<()>;
+    fn meta(&self) -> Result<Option<Meta>>;         // numbers, hashes
     fn outbox(&self) -> Result<Vec<OutboxEntry>>;
-    fn log(&self, from: LogNumber, limit: usize) -> Result<Vec<LogEntry>>;
-    fn meta(&self) -> Result<Meta>;                 // numbers, hashes
+    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>>;
+    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>>;
+    /// Rows, outbox, log and numbers together. Everything or nothing.
+    fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()>;
 }
 ```
 
-**fdb is pinned** with `git` and `rev`, not used as a path, because its working copy changes every day. `7017bb2` is already on `origin/main`. A newer commit is taken deliberately at the start of a phase, and all tests run again.
+**fdb is not pinned.** The workspace follows the `main` branch of the local repository:
+
+```toml
+fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
+```
+
+Cargo writes the commit it found into `Cargo.lock` and stays there until told otherwise. So every round of checks begins with `cargo update fdb`, which takes the latest commit. `Cargo.lock` then also shows which fdb a result was made with. Changes in `../fdb` count only once they are committed to `main`. Cargo accepts no relative path here, so another computer needs its own path, or the address on GitHub and an SSH key.
 
 ## 4. A — Changes, and the rules in memory
 
@@ -143,7 +154,7 @@ No database yet.
 
 ## 5. B — The same rules on fdb
 
-1. Create the test schema: `lists`, `tasks` with a unique title, and `samples` with every column type. All keys and unique indexes begin with `space`. Then the tables of the store:
+1. Create the test schema: `lists`, `tasks` with a unique title, and `samples` with every column type except arrays, which shared tables do not allow for now. All keys and unique indexes begin with `space`. Then the tables of the store:
 
    ```sql
    frt_space  (space, home, next_number, log_number, log_hash, row_hash)
@@ -158,12 +169,15 @@ No database yet.
 
    | Class | Examples | Consequence |
    | --- | --- | --- |
-   | **Problem of this device** | Disk, memory, a view that fails, a conflict with another transaction. `IngestTargetInvalid` and `StatementInvalidated`, if an index or a view was created or dropped meanwhile | End the transaction, record nothing, try again later |
+   | **Problem of this device** | Disk, memory, a view that fails, a conflict with another transaction. `IngestTargetInvalid` and `StatementInvalidated`, if an index or a view was created or dropped meanwhile. New since `7017bb2`: `DatabaseFull` | End the transaction, record nothing, try again later |
+   | **Unknown whether it was written** | `CommitOutcomeUnknown`, if the disk fails while committing and while undoing | Open the database again and look, before anything else. A second attempt could write it twice |
    | **Mistake in our code** | `IngestConflict`, `IngestRejected`, `IndexKeyTooLarge`, since we have checked all of this before. `AccessDenied`, `RightsChanged` and `Withheld`, since the store works without a user | Stop the space and report it |
 
-   **There is no third class** "the change does not apply". If a full disk or a view of one app were recorded like that, this device would differ from all others from then on.
+   `CommittedWithDegradedCdc` is no failure: the transaction was written. An error in evaluating a query, such as a division by zero, is a problem of this device only while committing, because then it comes from a view. In any other call, it is our mistake.
 
-**Exit check.** The cases of phase A give the same rows and results in fdb, for as many as fit into ten minutes. A simulated problem at every call leaves nothing behind. With a view that divides by zero, `write` reports a problem of this device. After the view is dropped, the same call succeeds.
+   **There is no class** "the change does not apply". If a full disk or a view of one app were recorded like that, this device would differ from all others from then on.
+
+**Exit check.** The cases of phase A give the same rows and results in fdb, for as many as fit into ten minutes. A simulated problem at every call leaves nothing behind. With a view on disk that divides by zero, `write` reports a problem of this device. After the view is dropped, the same call succeeds. With such a view in memory, `write` succeeds at once, and the view is given up.
 
 ## 6. C — One store
 
@@ -270,6 +284,7 @@ The repository is on a network drive, so build output and test databases go to a
 ```sh
 export CARGO_TARGET_DIR=/var/tmp/frt/target TMPDIR=/var/tmp/frt/tmp
 mkdir -p "$TMPDIR"
+cargo update fdb                                                          # from B
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets
 cargo test --locked --all-targets
@@ -277,7 +292,7 @@ cargo run --locked --release -p frt-sim -- --store memory --runs 100000   # from
 cargo run --locked --release -p frt-sim -- --store fdb --runs 500         # from B
 ```
 
-Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
+After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
 
 ## 12. Main risks
 
@@ -285,7 +300,7 @@ Each phase leaves all of this passing and can be one commit. Every random test p
 | --- | --- | --- |
 | Two devices decide differently about the same entry | E, `RowsDiffer` | The decision depends only on the change and on confirmed rows of its space. Look for anything local in `apply.rs`. |
 | Our check of unique values differs from fdb's | B, as a mistake in our code | Compare with fdb for all column types, `NULL`, `-0.0` and texts with zero bytes. |
-| The view of an app blocks synchronization | B | Recorded as a problem of the device. fdb still needs [a change](../specs/frt_design_v1.md#123-other-changes-needed): a view that fails stops itself, not the commit. |
+| The view of an app blocks synchronization | B | fdb gives up a view in memory that fails, and apps can create no others ([improvements](../specs/frt_design_v1.md#123-improvements-for-frt)). A failing view on disk is recorded as a problem of the device. |
 | The reference has the same mistake as the code | F | It shares no code with it, and the planted mistakes show whether it notices anything. |
 | The random runs miss the hard cases | E, step 6 | Counters with a minimum for each case. |
-| fdb changes while this is being built | Every phase | Pinned commit, updated deliberately. |
+| fdb changes while this is being built | Every phase | Every round of checks begins with the latest `main`, so that a problem shows early. A new error stops the build (phase B). `Cargo.lock` names the commit of fdb. |

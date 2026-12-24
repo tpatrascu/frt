@@ -1,10 +1,11 @@
 # FRT: application runtime design, V1
 
-**Status:** draft for discussion, eleventh revision, 2026-12-23. Nothing is implemented.
+**Status:** draft for discussion, twelfth revision, 2026-12-24. Nothing is implemented.
 **Details:** one document per component, listed in [1.4](#14-documents). This one explains the whole and the reasons. The others say how each part works.
 **Based on:** your answers in [1.1](#11-what-is-decided), the specifications in `../fdb/specs`, and measurements made for this document at fdb commit `1be4416` ([appendix A](#appendix-a-measurements-and-tests)).
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
 **Also builds on:** fdb's [users and permissions](../../fdb/specs/users_permissions.md), which are complete at commit `7017bb2` ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
+**New in this revision:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 at commit `867cf71`. The split of fdb (FI-13) is specified, but not built ([12.3](#123-improvements-for-frt)). Nothing was measured again for this document.
 **Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
 ## 1. Summary
@@ -285,7 +286,7 @@ When the app is removed, `DROP USER` deletes its rights and views. Its tables st
 
 **Queries are registered.** An app's package contains its queries. The store prepares each one at installation in a session of that app, and fdb refuses it if a table or column is not allowed. At run time the app sends only a query number and typed parameters. This is no longer needed to protect the data, but it still has three advantages: a hostile app cannot attack fdb's parser and optimizer, the cost of each query is known, and apps can share views.
 
-**Own queries** are a separate right, off by default. With it, an app can send any single `SELECT`. fdb checks it like every other query, and the limits of the session apply. `EXPLAIN`, `SHOW`, `SET` and DDL are never available to apps. **The store makes sure of that,** because fdb accepts more from an app: also `SHOW TABLES`, `COMMIT`, `CREATE VIEW` and writes within its rights. Writes sent this way would avoid the role check and the outbox.
+**Own queries** are a separate right, off by default. With it, an app can send any single `SELECT`. fdb checks it like every other query, and the limits of the session apply. `EXPLAIN`, `SHOW`, `SET` and DDL are never available to apps. **The store makes sure of that** by allowing only the kind `Query` in fdb ([store](frt_store.md#3-sessions-and-rights)). Without this setting, fdb accepts more from an app: also `SHOW TABLES`, `COMMIT`, `CREATE VIEW` and writes within its rights. Writes sent this way would avoid the role check and the outbox.
 
 **Indexes come from the apps that need them.** Next to its queries, a package lists the indexes they need, such as `tasks(due)`. There are two kinds:
 
@@ -298,12 +299,12 @@ When the app is removed, `DROP USER` deletes its rights and views. Its tables st
 
 Apps that need the same index share it. An app can only ask for columns it may read. Because every index makes each write to the table slower, also for other apps, the grant limits their number.
 
-**Indexes are created as early as possible**, because fdb does it only while no transaction is active, and writes wait until the index is built:
+**Indexes are created as early as possible.** fdb lets others write while it builds an index, but on a large table this takes time, and the log cannot be shortened until it is done:
 
 - **New database:** together with the empty tables. Nobody waits.
 - **New space** in an existing database: the indexes are already there when its rows arrive.
 - **Derived database:** right after the first load, before it is opened for use. Nobody waits here either. The subscription creates the tables itself, so the indexes cannot come first, but the total time is about the same.
-- **Database already in use**, when an app is added later: between two writes. This takes about 0.4 s for 100,000 rows and 10 s for a million ([appendix A](#appendix-a-measurements-and-tests)). For large tables, the store should wait until the user is idle, or the app gets a derived database.
+- **Database already in use**, when an app is added later: while others go on writing. Before the improvements, this took about 0.4 s for 100,000 rows and 10 s for a million ([appendix A](#appendix-a-measurements-and-tests)). For large tables, the store should still wait until the user is idle, or the app gets a derived database.
 
 **Writes** arrive only as change batches ([section 10](#10-writes-from-the-ui)). The store checks the role of the person in every space that the change touches, then applies it with `apply_zset` as the app. fdb refuses rows and columns that the app may not change, keeps the values of columns the app cannot see, and never reports them in a conflict. To change rows of a table, an app must be able to read its primary key.
 
@@ -323,7 +324,7 @@ Any number of apps can use the same database, each with its own rights and its o
 - **Schemas become a contract.** Other apps depend on the tables they read. A new schema version can break them, so the runtime checks this before a space [switches](frt_store.md#71-one-schema-version-per-space). An app can also publish a view under a name. Others need only the right to the view, not to the tables behind it, so these can change.
 - **Own tables.** An app can add tables if it has that right. Otherwise it keeps its own data in a database of its own. Only its creator, the app that defined it, can change its schema. If that app is removed, the table belongs to the store.
 - **Everybody sees changes.** A change by one app reaches the others through their live queries. No messages between the apps are needed.
-- **Limits per app.** fdb can already limit threads and memory per session and cancel a running query. The time limit is part of the store.
+- **Limits per app.** fdb can limit threads and memory per session, cancel every kind of statement, and limit the memory and time that the live queries of an app use together. The store sets these limits, and decides when a statement has run too long ([store](frt_store.md#8-limits-per-app)).
 
 ### 4.4 Derived databases
 
@@ -583,7 +584,7 @@ The commit with a disk sync until the view change can be read takes **1.5 ms med
 6. **Unused views and stores are closed.** Each synchronous view adds work to every commit on its tables. fdb's new view TTL helps.
 7. **Synchronization is batched.** The sync service sends collected changes together, because each radio or network wakeup costs energy.
 
-fdb itself wakes up while idle: about **10 times per second per open database**, caused by the hint sweeper. With it disabled I measured 0.1 per second. With several open databases this adds up, so stores should run with the sweeper disabled until it can sleep.
+**An idle fdb does not wake up.** Its hint sweeper used to do so ten times per second for each open database. Now it sleeps until the next commit, and fdb counted no wakeups in 60 s ([results](../../fdb/plans/frt_improvements_results.md#5-f1--benchmark-private-files-no-wakeups)). Stores can leave it on.
 
 ### 9.3 Drawing and widgets
 
@@ -600,10 +601,10 @@ The [UI document](frt_ui.md) describes this part in detail. In short:
 | --- | --- | --- | --- | --- |
 | Filter | 58 µs | 57 µs | 37 µs | 1 |
 | `COUNT(*) ... GROUP BY` | 139 µs | 138 µs | 138 µs | 2 |
-| `ORDER BY ... LIMIT 100` | 1.4 ms | 2.4 ms | 1.7 ms | about 0 |
+| `ORDER BY ... LIMIT 100`, before the improvement | 1.4 ms | 2.4 ms | 1.7 ms | about 0 |
 | `ROW_NUMBER() OVER (ORDER BY ...)` | 2.9 ms | **47 ms** | not run | **39,035** at 20,000 rows |
 
-With `ROW_NUMBER()`, inserting at the top changes the number of every later row. The `order` index in `LiveTable` does the same job in O(log n). For lists the user can reorder, store a sort value between the two neighbours. `LIMIT` views cost over 1 ms per commit even when their result stays the same, so use them sparingly.
+With `ROW_NUMBER()`, inserting at the top changes the number of every later row. The `order` index in `LiveTable` does the same job in O(log n). For lists the user can reorder, store a sort value between the two neighbours. **`LIMIT` views have become cheap.** With 20,000 rows, fdb now measured 0.03 ms if the changed row is outside the limit. Inside, it is 0.1 ms for `LIMIT 10`, 0.3 ms for `LIMIT 100` and up to 1 ms for `LIMIT 1000` ([results](../../fdb/plans/frt_improvements_results.md#7-f3--limit-views-and-merging)).
 
 **Large lists.** Up to some 10,000 rows, subscribe to everything. Above that, subscribe to a key range around the visible part. Scrolling must only change the range, never create a view.
 
@@ -622,7 +623,13 @@ In both places, from the first version on:
 - **In the store:** fdb views accept no parameters (`$1`), and one view per list or per user would make every commit slower. So create one view per query shape, and let the store filter its delta for each subscriber. This part is new code. A view contains only what its creator may read, so apps share one only if they have the same rights.
 - **In the app:** a bundle from the store already is a Z-set, so it can go straight into the app's circuit ([app library](frt_app.md#45-views-in-the-app)). The app can compute only with rows it was given, so this needs no new rights. Typing in a search field no longer creates views in the database.
 
-**What it takes in fdb.** DBSP, SQL and execution must become libraries that work without storage. Today, 10 of 21 files in `src/dbsp`, 18 of 90 in `src/exec` and 11 of 42 in `src/sql` name one of the storage, transaction, index or CDC modules directly (tests not counted, commit `7017bb2`). Another 8 files in `src/sql` name the new module for rights, which uses these modules itself. So the split is possible, but it is real work and comes before everything that uses it. I have not tried it, and do not know yet how much memory a circuit needs in an app.
+**What it takes in fdb.** DBSP, SQL and execution must work without storage. fdb has a [specification](../../fdb/specs/crates.md) for this: one new crate, `fdb-query`, with a type `LocalView` that runs a view without a database. **It is not built yet,** and comes before everything that uses it. A trial in a throwaway copy worked:
+
+| 10,000 rows in the app | Create the view | Change one row, median | Memory, and the most while creating |
+| --- | --- | --- | --- |
+| Filter | 1.8 ms | 4 µs | 0.3, 0.7 MiB |
+| Sums | 5.8 ms | 50 µs | 0.04, 1.6 MiB |
+| Join | 21.6 ms | 62 µs | 2.8, 5.9 MiB |
 
 ## 10. Writes from the UI
 
@@ -904,21 +911,35 @@ fdb needs **nothing for people**: no memberships, no roles and no conditions tha
 
 | Task | Why |
 | --- | --- |
-| Pass on only the kinds of statements that the runtime allows | An app could otherwise end the transaction of the store with `COMMIT` |
-| Decide which app gets the changes of a view | fdb gives them only to the store. It does not notice when an app that shares a view of another one loses its rights ([sharing](frt_store.md#42-one-view-for-many-parameters)) |
+| Tell fdb which kinds of statements it allows, with `set_allowed` | An app could otherwise end the transaction of the store with `COMMIT` |
+| Follow a view with a reader in the session of each app | Only then does fdb check the rights of an app that shares a view of another one, and end its reader when it loses them ([sharing](frt_store.md#42-one-view-for-many-parameters)) |
+| Switch on the limits for live queries and for the size of the database | All of them are off by default ([settings](frt_store.md#2-structure)) |
 | Prepare all queries again after a change of rights | It ends the prepared statements of **all** apps |
 | Create its own tables first | All tables and views share one namespace |
 | Keep the original error to itself | It can name hidden things. fdb gives it separately, for the log |
 
-### 12.3 Other changes needed
+### 12.3 Improvements for FRT
+
+fdb has these since commit `867cf71` ([specification](../../fdb/specs/frt_improvements.md), [results](../../fdb/plans/frt_improvements_results.md)):
+
+| # | What fdb does now | What it means here |
+| --- | --- | --- |
+| FI-1, FI-2 | A view in memory that fails or takes too long is given up, and the commit goes on | A live query of one app no longer blocks writes or synchronization. Views saved on disk still can, so apps may not create them |
+| FI-3 | Every kind of statement can be cancelled | The time limit also covers writes and creating views |
+| FI-4 | Changes of a view can be read with the rights of an app | Sharing views is checked by fdb |
+| FI-5 | The host chooses the kinds of statements | An app cannot end the transaction of the store |
+| FI-6 | The live queries of an app share one pool of memory | An app that uses too much loses only its own views |
+| FI-7 | Limit for the size of a database | An app cannot fill the disk. The limit is for all apps together, so the [store](frt_store.md#8-limits-per-app) still counts what each one adds |
+| FI-8 | Only the owner can read the files of a database | Protects them from other users of the computer |
+| FI-9, FI-10 | `LIMIT` views are cheap, and a small change no longer rewrites whole views | The slowest commit with 10 views of 100,000 rows takes 2 instead of 80 ms |
+| FI-11 | `VACUUM`, checkpoints and creating an index let others write | They can run while apps are in use. On a slow disk, a commit can still wait longer than the target of 10 ms |
+| FI-12 | No wakeups while idle | Energy ([9.2](#92-what-saves-energy)) |
+
+**Still open**
 
 | Change | For | When |
 | --- | --- | --- |
-| Limit for the size of a database. I found none in the documentation | Hostile apps filling the disk. Until then the [store](frt_store.md#8-limits-per-app) counts what each app adds | Soon |
-| A synchronous view that fails, for example by dividing by zero, stops itself and not the commit. Asynchronous views already do that | One app's view can otherwise block all writes to the rows it reads, and the synchronization of its database. Still so at `7017bb2`. fdb [documents it](../../fdb/docs/OPERATIONS.md#run-the-sql-of-several-apps) and advises to drop the view | Before the store runs views of apps |
-| Hint sweeper sleeps when idle | Energy. Until then it can be disabled | Soon |
-| Cheaper `LIMIT` views when the result does not change | Commit latency | When it hurts |
-| Split into crates, so that SQL, execution and DBSP work without storage | DBSP in the app ([9.4](#94-where-dbsp-runs)) | In step 1. It can start now: the work on permissions changed the same files and is finished |
+| FI-13: a [crate](../../fdb/specs/crates.md) for SQL, execution and DBSP without storage. Specified, not built | DBSP in the app ([9.4](#94-where-dbsp-runs)) | In step 1. It can start now |
 | Write results directly into a region | Removes the last copy | Later, if a profile shows the need |
 
 No longer needed: `PREPARE`, a durability option per transaction and CPU limits per session. The design solves these outside fdb.
@@ -929,7 +950,7 @@ New code in the store, not in fdb ([details](frt_store.md)): the algorithms, che
 
 The component documents split these steps further. Each step answers the riskiest open question that is left. A test app that tries to break out runs from step 1 on and grows with each step.
 
-1. **Sandboxed data path, no UI.** First fdb is split, so that DBSP runs without storage. Then broker, one app that has only its channels, one store, registered queries, shared memory, `LiveTable`, views in the app. *Done when* a view in the app always equals the same query in fdb, a change comes back as a delta in under 8 ms p99, an idle system does not wake up, and the test app cannot reach files, the network, another database, or a table, column or row without the right to it.
+1. **Sandboxed data path, no UI.** First fdb is [split](../../fdb/specs/crates.md), so that DBSP runs without storage. Then broker, one app that has only its channels, one store, registered queries, shared memory, `LiveTable`, views in the app. *Done when* a view in the app always equals the same query in fdb, a change comes back as a delta in under 8 ms p99, an idle system does not wake up, and the test app cannot reach files, the network, another database, or a table, column or row without the right to it.
 2. **Two devices share a space, no UI.** Mailbox, the interface for algorithms with ordered changes as the first one, receipts, joining, hash comparison. *Done when* both sides are equal after random disconnections and crashes, and every device refuses a change whose author does not have the role for it.
 3. **One real shared app: a table with 10,000 rows and a 3D view of the same objects.** UI service, toolkit, synchronization status, prompts, GPU process, large objects, relay and mailbox server (steps U1 to U4 of the [UI document](frt_ui.md#8-order-of-work), S5 of the [store](frt_store.md#12-order-of-work) and O1 of the [servers](frt_server.md#10-order-of-work)). The table comes first and is usable alone. *Done when* a click in the table selects the object in the 3D view and the other way round, 500 commits in a burst cause at most one update per frame, and power use is measured.
 4. **Several apps together.** A second app with fewer rights in the same database, published views, own queries, messages between apps, passing on access, connectors, then derived databases. *Done when* a connector reaches no other server than the allowed one, the test app cannot read anything outside its rights, even with own queries, nor find an app it was not connected to.
@@ -966,7 +987,7 @@ The table in [9.3](#93-drawing-and-widgets) shows the p50 of a single run with 4
 | After 16 ms idle | 27 µs | 169 µs |
 | After 16 ms idle, with a 64 KiB result in shared memory | 25 µs | 54 µs |
 
-**Idle wakeups.** Voluntary context switches of all threads over 10 seconds, one open database with one view and one subscriber: 10.1 per second with the hint sweeper, 0.1 without.
+**Idle wakeups.** Voluntary context switches of all threads over 10 seconds, one open database with one view and one subscriber: 10.1 per second with the hint sweeper, 0.1 without. This was before the sweeper could sleep ([9.2](#92-what-saves-energy)).
 
 **One process per database.** Ten `fdb-sql` processes with 10,000 rows each and default settings: median 20 MiB proportional memory (32 MiB resident) and 9 threads. Start, open, query and close: 27 ms median.
 
@@ -988,7 +1009,7 @@ The component documents have further measurements, made with fdb `0f5f564`, exce
 
 ## Appendix B: sources
 
-- fdb: [architecture](../../fdb/docs/ARCHITECTURE.md), [DBSP and views](../../fdb/docs/DBSP_ZSETS.md), [CDC](../../fdb/docs/CDC.md), [transactions](../../fdb/docs/TRANSACTIONS.md), [configuration](../../fdb/docs/CONFIGURATION.md), [in-memory view measurements](../../fdb/plans/inmemory_results.md), [Z-set ingestion](../../fdb/specs/zset_ingestion.md), [users and permissions](../../fdb/specs/users_permissions.md), [updatable views](../../fdb/specs/update_views.md)
+- fdb: [architecture](../../fdb/docs/ARCHITECTURE.md), [DBSP and views](../../fdb/docs/DBSP_ZSETS.md), [CDC](../../fdb/docs/CDC.md), [transactions](../../fdb/docs/TRANSACTIONS.md), [configuration](../../fdb/docs/CONFIGURATION.md), [in-memory view measurements](../../fdb/plans/inmemory_results.md), [Z-set ingestion](../../fdb/specs/zset_ingestion.md), [users and permissions](../../fdb/specs/users_permissions.md), [improvements for FRT](../../fdb/specs/frt_improvements.md), [crate without storage](../../fdb/specs/crates.md), [updatable views](../../fdb/specs/update_views.md)
 - Mojo: [ipcz README](https://chromium.googlesource.com/chromium/src/+/main/third_party/ipcz/README.md) (no standalone use), [security guide](https://chromium.googlesource.com/chromium/src/+/main/docs/security/mojo.md) (copy shared data before parsing), [`mojo-rs`](https://docs.rs/crate/mojo-rs/latest)
 - Linux: [memfd seals](https://man7.org/linux/man-pages/man2/F_GET_SEALS.2const.html), [Landlock](https://docs.kernel.org/userspace-api/landlock.html)
 - UI and synchronization: sources of the [UI document](frt_ui.md#appendix-b-sources), [TanStack DB](https://tanstack.com/db/latest/docs/overview), which combines incremental queries with optimistic changes in the browser and is the closest existing design

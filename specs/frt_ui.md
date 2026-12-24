@@ -515,7 +515,7 @@ An earlier version of this document gave 196 MiB per process as a fixed cost. Th
 
 **Limits for GPU memory.** The kernel has the `dmem` controller, but `/sys/fs/cgroup/dmem.capacity` is empty, so no driver here takes part.
 
-**fdb.** Read in the code and documentation at `dc7b1a1`: view changes carry their commit number, and synchronous views are published in commit order. The changes up to `7017bb2` leave this as it is. They only add that a view ends when its creator loses a right. I did not test bundles over several views. The times for saving and messages come from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
+**fdb.** Read in the code and documentation at `dc7b1a1`: view changes carry their commit number, and synchronous views are published in commit order. The changes up to `7017bb2` leave this as it is. They only add that a view ends when its creator loses a right. Since `867cf71`, fdb also [gives up a view](frt_store.md#8-limits-per-app) that fails or needs too much time or memory. I read that in its documentation only. I did not test bundles over several views. The times for saving and messages come from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
 
 **Not measured:** power use, the extra cost of sending WebGPU commands to another process, layout, applying bundles, the work of the desktop, AMD and Intel graphics, a sandboxed GPU process with a complete filter, and what a shader that never ends does to the desktop.
 

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::errors::{Error, Result};
 use crate::schema::{IndexNo, Schema, TableNo};
-use crate::tx::{RowChange, Tx};
+use crate::tx::{DeviceId, LogEntry, Meta, OutboxEntry, OutboxWrite, Records, RowChange, Tx};
 use crate::value::{Key, Row, Value};
 
 #[derive(Debug, Clone)]
@@ -13,6 +13,10 @@ pub struct MemTx<'a> {
     schema: &'a Schema,
     rows: BTreeMap<TableNo, BTreeMap<Key, Row>>,
     owners: BTreeMap<IndexNo, BTreeMap<Vec<Value>, Key>>,
+    meta: Option<Meta>,
+    outbox: BTreeMap<u64, OutboxEntry>,
+    log: BTreeMap<u64, LogEntry>,
+    seen: BTreeMap<DeviceId, u64>,
 }
 
 impl<'a> MemTx<'a> {
@@ -27,6 +31,10 @@ impl<'a> MemTx<'a> {
                 .unique()
                 .map(|(no, _)| (no, BTreeMap::new()))
                 .collect(),
+            meta: None,
+            outbox: BTreeMap::new(),
+            log: BTreeMap::new(),
+            seen: BTreeMap::new(),
         }
     }
 
@@ -36,7 +44,7 @@ impl<'a> MemTx<'a> {
     }
 
     /// Refuse what a real database would refuse. Until then, nothing has changed.
-    fn check(&self, difference: &[RowChange]) -> Result<()> {
+    fn check(&self, difference: &[RowChange], records: &Records) -> Result<()> {
         let bug = |text: &str, row: &RowChange| Err(Error::Bug(format!("{text}: {row:?}")));
         let mut written = BTreeSet::new();
         for row in difference {
@@ -62,6 +70,20 @@ impl<'a> MemTx<'a> {
                 }
             }
         }
+        for (number, write) in &records.outbox {
+            let is_new = matches!(write, OutboxWrite::Add(..));
+            if is_new == self.outbox.contains_key(number) {
+                let text = format!("the outbox does not fit {number}: {write:?}");
+                return Err(Error::Bug(text));
+            }
+        }
+        let mut numbers = BTreeSet::new();
+        for entry in &records.log {
+            if self.log.contains_key(&entry.number) || !numbers.insert(entry.number) {
+                let text = format!("the log has two entries {}", entry.number);
+                return Err(Error::Bug(text));
+            }
+        }
         Ok(())
     }
 }
@@ -75,8 +97,25 @@ impl Tx for MemTx<'_> {
         Ok(self.owners[&index].get(values).cloned())
     }
 
-    fn write(&mut self, difference: &[RowChange]) -> Result<()> {
-        self.check(difference)?;
+    fn meta(&self) -> Result<Option<Meta>> {
+        Ok(self.meta.clone())
+    }
+
+    fn outbox(&self) -> Result<Vec<OutboxEntry>> {
+        Ok(self.outbox.values().cloned().collect())
+    }
+
+    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>> {
+        let entries = self.log.range(from..).take(limit);
+        Ok(entries.map(|(_, entry)| entry.clone()).collect())
+    }
+
+    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        Ok(self.seen.clone())
+    }
+
+    fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
+        self.check(difference, records)?;
         // All old values go first, because another row of the same difference may take them.
         for row in difference {
             for (no, index) in self.schema.unique_of(row.table) {
@@ -99,62 +138,32 @@ impl Tx for MemTx<'_> {
                 }
             }
         }
+        if let Some(meta) = &records.meta {
+            self.meta = Some(meta.clone());
+        }
+        for (&number, write) in &records.outbox {
+            match write {
+                OutboxWrite::Add(change, state) => {
+                    let entry = OutboxEntry {
+                        number,
+                        change: change.clone(),
+                        state: state.clone(),
+                    };
+                    self.outbox.insert(number, entry);
+                }
+                OutboxWrite::SetState(state) => {
+                    let entry = self.outbox.get_mut(&number).expect("checked above");
+                    entry.state = state.clone();
+                }
+                OutboxWrite::Remove => {
+                    self.outbox.remove(&number);
+                }
+            }
+        }
+        for entry in &records.log {
+            self.log.insert(entry.number, entry.clone());
+        }
+        self.seen.extend(&records.seen);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_tables::{TASKS, schema, task, task_key};
-
-    fn row(id: u64, old: Option<&str>, new: Option<&str>) -> RowChange {
-        RowChange {
-            table: TASKS,
-            key: task_key(id),
-            old: old.map(|title| task(id, title, 0)),
-            new: new.map(|title| task(id, title, 0)),
-        }
-    }
-
-    #[test]
-    fn a_wrong_difference_changes_nothing() {
-        let schema = schema();
-        let mut tx = MemTx::new(&schema);
-        tx.write(&[row(1, None, Some("a")), row(2, None, Some("b"))])
-            .unwrap();
-        let before = tx.rows().clone();
-        let wrong = [
-            vec![row(3, None, Some("c")), row(1, Some("x"), None)],
-            vec![row(3, None, Some("c")), row(1, None, Some("d"))],
-            vec![row(3, None, Some("c")), row(4, None, Some("c"))],
-            vec![row(3, None, Some("a"))],
-            vec![row(3, None, Some("c")), row(3, None, Some("d"))],
-        ];
-        for difference in wrong {
-            assert!(matches!(tx.write(&difference), Err(Error::Bug(_))));
-            assert_eq!(tx.rows(), &before);
-        }
-    }
-
-    #[test]
-    fn unique_values_can_be_swapped() {
-        let schema = schema();
-        let title = |title: &str| [Value::UInt64(7), Value::Text(title.into())];
-        let mut tx = MemTx::new(&schema);
-        tx.write(&[row(1, None, Some("a")), row(2, None, Some("b"))])
-            .unwrap();
-        tx.write(&[row(1, Some("a"), Some("b")), row(2, Some("b"), Some("a"))])
-            .unwrap();
-        assert_eq!(
-            tx.unique_owner(IndexNo(0), &title("a")),
-            Ok(Some(task_key(2)))
-        );
-        assert_eq!(
-            tx.unique_owner(IndexNo(0), &title("b")),
-            Ok(Some(task_key(1)))
-        );
-        tx.write(&[row(1, Some("b"), None)]).unwrap();
-        assert_eq!(tx.unique_owner(IndexNo(0), &title("b")), Ok(None));
     }
 }
