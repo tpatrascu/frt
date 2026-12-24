@@ -86,7 +86,47 @@ The rows are shorter than in the plan's table, so only the ratio can be compared
 
 ### Open for the next phases
 
-- **C:** Nothing prevents another unique index from being created **while** a store is open. The next `write` that violates it would be reported as our mistake. The store has to refuse such an index for shared tables.
-- **C:** From phase A: nothing checks yet that all steps of a change belong to the space of its log.
+- **C:** Nothing prevents another unique index from being created **while** a store is open. The next `write` that violates it would be reported as our mistake. The store has to refuse such an index for shared tables. *Done in phase C.*
+- **C:** From phase A: nothing checks yet that all steps of a change belong to the space of its log. *Done in phase C.*
 - **D:** `FdbStore::open` accepts `sync_on_commit = false`. Rule 7 of phase D has to refuse it, except in tests.
 - **E:** A run with fdb takes 11 ms alone, but took 37 ms with five processes at once, while other tests were running too. The processes used only a quarter of a core each, so they probably waited for the disk. A directory in memory could help, since the runs do not simulate a power failure. I have not tried it.
+
+## C — One store
+
+**Done** on 2026-12-24 with fdb `8366dba`, whose code is the same as at `867cf71`.
+
+A random run is one device with 8 to 25 steps: own changes, and messages from three others with known, missing and wrong parts. In a quarter of the runs, the device is the home. After each step, everything in the store is compared with a simple version, which works out the visible rows anew from the log and the outbox.
+
+| Exit check | Result |
+| --- | --- |
+| Visible rows equal the log and then the outbox | 200,000 runs in memory with 3.3 million steps, and 5,000 runs with fdb with 81,000 steps. No difference |
+| The hash of the rows equals one computed anew from all confirmed rows | Compared after each of these steps |
+| A live view reports exactly the difference between before and after | One view per table in every run with fdb. Each commit gives one report with the rows that really changed, or none |
+| No gaps in the numbers, and no change in both outbox and log | Compared after each step |
+| Crash before and after every write | 150 runs left a copy of the files at every write and commit, 12,050 copies. Each had the state before or after the transaction, never something in between, and the same step then gave the right result. The 5,000 runs left another 5,795 copies at random moments |
+
+In 7 % of the steps, a call of the database failed. Then nothing had changed, and the next attempt succeeded.
+
+These runs contain 4,414 blocked changes that applied in the end. At first, there were almost none, and the program stopped because of its minimum for each case. Now the others often make the same change as we do, which blocks ours, and take it back later.
+
+**Planted mistakes.** I tried 21 in copies of the code: numbers 1 to 8, 10 and 11 of the plan, and eleven others. The random runs found 20, each within 40 runs. They cannot find a running hash that leaves out the hash before it, because the simple version uses the same function. A unit test finds it. Numbers 9 and 15 belong to phase A, number 14 to phase B, and 12 and 13 to phase D.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **An own change that does not apply at once is refused.** It gets no number | The user sees it immediately and can decide. Only a change that applied here can become blocked later |
+| **A change with a step outside its space never applies,** but has its place in the log | All devices see it the same way. If the home left it out, its author would wait for it forever |
+| **A new kind of error, `Stop`:** two histories contradict each other | `NumberUsedTwice` already belongs here, not only to phase D: every entry must follow the last number of its device. `NumberMissing` is new, for a home that leaves out a change |
+| **`receive` takes only one portion** and says how far it got | The caller goes on, and changes of the user can come in between |
+| **BLAKE3** for both hashes | Fast, and the planned network library iroh uses it too |
+| The running hash does not contain whether a change applied | That follows from the log. If two devices disagree, their rows differ |
+| **`space` must be a `UInt64`** in every shared table | Otherwise no change could belong to a space |
+| **Another unique index on a shared table stops writing** as a problem of this device, also if it is created while the store is open | After it is dropped, everything goes on |
+
+### Open for the next phases
+
+- **D:** `receive` refuses to run on the home. Rule 6, by which a home takes back entries that it has lost, needs it.
+- **D:** `HistoriesDiffer` and `RowsDiffer` become further cases of `Stop`.
+- **G:** `receive` reads the whole outbox every time. With many own changes, this counts in the measurements.
+- **S1:** A unique index that fdb is still building is not tested. The store should not let apps create one on a shared table at all.

@@ -2,6 +2,7 @@
 
 use frt_sync::change::{Change, Op, Step};
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
+use frt_sync::tx::RowChange;
 use frt_sync::value::{Key, Row, Value};
 
 use crate::reference::Tables;
@@ -21,6 +22,33 @@ pub fn random_change(rng: &mut Rng, schema: &Schema, tables: &Tables) -> Change 
             .collect()
     });
     Change::new(schema, steps).expect("random steps have the right form")
+}
+
+/// The change that undoes what another one did.
+pub fn take_back(schema: &Schema, effect: &[RowChange]) -> Change {
+    let steps = effect.iter().map(|change| {
+        let table = schema.table(change.table).expect("one of our tables");
+        let values = |row: &Row, other: Option<&Row>| {
+            other_columns(table)
+                .map(|(no, _)| (no, row[usize::from(no.0)].clone()))
+                .filter(|(no, value)| other.is_none_or(|row| row[usize::from(no.0)] != *value))
+                .collect()
+        };
+        let (op, set) = match (&change.old, &change.new) {
+            (Some(old), None) => (Op::Insert, values(old, None)),
+            (Some(old), Some(new)) => (Op::Update, values(old, Some(new))),
+            (None, _) => (Op::Delete, vec![]),
+        };
+        Step {
+            table: change.table,
+            key: change.key.clone(),
+            op,
+            set,
+            add: vec![],
+            expect: vec![],
+        }
+    });
+    Change::new(schema, steps.collect()).expect("the steps have the right form")
 }
 
 /// Two tasks exchange their titles, so both titles are taken after the first step.

@@ -4,6 +4,8 @@ use std::fmt;
 
 use fdb::Error as Fdb;
 
+use crate::tx::DeviceId;
+
 /// A failure that says nothing about the change.
 ///
 /// There is deliberately no case for "the change does not apply". That is a result, see
@@ -19,6 +21,19 @@ pub enum Error {
     Unknown(String),
     /// A mistake in our code. Nothing was written. Stop the space and report it.
     Bug(String),
+    /// Two devices do not have the same history. Nothing was written. Stop the space: it can still
+    /// be read, but it needs a repair.
+    Stop(Stop),
+}
+
+/// How two histories contradict each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// A device gave the same number to two changes. That happens if it returns to an older copy
+    /// of its files.
+    NumberUsedTwice { device: DeviceId, number: u64 },
+    /// The home has left out a change of a device.
+    NumberMissing { device: DeviceId, number: u64 },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -29,6 +44,7 @@ impl fmt::Display for Error {
             Error::Device(text) => write!(f, "problem of this device: {text}"),
             Error::Unknown(text) => write!(f, "unknown whether it was written: {text}"),
             Error::Bug(text) => write!(f, "mistake in the code: {text}"),
+            Error::Stop(stop) => write!(f, "the histories differ: {stop:?}"),
         }
     }
 }

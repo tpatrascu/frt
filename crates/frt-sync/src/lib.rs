@@ -7,6 +7,8 @@
 pub mod apply;
 pub mod change;
 pub mod errors;
+pub mod hash;
+pub mod ordered;
 pub mod rows;
 pub mod schema;
 pub mod tx;
@@ -14,6 +16,8 @@ pub mod tx_fdb;
 pub mod tx_mem;
 pub mod value;
 
+#[cfg(test)]
+mod ordered_tests;
 #[cfg(test)]
 mod test_tables;
 #[cfg(test)]

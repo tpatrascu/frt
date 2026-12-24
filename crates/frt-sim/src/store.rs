@@ -1,16 +1,21 @@
 //! The two databases that a run can use.
 
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use fdb::{Database, DbConfig};
-use frt_sync::errors::Result;
-use frt_sync::schema::Schema;
-use frt_sync::tx::Tx;
-use frt_sync::tx_fdb::{FdbStore, FdbTx};
+use fdb::{CdcEntry, CdcReader, Database, DbConfig, SqlSession};
+use frt_sync::errors::{Error, Result};
+use frt_sync::schema::{IndexNo, Schema, TableNo};
+use frt_sync::tx::{DeviceId, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx};
+use frt_sync::tx_fdb::{FdbStore, FdbTx, Hook, Point, row_from_fdb};
 use frt_sync::tx_mem::MemTx;
+use frt_sync::value::{Key, Row, Value};
 
+use crate::crash_copy::crash_copy;
 use crate::reference::Tables;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +47,183 @@ impl Store for MemTx<'_> {
 impl Store for FdbTx<'_> {
     fn all_rows(&self) -> Result<Tables> {
         FdbTx::all_rows(self)
+    }
+}
+
+/// A database that fails after some calls, like one whose disk does.
+pub struct Faulty<'a, T> {
+    inner: &'a mut T,
+    left: Cell<usize>,
+}
+
+impl<'a, T: Tx> Faulty<'a, T> {
+    pub fn new(inner: &'a mut T, calls: usize) -> Self {
+        let left = Cell::new(calls);
+        Self { inner, left }
+    }
+
+    pub fn failure() -> Error {
+        Error::Device("simulated".into())
+    }
+
+    fn call(&self) -> Result<()> {
+        let left = self.left.get().checked_sub(1).ok_or_else(Self::failure)?;
+        self.left.set(left);
+        Ok(())
+    }
+}
+
+impl<T: Tx> Tx for Faulty<'_, T> {
+    fn get(&self, table: TableNo, key: &Key) -> Result<Option<Row>> {
+        self.call()?;
+        self.inner.get(table, key)
+    }
+
+    fn unique_owner(&self, index: IndexNo, values: &[Value]) -> Result<Option<Key>> {
+        self.call()?;
+        self.inner.unique_owner(index, values)
+    }
+
+    fn meta(&self) -> Result<Option<Meta>> {
+        self.call()?;
+        self.inner.meta()
+    }
+
+    fn outbox(&self) -> Result<Vec<OutboxEntry>> {
+        self.call()?;
+        self.inner.outbox()
+    }
+
+    fn log(&self, from: u64, limit: usize) -> Result<Vec<LogEntry>> {
+        self.call()?;
+        self.inner.log(from, limit)
+    }
+
+    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        self.call()?;
+        self.inner.seen()
+    }
+
+    fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
+        self.call()?;
+        self.inner.write(difference, records)
+    }
+}
+
+/// Which of the points while writing leave a copy of the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyAt {
+    Never,
+    /// Counted from 0. There is no copy if the transaction has fewer points.
+    Point(usize),
+    Every,
+}
+
+/// Copies the files of a database while it writes, as if the process had been killed then.
+pub struct Crashes {
+    from: PathBuf,
+    at: Cell<CopyAt>,
+    points: Cell<usize>,
+    /// The copies, and whether the transaction was committed by then.
+    copies: RefCell<Vec<(TempDir, bool)>>,
+}
+
+impl Crashes {
+    pub fn new(from: &Path) -> Rc<Self> {
+        Rc::new(Self {
+            from: from.into(),
+            at: Cell::new(CopyAt::Never),
+            points: Cell::new(0),
+            copies: RefCell::default(),
+        })
+    }
+
+    pub fn hook(self: &Rc<Self>) -> Hook<'static> {
+        let crashes = Rc::clone(self);
+        Box::new(move |point| {
+            let committed = match point {
+                // Reading changes nothing.
+                Point::Read => return Ok(()),
+                Point::Write | Point::Commit => false,
+                Point::Committed => true,
+            };
+            let number = crashes.points.get();
+            crashes.points.set(number + 1);
+            let wanted = match crashes.at.get() {
+                CopyAt::Never => false,
+                CopyAt::Point(at) => at == number,
+                CopyAt::Every => true,
+            };
+            if wanted {
+                let copy = TempDir::new();
+                crash_copy(&crashes.from, copy.path());
+                crashes.copies.borrow_mut().push((copy, committed));
+            }
+            Ok(())
+        })
+    }
+
+    /// For the next transaction.
+    pub fn copy_at(&self, at: CopyAt) {
+        self.at.set(at);
+        self.points.set(0);
+    }
+
+    pub fn take(&self) -> Vec<(TempDir, bool)> {
+        self.at.set(CopyAt::Never);
+        self.copies.take()
+    }
+}
+
+/// What a view reports for one commit: rows that are gone with -1, and new ones with 1.
+pub type Report = (TableNo, Vec<(Row, i64)>);
+
+/// A live view for each table. It tells which rows have changed.
+pub struct Views(Vec<(TableNo, CdcReader)>);
+
+impl Views {
+    pub fn create(store: &FdbStore) -> fdb::Result<Self> {
+        let mut session = SqlSession::new(Arc::clone(store.db()));
+        let mut readers = Vec::new();
+        for (no, table) in store.schema().tables() {
+            let name = &table.name;
+            session.execute(&format!(
+                "CREATE MATERIALIZED VIEW live_{name} REFRESH SYNC IN MEMORY AS SELECT * FROM {name}"
+            ))?;
+            let reader = store.db().open_view_cdc_reader(&format!("live_{name}"))?;
+            readers.push((no, reader));
+        }
+        Ok(Self(readers))
+    }
+
+    /// Everything reported since the last call.
+    pub fn reported(&mut self) -> Result<Vec<Report>> {
+        let mut reported = Vec::new();
+        for (table, reader) in &mut self.0 {
+            while let Some(batch) = reader.next_batch()? {
+                let mut rows = Vec::new();
+                for entry in batch.entries {
+                    let CdcEntry::ViewZSetDelta { delta, .. } = entry else {
+                        return Err(Error::Bug("not a change of a view".into()));
+                    };
+                    let stop = AtomicBool::new(false);
+                    let mut scan = delta.scan_all(&stop)?;
+                    while let Some(batch) = scan.next_payload_batch()? {
+                        let mut values = Vec::new();
+                        batch.append_rows(&mut values)?;
+                        // Without weights, every row counts as added once.
+                        let weights = batch.weights_slice();
+                        for (number, row) in values.into_iter().enumerate() {
+                            let weight = weights.map_or(1, |weights| weights[number]);
+                            rows.push((row_from_fdb(row)?, weight));
+                        }
+                    }
+                }
+                rows.sort();
+                reported.push((*table, rows));
+            }
+        }
+        Ok(reported)
     }
 }
 

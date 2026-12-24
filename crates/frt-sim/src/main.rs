@@ -1,6 +1,8 @@
 //! Random runs that compare `frt-sync` with a simple version of the same rules.
 
 mod bytes;
+mod crash_copy;
+mod device;
 mod memory;
 mod reference;
 mod rng;
@@ -13,12 +15,35 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use run::Counts;
-use store::StoreKind;
+use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Test {
+    /// Single changes on rows, and storing them.
+    Changes,
+    /// Outbox and log of one device.
+    Device,
+    /// The same, with a crash at every moment of every transaction. Only with fdb, and slow.
+    Crashes,
+}
+
+impl Test {
+    const ALL: [Test; 3] = [Test::Changes, Test::Device, Test::Crashes];
+    const DEFAULT: [Test; 2] = [Test::Changes, Test::Device];
+
+    fn name(self) -> &'static str {
+        match self {
+            Test::Changes => "changes",
+            Test::Device => "device",
+            Test::Crashes => "crashes",
+        }
+    }
+}
 
 struct Options {
+    tests: Vec<Test>,
     store: StoreKind,
     runs: u64,
     /// The seed of the first run. Each further one adds 1.
@@ -27,6 +52,7 @@ struct Options {
 
 fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut options = Options {
+        tests: Test::DEFAULT.into(),
         store: StoreKind::Memory,
         runs: 1_000,
         seed: 1,
@@ -41,10 +67,17 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
                     .find(|store| store.name() == value)
                     .ok_or_else(|| format!("unknown store '{value}'"))?;
             }
+            "--test" => {
+                let test = Test::ALL.into_iter().find(|test| test.name() == value);
+                options.tests = vec![test.ok_or_else(|| format!("unknown test '{value}'"))?];
+            }
             "--runs" => options.runs = number()?,
             "--seed" => options.seed = number()?,
             _ => return Err(USAGE.into()),
         }
+    }
+    if options.tests == [Test::Crashes] && options.store == StoreKind::Memory {
+        return Err("crashes need --store fdb".into());
     }
     Ok(options)
 }
@@ -60,34 +93,40 @@ fn main() -> ExitCode {
 }
 
 fn run_all(options: &Options) -> Result<(), String> {
+    for &test in &options.tests {
+        run_test(test, options)?;
+    }
+    Ok(())
+}
+
+fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let schema = tables::schema();
-    let mut counts = Counts::default();
-    let start = Instant::now();
     let store = options.store;
-    let name = store.name();
-    println!(
-        "{} runs from seed {} with {name}",
-        options.runs, options.seed
-    );
+    let start = Instant::now();
+    let what = format!("--test {} --store {}", test.name(), store.name());
+    println!("{what} --runs {} --seed {}", options.runs, options.seed);
+    let mut changes = run::Counts::default();
+    let mut device = device::Counts::default();
     for number in 0..options.runs {
         let seed = options.seed.wrapping_add(number);
         // A panic of the library is a failure too, and must not hide the seed.
-        catch_unwind(AssertUnwindSafe(|| {
-            run::run(store, &schema, seed, &mut counts)
+        catch_unwind(AssertUnwindSafe(|| match test {
+            Test::Changes => run::run(store, &schema, seed, &mut changes),
+            Test::Device => device::run(store, &schema, seed, CopyAt::Never, &mut device),
+            Test::Crashes => device::run(store, &schema, seed, CopyAt::Every, &mut device),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
-        .map_err(|err| {
-            format!("{err}\n\nfailed. Repeat it with: --store {name} --runs 1 --seed {seed}")
-        })?;
+        .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
     }
-    println!("{} changes in {:.1?}", counts.changes, start.elapsed());
-    for (name, count) in counts.outcomes() {
+    let (total, counts, rare) = match test {
+        Test::Changes => (changes.changes, changes.all(), changes.too_rare()),
+        Test::Device | Test::Crashes => (device.steps, device.all(), device.too_rare(store)),
+    };
+    println!("{total} steps in {:.1?}", start.elapsed());
+    for (name, count) in counts {
         println!("{count:>12} {name}");
     }
-    println!("{:>12} altered bytes accepted", counts.decoded.accepted);
-    println!("{:>12} altered bytes refused", counts.decoded.refused);
     // Too few runs say nothing about how often something happens.
-    let rare = counts.too_rare();
     if options.runs >= 1_000 && !rare.is_empty() {
         return Err(format!("failed: happened too rarely: {}", rare.join(", ")));
     }

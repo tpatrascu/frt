@@ -207,8 +207,11 @@ fn check_index_columns(table: &Table, what: &str, columns: &[ColumnNo]) -> Resul
     };
     // Otherwise a row that only one member can see could decide about a shared change.
     let first = columns.first().and_then(|&no| table.column(no));
-    if first.is_none_or(|column| column.name != SPACE || column.nullable) {
-        return error("does not begin with the column 'space', which must be NOT NULL");
+    let is_space = |column: &Column| {
+        column.name == SPACE && column.ty == ColumnType::UInt64 && !column.nullable
+    };
+    if !first.is_some_and(is_space) {
+        return error("does not begin with the column 'space', a UInt64 that is NOT NULL");
     }
     for (position, no) in columns.iter().enumerate() {
         match table.column(*no) {

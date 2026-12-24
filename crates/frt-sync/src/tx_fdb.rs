@@ -151,8 +151,7 @@ impl FdbStore {
             store: self,
             space,
             txn: OnceCell::new(),
-            #[cfg(test)]
-            calls_left: std::cell::Cell::new(usize::MAX),
+            hook: None,
         }
     }
 }
@@ -276,7 +275,8 @@ fn from_fdb(value: fdb::Value) -> Result<Value> {
     })
 }
 
-fn row_from_fdb(values: Vec<fdb::Value>) -> Result<Row> {
+/// A row of a shared table, or of a view that shows all its columns.
+pub fn row_from_fdb(values: Vec<fdb::Value>) -> Result<Row> {
     values.into_iter().map(from_fdb).collect()
 }
 
@@ -291,10 +291,21 @@ pub struct FdbTx<'a> {
     space: u64,
     /// Begins with the first call after a write.
     txn: OnceCell<OwnedTransaction>,
-    /// Calls of fdb until one fails.
-    #[cfg(test)]
-    calls_left: std::cell::Cell<usize>,
+    hook: Option<Hook<'a>>,
 }
+
+/// What a transaction does next, or has just done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Point {
+    Read,
+    Write,
+    Commit,
+    /// Afterwards, a failure can only mean that nobody knows about the commit.
+    Committed,
+}
+
+/// Called at every [`Point`]. An error ends the transaction.
+pub type Hook<'a> = Box<dyn Fn(Point) -> Result<()> + 'a>;
 
 impl<'a> FdbTx<'a> {
     fn txn(&self) -> &OwnedTransaction {
@@ -306,22 +317,14 @@ impl<'a> FdbTx<'a> {
         self.txn.get_mut().expect("begun above")
     }
 
-    #[cfg(test)]
-    pub(crate) fn fail_after(&self, calls: usize) {
-        self.calls_left.set(calls);
+    /// For tests, which can let any call of fdb fail or copy the files as they are at that moment.
+    pub fn set_hook(&mut self, hook: Option<Hook<'a>>) {
+        self.hook = hook;
     }
 
-    /// Stands before every call of fdb, so that a test can let each of them fail.
-    fn call(&self) -> Result<()> {
-        #[cfg(test)]
-        {
-            let left = self.calls_left.get();
-            self.calls_left.set(left.saturating_sub(1));
-            if left == 0 {
-                return Err(Error::Device("simulated".into()));
-            }
-        }
-        Ok(())
+    /// Stands before every call of fdb, and behind the commit.
+    fn at(&self, point: Point) -> Result<()> {
+        self.hook.as_ref().map_or(Ok(()), |hook| hook(point))
     }
 
     /// The visible row that has these values in an index.
@@ -335,9 +338,9 @@ impl<'a> FdbTx<'a> {
         values: &[fdb::Value],
         matches: impl Fn(&[fdb::Value]) -> bool,
     ) -> Result<Option<(RowId, Vec<fdb::Value>)>> {
-        self.call()?;
+        self.at(Point::Read)?;
         for id in self.txn().index_get(index, values)? {
-            self.call()?;
+            self.at(Point::Read)?;
             if let Some(row) = self.txn().get(table, id)?
                 && matches(&row.values)
             {
@@ -381,7 +384,7 @@ impl<'a> FdbTx<'a> {
         let from = fdb::Value::UInt64(from);
         let (lower, upper) = encode_scan_bounds(&space, Some((&from, true)), None)
             .expect("neither of the two is NULL");
-        self.call()?;
+        self.at(Point::Read)?;
         let txn = self.txn();
         txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
             // The key of a row in these tables never changes, so a visible row has the one from
@@ -399,7 +402,7 @@ impl<'a> FdbTx<'a> {
         let mut tables = BTreeMap::new();
         for ((no, table), ids) in self.store.schema.tables().zip(&self.store.tables) {
             let mut values = Vec::new();
-            self.call()?;
+            self.at(Point::Read)?;
             for batch in self.txn().scan_all_arrow(ids.table, None)? {
                 ExecBatch::new(batch.into_record_batch()).append_rows(&mut values)?;
             }
@@ -413,6 +416,29 @@ impl<'a> FdbTx<'a> {
             tables.insert(no, rows);
         }
         Ok(tables)
+    }
+
+    /// Refuse to write if somebody has created another unique index since the store was opened. It
+    /// could refuse a change that all other devices accept.
+    ///
+    /// One that is created after this makes the target of the write invalid.
+    fn check_unique(&self, no: TableNo, table: &Table) -> Result<()> {
+        let store = self.store;
+        let key = store.tables[usize::from(no.0)].key;
+        let ours = (store.schema.unique_of(no)).map(|(no, _)| store.unique[usize::from(no.0)]);
+        let ours: Vec<_> = ours.chain([key]).collect();
+        for index in store
+            .db
+            .list_indexes(store.tables[usize::from(no.0)].table)?
+        {
+            if index.unique && !ours.contains(&index.index_id) {
+                return Err(Error::Device(format!(
+                    "the unique index '{}' must not be on the shared table '{}'",
+                    index.name, table.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn write_rows(&mut self, difference: &[RowChange]) -> Result<()> {
@@ -431,14 +457,15 @@ impl<'a> FdbTx<'a> {
             let table = (self.store.schema.table(no))
                 .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
             // Another index makes a target invalid, so it is not kept.
-            self.call()?;
+            self.at(Point::Read)?;
             let target = self.store.db.ingest_target(&table.name)?;
+            self.check_unique(no, table)?;
             let batch = rows_to_record_batch(target.schema(), &rows)?;
             let rows = ExecBatch::with_weights(batch, weights.into())?;
             delta.push(IngestDelta { target, rows });
         }
         if !delta.is_empty() {
-            self.call()?;
+            self.at(Point::Write)?;
             self.txn_mut().apply_zset(&delta)?;
         }
         Ok(())
@@ -447,7 +474,7 @@ impl<'a> FdbTx<'a> {
     /// Insert a row into an own table, or replace all of it.
     fn put(&mut self, ids: Ids, key: &[u64], others: Vec<fdb::Value>) -> Result<()> {
         let old = self.find_own(ids, key)?;
-        self.call()?;
+        self.at(Point::Write)?;
         if let Some((id, _)) = old {
             let others: Vec<_> = (key.len()..).zip(others).collect();
             self.txn_mut().update(ids.table, id, &others)?;
@@ -485,14 +512,14 @@ impl<'a> FdbTx<'a> {
                 let (effect, state) = state(new);
                 let change = VarBytes(change.encode());
                 let row = vec![UInt64(self.space), UInt64(number), change, effect, state];
-                self.call()?;
+                self.at(Point::Write)?;
                 self.txn_mut().insert(own.outbox.table, row)?;
                 continue;
             }
             let Some((id, _)) = self.find_own(own.outbox, &[self.space, number])? else {
                 return Err(Error::Bug(format!("the outbox has no change {number}")));
             };
-            self.call()?;
+            self.at(Point::Write)?;
             if let OutboxWrite::SetState(new) = write {
                 let (effect, state) = state(new);
                 let new = [(OUTBOX_EFFECT, effect), (OUTBOX_STATE, state)];
@@ -511,7 +538,7 @@ impl<'a> FdbTx<'a> {
                 Bool(entry.applied),
                 VarBytes(entry.hash.0.into()),
             ];
-            self.call()?;
+            self.at(Point::Write)?;
             self.txn_mut().insert(own.log.table, row)?;
         }
         for (device, &number) in &records.seen {
@@ -639,10 +666,11 @@ impl Tx for FdbTx<'_> {
         self.txn();
         let written = (self.write_rows(difference))
             .and_then(|()| self.write_records(records))
-            .and_then(|()| self.call());
+            .and_then(|()| self.at(Point::Commit));
         let txn = self.txn.take().expect("begun above");
         written?;
-        committed(txn.commit())
+        committed(txn.commit())?;
+        self.at(Point::Committed)
     }
 }
 

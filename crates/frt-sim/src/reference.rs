@@ -13,6 +13,7 @@ use frt_sync::value::{Key, Row, Value};
 
 pub type Tables = BTreeMap<TableNo, BTreeMap<Key, Row>>;
 
+#[derive(Debug, Clone)]
 pub struct Reference<'a> {
     schema: &'a Schema,
     tables: Tables,

@@ -1,4 +1,4 @@
-//! One random run: the same changes in the library and in the simple version.
+//! One random run of changes: the same ones in the library and in the simple version.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +43,8 @@ fn name(outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::Applied(_) => "applied",
         Outcome::DoesNotApply(Reason::UniqueTaken(_)) => "unique value taken",
+        // Only the rules for the log know about the space.
+        Outcome::DoesNotApply(Reason::OtherSpace { .. }) => "other space",
         Outcome::DoesNotApply(Reason::Step { problem, .. }) => match problem {
             Problem::RowMissing => "row missing",
             Problem::RowExists => "row exists",
@@ -57,7 +59,15 @@ fn name(outcome: &Outcome) -> &'static str {
 }
 
 impl Counts {
-    pub fn outcomes(&self) -> impl Iterator<Item = (&'static str, u64)> {
+    pub fn all(&self) -> Vec<(&'static str, u64)> {
+        let bytes = [
+            ("altered bytes accepted", self.decoded.accepted),
+            ("altered bytes refused", self.decoded.refused),
+        ];
+        self.outcomes().chain(bytes).collect()
+    }
+
+    fn outcomes(&self) -> impl Iterator<Item = (&'static str, u64)> {
         OUTCOMES
             .into_iter()
             .map(|name| (name, self.outcomes.get(name).copied().unwrap_or(0)))
@@ -277,7 +287,7 @@ fn failure(log: &[Change], text: &dyn std::fmt::Display) -> String {
 }
 
 /// The rows that differ, found by looking at every row.
-fn difference(old: &Tables, new: &Tables) -> Vec<RowChange> {
+pub fn difference(old: &Tables, new: &Tables) -> Vec<RowChange> {
     let mut difference = Vec::new();
     for (&table, old) in old {
         let new = &new[&table];

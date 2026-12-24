@@ -29,6 +29,9 @@ pub enum Reason {
     Step { step: usize, problem: Problem },
     /// Another row has the same values in this index.
     UniqueTaken(IndexNo),
+    /// The step is about a row of another space. Comes before all other reasons, see
+    /// [`ordered`](crate::ordered).
+    OtherSpace { step: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

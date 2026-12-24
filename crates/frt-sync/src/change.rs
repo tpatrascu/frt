@@ -373,6 +373,23 @@ impl Value {
     }
 }
 
+/// Encode a row for its hash, so this must never change.
+///
+/// ```text
+/// Row = record { table: u16, values: [Value] }
+/// ```
+pub(crate) fn encode_row(table: TableNo, row: &Row) -> Vec<u8> {
+    let len = NUMBER + LENGTH + row.iter().map(Value::encoded_len).sum::<usize>();
+    let mut out = Writer(Vec::with_capacity(LENGTH + len));
+    out.length(len);
+    out.number(table.0);
+    out.length(row.len());
+    for value in row {
+        value.encode(&mut out);
+    }
+    out.0
+}
+
 /// Encode what a change did, for the outbox. This never leaves the device.
 ///
 /// ```text

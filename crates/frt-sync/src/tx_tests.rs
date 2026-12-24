@@ -1,5 +1,6 @@
 //! What both databases must do, and what can go wrong only in fdb.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,7 +22,7 @@ use crate::test_tables::{
 use crate::tx::{
     DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
 };
-use crate::tx_fdb::{FdbStore, FdbTx};
+use crate::tx_fdb::{FdbStore, FdbTx, Point};
 use crate::tx_mem::MemTx;
 use crate::value::{Key, Row, Value};
 
@@ -306,9 +307,16 @@ fn a_problem_at_any_call_leaves_nothing_behind() {
     let mut failures = 0;
     let mut tx = store.space(SPACE);
     loop {
-        tx.fail_after(failures);
+        let calls = Cell::new(0);
+        tx.set_hook(Some(Box::new(move |point| {
+            calls.set(calls.get() + 1);
+            if calls.get() > failures && point != Point::Committed {
+                return Err(Error::Device("simulated".into()));
+            }
+            Ok(())
+        })));
         let result = cycle(&mut tx, store.schema());
-        tx.fail_after(usize::MAX);
+        tx.set_hook(None);
         if result.is_ok() {
             break;
         }
@@ -503,7 +511,14 @@ fn tables_with_other_unique_indexes_are_refused() {
     again(&store).unwrap();
     sql(&store, "CREATE UNIQUE INDEX only_once ON tasks (id)").unwrap();
     assert!(matches!(again(&store), Err(Error::Bug(_))));
+    // Also if it is created while the store is open, and whatever the row contains.
+    let third = [row(3, None, Some("c"))];
+    let mut tx = store.space(SPACE);
+    let result = tx.write(&third, &Records::default());
+    assert!(matches!(result, Err(Error::Device(_))), "{result:?}");
     sql(&store, "DROP INDEX only_once").unwrap();
+    tx.write(&third, &Records::default()).unwrap();
+    drop(tx);
     again(&store).unwrap();
     sql(&store, "ALTER TABLE tasks ADD COLUMN more BIGINT").unwrap();
     assert!(matches!(again(&store), Err(Error::Bug(_))));

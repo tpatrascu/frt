@@ -89,7 +89,8 @@ frt/
       src/hash.rs            running hash of the log, hash of the rows
     frt-sim/                 the test program
       src/reference.rs       the simple version to compare with
-      src/store.rs           opens either of the two databases
+      src/store.rs           opens either of the two databases, lets them fail, copies files
+      src/device.rs          random runs of one device
       src/world.rs           devices, messages, crashes
       src/crash_copy.rs      copies the files of an open database, taken from fdb's tests
       src/script.rs          random scripts from a seed, shortening them
@@ -183,12 +184,13 @@ No database yet.
 
 Work on `ordered.rs`. Each function is one transaction.
 
-1. **`local`**: apply the change, put it into the outbox with its effect, which is the old and new rows, and raise `next_number`. On the home, it goes straight into the log instead, so the home never has unconfirmed changes.
+1. **`local`**: apply the change. If it does not apply here, refuse it, and nothing remains of it. Otherwise put it into the outbox with its effect, which is the old and new rows, and raise `next_number`. On the home, it goes straight into the log instead, so the home never has unconfirmed changes.
 2. **`order`**, only on the home: take changes of another device if they follow its last number exactly. Skip those it already has. Ignore the message if there is a gap. Apply each one, append it to the log **also if it does not apply**, and raise `frt_seen`.
 3. **`receive`**, on all others:
 
    ```text
    skip entries that are known, refuse them if there is a gap
+   check that each entry follows the last number of its device       // otherwise stop the space
    undo the own changes in the outbox, newest first       // each row must be as the change left it
    for each new entry: apply, note the result, update both hashes
        if it is an own change: compare its content with the outbox, then remove it there
@@ -200,6 +202,7 @@ Work on `ordered.rs`. Each function is one transaction.
 
 4. Build the hashes. The running hash covers device, number and content of an entry, and the hash before it. The hash of the rows is a sum over all rows, so a change only subtracts the old row and adds the new one. It covers **confirmed rows only**. Own changes in the outbox must not count, or no two devices would ever agree.
 5. Take large amounts in portions, as in [section 6.3](../specs/frt_sync.md#63-every-device) of the spec.
+6. A change with a step outside its space never applies. It keeps its place in the log, because all devices see it the same way and its author would otherwise wait forever.
 
 A plain sum is enough to find mistakes, but somebody who wants to deceive others could construct rows with the same sum. Y2 has to choose a method that prevents this.
 
@@ -250,7 +253,7 @@ A stopped space keeps its data and can still be read. Repairing it is part of Y4
 
 ## 9. F — Prove that the tests find mistakes
 
-Build each of these mistakes into a separate copy of the code. The random runs must find every one within 1,000 runs. If not, improve the tests first.
+Build each of these mistakes into a separate copy of the code. Give the copies a build folder of their own: Cargo does not tell them from the repository, and would use an altered library for it later. The random runs must find every one within 1,000 runs. If not, improve the tests first.
 
 | # | Mistake |
 | --- | --- |
@@ -290,9 +293,10 @@ cargo clippy --locked --all-targets
 cargo test --locked --all-targets
 cargo run --locked --release -p frt-sim -- --store memory --runs 100000   # from A
 cargo run --locked --release -p frt-sim -- --store fdb --runs 500         # from B
+cargo run --locked --release -p frt-sim -- --test crashes --store fdb --runs 20   # from C
 ```
 
-After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
+After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Without `--test`, the program runs the changes of phase A and the device of phase C. With `TMPDIR` in memory, such as `/dev/shm/frt`, the runs with fdb do not wait for the disk. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
 
 ## 12. Main risks
 
