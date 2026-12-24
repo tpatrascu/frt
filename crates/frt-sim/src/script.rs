@@ -52,7 +52,7 @@ pub fn take_back(schema: &Schema, effect: &[RowChange]) -> Change {
 }
 
 /// Two tasks exchange their titles, so both titles are taken after the first step.
-fn swap_titles(rng: &mut Rng, tables: &Tables) -> Option<Vec<Step>> {
+pub fn swap_titles(rng: &mut Rng, tables: &Tables) -> Option<Vec<Step>> {
     let (a, first) = existing(rng, tables, TASKS)?;
     let (b, second) = existing(rng, tables, TASKS)?;
     let step = |key: &Key, old: &Row, new: &Row| {

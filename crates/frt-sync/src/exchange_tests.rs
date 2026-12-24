@@ -781,6 +781,65 @@ impl Tx for Failing<'_> {
     }
 }
 
+/// The user makes a change again after an error, so it must not be saved then. Whatever fails, it is
+/// there at most once.
+#[test]
+fn a_change_with_an_error_is_not_saved() {
+    let schema = schema();
+    for device in ALL {
+        for calls in 0.. {
+            let failing = |_| Failing {
+                inner: MemTx::new(&schema),
+                left: Cell::new(None),
+            };
+            let mut world = World::new(&schema, ALL.map(failing).into());
+            connect_all(&mut world);
+            world.settle().unwrap();
+            world.txs[index(device)].left.set(Some(calls));
+            let result = world.try_local(device, vec![insert(1, "a")]);
+            world.txs[index(device)].left.set(None);
+            let saved = world.row(device, 1).is_some();
+            assert_eq!(saved, result == Ok(true), "{device:?}, call {calls}");
+            if saved {
+                assert!(calls > 3);
+                world.settle().unwrap();
+                world.assert_equal(1);
+                break;
+            }
+        }
+    }
+}
+
+/// Ana has reported entries that the home has lost. Then she returns to older files too, so nobody
+/// can send them any more.
+#[test]
+fn the_home_does_not_wait_for_entries_that_nobody_has() {
+    let schema = schema();
+    let mut world = in_memory(&schema);
+    let old = world.txs.clone();
+    world.local(HOME, vec![insert(1, "a")]);
+    world.connect(HOME, ANA);
+    world.settle().unwrap();
+
+    world.txs[index(HOME)] = old[index(HOME)].clone();
+    world.sessions[index(HOME)] = session(&schema, HOME);
+    world.connect(HOME, ANA);
+    // Only what Ana has arrives, but not the entries.
+    let letters = std::mem::take(&mut world.letters);
+    world.deliver(&letters[1]).unwrap();
+    world.letters.clear();
+    let refused = world.try_local(HOME, vec![insert(2, "b")]);
+    assert!(matches!(refused, Err(Error::Device(_))), "{refused:?}");
+
+    world.txs[index(ANA)] = old[index(ANA)].clone();
+    world.sessions[index(ANA)] = session(&schema, ANA);
+    connect_all(&mut world);
+    world.settle().unwrap();
+    world.local(HOME, vec![insert(2, "b")]);
+    world.settle().unwrap();
+    world.assert_equal(1);
+}
+
 /// Nothing is lost and nothing is sent that was not saved, whichever call of a device fails.
 #[test]
 fn after_a_problem_of_a_device_a_new_contact_is_enough() {

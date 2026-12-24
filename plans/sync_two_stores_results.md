@@ -169,8 +169,62 @@ The runs of phases A and C were repeated because shared code has changed: 100,00
 
 ### Open for the next phases
 
-- **E:** The exchange with fdb is only tested with a short sequence so far. Crashes between saving and sending are missing.
+- **E:** The exchange with fdb is only tested with a short sequence so far. Crashes between saving and sending are missing. *Done in phase E.*
 - **G:** `changes` reads the whole outbox for each message.
 - **Y4:** A device that stops does not tell the others. If it is the only one with the lost entries of the home, the home waits for them and takes no changes until it is restarted.
 - **Y4:** If the home returns to an old copy and its user makes a change before it meets anybody, the histories differ and the space stops. This is noticed, but not repaired.
 - **Y2:** Nothing is signed yet, so a device with a mistake can stop the space on others.
+
+## E — Random runs
+
+**Done** on 2026-12-24 with fdb `8366dba`.
+
+Two to five devices do 20 to 59 random things: change something, meet, separate, lose or repeat messages, crash, and let a call of the database fail. In the end, everybody is connected. Then all logs, rows and hashes must be equal and match the reference, all outboxes must be empty, and every saved change must be in the log exactly once.
+
+| Exit check | Result |
+| --- | --- |
+| 10,000 runs with fdb | 393,622 events, no failure. Four processes took three minutes |
+| One million runs in memory | 39.5 million events, no failure |
+| Old copies: a device or the home continues with older files | 200,000 runs in memory and 2,500 with fdb. Always equal or stopped with an error, never different unnoticed |
+| A hundred seeds twice, in separate processes | Exactly the same messages, with fdb, also with old copies |
+
+Every run with fdb also runs in memory, side by side. All messages were the same, and so was the content after every crash and in the end.
+
+| In the 10,000 runs with fdb | Times |
+| --- | --- |
+| Conflicts | 28,912 |
+| Blocked changes that applied in the end | 1,516 |
+| Unique values that moved | 3,325 |
+| Messages lost, repeated | 8,931 and 9,063 |
+| Crashes while writing | 2,098 |
+| Crashes just before the commit, just after it | 2,367 and 1,543 |
+| Crashes at the end of a call, before its messages were sent | 11,040, also in calls that wrote nothing |
+
+### Two mistakes that the runs found
+
+1. **A saved change was reported as not saved.** After saving a change of the user, the exchange read the numbers again for its message. If that failed, the user got an error that means "nothing was written". Making the change again would have saved it twice. Now everything is read before saving, and nothing can fail afterwards.
+2. **The home waited for entries that nobody had.** A home with older files refuses changes until it has fetched what it lost. If the device that had reported these entries returned to older files too, the home waited until it was restarted. Now only what each device said last counts.
+
+Both were made in phase D. The program shortened them to 2 and 12 events and printed them as tests, which are in `world.rs` now. `frt-sync` has a unit test for each as well.
+
+**Planted mistakes.** This belongs to phase F, but I tried eight in advance, with 1,000 runs each in memory. A copy without a mistake was the control. Seven were found, among them numbers 1, 3, 12 and 13 of the plan and the two mistakes above. Two results are important for phase F:
+
+- **Not found: a home that gives out numbers while it still lacks entries.** The histories then differ, and the space stops. With old copies, that is an allowed end. A test of phase D finds this mistake.
+- A device that ignores that its own number is too low is only noticed because the program counts how often devices stop.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **The script is made up in memory and then repeated with fdb** | Good changes need the current rows. And both databases can be compared after every event |
+| **A failing call of the database** is one of the random events | It was not in the plan, and found the first mistake |
+| **Messages still arrive after a crash,** also those from before it. After a separation, they are lost | The first is harder than reality. Without the second, devices would hardly ever be apart |
+| **With old copies, everybody meets twice in the end** | A message from before the return may arrive last and be wrong by then. The next contact corrects it |
+| **`RowsDiffer` is never allowed,** not even with old copies | Older files are still correct, so only a mistake can cause it |
+
+### Open for the next phases
+
+- **F:** Before copying the code for a planted mistake, give all files a new time. Cargo compares only times, and otherwise kept the mistake before it.
+- **F:** The home that gives out numbers too early, see above.
+- **G:** The runs have short logs and outboxes, and never reach the limits of a message. Only tests of phase D do.
+- **Y4:** As before, a home waits until it is restarted if the only device with its lost entries has stopped.

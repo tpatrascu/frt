@@ -10,7 +10,7 @@
 //! **It comes to rest.** Only saving something new makes a device speak without being asked. An
 //! answer to a [`Have`] is sent only if one of the two lacks something.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::apply::Outcome;
 use crate::change::Change;
@@ -37,8 +37,10 @@ pub struct Outgoing {
 pub struct Session<'a> {
     member: Member<'a>,
     partners: BTreeSet<DeviceId>,
-    /// Only on the home: somebody has the log up to this number, so it has lost entries.
-    lost_up_to: u64,
+    /// Only on the home: the end of the log of each device, as it said last. If one is further than
+    /// ours, we have lost entries. A lower number replaces a higher one, because the device may have
+    /// lost the entries too, and then nobody can send them any more.
+    ends: BTreeMap<DeviceId, u64>,
 }
 
 impl<'a> Session<'a> {
@@ -46,7 +48,7 @@ impl<'a> Session<'a> {
         Self {
             member,
             partners: BTreeSet::new(),
-            lost_up_to: 0,
+            ends: BTreeMap::new(),
         }
     }
 
@@ -69,6 +71,9 @@ impl<'a> Session<'a> {
     ///
     /// While the home fetches entries that it has lost, it fails with [`Error::Device`]. The next
     /// number may be used already.
+    ///
+    /// After an error, the change is not saved, so the user can make it again. Only after
+    /// [`Error::Unknown`], nobody knows until the database is opened again.
     pub fn local<T: Tx>(
         &mut self,
         tx: &mut T,
@@ -78,18 +83,24 @@ impl<'a> Session<'a> {
         if self.has_lost_entries(&meta) {
             return Err(Error::Device(format!(
                 "the home first fetches the entries up to {}, which it has lost",
-                self.lost_up_to
+                self.known_end()
             )));
         }
-        let outcome = self.member.local(tx, change)?;
+        // Read before saving. If it failed afterwards, the user would think that nothing was saved,
+        // and make the change again.
+        let seen = tx.seen()?;
+        let (outcome, meta) = self.member.local_with_meta(tx, change)?;
+        let is_home = meta.home == self.member.device;
         let messages = match outcome {
             Outcome::DoesNotApply(_) => vec![],
-            Outcome::Applied(_) if meta.home == self.member.device => self.tell_all(tx)?,
-            // Nobody else can do anything with it.
-            Outcome::Applied(_) if self.partners.contains(&meta.home) => {
-                self.tell(tx, meta.home)?
-            }
-            Outcome::Applied(_) => vec![],
+            // Only the home can do anything with a change that is not in the log.
+            Outcome::Applied(_) => (self.partners.iter())
+                .filter(|&&partner| is_home || partner == meta.home)
+                .map(|&to| Outgoing {
+                    to,
+                    message: self.have_with(&meta, seen.clone()),
+                })
+                .collect(),
         };
         Ok((outcome, messages))
     }
@@ -117,7 +128,11 @@ impl<'a> Session<'a> {
     }
 
     fn has_lost_entries(&self, meta: &Meta) -> bool {
-        meta.log_number < self.lost_up_to
+        meta.log_number < self.known_end()
+    }
+
+    fn known_end(&self) -> u64 {
+        self.ends.values().copied().max().unwrap_or(0)
     }
 
     fn on_have<T: Tx>(
@@ -138,7 +153,7 @@ impl<'a> Session<'a> {
         }
         let ours_there = have.seen.get(&me).copied().unwrap_or(0);
         if meta.home == me {
-            self.lost_up_to = self.lost_up_to.max(number);
+            self.ends.insert(from, number);
         } else if ours_there >= meta.next_number {
             let number = ours_there;
             return Err(Error::Stop(Stop::NumberUsedTwice { device: me, number }));
@@ -250,17 +265,21 @@ impl<'a> Session<'a> {
 
     fn have<T: Tx>(&self, tx: &T) -> Result<Message> {
         let meta = self.member.meta(tx)?;
-        let mut seen = tx.seen()?;
+        Ok(self.have_with(&meta, tx.seen()?))
+    }
+
+    /// `seen` may be from before the last own change.
+    fn have_with(&self, meta: &Meta, mut seen: BTreeMap<DeviceId, u64>) -> Message {
         if meta.next_number > 1 {
             seen.insert(self.member.device, meta.next_number - 1);
         }
-        Ok(Message::Have(Have {
+        Message::Have(Have {
             space: self.member.space,
             log_number: meta.log_number,
             log_hash: meta.log_hash,
             row_hash: meta.row_hash,
             seen,
-        }))
+        })
     }
 
     /// The entries that follow what the other one has.

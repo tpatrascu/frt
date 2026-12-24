@@ -3,13 +3,16 @@
 mod bytes;
 mod crash_copy;
 mod device;
+mod files;
 mod memory;
 mod reference;
 mod rng;
 mod run;
 mod script;
+mod shorten;
 mod store;
 mod tables;
+mod world;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::ExitCode;
@@ -17,7 +20,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -27,17 +30,29 @@ enum Test {
     Device,
     /// The same, with a crash at every moment of every transaction. Only with fdb, and slow.
     Crashes,
+    /// Several devices that exchange their changes, with lost messages and crashes.
+    World,
+    /// The same, and devices also return to older files.
+    OldCopies,
 }
 
 impl Test {
-    const ALL: [Test; 3] = [Test::Changes, Test::Device, Test::Crashes];
-    const DEFAULT: [Test; 2] = [Test::Changes, Test::Device];
+    const ALL: [Test; 5] = [
+        Test::Changes,
+        Test::Device,
+        Test::Crashes,
+        Test::World,
+        Test::OldCopies,
+    ];
+    const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
 
     fn name(self) -> &'static str {
         match self {
             Test::Changes => "changes",
             Test::Device => "device",
             Test::Crashes => "crashes",
+            Test::World => "world",
+            Test::OldCopies => "old-copies",
         }
     }
 }
@@ -107,6 +122,8 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     println!("{what} --runs {} --seed {}", options.runs, options.seed);
     let mut changes = run::Counts::default();
     let mut device = device::Counts::default();
+    let mut world = world::Counts::default();
+    let old_copies = test == Test::OldCopies;
     for number in 0..options.runs {
         let seed = options.seed.wrapping_add(number);
         // A panic of the library is a failure too, and must not hide the seed.
@@ -114,6 +131,9 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::Changes => run::run(store, &schema, seed, &mut changes),
             Test::Device => device::run(store, &schema, seed, CopyAt::Never, &mut device),
             Test::Crashes => device::run(store, &schema, seed, CopyAt::Every, &mut device),
+            Test::World | Test::OldCopies => {
+                world::run(store, &schema, seed, old_copies, &mut world)
+            }
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
         .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
@@ -121,10 +141,14 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let (total, counts, rare) = match test {
         Test::Changes => (changes.changes, changes.all(), changes.too_rare()),
         Test::Device | Test::Crashes => (device.steps, device.all(), device.too_rare(store)),
+        Test::World | Test::OldCopies => (world.events, world.all(), world.too_rare(old_copies)),
     };
     println!("{total} steps in {:.1?}", start.elapsed());
     for (name, count) in counts {
         println!("{count:>12} {name}");
+    }
+    if matches!(test, Test::World | Test::OldCopies) {
+        println!("messages: {:016x}", world.messages);
     }
     // Too few runs say nothing about how often something happens.
     if options.runs >= 1_000 && !rare.is_empty() {

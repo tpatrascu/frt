@@ -75,11 +75,22 @@ impl Member<'_> {
     ///
     /// One that does not apply is refused here. It gets no number, and nothing remains of it.
     pub fn local<T: Tx>(&self, tx: &mut T, change: &Change) -> Result<Outcome> {
+        let (outcome, _) = self.local_with_meta(tx, change)?;
+        Ok(outcome)
+    }
+
+    /// The same, and returns the state of the space afterwards. Nothing can fail once the change is
+    /// saved.
+    pub(crate) fn local_with_meta<T: Tx>(
+        &self,
+        tx: &mut T,
+        change: &Change,
+    ) -> Result<(Outcome, Meta)> {
         let mut meta = self.meta(tx)?;
         let mut rows = Rows::new(self.schema, &*tx);
         let outcome = self.apply(&mut rows, change)?;
         let Outcome::Applied(effect) = &outcome else {
-            return Ok(outcome);
+            return Ok((outcome, meta));
         };
         let difference = rows.difference();
         let mut records = Records::default();
@@ -97,9 +108,9 @@ impl Member<'_> {
             let write = OutboxWrite::Add(change.clone(), state);
             records.outbox.insert(number, write);
         }
-        records.meta = Some(meta);
+        records.meta = Some(meta.clone());
         tx.write(&difference, &records)?;
-        Ok(outcome)
+        Ok((outcome, meta))
     }
 
     /// Only on the home: put changes of another device at the end of the log. The first of them has

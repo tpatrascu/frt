@@ -92,9 +92,11 @@ frt/
       src/reference.rs       the simple version to compare with
       src/store.rs           opens either of the two databases, lets them fail, copies files
       src/device.rs          random runs of one device
-      src/world.rs           devices, messages, crashes
+      src/files.rs           the files of one device, crashes while it uses them
+      src/world.rs           random runs of several devices: messages, crashes, older files
+      src/shorten.rs         shortens a failing script, prints it as a test
       src/crash_copy.rs      copies the files of an open database, taken from fdb's tests
-      src/script.rs          random scripts from a seed, shortening them
+      src/script.rs          random changes
       src/main.rs
       tests/fdb_facts.rs     what we rely on in fdb, and a measurement
 ```
@@ -231,8 +233,9 @@ Entries { space, first_number, hash_before, [(device, device_number, change)] }
 3. Compare the running hashes at the number of the shorter log. If they differ, stop the space with `HistoriesDiffer`.
 4. If both logs have the same number, compare the hashes of the rows too. If they differ, stop with `RowsDiffer`.
 5. If a device gets an own entry back with other content, or with a number it never gave out, it stops with `NumberUsedTwice`.
-6. If a partner has more entries than the home, and the hashes agree up to there, the home has lost its last entries. It takes them over first and gives out no numbers until then. Rule 5 does not apply here: its own entries among them raise `next_number`.
-7. **Send only what is safely on disk.** `SyncStore::open` refuses `sync_on_commit = false`, except with a setting for tests.
+6. If a partner has more entries than the home, and the hashes agree up to there, the home has lost its last entries. It takes them over first and gives out no numbers until then. Only what each partner said last counts: if it has lost the entries too, nobody can send them any more, and the home must not wait. Rule 5 does not apply here: its own entries among them raise `next_number`.
+7. **After an error, a change of the user is not saved,** or the user would make it twice. So everything for the message is read before the commit.
+8. **Send only what is safely on disk.** `SyncStore::open` refuses `sync_on_commit = false`, except with a setting for tests.
 
 A stopped space keeps its data and can still be read. Repairing it is part of Y4.
 
@@ -240,21 +243,21 @@ A stopped space keeps its data and can still be read. Repairing it is part of Y4
 
 ## 8. E — Random runs
 
-1. **World.** Everything runs in one thread and depends only on the seed, without a clock and without the random order of hash maps. A step is one of: change something, meet, deliver any waiting message, lose it, deliver it twice, separate or reconnect a device, crash and reopen.
+1. **World.** Everything runs in one thread and depends only on the seed, without a clock and without the random order of hash maps. A step is one of: change something, meet, deliver any waiting message, lose it, deliver it twice, separate or reconnect a device, crash and reopen, or let a call of the database fail. The script is made up in memory. With fdb, it runs in both databases side by side, and every message must be the same.
 2. **Changes that collide.** Few rows and few values: one to four steps per change, titles that move between tasks, deleting and inserting the same key, counters, outdated `expect` values.
 3. **Crashes.** Copy the files at that moment and continue with the copy. Take `tests/support/crash_copy.rs` from fdb for this: it copies each `manifest.current` before the files next to it, `wal.log` last, and skips files that disappear meanwhile. Otherwise, a run could fail by chance, and the same seed would not fail again. There must be no checkpoint during the copy, and fdb never starts one by itself. This covers a killed process. What a power failure does to the disk is tested by fdb itself, and its worst result for us is an old copy.
-4. **Old copies.** In separate runs, a device or the home continues with files from an earlier step. The run passes if it ends equal or stops with one of the errors of phase D. **It must never be different without an error.**
+4. **Old copies.** In separate runs, a device or the home continues with files from an earlier step. The run passes if it ends equal or stops with one of the errors of phase D, but never with `RowsDiffer`. In the end, everybody meets twice, because a message from before the return may arrive last. **It must never be different without an error.**
 5. **At the end,** everybody is connected and nothing is lost any more. Then all logs and rows are equal and match the reference, every outbox is empty, every change that was reported as saved is in the log exactly once and in the order of its device, and all devices agree on each result.
-6. **Count what happened.** 10,000 runs must contain at least 1,000 each of: conflicts, blocked changes that applied in the end, unique values that moved, lost and repeated messages, and crashes at every point. Otherwise the test fails, because it did not test what it claims.
+6. **Count what happened.** 10,000 runs without old copies must contain at least 1,000 each of: conflicts, blocked changes that applied in the end, unique values that moved, lost and repeated messages, and crashes at every point. Otherwise the test fails, because it did not test what it claims. With old copies, once in 50 runs is enough, also for each way to stop. Only a missing number is rarer.
 7. **Shorten failures.** A script is a list of steps that no longer needs the random numbers. After a failure, leave out parts as long as it still fails. Then print the seed and the short script as a finished test.
 
-**Time.** Creating a database takes 36 ms, continuing after a crash 27 ms. A run with three stores and two crashes should therefore take about 0.2 s, and 10,000 runs a good half hour on one core. Run four processes with different seeds at the same time.
+**Time.** With fdb, a run takes 40 ms on a quiet computer and 60 to 70 ms while others use it too, so 10,000 runs in four processes take two to three minutes. In memory, it is one to two milliseconds. Run several processes with different seeds at the same time.
 
 **Exit check.** 10,000 runs with fdb and one million in memory, with two to five stores, without a failure. A hundred seeds run twice give exactly the same messages.
 
 ## 9. F — Prove that the tests find mistakes
 
-Build each of these mistakes into a separate copy of the code. Give the copies a build folder of their own: Cargo does not tell them from the repository, and would use an altered library for it later. The random runs must find every one within 1,000 runs. If not, improve the tests first.
+Build each of these mistakes into a separate copy of the code. Give the copies a build folder of their own: Cargo does not tell them from the repository, and would use an altered library for it later. Also give all files of a copy a new time, or Cargo keeps the mistake before it. Try a copy without a mistake too. The random runs must find every one within 1,000 runs. If not, improve the tests first.
 
 | # | Mistake |
 | --- | --- |
@@ -297,7 +300,7 @@ cargo run --locked --release -p frt-sim -- --store fdb --runs 500         # from
 cargo run --locked --release -p frt-sim -- --test crashes --store fdb --runs 20   # from C
 ```
 
-After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Without `--test`, the program runs the changes of phase A and the device of phase C. With `TMPDIR` in memory, such as `/dev/shm/frt`, the runs with fdb do not wait for the disk. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
+After `cargo update fdb`, `--locked` makes sure that all commands of a round use the same fdb. Without `--test`, the program runs the changes of phase A, the device of phase C, and the worlds of phase E without and with old copies (`changes`, `device`, `world`, `old-copies`). With `TMPDIR` in memory, such as `/dev/shm/frt`, the runs with fdb do not wait for the disk. Each phase leaves all of this passing and can be one commit. Every random test prints its seed. The full 10,000 runs belong to phases E and G. Delete `/var/tmp/frt` after the last phase.
 
 ## 12. Main risks
 

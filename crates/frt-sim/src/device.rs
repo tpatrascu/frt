@@ -62,15 +62,15 @@ fn perform<T: Tx>(member: Member, tx: &mut T, step: &Step) -> Result<Did> {
 
 /// Everything that a store contains.
 #[derive(Debug, PartialEq)]
-struct Content {
-    rows: Tables,
-    meta: Option<Meta>,
-    outbox: Vec<OutboxEntry>,
-    log: Vec<LogEntry>,
-    seen: BTreeMap<DeviceId, u64>,
+pub struct Content {
+    pub rows: Tables,
+    pub meta: Option<Meta>,
+    pub outbox: Vec<OutboxEntry>,
+    pub log: Vec<LogEntry>,
+    pub seen: BTreeMap<DeviceId, u64>,
 }
 
-fn content<T: Store>(tx: &T) -> Result<Content> {
+pub fn content<T: Store>(tx: &T) -> Result<Content> {
     Ok(Content {
         rows: tx.all_rows()?,
         meta: tx.meta()?,
@@ -243,7 +243,7 @@ impl<'a> Model<'a> {
 }
 
 /// The first step that is about another space.
-fn other_space(change: &Change) -> Option<usize> {
+pub fn other_space(change: &Change) -> Option<usize> {
     for (number, step) in change.steps().iter().enumerate() {
         if !matches!(step.key.0[0], Value::UInt64(SPACE)) {
             return Some(number);
@@ -253,7 +253,7 @@ fn other_space(change: &Change) -> Option<usize> {
 }
 
 /// Apply a change to the simple version and look at every row to see what it did.
-fn apply(rows: &mut Reference, change: &Change) -> Outcome {
+pub fn apply(rows: &mut Reference, change: &Change) -> Outcome {
     if let Some(step) = other_space(change) {
         return Outcome::DoesNotApply(Reason::OtherSpace { step });
     }
@@ -660,7 +660,7 @@ fn check(what: &str, content: Result<Content>, model: &Model) -> std::result::Re
     )
 }
 
-fn expect<T: Debug + PartialEq>(
+pub fn expect<T: Debug + PartialEq>(
     what: &str,
     got: &T,
     expected: &T,
