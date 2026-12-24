@@ -50,7 +50,8 @@ impl Store for FdbTx<'_> {
     }
 }
 
-/// A database that fails after some calls, like one whose disk does.
+/// A database of which one call fails. The others succeed, so a mistake cannot hide behind the next
+/// failure.
 pub struct Faulty<'a, T> {
     inner: &'a mut T,
     left: Cell<usize>,
@@ -67,9 +68,10 @@ impl<'a, T: Tx> Faulty<'a, T> {
     }
 
     fn call(&self) -> Result<()> {
-        let left = self.left.get().checked_sub(1).ok_or_else(Self::failure)?;
-        self.left.set(left);
-        Ok(())
+        let left = self.left.get().checked_sub(1);
+        // Far more than any run needs.
+        self.left.set(left.unwrap_or(usize::MAX));
+        left.map(|_| ()).ok_or_else(Self::failure)
     }
 }
 

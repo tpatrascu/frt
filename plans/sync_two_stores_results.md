@@ -224,7 +224,60 @@ Both were made in phase D. The program shortened them to 2 and 12 events and pri
 
 ### Open for the next phases
 
-- **F:** Before copying the code for a planted mistake, give all files a new time. Cargo compares only times, and otherwise kept the mistake before it.
-- **F:** The home that gives out numbers too early, see above.
+- **F:** Before copying the code for a planted mistake, give all files a new time. Cargo compares only times, and otherwise kept the mistake before it. *Done in phase F.*
+- **F:** The home that gives out numbers too early, see above. *Done in phase F.*
 - **G:** The runs have short logs and outboxes, and never reach the limits of a message. Only tests of phase D do.
 - **Y4:** As before, a home waits until it is restarted if the only device with its lost entries has stopped.
+
+## F — Prove that the tests find mistakes
+
+**Done** on 2026-12-25 with fdb `8366dba`.
+
+**All 15 mistakes are found: 14 by the random runs within 1,000 runs, one only by a unit test,** because it does no harm with today's fdb. Copies without a mistake were the control, and nothing was found in them.
+
+The numbers say which run was the first to fail, beginning with seed 1. *Device* is the test of one device, the last two are the runs of phase E without and with old copies.
+
+| # | Mistake | Device | Several devices | Old copies |
+| --- | --- | --- | --- | --- |
+| 1 | A blocked change leaves the outbox | 4 | 2 | 1 |
+| 2 | Own changes are not undone before new entries | 1 | 1 | 1 |
+| 3 | They are undone oldest first | 16 | 1 | 2 |
+| 4 | The old state stays in the outbox | 1 | 2 | 1 |
+| 4 | Only the old effect stays | 1 | 3 | 3 |
+| 5 | `next_number` is derived from the outbox | 1 | 7 | 14 |
+| 6 | `frt_seen` is written in a second transaction | 4, with fdb | 19, with fdb | Not tried |
+| 7 | The home gives a repeated change a second number | 2 | 1 | 1 |
+| 8 | Entries are accepted although there is a gap | 1 | – | 597 |
+| 9 | The first steps of a change remain | 1 | 7 | 2 |
+| 10 | A problem of the device is recorded as "does not apply" | 1 | 64 | 106 |
+| 11 | Unconfirmed changes count in the hash of the rows | 1 | 1 | 1 |
+| 12 | The running hashes are not compared | – | – | 33 |
+| 13 | A message is sent before the commit | – | 20 | 39 |
+| 14 | A row from the index is used without comparing its key | – | – | Not tried |
+| 15 | A unique value is looked up only in the database | 57 | 2 | 17 |
+
+A dash means that 1,000 runs did not find it. For 12 and 13, that is expected of the device test: it knows neither hashes of others nor messages. The runs of single changes from phase A found 9 and 15 too, in runs 1 and 146.
+
+The four further mistakes from phase E were found as well, all of them with old copies: a saved change that is reported as not saved in run 19, a home that waits forever in run 33, one that gives out numbers too early in run 278, and a device that ignores its own number being too low in run 413.
+
+**Number 14 does no harm at the moment.** The index of fdb may return rows that have other values by now. But `apply_zset` changes a row in place only if all its unique values stay the same. Otherwise it deletes the row and inserts a new one, and a deleted row is not visible. So the comparison never decides anything for a shared table. It stays, because fdb promises only candidates, and an `UPDATE` in SQL does change rows in place. The test `old_versions_of_a_row_are_not_found` from phase B fails without the comparison.
+
+### What had to be improved
+
+| Improvement | Reason |
+| --- | --- |
+| **The home must not give out a number while it knows that it lacks entries.** The world remembers what each device said last and checks this after each call | In phase E, the runs did not find this mistake. It only led to a stop, which is allowed with old copies |
+| **A device whose own number is too low must stop at once** | This mistake only showed because the program counts how often devices stop |
+| **A simulated failure of the database happens once.** Before, every call after it failed too | Number 10 could hide: the write that would have recorded the wrong result failed as well |
+
+With these improvements, the runs without planted mistakes were repeated, with new seeds and no failure:
+
+| | In memory | With fdb |
+| --- | --- | --- |
+| Several devices | 20,000 | 500 |
+| The same with old copies | 30,000 | 300 |
+| One device | 20,000 | 500, and 10 with a copy at every write |
+
+The library did not change in this phase, so the 10,000 runs with fdb and the million in memory from phase E were not repeated.
+
+Nothing new is open. The points for G and Y4 from phase E remain.

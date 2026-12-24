@@ -41,7 +41,7 @@ pub enum Moment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trouble {
     Crash(Moment),
-    /// The database fails after this many calls.
+    /// The database fails once, after this many calls.
     Failure(usize),
 }
 

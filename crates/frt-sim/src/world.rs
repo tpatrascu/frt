@@ -16,7 +16,7 @@ use frt_sync::hash::{RowSum, after_entry};
 use frt_sync::message::Message;
 use frt_sync::ordered::Member;
 use frt_sync::schema::Schema;
-use frt_sync::tx::{DeviceId, Hash, Limit, LogEntry, OutboxState, RowChange};
+use frt_sync::tx::{DeviceId, Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
 use frt_sync::tx_mem::MemTx;
 
 use crate::device::{Content, apply, expect, other_space};
@@ -108,6 +108,8 @@ struct Device<'a, F: Files<'a>> {
     blocked: BTreeSet<u64>,
     /// What the last own change did.
     effect: Vec<RowChange>,
+    /// The end of the log of each other device, as it said last. Forgotten after a crash.
+    ends: BTreeMap<usize, u64>,
 }
 
 struct World<'a, F: Files<'a>> {
@@ -143,6 +145,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 made: Vec::new(),
                 blocked: BTreeSet::new(),
                 effect: Vec::new(),
+                ends: BTreeMap::new(),
             })
         });
         Ok(Self {
@@ -239,12 +242,37 @@ impl<'a, F: Files<'a>> World<'a, F> {
         self.call(letter.to, &call, trouble)
     }
 
+    /// Contradictions that a device must notice at once. Otherwise, they would only show later, as an
+    /// error that is allowed after somebody has returned to older files.
+    ///
+    /// `before` and `after` are its state before and after the call.
+    fn noticed(&mut self, at: usize, call: &Call, before: &Meta, after: &Meta) -> Result {
+        let is_home = at == self.home;
+        let device = &mut self.devices[at];
+        if let Call::Handle(from, Message::Have(have)) = call {
+            let own = have.seen.get(&DEVICES[at]).copied().unwrap_or(0);
+            if !is_home && own >= before.next_number {
+                return Err(format!("device {at} did not notice that its files are old"));
+            }
+            let from = (DEVICES.iter().position(|device| device == from)).expect("one of ours");
+            device.ends.insert(from, have.log_number);
+        }
+        let ordered = matches!(call, Call::Local(_) | Call::Handle(_, Message::Changes(_)))
+            && after.log_number > before.log_number;
+        let end = device.ends.values().max().copied().unwrap_or(0);
+        if is_home && ordered && end > before.log_number {
+            return Err("the home gave out a number although it lacks entries".into());
+        }
+        Ok(())
+    }
+
     /// The device continues with other files, and has forgotten its partners. They have not
     /// noticed, and messages that are on their way still arrive.
     fn reopen(&mut self, at: usize, copy: F::Copy) -> Result {
         let device = &mut self.devices[at];
         device.files = F::open(self.schema, copy).map_err(text)?;
         device.session = Session::new(member(self.schema, DEVICES[at]));
+        device.ends.clear();
         self.contacts.retain(|&(a, b)| a != at && b != at);
         Ok(())
     }
@@ -252,7 +280,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
     /// Returns whether the device has crashed.
     fn call(&mut self, at: usize, call: &Call, trouble: Option<Trouble>) -> Result<bool> {
         let device = &mut self.devices[at];
-        let number = device.files.meta().map_err(text)?.next_number;
+        let before = device.files.meta().map_err(text)?;
+        let number = before.next_number;
         let (result, crash) = device.files.call(&mut device.session, call, trouble);
         if let Err(err) = &result {
             self.allowed(at, err, call, trouble)?;
@@ -308,6 +337,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if moment.is_none()
             && let Ok(done) = result
         {
+            self.noticed(at, call, &before, &meta)?;
             self.post(at, done.messages);
         }
         Ok(moment.is_some())

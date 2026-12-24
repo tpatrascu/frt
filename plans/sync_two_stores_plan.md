@@ -274,7 +274,7 @@ Build each of these mistakes into a separate copy of the code. Give the copies a
 | 11 | Unconfirmed changes count in the hash of the rows |
 | 12 | The running hashes are not compared |
 | 13 | A message is sent before the commit |
-| 14 | A row from the index is used without comparing its key |
+| 14 | A row from the index is used without comparing its key. Harmless with today's fdb, so only a unit test can find it ([results](sync_two_stores_results.md#f--prove-that-the-tests-find-mistakes)) |
 | 15 | A unique value is looked up only in the database, not in the changed rows |
 
 ## 10. G — Measure and decide
