@@ -1,0 +1,279 @@
+# Implementation plan: the store, first step
+
+- **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
+- **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
+- **Results:** record them in `store_s1_results.md` in this directory
+- **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
+- **Waiting on you:** one change in fdb (also section 4). Only phase G needs it
+
+## 1. Goal
+
+A library, `frt-store`, that opens one database for several apps. Each app has a session with its own rights. It can run queries and send change batches, and it cannot exceed its rights or its limits. Every change goes through the rules of `frt-sync`, so it is in the outbox at once and other devices can apply it.
+
+**Done when**
+
+- a change comes back in under 8 ms p99, also in a table with ten million rows,
+- copying, indexing and moving such a table are measured,
+- a hostile app can neither exceed a limit nor learn anything about hidden rows, except whether a key that it may insert is taken.
+
+| Part of this step | Not part of it | Comes in |
+| --- | --- | --- |
+| Sessions, rights from a grant, roles of people | Prompts, packages, signatures of members | Broker, Y2 |
+| One-off queries as a stream of batches | Live queries, taking parameters out, regions | S2 |
+| Change batches by key and by SQL, `Preview`, safe repetition | Changes from other devices, switching schemas | S3 |
+| Time, memory, rate, bytes, rows, number of queries | Disk space for large objects | S5 |
+| Ordinary indexes, `VACUUM`, checkpoints | Published views, own queries, own tables | S4 |
+| A Rust interface, called from threads of the same process | Processes, messages, sandbox, reading `schema.sql` | Broker, IPC and app library |
+
+Without processes, "app" means a handle in the test program. The library must not rely on the caller being honest, since later the same calls come out of a channel.
+
+| Phase | Content | Depends on |
+| --- | --- | --- |
+| **A** | Opening, apps, rights, errors | |
+| **B** | Queries and their limits | A |
+| **C** | Change batches by key | A |
+| **D** | SQL statements and `Preview` | C |
+| **E** | Indexes and housekeeping | C |
+| **F** | Hostile app, random runs, planted mistakes | B to E |
+| **G** | Measurements and decision | F, and the change in fdb |
+
+B can also be done after C.
+
+## 2. What was checked beforehand
+
+I tested fdb with a separate program, used as the store would use it. **The disk times are not usable,** because another program was compiling. The others were taken in memory, with 100,000 rows unless noted. They are rather too high.
+
+| Fact | Consequence |
+| --- | --- |
+| **The transaction inside a `SqlSession` cannot be reached from outside.** `frt-sync` needs `index_get` and `get`, which only an `OwnedTransaction` has | The spec's single transaction that switches between app and store does not work with the code of `frt-sync`. Instead: check as the app, then write as the store ([section 3](#3-structure)) |
+| Reading a row as the app takes 0.03 ms, `check_zset` 0.08 ms, writing with outbox 0.19 ms | Checking first costs about 0.1 ms per change |
+| **`UPDATE` and `DELETE` hold the writer after they are cancelled,** because their rows must be undone. For 2,000 rows of 100 KB, it took another 3 to 5 s, with three such programs at once | The store never runs the statement of an app. It computes the new rows with a `SELECT` (phase D) |
+| Queries end less than 1 ms after they are cancelled: joins, sorts, `LIKE`, endless series | The time limit works for everything that only reads |
+| **The memory limit does not count long values.** Reading 200 MB in 2,000 rows used 306 MB with a limit of 16 MiB, even as a stream. Smaller batches did not help | Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
+| **Preparing an `UPDATE` or `DELETE` inside an open transaction takes 5 ms,** at 10,000 rows as well as at a million. Outside it takes 0.05 ms, and running it 0.16 ms | Everything is prepared in advance |
+| An open transaction that has changed a row lets every other write to this row fail | Only the writer thread ever writes, also for a `Preview` |
+| `COMMIT` and `SHOW` are refused if their kind is not allowed. A hidden column or table "does not exist", also in the original error | As in the spec |
+| Inserting a hidden key outside the condition of the right gives "access denied", and not "taken" | An app learns this only for keys that it may insert. The store must keep that order (phase C) |
+| A change of rights works while streams and transactions are open. After it, every open stream and every prepared statement of an app fails | Prepare again and repeat (phase A) |
+| **`drop_index` fails while any transaction is open,** even that of a query | Removing an index waits for a gap. A query must not stay open forever (phases B and E) |
+| While a unique index was being built on a shared table, 49 writes succeeded. The first one after that was refused as a problem of this device. After dropping the index, writing worked again | This was open since [phase C](sync_two_stores_results.md#open-for-the-next-phases-2) of the sync plan. Nothing breaks, and the store offers no way to create one |
+| fdb converts assigned values with the same function as `CAST` | A `SELECT` can compute exactly what an `UPDATE` would store (phase D) |
+
+**Not checked:** a database that is full, housekeeping during writes, and everything with ten million rows.
+
+## 3. Structure
+
+```text
+frt/crates/
+  frt-store/
+    src/store.rs           open, settings, start and end of the threads
+    src/own.rs             everything that runs without a user, in one place
+    src/grant.rs           grant -> users and rights in fdb
+    src/app.rs             one app: sessions, prepared queries and statements
+    src/reader.rs          threads for queries
+    src/batch.rs           change batch -> change of frt-sync
+    src/statement.rs       SQL statement -> steps by key
+    src/writer.rs          queue and the one thread that writes
+    src/limits.rs          deadlines, rate, bytes
+    src/housekeeping.rs    indexes, VACUUM, checkpoints
+    src/answer.rs          answers and errors for apps, from those of fdb
+  frt-sync/                small additions, see phase C
+  frt-sim/
+    src/apps.rs            random runs with several apps, `--test apps`
+```
+
+`own.rs` is the only file that may use a session without a user, or an `OwnedTransaction`. A test searches the other files for it.
+
+**The path of a change,** all on the writer thread:
+
+```text
+1  limits: size, rate, bytes                                       no database
+2  same number as before? return the first answer                  store
+3  read the rows by key, as far as the app may see them            as the app
+4  SQL steps: compute the new rows with SELECT                     as the app
+5  role of the person in the space                                 store
+6  apply the change to the complete rows in memory                 frt-sync
+7  check_zset with the difference, in the columns the app reads    as the app
+8  write difference, outbox, answer and used bytes, commit         store
+```
+
+Steps 3, 4 and 7 use the session of the app, and steps 6 and 8 a transaction of the store. Both see the same rows, because **no other thread writes rows.** Whatever breaks this rule breaks the rights, so housekeeping only does what leaves the contents as they are.
+
+## 4. Decisions and one change in fdb
+
+D1 to D4 were accepted on 2026-12-25.
+
+| # | Decision | Why | Otherwise |
+| --- | --- | --- | --- |
+| **D1** | **Compute SQL statements, never run them** | No undoing, a time limit that holds, and one path for all changes | Run them in a transaction and undo it. An app can then hold up all writing for seconds |
+| **D2** | **One batch changes one space** | A change has its place in the log of one space. Several spaces would be several changes, of which one can fail | The spec speaks of "each space that is touched". Moving rows between spaces comes in Y6 anyway |
+| **D3** | **SQL statements are registered,** like queries. A batch contains only number and parameters | Prepared in advance, and no hostile SQL reaches fdb's parser | Sending SQL text belongs to the right "own queries" of S4 |
+| **D4** | **A batch may use the writer for 0.5 s,** not for the 2 s of a query | Everybody else waits meanwhile, also changes from other devices | An app can stop the store for 2 s again and again |
+
+**Needed in fdb: the memory limit must count long values,** and a batch must also end at a number of bytes, not only of rows. Otherwise a query on rows of 100 KB uses many times what is allowed. The store cannot prevent it, since the memory is used before it sees the first batch. Until then, "an app cannot exceed a limit" does not hold, and phase G cannot be completed. Phases A to F do not depend on it.
+
+## 5. A — Opening, apps and rights
+
+1. Create the crate. `Store::open(path, schema, settings)` uses the [settings of the spec](../specs/frt_store.md#2-structure), opens `FdbStore` and creates the tables of the store before any app has rights:
+
+   ```sql
+   frt_members (space, person, role)              -- reader, writer, owner
+   frt_apps    (app, user_name, grant, state)
+   frt_answers (session, number, answer)          -- phase C
+   frt_usage   (app, bytes)                       -- phase C
+   frt_indexes (name, app)                        -- phase E
+   ```
+
+   In S1 the host fills `frt_members`. Y2 replaces that with signed entries.
+2. Keep the default of every shared column with the schema. `frt-sync` does not know defaults, and should not: the author's store fills them in, so that a change contains the value itself.
+3. Write `grant.rs`. A grant names tables, columns, actions, spaces, an optional condition and the limits. It becomes the statements for one call of `change_rights`.
+   - The name of the user is a number, `app_17`, and never comes from the app.
+   - The store quotes all names itself. A condition is parsed as **one** expression and printed again, so it cannot contain a second statement. fdb refuses everything in it that could fail.
+   - Tables that begin with `frt_`, and rights to a table without its key, are refused.
+4. Make installing safe against crashes. `change_rights` is a transaction of its own, so first save the grant as `changing`, then change the rights, then save it as `ready`. Opening the store repeats what is still `changing`. Removing an app works the same way.
+5. One app gets several sessions: one per query thread and one for the writer. All have the user, one worker thread, a memory limit and only the allowed kinds.
+6. Prepare queries and statements at installation, outside of any transaction. If a call fails with `RightsChanged`, `StatementInvalidated` or `IngestTargetInvalid`, prepare again and repeat, at most three times. If preparing fails now, the app has lost the right and gets `Revoked`.
+7. Write `answer.rs`: one function without a wildcard, so that a new error in fdb stops the build until somebody decides. Only the [fixed list](../specs/frt_ipc.md#2-channels) of errors leaves the store. The original error goes to the log.
+
+**Exit check.** The grant from the [runtime design](../specs/frt_design_v1.md#42-apps-people-and-their-rights) gives exactly its rows and columns. For each of the four actions, one test uses the right and one lacks it. After a crash at every point of installing, changing and removing, the rights equal the saved grant once the store is open again. Changing the rights of one app 1,000 times during queries of another never gives that one an error, unless it has already received a batch.
+
+## 6. B — Queries
+
+1. `query(number, parameters)` returns a stream of batches and the version that they show. Check number and types of the parameters before fdb sees them.
+2. Use a fixed number of threads, not one per query. An app can run four queries at a time and have 28 more waiting, together the 32 open calls of a [channel](../specs/frt_ipc.md#5-flow-control). The next one gets `Busy`. The threads take turns between apps.
+3. The receiver allows a number of bytes. Without that, the query pauses and its thread serves others. **A query is open for at most 30 s,** also while it pauses, because it holds back `VACUUM`, checkpoints and the removal of indexes.
+4. One thread watches all deadlines and sleeps until the next one. With nothing to do, it does not wake up. The time limit counts computing and not pausing.
+5. If the rights change before the first batch is delivered, start again without telling the app. Afterwards, end the stream with `Revoked`.
+6. A panic in fdb ends only this query. The session is thrown away.
+
+**Exit check.** Every limit has a test that exceeds it: time with a join, a sort and an endless series, memory with a large sort, number, rows, a receiver that never reads. The time limit is kept within 50 ms. Another app gets its answers meanwhile. Batches contain nothing but their rows: search the buffers for values of hidden rows and columns. For memory with long rows, the test exists and is marked as open until fdb is changed.
+
+## 7. C — Change batches by key
+
+1. Add to `frt-sync`:
+   - `Member::local` in two parts, computing and writing. The check as the app comes in between.
+   - Further rows of the store that are written in the same transaction, for answers and used bytes.
+   - `write` returns the version of the commit. So far it is thrown away.
+2. Write `batch.rs`. It turns names into numbers and fills in defaults. A column in `set`, `add` or `expect` that the app cannot read is an error like an unknown column, so `expect` cannot test hidden values.
+3. **What the app cannot see does not exist.** If a step updates or deletes a row that the app does not find in step 3 of the path, the answer is that the row is missing. If a key or a unique value to insert is taken by a hidden row, ask fdb first whether the app may insert this row at all. Only then does it get "taken".
+4. Check the role in `own.rs`: a reader changes nothing, and somebody without an entry neither.
+5. Give the difference to `check_zset`, limited to the columns that the app reads. A mistake in the order of these checks shows in the twin test of phase F.
+6. Write the queue. Each app has at most 32 waiting batches, and apps, synchronization and housekeeping take turns. Synchronization is only a place in the queue for now, used by a test. Ten batches in a row by one app never delay another app by more than one of them.
+7. Answer:
+
+   | Result | Answer |
+   | --- | --- |
+   | Saved | `Committed(version)`, after the disk sync |
+   | `expect`, a missing or existing row, a unique value | `Conflict` with the rows, only their visible columns |
+   | `RowsTooLarge`, too many steps or bytes | `Rejected(TooLarge)`. The app can divide the batch |
+   | Right, role, type, `NULL`, length | `Rejected` with the reason, naming only visible columns |
+   | Rate or queue | `Busy` |
+   | Bytes of the app, or database nearly full | `Rejected(Full)` |
+   | Unknown whether it was written | None. Open the database again, look for the number in `frt_answers`, then answer |
+
+8. **Repeating.** An app has a random session number and counts its batches. `frt_answers` gets a row in the same transaction as the change, and keeps the last 32 of a session. The version of a commit is not known before it, so a repeated batch gets the current version. That is never too early for the app. Refused batches are not saved, because nothing was written.
+9. **Used bytes:** the rows added, less those removed, plus the encoded change. Apps are refused when the database has reached 90 % of its size, so that changes from other devices still fit. fdb looks at the files to find the size, so the store asks only after every 16 MB written.
+
+**Exit check.** The rows, outbox and hashes after random batches equal those of the [reference](sync_two_stores_plan.md#4-a--changes-and-the-rules-in-memory) for the same changes. A crash at every write and commit, followed by sending the batch again, applies it exactly once. Every row of the table above has a test. All tests of `frt-sync` and all runs of `frt-sim` still pass.
+
+## 8. D — SQL statements
+
+1. At installation, parse the statement with `sqlparser` in the version that fdb uses, and turn it into a query. Only this query is ever prepared:
+
+   ```sql
+   -- the app registers
+   UPDATE tasks SET votes = votes + 1, title = $2 WHERE space = $1 AND owner IS NULL
+   -- the store prepares: key, old values, new values
+   SELECT space, id,  owner, votes, title,  CAST(votes + 1 AS BIGINT), CAST($2 AS VARCHAR)
+   FROM tasks WHERE space = $1 AND owner IS NULL
+   LIMIT 10001
+   ```
+
+2. Turn each row of the result into a step:
+
+   | Part | From |
+   | --- | --- |
+   | `set` | Assigned columns whose value changes. Rows without a change give no step |
+   | `add` | `c = c + x` or `c - x` for whole numbers, if `c` is used nowhere else in the statement |
+   | `expect` | Old values of all columns of this table in `WHERE` and `SET`, except those that only `add` uses |
+
+   A column inside a subquery also counts if this table has one of that name. That can only make `expect` stricter.
+3. `DELETE` works the same way without new values. `INSERT ... SELECT` runs its query, and `INSERT ... VALUES` is turned into one. The store fills in the defaults.
+4. **Refuse at installation,** with a reason for the developer: `MERGE`, `TRUNCATE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, `RETURNING`, changing a key column, views as targets, and more than one statement. Each of them can be added later. Conditions on other rows, such as a subquery, get a warning, because no other device checks them.
+5. Stop after 10,000 rows, 32 MB or 0.5 s, and answer `Rejected(TooLarge)` or `Timeout`. Nothing has been written then.
+6. A later step must see the earlier ones. Only for a batch with an SQL step after another step, apply the earlier ones to a transaction in the session of the app, run the query there, and always roll back.
+7. `Preview` does steps 1 to 7 of the path and returns the changed rows with their visible columns. It runs on the writer thread, but after all waiting changes.
+
+**Exit check.** For 100,000 random statements in memory-backed directories, **fdb itself is the reference:** in a copy, run the original statement as the app. The rows must be equal, or both must fail. Include `NULL`, `-0.0`, overflow, conversions, division by zero and conditions of rights. For 10,000 of them, a second device whose rows differ applies the change, and `expect` refuses it exactly if a column that the statement used has another value. `Preview` leaves the files as they are, and shows what the same batch then does.
+
+## 9. E — Indexes and housekeeping
+
+1. An app asks for ordinary indexes, at most as many as its grant allows, and only with columns that it reads and that the schema allows in an index. Equal requests share one index, whose name the store chooses.
+2. Create them on the housekeeping thread, with `create_index`, while others write. `frt_indexes` notes the request first, so that a crash is repaired when opening.
+3. Remove an index with its last app. If a query is open, `drop_index` fails, so try again when none is. Never hold up a query for it.
+4. Housekeeping starts after 10 s without a write, in steps with `vacuum_step`, and stops as soon as somebody writes. If more than 64 MB have been written since the last checkpoint, it does not wait for a pause. An idle store does not wake up.
+
+**Exit check.** With an index being created, `VACUUM` and checkpoints during random writes, no write fails and no content changes. After a crash at each point, the indexes equal the requests. In 60 s without calls, the process uses no processor time. After 100,000 changes to five rows with pauses, the files stay below a fixed size, apart from the log of the space.
+
+## 10. F — Prove that it holds
+
+1. **Twin test.** Two stores differ only in what an app must not see: hidden rows, hidden columns, other apps, tables of the store. The same random calls must give the same answers in both. Only the key that is taken may differ, and only if the app may insert it.
+2. **Hostile app.** Try to exceed every limit of [section 8 of the spec](../specs/frt_store.md#8-limits-per-app), alone and all at once, while a second app writes ten times per second. It must not get an error, and none of its writes may wait longer than the 0.5 s of D4 plus a commit.
+3. **Random runs** with three apps: queries, batches, `Preview`, changes of rights and roles, crashes, repeated batches. After each step, compare with a simple version that keeps rows, rights, roles and used bytes as maps. Print the seed, and shorten failing runs with the code of `frt-sim`.
+4. **Planted mistakes.** Each must be found by the runs or, where noted in the results, by a test:
+
+   | # | Mistake |
+   | --- | --- |
+   | 1 | Leave out `check_zset` |
+   | 2 | Give `check_zset` only the new rows |
+   | 3 | Report a hidden row as existing |
+   | 4 | Say "taken" before asking whether the app may insert the row |
+   | 5 | Allow `expect` on a hidden column |
+   | 6 | Name a hidden column in an answer |
+   | 7 | Leave out the role, or check it for the wrong space |
+   | 8 | Save the answer in a transaction of its own |
+   | 9 | Answer before the commit |
+   | 10 | Leave a column out of `expect` |
+   | 11 | Turn `c = c + c` into `add` |
+   | 12 | Do not fill in the default of a hidden column |
+   | 13 | Keep prepared statements after a change of rights |
+   | 14 | Forget to roll back after an SQL step |
+   | 15 | Leave a cancelled token in the session |
+   | 16 | Count used bytes also for refused batches |
+
+**Exit check.** 100,000 twin runs in memory-backed directories and 10,000 random runs without a failure, all mistakes found, and an unaltered copy as a control without findings.
+
+## 11. G — Measure and decide
+
+On an idle computer, with the disk sync on:
+
+1. **A change comes back:** from the call until a reader with the rights of the app has the change of a live view. The view lives in memory and holds 200 of the rows. Measure with 100,000 and ten million rows, by key and by SQL, with 0 and 100 changes in the outbox, and with four expensive queries of another app at the same time.
+2. **A table with ten million rows:** load it, create an index during writes, and move it to a new schema version in portions of 50,000 rows. Note time, disk space, growth of the log and the longest wait of another write.
+3. **What rights cost** compared with the same change without an app, and what a statement costs compared with fdb's own.
+4. The largest allowed batch, by key and by SQL.
+5. Write the results, and correct the spec, at least sections 3, 4.3, 6.1, 6.2 and 8.
+6. **The design has to change before S2** if a change takes more than 8 ms p99, if one app can hold up another for more than 0.5 s, or if a limit does not hold.
+
+## 12. Checks for every phase
+
+The same as in the [sync plan](sync_two_stores_plan.md#11-checks-for-every-phase), and from C on:
+
+```sh
+cargo run --locked --release -p frt-sim -- --test apps --runs 500
+```
+
+- **Independent runs go side by side,** but at most as many as the computer has cores to spare, and never during a measurement.
+- Runs that do not measure the disk use a directory in memory.
+- Copies with planted mistakes get their own build directory.
+- Each phase leaves everything passing and is one commit.
+
+## 13. Main risks
+
+| Risk | Where it shows | Response |
+| --- | --- | --- |
+| The computed rows differ from what fdb would do | D, comparison with fdb | Refuse more kinds of statements at installation. Every refused kind is one less to compare |
+| Something is written between check and commit | F, random runs | One thread writes. Only `own.rs` can begin a transaction |
+| An app learns something from the order of the checks | F, twin test | Rights first, reasons afterwards |
+| Large batches hold up everybody. 10,000 steps took [0.33 s](sync_two_stores_results.md#times) | G | Lower the limit of rows per batch for apps, not for importers |
+| fdb does not limit memory for long rows in time | G | Everything else can be finished. The limit is then listed as not kept, and S1 stays open |
+| Preparing everything again after each change of rights takes long with many apps | A | Prepare only when the app calls the next time |

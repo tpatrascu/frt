@@ -355,7 +355,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **S1** | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
+| **S1** ([plan](../plans/store_s1_plan.md)) | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
 | **S2** | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
 | **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |
@@ -366,6 +366,13 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 - Models have many GB and can contain anything, including raw data.
 - All members of a space use the same schema version. New versions may remove columns.
 - The first member with the right to change something switches the space by using the new version.
+
+**For step S1,** decided on 2026-12-25. Where sections 3, 6 and 8 say something else, these apply. Phase G of the [plan](../plans/store_s1_plan.md#4-decisions-and-one-change-in-fdb) corrects those sections:
+
+- The store computes SQL statements of apps with a `SELECT` and writes the result itself. It never runs them.
+- One batch changes one space.
+- Apps register their SQL statements in advance, like queries. A batch contains only number and parameters.
+- A batch may use the writer for at most 0.5 s. The 2 s remain for queries.
 
 ## Appendix A: measurements and tests
 
