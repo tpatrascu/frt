@@ -3,13 +3,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use fdb::DbConfig;
 
-use crate::app::{App, Shared};
+use crate::app::{App, Query, Shared};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
 use crate::own::{Own, Person, Role};
+use crate::reader::Reader;
 use crate::schema::StoreSchema;
 
 /// Gets the original errors of apps, which can name what is hidden from them.
@@ -20,6 +22,11 @@ pub struct Settings {
     pub memory_limit_bytes: usize,
     /// For all files of the database together. `None` for no limit.
     pub max_database_bytes: Option<u64>,
+    /// For the queries of all apps. If one app has long queries in all but one of them, the others
+    /// share the last one.
+    pub query_threads: usize,
+    /// How long a query can hold back housekeeping, also while its receiver does not read.
+    pub query_open_time: Duration,
     pub log: Log,
 }
 
@@ -28,6 +35,8 @@ impl Default for Settings {
         Self {
             memory_limit_bytes: 256 << 20,
             max_database_bytes: None,
+            query_threads: 8,
+            query_open_time: Duration::from_secs(30),
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
         }
     }
@@ -37,6 +46,7 @@ impl Default for Settings {
 pub struct Store {
     own: Arc<Own>,
     apps: Mutex<BTreeMap<AppId, Arc<Shared>>>,
+    reader: Arc<Reader>,
     log: Log,
 }
 
@@ -67,8 +77,11 @@ impl Store {
         config.exec.in_memory_view_user_budget_bytes = 64 << 20;
         // A durable view of an app could make the commits of everybody fail.
         config.exec.user_views_in_memory_only = true;
+        let own = Arc::new(Own::open(path, config, schema)?);
+        let reader = Reader::new(settings.query_threads, settings.query_open_time);
         Ok(Self {
-            own: Arc::new(Own::open(path, config, schema)?),
+            own,
+            reader: reader.map_err(fdb::Error::from)?,
             apps: Mutex::new(BTreeMap::new()),
             log: settings.log,
         })
@@ -80,7 +93,7 @@ impl Store {
 
     /// Give a new app its rights and prepare its queries. If one of them is not allowed, the app
     /// is not installed.
-    pub fn install(&self, app: AppId, grant: &Grant, queries: &[&str]) -> Result<App> {
+    pub fn install(&self, app: AppId, grant: &Grant, queries: &[Query]) -> Result<App> {
         self.own.install(app, grant)?;
         let opened = self.open_app(app, queries);
         if let Err(Error::Query { .. }) = opened {
@@ -90,7 +103,7 @@ impl Store {
     }
 
     /// An app that was installed earlier.
-    pub fn open_app(&self, app: AppId, queries: &[&str]) -> Result<App> {
+    pub fn open_app(&self, app: AppId, queries: &[Query]) -> Result<App> {
         let shared = {
             // Locked first, so that no change of the grant is missed.
             let mut apps = self.apps();
@@ -99,7 +112,7 @@ impl Store {
             Arc::clone(apps.entry(app).or_insert_with(new))
         };
         let (own, log) = (Arc::clone(&self.own), Arc::clone(&self.log));
-        App::open(own, app, shared, queries, log)
+        App::open(own, app, shared, queries, Arc::clone(&self.reader), log)
     }
 
     /// Replace all rights and limits of an app in one step. It goes on running, and calls that are
@@ -117,7 +130,9 @@ impl Store {
     pub fn remove(&self, app: AppId) -> Result<()> {
         let mut apps = self.apps();
         self.own.remove(app)?;
-        apps.remove(&app);
+        if let Some(shared) = apps.remove(&app) {
+            shared.remove();
+        }
         Ok(())
     }
 
@@ -138,5 +153,17 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn own(&self) -> &Own {
         &self.own
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reader(&self) -> &Reader {
+        &self.reader
+    }
+}
+
+/// Ends all queries. Apps that still exist get `Closed`.
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.reader.close();
     }
 }

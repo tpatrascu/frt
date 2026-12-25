@@ -2,9 +2,9 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). Phase A is done
+- **Results:** [store_s1_results.md](store_s1_results.md). Phases A and B are done
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
-- **Waiting on you:** one change in fdb (also section 4). Only phase G needs it
+- **Waiting on you:** two changes in fdb (also section 4). Only phase G needs them
 
 ## 1. Goal
 
@@ -48,8 +48,9 @@ I tested fdb with a separate program, used as the store would use it. **The disk
 | **The transaction inside a `SqlSession` cannot be reached from outside.** `frt-sync` needs `index_get` and `get`, which only an `OwnedTransaction` has | The spec's single transaction that switches between app and store does not work with the code of `frt-sync`. Instead: check as the app, then write as the store ([section 3](#3-structure)) |
 | Reading a row as the app takes 0.03 ms, `check_zset` 0.08 ms, writing with outbox 0.19 ms | Checking first costs about 0.1 ms per change |
 | **`UPDATE` and `DELETE` hold the writer after they are cancelled,** because their rows must be undone. For 2,000 rows of 100 KB, it took another 3 to 5 s, with three such programs at once | The store never runs the statement of an app. It computes the new rows with a `SELECT` (phase D) |
-| Queries end less than 1 ms after they are cancelled: joins, sorts, `LIKE`, endless series | The time limit works for everything that only reads |
-| **The memory limit does not count long values.** Reading 200 MB in 2,000 rows used 306 MB with a limit of 16 MiB, even as a stream. Smaller batches did not help | Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
+| Queries end less than 1 ms after they are cancelled: joins, `LIKE`, endless series. **A large `ORDER BY` can take up to 0.33 s,** measured in phase B with 64 MiB of memory. With 8 MiB it took at most 40 ms | The time limit works for everything that only reads, except for large sorts. Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
+| **A cancelled stream can end without an error,** as if it were complete. Found in phase B: this happened in up to 54 of 60 attempts, although fdb's documentation promises `Cancelled` | The store looks at the token after every batch, and drops whatever came after it was cancelled |
+| **Planning a query does not count long values.** Reading 200 MB in 2,000 rows used 306 MB with a limit of 16 MiB. Measured again on 2026-12-25: fdb reads long values for its statistics, and an index scan reads 64 rows before it checks their size. Otherwise the limit is kept | Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
 | **Preparing an `UPDATE` or `DELETE` inside an open transaction takes 5 ms,** at 10,000 rows as well as at a million. Outside it takes 0.05 ms, and running it 0.16 ms | Everything is prepared in advance |
 | An open transaction that has changed a row lets every other write to this row fail | Only the writer thread ever writes, also for a `Preview` |
 | `COMMIT` and `SHOW` are refused if their kind is not allowed. A hidden column or table "does not exist", also in the original error | As in the spec |
@@ -74,7 +75,7 @@ frt/crates/
     src/batch.rs           change batch -> change of frt-sync
     src/statement.rs       SQL statement -> steps by key
     src/writer.rs          queue and the one thread that writes
-    src/limits.rs          deadlines, rate, bytes
+    src/limits.rs          deadlines, from C on also rate and bytes
     src/housekeeping.rs    indexes, VACUUM, checkpoints
     src/answer.rs          answers and errors for apps, from those of fdb
     src/schema.rs          shared tables with their defaults
@@ -112,7 +113,9 @@ D1 to D4 were accepted on 2026-12-25.
 | **D3** | **SQL statements are registered,** like queries. A batch contains only number and parameters | Prepared in advance, and no hostile SQL reaches fdb's parser | Sending SQL text belongs to the right "own queries" of S4 |
 | **D4** | **A batch may use the writer for 0.5 s,** not for the 2 s of a query | Everybody else waits meanwhile, also changes from other devices | An app can stop the store for 2 s again and again |
 
-**Needed in fdb: the memory limit must count long values,** and a batch must also end at a number of bytes, not only of rows. Otherwise a query on rows of 100 KB uses many times what is allowed. The store cannot prevent it, since the memory is used before it sees the first batch. Until then, "an app cannot exceed a limit" does not hold, and phase G cannot be completed. Phases A to F do not depend on it.
+**Needed in fdb: [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit).** Planning a query and reading through an index can use many times the allowed memory if rows are long. The store cannot prevent it, since the memory is used before it sees the first batch. Until then, "an app cannot exceed a limit" does not hold, and phase G cannot be completed. Phases A to F do not depend on it.
+
+**Also needed in fdb: a large sort must notice that it is cancelled.** `ORDER BY` uses the sort of the standard library, which cannot be stopped. fdb already has one that can (`stop::sort`). Until then, a query can exceed its time by up to 0.33 s. It only holds its own thread meanwhile. In phase D this would hold up the writer, so the queries for SQL statements get less memory there.
 
 ## 5. A — Opening, apps and rights
 
@@ -145,10 +148,10 @@ D1 to D4 were accepted on 2026-12-25.
 2. Use a fixed number of threads, not one per query. An app can run four queries at a time and have 28 more waiting, together the 32 open calls of a [channel](../specs/frt_ipc.md#5-flow-control). The next one gets `Busy`. The threads take turns between apps.
 3. The receiver allows a number of bytes. Without that, the query pauses and its thread serves others. **A query is open for at most 30 s,** also while it pauses, because it holds back `VACUUM`, checkpoints and the removal of indexes.
 4. One thread watches all deadlines and sleeps until the next one. With nothing to do, it does not wake up. The time limit counts computing and not pausing.
-5. If the rights change before the first batch is delivered, start again without telling the app. Afterwards, end the stream with `Revoked`.
+5. If the rights change before the first batch is delivered, start again without telling the app. Afterwards, end the stream: with `Revoked` if the app has lost a right that the query needs, and otherwise with `Busy`, because it can simply ask again. The query is always one batch ahead, so a result of a single batch is never interrupted.
 6. A panic in fdb ends only this query. The session is thrown away.
 
-**Exit check.** Every limit has a test that exceeds it: time with a join, a sort and an endless series, memory with a large sort, number, rows, a receiver that never reads. The time limit is kept within 50 ms. Another app gets its answers meanwhile. Batches contain nothing but their rows: search the buffers for values of hidden rows and columns. For memory with long rows, the test exists and is marked as open until fdb is changed.
+**Exit check.** Every limit has a test that exceeds it: time with a join, a sort and an endless series, memory with a large sort, number, rows, a receiver that never reads. The time limit is kept within 50 ms. Another app gets its answers meanwhile. Batches contain nothing but their rows: search the buffers for values of hidden rows and columns. For memory with long rows and for the time of large sorts, the tests exist and are marked as open until fdb is changed.
 
 ## 7. C — Change batches by key
 

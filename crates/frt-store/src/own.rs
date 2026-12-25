@@ -10,12 +10,16 @@ use fdb::{DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind};
 use frt_sync::errors::Error as SyncError;
 use frt_sync::tx_fdb::{FdbStore, open_local};
 
+use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
 use crate::schema::StoreSchema;
 
 const MEMBERS: &str = "frt_members";
 const APPS: &str = "frt_apps";
+
+/// No query needs longer, and it could not be open longer either.
+const MAX_QUERY_MS: u64 = 30_000;
 
 /// A person, the same on all devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -148,6 +152,11 @@ impl Own {
         self.store.db().config().exec.memory_limit_bytes
     }
 
+    /// What the queries of all apps use now.
+    pub(crate) fn query_memory(&self) -> usize {
+        self.store.db().memory_manager().used_bytes()
+    }
+
     fn at(&self, _moment: Moment) {
         #[cfg(test)]
         if let Some(hook) = lock(&self.hook).as_mut() {
@@ -163,6 +172,31 @@ impl Own {
         session.set_allowed(kinds);
         session.set_user(Some(&app.user()))?;
         Ok(session)
+    }
+
+    /// Begin a transaction in a session of an app, so that all rows come from one version.
+    /// Returns this version.
+    pub(crate) fn start_reading(&self, session: &mut SqlSession) -> fdb::Result<u64> {
+        let db = self.store.db();
+        loop {
+            // fdb does not tell the version of a session. It lies between these two, so it is
+            // known if nothing was committed in between. Beginning takes far less time than a
+            // commit, so this hardly ever repeats.
+            let before = db.latest_commit_ts();
+            transaction(session, "BEGIN")?;
+            if db.latest_commit_ts() == before {
+                return Ok(before);
+            }
+            self.end_reading(session)?;
+        }
+    }
+
+    /// Give the version free. Works also if there is no transaction.
+    pub(crate) fn end_reading(&self, session: &mut SqlSession) -> fdb::Result<()> {
+        if session.in_transaction() {
+            transaction(session, "ROLLBACK")?;
+        }
+        Ok(())
     }
 
     /// The rights of all apps stay as they are while the guard exists.
@@ -312,6 +346,11 @@ impl Own {
                 "a query can have between 1 and {limit} bytes of memory"
             )));
         }
+        if grant.limits.query_ms == 0 || grant.limits.query_ms > MAX_QUERY_MS {
+            return Err(Error::Grant(format!(
+                "a query can have between 1 and {MAX_QUERY_MS} ms"
+            )));
+        }
         Ok(())
     }
 
@@ -376,12 +415,47 @@ impl Own {
             Some(_) => Err(damaged(MEMBERS)),
         }
     }
+}
 
-    /// Any statement, for tests.
-    #[cfg(test)]
+#[cfg(test)]
+impl Own {
+    /// Any statement.
     pub(crate) fn run(&self, sql: &str) -> Vec<Vec<fdb::Value>> {
-        rows(lock(&self.host).execute(sql).unwrap())
+        self.try_run(sql).unwrap()
     }
+
+    pub(crate) fn try_run(&self, sql: &str) -> fdb::Result<Vec<Vec<fdb::Value>>> {
+        lock(&self.host).execute(sql).map(rows)
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.store.db().latest_commit_ts()
+    }
+
+    /// Take memory away from all queries until the result is dropped.
+    pub(crate) fn hold_query_memory(&self, bytes: usize) -> impl Drop {
+        let mut held = self.store.db().memory_manager().reserve("test", None);
+        held.try_grow(bytes).unwrap();
+        held
+    }
+
+    pub(crate) fn peak_query_memory(&self) -> usize {
+        self.store.db().memory_manager().peak_bytes()
+    }
+}
+
+/// Begin or end a transaction in a session that only allows queries.
+fn transaction(session: &mut SqlSession, sql: &str) -> fdb::Result<()> {
+    session.set_allowed(&[StatementKind::Transaction]);
+    let result = loop {
+        // Also this fails if the rights of any app change meanwhile, although it needs none.
+        match session.execute(sql) {
+            Err(err) if is_outdated(&err) => {}
+            result => break result,
+        }
+    };
+    session.set_allowed(&[StatementKind::Query]);
+    result.map(|_| ())
 }
 
 fn rows(result: SqlResult) -> Vec<Vec<fdb::Value>> {

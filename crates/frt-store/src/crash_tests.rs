@@ -4,12 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use fdb::Value;
 
-use crate::app::Purpose;
 use crate::errors::Result;
 use crate::grant::{AppId, Grant};
 use crate::own::Moment;
 use crate::store::Store;
-use crate::test_store::{TempDir, fill, open, reports, rows};
+use crate::test_store::{TempDir, ask, fill, open, queries, reports};
 
 #[path = "../../frt-sim/src/crash_copy.rs"]
 mod crash_copy;
@@ -94,10 +93,11 @@ fn check(before: Option<Grant>, after: Option<Grant>, act: impl FnOnce(&Store) -
             // Only now, because this would also finish it.
             assert_eq!(store.grant_of(APP).unwrap(), *expected, "{moment:?}");
             if let Some(grant) = expected {
-                let app = store.open_app(APP, &["SELECT * FROM tasks"]).unwrap();
-                let mut session = app.session(Purpose::Reading).unwrap();
+                let app = store
+                    .open_app(APP, &queries(&["SELECT * FROM tasks"]))
+                    .unwrap();
                 let visible = if grant.spaces.is_some() { 1 } else { 2 };
-                assert_eq!(rows(&session.query(0, &[]).unwrap()).len(), visible);
+                assert_eq!(ask(&app, 0, &[]).unwrap().len(), visible);
             }
         }
     }

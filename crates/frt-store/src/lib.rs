@@ -7,12 +7,16 @@ pub mod answer;
 pub mod app;
 pub mod errors;
 pub mod grant;
+mod limits;
 pub mod own;
+pub mod reader;
 pub mod schema;
 pub mod store;
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod query_tests;
 #[cfg(test)]
 mod rights_tests;
 #[cfg(test)]

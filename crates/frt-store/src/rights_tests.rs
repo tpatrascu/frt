@@ -7,15 +7,15 @@ use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::{Row, Value};
 
 use crate::answer::Answer;
-use crate::app::Purpose;
+use crate::app::Query;
 use crate::errors::Error;
 use crate::grant::{AppId, Grant, Limits, TableGrant};
 use crate::own::{Person, Role};
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 use crate::test_store::{
-    LISTS, Logged, TASKS, TempDir, change, fill, names, open, open_logged, reports, rows, schema,
-    task,
+    LISTS, Logged, TASKS, TempDir, ask, change, fill, names, open, open_logged, queries, reports,
+    schema, task,
 };
 
 const REPORTS: AppId = AppId(17);
@@ -49,27 +49,22 @@ fn a_grant_gives_exactly_its_rows_and_columns() {
     let dir = TempDir::new();
     let store = open(dir.path());
     fill(&store);
-    let queries = [
-        ALL_TASKS,
-        ALL_LISTS,
-        "SELECT title FROM tasks WHERE id = $1",
-    ];
-    let app = store.install(REPORTS, &reports(), &queries).unwrap();
-    let mut session = app.session(Purpose::Reading).unwrap();
+    let mut all = queries(&[ALL_TASKS, ALL_LISTS]);
+    let title = "SELECT title FROM tasks WHERE id = $1";
+    all.push(Query::new(title, &[ColumnType::UInt64]));
+    let app = store.install(REPORTS, &reports(), &all).unwrap();
     let paint: Row = task(7, 1, "Paint", false)[..5].to_vec();
-    assert_eq!(rows(&session.query(0, &[]).unwrap()), [paint]);
+    assert_eq!(ask(&app, 0, &[]).unwrap(), [paint]);
     let home = vec![Value::UInt64(7), Value::UInt64(1), text("Home")];
-    assert_eq!(rows(&session.query(1, &[]).unwrap()), [home]);
+    assert_eq!(ask(&app, 1, &[]).unwrap(), [home]);
     // Task 2 is archived.
-    assert_eq!(
-        rows(&session.query(2, &[Value::UInt64(2)]).unwrap()),
-        [] as [Row; 0]
-    );
-    assert_eq!(session.query(3, &[]).err(), Some(Answer::NotFound));
+    assert_eq!(ask(&app, 2, &[Value::UInt64(2)]).unwrap(), [] as [Row; 0]);
+    assert_eq!(ask(&app, 3, &[]).err(), Some(Answer::NotFound));
 
-    let app = store.install(OTHER, &everything(), &[ALL_TASKS]).unwrap();
-    let mut session = app.session(Purpose::Reading).unwrap();
-    assert_eq!(rows(&session.query(0, &[]).unwrap()).len(), 3);
+    let app = store
+        .install(OTHER, &everything(), &queries(&[ALL_TASKS]))
+        .unwrap();
+    assert_eq!(ask(&app, 0, &[]).unwrap().len(), 3);
 }
 
 /// What is hidden looks the same as what does not exist, and so does everything that belongs to
@@ -80,7 +75,7 @@ fn an_app_with_a_forbidden_query_is_not_installed() {
     let logged = Logged::default();
     let store = open_logged(dir.path(), &logged);
     let reason = |sql: &str| {
-        let installed = store.install(REPORTS, &reports(), &[ALL_LISTS, sql]);
+        let installed = store.install(REPORTS, &reports(), &queries(&[ALL_LISTS, sql]));
         let Err(Error::Query { number: 1, reason }) = installed else {
             panic!("{sql}: {:?}", installed.err());
         };
@@ -147,8 +142,10 @@ fn each_action_needs_its_right() {
             rights.update.clear();
         }
         rights.delete = allowed == 2;
-        let app = store.install(REPORTS, &grant, &[ALL_TASKS]).unwrap();
-        let mut session = app.session(Purpose::Checking).unwrap();
+        let app = store
+            .install(REPORTS, &grant, &queries(&[ALL_TASKS]))
+            .unwrap();
+        let mut session = app.checker().unwrap();
         for (number, action) in actions.into_iter().enumerate() {
             let expected = if number == allowed {
                 Ok(())
@@ -163,10 +160,10 @@ fn each_action_needs_its_right() {
     // The fourth one is reading.
     let mut grant = everything();
     grant.tables.clear();
-    let installed = store.install(REPORTS, &grant, &[ALL_TASKS]);
+    let installed = store.install(REPORTS, &grant, &queries(&[ALL_TASKS]));
     assert!(matches!(installed, Err(Error::Query { number: 0, .. })));
     let app = store.install(REPORTS, &grant, &[]).unwrap();
-    let mut session = app.session(Purpose::Checking).unwrap();
+    let mut session = app.checker().unwrap();
     assert_eq!(session.check(&insert), Err(Answer::NotFound));
     // Checking has written nothing.
     assert_eq!(store.own().run("SELECT * FROM tasks").len(), 3);
@@ -180,7 +177,7 @@ fn rights_to_change_are_limited_to_rows_and_columns() {
     let mut grant = reports();
     grant.tables[0].insert = names(&["space", "id", "title"]);
     let app = store.install(REPORTS, &grant, &[]).unwrap();
-    let mut session = app.session(Purpose::Checking).unwrap();
+    let mut session = app.checker().unwrap();
     let mut check = |old: Option<Row>, new: Option<Row>| session.check(&change(old, new));
 
     let paint = |done| Some(task(7, 1, "Paint", done));
@@ -213,15 +210,14 @@ fn a_change_of_the_grant_applies_at_once() {
     let store = open_logged(dir.path(), &logged);
     fill(&store);
     let app = store
-        .install(REPORTS, &reports(), &[ALL_TASKS, ALL_LISTS])
+        .install(REPORTS, &reports(), &queries(&[ALL_TASKS, ALL_LISTS]))
         .unwrap();
-    let mut reading = app.session(Purpose::Reading).unwrap();
-    let mut checking = app.session(Purpose::Checking).unwrap();
+    let mut checking = app.checker().unwrap();
     let done = change(
         Some(task(7, 1, "Paint", false)),
         Some(task(7, 1, "Paint", true)),
     );
-    assert_eq!(rows(&reading.query(1, &[]).unwrap()).len(), 1);
+    assert_eq!(ask(&app, 1, &[]).unwrap().len(), 1);
     assert_eq!(checking.check(&done), Ok(()));
 
     let mut less = reports();
@@ -231,16 +227,16 @@ fn a_change_of_the_grant_applies_at_once() {
     store.change_grant(REPORTS, &less).unwrap();
     assert_eq!(store.grant_of(REPORTS), Ok(Some(less)));
     assert!(logged.take().is_empty());
-    assert_eq!(reading.query(1, &[]).err(), Some(Answer::Revoked));
+    assert_eq!(ask(&app, 1, &[]).err(), Some(Answer::Revoked));
     assert_eq!(checking.check(&done), Err(Answer::Denied));
     assert_eq!(logged.take().len(), 2);
-    assert_eq!(rows(&reading.query(0, &[]).unwrap()).len(), 1);
+    assert_eq!(ask(&app, 0, &[]).unwrap().len(), 1);
 
     let mut more = reports();
     more.spaces = None;
     store.change_grant(REPORTS, &more).unwrap();
-    assert_eq!(rows(&reading.query(0, &[]).unwrap()).len(), 2);
-    assert_eq!(rows(&reading.query(1, &[]).unwrap()).len(), 2);
+    assert_eq!(ask(&app, 0, &[]).unwrap().len(), 2);
+    assert_eq!(ask(&app, 1, &[]).unwrap().len(), 2);
     assert_eq!(checking.check(&done), Ok(()));
 }
 
@@ -249,35 +245,36 @@ fn a_removed_app_can_do_nothing_more() {
     let dir = TempDir::new();
     let store = open(dir.path());
     fill(&store);
-    let install = || store.install(REPORTS, &reports(), &[ALL_TASKS]).unwrap();
+    let install = || {
+        store
+            .install(REPORTS, &reports(), &queries(&[ALL_TASKS]))
+            .unwrap()
+    };
     let app = install();
     assert!(matches!(
         store.install(REPORTS, &reports(), &[]),
         Err(Error::Installed(REPORTS))
     ));
-    let mut old = app.session(Purpose::Reading).unwrap();
-    let mut old_checking = app.session(Purpose::Checking).unwrap();
+    let mut old_checking = app.checker().unwrap();
     let done = change(
         Some(task(7, 1, "Paint", false)),
         Some(task(7, 1, "Paint", true)),
     );
-    old.query(0, &[]).unwrap();
+    ask(&app, 0, &[]).unwrap();
     old_checking.check(&done).unwrap();
     store.remove(REPORTS).unwrap();
-    assert_eq!(old.query(0, &[]).err(), Some(Answer::Revoked));
+    assert_eq!(ask(&app, 0, &[]).err(), Some(Answer::Revoked));
     assert_eq!(old_checking.check(&done), Err(Answer::Revoked));
-    assert!(app.session(Purpose::Reading).is_err());
+    assert!(app.checker().is_err());
     assert_eq!(store.remove(REPORTS), Err(Error::NotInstalled(REPORTS)));
     let changed = store.change_grant(REPORTS, &reports());
     assert_eq!(changed, Err(Error::NotInstalled(REPORTS)));
 
     // A new app with the same number is another one.
     let new = install();
-    assert_eq!(old.query(0, &[]).err(), Some(Answer::Revoked));
-    new.session(Purpose::Reading)
-        .unwrap()
-        .query(0, &[])
-        .unwrap();
+    assert_eq!(ask(&app, 0, &[]).err(), Some(Answer::Revoked));
+    assert!(app.checker().is_err());
+    ask(&new, 0, &[]).unwrap();
 }
 
 /// fdb decides that a condition could fail. Only then do the rights of the app come into play.
@@ -295,7 +292,9 @@ fn a_grant_that_fdb_refuses_changes_nothing() {
     assert_eq!(store.grant_of(REPORTS), Ok(None));
     assert!(store.own().run("SHOW USERS").is_empty());
 
-    let app = store.install(REPORTS, &reports(), &[ALL_TASKS]).unwrap();
+    let app = store
+        .install(REPORTS, &reports(), &queries(&[ALL_TASKS]))
+        .unwrap();
     let before = store.own().run("SHOW GRANTS");
     assert!(matches!(
         store.change_grant(REPORTS, &bad),
@@ -303,10 +302,7 @@ fn a_grant_that_fdb_refuses_changes_nothing() {
     ));
     assert_eq!(store.grant_of(REPORTS), Ok(Some(reports())));
     assert_eq!(store.own().run("SHOW GRANTS"), before);
-    app.session(Purpose::Reading)
-        .unwrap()
-        .query(0, &[])
-        .unwrap();
+    ask(&app, 0, &[]).unwrap();
 
     let mut greedy = reports();
     greedy.limits.query_memory_bytes = 1 << 40;
@@ -324,7 +320,7 @@ fn an_app_does_not_notice_changes_for_another_one() {
     let store = open_logged(dir.path(), &logged);
     fill(&store);
     let app = store
-        .install(REPORTS, &reports(), &[ALL_TASKS, ALL_LISTS])
+        .install(REPORTS, &reports(), &queries(&[ALL_TASKS, ALL_LISTS]))
         .unwrap();
     store.install(OTHER, &everything(), &[]).unwrap();
     let finished = AtomicBool::new(false);
@@ -332,8 +328,7 @@ fn an_app_does_not_notice_changes_for_another_one() {
         let readers: Vec<_> = (0..3)
             .map(|_| {
                 scope.spawn(|| {
-                    let mut reading = app.session(Purpose::Reading).unwrap();
-                    let mut checking = app.session(Purpose::Checking).unwrap();
+                    let mut checking = app.checker().unwrap();
                     let done = change(
                         Some(task(7, 1, "Paint", false)),
                         Some(task(7, 1, "Paint", true)),
@@ -341,7 +336,7 @@ fn an_app_does_not_notice_changes_for_another_one() {
                     let mut calls = 0;
                     while !finished.load(Ordering::Relaxed) {
                         for number in [0, 1] {
-                            assert_eq!(rows(&reading.query(number, &[]).unwrap()).len(), 1);
+                            assert_eq!(ask(&app, number, &[]).unwrap().len(), 1);
                         }
                         checking.check(&done).unwrap();
                         calls += 1;
@@ -371,10 +366,16 @@ fn errors_go_to_the_log() {
     let store = open_logged(dir.path(), &logged);
     fill(&store);
     let app = store
-        .install(REPORTS, &reports(), &["SELECT 1 / (id - $1) FROM tasks"])
+        .install(
+            REPORTS,
+            &reports(),
+            &[Query::new(
+                "SELECT 1 / (id - $1) FROM tasks",
+                &[ColumnType::UInt64],
+            )],
+        )
         .unwrap();
-    let mut session = app.session(Purpose::Reading).unwrap();
-    let failed = session.query(0, &[Value::UInt64(1)]).err();
+    let failed = ask(&app, 0, &[Value::UInt64(1)]).err();
     assert_eq!(failed, Some(Answer::Invalid));
     let log = logged.take();
     assert!(log.len() == 1 && log[0].starts_with("app 17: "), "{log:?}");
@@ -385,10 +386,9 @@ fn errors_go_to_the_log() {
     own.run("CREATE VIEW shares AS SELECT id, 1 / (id - 1) AS share FROM tasks");
     own.run("GRANT SELECT ON shares TO app_17");
     let app = store
-        .open_app(REPORTS, &["SELECT share FROM shares"])
+        .open_app(REPORTS, &queries(&["SELECT share FROM shares"]))
         .unwrap();
-    let mut session = app.session(Purpose::Reading).unwrap();
-    assert_eq!(session.query(0, &[]).err(), Some(Answer::Internal));
+    assert_eq!(ask(&app, 0, &[]).err(), Some(Answer::Internal));
     let log = logged.take();
     assert!(
         log.len() == 1 && log[0].contains("division by zero"),
@@ -455,9 +455,10 @@ fn unusual_names_and_spaces_work() {
         }],
         limits: Limits::default(),
     };
-    let app = store.install(AppId(u64::MAX), &grant, &[all]).unwrap();
-    let mut session = app.session(Purpose::Reading).unwrap();
-    let found = rows(&session.query(0, &[]).unwrap());
+    let app = store
+        .install(AppId(u64::MAX), &grant, &queries(&[all]))
+        .unwrap();
+    let found = ask(&app, 0, &[]).unwrap();
     assert_eq!(found, [vec![Value::UInt64(u64::MAX), Value::Int64(1)]]);
 }
 

@@ -1,0 +1,770 @@
+//! A fixed number of threads that run the queries of all apps.
+//!
+//! A query is a task that computes one batch at a time. In between, its thread can serve others,
+//! and any thread can go on with it. So a receiver that reads slowly, or never, occupies none.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::task::{Context, Poll, Waker};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use fdb::{CancelToken, ExecBatch, PreparedStatement, SqlBatchStream};
+
+use crate::answer::{Answer, answer, answer_to_preparing_again, is_outdated};
+use crate::app::{Inner, LAST_REPEAT, REPEATS, UserSession};
+use crate::grant::AppId;
+use crate::limits::{Deadline, Deadlines};
+
+/// Queries of an app that can hold a version of the database or rows that nobody has read.
+const MAX_OPEN: usize = 4;
+/// Those and the ones that wait. The next one gets `Busy`.
+const MAX_CALLS: usize = 32;
+/// A query pauses while more than this waits for the receiver, whatever it has allowed.
+const MAX_UNREAD_BYTES: usize = 1 << 20;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// What a query has computed since its thread began with it.
+#[derive(Default)]
+struct Output {
+    version: Option<u64>,
+    batch: Option<ExecBatch>,
+}
+
+struct Call {
+    app: Arc<Inner>,
+    number: usize,
+    params: Vec<fdb::Value>,
+    token: CancelToken,
+    /// Nobody waits for the result, so its failure is not worth a line in the log.
+    unwanted: AtomicBool,
+    output: Mutex<Output>,
+}
+
+type Task = Pin<Box<dyn Future<Output = Result<(), Answer>> + Send>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// Has not begun.
+    Waiting,
+    /// Waits for a thread.
+    Ready,
+    Running,
+    /// Waits for the receiver.
+    Paused,
+    /// Has computed everything, or failed.
+    Over,
+}
+
+struct Running {
+    call: Arc<Call>,
+    state: State,
+    /// Not there before it begins, while a thread has it, and when it is over.
+    task: Option<Task>,
+    /// How long it may still compute.
+    time: Duration,
+    /// Ends the query even if it is paused. From its beginning until it is over.
+    open: Option<Deadline>,
+    /// It must go on to notice that it was cancelled.
+    cancelled: bool,
+    /// Nobody will read the rest.
+    abandoned: bool,
+    /// How many bytes the receiver still allows. The last batch can exceed it.
+    allowed: i64,
+    unread: VecDeque<(ExecBatch, usize)>,
+    unread_bytes: usize,
+    version: Option<u64>,
+    result: Option<Result<(), Answer>>,
+    changed: Arc<Condvar>,
+}
+
+impl Running {
+    fn can_go_on(&self) -> bool {
+        self.cancelled || (self.allowed > 0 && self.unread_bytes < MAX_UNREAD_BYTES)
+    }
+
+    /// Whether it counts for [`MAX_OPEN`].
+    fn is_open(&self) -> bool {
+        match self.state {
+            State::Waiting => false,
+            State::Over => !self.unread.is_empty() && !self.abandoned,
+            State::Ready | State::Running | State::Paused => true,
+        }
+    }
+}
+
+/// The queries of one app.
+#[derive(Default)]
+struct Calls {
+    waiting: VecDeque<u64>,
+    ready: VecDeque<u64>,
+    count: usize,
+    open: usize,
+    running: usize,
+    /// When a thread last served the app, in calls of all apps.
+    served: u64,
+}
+
+#[derive(Default)]
+struct All {
+    next: u64,
+    queries: BTreeMap<u64, Running>,
+    /// Only apps that have queries.
+    apps: BTreeMap<AppId, Calls>,
+    running: usize,
+    served: u64,
+    closing: bool,
+}
+
+impl All {
+    /// The query that a free thread should serve next.
+    fn choose(&self, threads: usize) -> Option<(AppId, u64)> {
+        let free = threads - self.running;
+        let mut best: Option<((usize, u64), AppId, u64)> = None;
+        for (&app, calls) in &self.apps {
+            let begins = || (calls.waiting.front()).filter(|_| calls.open < MAX_OPEN);
+            let Some(&id) = calls.ready.front().or_else(begins) else {
+                continue;
+            };
+            // An app never takes the last free thread while it has another one.
+            if calls.running > 0 && free < 2 {
+                continue;
+            }
+            let rank = (calls.running, calls.served);
+            if best.is_none_or(|(other, ..)| rank < other) {
+                best = Some((rank, app, id));
+            }
+        }
+        best.map(|(_, app, id)| (app, id))
+    }
+
+    /// Change a query, and count it again.
+    fn change<T>(&mut self, id: u64, change: impl FnOnce(&mut Running) -> T) -> Option<T> {
+        let query = self.queries.get_mut(&id)?;
+        let calls = self.apps.entry(query.call.app.id).or_default();
+        let (state, open) = (query.state, query.is_open());
+        let result = change(query);
+        if query.state == State::Paused && query.can_go_on() {
+            query.state = State::Ready;
+        }
+        calls.open = calls.open + usize::from(query.is_open()) - usize::from(open);
+        if state != query.state {
+            match state {
+                State::Waiting => calls.waiting.retain(|other| *other != id),
+                State::Ready => calls.ready.retain(|other| *other != id),
+                State::Running => {
+                    calls.running -= 1;
+                    self.running -= 1;
+                }
+                State::Paused | State::Over => {}
+            }
+            match query.state {
+                State::Waiting => calls.waiting.push_back(id),
+                State::Ready => calls.ready.push_back(id),
+                State::Running => {
+                    calls.running += 1;
+                    self.running += 1;
+                    self.served += 1;
+                    calls.served = self.served;
+                }
+                State::Paused | State::Over => {}
+            }
+        }
+        Some(result)
+    }
+
+    /// Forget a query that is over.
+    fn remove(&mut self, id: u64) -> Option<Running> {
+        let query = self.queries.remove(&id)?;
+        let app = query.call.app.id;
+        if let Some(calls) = self.apps.get_mut(&app) {
+            calls.waiting.retain(|other| *other != id);
+            calls.open -= usize::from(query.is_open());
+            calls.count -= 1;
+            if calls.count == 0 {
+                self.apps.remove(&app);
+            }
+        }
+        Some(query)
+    }
+}
+
+#[cfg(test)]
+type Hook = Box<dyn Fn(AppId, usize) + Send + Sync>;
+
+pub(crate) struct Reader {
+    all: Mutex<All>,
+    /// There may be work for a thread.
+    work: Condvar,
+    threads: usize,
+    open_time: Duration,
+    deadlines: Deadlines,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    /// Runs before each batch.
+    #[cfg(test)]
+    pub(crate) hook: Mutex<Option<Hook>>,
+}
+
+impl Reader {
+    pub(crate) fn new(threads: usize, open_time: Duration) -> std::io::Result<Arc<Self>> {
+        let threads = threads.max(1);
+        let reader = Arc::new(Self {
+            all: Mutex::default(),
+            work: Condvar::new(),
+            threads,
+            open_time,
+            deadlines: Deadlines::start()?,
+            handles: Mutex::default(),
+            #[cfg(test)]
+            hook: Mutex::new(None),
+        });
+        for number in 0..threads {
+            let working = Arc::clone(&reader);
+            let handle = std::thread::Builder::new()
+                .name(format!("frt-reader-{number}"))
+                .spawn(move || working.work());
+            match handle {
+                Ok(handle) => lock(&reader.handles).push(handle),
+                Err(err) => {
+                    reader.close();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(reader)
+    }
+
+    pub(crate) fn deadlines(&self) -> &Deadlines {
+        &self.deadlines
+    }
+
+    /// End all queries and threads.
+    pub(crate) fn close(&self) {
+        let mut all = lock(&self.all);
+        all.closing = true;
+        for query in all.queries.values() {
+            query.call.unwanted.store(true, Ordering::Relaxed);
+            query.call.token.cancel();
+        }
+        drop(all);
+        self.work.notify_all();
+        for handle in std::mem::take(&mut *lock(&self.handles)) {
+            let _ = handle.join();
+        }
+        self.deadlines.close();
+        let mut all = lock(&self.all);
+        let mut tasks = Vec::new();
+        let ids: Vec<_> = all.queries.keys().copied().collect();
+        for id in ids {
+            all.change(id, |query| {
+                tasks.push((query.task.take(), query.open.take()));
+                if query.state != State::Over {
+                    query.state = State::Over;
+                    query.result = Some(Err(Answer::Closed));
+                }
+                query.changed.notify_all();
+            });
+        }
+        drop(all);
+        drop(tasks);
+    }
+
+    pub(crate) fn start(
+        this: &Arc<Self>,
+        app: &Arc<Inner>,
+        number: usize,
+        params: Vec<fdb::Value>,
+        bytes: u64,
+    ) -> Result<QueryRows, Answer> {
+        let mut all = lock(&this.all);
+        if all.closing {
+            return Err(Answer::Closed);
+        }
+        let calls = all.apps.entry(app.id).or_default();
+        if calls.count >= MAX_CALLS {
+            return Err(Answer::Busy);
+        }
+        let id = all.next;
+        all.next += 1;
+        let calls = all.apps.entry(app.id).or_default();
+        calls.count += 1;
+        calls.waiting.push_back(id);
+        let query = Running {
+            call: Arc::new(Call {
+                app: Arc::clone(app),
+                number,
+                params,
+                token: CancelToken::new(),
+                unwanted: AtomicBool::new(false),
+                output: Mutex::default(),
+            }),
+            state: State::Waiting,
+            task: None,
+            time: app.shared.query_time(),
+            open: None,
+            cancelled: false,
+            abandoned: false,
+            // Without a first batch, nobody would know that the query exists.
+            allowed: i64::try_from(bytes).unwrap_or(i64::MAX).max(1),
+            unread: VecDeque::new(),
+            unread_bytes: 0,
+            version: None,
+            result: None,
+            changed: Arc::new(Condvar::new()),
+        };
+        all.queries.insert(id, query);
+        drop(all);
+        this.work.notify_one();
+        Ok(QueryRows {
+            reader: Arc::clone(this),
+            id,
+            version: None,
+            over: false,
+        })
+    }
+
+    /// End a query, even if it is paused.
+    fn cancel(&self, id: u64) {
+        let mut all = lock(&self.all);
+        all.change(id, |query| {
+            query.cancelled = true;
+            query.call.token.cancel();
+        });
+        drop(all);
+        self.work.notify_one();
+    }
+
+    /// What a thread does until the end.
+    fn work(self: &Arc<Self>) {
+        let mut all = lock(&self.all);
+        while !all.closing {
+            let Some((_, id)) = all.choose(self.threads) else {
+                all = (self.work.wait(all)).unwrap_or_else(|err| err.into_inner());
+                continue;
+            };
+            let chosen = all.change(id, |query| {
+                query.state = State::Running;
+                let task = query.task.take();
+                (Arc::clone(&query.call), task, query.time)
+            });
+            // Whoever has started this query woke only one thread.
+            if all.choose(self.threads).is_some() {
+                self.work.notify_one();
+            }
+            let Some((call, task, time)) = chosen else {
+                continue;
+            };
+            drop(all);
+
+            let (mut task, open) = match task {
+                Some(task) => (task, None),
+                None => {
+                    let reader = Arc::downgrade(self);
+                    let end = move || {
+                        if let Some(reader) = Weak::upgrade(&reader) {
+                            reader.cancel(id);
+                        }
+                    };
+                    let open = self.deadlines.at(Instant::now() + self.open_time, end);
+                    let task: Task = Box::pin(run(Arc::clone(&call)));
+                    (task, Some(open))
+                }
+            };
+            let (result, used) = self.compute(&call, &mut task, time);
+            let mut task = Some(task);
+            if result.is_some() {
+                // Gives the version free before the receiver learns that the query is over.
+                let old = task.take();
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(old)));
+            }
+            let output = std::mem::take(&mut *lock(&call.output));
+
+            all = lock(&self.all);
+            // Closing has cancelled it, and not a limit.
+            let closed = all.closing && result.is_some_and(|result| result.is_err());
+            let result = if closed {
+                Some(Err(Answer::Closed))
+            } else {
+                result
+            };
+            let mut finished = None;
+            let abandoned = all.change(id, |query| {
+                query.time = query.time.saturating_sub(used);
+                query.version = query.version.or(output.version);
+                if let Some(batch) = output.batch {
+                    let bytes = batch.batch.get_array_memory_size();
+                    query.allowed =
+                        (query.allowed).saturating_sub(i64::try_from(bytes).unwrap_or(i64::MAX));
+                    query.unread_bytes += bytes;
+                    query.unread.push_back((batch, bytes));
+                }
+                if open.is_some() {
+                    query.open = open;
+                }
+                query.task = task;
+                query.state = State::Paused;
+                if result.is_some() {
+                    query.state = State::Over;
+                    query.result = result;
+                    finished = query.open.take();
+                }
+                query.changed.notify_all();
+                query.abandoned && query.state == State::Over
+            });
+            let removed = (abandoned == Some(true)).then(|| all.remove(id));
+            if finished.is_some() || removed.is_some() {
+                // Rows that nobody has read can be large, and a deadline has a lock of its own.
+                drop(all);
+                drop((finished, removed));
+                all = lock(&self.all);
+            }
+        }
+    }
+
+    /// Compute the next batch. Returns the result if there is none, and the time used.
+    fn compute(
+        &self,
+        call: &Call,
+        task: &mut Task,
+        time: Duration,
+    ) -> (Option<Result<(), Answer>>, Duration) {
+        let begin = Instant::now();
+        let token = call.token.clone();
+        let deadline = self.deadlines.at(begin + time, move || token.cancel());
+        let polled = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(test)]
+            if let Some(hook) = &*lock(&self.hook) {
+                hook(call.app.id, call.number);
+            }
+            task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+        }));
+        drop(deadline);
+        let result = match polled {
+            Ok(Poll::Pending) => None,
+            Ok(Poll::Ready(result)) => Some(result),
+            Err(panic) => {
+                let text = (panic.downcast_ref::<&str>().copied())
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+                (call.app).write_text(&format!("panic in a query: {}", text.unwrap_or("?")));
+                Some(Err(Answer::Internal))
+            }
+        };
+        (result, begin.elapsed())
+    }
+}
+
+/// Lets the thread go. The query goes on when a thread polls it again.
+struct Pause(bool);
+
+impl Future for Pause {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        if std::mem::replace(&mut self.0, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Why a query did not succeed.
+enum Failure {
+    /// It could not be prepared again.
+    Preparing(fdb::Error),
+    Running(fdb::Error),
+    /// The app has already got a part of the result, and the rights have changed. The rest could
+    /// not belong to it.
+    Interrupted,
+}
+
+impl From<fdb::Error> for Failure {
+    fn from(err: fdb::Error) -> Self {
+        Failure::Running(err)
+    }
+}
+
+/// The whole query. After a panic, its session is thrown away together with the task.
+async fn run(call: Arc<Call>) -> Result<(), Answer> {
+    let app = &call.app;
+    let mut session = match app.reading_session() {
+        Ok(session) => session,
+        Err(err) => {
+            app.write_text(&err.to_string());
+            return Err(answer(&err));
+        }
+    };
+    session.fdb.set_cancel_token(Some(call.token.clone()));
+    let result = read(&call, &mut session).await;
+    let result = result.map_err(|failure| {
+        let (err, answer) = match failure {
+            Failure::Preparing(err) => {
+                let answer = answer_to_preparing_again(&err);
+                (err, answer)
+            }
+            Failure::Running(err) => {
+                let answer = if is_shortage(&call, &err) {
+                    Answer::Busy
+                } else {
+                    answer(&err)
+                };
+                (err, answer)
+            }
+            Failure::Interrupted => return ask_again(&call, &mut session),
+        };
+        if !call.unwanted.load(Ordering::Relaxed) {
+            app.write_log(&session, &err);
+        }
+        answer
+    });
+    session.fdb.set_cancel_token(None);
+    // Without the session, fdb ends the transaction itself.
+    if app.own.end_reading(&mut session.fdb).is_ok() {
+        app.put_back(session);
+    }
+    result
+}
+
+async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
+    session.set_limits(&call.app.shared)?;
+    let mut attempt = 0;
+    loop {
+        let begun = {
+            let _unchanged = (attempt >= REPEATS).then(|| call.app.own.keep_rights());
+            begin(call, session)
+        };
+        let begun = match begun {
+            Ok(begun) => begun,
+            Err(Failure::Preparing(err) | Failure::Running(err))
+                if attempt < LAST_REPEAT && is_outdated(&err) =>
+            {
+                attempt += 1;
+                continue;
+            }
+            Err(failure) => return Err(failure),
+        };
+        lock(&call.output).version = Some(begun.version);
+        let (mut stream, mut next, mut after) = (begun.stream, begun.first, begun.second);
+        while let Some(batch) = next {
+            lock(&call.output).batch = Some(batch);
+            if after.is_none() {
+                break;
+            }
+            Pause(false).await;
+            next = after;
+            after = match next_batch(call, &mut stream) {
+                Ok(batch) => batch,
+                Err(err) if is_outdated(&err) => {
+                    call.app.forget(call.number, &begun.statement);
+                    return Err(Failure::Interrupted);
+                }
+                Err(err) => return Err(err.into()),
+            };
+        }
+        return Ok(());
+    }
+}
+
+struct Begun<'a> {
+    version: u64,
+    statement: Arc<PreparedStatement>,
+    stream: SqlBatchStream<'a>,
+    first: Option<ExecBatch>,
+    second: Option<ExecBatch>,
+}
+
+/// The next batch, or `None` after the last one.
+///
+/// A cancelled stream of fdb can end as if it were complete, or with rows computed from a part of
+/// the table. So nothing counts that came after the token was cancelled.
+fn next_batch(call: &Call, stream: &mut SqlBatchStream<'_>) -> fdb::Result<Option<ExecBatch>> {
+    let next = stream.next_batch().transpose()?;
+    if call.token.is_cancelled() {
+        return Err(fdb::Error::Cancelled);
+    }
+    Ok(next)
+}
+
+/// Compute the first batch. Until then, everything can be repeated.
+///
+/// The query always is one batch ahead of the receiver. A result that fits into one batch is thus
+/// complete at once, and a change of rights cannot come in between. Of the others, no batch is
+/// handed out if the rights have changed since it was computed.
+fn begin<'a>(call: &Call, session: &'a mut UserSession) -> Result<Begun<'a>, Failure> {
+    let own = &call.app.own;
+    own.end_reading(&mut session.fdb)?;
+    let statement = (call.app.prepared(session, call.number)).map_err(Failure::Preparing)?;
+    let version = own.start_reading(&mut session.fdb)?;
+    let begun = (session.fdb)
+        .execute_prepared_stream(&statement, &call.params)
+        .and_then(|mut stream| {
+            let first = next_batch(call, &mut stream)?;
+            let second = match first {
+                Some(_) => next_batch(call, &mut stream)?,
+                None => None,
+            };
+            Ok((stream, first, second))
+        });
+    if begun.as_ref().is_err_and(is_outdated) {
+        call.app.forget(call.number, &statement);
+    }
+    let (stream, first, second) = begun?;
+    Ok(Begun {
+        version,
+        statement,
+        stream,
+        first,
+        second,
+    })
+}
+
+/// Whether other queries have used up the memory, so that this one can work later. What it had
+/// itself is free again.
+fn is_shortage(call: &Call, err: &fdb::Error) -> bool {
+    let (own, limit) = (&call.app.own, call.app.shared.query_memory());
+    // The error does not say reliably which limit was reached.
+    matches!(err, fdb::Error::MemoryLimitExceeded { .. })
+        && own.query_memory().saturating_add(limit) > own.max_query_memory()
+}
+
+/// The answer to a query that a change of rights has interrupted: `Busy` if the app can simply
+/// ask again, and `Revoked` if it has lost a right that the query needs.
+fn ask_again(call: &Call, session: &mut UserSession) -> Answer {
+    let app = &call.app;
+    let _unchanged = app.own.keep_rights();
+    let prepared = (app.own.end_reading(&mut session.fdb))
+        .and_then(|()| (session.fdb).prepare(&app.query(call.number).unwrap().sql));
+    match prepared {
+        Ok(_) => Answer::Busy,
+        Err(err) => {
+            app.write_log(session, &err);
+            answer_to_preparing_again(&err)
+        }
+    }
+}
+
+/// The rows of a query, as a stream of batches. Dropping it ends the query.
+pub struct QueryRows {
+    reader: Arc<Reader>,
+    id: u64,
+    version: Option<u64>,
+    over: bool,
+}
+
+impl QueryRows {
+    /// The next batch, or `None` after the last one. Waits for it.
+    ///
+    /// If the app has not allowed enough bytes, that takes until the query is ended for being
+    /// open too long.
+    pub fn next_batch(&mut self) -> Option<Result<ExecBatch, Answer>> {
+        if self.over {
+            return None;
+        }
+        let mut all = lock(&self.reader.all);
+        loop {
+            let taken = all.change(self.id, |query| {
+                self.version = query.version;
+                let batch = query.unread.pop_front();
+                if let Some((_, bytes)) = &batch {
+                    query.unread_bytes -= bytes;
+                }
+                let result = if batch.is_none() { query.result } else { None };
+                (batch, result, Arc::clone(&query.changed))
+            });
+            // Only this handle removes it.
+            let (batch, result, changed) = taken?;
+            if let Some((batch, _)) = batch {
+                drop(all);
+                // It may go on now, or another one of the app may begin.
+                self.reader.work.notify_one();
+                return Some(Ok(batch));
+            }
+            if let Some(result) = result {
+                self.over = true;
+                let removed = all.remove(self.id);
+                drop(all);
+                drop(removed);
+                return result.err().map(Err);
+            }
+            all = changed.wait(all).unwrap_or_else(|err| err.into_inner());
+        }
+    }
+
+    /// Allow so many bytes more. The query pauses when all are used up. The last batch can exceed
+    /// them, and the excess is taken from what is allowed next.
+    pub fn allow(&self, bytes: u64) {
+        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+        lock(&self.reader.all).change(self.id, |query| {
+            query.allowed = query.allowed.saturating_add(bytes);
+        });
+        self.reader.work.notify_one();
+    }
+
+    /// The commit whose rows the query shows, and no later one. Known as soon as
+    /// [`Self::next_batch`] has returned a batch or the end.
+    pub fn version(&self) -> Option<u64> {
+        self.version
+    }
+}
+
+impl Drop for QueryRows {
+    fn drop(&mut self) {
+        if self.over {
+            return;
+        }
+        let mut all = lock(&self.reader.all);
+        let running = all.change(self.id, |query| {
+            query.abandoned = true;
+            query.cancelled = true;
+            query.call.unwanted.store(true, Ordering::Relaxed);
+            query.call.token.cancel();
+            !matches!(query.state, State::Waiting | State::Over)
+        });
+        let removed = (running == Some(false)).then(|| all.remove(self.id));
+        drop(all);
+        drop(removed);
+        self.reader.work.notify_one();
+    }
+}
+
+#[cfg(test)]
+impl Reader {
+    /// How many queries of an app are open, and how many wait.
+    pub(crate) fn states(&self, app: AppId) -> (usize, usize) {
+        let all = lock(&self.all);
+        let calls = all.apps.get(&app);
+        calls.map_or((0, 0), |calls| (calls.open, calls.waiting.len()))
+    }
+
+    pub(crate) fn running(&self, app: AppId) -> usize {
+        let all = lock(&self.all);
+        all.apps.get(&app).map_or(0, |calls| calls.running)
+    }
+
+    pub(crate) fn paused(&self, app: AppId) -> usize {
+        let all = lock(&self.all);
+        let paused = (all.queries.values())
+            .filter(|query| query.call.app.id == app && query.state == State::Paused);
+        paused.count()
+    }
+
+    pub(crate) fn unread_bytes(&self) -> usize {
+        lock(&self.all)
+            .queries
+            .values()
+            .map(|query| query.unread_bytes)
+            .sum()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        let all = lock(&self.all);
+        all.queries.is_empty() && all.apps.is_empty() && all.running == 0
+    }
+}

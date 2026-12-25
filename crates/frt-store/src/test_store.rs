@@ -10,6 +10,8 @@ use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{Defaults, row_from_fdb};
 use frt_sync::value::{Row, Value};
 
+use crate::answer::Answer;
+use crate::app::{App, Query};
 use crate::grant::{Grant, Limits, TableGrant};
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
@@ -65,13 +67,20 @@ fn table(name: &str, columns: Vec<Column>) -> Table {
 /// `tasks (space, id, title NOT NULL, done DEFAULT FALSE, due, archived DEFAULT FALSE,
 /// price DEFAULT 5)` and `lists (space, id, name NOT NULL, secret)`.
 pub(crate) fn schema() -> StoreSchema {
+    schema_with_titles(100)
+}
+
+pub(crate) fn schema_with_titles(max_bytes: u32) -> StoreSchema {
     let text = ColumnType::Text { max_bytes: 100 };
     let tasks = table(
         "tasks",
         vec![
             column("space", ColumnType::UInt64, false),
             column("id", ColumnType::UInt64, false),
-            column("title", text, false),
+            Column {
+                indexable: max_bytes <= 100,
+                ..column("title", ColumnType::Text { max_bytes }, false)
+            },
             column("done", ColumnType::Bool, false),
             column("due", ColumnType::Timestamp, true),
             column("archived", ColumnType::Bool, false),
@@ -129,10 +138,14 @@ impl Logged {
 }
 
 pub(crate) fn open_logged(path: &Path, logged: &Logged) -> Store {
+    open_with(path, logged, Settings::default())
+}
+
+pub(crate) fn open_with(path: &Path, logged: &Logged, settings: Settings) -> Store {
     let to = Arc::clone(&logged.0);
     let settings = Settings {
         log: Arc::new(move |app, text| to.lock().unwrap().push(format!("{app}: {text}"))),
-        ..Settings::default()
+        ..settings
     };
     Store::open_unsynced(path, schema(), settings).unwrap()
 }
@@ -185,4 +198,16 @@ pub(crate) fn rows(batches: &[ExecBatch]) -> Vec<Row> {
     rows.into_iter()
         .map(|row| row_from_fdb(row).unwrap())
         .collect()
+}
+
+/// Queries without parameters.
+pub(crate) fn queries(sql: &[&str]) -> Vec<Query> {
+    sql.iter().map(|sql| Query::new(sql, &[])).collect()
+}
+
+/// All rows of a query, without a limit for its bytes.
+pub(crate) fn ask(app: &App, number: usize, params: &[Value]) -> Result<Vec<Row>, Answer> {
+    let mut found = app.query(number, params, u64::MAX)?;
+    let batches: Result<Vec<_>, _> = std::iter::from_fn(|| found.next_batch()).collect();
+    Ok(rows(&batches?))
 }
