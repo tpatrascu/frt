@@ -6,15 +6,16 @@ use std::time::{Duration, Instant};
 
 use frt_sync::change::Op;
 use frt_sync::errors::Error as SyncError;
-use frt_sync::schema::{ColumnNo, Schema, UniqueIndex};
+use frt_sync::schema::{ColumnNo, ColumnType, Schema, UniqueIndex};
 use frt_sync::tx::DeviceId;
 use frt_sync::tx_fdb::Point;
 use frt_sync::value::{Key, Row, Value};
 
 use crate::answer::Answer;
-use crate::app::App;
+use crate::app::{App, Query};
 use crate::batch::{
-    BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, RowStep, Submitted,
+    BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Previewed, Reject, RowStep,
+    Submitted,
 };
 use crate::grant::{AppId, Grant, TableGrant};
 use crate::limits::Rate;
@@ -556,8 +557,7 @@ fn batches_that_say_something_impossible_are_rejected() {
 }
 
 /// `tasks`, where `columns` must be unique together.
-fn open_unique(columns: &[u16], grant: &Grant) -> Test {
-    let dir = TempDir::new();
+fn with_unique(columns: &[u16]) -> StoreSchema {
     let tables = schema()
         .tables()
         .tables()
@@ -569,8 +569,12 @@ fn open_unique(columns: &[u16], grant: &Grant) -> Test {
         columns: columns.iter().copied().map(ColumnNo).collect(),
     };
     let tables = Schema::new(tables, vec![index]).unwrap();
-    let unique = StoreSchema::new(tables, schema().defaults().clone()).unwrap();
-    let store = Store::open_unsynced(dir.path(), unique, ME, patient()).unwrap();
+    StoreSchema::new(tables, schema().defaults().clone()).unwrap()
+}
+
+fn open_unique(columns: &[u16], grant: &Grant) -> Test {
+    let dir = TempDir::new();
+    let store = Store::open_unsynced(dir.path(), with_unique(columns), ME, patient()).unwrap();
     prepare(&store);
     let app = store.install(APP, grant, &queries(&[VISIBLE])).unwrap();
     Test {
@@ -633,6 +637,36 @@ fn a_unique_value_with_hidden_columns_is_checked_after_the_rights() {
     assert_eq!(test.conflict(vec![to_same]).kind, taken);
     let forbidden = vec![update(1, &title("Secret")), update(4, &title("Secret"))];
     assert_eq!(test.reject(forbidden), Reject::Denied);
+}
+
+/// fdb computes `$1 + 3` once it finds a row in the index, before it checks the rights. So an app
+/// could find a hidden title letter by letter, by trying other ranges. An index that it has asked
+/// for itself is enough.
+#[test]
+#[ignore = "fails until fdb computes nothing for rows that the rights hide"]
+fn a_failing_calculation_does_not_tell_what_hidden_rows_contain() {
+    let mut grant = editor();
+    grant.tables[0].condition = Some("price > 10".into());
+    let range = "space = 7 AND title >= 's' AND title < 't'";
+    for (wrong, params) in [
+        ("1 / (CAST(id AS BIGINT) - 50) = 5", vec![]),
+        ("id = $1 + 3", vec![Value::UInt64(u64::MAX)]),
+    ] {
+        let sql = format!("SELECT id FROM tasks WHERE {range} AND {wrong}");
+        let types = &[ColumnType::UInt64][..params.len()];
+        let answers = ["other", "secret"].map(|hidden| {
+            let dir = TempDir::new();
+            let unique = with_unique(&[0, 2]);
+            let store = Store::open_unsynced(dir.path(), unique, ME, patient()).unwrap();
+            store.own().run(&format!(
+                "INSERT INTO tasks (space, id, title, price)
+                 VALUES (7, 1, 'visible', 50), (7, 50, '{hidden}', 5)"
+            ));
+            let app = store.install(APP, &grant, &[Query::new(&sql, types)]);
+            ask(&app.unwrap(), 0, &params)
+        });
+        assert_eq!(answers[0], answers[1], "{sql}");
+    }
 }
 
 #[test]
@@ -789,6 +823,38 @@ fn everybody_who_writes_takes_turns() {
     assert!(version(second) < version(first));
 }
 
+/// Otherwise an app could hold up another one with a preview, and at once again with a batch.
+#[test]
+fn a_preview_counts_as_a_turn() {
+    let mut test = Test::new(&all());
+    let other = test.store.install(OTHER, &all(), &[]).unwrap();
+    test.commit(vec![done(1)]);
+    let submit = |app: &App, number| app.submit(SESSION, number, batch(vec![done(1)])).unwrap();
+    let version = |pending: crate::batch::Pending| match pending.wait() {
+        Ok(Submitted::Committed { version }) => version,
+        other => panic!("{other:?}"),
+    };
+    version(submit(&other, 1));
+
+    let barriers = Arc::new([Barrier::new(2), Barrier::new(2)]);
+    let first = AtomicUsize::new(0);
+    let waits = Arc::clone(&barriers);
+    hook(&test.store, move |_| {
+        if first.fetch_add(1, Ordering::Relaxed) == 0 {
+            for barrier in waits.iter() {
+                barrier.wait();
+            }
+        }
+        Ok(())
+    });
+    let preview = test.app.preview(batch(vec![done(1)])).unwrap();
+    barriers[0].wait();
+    let (mine, theirs) = (submit(&test.app, 2), submit(&other, 2));
+    barriers[1].wait();
+    assert!(matches!(preview.wait(), Ok(Previewed::Changes(_))));
+    assert!(version(theirs) < version(mine));
+}
+
 #[test]
 fn an_app_can_have_only_some_batches_waiting() {
     let test = Test::new(&editor());
@@ -941,6 +1007,28 @@ fn an_app_can_use_only_its_bytes() {
     test.commit(vec![delete(100), delete(101)]);
     assert!(used(&test.store) < full);
     test.commit(vec![new(300)]);
+}
+
+/// Otherwise an app could delete a row, and then add bytes until the store is full for it.
+#[test]
+fn used_bytes_do_not_tell_how_long_a_hidden_value_was() {
+    let mut grant = editor();
+    grant.tables[0].read = names(&["space", "id", "done"]);
+    grant.tables[0].insert = Vec::new();
+    grant.tables[0].update = names(&["done"]);
+    let used_after = |length: usize| {
+        let mut test = Test::new(&grant);
+        test.store.own().run(&format!(
+            "UPDATE tasks SET title = '{}' WHERE space = 7 AND id = 1",
+            "x".repeat(length)
+        ));
+        for number in 0..20 {
+            test.commit(vec![update(1, &[("done", Value::Bool(number % 2 == 0))])]);
+        }
+        test.commit(vec![delete(1)]);
+        used(&test.store)
+    };
+    assert_eq!(used_after(1), used_after(100));
 }
 
 #[test]

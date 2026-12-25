@@ -2,9 +2,9 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to E are done
+- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to F are done. Of F, two tests wait for fdb, and one of them shows that **an app can find out hidden values**
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
-- **Waiting on you:** three changes in fdb (also section 4). Phase F needs the last one, and phase G all of them
+- **Waiting on you:** four changes in fdb (also section 4). Phase G needs all of them, and phase F the last two
 
 ## 1. Goal
 
@@ -121,7 +121,15 @@ D1 to D4 were accepted on 2026-12-25.
 
 **Also needed in fdb: a large sort must notice that it is cancelled.** `ORDER BY` uses the sort of the standard library, which cannot be stopped. fdb already has one that can (`stop::sort`). Until then, a query can exceed its time by up to 0.33 s. It only holds its own thread meanwhile. In phase D this would hold up the writer, so the queries for SQL statements get less memory there.
 
-**And, found in phase E: fdb must drop versions of a row that no transaction can see.** While a query is open, fdb keeps every version of a row since the query began, also those in between, and all of them must fit on one page. Each batch changes the row of its space. After 191 batches during one query, the next one failed as a problem of this device (`cannot split single row 1 MVCC version chain`), and with three apps after as many of all together. Writing works again once the query has ended. A query can be open for 30 s, so an app that reads slowly can stop everybody else from writing. The test `writing_goes_on_during_a_long_query` waits for this.
+**And, found in phase E: fdb must drop versions of a row that no transaction can see.** While a query is open, fdb keeps every version of a row since the query began, also those in between, and all of them must fit on one page. Each batch changes the row of its space. After 191 batches during one query, the next one failed as a problem of this device (`cannot split single row 1 MVCC version chain`), and with three apps after as many of all together. Writing works again once the query has ended. A query can be open for 30 s, so an app that reads slowly can stop everybody else from writing. The tests `writing_goes_on_during_a_long_query` and, from phase F, `a_hostile_app_does_not_stop_another_one_in_its_space` wait for this.
+
+**And, found in phase F: a calculation without columns must not fail because of a hidden row.** fdb calculates something like `$1 + 3` as soon as it finds a row, before it checks whether the app may see this row. If the calculation fails, the app learns that there is a row. With an index, it can ask about any range:
+
+```sql
+SELECT id FROM tasks WHERE title >= 's' AND title < 't' AND id = $1 + 3   -- $1 = 18446744073709551615
+```
+
+This fails if any title begins with "s", even if the app may not see that row, and otherwise returns nothing. By trying other ranges, **an app can read hidden values letter by letter,** in every column that it may read in other rows. It can ask for the index itself. Calculations with columns of the row, such as `1 / (id - 50)`, do not have this problem, and [fdb promises the same for all others](../../fdb/docs/SQL_INTERNALS.md#boundaries). The test `a_failing_calculation_does_not_tell_what_hidden_rows_contain` waits for this.
 
 ## 5. A — Opening, apps and rights
 
@@ -183,7 +191,7 @@ D1 to D4 were accepted on 2026-12-25.
    | Unknown whether it was written | None. Open the database again, look for the number in `frt_answers`, then answer |
 
 8. **Repeating.** An app has a random session number and counts its batches. `frt_answers` gets a row in the same transaction as the change, and keeps the last 64 of a session, for the last 32 sessions of an app. The version of a commit is not known before it, so a repeated batch gets the current version. That is never too early for the app. Refused batches are not saved, because nothing was written.
-9. **Used bytes:** the rows added, less those removed, plus the encoded change. Apps are refused when nine tenths of the space that fdb leaves for writing are used, so that changes from other devices still fit. A batch that only deletes is always allowed. fdb looks at the files to find the size, so the store asks only after every 16 MB written.
+9. **Used bytes:** the rows added, less those removed, plus the encoded change. Of the rows, only the columns that the app sees count. Otherwise it could delete a row and then find out how long a hidden value was, by trying how much still fits. Apps are refused when nine tenths of the space that fdb leaves for writing are used, so that changes from other devices still fit. A batch that only deletes is always allowed. fdb looks at the files to find the size, so the store asks only after every 16 MB written.
 
 **Exit check.** The rows, outbox and hashes after random batches equal those of the [reference](sync_two_stores_plan.md#4-a--changes-and-the-rules-in-memory) for the same changes. A crash at every write and commit, followed by sending the batch again, applies it exactly once. Every row of the table above has a test. All tests of `frt-sync` and all runs of `frt-sim` still pass.
 
@@ -215,7 +223,7 @@ D1 to D4 were accepted on 2026-12-25.
 4. **Refuse at installation,** with a reason for the developer: `MERGE`, `TRUNCATE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, `RETURNING`, changing a key column, views as targets, and more than one statement. Each of them can be added later. Conditions on other rows, such as a subquery, get a warning, because no other device checks them.
 5. Stop after 10,000 rows, 32 MB or 0.5 s, and answer `Rejected(TooLarge)` or `Timeout`. Nothing has been written then.
 6. A later step must see the earlier ones. Only for a batch with an SQL step after another step, apply the earlier ones to a transaction in the session of the app, run the query there, and always roll back.
-7. `Preview` does steps 1 to 7 of the path and returns the changed rows with their visible columns. It runs on the writer thread, but after all waiting changes.
+7. `Preview` does steps 1 to 7 of the path and returns the changed rows with their visible columns. It runs on the writer thread, but after all waiting changes. It uses up the turn of its app, so a batch right behind it comes after those of the others.
 
 **Exit check.** For 100,000 random statements in memory-backed directories, **fdb itself is the reference:** in a copy, run the original statement as the app. The rows must be equal, or both must fail. Include `NULL`, `-0.0`, overflow, conversions, division by zero and conditions of rights. For 10,000 of them, a second device whose rows differ applies the change, and `expect` refuses it exactly if a column that the statement used has another value. `Preview` leaves the files as they are, and shows what the same batch then does.
 
@@ -274,10 +282,12 @@ The same as in the [sync plan](sync_two_stores_plan.md#11-checks-for-every-phase
 ```sh
 cargo run --locked --release -p frt-sim -- --test apps --runs 500
 cargo run --locked --release -p frt-sim -- --test statements --runs 100   # from D
+cargo run --locked --release -p frt-sim -- --test twins --runs 300        # from F
 ```
 
 - **Independent runs go side by side,** but at most as many as the computer has cores to spare, and never during a measurement.
 - Runs that do not measure the disk use a directory in memory.
+- The test `hostile` measures how long an app waits. If it fails on a busy computer, repeat it on a quiet one.
 - Copies with planted mistakes get their own build directory.
 - Each phase leaves everything passing and is one commit.
 

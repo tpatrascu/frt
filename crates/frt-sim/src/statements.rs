@@ -392,6 +392,8 @@ impl Generator<'_> {
                     ..Self::plain(self.rng.pick(&signed).to_string())
                 },
                 4..6 => self.param(Kind::Whole),
+                // Not a sum that another device could compute from its own value.
+                6 => self.this_column(no),
                 _ => self.expr(Kind::Whole, 1),
             };
             return match self.rng.below(10) {
@@ -468,13 +470,13 @@ fn value_of(rng: &mut Rng, ty: ColumnType) -> Value {
 }
 
 #[derive(Debug, Clone)]
-struct Statement {
-    sql: String,
+pub struct Statement {
+    pub sql: String,
     /// It ends with this condition, if it has one.
     condition: Option<String>,
-    params: Vec<(ColumnType, Value)>,
+    pub params: Vec<(ColumnType, Value)>,
     op: Op,
-    table: TableNo,
+    pub table: TableNo,
     /// If one of these columns has another value, the statement can do something else. Without the
     /// key.
     used: BTreeSet<ColumnNo>,
@@ -483,7 +485,7 @@ struct Statement {
     sums: BTreeMap<ColumnNo, bool>,
 }
 
-fn random_statement(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Statement {
+pub fn random_statement(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Statement {
     let any = RIGHTS[0];
     // Mostly what the app may do, and sometimes anything.
     let rights = if rng.percent(3) { &any } else { rights };
@@ -666,6 +668,67 @@ fn random_statement(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Statemen
         used,
         sums,
     }
+}
+
+/// A query with random expressions about what an app reads. Its rows can come in any order.
+///
+/// It has no sums, because whether one of them is too large can depend on the order.
+pub fn random_query(
+    rng: &mut Rng,
+    schema: &Schema,
+    rights: &Rights,
+) -> (String, Vec<(ColumnType, Value)>, TableNo) {
+    let allowed = *rng.pick(rights.tables);
+    let table = schema.table(allowed.table).unwrap();
+    let all = (0..).map(ColumnNo).zip(&table.columns);
+    let read = all.filter(|(_, column)| allowed.read.contains(&column.name.as_str()));
+    let mut make = Generator {
+        rng,
+        table,
+        read: read.map(|(no, _)| no).collect(),
+        params: Vec::new(),
+        alias: Some("x"),
+    };
+    let kinds = [(); 2].map(|()| *make.rng.pick(&KINDS));
+    let [a, b] = kinds.map(|kind| make.expr(kind, 2).sql);
+    let name = &table.name;
+    let filter = |make: &mut Generator| {
+        let condition = make.condition(false);
+        condition.map_or(String::new(), |expr| format!(" WHERE {}", expr.sql))
+    };
+    let key: Vec<_> = (table.key.iter())
+        .map(|no| format!("x.\"{}\"", table.columns[usize::from(no.0)].name))
+        .collect();
+    let key = key.join(", ");
+    let sql = match make.rng.below(6) {
+        0 => {
+            let filter = filter(&mut make);
+            format!("SELECT {key}, {a}, {b} FROM {name} AS x{filter}")
+        }
+        1 => {
+            let filter = filter(&mut make);
+            format!("SELECT {a}, count(*), count({b}) FROM {name} AS x{filter} GROUP BY {a}")
+        }
+        2 => {
+            let filter = filter(&mut make);
+            format!("SELECT count(*), min({a}), max({b}) FROM {name} AS x{filter}")
+        }
+        3 => {
+            let (filter, limit) = (filter(&mut make), 1 + make.rng.below(3));
+            format!("SELECT {key}, {a}, {b} FROM {name} AS x{filter} ORDER BY {key} LIMIT {limit}")
+        }
+        4 => {
+            let (filter, on) = (filter(&mut make), make.expr(Kind::Bool, 1).sql);
+            format!(
+                "SELECT {key}, {a}, y.space, {b} FROM {name} AS x LEFT JOIN {name} AS y ON x.space = y.space AND {on}{filter}"
+            )
+        }
+        _ => {
+            let filter = filter(&mut make);
+            format!("SELECT DISTINCT {a}, {b} FROM {name} AS x{filter}")
+        }
+    };
+    (sql, make.params, allowed.table)
 }
 
 impl Generator<'_> {

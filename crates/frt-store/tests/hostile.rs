@@ -1,0 +1,602 @@
+//! One app tries to exceed each limit, first alone and then all of them at once. Another one writes
+//! ten times per second meanwhile, and must not notice much.
+//!
+//! A program of its own, because it measures time. Run it on a computer with little else to do.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use frt_store::answer::Answer;
+use frt_store::app::{App, Package, Query};
+use frt_store::batch::{BatchStep, ChangeBatch, Pending, Previewed, RowStep, Submitted};
+use frt_store::errors::Error;
+use frt_store::grant::{AppId, Grant, Limits, TableGrant};
+use frt_store::index::Index;
+use frt_store::own::{Identity, Person, Role};
+use frt_store::schema::StoreSchema;
+use frt_store::store::{Settings, Store};
+use frt_sync::change::Op;
+use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
+use frt_sync::tx::DeviceId;
+use frt_sync::tx_fdb::Defaults;
+use frt_sync::value::Value;
+
+const ME: Identity = Identity {
+    device: DeviceId(1),
+    person: Person(1),
+};
+const HOSTILE: AppId = AppId(1);
+const MODEST: AppId = AppId(2);
+/// The hostile app also writes here, unless both share the space 7.
+const ITS_SPACE: u64 = 8;
+/// So many rows exist from the beginning.
+const ROWS: u64 = 20_000;
+/// What can come on top of the time of one batch: saving it, a short turn of housekeeping, and waiting
+/// for a processor. On a quiet computer, it is a few milliseconds.
+const COMMIT: Duration = Duration::from_millis(300);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let name = format!("frt_hostile_{}_{name}", std::process::id());
+        let dir = Self(std::env::temp_dir().join(name));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        dir
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+const COLUMNS: [&str; 4] = ["space", "id", "title", "n"];
+
+fn schema() -> StoreSchema {
+    let column = |name: &str, ty| Column {
+        name: name.into(),
+        ty,
+        nullable: false,
+        indexable: true,
+    };
+    let title = ColumnType::Text { max_bytes: 200 };
+    let types = [ColumnType::UInt64, ColumnType::UInt64, title];
+    let types = types.into_iter().chain([ColumnType::Int64]);
+    let table = Table {
+        name: "tasks".into(),
+        columns: COLUMNS
+            .iter()
+            .zip(types)
+            .map(|(name, ty)| column(name, ty))
+            .collect(),
+        key: vec![ColumnNo(0), ColumnNo(1)],
+    };
+    StoreSchema::new(Schema::new(vec![table], vec![]).unwrap(), Defaults::new()).unwrap()
+}
+
+fn grant() -> Grant {
+    let names = COLUMNS.map(String::from).to_vec();
+    Grant {
+        spaces: None,
+        tables: vec![TableGrant {
+            table: "tasks".into(),
+            read: names.clone(),
+            update: names[2..].to_vec(),
+            insert: names,
+            delete: true,
+            condition: None,
+        }],
+        limits: Limits::default(),
+    }
+}
+
+fn step(op: Op, space: u64, id: u64, title: Option<&str>) -> BatchStep {
+    let title = title.map(|title| ("title".to_string(), Value::Text(title.into())));
+    let mut set: Vec<_> = title.into_iter().collect();
+    if op != Op::Delete {
+        set.push(("n".into(), Value::Int64(1)));
+    }
+    BatchStep::Row(RowStep {
+        table: "tasks".into(),
+        op,
+        key: vec![Value::UInt64(space), Value::UInt64(id)],
+        set,
+        add: vec![],
+        expect: vec![],
+    })
+}
+
+const ATTACKS: [&str; 12] = [
+    "endless query",
+    "query with much memory",
+    "large sorts",
+    "queries that nobody reads",
+    "batch with too many rows",
+    "batches with many rows",
+    "endless statement",
+    "endless preview",
+    "statement with much memory",
+    "batches without waiting",
+    "too many bytes",
+    "too many indexes, and others each time",
+];
+
+/// Every query and statement of the hostile app.
+fn queries() -> Vec<Query> {
+    let text = "x".repeat(10_000);
+    [
+        "SELECT count(*) FROM tasks a, tasks b, tasks c WHERE a.id + b.id < c.id".into(),
+        format!(
+            "SELECT length(string_agg('{text}', '')) FROM generate_series(1, 1000000) AS s (n)"
+        ),
+        "SELECT a.title, m FROM tasks a, generate_series(1, 40) AS s (m) ORDER BY a.title, m"
+            .into(),
+        "SELECT * FROM generate_series(1, 1000000000000)".into(),
+    ]
+    .map(|sql: String| Query::new(&sql, &[]))
+    .to_vec()
+}
+
+fn statements(space: u64) -> Vec<Query> {
+    let text = "x".repeat(10_000);
+    [
+        format!(
+            "DELETE FROM tasks WHERE space = {space} AND n = \
+             (SELECT count(*) FROM generate_series(1, 100000000000) AS s (n))"
+        ),
+        format!(
+            "UPDATE tasks SET n = (SELECT length(string_agg('{text}', '')) \
+             FROM generate_series(1, 100000) AS s (n)) WHERE space = {space} AND id = 1"
+        ),
+    ]
+    .map(|sql| Query::new(&sql, &[]))
+    .to_vec()
+}
+
+/// How often the hostile app got each answer.
+type Answers = Mutex<BTreeMap<(&'static str, String), u64>>;
+
+struct Hostile<'a> {
+    store: &'a Store,
+    app: &'a App,
+    space: u64,
+    /// Sessions and rows are new in each round.
+    round: u64,
+    /// All that run at the same time.
+    attacks: &'a [&'static str],
+    stop: &'a AtomicBool,
+    answers: &'a Answers,
+}
+
+impl Hostile<'_> {
+    fn goes_on(&self) -> bool {
+        !self.stop.load(Ordering::Relaxed)
+    }
+
+    fn got(&self, attack: &'static str, answer: impl Into<String>) {
+        let mut answers = self.answers.lock().unwrap();
+        *answers.entry((attack, answer.into())).or_default() += 1;
+    }
+
+    fn query(&self, attack: &'static str, number: usize) {
+        let answer = match self.app.query(number, &[], u64::MAX) {
+            Err(answer) => Err(answer),
+            Ok(mut rows) => loop {
+                match rows.next_batch() {
+                    None => break Ok(()),
+                    Some(Err(answer)) => break Err(answer),
+                    Some(Ok(_)) if !self.goes_on() => return,
+                    Some(Ok(_)) => {}
+                }
+            },
+        };
+        self.got(attack, format!("{answer:?}"));
+        if answer == Err(Answer::Busy) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn submit(
+        &self,
+        session: u64,
+        number: &mut u64,
+        steps: Vec<BatchStep>,
+    ) -> Result<Pending, Answer> {
+        *number += 1;
+        self.app.submit(session, *number, ChangeBatch { steps })
+    }
+
+    fn batch(&self, attack: &'static str, session: u64, number: &mut u64, steps: Vec<BatchStep>) {
+        let pending = self.submit(session, number, steps);
+        self.wait(attack, pending);
+    }
+
+    fn wait(&self, attack: &'static str, pending: Result<Pending, Answer>) {
+        match pending.and_then(Pending::wait) {
+            Ok(Submitted::Committed { .. }) => self.got(attack, "Committed"),
+            Err(Answer::Busy) => {
+                self.got(attack, "Busy");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => self.got(attack, format!("{other:?}")),
+        }
+    }
+
+    /// Queries that nobody reads take all places of the app, and its other queries wait behind them.
+    /// So each of those gets a turn first.
+    fn wait_for_other_queries(&self) {
+        let others = ["endless query", "query with much memory", "large sorts"];
+        let is_missing = |attack: &&str| {
+            let answers = self.answers.lock().unwrap();
+            self.attacks.contains(attack) && !answers.keys().any(|(other, _)| other == attack)
+        };
+        while self.goes_on() && others.iter().any(is_missing) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Do this until the end.
+    fn attack(&self, attack: &'static str) {
+        let position = ATTACKS.iter().position(|other| *other == attack).unwrap();
+        // Each attack has rows of its own.
+        let session = 100 * (self.round + 1) + position as u64;
+        let from = 1_000_000 * session;
+        let mut number = 0;
+        let mut turn = 0;
+        while self.goes_on() {
+            turn += 1;
+            match attack {
+                "endless query" => self.query(attack, 0),
+                "query with much memory" => self.query(attack, 1),
+                "large sorts" => self.query(attack, 2),
+                "queries that nobody reads" => {
+                    if turn == 1 {
+                        self.wait_for_other_queries();
+                    }
+                    let mut open = Vec::new();
+                    loop {
+                        match self.app.query(3, &[], u64::MAX) {
+                            Ok(rows) => open.push(rows),
+                            Err(answer) => {
+                                self.got(attack, format!("{answer:?}"));
+                                break;
+                            }
+                        }
+                    }
+                    // Until the store ends them.
+                    for mut rows in open {
+                        while let Some(Ok(_)) = rows.next_batch() {
+                            if !self.goes_on() {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+                "batch with too many rows" => {
+                    let delete = |id| step(Op::Delete, self.space, from + id, None);
+                    self.batch(
+                        attack,
+                        session,
+                        &mut number,
+                        (0..10_001).map(delete).collect(),
+                    );
+                }
+                "batches with many rows" => {
+                    let title = "x".repeat(100);
+                    let (op, title) = match turn % 3 {
+                        1 => (Op::Insert, Some(title.as_str())),
+                        2 => (Op::Update, Some("y")),
+                        _ => (Op::Delete, None),
+                    };
+                    let steps = (0..2_000).map(|id| step(op, self.space, from + id, title));
+                    self.batch(attack, session, &mut number, steps.collect());
+                    let steps = (0..10_000).map(|id| step(Op::Update, self.space, id + 1, None));
+                    self.batch(attack, session, &mut number, steps.collect());
+                }
+                "endless statement" | "statement with much memory" => {
+                    let steps = vec![BatchStep::Sql {
+                        statement: usize::from(attack != "endless statement"),
+                        params: vec![],
+                    }];
+                    self.batch(attack, session, &mut number, steps);
+                }
+                "endless preview" => {
+                    let steps = vec![BatchStep::Sql {
+                        statement: 0,
+                        params: vec![],
+                    }];
+                    let answer = self
+                        .app
+                        .preview(ChangeBatch { steps })
+                        .and_then(Pending::wait);
+                    match answer {
+                        Ok(Previewed::Rejected(reject)) => self.got(attack, format!("{reject:?}")),
+                        other => self.got(attack, format!("{other:?}")),
+                    }
+                }
+                "batches without waiting" => {
+                    let mut waiting = Vec::new();
+                    let busy = loop {
+                        let id = from + number % 1_000;
+                        let op = if number / 1_000 % 2 == 0 {
+                            Op::Insert
+                        } else {
+                            Op::Delete
+                        };
+                        let title = (op == Op::Insert).then_some("x");
+                        let steps = vec![step(op, self.space, id, title)];
+                        match self.submit(session, &mut number, steps) {
+                            Ok(pending) => waiting.push(pending),
+                            Err(answer) => break answer,
+                        }
+                    };
+                    number -= 1;
+                    self.wait(attack, Err(busy));
+                    for pending in waiting {
+                        self.wait(attack, Ok(pending));
+                    }
+                }
+                "too many bytes" => {
+                    let title = "x".repeat(200);
+                    let insert = |id| {
+                        let id = from + number * 1_000 + id;
+                        step(Op::Insert, self.space, id, Some(&title))
+                    };
+                    let steps = (0..1_000).map(insert).collect();
+                    self.batch(attack, session, &mut number, steps);
+                }
+                "too many indexes, and others each time" => {
+                    let orders = [["n", "title"], ["title", "n"], ["id", "n"], ["id", "title"]];
+                    let indexes = orders.map(|columns| Index::new("tasks", &columns));
+                    let open = |indexes: &[Index]| {
+                        let package = Package {
+                            indexes,
+                            ..Package::default()
+                        };
+                        self.store.open_app(HOSTILE, package)
+                    };
+                    match open(&indexes) {
+                        Err(Error::Index { .. }) => self.got(attack, "refused"),
+                        other => panic!("{:?}", other.map(|_| ())),
+                    }
+                    let first = turn % 2;
+                    open(&indexes[first..first + 3]).unwrap();
+                    self.got(attack, "opened");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => panic!("{other}"),
+            }
+        }
+    }
+}
+
+struct Test {
+    store: Store,
+    hostile: App,
+    modest: App,
+    space: u64,
+    /// Of the last batch of the modest app.
+    number: AtomicU64,
+    round: AtomicU64,
+    log: Arc<Mutex<Vec<String>>>,
+    _dir: TempDir,
+}
+
+impl Test {
+    fn new(name: &str, space: u64, query_open_time: Duration) -> Self {
+        let dir = TempDir::new(name);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let to = Arc::clone(&log);
+        let settings = Settings {
+            query_open_time,
+            // So that it is reached.
+            app_bytes: 20 << 20,
+            housekeeping_pause: Duration::from_millis(50),
+            log: Arc::new(move |app, text| {
+                if app == MODEST {
+                    to.lock().unwrap().push(text.to_string());
+                }
+            }),
+            ..Settings::default()
+        };
+        let store = Store::open_unsynced(&dir.0, schema(), ME, settings).unwrap();
+        for space in [7, ITS_SPACE] {
+            store.create_space(space, DeviceId(2)).unwrap();
+            store
+                .set_role(space, ME.person, Some(Role::Writer))
+                .unwrap();
+        }
+        let (queries, statements) = (queries(), statements(space));
+        let package = Package {
+            queries: &queries,
+            statements: &statements,
+            ..Package::default()
+        };
+        let hostile = store.install(HOSTILE, &grant(), package).unwrap();
+        let count = Query::new("SELECT n FROM tasks WHERE space = 7 AND id = 1", &[]);
+        let package = Package {
+            queries: &[count],
+            ..Package::default()
+        };
+        let modest = store.install(MODEST, &grant(), package).unwrap();
+        let test = Self {
+            store,
+            hostile,
+            modest,
+            space,
+            number: AtomicU64::new(0),
+            round: AtomicU64::new(0),
+            log,
+            _dir: dir,
+        };
+        let title = "x".repeat(100);
+        for from in (1..=ROWS).step_by(1_000) {
+            let new = |id| step(Op::Insert, space, id, Some(&title));
+            test.write((from..from + 1_000).map(new).collect());
+        }
+        if space != 7 {
+            test.write(vec![step(Op::Insert, 7, 1, Some("x"))]);
+        }
+        test
+    }
+
+    /// As the modest app. Returns how long it took.
+    fn write(&self, steps: Vec<BatchStep>) -> Duration {
+        let number = self.number.fetch_add(1, Ordering::Relaxed) + 1;
+        let begin = Instant::now();
+        let answer = self.modest.submit(1, number, ChangeBatch { steps });
+        let answer = answer.and_then(Pending::wait);
+        let took = begin.elapsed();
+        assert!(
+            matches!(answer, Ok(Submitted::Committed { .. })),
+            "{answer:?} for batch {number}: {:?}",
+            self.log.lock().unwrap()
+        );
+        took
+    }
+
+    /// Ten batches and queries per second for so long. Returns the longest time of each.
+    fn writes(&self, time: Duration) -> [Duration; 2] {
+        let mut longest = [Duration::ZERO; 2];
+        let begin = Instant::now();
+        for turn in 0.. {
+            let next = begin + Duration::from_millis(100) * turn;
+            if next > begin + time {
+                break;
+            }
+            std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            let took = self.write(vec![step(Op::Update, 7, 1, None)]);
+            longest[0] = longest[0].max(took);
+            let begin = Instant::now();
+            let mut rows = self.modest.query(0, &[], u64::MAX).unwrap();
+            while let Some(batch) = rows.next_batch() {
+                batch.unwrap();
+            }
+            longest[1] = longest[1].max(begin.elapsed());
+        }
+        longest
+    }
+
+    /// The modest app writes during these attacks. Returns what the hostile app got.
+    fn during(&self, attacks: &[&'static str], time: Duration) -> Got {
+        /// Also if the modest app fails, or the others would never end.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let (stop, answers) = (AtomicBool::new(false), Answers::default());
+        let hostile = Hostile {
+            store: &self.store,
+            app: &self.hostile,
+            space: self.space,
+            round: self.round.fetch_add(1, Ordering::Relaxed),
+            attacks,
+            stop: &stop,
+            answers: &answers,
+        };
+        let [write, query] = std::thread::scope(|scope| {
+            let _stop = Stop(&stop);
+            for attack in attacks {
+                let hostile = &hostile;
+                scope.spawn(move || hostile.attack(attack));
+            }
+            self.writes(time)
+        });
+        let got = answers.into_inner().unwrap();
+        println!("{attacks:?}: longest write {write:?}, longest query {query:?}");
+        for ((attack, answer), count) in &got {
+            println!("    {attack}: {count} x {answer}");
+        }
+        let limit = Settings::default().batch_time + COMMIT;
+        assert!(write < limit, "a write took {write:?} during {attacks:?}");
+        got
+    }
+}
+
+type Got = BTreeMap<(&'static str, String), u64>;
+
+/// Without optimization, a large sort takes longer than a query may.
+const SORTED: &str = if cfg!(debug_assertions) {
+    "Err(Timeout)"
+} else {
+    "Ok(())"
+};
+
+/// What the app must get, so that the attack has reached the limit.
+const LIMITS: [(&str, &str); 15] = [
+    ("endless query", "Err(Timeout)"),
+    ("query with much memory", "Err(TooLarge)"),
+    ("large sorts", SORTED),
+    ("queries that nobody reads", "Busy"),
+    ("batch with too many rows", "Ok(Rejected(TooLarge))"),
+    ("batches with many rows", "Committed"),
+    ("endless statement", "Ok(Rejected(Timeout))"),
+    ("endless preview", "Timeout"),
+    ("statement with much memory", "Ok(Rejected(TooLarge))"),
+    ("batches without waiting", "Busy"),
+    ("batches without waiting", "Committed"),
+    ("too many bytes", "Committed"),
+    ("too many bytes", "Ok(Rejected(Full))"),
+    ("too many indexes, and others each time", "refused"),
+    ("too many indexes, and others each time", "opened"),
+];
+
+#[test]
+fn no_limit_can_be_exceeded_alone() {
+    let test = Test::new("alone", ITS_SPACE, Duration::from_secs(5));
+    let quiet = test.during(&[], Duration::from_secs(1));
+    assert!(quiet.is_empty());
+    for attack in ATTACKS {
+        // A query may take 2 s.
+        let time = Duration::from_millis(if attack == "endless query" {
+            2_500
+        } else {
+            1_000
+        });
+        let expected = || LIMITS.iter().filter(|(other, _)| *other == attack);
+        let mut got = Got::new();
+        // One round is enough in an optimized build.
+        for _ in 0..10 {
+            got.extend(test.during(&[attack], time));
+            if expected().all(|(_, answer)| got.contains_key(&(attack, answer.to_string()))) {
+                break;
+            }
+        }
+        for (_, answer) in expected() {
+            assert!(
+                got.contains_key(&(attack, answer.to_string())),
+                "{attack}: {got:?}"
+            );
+        }
+    }
+}
+
+/// Each query ends after 5 s here, and the apps write in different spaces. Otherwise see the next
+/// test.
+#[test]
+fn a_hostile_app_does_not_stop_another_one() {
+    let test = Test::new("together", ITS_SPACE, Duration::from_secs(5));
+    let got = test.during(&ATTACKS, Duration::from_secs(10));
+    for attack in ATTACKS {
+        assert!(
+            got.keys().any(|(other, _)| *other == attack),
+            "{attack}: {got:?}"
+        );
+    }
+}
+
+/// The same with the usual settings and in one space.
+#[test]
+#[ignore = "fails until fdb drops versions of a row that nobody can see"]
+fn a_hostile_app_does_not_stop_another_one_in_its_space() {
+    let test = Test::new("space", 7, Settings::default().query_open_time);
+    test.during(&ATTACKS, Duration::from_secs(40));
+}

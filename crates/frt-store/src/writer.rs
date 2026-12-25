@@ -88,6 +88,10 @@ impl Queues {
         }
         self.turns += 1;
         self.served.insert(source, self.turns);
+        if let Source::Preview(app) = source {
+            // Otherwise the app could hold up the others twice, with a batch right behind it.
+            self.served.insert(Source::App(app), self.turns);
+        }
         job.map(|job| (source, job))
     }
 }
@@ -455,14 +459,18 @@ impl Writer {
         let mut ready = ready.map_err(|err| err.count_from(&origins))?;
 
         let used = ready.tx.used_bytes(call.app.id)?;
-        let (more, less) = sizes(&ready.change, &ready.computed.effect);
+        let effect = &ready.computed.effect;
+        let (more, less) = sizes(&ready.change, effect, |table, row| {
+            row_bytes(&call.rights.visible(table, row))
+        });
         ready.used_bytes = used.saturating_add(more).saturating_sub(less);
         // An app that is full must still be able to make room.
         if !steps.iter().all(|step| step.op == Op::Delete) {
             if ready.used_bytes > self.limits.app_bytes && more > less {
                 return Err(Reject::Full.into());
             }
-            if !self.has_room(more) {
+            let (written, _) = sizes(&ready.change, effect, |_, row| row_bytes(row));
+            if !self.has_room(written) {
                 self.housekeeping.needs_room();
                 return Err(Reject::Full.into());
             }
@@ -535,11 +543,22 @@ fn for_apps(writable: u64) -> u64 {
 }
 
 /// The bytes that a change adds and removes. The change itself stays in the outbox or the log.
-fn sizes(change: &Change, effect: &[RowChange]) -> (u64, u64) {
-    let bytes = |row: &Option<Row>| row.as_ref().map_or(0, row_bytes) as u64;
-    let more = effect.iter().map(|change| bytes(&change.new)).sum::<u64>();
-    let less = effect.iter().map(|change| bytes(&change.old)).sum();
-    (more + change.encoded_len() as u64, less)
+///
+/// For the limit of an app, `bytes` counts only what the app sees of a row. Otherwise it could find
+/// out how long a hidden value was, by deleting the row and trying how much it can add then.
+fn sizes(
+    change: &Change,
+    effect: &[RowChange],
+    bytes: impl Fn(TableNo, &Row) -> usize,
+) -> (u64, u64) {
+    let (mut more, mut less) = (change.encoded_len() as u64, 0);
+    for change in effect {
+        let bytes =
+            |row: &Option<Row>| row.as_ref().map_or(0, |row| bytes(change.table, row)) as u64;
+        more += bytes(&change.new);
+        less += bytes(&change.old);
+    }
+    (more, less)
 }
 
 /// What every step of the work on a batch needs.

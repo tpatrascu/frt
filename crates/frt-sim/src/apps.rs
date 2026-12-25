@@ -1,4 +1,4 @@
-//! Random batches of several apps, compared with a simple version of rights, roles and limits.
+//! Random calls of several apps, compared with a simple version of rights, roles and limits.
 //!
 //! The simple version works on copies of all rows. It decides everything with loops over them, and
 //! shares only the types with `frt-store`.
@@ -16,7 +16,8 @@ use fdb::{Database, DbConfig, SqlSession};
 use frt_store::answer::Answer;
 use frt_store::app::{App, Package, Query};
 use frt_store::batch::{
-    BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, RowStep, Submitted,
+    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, Previewed, Reject,
+    RowStep, Submitted,
 };
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
@@ -40,6 +41,7 @@ use crate::reference::{Reference, Tables};
 use crate::rng::Rng;
 use crate::run::difference;
 use crate::script::random_change;
+use crate::shorten::Seeded;
 use crate::store::TempDir;
 use crate::tables::{LISTS, SAMPLES, TASKS};
 
@@ -242,11 +244,21 @@ impl Rights {
         }
     }
 
-    fn table(&self, no: TableNo) -> Option<&TableRights> {
+    pub fn table(&self, no: TableNo) -> Option<&TableRights> {
         self.tables.iter().find(|rights| rights.table == no)
     }
 
-    fn sees(&self, no: TableNo, row: &Row) -> bool {
+    /// The columns of a row that the app reads.
+    pub fn visible(&self, schema: &Schema, no: TableNo, row: &Row) -> Row {
+        let read = self.table(no).map_or(&[][..], |rights| rights.read);
+        let columns = &schema.table(no).unwrap().columns;
+        (columns.iter().zip(row))
+            .filter(|(column, _)| read.contains(&column.name.as_str()))
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
+    pub fn sees(&self, no: TableNo, row: &Row) -> bool {
         let Some(rights) = self.table(no) else {
             return false;
         };
@@ -267,6 +279,8 @@ struct ModelApp {
     saved: BTreeSet<u64>,
     last: u64,
     indexes: Vec<Index>,
+    /// The tables and columns of its queries, which it could read when it was opened.
+    queries: Vec<TableRights>,
 }
 
 /// Everything that the store must remember.
@@ -472,13 +486,8 @@ impl Model<'_> {
         CurrentRow {
             table: table.name.clone(),
             key: key.clone(),
-            row: row.filter(|row| rights.sees(no, row)).map(|row| {
-                let read = rights.table(no).unwrap().read;
-                (table.columns.iter().zip(row))
-                    .filter(|(column, _)| read.contains(&column.name.as_str()))
-                    .map(|(_, value)| value.clone())
-                    .collect()
-            }),
+            row: (row.filter(|row| rights.sees(no, row)))
+                .map(|row| rights.visible(self.schema, no, row)),
         }
     }
 
@@ -660,7 +669,7 @@ impl Model<'_> {
                 return self.taken(rights, no, None);
             }
         }
-        let (more, less) = sizes(&change, &effect);
+        let (more, less) = self.sizes(rights, &change, &effect);
         let only_deletes = change.steps().iter().all(|step| step.op == Op::Delete);
         if !only_deletes && more > less && app.used + more - less > self.app_bytes {
             return rejected(Reject::Full);
@@ -668,11 +677,65 @@ impl Model<'_> {
         Fate::Saved(change)
     }
 
+    fn previewed(&self, app: usize, batch: &[RowStep]) -> Result<Previewed> {
+        let change = match self.fate(app, batch) {
+            Fate::Saved(change) => change,
+            Fate::Refused(Submitted::Conflict(conflict)) => {
+                return Ok(Previewed::Conflict(conflict));
+            }
+            Fate::Refused(Submitted::Rejected(reject)) => return Ok(Previewed::Rejected(reject)),
+            Fate::Refused(Submitted::Committed { .. }) => return Err("no refusal".into()),
+        };
+        let mut after = self.rows.clone();
+        (after.apply(&change)).map_err(|reason| format!("does not apply: {reason:?}"))?;
+        let rights = &self.apps[app].rights;
+        let effect = difference(self.rows.tables(), after.tables()).into_iter();
+        let changes = effect.map(|change| {
+            let visible =
+                |row: Option<Row>| row.map(|row| rights.visible(self.schema, change.table, &row));
+            ChangedRow {
+                table: self.schema.table(change.table).unwrap().name.clone(),
+                key: change.key,
+                old: visible(change.old),
+                new: visible(change.new),
+            }
+        });
+        Ok(Previewed::Changes(changes.collect()))
+    }
+
+    /// The result of a query of an app, sorted.
+    fn found(&self, app: usize, number: usize) -> std::result::Result<Vec<Row>, Answer> {
+        let app = &self.apps[app];
+        let query = app.queries[number];
+        let now = app
+            .rights
+            .table(query.table)
+            .map_or(&[][..], |now| now.read);
+        if !query.read.iter().all(|name| now.contains(name)) {
+            return Err(Answer::Revoked);
+        }
+        let table = self.schema.table(query.table).unwrap();
+        let columns: Vec<_> = (query.read.iter())
+            .map(|name| column_no(table, name).unwrap())
+            .collect();
+        let rows = self.rows.tables()[&query.table].values();
+        let mut found: Vec<Row> = (rows.filter(|row| app.rights.sees(query.table, row)))
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|no| row[no.0 as usize].clone())
+                    .collect()
+            })
+            .collect();
+        found.sort();
+        Ok(found)
+    }
+
     fn save(&mut self, app: usize, number: u64, change: &Change) -> Result {
         let before = self.rows.tables().clone();
         (self.rows.apply(change)).map_err(|reason| format!("does not apply: {reason:?}"))?;
         let effect = difference(&before, self.rows.tables());
-        let (more, less) = sizes(change, &effect);
+        let (more, less) = self.sizes(&self.apps[app].rights, change, &effect);
         let app = &mut self.apps[app];
         app.used = (app.used + more).saturating_sub(less);
         app.saved.insert(number);
@@ -686,26 +749,30 @@ impl Model<'_> {
             other => Err(format!("another device would say {other:?}")),
         }
     }
-}
 
-fn sizes(change: &Change, effect: &[RowChange]) -> (usize, usize) {
-    let (mut more, mut less) = (change.encode().len(), 0);
-    for row in effect {
-        for (row, size) in [(&row.new, &mut more), (&row.old, &mut less)] {
-            for value in row.iter().flatten() {
-                *size += 8 + match value {
-                    Value::Text(text) => text.len(),
-                    Value::Bytes(bytes) => bytes.len(),
-                    _ => 0,
+    /// What a change adds and removes for the limit of an app, which only counts what it sees.
+    fn sizes(&self, rights: &Rights, change: &Change, effect: &[RowChange]) -> (usize, usize) {
+        let (mut more, mut less) = (change.encode().len(), 0);
+        for row in effect {
+            for (values, size) in [(&row.new, &mut more), (&row.old, &mut less)] {
+                let Some(values) = values else {
+                    continue;
                 };
+                for value in rights.visible(self.schema, row.table, values) {
+                    *size += 8 + match value {
+                        Value::Text(text) => text.len(),
+                        Value::Bytes(bytes) => bytes.len(),
+                        _ => 0,
+                    };
+                }
             }
         }
+        (more, less)
     }
-    (more, less)
 }
 
 /// Up to three indexes that an app may have.
-fn random_indexes(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Vec<Index> {
+pub fn random_indexes(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Vec<Index> {
     let mut indexes = Vec::new();
     for _ in 0..rng.below(4) {
         let rights = rng.pick(rights.tables);
@@ -725,25 +792,40 @@ fn random_indexes(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Vec<Index>
     indexes
 }
 
-fn package(indexes: &[Index]) -> Package<'_> {
+/// Every table that an app reads, with the columns in the order of its grant.
+fn queries_of(schema: &Schema, rights: &Rights) -> Vec<Query> {
+    let query = |rights: &TableRights| {
+        let table = schema.table(rights.table).unwrap();
+        let sql = format!("SELECT {} FROM {}", rights.read.join(", "), table.name);
+        Query::new(&sql, &[])
+    };
+    rights.tables.iter().map(query).collect()
+}
+
+fn package<'a>(indexes: &'a [Index], queries: &'a [Query]) -> Package<'a> {
     Package {
         indexes,
+        queries,
         ..Package::default()
     }
 }
 
 /// A batch that mostly fits to what the app may do.
-fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> Vec<RowStep> {
-    let rights = &model.apps[app].rights;
+pub fn random_batch(
+    rng: &mut Rng,
+    schema: &Schema,
+    rows: &Tables,
+    rights: &Rights,
+) -> Vec<RowStep> {
     // Mostly about rows that the app sees, and sometimes about any.
-    let mut rows = model.rows.tables().clone();
+    let mut rows = rows.clone();
     if rng.percent(60) {
         for (no, rows) in &mut rows {
             rows.retain(|_, row| rights.sees(*no, row));
         }
     }
     let change = loop {
-        let change = random_change(rng, model.schema, &rows);
+        let change = random_change(rng, schema, &rows);
         let known = |step: &Step| rights.table(step.table).is_some();
         if change.steps().iter().all(known) || rng.percent(5) {
             break change;
@@ -752,7 +834,7 @@ fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> Vec<RowStep> {
     let (hidden, forbidden, spaces) = (rng.percent(5), rng.percent(10), rng.percent(10));
     let space = change.steps()[0].key.0[0].clone();
     let steps = change.steps().iter().map(|step| {
-        let table = model.schema.table(step.table).unwrap();
+        let table = schema.table(step.table).unwrap();
         let allowed = rights.table(step.table);
         let name = |no: ColumnNo| table.columns[no.0 as usize].name.clone();
         let read = |name: &String| {
@@ -803,7 +885,7 @@ pub struct Counts {
     happened: BTreeMap<&'static str, u64>,
 }
 
-const NAMES: [&str; 33] = [
+const NAMES: [&str; 37] = [
     "saved",
     "saved without an effect",
     "conflict: missing",
@@ -828,6 +910,10 @@ const NAMES: [&str; 33] = [
     "rejected: full",
     "repeated, saved before",
     "repeated, refused before",
+    "previews with changes",
+    "previews of a refusal",
+    "queries",
+    "queries: revoked",
     "rights changed",
     "role changed",
     "indexes changed",
@@ -946,7 +1032,7 @@ fn open_with(path: &Path, schema: &Schema, settings: Settings) -> Result<Store> 
 }
 
 /// The store cleans its files whenever nobody has written for so long.
-fn open_busy(path: &Path, schema: &Schema, app_bytes: usize, pause: Duration) -> Result<Store> {
+pub fn open_busy(path: &Path, schema: &Schema, app_bytes: usize, pause: Duration) -> Result<Store> {
     let settings = Settings {
         housekeeping_pause: pause,
         max_log_bytes: 200_000,
@@ -1058,8 +1144,33 @@ fn submit(app: &App, number: u64, batch: &[RowStep]) -> std::result::Result<Subm
     app.submit(5, number, ChangeBatch { steps })?.wait()
 }
 
+/// All rows of a query, sorted.
+pub fn ask(app: &App, number: usize, params: &[Value]) -> std::result::Result<Vec<Row>, Answer> {
+    let mut query = app.query(number, params, u64::MAX)?;
+    let mut rows = Vec::new();
+    while let Some(batch) = query.next_batch() {
+        // Only fails if a value has another type than any column can have.
+        batch?
+            .append_rows(&mut rows)
+            .map_err(|_| Answer::Internal)?;
+    }
+    let rows = rows.into_iter().map(row_from_fdb);
+    let mut rows = rows
+        .collect::<frt_sync::errors::Result<Vec<_>>>()
+        .map_err(|_| Answer::Internal)?;
+    rows.sort();
+    Ok(rows)
+}
+
 /// 10 to 40 random steps of up to three apps.
 pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
+    let mut rng = Rng::new(!seed);
+    let count = 10 + rng.below(31);
+    let steps = Seeded::some(&mut rng, count);
+    Seeded::play(steps, |steps| play(schema, seed, steps, counts))
+}
+
+fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Result {
     let mut rng = Rng::new(seed);
     let dir = TempDir::new();
     let app_bytes = *rng.pick(&[1_500, 3_000, 1 << 30, 1 << 30]);
@@ -1098,7 +1209,11 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         let indexes = random_indexes(&mut rng, schema, &rights);
         apps.push(
             store
-                .install(id(number), &rights.grant(schema), package(&indexes))
+                .install(
+                    id(number),
+                    &rights.grant(schema),
+                    package(&indexes, &queries_of(schema, &rights)),
+                )
                 .map_err(text)?,
         );
         model.apps.push(ModelApp {
@@ -1107,12 +1222,14 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
             saved: BTreeSet::new(),
             last: 0,
             indexes,
+            queries: rights.tables.to_vec(),
         });
     }
 
     let mut done = Vec::new();
     let mut version = 0;
-    for _ in 0..10 + rng.below(31) {
+    for step in steps {
+        let mut rng = Rng::new(step.seed);
         counts.steps += 1;
         let app = rng.below(apps.len());
         match rng.below(100) {
@@ -1154,13 +1271,50 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
                 let indexes = random_indexes(&mut rng, schema, &model.apps[app].rights);
                 counts.add("indexes changed");
                 done.push(format!("change the indexes of {app} to {indexes:?}"));
-                apps[app] = (store.open_app(id(app), package(&indexes))).map_err(text)?;
+                let rights = model.apps[app].rights;
+                let queries = queries_of(schema, &rights);
+                let opened = store.open_app(id(app), package(&indexes, &queries));
+                apps[app] = opened.map_err(text)?;
                 model.apps[app].indexes = indexes;
+                model.apps[app].queries = rights.tables.to_vec();
+                continue;
+            }
+            14..24 => {
+                let number = rng.below(model.apps[app].queries.len());
+                done.push(format!("query {number} of {app}"));
+                let (found, expected) = (ask(&apps[app], number, &[]), model.found(app, number));
+                counts.add(if expected.is_ok() {
+                    "queries"
+                } else {
+                    "queries: revoked"
+                });
+                expect("result of a query", &found, &expected)
+                    .map_err(|err| format!("{}\nin the last of them: {err}", done.join("\n")))?;
                 continue;
             }
             _ => {}
         }
-        let batch = random_batch(&mut rng, &model, app);
+        let rights = model.apps[app].rights;
+        let batch = random_batch(&mut rng, schema, model.rows.tables(), &rights);
+        if rng.percent(15) {
+            done.push(format!("preview of {app}: {batch:#?}"));
+            let steps = batch.iter().cloned().map(BatchStep::Row).collect();
+            let answer =
+                (apps[app].preview(ChangeBatch { steps })).and_then(|answer| answer.wait());
+            let expected = model.previewed(app, &batch)?;
+            counts.add(if matches!(expected, Previewed::Changes(_)) {
+                "previews with changes"
+            } else {
+                "previews of a refusal"
+            });
+            expect("preview", &answer, &Ok(expected))
+                .and_then(|()| expect("rows", &observe(schema, &observer)?, model.rows.tables()))
+                .map_err(|err| format!("{}\nin the last of them: {err}", done.join("\n")))?;
+            // Mostly, the same batch follows.
+            if rng.percent(40) {
+                continue;
+            }
+        }
         let repeats = model.apps[app].last > 0 && rng.percent(10);
         let number = if repeats {
             1 + rng.below(model.apps[app].last as usize) as u64
@@ -1172,6 +1326,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
             app,
             number,
             batch: &batch,
+            calm: step.calm,
         };
         step.run(
             &mut rng,
@@ -1204,6 +1359,8 @@ struct Submission<'a> {
     app: usize,
     number: u64,
     batch: &'a [RowStep],
+    /// Without crashes and failures of the device.
+    calm: bool,
 }
 
 impl Submission<'_> {
@@ -1244,7 +1401,7 @@ impl Submission<'_> {
             }
         }
 
-        let failing = rng.percent(10);
+        let failing = rng.percent(10) && !self.calm;
         if failing {
             let left = AtomicUsize::new(rng.below(25));
             store.set_write_hook(Some(Arc::new(move |point| {
@@ -1266,7 +1423,7 @@ impl Submission<'_> {
 
         let copies = Arc::new(Mutex::new(Vec::new()));
         let mut held = None;
-        if rng.percent(10) {
+        if rng.percent(10) && !self.calm {
             // A copy that is made during a checkpoint is not what a crash would leave.
             held = Some(store.hold_housekeeping());
             let (from, to) = (path.to_owned(), Arc::clone(&copies));
@@ -1296,7 +1453,7 @@ impl Submission<'_> {
             }
             let store = open_busy(copy.path(), model.schema, model.app_bytes, Duration::ZERO)?;
             let app = store
-                .open_app(id(self.app), package(&model.apps[self.app].indexes))
+                .open_app(id(self.app), package(&model.apps[self.app].indexes, &[]))
                 .map_err(|err| err.to_string())?;
             let fate = fate.as_ref().filter(|_| !committed);
             for repeat in 0..2 {

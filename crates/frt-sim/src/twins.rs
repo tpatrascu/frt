@@ -1,0 +1,1098 @@
+//! Two stores that differ only in what an app must not see. The same calls must give the same
+//! answers in both.
+//!
+//! Different are hidden rows, the values and the names of hidden columns, names of hidden tables,
+//! other apps with their rights and indexes, spaces without a role, the home of each space,
+//! the roles of others, and when each store cleans its files.
+//!
+//! **Not compared** are the numbers of versions. An app may see that something was written, but not
+//! what. An app may also learn that a key or a unique value is taken, if it could insert it
+//! otherwise. Then whatever is in the way is removed, and the same call must have the same answer.
+//!
+//! **One difference comes from fdb** and is only counted, see [`Pair::is_known`]. Once fdb has changed,
+//! the exception must go.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use frt_store::answer::Answer;
+use frt_store::app::{App, Package, Query};
+use frt_store::batch::{
+    BatchStep, ChangeBatch, Conflict, ConflictKind, Previewed, Reject, RowStep, Submitted,
+};
+use frt_store::errors::Error;
+use frt_store::grant::{AppId, Grant, Limits, TableGrant};
+use frt_store::index::Index;
+use frt_store::own::{Person, Role};
+use frt_store::store::Store;
+use frt_sync::change::{Change, Op, Step};
+use frt_sync::schema::{ColumnNo, ColumnType, Schema, TableNo};
+use frt_sync::value::{Key, Row, Value};
+
+use crate::apps::{
+    ME, OBSERVER, OTHER, RIGHTS, Rights, SPACES, ask, id, observe, observer_queries, open_busy,
+    random_batch,
+};
+use crate::reference::{Reference, Tables};
+use crate::rng::Rng;
+use crate::run::difference;
+use crate::script::{random_change, random_value};
+use crate::shorten::Seeded;
+use crate::statements::{random_query, random_statement};
+use crate::store::TempDir;
+
+type Result<T = ()> = std::result::Result<T, String>;
+type Opened = std::result::Result<App, Error>;
+
+const APP: AppId = AppId(1);
+const SESSION: u64 = 5;
+/// Exists only in some of the stores, and the person has no role there.
+const OTHER_SPACE: u64 = 3;
+
+fn text(err: impl std::fmt::Display) -> String {
+    err.to_string()
+}
+
+/// What happened in all runs.
+#[derive(Debug, Default)]
+pub struct Counts {
+    pub calls: u64,
+    happened: BTreeMap<&'static str, u64>,
+}
+
+const NAMES: [&str; 24] = [
+    "query: rows",
+    "query: no rows",
+    "query: computing failed",
+    "query: refused at installation",
+    "only one has failed, without a visible row",
+    "statement: refused at installation",
+    "preview: changes",
+    "preview: nothing to change",
+    "preview: conflict",
+    "preview: rejected",
+    "preview: computing failed",
+    "saved",
+    "repeated",
+    "filled until nothing more fitted",
+    "filled again after deleting a row",
+    "taken by something hidden",
+    "taken by something hidden, and free without it",
+    "rejected: denied",
+    "rejected: full",
+    "rights changed",
+    "role changed",
+    "hidden rows changed",
+    "other app changed",
+    "store opened again",
+];
+
+impl Counts {
+    fn add(&mut self, name: &'static str) {
+        assert!(NAMES.contains(&name), "{name}");
+        *self.happened.entry(name).or_default() += 1;
+    }
+
+    pub fn all(&self) -> Vec<(&'static str, u64)> {
+        let count = |name| (name, self.happened.get(name).copied().unwrap_or(0));
+        NAMES.into_iter().map(count).collect()
+    }
+
+    pub fn too_rare(&self) -> Vec<&'static str> {
+        (self.all().into_iter())
+            .filter(|(name, _)| *name != "only one has failed, without a visible row")
+            .filter(|(_, count)| *count < self.calls / 5_000)
+            .map(|(name, _)| name)
+            .collect()
+    }
+}
+
+/// The same tables, but whatever none of these rights can read has another name.
+fn disguised(schema: &Schema, kinds: &[Rights]) -> Schema {
+    let read = |no, name: &str| {
+        let mut rights = kinds.iter().filter_map(|rights| rights.table(no));
+        rights.any(|rights| rights.read.contains(&name))
+    };
+    let mut hidden = BTreeSet::new();
+    let tables = schema.tables().map(|(no, table)| {
+        let mut table = table.clone();
+        for (number, column) in (0..).zip(&mut table.columns) {
+            // Every table needs a column `space`.
+            if number > 0 && !read(no, &column.name) {
+                hidden.insert((no, ColumnNo(number)));
+                column.name = format!("other_{}", column.name);
+            }
+        }
+        if kinds.iter().all(|rights| rights.table(no).is_none()) {
+            table.name = format!("other_{}", table.name);
+        }
+        table
+    });
+    let tables = tables.collect();
+    let unique = schema.unique().map(|(_, index)| {
+        let mut index = index.clone();
+        if (index.columns.iter()).any(|no| hidden.contains(&(index.table, *no))) {
+            index.name = format!("other_{}", index.name);
+        }
+        index
+    });
+    let unique = unique.collect();
+    let other = Schema::new(tables, unique).expect("only the names are different");
+    other.with_row_limit(schema.row_limit())
+}
+
+/// One of the two stores.
+struct Twin {
+    schema: Schema,
+    dir: TempDir,
+    store: Option<Store>,
+    app_bytes: usize,
+    pause: Duration,
+    app: Option<App>,
+    /// Can do everything. It makes what the app must not see.
+    observer: Option<App>,
+    /// The batches of the observer.
+    number: u64,
+    /// Other apps that exist here.
+    others: BTreeSet<AppId>,
+    has_other_space: bool,
+}
+
+impl Twin {
+    fn new(rng: &mut Rng, schema: Schema, rights: &Rights) -> Result<Self> {
+        let mut twin = Self {
+            schema,
+            dir: TempDir::new(),
+            store: None,
+            app_bytes: 1 << 30,
+            pause: Duration::from_micros(*rng.pick(&[0, 300, 3_000, 10_000_000])),
+            app: None,
+            observer: None,
+            number: 0,
+            others: BTreeSet::new(),
+            has_other_space: false,
+        };
+        twin.open()?;
+        for space in SPACES {
+            let home = if rng.percent(50) { ME.device } else { OTHER };
+            twin.store().create_space(space, home).map_err(text)?;
+        }
+        let queries = observer_queries(&twin.schema);
+        let observer = (twin.store()).install(OBSERVER, &everything(&twin.schema), &queries);
+        twin.observer = Some(observer.map_err(text)?);
+        let app = twin.store().install(APP, &twin.grant(rights), &[]);
+        twin.app = Some(app.map_err(text)?);
+        Ok(twin)
+    }
+
+    fn store(&self) -> &Store {
+        self.store.as_ref().expect("is open")
+    }
+
+    fn app(&self) -> &App {
+        self.app.as_ref().expect("is open")
+    }
+
+    fn observer(&self) -> &App {
+        self.observer.as_ref().expect("is open")
+    }
+
+    fn open(&mut self) -> Result {
+        let store = open_busy(self.dir.path(), &self.schema, self.app_bytes, self.pause)?;
+        self.store = Some(store);
+        Ok(())
+    }
+
+    fn open_again(&mut self) -> Result {
+        (self.app, self.observer, self.store) = (None, None, None);
+        self.open()?;
+        let queries = observer_queries(&self.schema);
+        let observer = self.store().open_app(OBSERVER, &queries).map_err(text)?;
+        let app = self.store().open_app(APP, &[]).map_err(text)?;
+        (self.app, self.observer) = (Some(app), Some(observer));
+        Ok(())
+    }
+
+    /// The names in conditions are those of this store.
+    fn grant(&self, rights: &Rights) -> Grant {
+        let mut grant = rights.grant(&self.schema);
+        for (table, rights) in grant.tables.iter_mut().zip(rights.tables) {
+            let Some(condition) = &mut table.condition else {
+                continue;
+            };
+            for column in &self.schema.table(rights.table).unwrap().columns {
+                if let Some(old) = column.name.strip_prefix("other_") {
+                    *condition = condition.replace(old, &column.name);
+                }
+            }
+        }
+        grant
+    }
+
+    fn rows(&self) -> Result<Tables> {
+        observe(&self.schema, self.observer())
+    }
+
+    /// Let the observer do this, whatever the person may do.
+    fn write(&mut self, steps: &[Step], roles: &[Option<Role>; 2]) -> Result {
+        for (space, role) in SPACES.into_iter().zip(roles) {
+            let steps: Vec<_> = (steps.iter())
+                .filter(|step| step.key.0[0] == Value::UInt64(space))
+                .map(|step| BatchStep::Row(self.named(step)))
+                .collect();
+            if steps.is_empty() {
+                continue;
+            }
+            let set = |store: &Store, role| store.set_role(space, ME.person, role).map_err(text);
+            set(self.store(), Some(Role::Owner))?;
+            let mut answer = self.submit(&steps);
+            if let Ok(Submitted::Rejected(Reject::Full)) = answer {
+                // The limit is meant for the app.
+                let app_bytes = std::mem::replace(&mut self.app_bytes, 1 << 30);
+                self.open_again()?;
+                answer = self.submit(&steps);
+                self.app_bytes = app_bytes;
+                self.open_again()?;
+            }
+            set(self.store(), *role)?;
+            if !matches!(answer, Ok(Submitted::Committed { .. })) {
+                return Err(format!("the observer could not write: {answer:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(&mut self, steps: &[BatchStep]) -> std::result::Result<Submitted, Answer> {
+        self.number += 1;
+        let steps = steps.to_vec();
+        let answer = (self.observer()).submit(SESSION, self.number, ChangeBatch { steps })?;
+        answer.wait()
+    }
+
+    fn named(&self, step: &Step) -> RowStep {
+        let table = self.schema.table(step.table).unwrap();
+        let name = |no: &ColumnNo| table.columns[usize::from(no.0)].name.clone();
+        let values = |values: &[(ColumnNo, Value)]| {
+            (values.iter())
+                .map(|(no, value)| (name(no), value.clone()))
+                .collect()
+        };
+        RowStep {
+            table: table.name.clone(),
+            op: step.op,
+            key: step.key.0.clone(),
+            set: values(&step.set),
+            add: (step.add.iter())
+                .map(|(no, amount)| (name(no), *amount))
+                .collect(),
+            expect: values(&step.expect),
+        }
+    }
+}
+
+fn everything(schema: &Schema) -> Grant {
+    let tables = schema.tables().map(|(_, table)| {
+        let names: Vec<_> = (table.columns.iter())
+            .map(|column| column.name.clone())
+            .collect();
+        TableGrant {
+            table: table.name.clone(),
+            read: names.clone(),
+            insert: names.clone(),
+            update: names[table.key.len()..].to_vec(),
+            delete: true,
+            condition: None,
+        }
+    });
+    Grant {
+        spaces: None,
+        tables: tables.collect(),
+        limits: Limits::default(),
+    }
+}
+
+/// What an app with these rights can see of all rows.
+fn seen(schema: &Schema, rights: &Rights, tables: &Tables) -> BTreeMap<(TableNo, Key), Row> {
+    let rows = (tables.iter()).flat_map(|(no, rows)| rows.iter().map(move |row| (*no, row)));
+    rows.filter(|(no, (_, row))| rights.sees(*no, row))
+        .map(|(no, (key, row))| ((no, key.clone()), rights.visible(schema, no, row)))
+        .collect()
+}
+
+/// The answers of one store to one call, without versions.
+#[derive(Debug, Clone, PartialEq)]
+enum Said {
+    NotOpened(String),
+    Rows(std::result::Result<Vec<Row>, Answer>),
+    Preview(std::result::Result<Previewed, Answer>),
+    Submitted(std::result::Result<Submitted, Answer>),
+}
+
+impl Said {
+    /// A statement can create several rows that are in the way of each other. Which of them comes first
+    /// depends on the order of rows, and SQL does not define it.
+    fn is_same(&self, other: &Self, has_sql: bool) -> bool {
+        let conflict = |said: &Self| match said {
+            Said::Preview(Ok(Previewed::Conflict(conflict)))
+            | Said::Submitted(Ok(Submitted::Conflict(conflict))) => Some(conflict.clone()),
+            _ => None,
+        };
+        let keys = |conflict: &Conflict| -> Vec<_> {
+            (conflict.rows.iter()).map(|row| row.key.clone()).collect()
+        };
+        self == other
+            || matches!((conflict(self), conflict(other)), (Some(a), Some(b))
+                if has_sql && a.kind == b.kind && keys(&a) != keys(&b))
+    }
+
+    /// Whether something that the app may not see can be the reason.
+    fn is_taken(&self) -> bool {
+        let Said::Preview(Ok(Previewed::Conflict(Conflict { kind, rows }))) = self else {
+            return false;
+        };
+        match kind {
+            ConflictKind::Exists { .. } => rows.iter().all(|row| row.row.is_none()),
+            ConflictKind::Taken { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+fn not_opened(err: &Error) -> Said {
+    Said::NotOpened(format!("{err:?}"))
+}
+
+struct Pair {
+    twins: [Twin; 2],
+    /// The app has one of these rights at any time.
+    kinds: Vec<Rights>,
+    rights: Rights,
+    roles: [Option<Role>; 2],
+    /// The numbers of batches that were saved, and what they were.
+    saved: Vec<(u64, ChangeBatch, Vec<Query>)>,
+    number: u64,
+    /// The tables of the SQL that the app is running.
+    asked: Vec<TableNo>,
+    /// With other rights, the app would now see that the stores are different.
+    is_over: bool,
+}
+
+impl Pair {
+    fn new(rng: &mut Rng, schema: &Schema) -> Result<Self> {
+        // An app that sees everything has little to find out, but other apps are still hidden.
+        let pick = |rng: &mut Rng| {
+            let first = usize::from(rng.percent(90));
+            RIGHTS[first + rng.below(RIGHTS.len() - first)]
+        };
+        let count = if rng.percent(25) { 2 } else { 1 };
+        let kinds: Vec<_> = (0..count).map(|_| pick(rng)).collect();
+        let rights = kinds[0];
+        let mut twin = |schema| Twin::new(rng, schema, &rights);
+        let twins = [twin(schema.clone())?, twin(disguised(schema, &kinds))?];
+        let mut pair = Self {
+            twins,
+            kinds,
+            rights,
+            roles: [None; 2],
+            saved: Vec::new(),
+            number: 0,
+            asked: Vec::new(),
+            is_over: false,
+        };
+        pair.begin(rng)?;
+        Ok(pair)
+    }
+
+    /// The same rows for both, which can be hidden or not.
+    fn begin(&mut self, rng: &mut Rng) -> Result {
+        let schema = self.twins[0].schema.clone();
+        let mut rows = Reference::new(&schema);
+        for _ in 0..8 + rng.below(30) {
+            let change = random_change(rng, &schema, &rows.tables().clone());
+            let _ = rows.apply(&change);
+        }
+        let steps = towards(&schema, Reference::new(&schema).tables(), rows.tables());
+        for twin in &mut self.twins {
+            twin.write(&steps, &[None; 2])?;
+        }
+        for space in 0..2 {
+            let role = *rng.pick(&[Some(Role::Writer), Some(Role::Owner)]);
+            self.set_role(space, role)?;
+        }
+        for number in 0..2 {
+            for _ in 0..3 {
+                self.change_hidden(rng, number)?;
+            }
+        }
+        // Only now, because all of this can be too much for a small limit.
+        let app_bytes = *rng.pick(&[100, 400, 1 << 30, 1 << 30]);
+        if app_bytes < 1 << 30 {
+            for twin in &mut self.twins {
+                twin.app_bytes = app_bytes;
+                twin.open_again()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_role(&mut self, space: usize, role: Option<Role>) -> Result {
+        for twin in &self.twins {
+            let set = twin.store().set_role(SPACES[space], ME.person, role);
+            set.map_err(text)?;
+        }
+        self.roles[space] = role;
+        Ok(())
+    }
+
+    /// Change something in one store that the app never can see. Returns whether something was found.
+    fn change_hidden(&mut self, rng: &mut Rng, number: usize) -> Result<bool> {
+        let twin = &mut self.twins[number];
+        let before = twin.rows()?;
+        for _ in 0..30 {
+            let change = random_change(rng, &twin.schema, &before);
+            let mut after = Reference::with_rows(&twin.schema, before.clone());
+            if after.apply(&change).is_err() || *after.tables() == before {
+                continue;
+            }
+            let same = |rights: &Rights| {
+                seen(&twin.schema, rights, &before) == seen(&twin.schema, rights, after.tables())
+            };
+            if self.kinds.iter().all(same) {
+                let steps = towards(&twin.schema, &before, after.tables());
+                twin.write(&steps, &self.roles)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Give both stores the same rows, without those that the app never can see.
+    fn remove_hidden(&mut self) -> Result {
+        let schema = self.twins[0].schema.clone();
+        let mut wanted = self.twins[0].rows()?;
+        for (no, rows) in &mut wanted {
+            rows.retain(|_, row| self.kinds.iter().any(|rights| rights.sees(*no, row)));
+        }
+        for twin in &mut self.twins {
+            let before = twin.rows()?;
+            for rights in &self.kinds {
+                let (now, then) = (
+                    seen(&schema, rights, &before),
+                    seen(&schema, rights, &wanted),
+                );
+                if now != then {
+                    return Err(format!("the stores differ: {now:?}\ninstead of {then:?}"));
+                }
+            }
+            let steps = towards(&schema, &before, &wanted);
+            twin.write(&steps, &self.roles)?;
+        }
+        Ok(())
+    }
+
+    fn ask(&mut self, ask: impl Fn(&mut Twin) -> Result<Said>) -> Result<(Said, Said)> {
+        let [one, other] = &mut self.twins;
+        Ok((ask(one)?, ask(other)?))
+    }
+
+    /// Ask both stores. If something hidden is in the way, remove it and ask again.
+    ///
+    /// `ask` gets the number of steps of the batch to try. The store checks the steps before each
+    /// statement on their own, so `parts` has these numbers, and then the number of all steps.
+    ///
+    /// Returns `None` for the [known](Self::is_known) difference.
+    fn compare(
+        &mut self,
+        counts: &mut Counts,
+        parts: &[usize],
+        ask: impl Fn(&mut Twin, usize) -> Result<Said>,
+    ) -> Result<Option<Said>> {
+        let all = parts[parts.len() - 1];
+        let (a, b) = self.ask(|twin| ask(twin, all))?;
+        if a.is_same(&b, !self.asked.is_empty()) {
+            return Ok(Some(a));
+        }
+        for &part in parts {
+            let (a, b) = self.ask(|twin| ask(twin, part))?;
+            if a.is_same(&b, !self.asked.is_empty()) {
+                continue;
+            }
+            if self.is_known(&a, &b)? {
+                counts.add("only one has failed, without a visible row");
+                return Ok(None);
+            }
+            if !(a.is_taken() || b.is_taken()) {
+                return Err(format!("different answers: {a:#?}\nand {b:#?}"));
+            }
+            counts.add("taken by something hidden");
+            self.remove_hidden()?;
+            // It must have been the only thing in the way. Otherwise, the app has learned of it
+            // without being able to insert the row.
+            match self.ask(|twin| ask(twin, part))?.0 {
+                Said::Preview(Ok(Previewed::Changes(_))) => {
+                    counts.add("taken by something hidden, and free without it");
+                }
+                Said::Preview(Ok(Previewed::Conflict(_) | Previewed::Rejected(Reject::Full))) => {}
+                other => return Err(format!("taken before it was refused: {other:#?}")),
+            }
+            break;
+        }
+        let (a, b) = self.ask(|twin| ask(twin, all))?;
+        if a.is_same(&b, !self.asked.is_empty()) {
+            return Ok(Some(a));
+        }
+        if self.is_known(&a, &b)? {
+            counts.add("only one has failed, without a visible row");
+            return Ok(None);
+        }
+        Err(format!("nothing is hidden, but still {a:#?}\nand {b:#?}"))
+    }
+
+    /// A calculation without columns, such as `$1 + 3`, can fail in one store only. fdb does it as
+    /// soon as it finds a row, before it checks whether the app may see this row.
+    ///
+    /// Only accepted if the app sees no row of the table at all. With a range of an index, it can also
+    /// happen otherwise. A run that finds this fails, so that it is not mistaken for something else.
+    fn is_known(&self, a: &Said, b: &Said) -> Result<bool> {
+        let failed = |said: &Said| {
+            matches!(
+                said,
+                Said::Rows(Err(Answer::Invalid)) | Said::Preview(Err(Answer::Invalid))
+            )
+        };
+        if failed(a) == failed(b) {
+            return Ok(false);
+        }
+        let rows = self.twins[0].rows()?;
+        let sees = |no: &TableNo| rows[no].values().any(|row| self.rights.sees(*no, row));
+        Ok(!self.asked.iter().all(sees))
+    }
+
+    fn query(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result<String> {
+        let (sql, params, table) = if rng.percent(8) {
+            let table = rng.pick(self.rights.tables).table;
+            (rng.pick(&PROBES).to_string(), Vec::new(), table)
+        } else {
+            random_query(rng, &self.twins[0].schema, &self.rights)
+        };
+        self.asked = vec![table];
+        let (types, values): (Vec<_>, Vec<_>) = params.into_iter().unzip();
+        let done = format!("{sql}\n    {values:?}");
+        let queries = [Query::new(&sql, &types)];
+        let said = self.compare(counts, &[0], |twin, _| {
+            Ok(match twin.store().open_app(APP, &queries) {
+                Ok(app) => Said::Rows(ask(&app, 0, &values)),
+                Err(err) => not_opened(&err),
+            })
+        });
+        let Some(said) = said.map_err(|err| format!("{err}\nafter {done}"))? else {
+            return Ok(done);
+        };
+        counts.add(match said {
+            Said::Rows(Ok(rows)) if rows.is_empty() => "query: no rows",
+            Said::Rows(Ok(_)) => "query: rows",
+            Said::Rows(Err(Answer::Invalid)) => "query: computing failed",
+            Said::Rows(Err(answer)) => return Err(format!("{answer:?}\nafter {done}")),
+            _ => "query: refused at installation",
+        });
+        Ok(done)
+    }
+
+    /// Preview a batch, and mostly save it.
+    fn batch(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result<String> {
+        let schema = self.twins[0].schema.clone();
+        let rows = self.twins[0].rows()?;
+        let (mut steps, mut statements) = (Vec::new(), Vec::new());
+        self.asked.clear();
+        if rng.percent(60) {
+            steps = random_batch(rng, &schema, &rows, &self.rights)
+                .into_iter()
+                .map(BatchStep::Row)
+                .collect();
+            if rng.percent(4)
+                && let BatchStep::Row(step) = &mut steps[0]
+            {
+                step.key[0] = Value::UInt64(OTHER_SPACE);
+            }
+            if rng.percent(25) {
+                self.collide(rng, &mut steps)?;
+            }
+        }
+        if steps.is_empty() || rng.percent(15) {
+            for _ in 0..1 + usize::from(rng.percent(20)) {
+                let statement = random_statement(rng, &schema, &self.rights);
+                self.asked.push(statement.table);
+                let (types, params): (Vec<_>, Vec<_>) = statement.params.into_iter().unzip();
+                steps.push(BatchStep::Sql {
+                    statement: statements.len(),
+                    params,
+                });
+                statements.push(Query::new(&statement.sql, &types));
+            }
+        }
+        let batch = ChangeBatch { steps };
+        let done = format!("{batch:#?}\n    {statements:#?}");
+        let context = |err| format!("{err}\nafter {done}");
+        let package = Package {
+            statements: &statements,
+            ..Package::default()
+        };
+        let open = |twin: &mut Twin| -> Opened {
+            if statements.is_empty() {
+                // One that was opened with other rights, perhaps.
+                return Ok(twin.app.take().expect("is open"));
+            }
+            twin.store().open_app(APP, package)
+        };
+        let is_statement = |at: &usize| matches!(batch.steps[*at], BatchStep::Sql { .. });
+        let count = batch.steps.len();
+        let parts: Vec<_> = (1..count).filter(is_statement).chain([count]).collect();
+        let said = self.compare(counts, &parts, |twin, part| {
+            let app = match open(twin) {
+                Ok(app) => app,
+                Err(err) => return Ok(not_opened(&err)),
+            };
+            let steps = batch.steps[..part].to_vec();
+            let said = app.preview(ChangeBatch { steps });
+            let said = said.and_then(|answer| answer.wait());
+            twin.app = Some(app);
+            Ok(Said::Preview(said))
+        });
+        let Some(said) = said.map_err(context)? else {
+            // Only one of them would save it.
+            return Ok(done);
+        };
+        counts.add(match &said {
+            Said::NotOpened(_) => "statement: refused at installation",
+            Said::Preview(Ok(Previewed::Changes(changes))) if changes.is_empty() => {
+                "preview: nothing to change"
+            }
+            Said::Preview(Ok(Previewed::Changes(_))) => "preview: changes",
+            Said::Preview(Ok(Previewed::Conflict(_))) => "preview: conflict",
+            Said::Preview(Ok(Previewed::Rejected(_))) => "preview: rejected",
+            _ => "preview: computing failed",
+        });
+        match &said {
+            Said::Preview(Ok(Previewed::Rejected(Reject::Denied))) => {
+                counts.add("rejected: denied");
+            }
+            Said::Preview(Ok(Previewed::Rejected(Reject::Full))) => counts.add("rejected: full"),
+            _ => {}
+        }
+        if matches!(said, Said::NotOpened(_)) || rng.percent(20) {
+            return Ok(done);
+        }
+        self.number += 1;
+        let answer = self.submit(self.number, &batch, counts).map_err(context)?;
+        let fits = match (&said, &answer) {
+            (Said::Preview(Ok(Previewed::Changes(_))), Ok(Submitted::Committed { .. })) => true,
+            (Said::Preview(Ok(Previewed::Conflict(a))), Ok(Submitted::Conflict(b))) => a == b,
+            (Said::Preview(Ok(Previewed::Rejected(a))), Ok(Submitted::Rejected(b))) => a == b,
+            (Said::Preview(Err(a)), Err(b)) => a == b,
+            _ => false,
+        };
+        if !fits {
+            return Err(context(format!("preview {said:#?}\nbut then {answer:#?}")));
+        }
+        if let Ok(Submitted::Committed { .. }) = answer {
+            counts.add("saved");
+            let changed = !matches!(&said, Said::Preview(Ok(Previewed::Changes(changes))) if changes.is_empty());
+            if changed {
+                self.saved.push((self.number, batch, statements));
+                self.check_rows()
+                    .map_err(|err| format!("{err}\nafter {done}"))?;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Give a new row the key or a value of a hidden one.
+    fn collide(&self, rng: &mut Rng, steps: &mut [BatchStep]) -> Result {
+        let twin = &self.twins[rng.below(2)];
+        let rows = twin.rows()?;
+        for step in steps {
+            let BatchStep::Row(step) = step else {
+                continue;
+            };
+            let mut tables = self.rights.tables.iter();
+            let schema = &self.twins[0].schema;
+            let is_it = |no| schema.table(no).unwrap().name == step.table;
+            let Some(rights) = tables.find(|rights| is_it(rights.table)) else {
+                continue;
+            };
+            let hidden = rows[&rights.table].values();
+            let hidden = hidden.filter(|row| !self.rights.sees(rights.table, row));
+            let hidden: Vec<_> = hidden.collect();
+            if step.op == Op::Delete || hidden.is_empty() {
+                continue;
+            }
+            let row = *rng.pick(&hidden);
+            if step.op == Op::Insert && rng.percent(60) {
+                step.key = row[..2].to_vec();
+            } else {
+                step.key[0] = row[0].clone();
+                let columns = &schema.table(rights.table).unwrap().columns;
+                for (name, value) in &mut step.set {
+                    let position = columns.iter().position(|column| column.name == *name);
+                    let Some(position) = position else {
+                        continue;
+                    };
+                    if row[position] != Value::Null {
+                        *value = row[position].clone();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        number: u64,
+        batch: &ChangeBatch,
+        counts: &mut Counts,
+    ) -> Result<std::result::Result<Submitted, Answer>> {
+        let said = self.compare(counts, &[0], |twin, _| {
+            let answer = twin.app().submit(SESSION, number, batch.clone());
+            let answer = answer.and_then(|answer| answer.wait());
+            Ok(Said::Submitted(answer.map(|answer| match answer {
+                Submitted::Committed { .. } => Submitted::Committed { version: 0 },
+                other => other,
+            })))
+        })?;
+        match said {
+            Some(Said::Submitted(answer)) => Ok(answer),
+            _ => Err("not an answer to a batch".into()),
+        }
+    }
+
+    /// The app must see the same in both stores, whatever it has written.
+    ///
+    /// A row that it changes can become visible for other rights that it had or will have. If the row
+    /// had hidden columns with different values, this is the end of the run.
+    fn check_rows(&mut self) -> Result {
+        let [one, other] = [self.twins[0].rows()?, self.twins[1].rows()?];
+        let schema = &self.twins[0].schema;
+        let same = |rights: &Rights| seen(schema, rights, &one) == seen(schema, rights, &other);
+        if !same(&self.rights) {
+            return Err("the app sees different rows afterwards".into());
+        }
+        self.is_over = !self.kinds.iter().all(same);
+        Ok(())
+    }
+
+    fn repeat(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result<String> {
+        self.asked.clear();
+        if self.saved.is_empty() {
+            return Ok(String::new());
+        }
+        let (number, batch, statements) = rng.pick(&self.saved).clone();
+        let done = format!("repeat number {number}");
+        if statements.is_empty() {
+            let answer = self.submit(number, &batch, counts)?;
+            if !matches!(answer, Ok(Submitted::Committed { .. })) {
+                return Err(format!("{answer:?}\nafter {done}"));
+            }
+            counts.add("repeated");
+        }
+        Ok(done)
+    }
+
+    /// Give the hidden columns of a row other values in one of the stores.
+    fn change_values(&mut self, rng: &mut Rng, no: TableNo, key: &Key) -> Result {
+        let twin = &mut self.twins[rng.below(2)];
+        let before = twin.rows()?;
+        let mut after = before.clone();
+        let table = twin.schema.table(no).unwrap();
+        let original = self.kinds.iter().filter_map(|rights| rights.table(no));
+        let read: Vec<_> = original
+            .flat_map(|rights| rights.read.iter().copied())
+            .collect();
+        let row = after.get_mut(&no).and_then(|rows| rows.get_mut(key));
+        let row = row.ok_or("a row that does not exist")?;
+        for (column, value) in table.columns.iter().zip(row) {
+            let is_hidden = !read.contains(&column.name.as_str()) && column.name != "space";
+            let is_text = matches!(
+                column.ty,
+                ColumnType::Text { .. } | ColumnType::Bytes { .. }
+            );
+            if is_hidden && is_text {
+                *value = random_value(rng, column);
+            }
+        }
+        let steps = towards(&twin.schema, &before, &after);
+        let mut rows = Reference::with_rows(&twin.schema, before.clone());
+        let change = Change::new(&twin.schema, steps.clone());
+        let applies = change.is_ok_and(|change| rows.apply(&change).is_ok());
+        let same = (self.kinds.iter()).all(|rights| {
+            seen(&twin.schema, rights, &before) == seen(&twin.schema, rights, &after)
+        });
+        if applies && same && !steps.is_empty() {
+            return twin.write(&steps, &self.roles);
+        }
+        Ok(())
+    }
+
+    /// Change a row again and again until the app has used all of its bytes. Then delete another row
+    /// and do it once more. How often this works must not depend on what the app does not see.
+    fn fill(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result<String> {
+        self.asked.clear();
+        let schema = self.twins[0].schema.clone();
+        let rows = self.twins[0].rows()?;
+        let rights = rng.pick(self.rights.tables);
+        let visible = rows[&rights.table].iter();
+        let mut visible: Vec<_> = visible
+            .filter(|(_, row)| self.rights.sees(rights.table, row))
+            .map(|(key, _)| key.clone())
+            .collect();
+        let is_small = self.twins[0].app_bytes < 1 << 30;
+        if !is_small || visible.len() < 2 || rights.update.is_empty() {
+            return Ok("nothing to fill".into());
+        }
+        let changed = visible.swap_remove(rng.below(visible.len()));
+        let deleted = rng.pick(&visible).clone();
+        let table = schema.table(rights.table).unwrap();
+        let name = *rng.pick(rights.update);
+        let column = table.columns.iter().find(|column| column.name == name);
+        let column = column.ok_or("an unknown column")?;
+        // `NULL` is never in the way of another row.
+        let value = if column.nullable {
+            Value::Null
+        } else {
+            random_value(rng, column)
+        };
+        let step = |op, key: &Key, set| {
+            BatchStep::Row(RowStep {
+                table: table.name.clone(),
+                op,
+                key: key.0.clone(),
+                set,
+                add: vec![],
+                expect: vec![],
+            })
+        };
+        let update = ChangeBatch {
+            steps: vec![step(Op::Update, &changed, vec![(name.into(), value)])],
+        };
+        let delete = ChangeBatch {
+            steps: vec![step(Op::Delete, &deleted, vec![])],
+        };
+        let done = format!("{update:?} again and again, then {delete:?}");
+        let context = |err| format!("{err}\nafter {done}");
+        self.change_values(rng, rights.table, &deleted)?;
+        for name in [
+            "filled until nothing more fitted",
+            "filled again after deleting a row",
+        ] {
+            for _ in 0..40 {
+                self.number += 1;
+                match self.submit(self.number, &update, counts).map_err(context)? {
+                    Ok(Submitted::Committed { .. }) => {}
+                    Ok(Submitted::Rejected(Reject::Full)) => {
+                        counts.add(name);
+                        break;
+                    }
+                    _ => {
+                        self.check_rows().map_err(context)?;
+                        return Ok(done);
+                    }
+                }
+            }
+            self.number += 1;
+            let answer = self.submit(self.number, &delete, counts).map_err(context)?;
+            if !matches!(answer, Ok(Submitted::Committed { .. })) {
+                break;
+            }
+        }
+        self.check_rows().map_err(context)?;
+        Ok(done)
+    }
+
+    /// Other apps come, change and go in one of the stores.
+    fn change_others(&mut self, rng: &mut Rng, number: usize) -> Result {
+        let twin = &mut self.twins[number];
+        let other = id(10 + rng.below(3));
+        if twin.others.contains(&other) && rng.percent(50) {
+            twin.others.remove(&other);
+            return twin.store().remove(other).map_err(text);
+        }
+        let grant = everything(&twin.schema);
+        let mut indexes = Vec::new();
+        for _ in 0..rng.below(4) {
+            let (_, table) = *rng.pick(&twin.schema.tables().collect::<Vec<_>>());
+            let columns = table.columns.iter().filter(|column| column.indexable);
+            let columns: Vec<_> = columns.map(|column| column.name.as_str()).collect();
+            let start = rng.below(columns.len());
+            let end = columns.len().min(start + 1 + rng.below(3));
+            indexes.push(Index::new(&table.name, &columns[start..end]));
+        }
+        let package = Package {
+            indexes: &indexes,
+            ..Package::default()
+        };
+        let store = twin.store();
+        if twin.others.contains(&other) {
+            store.change_grant(other, &grant).map_err(text)?;
+            store.open_app(other, package).map_err(text)?;
+        } else {
+            store.install(other, &grant, package).map_err(text)?;
+            twin.others.insert(other);
+        }
+        Ok(())
+    }
+
+    /// The rows that are only in one of the stores, for a message.
+    fn differences(&self) -> String {
+        let [Ok(one), Ok(other)] = [0, 1].map(|number| self.twins[number].rows()) else {
+            return "the rows cannot be read".into();
+        };
+        let mut text = format!("other apps: {:?}", [0, 1].map(|no| &self.twins[no].others));
+        for change in difference(&one, &other) {
+            text += &format!(
+                "\n{:?} {:?}: {:?} and {:?}",
+                change.table, change.key.0, change.old, change.new
+            );
+        }
+        text
+    }
+
+    fn step(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result<String> {
+        counts.calls += 1;
+        let number = rng.below(2);
+        match rng.below(100) {
+            0..30 => self.query(rng, counts),
+            30..70 => self.batch(rng, counts),
+            70..72 => self.repeat(rng, counts),
+            72..77 => self.fill(rng, counts),
+            77..79 => {
+                let rights = *rng.pick(&self.kinds);
+                self.rights = rights;
+                for twin in &mut self.twins {
+                    let grant = twin.grant(&rights);
+                    twin.store().change_grant(APP, &grant).map_err(text)?;
+                }
+                counts.add("rights changed");
+                Ok(format!("change the rights to {rights:?}"))
+            }
+            79..81 => {
+                let writer = Some(Role::Writer);
+                let roles = [None, Some(Role::Reader), writer, writer, writer];
+                let (space, role) = (rng.below(2), *rng.pick(&roles));
+                self.set_role(space, role)?;
+                counts.add("role changed");
+                Ok(format!("change the role in {} to {role:?}", SPACES[space]))
+            }
+            81..92 => {
+                if self.change_hidden(rng, number)? {
+                    counts.add("hidden rows changed");
+                }
+                Ok(format!("change something hidden in store {number}"))
+            }
+            92..98 => {
+                counts.add("other app changed");
+                self.change_others(rng, number)?;
+                let twin = &mut self.twins[number];
+                let (person, role) = (Person(2 + rng.next() % 3), Some(Role::Reader));
+                let set = twin.store().set_role(SPACES[0], person, role);
+                set.map_err(text)?;
+                if !twin.has_other_space {
+                    let created = twin.store().create_space(OTHER_SPACE, OTHER);
+                    created.map_err(text)?;
+                    twin.has_other_space = true;
+                }
+                Ok(format!("change another app in store {number}"))
+            }
+            _ => {
+                counts.add("store opened again");
+                self.twins[number].open_again()?;
+                Ok(format!("open store {number} again"))
+            }
+        }
+    }
+}
+
+/// Queries about what no app may see.
+const PROBES: [&str; 14] = [
+    "SELECT * FROM tasks",
+    "SELECT * FROM samples",
+    "SELECT * FROM lists",
+    "SELECT note FROM tasks",
+    "SELECT count(*) FROM tasks WHERE votes > 1",
+    "SELECT code FROM samples WHERE large = 1",
+    "SELECT 1 FROM lists WHERE name = 'a'",
+    "SELECT * FROM frt_apps",
+    "SELECT count(*) FROM frt_usage",
+    "SELECT space FROM frt_members",
+    "SELECT * FROM frt_nothing",
+    "SELECT x.title FROM tasks AS x, frt_outbox AS y",
+    "SELECT id / (votes - votes) FROM tasks",
+    "SELECT CAST(title AS BIGINT) FROM tasks",
+];
+
+/// The steps that make one set of rows into another.
+fn towards(schema: &Schema, from: &Tables, to: &Tables) -> Vec<Step> {
+    let steps = difference(from, to).into_iter().map(|change| {
+        let table = schema.table(change.table).unwrap();
+        let columns = || (0..table.columns.len() as u16).map(ColumnNo);
+        let others = || columns().filter(|no| !table.key.contains(no));
+        let value = |row: &Row, no: ColumnNo| row[usize::from(no.0)].clone();
+        let (op, set) = match (&change.old, &change.new) {
+            (Some(old), Some(new)) => {
+                let changed = others().filter(|no| value(old, *no) != value(new, *no));
+                (Op::Update, changed.map(|no| (no, value(new, no))).collect())
+            }
+            (_, Some(new)) => (
+                Op::Insert,
+                others().map(|no| (no, value(new, no))).collect(),
+            ),
+            (_, None) => (Op::Delete, Vec::new()),
+        };
+        Step {
+            table: change.table,
+            key: change.key,
+            op,
+            set,
+            add: vec![],
+            expect: vec![],
+        }
+    });
+    steps.collect()
+}
+
+/// 5 to 14 random calls.
+pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
+    let mut rng = Rng::new(!seed);
+    let count = 5 + rng.below(10);
+    let steps = Seeded::some(&mut rng, count);
+    Seeded::play(steps, |steps| {
+        let mut pair = Pair::new(&mut Rng::new(seed), schema)?;
+        let mut done = vec![format!("with one of {:?}", pair.kinds)];
+        for step in steps {
+            if pair.is_over {
+                break;
+            }
+            let said = pair.step(&mut Rng::new(step.seed), counts);
+            done.push(
+                said.map_err(|err| format!("{}\n{err}\n{}", done.join("\n"), pair.differences()))?,
+            );
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tables;
+
+    /// Only a few, because each run creates two databases. The program does the rest.
+    #[test]
+    fn an_app_cannot_tell_the_stores_apart() {
+        let schema = tables::schema().with_row_limit(1 << 20);
+        let mut counts = Counts::default();
+        for seed in 0..25 {
+            run(&schema, seed, &mut counts).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        }
+        assert!(counts.happened["saved"] > 5, "{counts:?}");
+    }
+}

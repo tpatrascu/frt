@@ -231,3 +231,52 @@ An unaltered copy served as a control, and nothing was found in it.
 - **F and G:** If queries overlap all the time, no index can be dropped and no new log begins. An app could make the log grow like this.
 - **G:** How long dropping a large index and the first round after opening hold up others, with ten million rows.
 - **G:** Each transaction leaves 16 bytes in the log of every checkpoint. With 1,000,000 transactions this is 16 MB. *Checked only for growth, not for its end.*
+
+## F — Prove that it holds
+
+**Done** on 2026-12-25 with fdb `256ed6a`, **except for two problems that only fdb can solve.** The more important one: [an app can find out hidden values](#mistakes-that-the-tests-found-3). The new files are `twins.rs` in `frt-sim`, and `tests/hostile.rs` in `frt-store`.
+
+| Exit check | Result |
+| --- | --- |
+| 100,000 twin runs | No difference in 949,439 steps, except for the one that fdb causes, in 2 runs (see below). 3,431 times, something hidden was in the way, and 98,646 changes were made only to hidden rows. Before that, about 75,000 runs had found the errors of the test itself and the problem in fdb |
+| 10,000 random runs with up to three apps | No difference from the simple version in 250,872 steps, with 4,798 crashes and 7,458 failures of the disk. New: 22,228 queries, and the changes that a `Preview` shows |
+| A hostile app, one limit at a time | It exceeded none of them. The longest write of the other app took 501 ms, during an endless statement or `Preview`. Ten thousand changed rows took 172 ms, everything else less than 30 ms |
+| A hostile app, everything at once | The other app got no error, and its longest write took 507 to 560 ms in eight runs on a quiet computer. Both had a space of their own, see below |
+| Planted mistakes | All 16 are found, one of them only in a stronger form. An unaltered copy served as a control, and nothing was found in it |
+| Everything from phases A to E | All tests and all random runs still pass |
+
+**In the twin test, two stores differ in what an app may not see:** hidden rows, values in hidden columns, and what other apps do. In one of them, the hidden columns also have other names. Each call goes to both, and the answers must be equal. A key or unique value may only be taken if the app could make the change otherwise. Then the test removes the hidden row and asks again.
+
+**Planted mistakes that need a note.** The numbers are those of the [plan](store_s1_plan.md#10-f--prove-that-it-holds).
+
+| # | Found by |
+| --- | --- |
+| 6 | Random runs, but only a few in a thousand. There is also a fixed test |
+| 11 | About one of 150 runs with statements, and a fixed test. At first the runs missed it, because `c = c + c` was too rare |
+| 15 | Nothing, because it does no harm: every use of the session sets a new token first. If the old token stays in use, three fixed tests hang |
+| All others | Random runs, within the first 50 |
+
+I also put back both mistakes that were corrected in this phase. The runs find the first one, and a fixed test finds each of them.
+
+### Mistakes that the tests found
+
+- **Open: an app can find out hidden values with a calculation that fails.** fdb computes something like `$1 + 3` as soon as it finds a row, before it checks whether the app may see this row. So the statement fails if there is a hidden row in the range it asks for, and otherwise returns nothing. With an index, which the app can request itself, it could find a hidden title letter by letter. I checked this with ranges that contain the title and ranges that do not. The store cannot prevent this, so [fdb has to change](store_s1_plan.md#4-decisions-and-one-change-in-fdb). The test for it is ignored until then. The twin test accepts this difference only if the app sees no row of the table at all, and counts it.
+- **The used bytes told how long a hidden value was.** They counted hidden columns too. An app that was nearly full could delete a row and then try how much fitted. Now only the columns that it sees count for its limit. The space of the whole database still counts everything.
+- **An app could hold up the others twice in a row,** with a `Preview` and a batch right behind it, because each had its own turn. Another app waited for up to 0.7 s, and it could have been 1 s. Now a `Preview` uses up the turn of its app.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| The hostile test allows 0.3 s on top of the 0.5 s of D4 | For the commit, a short turn of housekeeping, and waiting for a processor. On a very busy computer, it usually took up to 0.17 s, and once 0.38 s. The test then has to be repeated |
+| In the hostile test, each app has its own space, and queries may be open for 5 s | Otherwise a slow query stops all writing, as found in phase E. The test with a common space is ignored until fdb has changed |
+| Each step of a random run has its own random numbers | Leaving out steps does not change the others, so a failing run can be shortened |
+| Twin runs end when a row with different hidden values would become visible with other rights | From then on, the app may notice that the stores differ |
+| If a statement creates several rows that are in each other's way, the twin test ignores which one is reported | It depends on the order of the rows, and SQL does not define it |
+
+### Open for the next phases
+
+- **G:** Several hostile apps at once. Turns are fair, so each of them can take 0.5 s before it is the turn of a harmless one. Three of them would already make it wait for 1.5 s.
+- **G:** Near 32 MB, the size of a change still counts hidden columns. This was already open after phase C, and nobody has tried to use it.
+- **G:** Queries that overlap all the time still prevent dropping indexes and beginning a new log. This was open after phase E. The hostile test does not run long enough to show how far the log grows.
+- **After fdb has changed:** run both ignored tests, and remove the exception from the twin test.

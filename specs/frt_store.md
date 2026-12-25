@@ -275,7 +275,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Rows per change batch | 10,000, more for importers | Store |
 | Changes per second | 50 on average, short bursts allowed | Store |
 | Indexes | 3 | Grant |
-| Disk space for rows | 1 GiB | Store counts the bytes that an app adds. fdb only limits the [whole database](../../fdb/docs/OPERATIONS.md#a-full-database), so one app could use up the room of the others |
+| Disk space for rows | 1 GiB | Store counts the bytes that an app adds, without columns that are hidden from it. fdb only limits the [whole database](../../fdb/docs/OPERATIONS.md#a-full-database), so one app could use up the room of the others |
 | Disk space for large objects | 10 GiB, more after asking the user | Store. It always leaves 10% of the disk free |
 
 **When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`, also those of other apps that share it. The store writes the reason to its log and tells the apps. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
