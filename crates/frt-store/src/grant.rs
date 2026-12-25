@@ -12,6 +12,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 
+use crate::deep::with_deep_stack;
 use crate::schema::StoreSchema;
 
 /// The number of an app on this device, chosen by the host and never by the app.
@@ -87,6 +88,10 @@ fn one_expression(text: &str) -> Result<String, String> {
     if text.len() > MAX_CONDITION_BYTES {
         return Err(format!("it is longer than {MAX_CONDITION_BYTES} bytes"));
     }
+    with_deep_stack(|| parse_and_print(text))
+}
+
+fn parse_and_print(text: &str) -> Result<String, String> {
     let parse = |text: &str| {
         let mut parser = Parser::new(&PostgreSqlDialect {}).try_with_sql(text)?;
         let expr = parser.parse_expr()?;
@@ -420,6 +425,8 @@ mod tests {
             assert!(condition(text).is_err(), "{text}");
         }
         assert!(condition(&format!("title = '{}'", "x".repeat(5_000))).is_err());
+        // Deep, but not too long.
+        assert!(condition(&format!("price = 1{}", "+1".repeat(2_000))).is_ok());
         // The end of the line must not hide what follows.
         let sql = condition("done OR archived -- or not").unwrap();
         assert!(sql[2].ends_with("AND (done OR archived)"), "{}", sql[2]);

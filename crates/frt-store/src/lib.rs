@@ -6,6 +6,7 @@
 pub mod answer;
 pub mod app;
 pub mod batch;
+mod deep;
 pub mod errors;
 pub mod grant;
 pub mod limits;
@@ -13,6 +14,7 @@ pub mod own;
 pub mod reader;
 pub mod schema;
 mod seen;
+mod statement;
 pub mod store;
 mod writer;
 
@@ -22,6 +24,8 @@ mod crash_tests;
 mod query_tests;
 #[cfg(test)]
 mod rights_tests;
+#[cfg(test)]
+mod statement_tests;
 #[cfg(test)]
 mod test_store;
 #[cfg(test)]

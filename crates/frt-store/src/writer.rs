@@ -12,22 +12,23 @@ use std::time::{Duration, Instant};
 
 use fdb::CancelToken;
 use frt_sync::apply::{Problem, Reason, effect_without_unique};
-use frt_sync::change::{Change, Step};
+use frt_sync::change::{Change, MAX_STEPS, Op, Step};
 use frt_sync::errors::{Error, Result as SyncResult};
+use frt_sync::ordered::Computed;
 use frt_sync::rows::Rows;
 use frt_sync::schema::{IndexNo, TableNo};
 use frt_sync::tx::{RowChange, Tx};
 use frt_sync::value::{Key, Row, row_bytes};
 
-use crate::answer::{Answer, answer};
-use crate::app::{Checker, Inner};
+use crate::answer::{Answer, answer, answer_to_preparing_again};
+use crate::app::{Checker, Failure, Inner};
 use crate::batch::{
-    ChangeBatch, Conflict, ConflictKind, CurrentRow, Pending, Reject, Submitted, column_name,
-    rejected,
+    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, Pending, Previewed,
+    Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
 };
 use crate::grant::{AppId, Rights};
 use crate::limits::Rate;
-use crate::own::{Known, Own, Role};
+use crate::own::{Known, Own, OwnTx, Role};
 use crate::seen::{Seen, Unseen};
 
 /// Batches of an app that wait. The next one gets `Busy`.
@@ -45,6 +46,8 @@ pub(crate) enum Source {
     /// Changes from other devices, and spaces.
     Sync,
     App(AppId),
+    /// Only has a turn while nobody else waits.
+    Preview(AppId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,8 +73,11 @@ struct Queues {
 impl Queues {
     /// The next job of the source that has waited longest for its turn.
     fn next(&mut self) -> Option<Job> {
-        let served = |source: &Source| self.served.get(source).copied().unwrap_or(0);
-        let source = *self.waiting.keys().min_by_key(|source| served(source))?;
+        let place = |source: &Source| {
+            let served = self.served.get(source).copied().unwrap_or(0);
+            (matches!(source, Source::Preview(_)), served)
+        };
+        let source = *self.waiting.keys().min_by_key(|source| place(source))?;
         let jobs = self.waiting.get_mut(&source)?;
         let job = jobs.pop_front();
         if jobs.is_empty() {
@@ -190,26 +196,50 @@ impl Writer {
         (session, number): (u64, u64),
         batch: ChangeBatch,
     ) -> Result<Pending, Answer> {
-        if app.shared.is_removed() {
-            return Err(Answer::Revoked);
-        }
         if number == 0 {
             return Err(Answer::Invalid);
         }
+        let save = move |this: &Self, call: &mut Call<'_>, batch: &ChangeBatch| {
+            this.save(call, (session, number), batch)
+        };
+        Self::send(this, app, Source::App(app.id), batch, save)
+    }
+
+    pub(crate) fn preview(
+        this: &Arc<Self>,
+        app: &Arc<Inner>,
+        batch: ChangeBatch,
+    ) -> Result<Pending<Previewed>, Answer> {
+        let look = |this: &Self, call: &mut Call<'_>, batch: &ChangeBatch| this.look(call, batch);
+        Self::send(this, app, Source::Preview(app.id), batch, look)
+    }
+
+    /// Let the thread do something with a batch, once it is the turn of `source`.
+    fn send<T: Outcome>(
+        this: &Arc<Self>,
+        app: &Arc<Inner>,
+        source: Source,
+        batch: ChangeBatch,
+        work: impl Fn(&Self, &mut Call<'_>, &ChangeBatch) -> Result<T, Refusal> + Send + 'static,
+    ) -> Result<Pending<T>, Answer> {
+        if app.shared.is_removed() {
+            return Err(Answer::Revoked);
+        }
+        app.check_params(&batch)?;
         let (sender, receiver) = channel();
         let pending = Pending { answer: receiver };
         if batch.is_too_large() {
-            let _ = sender.send(Ok(Submitted::Rejected(Reject::TooLarge)));
+            let _ = sender.send(Ok(T::rejected(Reject::TooLarge)));
             return Ok(pending);
         }
         if !app.shared.takes_change(this.limits.batch_rate) {
             return Err(Answer::Busy);
         }
-        let (writer, source) = (Arc::clone(this), Source::App(app.id));
+        let writer = Arc::clone(this);
         let app = Arc::clone(app);
         let job = Box::new(move || {
             let answer = catch_unwind(AssertUnwindSafe(|| {
-                writer.answer(&app, (session, number), &batch)
+                writer.answer(&app, |call| work(&writer, call, &batch))
             }));
             let answer = answer.unwrap_or_else(|panic| {
                 let text = (panic.downcast_ref::<&str>().copied())
@@ -228,12 +258,11 @@ impl Writer {
         Ok(pending)
     }
 
-    fn answer(
+    fn answer<T: Outcome>(
         &self,
         app: &Inner,
-        call: (u64, u64),
-        batch: &ChangeBatch,
-    ) -> Result<Submitted, Answer> {
+        work: impl FnOnce(&mut Call<'_>) -> Result<T, Refusal>,
+    ) -> Result<T, Answer> {
         // Until the batch is saved, neither rights nor roles can change.
         let all_rights = self.own.keep_rights();
         let rights = all_rights.get(&app.id).filter(|_| !app.shared.is_removed());
@@ -253,31 +282,54 @@ impl Writer {
         let timer = token.clone();
         let end = Instant::now() + self.limits.batch_time;
         let deadline = (app.deadlines()).at(end, move || timer.cancel());
-        let result = self.save(app, rights, &mut checker, &token, call, batch);
+        let result = checker
+            .session
+            .set_limits(&app.shared)
+            .map_err(Refusal::App);
+        let result = result.and_then(|()| {
+            work(&mut Call {
+                app,
+                rights,
+                checker: &mut checker,
+                token: &token,
+            })
+        });
         drop(deadline);
         checker.session.fdb.set_cancel_token(None);
         let result = match result {
-            Ok(version) => Ok(Submitted::Committed { version }),
-            Err(Refusal::Conflict(conflict)) => Ok(Submitted::Conflict(conflict)),
-            Err(Refusal::Rejected(reject)) => Ok(Submitted::Rejected(reject)),
+            Ok(done) => Ok(done),
+            Err(Refusal::Conflict(conflict)) => Ok(T::conflict(conflict)),
+            Err(Refusal::Rejected(reject)) => Ok(T::rejected(reject)),
             Err(Refusal::App(err)) => match answer(&err) {
                 Answer::Denied => {
                     app.write_log(&checker.session, &err);
-                    Ok(Submitted::Rejected(Reject::Denied))
+                    Ok(T::rejected(Reject::Denied))
                 }
-                Answer::Timeout => Ok(Submitted::Rejected(Reject::Timeout)),
-                Answer::TooLarge => Ok(Submitted::Rejected(Reject::TooLarge)),
+                Answer::Timeout => Ok(T::rejected(Reject::Timeout)),
+                Answer::TooLarge => Ok(T::rejected(Reject::TooLarge)),
                 other => {
                     app.write_log(&checker.session, &err);
                     Err(other)
                 }
             },
-            Err(Refusal::Store(Error::Stop(_))) => Ok(Submitted::Rejected(Reject::SpaceStopped)),
+            Err(Refusal::Lost(text)) => {
+                app.write_text(&text);
+                Err(Answer::Revoked)
+            }
+            Err(Refusal::Preparing(err)) => match answer_to_preparing_again(&err) {
+                Answer::Timeout => Ok(T::rejected(Reject::Timeout)),
+                Answer::TooLarge => Ok(T::rejected(Reject::TooLarge)),
+                other => {
+                    app.write_log(&checker.session, &err);
+                    Err(other)
+                }
+            },
+            Err(Refusal::Store(Error::Stop(_))) => Ok(T::rejected(Reject::SpaceStopped)),
             Err(Refusal::Store(err)) => {
                 app.write_text(&err.to_string());
                 match err {
                     Error::Unknown(_) => Err(Answer::Closed),
-                    Error::Device(_) if self.is_full() => Ok(Submitted::Rejected(Reject::Full)),
+                    Error::Device(_) if self.is_full() => Ok(T::rejected(Reject::Full)),
                     _ => Err(Answer::Internal),
                 }
             }
@@ -286,31 +338,120 @@ impl Writer {
         result
     }
 
-    /// Everything from the first look at the database to the commit. Returns its version.
+    /// Everything from the first look at the database to the commit.
     fn save(
         &self,
-        app: &Inner,
-        rights: &Rights,
-        checker: &mut Checker,
-        token: &CancelToken,
+        call: &mut Call<'_>,
         (session, number): (u64, u64),
         batch: &ChangeBatch,
-    ) -> Result<u64, Refusal> {
-        let schema = self.own.schema();
-        checker.session.set_limits(&app.shared)?;
-        let tx = self.own.begin(batch.first_space().unwrap_or(0));
-        // Comes first, because everything else may have changed since the batch was saved.
-        match tx.saved(app.id, session)?.unwrap_or_default().knows(number) {
-            Known::Saved => return Ok(self.own.version()),
+    ) -> Result<Submitted, Refusal> {
+        let app = call.app.id;
+        // Comes first, because everything else may have changed since the batch was saved. No row can
+        // change afterwards, so another transaction can continue.
+        let saved = self.own.begin(0).saved(app, session)?;
+        match saved.unwrap_or_default().knows(number) {
+            Known::Saved => {
+                let version = self.own.version();
+                return Ok(Submitted::Committed { version });
+            }
             Known::Forgotten => return Err(Reject::Forgotten.into()),
             Known::NotSaved => {}
         }
-        let change = batch.translate(schema, rights)?;
+        let version = match self.work_out(call, batch)? {
+            Some(ready) => {
+                let (computed, used) = (&ready.computed, ready.used_bytes);
+                (ready.tx).save(computed, app, (session, number), used)?
+            }
+            // The number is not remembered. If the batch comes again, it is as if it had arrived
+            // only then.
+            None => self.own.version(),
+        };
+        Ok(Submitted::Committed { version })
+    }
+
+    fn look(&self, call: &mut Call<'_>, batch: &ChangeBatch) -> Result<Previewed, Refusal> {
+        let Some(ready) = self.work_out(call, batch)? else {
+            return Ok(Previewed::Changes(Vec::new()));
+        };
+        let tables = self.own.schema().tables();
+        let changes = ready.computed.effect.into_iter().map(|change| {
+            let visible = |row: Option<Row>| row.map(|row| call.rights.visible(change.table, &row));
+            ChangedRow {
+                table: (tables.table(change.table))
+                    .map_or(String::new(), |table| table.name.clone()),
+                key: change.key,
+                old: visible(change.old),
+                new: visible(change.new),
+            }
+        });
+        Ok(Previewed::Changes(changes.collect()))
+    }
+
+    /// Everything that comes before saving a batch. `None` if its statements have found nothing to
+    /// change.
+    fn work_out(
+        &self,
+        call: &mut Call<'_>,
+        batch: &ChangeBatch,
+    ) -> Result<Option<Ready<'_>>, Refusal> {
+        let mut steps: Vec<RowStep> = Vec::with_capacity(batch.steps.len());
+        // The place in the batch that each of them comes from.
+        let mut origins = Vec::with_capacity(batch.steps.len());
+        for (number, step) in batch.steps.iter().enumerate() {
+            match step {
+                BatchStep::Row(step) => steps.push(step.clone()),
+                BatchStep::Sql { statement, params } => {
+                    // The statement must see what the earlier steps have done.
+                    let before = if steps.is_empty() {
+                        Vec::new()
+                    } else {
+                        let ready = self.apply(call, &steps);
+                        ready
+                            .map_err(|err| err.count_from(&origins))?
+                            .computed
+                            .effect
+                    };
+                    let (app, token) = (call.app, call.token);
+                    let found = (call.checker).compute(app, *statement, params, &before, token);
+                    if token.is_cancelled() {
+                        return Err(Reject::Timeout.into());
+                    }
+                    steps.extend(found?);
+                    if steps.len() > MAX_STEPS {
+                        return Err(Reject::TooLarge.into());
+                    }
+                }
+            }
+            origins.resize(steps.len(), number);
+        }
+        if steps.is_empty() && !batch.steps.is_empty() {
+            return Ok(None);
+        }
+        let ready = self.apply(call, &steps);
+        let mut ready = ready.map_err(|err| err.count_from(&origins))?;
+
+        let used = ready.tx.used_bytes(call.app.id)?;
+        let (more, less) = sizes(&ready.change, &ready.computed.effect);
+        ready.used_bytes = used.saturating_add(more).saturating_sub(less);
+        // An app that is full must still be able to make room.
+        if !steps.iter().all(|step| step.op == Op::Delete) {
+            let too_much = ready.used_bytes > self.limits.app_bytes && more > less;
+            if too_much || !self.has_room(more) {
+                return Err(Reject::Full.into());
+            }
+        }
+        Ok(Some(ready))
+    }
+
+    /// What these steps do, if the app and the person may do it.
+    fn apply(&self, call: &mut Call<'_>, steps: &[RowStep]) -> Result<Ready<'_>, Refusal> {
+        let (app, rights) = (call.app, call.rights);
+        let change = translate(steps, self.own.schema(), rights)?;
+        let tx = self.own.begin(first_space(steps).unwrap_or(0));
         if tx.role()?.is_none_or(|role| role < Role::Writer) {
             return Err(Reject::Denied.into());
         }
-
-        let seen = Seen::new(tx.all(), app, checker, token);
+        let seen = Seen::new(tx.all(), app, call.checker, call.token);
         let computed =
             match (tx.member.compute(&seen, &change)).map_err(|err| failed(&seen, err))? {
                 Ok(computed) => computed,
@@ -319,31 +460,20 @@ impl Writer {
         let checked = seen.checker().check(app, &computed.effect);
         if let Err(err) = checked {
             if is_conflict(&err) {
-                return Err(hidden_conflict(
-                    app,
-                    rights,
-                    &seen,
-                    &change,
-                    &computed.effect,
-                )?);
+                let effect = &computed.effect;
+                return Err(hidden_conflict(app, rights, &seen, &change, effect)?);
             }
             return Err(err.into());
         }
-        if token.is_cancelled() {
+        if call.token.is_cancelled() {
             return Err(Reject::Timeout.into());
         }
-
-        let used = tx.used_bytes(app.id)?;
-        let (more, less) = sizes(&change, &computed.effect);
-        let next = used.saturating_add(more).saturating_sub(less);
-        // An app that is full must still be able to make room.
-        if !batch.only_deletes() {
-            let too_much = next > self.limits.app_bytes && more > less;
-            if too_much || !self.has_room(more) {
-                return Err(Reject::Full.into());
-            }
-        }
-        Ok(tx.save(&computed, app.id, (session, number), next)?)
+        Ok(Ready {
+            tx,
+            change,
+            computed,
+            used_bytes: 0,
+        })
     }
 
     /// Whether an app may still write so many bytes. The rest of the database is for changes from
@@ -390,13 +520,83 @@ fn sizes(change: &Change, effect: &[RowChange]) -> (u64, u64) {
     (more + change.encoded_len() as u64, less)
 }
 
+/// What every step of the work on a batch needs.
+struct Call<'a> {
+    app: &'a Inner,
+    rights: &'a Rights,
+    checker: &'a mut Checker,
+    token: &'a CancelToken,
+}
+
+/// A batch that only has to be written.
+struct Ready<'a> {
+    tx: OwnTx<'a>,
+    change: Change,
+    computed: Computed,
+    /// By the app, afterwards.
+    used_bytes: u64,
+}
+
+/// The answer to a batch.
+trait Outcome: Send + 'static {
+    fn conflict(conflict: Conflict) -> Self;
+    fn rejected(reject: Reject) -> Self;
+}
+
+impl Outcome for Submitted {
+    fn conflict(conflict: Conflict) -> Self {
+        Submitted::Conflict(conflict)
+    }
+
+    fn rejected(reject: Reject) -> Self {
+        Submitted::Rejected(reject)
+    }
+}
+
+impl Outcome for Previewed {
+    fn conflict(conflict: Conflict) -> Self {
+        Previewed::Conflict(conflict)
+    }
+
+    fn rejected(reject: Reject) -> Self {
+        Previewed::Rejected(reject)
+    }
+}
+
 /// Why a batch is not saved.
 enum Refusal {
     Conflict(Conflict),
     Rejected(Reject),
+    /// The app no longer has the rights for a statement. The text says which, for the log.
+    Lost(String),
+    /// fdb has refused a statement that it accepted when the app was opened.
+    Preparing(fdb::Error),
     /// fdb has refused something in the session of the app.
     App(fdb::Error),
     Store(Error),
+}
+
+impl Refusal {
+    /// Replace the numbers of steps by key with those of the steps in the batch.
+    fn count_from(mut self, origins: &[usize]) -> Self {
+        match &mut self {
+            Refusal::Conflict(conflict) => conflict.kind.count_from(origins),
+            Refusal::Rejected(reject) => reject.count_from(origins),
+            _ => {}
+        }
+        self
+    }
+}
+
+impl From<Failure> for Refusal {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Revoked(reason) => Refusal::Lost(reason),
+            Failure::Preparing(err) => Refusal::Preparing(err),
+            Failure::Running(err) => Refusal::App(err),
+            Failure::TooLarge => Reject::TooLarge.into(),
+        }
+    }
 }
 
 impl From<Reject> for Refusal {

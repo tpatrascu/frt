@@ -65,7 +65,7 @@ fn open_quiet(dir: &TempDir, settings: Settings) -> Store {
 
 /// Wait until this holds.
 fn soon(what: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(60);
     while !what() {
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(1));

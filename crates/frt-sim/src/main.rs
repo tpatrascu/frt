@@ -11,6 +11,7 @@ mod rng;
 mod run;
 mod script;
 mod shorten;
+mod statements;
 mod store;
 mod tables;
 mod world;
@@ -21,7 +22,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|apps] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|apps|statements] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -37,16 +38,19 @@ enum Test {
     OldCopies,
     /// Batches of several apps with different rights. Always with fdb.
     Apps,
+    /// SQL statements of an app, compared with fdb. Always with fdb.
+    Statements,
 }
 
 impl Test {
-    const ALL: [Test; 6] = [
+    const ALL: [Test; 7] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
         Test::World,
         Test::OldCopies,
         Test::Apps,
+        Test::Statements,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
 
@@ -58,6 +62,7 @@ impl Test {
             Test::World => "world",
             Test::OldCopies => "old-copies",
             Test::Apps => "apps",
+            Test::Statements => "statements",
         }
     }
 }
@@ -96,7 +101,7 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
             _ => return Err(USAGE.into()),
         }
     }
-    if options.tests == [Test::Apps] {
+    if options.tests == [Test::Apps] || options.tests == [Test::Statements] {
         options.store = StoreKind::Fdb;
     }
     if options.tests == [Test::Crashes] && options.store == StoreKind::Memory {
@@ -132,6 +137,9 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut device = device::Counts::default();
     let mut world = world::Counts::default();
     let mut apps = apps::Counts::default();
+    let mut statements = statements::Counts::default();
+    // The small limit for rows would refuse most statements that change several.
+    let wide = schema.clone().with_row_limit(1 << 20);
     let old_copies = test == Test::OldCopies;
     for number in 0..options.runs {
         let seed = options.seed.wrapping_add(number);
@@ -144,6 +152,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
                 world::run(store, &schema, seed, old_copies, &mut world)
             }
             Test::Apps => apps::run(&schema, seed, &mut apps),
+            Test::Statements => statements::run(&wide, seed, &mut statements),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
         .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
@@ -153,6 +162,11 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Device | Test::Crashes => (device.steps, device.all(), device.too_rare(store)),
         Test::World | Test::OldCopies => (world.events, world.all(), world.too_rare(old_copies)),
         Test::Apps => (apps.steps, apps.all(), apps.too_rare()),
+        Test::Statements => (
+            statements.statements,
+            statements.all(),
+            statements.too_rare(),
+        ),
     };
     println!("{total} steps in {:.1?}", start.elapsed());
     for (name, count) in counts {

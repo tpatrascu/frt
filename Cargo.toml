@@ -12,8 +12,9 @@ frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
 # Always the latest commit: run `cargo update fdb` before the checks.
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
-# The version that fdb uses, so that both read SQL in the same way.
-sqlparser = "0.64"
+# The version that fdb uses, so that both read SQL in the same way. `visitor` finds the columns
+# that an expression uses.
+sqlparser = { version = "0.64", features = ["visitor"] }
 
 # The random runs should notice an overflow instead of continuing with a wrong number.
 [profile.release]

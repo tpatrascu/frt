@@ -8,7 +8,7 @@ use std::time::Duration;
 use fdb::DbConfig;
 use frt_sync::tx::DeviceId;
 
-use crate::app::{App, Query, Shared};
+use crate::app::{App, Package, Shared};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
 use crate::limits::Rate;
@@ -126,19 +126,24 @@ impl Store {
         self.apps.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    /// Give a new app its rights and prepare its queries. If one of them is not allowed, the app
-    /// is not installed.
-    pub fn install(&self, app: AppId, grant: &Grant, queries: &[Query]) -> Result<App> {
+    /// Give a new app its rights and prepare its queries and statements. If one of them does not
+    /// work, the app is not installed.
+    pub fn install<'a>(
+        &self,
+        app: AppId,
+        grant: &Grant,
+        package: impl Into<Package<'a>>,
+    ) -> Result<App> {
         self.own.install(app, grant)?;
-        let opened = self.open_app(app, queries);
-        if let Err(Error::Query { .. }) = opened {
+        let opened = self.open_app(app, package);
+        if let Err(Error::Query { .. } | Error::Statement { .. }) = opened {
             self.remove(app)?;
         }
         opened
     }
 
     /// An app that was installed earlier.
-    pub fn open_app(&self, app: AppId, queries: &[Query]) -> Result<App> {
+    pub fn open_app<'a>(&self, app: AppId, package: impl Into<Package<'a>>) -> Result<App> {
         let shared = {
             // Locked first, so that no change of the grant is missed.
             let mut apps = self.apps();
@@ -148,7 +153,7 @@ impl Store {
         };
         let (own, log) = (Arc::clone(&self.own), Arc::clone(&self.log));
         let threads = (Arc::clone(&self.reader), Arc::clone(&self.writer));
-        App::open(own, app, shared, queries, threads, log)
+        App::open(own, app, shared, package.into(), threads, log)
     }
 
     /// Replace all rights and limits of an app in one step. It goes on running, and calls that are

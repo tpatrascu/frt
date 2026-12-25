@@ -188,7 +188,7 @@ fn random_key(rng: &mut Rng, table: &Table) -> Key {
 }
 
 /// Mostly a value that the column accepts.
-fn random_value(rng: &mut Rng, column: &Column) -> Value {
+pub fn random_value(rng: &mut Rng, column: &Column) -> Value {
     if rng.percent(if column.nullable { 25 } else { 1 }) {
         return Value::Null;
     }

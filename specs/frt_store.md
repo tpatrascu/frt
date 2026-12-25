@@ -193,7 +193,9 @@ A step can also be an `INSERT`, `UPDATE` or `DELETE`. The store runs it as the a
 
 `Preview` runs the staged steps in the same way, returns the changed rows and rolls back.
 
-The limits for time, memory and rows apply to the whole batch. This part is not tested yet.
+The limits for time, memory and rows apply to the whole batch.
+
+**Built and tested in phase D of step S1,** but not with `RETURNING`: the store turns the statement into a query and works out the changes from its rows ([plan, section 8](../plans/store_s1_plan.md)). Phase G corrects this section.
 
 ### 6.3 Answers
 

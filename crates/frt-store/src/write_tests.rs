@@ -13,7 +13,9 @@ use frt_sync::value::{Key, Row, Value};
 
 use crate::answer::Answer;
 use crate::app::App;
-use crate::batch::{BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, Submitted};
+use crate::batch::{
+    BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, RowStep, Submitted,
+};
 use crate::grant::{AppId, Grant, TableGrant};
 use crate::limits::Rate;
 use crate::own::{Person, Role};
@@ -25,17 +27,17 @@ use crate::test_store::{
 };
 use crate::writer::Source;
 
-const APP: AppId = AppId(17);
-const OTHER: AppId = AppId(18);
-const HOME: DeviceId = DeviceId(5);
-const SESSION: u64 = 99;
+pub(crate) const APP: AppId = AppId(17);
+pub(crate) const OTHER: AppId = AppId(18);
+pub(crate) const HOME: DeviceId = DeviceId(5);
+pub(crate) const SESSION: u64 = 99;
 
-fn text(text: &str) -> Value {
+pub(crate) fn text(text: &str) -> Value {
     Value::Text(text.into())
 }
 
-fn step(op: Op, space: u64, id: u64) -> BatchStep {
-    BatchStep {
+fn step(op: Op, space: u64, id: u64) -> RowStep {
+    RowStep {
         table: "tasks".into(),
         op,
         key: vec![Value::UInt64(space), Value::UInt64(id)],
@@ -50,34 +52,35 @@ fn named<T: Clone>(values: &[(&str, T)]) -> Vec<(String, T)> {
     values.iter().map(named).collect()
 }
 
-fn insert(id: u64, set: &[(&str, Value)]) -> BatchStep {
-    BatchStep {
+pub(crate) fn insert(id: u64, set: &[(&str, Value)]) -> RowStep {
+    RowStep {
         set: named(set),
         ..step(Op::Insert, 7, id)
     }
 }
 
-fn update(id: u64, set: &[(&str, Value)]) -> BatchStep {
-    BatchStep {
+pub(crate) fn update(id: u64, set: &[(&str, Value)]) -> RowStep {
+    RowStep {
         set: named(set),
         ..step(Op::Update, 7, id)
     }
 }
 
-fn delete(id: u64) -> BatchStep {
+pub(crate) fn delete(id: u64) -> RowStep {
     step(Op::Delete, 7, id)
 }
 
-fn done(id: u64) -> BatchStep {
+pub(crate) fn done(id: u64) -> RowStep {
     update(id, &[("done", Value::Bool(true))])
 }
 
-fn batch(steps: Vec<BatchStep>) -> ChangeBatch {
+fn batch(steps: Vec<RowStep>) -> ChangeBatch {
+    let steps = steps.into_iter().map(BatchStep::Row).collect();
     ChangeBatch { steps }
 }
 
 /// "Reports", and it may also insert and delete tasks.
-fn editor() -> Grant {
+pub(crate) fn editor() -> Grant {
     let mut grant = reports();
     grant.tables[0].insert = names(&["space", "id", "title", "done"]);
     grant.tables[0].update = names(&["title", "done"]);
@@ -86,7 +89,7 @@ fn editor() -> Grant {
 }
 
 /// Everything in tasks, in all spaces.
-fn all() -> Grant {
+pub(crate) fn all() -> Grant {
     let columns = ["space", "id", "title", "done", "due", "archived", "price"];
     Grant {
         spaces: None,
@@ -103,7 +106,7 @@ fn all() -> Grant {
 }
 
 /// The spaces 7 and 8 with the usual rows. The person may write in 7.
-fn prepare(store: &Store) {
+pub(crate) fn prepare(store: &Store) {
     fill(store);
     store.create_space(7, HOME).unwrap();
     store.create_space(8, HOME).unwrap();
@@ -111,25 +114,25 @@ fn prepare(store: &Store) {
 }
 
 /// On a busy computer, any batch could take too long.
-fn patient() -> Settings {
+pub(crate) fn patient() -> Settings {
     Settings {
         batch_time: Duration::from_secs(60),
         ..Settings::default()
     }
 }
 
-struct Test {
-    dir: TempDir,
-    store: Store,
-    app: App,
-    logged: Logged,
-    number: u64,
+pub(crate) struct Test {
+    pub(crate) dir: TempDir,
+    pub(crate) store: Store,
+    pub(crate) app: App,
+    pub(crate) logged: Logged,
+    pub(crate) number: u64,
 }
 
 const VISIBLE: &str = "SELECT id FROM tasks ORDER BY space, id";
 
 impl Test {
-    fn with(grant: &Grant, settings: Settings) -> Self {
+    pub(crate) fn with(grant: &Grant, settings: Settings) -> Self {
         let dir = TempDir::new();
         let logged = Logged::default();
         let store = open_with(dir.path(), &logged, settings);
@@ -144,16 +147,16 @@ impl Test {
         }
     }
 
-    fn new(grant: &Grant) -> Self {
+    pub(crate) fn new(grant: &Grant) -> Self {
         Self::with(grant, patient())
     }
 
-    fn submit(&mut self, steps: Vec<BatchStep>) -> Result<Submitted, Answer> {
+    pub(crate) fn submit(&mut self, steps: Vec<RowStep>) -> Result<Submitted, Answer> {
         self.number += 1;
         self.app.submit(SESSION, self.number, batch(steps))?.wait()
     }
 
-    fn commit(&mut self, steps: Vec<BatchStep>) -> u64 {
+    pub(crate) fn commit(&mut self, steps: Vec<RowStep>) -> u64 {
         match self.submit(steps) {
             Ok(Submitted::Committed { version }) => version,
             other => panic!("{other:?}"),
@@ -161,21 +164,21 @@ impl Test {
     }
 
     /// Must also have changed nothing.
-    fn refuse(&mut self, steps: Vec<BatchStep>) -> Submitted {
+    pub(crate) fn refuse(&mut self, steps: Vec<RowStep>) -> Submitted {
         let before = content(&self.store);
         let answer = self.submit(steps).unwrap();
         assert_eq!(content(&self.store), before, "{answer:?}");
         answer
     }
 
-    fn reject(&mut self, steps: Vec<BatchStep>) -> Reject {
+    pub(crate) fn reject(&mut self, steps: Vec<RowStep>) -> Reject {
         match self.refuse(steps) {
             Submitted::Rejected(reject) => reject,
             other => panic!("{other:?}"),
         }
     }
 
-    fn conflict(&mut self, steps: Vec<BatchStep>) -> Conflict {
+    pub(crate) fn conflict(&mut self, steps: Vec<RowStep>) -> Conflict {
         match self.refuse(steps) {
             Submitted::Conflict(conflict) => conflict,
             other => panic!("{other:?}"),
@@ -183,10 +186,10 @@ impl Test {
     }
 }
 
-type Rows = Vec<Vec<fdb::Value>>;
+pub(crate) type Rows = Vec<Vec<fdb::Value>>;
 
 /// Everything that saving a batch can change.
-fn content(store: &Store) -> [Rows; 7] {
+pub(crate) fn content(store: &Store) -> [Rows; 7] {
     [
         "tasks ORDER BY space, id",
         "lists ORDER BY space, id",
@@ -207,7 +210,7 @@ fn number(store: &Store, sql: &str) -> u64 {
     }
 }
 
-fn outbox(store: &Store) -> u64 {
+pub(crate) fn outbox(store: &Store) -> u64 {
     number(store, "SELECT count(*) FROM frt_outbox")
 }
 
@@ -216,7 +219,7 @@ fn used(store: &Store) -> u64 {
 }
 
 /// What the app sees of a task.
-fn task(id: u64, title: &str, done: bool) -> CurrentRow {
+pub(crate) fn task(id: u64, title: &str, done: bool) -> CurrentRow {
     let row = vec![
         Value::UInt64(7),
         Value::UInt64(id),
@@ -230,7 +233,7 @@ fn task(id: u64, title: &str, done: bool) -> CurrentRow {
     }
 }
 
-fn nothing(id: u64) -> CurrentRow {
+pub(crate) fn nothing(id: u64) -> CurrentRow {
     CurrentRow {
         table: "tasks".into(),
         key: Key(vec![Value::UInt64(7), Value::UInt64(id)]),

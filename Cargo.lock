@@ -253,7 +253,22 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#85b432a0d3d4441fa491e0685d658ccdf438555c"
+source = "git+file:///home/gigid/dev/fdb?branch=main#a8cb80803c72ad6fa0a3df7c7fe378be07a2751c"
+dependencies = [
+ "arrow-arith",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "arrow-select",
+ "fdb-query",
+ "libc",
+ "sqlparser",
+]
+
+[[package]]
+name = "fdb-query"
+version = "0.1.0"
+source = "git+file:///home/gigid/dev/fdb?branch=main#a8cb80803c72ad6fa0a3df7c7fe378be07a2751c"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -263,7 +278,6 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "getrandom",
- "libc",
  "sqlparser",
  "stacker",
 ]
@@ -553,6 +567,18 @@ checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
 dependencies = [
  "log",
  "recursive",
+ "sqlparser_derive",
+]
+
+[[package]]
+name = "sqlparser_derive"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fa4939c717eaef717f244768d35a5f93c62e1d440865097d2edef7d86ddb7e0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]

@@ -13,7 +13,7 @@ use fdb::{Database, DbConfig, SqlSession};
 use frt_store::answer::Answer;
 use frt_store::app::{App, Query};
 use frt_store::batch::{
-    BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, Submitted,
+    BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, RowStep, Submitted,
 };
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::limits::Rate;
@@ -41,16 +41,16 @@ use crate::tables::{LISTS, SAMPLES, TASKS};
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-const ME: Identity = Identity {
+pub const ME: Identity = Identity {
     device: DeviceId(77),
     person: Person(1),
 };
-const OTHER: DeviceId = DeviceId(3);
-const SPACES: [u64; 2] = [1, 2];
+pub const OTHER: DeviceId = DeviceId(3);
+pub const SPACES: [u64; 2] = [1, 2];
 /// Sees all rows and never writes.
-const OBSERVER: AppId = AppId(1_000);
+pub const OBSERVER: AppId = AppId(1_000);
 
-fn defaults() -> Defaults {
+pub fn defaults() -> Defaults {
     Defaults::from([
         ((TASKS, ColumnNo(4)), Value::Bool(false)),
         ((TASKS, ColumnNo(5)), Value::Int64(1)),
@@ -60,23 +60,23 @@ fn defaults() -> Defaults {
 }
 
 /// The same condition as SQL and as a function.
-type Condition = (&'static str, fn(&Row) -> bool);
+pub type Condition = (&'static str, fn(&Row) -> bool);
 
 /// Rights to one table, for fdb and for the simple version.
 #[derive(Debug, Clone, Copy)]
-struct TableRights {
-    table: TableNo,
-    read: &'static [&'static str],
-    insert: &'static [&'static str],
-    update: &'static [&'static str],
-    delete: bool,
-    condition: Option<Condition>,
+pub struct TableRights {
+    pub table: TableNo,
+    pub read: &'static [&'static str],
+    pub insert: &'static [&'static str],
+    pub update: &'static [&'static str],
+    pub delete: bool,
+    pub condition: Option<Condition>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Rights {
-    space: Option<u64>,
-    tables: &'static [TableRights],
+pub struct Rights {
+    pub space: Option<u64>,
+    pub tables: &'static [TableRights],
 }
 
 const LIST: &[&str] = &["space", "id", "name"];
@@ -87,7 +87,7 @@ const SAMPLE: &[&str] = &[
 ];
 
 /// The kinds of rights that an app can have.
-const RIGHTS: [Rights; 6] = [
+pub const RIGHTS: [Rights; 6] = [
     // Everything.
     Rights {
         space: None,
@@ -222,7 +222,7 @@ fn column_no(table: &Table, name: &str) -> Option<ColumnNo> {
 }
 
 impl Rights {
-    fn grant(&self, schema: &Schema) -> Grant {
+    pub fn grant(&self, schema: &Schema) -> Grant {
         let table = |rights: &TableRights| TableGrant {
             table: schema.table(rights.table).unwrap().name.clone(),
             read: strings(rights.read),
@@ -310,13 +310,9 @@ impl Clone for Model<'_> {
 
 impl Model<'_> {
     /// Replace names, and check what does not depend on rows.
-    fn translate(
-        &self,
-        rights: &Rights,
-        batch: &ChangeBatch,
-    ) -> std::result::Result<Change, Reject> {
+    fn translate(&self, rights: &Rights, batch: &[RowStep]) -> std::result::Result<Change, Reject> {
         let mut steps: Vec<Step> = Vec::new();
-        for (number, from) in batch.steps.iter().enumerate() {
+        for (number, from) in batch.iter().enumerate() {
             steps.push(self.translate_step(rights, &steps, number, from)?);
         }
         let Some(first) = steps.first() else {
@@ -341,7 +337,7 @@ impl Model<'_> {
         rights: &Rights,
         before: &[Step],
         number: usize,
-        from: &BatchStep,
+        from: &RowStep,
     ) -> std::result::Result<Step, Reject> {
         let mut found = None;
         for (no, table) in self.schema.tables() {
@@ -533,7 +529,7 @@ impl Model<'_> {
         }))
     }
 
-    fn fate(&self, app: usize, batch: &ChangeBatch) -> Fate {
+    fn fate(&self, app: usize, batch: &[RowStep]) -> Fate {
         let app = &self.apps[app];
         let rights = &app.rights;
         let change = match self.translate(rights, batch) {
@@ -542,7 +538,7 @@ impl Model<'_> {
         };
         let space = SPACES
             .iter()
-            .position(|space| batch.steps[0].key[0] == Value::UInt64(*space));
+            .position(|space| batch[0].key[0] == Value::UInt64(*space));
         let role = space.and_then(|space| self.roles[space]);
         if !matches!(role, Some(Role::Writer | Role::Owner)) {
             return rejected(Reject::Denied);
@@ -684,7 +680,7 @@ fn sizes(change: &Change, effect: &[RowChange]) -> (usize, usize) {
 }
 
 /// A batch that mostly fits to what the app may do.
-fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> ChangeBatch {
+fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> Vec<RowStep> {
     let rights = &model.apps[app].rights;
     // Mostly about rows that the app sees, and sometimes about any.
     let mut rows = model.rows.tables().clone();
@@ -729,7 +725,7 @@ fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> ChangeBatch {
             .expect
             .iter()
             .map(|(no, value)| (name(*no), value.clone()));
-        let mut step = BatchStep {
+        let mut step = RowStep {
             table: table.name.clone(),
             op: step.op,
             key,
@@ -744,9 +740,7 @@ fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> ChangeBatch {
         }
         step
     });
-    ChangeBatch {
-        steps: steps.collect(),
-    }
+    steps.collect()
 }
 
 /// What happened in all runs.
@@ -880,22 +874,22 @@ fn settings(app_bytes: usize) -> Settings {
     }
 }
 
-fn open(path: &Path, schema: &Schema, app_bytes: usize) -> Result<Store> {
+pub fn open(path: &Path, schema: &Schema, app_bytes: usize) -> Result<Store> {
     let schema = StoreSchema::new(schema.clone(), defaults()).map_err(|err| err.to_string())?;
     let store = Store::open_unsynced(path, schema, ME, settings(app_bytes));
     store.map_err(|err| err.to_string())
 }
 
-fn id(app: usize) -> AppId {
+pub fn id(app: usize) -> AppId {
     AppId(app as u64 + 1)
 }
 
-fn observer_queries(schema: &Schema) -> Vec<Query> {
+pub fn observer_queries(schema: &Schema) -> Vec<Query> {
     let all = |(_, table): (_, &Table)| Query::new(&format!("SELECT * FROM {}", table.name), &[]);
     schema.tables().map(all).collect()
 }
 
-fn observe(schema: &Schema, observer: &App) -> Result<Tables> {
+pub fn observe(schema: &Schema, observer: &App) -> Result<Tables> {
     let mut tables = Tables::new();
     for (number, (no, table)) in schema.tables().enumerate() {
         let mut rows = BTreeMap::new();
@@ -952,8 +946,9 @@ fn check_files(path: &Path, model: &Model) -> Result {
     expect("used bytes", &rows, &expected)
 }
 
-fn submit(app: &App, number: u64, batch: &ChangeBatch) -> std::result::Result<Submitted, Answer> {
-    app.submit(5, number, batch.clone())?.wait()
+fn submit(app: &App, number: u64, batch: &[RowStep]) -> std::result::Result<Submitted, Answer> {
+    let steps = batch.iter().cloned().map(BatchStep::Row).collect();
+    app.submit(5, number, ChangeBatch { steps })?.wait()
 }
 
 /// 10 to 40 random steps of up to three apps.
@@ -1074,7 +1069,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
 struct Submission<'a> {
     app: usize,
     number: u64,
-    batch: &'a ChangeBatch,
+    batch: &'a [RowStep],
 }
 
 impl Submission<'_> {

@@ -1,4 +1,4 @@
-//! One app: its registered queries, and sessions that can do only what it may do.
+//! One app: its registered queries and statements, and sessions that can do only what it may do.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,20 +10,22 @@ use fdb::{
     CancelToken, ExecBatch, IngestDelta, IngestTarget, PreparedStatement, SqlResult, SqlSession,
     StatementKind,
 };
-use frt_sync::schema::{ColumnNo, ColumnType, TableNo};
+use frt_sync::change::MAX_STEPS;
+use frt_sync::schema::{ColumnNo, ColumnType, MAX_CHANGE_ROW_BYTES, TableNo};
 use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
-use frt_sync::value::{Key, Row, Value};
+use frt_sync::value::{Key, Row, Value, row_bytes};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::answer::{Answer, is_outdated};
-use crate::batch::{ChangeBatch, Pending, column_name};
+use crate::batch::{BatchStep, ChangeBatch, Pending, Previewed, RowStep, column_name};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Limits, Rights, quoted};
 use crate::limits::{Allowance, Deadlines, Rate};
-use crate::own::Own;
+use crate::own::{Own, TRYING};
 use crate::reader::{QueryRows, Reader};
+use crate::statement::Statement;
 use crate::store::Log;
 use crate::writer::Writer;
 
@@ -31,6 +33,10 @@ use crate::writer::Writer;
 /// the rights are kept as they are and everything is prepared again, so that nobody loses this race
 /// for ever.
 pub(crate) const REPEATS: usize = 3;
+
+/// The most memory for the query of a statement. Everybody who wants to write waits for it, and a
+/// sort in fdb does not notice that its time is over. With less memory, it sorts smaller parts.
+const STATEMENT_MEMORY_BYTES: u64 = 8 << 20;
 
 /// What all sessions of an app share, also those of several [`App`]s for the same one.
 pub(crate) struct Shared {
@@ -80,7 +86,25 @@ impl Shared {
     }
 }
 
-/// A query from the package of an app. The app calls it by its position in the list.
+/// What an app brings along. It calls each of them by its position in the list.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Package<'a> {
+    pub queries: &'a [Query],
+    /// Each is one `INSERT`, `UPDATE` or `DELETE`, for the batches of the app.
+    pub statements: &'a [Query],
+}
+
+/// An app that only reads, or changes rows by key.
+impl<'a, Q: AsRef<[Query]> + ?Sized> From<&'a Q> for Package<'a> {
+    fn from(queries: &'a Q) -> Self {
+        Package {
+            queries: queries.as_ref(),
+            statements: &[],
+        }
+    }
+}
+
+/// SQL from the package of an app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
     pub sql: String,
@@ -97,7 +121,7 @@ impl Query {
     }
 
     /// Whether the text uses exactly the parameters that have a type.
-    fn check(&self) -> std::result::Result<(), String> {
+    pub(crate) fn check(&self) -> std::result::Result<(), String> {
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, &self.sql).tokenize();
         let used: BTreeSet<_> = (tokens.map_err(|err| err.to_string())?.into_iter())
             .filter_map(|token| match token {
@@ -145,6 +169,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// An installed app.
 pub struct App {
     inner: Arc<Inner>,
+    unchecked: Vec<usize>,
 }
 
 pub(crate) struct Inner {
@@ -152,6 +177,7 @@ pub(crate) struct Inner {
     pub(crate) id: AppId,
     pub(crate) shared: Arc<Shared>,
     queries: Vec<(Query, Prepared)>,
+    statements: Vec<Query>,
     reader: Arc<Reader>,
     writer: Arc<Writer>,
     /// Only for the thread that writes. Not there before the first batch and after a panic.
@@ -162,12 +188,13 @@ pub(crate) struct Inner {
 }
 
 impl App {
-    /// Prepare all queries of the app. Fails if one does not work with its rights.
+    /// Prepare everything that the app brings along. Fails if something does not work with its
+    /// rights.
     pub(crate) fn open(
         own: Arc<Own>,
         id: AppId,
         shared: Arc<Shared>,
-        queries: &[Query],
+        package: Package<'_>,
         (reader, writer): (Arc<Reader>, Arc<Writer>),
         log: Log,
     ) -> Result<Self> {
@@ -175,9 +202,10 @@ impl App {
             own,
             id,
             shared,
-            queries: (queries.iter())
+            queries: (package.queries.iter())
                 .map(|query| (query.clone(), Mutex::new(None)))
                 .collect(),
+            statements: package.statements.to_vec(),
             reader,
             writer,
             checker: Mutex::new(None),
@@ -185,11 +213,25 @@ impl App {
             log,
         });
         let mut session = inner.session(&[StatementKind::Query])?;
-        for number in 0..queries.len() {
+        for number in 0..package.queries.len() {
             inner.prepare_first(&mut session, number)?;
         }
+        let mut unchecked = Vec::new();
+        for number in 0..package.statements.len() {
+            if inner.check_statement(&mut session, number)? {
+                unchecked.push(number);
+            }
+        }
         inner.put_back(session);
-        Ok(Self { inner })
+        Ok(Self { inner, unchecked })
+    }
+
+    /// The statements whose result depends on other rows than those that they change.
+    ///
+    /// The developer of the app should know them. This device computes the result once, and no other
+    /// one checks whether it would be the same there.
+    pub fn unchecked_statements(&self) -> &[usize] {
+        &self.unchecked
     }
 
     pub fn id(&self) -> AppId {
@@ -230,6 +272,13 @@ impl App {
         Writer::submit(&self.inner.writer, &self.inner, (session, number), batch)
     }
 
+    /// What a batch would do if it were submitted now. Looks at it after all waiting batches.
+    ///
+    /// Counts for the rate of the app, because everybody who wants to write waits for it.
+    pub fn preview(&self, batch: ChangeBatch) -> std::result::Result<Pending<Previewed>, Answer> {
+        Writer::preview(&self.inner.writer, &self.inner, batch)
+    }
+
     #[cfg(test)]
     pub(crate) fn checker(&self) -> Result<TestChecker> {
         Ok(TestChecker {
@@ -266,7 +315,10 @@ pub(crate) struct UserSession {
 
 impl UserSession {
     pub(crate) fn set_limits(&mut self, shared: &Shared) -> fdb::Result<()> {
-        let limit = shared.query_memory_bytes.load(Ordering::Relaxed);
+        self.set_memory(shared.query_memory_bytes.load(Ordering::Relaxed))
+    }
+
+    fn set_memory(&mut self, limit: u64) -> fdb::Result<()> {
         if limit != self.query_memory_bytes {
             let name = "statement_memory_limit_bytes";
             self.fdb.set_setting(name, fdb::Value::UInt64(limit))?;
@@ -332,22 +384,61 @@ impl Inner {
         }
     }
 
-    fn prepare_first(&self, session: &mut UserSession, number: usize) -> Result<()> {
-        let error = |reason| Error::Query { number, reason };
-        self.queries[number].0.check().map_err(error)?;
-        let _unchanged = self.own.keep_rights();
+    /// Do something in a session that must not take longer than a query.
+    fn in_time<T>(
+        &self,
+        session: &mut UserSession,
+        call: impl FnOnce(&UserSession) -> fdb::Result<T>,
+    ) -> fdb::Result<T> {
         session.set_limits(&self.shared)?;
         let token = CancelToken::new();
         session.fdb.set_cancel_token(Some(token.clone()));
         let end = Instant::now() + self.shared.query_time();
         let deadline = self.reader.deadlines().at(end, move || token.cancel());
-        let prepared = self.prepared(session, number, false);
+        let result = call(session);
         drop(deadline);
         session.fdb.set_cancel_token(None);
-        prepared.map(|_| ()).map_err(|err| {
-            self.write_log(session, &err);
-            error(err.to_string())
-        })
+        result.inspect_err(|err| self.write_log(session, err))
+    }
+
+    fn prepare_first(&self, session: &mut UserSession, number: usize) -> Result<()> {
+        let error = |reason| Error::Query { number, reason };
+        self.queries[number].0.check().map_err(error)?;
+        let _unchanged = self.own.keep_rights();
+        let prepared = self.in_time(session, |session| self.prepared(session, number, false));
+        prepared.map(|_| ()).map_err(|err| error(err.to_string()))
+    }
+
+    /// Whether a statement works with the rights of the app. Returns whether it depends on other
+    /// rows. The thread that writes prepares it again for itself.
+    fn check_statement(&self, session: &mut UserSession, number: usize) -> Result<bool> {
+        let error = |reason| Error::Statement { number, reason };
+        let all_rights = self.own.keep_rights();
+        let rights = all_rights
+            .get(&self.id)
+            .ok_or(Error::NotInstalled(self.id))?;
+        let from = &self.statements[number];
+        let statement = Statement::new(from, self.own.schema(), rights).map_err(error)?;
+        let prepared = self.in_time(session, |session| session.fdb.prepare(&statement.query));
+        prepared.map_err(|err| error(err.to_string()))?;
+        if let Some(query) = &statement.counts_columns {
+            let prepared = self.in_time(session, |session| session.fdb.prepare(query));
+            prepared.map_err(|_| error("its query has too many columns".into()))?;
+        }
+        Ok(statement.reads_others)
+    }
+
+    /// Whether all statements of a batch exist and get what they need.
+    pub(crate) fn check_params(&self, batch: &ChangeBatch) -> std::result::Result<(), Answer> {
+        for step in &batch.steps {
+            if let BatchStep::Sql { statement, params } = step {
+                let from = self.statements.get(*statement).ok_or(Answer::NotFound)?;
+                if !from.accepts(params) {
+                    return Err(Answer::Invalid);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// What fdb tells an app can leave out the reason, but the log has it.
@@ -379,6 +470,17 @@ pub(crate) struct Checker {
     rights: Arc<Rights>,
     /// The tables as the app sees them, for as long as the rights of all apps do not change.
     known: BTreeMap<TableNo, KnownTable>,
+    /// The same for the statements that were used.
+    statements: BTreeMap<usize, (Statement, PreparedStatement)>,
+}
+
+/// Why a statement has no result.
+pub(crate) enum Failure {
+    /// The app has lost a right since it was opened.
+    Revoked(String),
+    Preparing(fdb::Error),
+    Running(fdb::Error),
+    TooLarge,
 }
 
 struct KnownTable {
@@ -390,9 +492,15 @@ impl Checker {
     pub(crate) fn new(app: &Inner, rights: &Arc<Rights>) -> fdb::Result<Self> {
         Ok(Self {
             rights: Arc::clone(rights),
-            session: app.session(&[StatementKind::Query, StatementKind::Write])?,
+            session: app.session(&TRYING)?,
             known: BTreeMap::new(),
+            statements: BTreeMap::new(),
         })
+    }
+
+    fn forget(&mut self) {
+        self.known.clear();
+        self.statements.clear();
     }
 
     /// Must come before the other calls. fdb only notices that a table is outdated once it gets rows,
@@ -400,14 +508,14 @@ impl Checker {
     pub(crate) fn set_rights(&mut self, rights: &Arc<Rights>) {
         if !Arc::ptr_eq(&self.rights, rights) {
             self.rights = Arc::clone(rights);
-            self.known.clear();
+            self.forget();
         }
     }
 
     fn twice<T>(&mut self, mut call: impl FnMut(&mut Self) -> fdb::Result<T>) -> fdb::Result<T> {
         match call(self) {
             Err(err) if is_outdated(&err) => {
-                self.known.clear();
+                self.forget();
                 call(self)
             }
             result => result,
@@ -470,11 +578,76 @@ impl Checker {
         Ok(None)
     }
 
-    /// Ask fdb whether the app may make this change, and whether it fits to all rows, also to
-    /// those that are hidden.
-    ///
-    /// The rows are complete. fdb only gets the columns that the app reads.
-    pub(crate) fn check(&mut self, app: &Inner, changes: &[RowChange]) -> fdb::Result<()> {
+    /// The steps by key that a statement stands for, if these changes were already made. They must
+    /// have passed [`Self::check`].
+    pub(crate) fn compute(
+        &mut self,
+        app: &Inner,
+        number: usize,
+        params: &[Value],
+        before: &[RowChange],
+        token: &CancelToken,
+    ) -> std::result::Result<Vec<RowStep>, Failure> {
+        let params: Vec<_> = params.iter().map(to_fdb).collect();
+        let memory = app.shared.query_memory_bytes.load(Ordering::Relaxed);
+        let limited = self.session.set_memory(memory.min(STATEMENT_MEMORY_BYTES));
+        limited.map_err(Failure::Running)?;
+        let mut result = self.compute_once(app, number, &params, before, token);
+        if let Err(Failure::Preparing(err) | Failure::Running(err)) = &result
+            && is_outdated(err)
+        {
+            self.forget();
+            result = self.compute_once(app, number, &params, before, token);
+        }
+        self.session
+            .set_limits(&app.shared)
+            .map_err(Failure::Running)?;
+        result
+    }
+
+    fn compute_once(
+        &mut self,
+        app: &Inner,
+        number: usize,
+        params: &[fdb::Value],
+        before: &[RowChange],
+        token: &CancelToken,
+    ) -> std::result::Result<Vec<RowStep>, Failure> {
+        // Everything is prepared before the transaction begins.
+        if !self.statements.contains_key(&number) {
+            let statement = Statement::new(&app.statements[number], app.own.schema(), &self.rights)
+                .map_err(Failure::Revoked)?;
+            let prepared = self.session.fdb.prepare(&statement.query);
+            let prepared = prepared.map_err(Failure::Preparing)?;
+            self.statements.insert(number, (statement, prepared));
+        }
+        let delta = self.delta(app, before).map_err(Failure::Running)?;
+        let (statement, prepared) = &self.statements[&number];
+        let session = &mut self.session.fdb;
+        if delta.is_empty() {
+            return steps(statement, session, prepared, params);
+        }
+        app.own.start_trying(session).map_err(Failure::Running)?;
+        let result = match session.apply_zset(&delta) {
+            Ok(_) => steps(statement, session, prepared, params),
+            Err(err) => Err(Failure::Running(err)),
+        };
+        // Whatever has happened, nothing of it may stay. After the time is over, fdb would refuse
+        // this too.
+        session.set_cancel_token(None);
+        let ended = app.own.end_trying(session);
+        session.set_cancel_token(Some(token.clone()));
+        if let Err(err) = ended {
+            // The transaction ends together with its session.
+            self.session = app.session(&TRYING).map_err(Failure::Running)?;
+            return Err(Failure::Running(err));
+        }
+        result
+    }
+
+    /// The changes in the form that fdb needs. The rows are complete, and fdb only gets the columns
+    /// that the app reads.
+    fn delta(&mut self, app: &Inner, changes: &[RowChange]) -> fdb::Result<Vec<IngestDelta>> {
         let mut tables: BTreeMap<TableNo, (Vec<Vec<fdb::Value>>, Vec<i64>)> = BTreeMap::new();
         for change in changes {
             let (rows, weights) = tables.entry(change.table).or_default();
@@ -486,21 +659,63 @@ impl Checker {
                 }
             }
         }
+        let mut delta = Vec::new();
+        for (no, (rows, weights)) in tables {
+            self.know(app, no)?;
+            let target = self.known[&no].target.clone();
+            let batch = rows_to_record_batch(target.schema(), &rows)?;
+            let rows = ExecBatch::with_weights(batch, weights.into())?;
+            delta.push(IngestDelta { target, rows });
+        }
+        Ok(delta)
+    }
+
+    /// Ask fdb whether the app may make this change, and whether it fits to all rows, also to
+    /// those that are hidden.
+    pub(crate) fn check(&mut self, app: &Inner, changes: &[RowChange]) -> fdb::Result<()> {
         self.twice(|checker| {
-            let mut delta = Vec::new();
-            for (&no, (rows, weights)) in &tables {
-                checker.know(app, no)?;
-                let target = checker.known[&no].target.clone();
-                let batch = rows_to_record_batch(target.schema(), rows)?;
-                let rows = ExecBatch::with_weights(batch, weights.clone().into())?;
-                delta.push(IngestDelta { target, rows });
-            }
+            let delta = checker.delta(app, changes)?;
             if !delta.is_empty() {
                 checker.session.fdb.check_zset(&delta)?;
             }
             Ok(())
         })
     }
+}
+
+/// Run the query of a statement.
+///
+/// The caller has to look at the token afterwards. What a cancelled query has returned means
+/// nothing.
+fn steps(
+    statement: &Statement,
+    session: &SqlSession,
+    prepared: &PreparedStatement,
+    params: &[fdb::Value],
+) -> std::result::Result<Vec<RowStep>, Failure> {
+    let stream = session.execute_prepared_stream(prepared, params);
+    let mut stream = stream.map_err(Failure::Running)?;
+    let (mut steps, mut rows, mut bytes) = (Vec::new(), 0, 0);
+    while let Some(batch) = stream.next_batch() {
+        let batch = batch.map_err(Failure::Running)?;
+        rows += batch.num_rows();
+        if rows > MAX_STEPS {
+            return Err(Failure::TooLarge);
+        }
+        let mut values = Vec::new();
+        batch.append_rows(&mut values).map_err(Failure::Running)?;
+        for row in values {
+            let row = row_from_fdb(row)
+                .map_err(|err| Failure::Running(fdb::Error::SqlExec(err.to_string())))?;
+            bytes += row_bytes(&row);
+            // As with changes, one row is always allowed.
+            if rows > 1 && bytes > MAX_CHANGE_ROW_BYTES {
+                return Err(Failure::TooLarge);
+            }
+            steps.extend(statement.step(row));
+        }
+    }
+    Ok(steps)
 }
 
 /// Checks changes without saving anything.

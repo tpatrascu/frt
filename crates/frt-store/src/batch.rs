@@ -1,6 +1,7 @@
 //! A change batch of an app, and the change of `frt-sync` that it becomes.
 //!
 //! An app names tables and columns as in the schema. Whatever it cannot read has no name for it.
+//! A step can also be a registered SQL statement. It becomes the steps by key that do the same.
 
 use std::collections::BTreeSet;
 use std::sync::mpsc::Receiver;
@@ -20,9 +21,20 @@ pub struct ChangeBatch {
     pub steps: Vec<BatchStep>,
 }
 
+/// Later steps see what the earlier ones have done.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchStep {
+    Row(RowStep),
+    /// A registered `INSERT`, `UPDATE` or `DELETE`, by its position in the list.
+    Sql {
+        statement: usize,
+        params: Vec<Value>,
+    },
+}
+
 /// What happens to one row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchStep {
+pub struct RowStep {
     pub table: String,
     pub op: Op,
     /// The values of the key, in its order. The first one is the space.
@@ -48,6 +60,24 @@ pub enum Submitted {
     Rejected(Reject),
 }
 
+/// What a batch would do now. Nothing was saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Previewed {
+    /// All rows that would be different, sorted by table and key.
+    Changes(Vec<ChangedRow>),
+    Conflict(Conflict),
+    Rejected(Reject),
+}
+
+/// A row before and after a batch, as far as the app may see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedRow {
+    pub table: String,
+    pub key: Key,
+    pub old: Option<Row>,
+    pub new: Option<Row>,
+}
+
 /// The first difference that the store has found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Conflict {
@@ -56,6 +86,7 @@ pub struct Conflict {
     pub rows: Vec<CurrentRow>,
 }
 
+/// Steps are counted as in the batch, so for a statement it is always its own number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConflictKind {
     /// The row to update or delete does not exist.
@@ -143,17 +174,61 @@ pub enum Reject {
     Forgotten,
 }
 
-/// A batch on its way.
-pub struct Pending {
-    pub(crate) answer: Receiver<Result<Submitted, Answer>>,
+/// The answer to a batch on its way.
+pub struct Pending<T = Submitted> {
+    pub(crate) answer: Receiver<Result<T, Answer>>,
 }
 
-impl Pending {
-    /// Wait until the batch is saved or refused.
+impl<T> Pending<T> {
+    /// Wait until the store has looked at the batch.
     ///
     /// After `Closed`, nobody knows whether it was saved. Send it again with the same number.
-    pub fn wait(self) -> Result<Submitted, Answer> {
+    pub fn wait(self) -> Result<T, Answer> {
         self.answer.recv().unwrap_or(Err(Answer::Closed))
+    }
+}
+
+impl From<RowStep> for BatchStep {
+    fn from(step: RowStep) -> Self {
+        BatchStep::Row(step)
+    }
+}
+
+impl ConflictKind {
+    /// Replace the number of a step by key with that of the step in the batch.
+    pub(crate) fn count_from(&mut self, origins: &[usize]) {
+        match self {
+            ConflictKind::Missing { step }
+            | ConflictKind::Exists { step }
+            | ConflictKind::NotExpected { step, .. } => *step = origins[*step],
+            ConflictKind::Taken { .. } => {}
+        }
+    }
+}
+
+impl Reject {
+    /// The same as [`ConflictKind::count_from`].
+    pub(crate) fn count_from(&mut self, origins: &[usize]) {
+        match self {
+            Reject::UnknownTable { step }
+            | Reject::UnknownColumn { step, .. }
+            | Reject::WrongForm { step }
+            | Reject::HiddenColumns { step }
+            | Reject::DeletesOwnRow { step }
+            | Reject::OtherSpace { step }
+            | Reject::WrongType { step, .. }
+            | Reject::TooLong { step, .. }
+            | Reject::NullNotAllowed { step, .. }
+            | Reject::AddToNull { step, .. }
+            | Reject::AddOverflow { step, .. } => *step = origins[*step],
+            Reject::Denied
+            | Reject::Empty
+            | Reject::TooLarge
+            | Reject::Timeout
+            | Reject::Full
+            | Reject::SpaceStopped
+            | Reject::Forgotten => {}
+        }
     }
 }
 
@@ -162,6 +237,13 @@ impl ChangeBatch {
     pub(crate) fn is_too_large(&self) -> bool {
         let mut bytes = 0;
         for step in &self.steps {
+            let step = match step {
+                BatchStep::Row(step) => step,
+                BatchStep::Sql { params, .. } => {
+                    bytes += row_bytes(params);
+                    continue;
+                }
+            };
             bytes += row_bytes(&step.key);
             for (_, value) in step.set.iter().chain(&step.expect) {
                 bytes += match value {
@@ -174,64 +256,60 @@ impl ChangeBatch {
         }
         self.steps.len() > MAX_STEPS || bytes > MAX_CHANGE_BYTES
     }
+}
 
-    /// The space of the first step.
-    pub(crate) fn first_space(&self) -> Option<u64> {
-        match self.steps.first()?.key.first()? {
-            Value::UInt64(space) => Some(*space),
-            _ => None,
+/// The space of the first step.
+pub(crate) fn first_space(steps: &[RowStep]) -> Option<u64> {
+    match steps.first()?.key.first()? {
+        Value::UInt64(space) => Some(*space),
+        _ => None,
+    }
+}
+
+/// Replace names by numbers, fill in defaults, and check that the app may do what each step says.
+/// Whether the rows are within its rights is not known yet.
+pub(crate) fn translate(
+    from: &[RowStep],
+    schema: &StoreSchema,
+    rights: &Rights,
+) -> Result<Change, Reject> {
+    let mut steps = Vec::with_capacity(from.len());
+    let (mut inserted, mut deleted) = (BTreeSet::new(), BTreeSet::new());
+    for (step_no, step) in from.iter().enumerate() {
+        let step = step.translate(step_no, schema, rights)?;
+        let row = (step.table, step.key.clone());
+        // fdb would take this for an update of the visible columns.
+        if step.op == Op::Insert && deleted.contains(&row) && !sees_all(schema, rights, &step) {
+            return Err(Reject::HiddenColumns { step: step_no });
         }
-    }
-
-    pub(crate) fn only_deletes(&self) -> bool {
-        self.steps.iter().all(|step| step.op == Op::Delete)
-    }
-
-    /// Replace names by numbers, fill in defaults, and check that the app may do what each step
-    /// says. Whether the rows are within its rights is not known yet.
-    pub(crate) fn translate(
-        &self,
-        schema: &StoreSchema,
-        rights: &Rights,
-    ) -> Result<Change, Reject> {
-        let mut steps = Vec::with_capacity(self.steps.len());
-        let (mut inserted, mut deleted) = (BTreeSet::new(), BTreeSet::new());
-        for (step_no, step) in self.steps.iter().enumerate() {
-            let step = step.translate(step_no, schema, rights)?;
-            let row = (step.table, step.key.clone());
-            // fdb would take this for an update of the visible columns.
-            if step.op == Op::Insert && deleted.contains(&row) && !sees_all(schema, rights, &step) {
-                return Err(Reject::HiddenColumns { step: step_no });
+        match step.op {
+            Op::Insert => {
+                inserted.insert(row);
             }
-            match step.op {
-                Op::Insert => {
-                    inserted.insert(row);
-                }
-                Op::Delete if inserted.contains(&row) => {
-                    return Err(Reject::DeletesOwnRow { step: step_no });
-                }
-                Op::Delete => {
-                    deleted.insert(row);
-                }
-                Op::Update => {}
+            Op::Delete if inserted.contains(&row) => {
+                return Err(Reject::DeletesOwnRow { step: step_no });
             }
-            steps.push(step);
+            Op::Delete => {
+                deleted.insert(row);
+            }
+            Op::Update => {}
         }
-        let Some(space) = self.first_space() else {
-            // A key that begins with something else has been refused above.
-            return Err(Reject::Empty);
-        };
-        if let Some(step) = (steps.iter()).position(|step| step.key.0[0] != Value::UInt64(space)) {
-            return Err(Reject::OtherSpace { step });
-        }
-        if !rights.has_space(space) {
-            return Err(Reject::Denied);
-        }
-        Change::new(schema.tables(), steps).map_err(|err| match err {
-            Malformed::TooLarge | Malformed::TooManySteps => Reject::TooLarge,
-            _ => Reject::WrongForm { step: 0 },
-        })
+        steps.push(step);
     }
+    let Some(space) = first_space(from) else {
+        // A key that begins with something else has been refused above.
+        return Err(Reject::Empty);
+    };
+    if let Some(step) = (steps.iter()).position(|step| step.key.0[0] != Value::UInt64(space)) {
+        return Err(Reject::OtherSpace { step });
+    }
+    if !rights.has_space(space) {
+        return Err(Reject::Denied);
+    }
+    Change::new(schema.tables(), steps).map_err(|err| match err {
+        Malformed::TooLarge | Malformed::TooManySteps => Reject::TooLarge,
+        _ => Reject::WrongForm { step: 0 },
+    })
 }
 
 fn sees_all(schema: &StoreSchema, rights: &Rights, step: &Step) -> bool {
@@ -240,7 +318,7 @@ fn sees_all(schema: &StoreSchema, rights: &Rights, step: &Step) -> bool {
     columns == read
 }
 
-impl BatchStep {
+impl RowStep {
     fn translate(
         &self,
         step: usize,

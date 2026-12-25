@@ -2,7 +2,7 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to C are done
+- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to D are done
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
 - **Waiting on you:** two changes in fdb (also section 4). Only phase G needs them
 
@@ -49,7 +49,7 @@ I tested fdb with a separate program, used as the store would use it. **The disk
 | Reading a row as the app takes 0.03 ms, `check_zset` 0.08 ms, writing with outbox 0.19 ms | Checking first costs about 0.1 ms per change |
 | **`UPDATE` and `DELETE` hold the writer after they are cancelled,** because their rows must be undone. For 2,000 rows of 100 KB, it took another 3 to 5 s, with three such programs at once | The store never runs the statement of an app. It computes the new rows with a `SELECT` (phase D) |
 | Queries end less than 1 ms after they are cancelled: joins, `LIKE`, endless series. **A large `ORDER BY` can take up to 0.33 s,** measured in phase B with 64 MiB of memory. With 8 MiB it took at most 40 ms | The time limit works for everything that only reads, except for large sorts. Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
-| **A cancelled stream can end without an error,** as if it were complete. Found in phase B: this happened in up to 54 of 60 attempts, although fdb's documentation promises `Cancelled` | The store looks at the token after every batch, and drops whatever came after it was cancelled |
+| **A cancelled stream can end without an error,** as if it were complete. Found in phase B: this happened in up to 54 of 60 attempts, although fdb's documentation promises `Cancelled`. Fixed in fdb `15f00cc` | The store looks at the token after every batch, and drops whatever came after it was cancelled. It keeps doing so |
 | **Planning a query does not count long values.** Reading 200 MB in 2,000 rows used 306 MB with a limit of 16 MiB. Measured again on 2026-12-25: fdb reads long values for its statistics, and an index scan reads 64 rows before it checks their size. Otherwise the limit is kept | Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
 | **Preparing an `UPDATE` or `DELETE` inside an open transaction takes 5 ms,** at 10,000 rows as well as at a million. Outside it takes 0.05 ms, and running it 0.16 ms | Everything is prepared in advance |
 | An open transaction that has changed a row lets every other write to this row fail | Only the writer thread ever writes, also for a `Preview` |
@@ -74,6 +74,7 @@ frt/crates/
     src/reader.rs          threads for queries
     src/batch.rs           change batch -> change of frt-sync
     src/statement.rs       SQL statement -> steps by key
+    src/deep.rs            room for reading deeply nested SQL
     src/seen.rs            the rows as far as an app may see them
     src/writer.rs          queue and the one thread that writes
     src/limits.rs          deadlines, from C on also rate and bytes
@@ -84,6 +85,7 @@ frt/crates/
   frt-sync/                small additions, see phase C
   frt-sim/
     src/apps.rs            random runs with several apps, `--test apps`
+    src/statements.rs      random SQL statements, compared with fdb, `--test statements`
 ```
 
 `own.rs` is the only file that may use a session without a user, or an `OwnedTransaction`. A test searches the other files for it.
@@ -204,6 +206,8 @@ D1 to D4 were accepted on 2026-12-25.
    | `expect` | Old values of all columns of this table in `WHERE` and `SET`, except those that only `add` uses |
 
    A column inside a subquery also counts if this table has one of that name. That can only make `expect` stricter.
+
+   A counter that was `NULL` stays `NULL`. This goes into `expect`, because the sum would do something on a device where it has a number.
 3. `DELETE` works the same way without new values. `INSERT ... SELECT` runs its query, and `INSERT ... VALUES` is turned into one. The store fills in the defaults.
 4. **Refuse at installation,** with a reason for the developer: `MERGE`, `TRUNCATE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, `RETURNING`, changing a key column, views as targets, and more than one statement. Each of them can be added later. Conditions on other rows, such as a subquery, get a warning, because no other device checks them.
 5. Stop after 10,000 rows, 32 MB or 0.5 s, and answer `Rejected(TooLarge)` or `Timeout`. Nothing has been written then.
@@ -266,6 +270,7 @@ The same as in the [sync plan](sync_two_stores_plan.md#11-checks-for-every-phase
 
 ```sh
 cargo run --locked --release -p frt-sim -- --test apps --runs 500
+cargo run --locked --release -p frt-sim -- --test statements --runs 100   # from D
 ```
 
 - **Independent runs go side by side,** but at most as many as the computer has cores to spare, and never during a measurement.

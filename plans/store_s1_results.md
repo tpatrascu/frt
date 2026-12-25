@@ -140,3 +140,53 @@ An unaltered copy served as a control, and nothing was found in it.
 - **F:** The limit for the size of a change counts hidden columns too, because other devices apply the same limit. Near 32 MB, an app could learn something about their size.
 - **F:** A change of rights can wait for a query, and then writing waits for both, at most for the 2 s of a query.
 - **G:** What a batch costs, and how late one ends that takes too long. With a limit of 30 ms, 10,000 steps ended 37 to 110 ms late in an optimized build on a busy computer. That includes making the batch in the test.
+
+## D — SQL statements
+
+**Done** on 2026-12-25 with fdb `a8cb808`. The planted mistakes were tried with `15f00cc`, before fdb was split into crates. An app registers its statements together with its queries, in a `Package`. A batch names them by number, and `App::preview` shows what a batch would do. The new files are `statement.rs` and `deep.rs`, and `statements.rs` in `frt-sim`.
+
+| Exit check | Result |
+| --- | --- |
+| Random statements do the same as in fdb, or both fail | 125,053 statements in 2,100 runs without an unexplained difference. In a copy, fdb runs the original statement as the same app |
+| A second device whose rows differ refuses the change exactly if the statement used the column | 15,237 changes, each with one other value. 1,632 were refused because the column was used, and 138 because a counter was `NULL` |
+| `Preview` leaves the files as they are | Compared 4,094 times, byte by byte |
+| `Preview` shows what the same batch then does | Yes, for every batch of these runs, also if it is refused |
+| Everything from phases A to C | All tests and all random runs still pass |
+
+**Where the store and fdb differ.** The runs accept only these differences. For a single statement they check that the reason holds, and for several at once only partly:
+
+| Difference | Times | Reason |
+| --- | --- | --- |
+| Only the store refuses: several spaces | 2,903 | D2 |
+| Only the store refuses: the person has no role in the space | 513 | fdb does not know roles |
+| Only the store refuses: a text is too long | 260 | fdb does not know the lengths of the schema |
+| Only the store refuses: a batch deletes its own row, or inserts one again without seeing all columns | 18 | As by key, see phase C |
+| Only fdb refuses: a unique value is taken for a moment | 23 | fdb looks after every row, and the store at the end |
+| Only fdb refuses: computing fails for a row that another part of the condition rules out | 3 | An `UPDATE` in fdb looks at every part of the condition, and a query does not have to |
+| Another `NaN` | 0, and 3 in two earlier rounds | A calculation with several of them can return any. Other devices get the value itself |
+
+**Planted mistakes.** I tried 40, each in a copy of the code, and 37 are found now. An unaltered copy served as a control, and nothing was found in it.
+
+- **Two were missed at first.** The columns of an added amount were not expected, and the rows of a statement were not counted. With the second one, an `UPDATE` over more than 10,000 rows leaves some out without an error if most of them stay as they are. Both have a fixed test now, and so do four limits that had none: memory, bytes, parameters, and the rate of previews.
+- **Three are not found because they change no answer:** a second check catches each. They are the rollback with a cancelled token (the session is thrown away then), the look at the token after a query (fdb now reports the cancellation), and the number of steps of all statements together (the change is refused later).
+
+### Mistake that the runs found
+
+- **The simple version did not know that `c - $1` cannot always become a sum.** The opposite of the smallest number does not fit into 64 bits. The store was right: it sends the result, and expects the old value. This happened in 2 of about 107,000 statements of an earlier round. Now the simple version knows it, and there is a fixed test.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **The store puts the statement together again from the parts that it has understood,** and compares both. If they differ, it refuses the statement | A part that is overlooked, such as a `LIMIT`, would otherwise change the wrong rows |
+| A statement has at most 16 KB, and is read in a thread with a large stack. The same thread reads the conditions of grants | `1+1+1...` calls the parser's functions once for each level. A long one could end the whole process |
+| The query of a statement gets at most 8 MiB of memory | A large sort cannot be cancelled, and everybody who writes waits for it |
+| **If the statements of a batch find nothing to change, the answer is `Committed`,** but the number is not remembered | Nothing was written. If the batch comes again, it is as if it had arrived only then |
+| A `Preview` counts for the rate of the app | It uses the thread that writes |
+| Conflicts and reasons name the step of the batch, also if a statement became many steps | The app knows only its own steps |
+| `App::unchecked_statements` names the statements that depend on other rows | The plan wants a warning. The host can show it to the developer |
+
+### Open for the next phases
+
+- **F:** A batch with many statements computes everything before each of them again. The 0.5 s of D4 limit this.
+- **G:** What a statement costs compared with fdb's own, and how late one ends that takes too long.

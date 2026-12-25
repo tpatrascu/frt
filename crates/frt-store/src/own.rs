@@ -301,7 +301,7 @@ impl Own {
             // known if nothing was committed in between. Beginning takes far less time than a
             // commit, so this hardly ever repeats.
             let before = db.latest_commit_ts();
-            transaction(session, "BEGIN")?;
+            transaction(session, "BEGIN", &[StatementKind::Query])?;
             if db.latest_commit_ts() == before {
                 return Ok(before);
             }
@@ -312,9 +312,20 @@ impl Own {
     /// Give the version free. Works also if there is no transaction.
     pub(crate) fn end_reading(&self, session: &mut SqlSession) -> fdb::Result<()> {
         if session.in_transaction() {
-            transaction(session, "ROLLBACK")?;
+            transaction(session, "ROLLBACK", &[StatementKind::Query])?;
         }
         Ok(())
+    }
+
+    /// Begin a transaction in the session of an app that writes, to see what a change would do.
+    ///
+    /// Until [`Own::end_trying`], nobody else can write the rows that are changed in it.
+    pub(crate) fn start_trying(&self, session: &mut SqlSession) -> fdb::Result<()> {
+        transaction(session, "BEGIN", &TRYING)
+    }
+
+    pub(crate) fn end_trying(&self, session: &mut SqlSession) -> fdb::Result<()> {
+        transaction(session, "ROLLBACK", &TRYING)
     }
 
     /// The rights of all apps and the roles stay as they are while the guard exists.
@@ -748,8 +759,11 @@ impl Own {
     }
 }
 
-/// Begin or end a transaction in a session that only allows queries.
-fn transaction(session: &mut SqlSession, sql: &str) -> fdb::Result<()> {
+/// What the thread that writes does as an app.
+pub(crate) const TRYING: [StatementKind; 2] = [StatementKind::Query, StatementKind::Write];
+
+/// Begin or end a transaction in a session that only allows these `kinds`.
+fn transaction(session: &mut SqlSession, sql: &str, kinds: &[StatementKind]) -> fdb::Result<()> {
     session.set_allowed(&[StatementKind::Transaction]);
     let result = loop {
         // Also this fails if the rights of any app change meanwhile, although it needs none.
@@ -758,7 +772,7 @@ fn transaction(session: &mut SqlSession, sql: &str) -> fdb::Result<()> {
             result => break result,
         }
     };
-    session.set_allowed(&[StatementKind::Query]);
+    session.set_allowed(kinds);
     result.map(|_| ())
 }
 
