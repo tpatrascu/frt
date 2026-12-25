@@ -5,7 +5,7 @@
 **Based on:** your answers in [1.1](#11-what-is-decided), the specifications in `../fdb/specs`, and measurements made for this document at fdb commit `1be4416` ([appendix A](#appendix-a-measurements-and-tests)).
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
 **Also builds on:** fdb's [users and permissions](../../fdb/specs/users_permissions.md), which are complete at commit `7017bb2` ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
-**New in this revision:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 at commit `867cf71`. The split of fdb (FI-13) is specified, but not built ([12.3](#123-improvements-for-frt)). Nothing was measured again for this document.
+**New in this revision:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 at commit `867cf71`. The split of fdb (FI-13) is built and checked since 2026-12-25, so step 1 can begin with views in the app ([12.3](#123-improvements-for-frt)). Nothing was measured again for this document.
 **Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
 ## 1. Summary
@@ -623,7 +623,7 @@ In both places, from the first version on:
 - **In the store:** fdb views accept no parameters (`$1`), and one view per list or per user would make every commit slower. So create one view per query shape, and let the store filter its delta for each subscriber. This part is new code. A view contains only what its creator may read, so apps share one only if they have the same rights.
 - **In the app:** a bundle from the store already is a Z-set, so it can go straight into the app's circuit ([app library](frt_app.md#45-views-in-the-app)). The app can compute only with rows it was given, so this needs no new rights. Typing in a search field no longer creates views in the database.
 
-**What it takes in fdb.** DBSP, SQL and execution must work without storage. fdb has a [specification](../../fdb/specs/crates.md) for this: one new crate, `fdb-query`, with a type `LocalView` that runs a view without a database. **It is not built yet,** and comes before everything that uses it. A trial in a throwaway copy worked:
+**What it takes in fdb.** DBSP, SQL and execution must work without storage. fdb has a crate for this, `fdb-query` ([specification](../../fdb/specs/crates.md)), with a type `LocalView` that runs a view without a database ([how to use it](../../fdb/docs/RUST_API.md#views-without-a-database-localrs)). **It is built and checked** ([results](../../fdb/plans/crates_results.md#14-q10--release-checks)). The numbers here are from the trial before:
 
 | 10,000 rows in the app | Create the view | Change one row, median | Memory, and the most while creating |
 | --- | --- | --- | --- |
@@ -939,7 +939,7 @@ fdb has these since commit `867cf71` ([specification](../../fdb/specs/frt_improv
 
 | Change | For | When |
 | --- | --- | --- |
-| FI-13: a [crate](../../fdb/specs/crates.md) for SQL, execution and DBSP without storage. Specified, not built | DBSP in the app ([9.4](#94-where-dbsp-runs)) | In step 1. It can start now |
+| FI-13: a [crate](../../fdb/specs/crates.md) for SQL, execution and DBSP without storage. Built and checked since 2026-12-25 | DBSP in the app ([9.4](#94-where-dbsp-runs)) | Done, step 1 can use it |
 | Write results directly into a region | Removes the last copy | Later, if a profile shows the need |
 
 No longer needed: `PREPARE`, a durability option per transaction and CPU limits per session. The design solves these outside fdb.

@@ -116,7 +116,7 @@ The library then asks only for the range around the visible part, and moves it w
 
 ### 4.5 Views in the app
 
-The library contains fdb's SQL and DBSP parts without storage. They will be the crate `fdb-query`, which is [specified](../../fdb/specs/crates.md) but not built yet. A view in the app reads live queries and staged changes instead of tables:
+The library contains fdb's SQL and DBSP parts without storage. They are the crate `fdb-query` ([specification](../../fdb/specs/crates.md), [how to use it](../../fdb/docs/RUST_API.md#views-without-a-database-localrs)). A view in the app reads live queries and staged changes instead of tables:
 
 ```rust
 local_view! {
