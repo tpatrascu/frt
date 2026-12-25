@@ -6,6 +6,7 @@
 
 #[cfg(feature = "arrow")]
 pub mod arrow;
+pub mod buffer;
 pub mod channel;
 #[path = "loop.rs"]
 pub mod event_loop;
@@ -13,6 +14,7 @@ pub mod frame;
 pub mod handle;
 pub mod region;
 pub mod socket;
+pub mod staging;
 pub mod transport;
 pub mod wire;
 
@@ -20,6 +22,10 @@ pub mod wire;
 pub use arrow::{
     ArrowIpcError, BatchDesc, BufferRef, ColumnDesc, PackedBatch, UnpackedBatch, pack_record_batch,
     unpack_record_batch,
+};
+pub use buffer::{
+    BufferId, BufferPool, DEFAULT_MAX_BUFFER_POOL_BYTES, DEFAULT_MAX_BUFFERS, SealedBuffer,
+    WritableBuffer,
 };
 pub use channel::{
     ChannelMode, ChannelState, CloseReason, DEFAULT_CALL_TIMEOUT, MAX_OPEN_CALLS,
@@ -43,6 +49,10 @@ pub use region::{
 };
 pub use socket::{
     ChannelPair, ReceivedFrame, RecvBorrow, RecvError, RecvOutcome, SendError, Socket,
+};
+pub use staging::{
+    DEFAULT_MAX_STAGING_AREAS, DEFAULT_MAX_STAGING_POOL_BYTES, StagingId, StagingPool,
+    WritableStaging, atomic_copy_to_vec,
 };
 pub use transport::{ClientStream, ClientTransport, TypedStream};
 pub use wire::{

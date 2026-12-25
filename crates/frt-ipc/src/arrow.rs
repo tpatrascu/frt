@@ -1046,7 +1046,7 @@ mod tests {
     use super::*;
     use crate::frame::FrameHeader;
     use crate::handle::{Handle, RegionFd};
-    use crate::socket::{ChannelPair, RecvOutcome};
+    use crate::socket::{ChannelPair, RecvOutcome, Socket};
     use crate::wire::decode;
     use arrow_array::builder::{BinaryViewBuilder, Int64Builder, ListBuilder, StringViewBuilder};
     use arrow_array::{
@@ -1055,7 +1055,10 @@ mod tests {
     };
     use arrow_buffer::NullBuffer;
     use arrow_schema::{Field, Schema};
-    use std::os::fd::{AsFd, AsRawFd};
+    use std::io;
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
 
     fn all_fdb_types_batch() -> (SchemaRef, RecordBatch, Vec<i64>) {
         let mut sv = StringViewBuilder::new();
@@ -1164,112 +1167,136 @@ mod tests {
     }
 
     #[test]
-    fn pack_and_unpack_every_fdb_type_zero_copy_across_two_processes() {
+    #[ignore = "helper subprocess invoked by pack_and_unpack_every_fdb_type_zero_copy_across_two_processes"]
+    fn child_unpack_all_fdb_types_zero_copy() {
+        let Ok(raw_str) = std::env::var("FRT_IPC_ARROW_CHILD_FD") else {
+            return;
+        };
+        let raw_fd: i32 = raw_str.parse().unwrap();
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let app_sock = Socket::from_owned_fd(fd, false).unwrap();
+
         let (schema, batch, weights) = all_fdb_types_batch();
-        let (srv_sock, app_sock) = ChannelPair::service_to_app().unwrap();
+        let mut map = RegionMap::new();
 
-        let pid = unsafe { libc::fork() };
-        assert!(pid >= 0, "fork failed");
+        // 1. Receive region announcement
+        let reg_frame = loop {
+            match app_sock.recv_frame().unwrap() {
+                RecvOutcome::Frame(f) => break f,
+                RecvOutcome::WouldBlock => std::thread::yield_now(),
+                RecvOutcome::Closed => panic!("closed"),
+            }
+        };
+        let reg_id = RegionId(u32::from_le_bytes(
+            reg_frame.payload[0..4].try_into().unwrap(),
+        ));
+        let reg_size = u64::from_le_bytes(reg_frame.payload[4..12].try_into().unwrap());
+        let mut hs = reg_frame.handles;
+        let rfd = RegionFd::from_received(hs.take(0).unwrap()).unwrap();
+        let mapped = map.insert(reg_id, rfd, reg_size).unwrap();
 
-        if pid == 0 {
-            // Child process (app side): receives RegionFd + encoded BatchDesc, maps read-only,
-            // unpacks zero-copy, verifies every value and pointer range!
-            drop(srv_sock);
-            let mut map = RegionMap::new();
+        // 2. Receive BatchDesc
+        let desc_frame = loop {
+            match app_sock.recv_frame().unwrap() {
+                RecvOutcome::Frame(f) => break f,
+                RecvOutcome::WouldBlock => std::thread::yield_now(),
+                RecvOutcome::Closed => panic!("closed"),
+            }
+        };
+        let desc = decode(&desc_frame.payload, BatchDesc::decode).unwrap();
+        let unpacked = unpack_record_batch(&map, Arc::clone(&schema), &desc).unwrap();
 
-            // 1. Receive region announcement
-            let reg_frame = loop {
-                match app_sock.recv_frame().unwrap() {
-                    RecvOutcome::Frame(f) => break f,
-                    RecvOutcome::WouldBlock => std::thread::yield_now(),
-                    RecvOutcome::Closed => panic!("closed"),
-                }
-            };
-            let reg_id = RegionId(u32::from_le_bytes(
-                reg_frame.payload[0..4].try_into().unwrap(),
-            ));
-            let reg_size = u64::from_le_bytes(reg_frame.payload[4..12].try_into().unwrap());
-            let mut hs = reg_frame.handles;
-            let rfd = RegionFd::from_received(hs.take(0).unwrap()).unwrap();
-            let mapped = map.insert(reg_id, rfd, reg_size).unwrap();
+        assert_eq!(unpacked.batch, batch);
+        assert_eq!(unpacked.weights.as_deref(), Some(weights.as_slice()));
 
-            // 2. Receive BatchDesc
-            let desc_frame = loop {
-                match app_sock.recv_frame().unwrap() {
-                    RecvOutcome::Frame(f) => break f,
-                    RecvOutcome::WouldBlock => std::thread::yield_now(),
-                    RecvOutcome::Closed => panic!("closed"),
-                }
-            };
-            let desc = decode(&desc_frame.payload, BatchDesc::decode).unwrap();
-            let unpacked = unpack_record_batch(&map, Arc::clone(&schema), &desc).unwrap();
-
-            assert_eq!(unpacked.batch, batch);
-            assert_eq!(unpacked.weights.as_deref(), Some(weights.as_slice()));
-
-            // Verify ZERO COPY: every non-empty Arrow buffer and weight buffer pointer lies
-            // directly inside `mapped`'s virtual address range!
-            let w_buf = unpacked.weights.as_ref().unwrap().inner();
-            assert!(mapped.contains_ptr(w_buf.as_ptr(), w_buf.len()));
-            for col in unpacked.batch.columns() {
-                let data = col.to_data();
-                for buf in data.buffers() {
-                    if !buf.is_empty() {
-                        assert!(
-                            mapped.contains_ptr(buf.as_ptr(), buf.len()),
-                            "buffer not zero-copy inside mapped region"
-                        );
-                    }
-                }
-                if let Some(nulls) = data.nulls() {
-                    let nb = nulls.buffer();
-                    assert!(mapped.contains_ptr(nb.as_ptr(), nb.len()));
+        // Verify ZERO COPY: every non-empty Arrow buffer and weight buffer pointer lies
+        // directly inside `mapped`'s virtual address range!
+        let w_buf = unpacked.weights.as_ref().unwrap().inner();
+        assert!(mapped.contains_ptr(w_buf.as_ptr(), w_buf.len()));
+        for col in unpacked.batch.columns() {
+            let data = col.to_data();
+            for buf in data.buffers() {
+                if !buf.is_empty() {
+                    assert!(
+                        mapped.contains_ptr(buf.as_ptr(), buf.len()),
+                        "buffer not zero-copy inside mapped region"
+                    );
                 }
             }
-
-            // Reply OK to parent
-            app_sock
-                .send_frame(FrameHeader::call(0, 1, 0, 0), b"OK", &[])
-                .unwrap();
-            unsafe { libc::_exit(0) };
-        } else {
-            // Parent process (store side)
-            drop(app_sock);
-            let mut pool = RegionPool::new();
-            let packed = pack_record_batch(&mut pool, 1, &batch, Some(&weights)).unwrap();
-            let ann = packed.new_region.expect("initial region announcement");
-
-            let mut reg_payload = Vec::with_capacity(12);
-            reg_payload.extend_from_slice(&ann.id.0.to_le_bytes());
-            reg_payload.extend_from_slice(&ann.size.to_le_bytes());
-            srv_sock
-                .send_frame(
-                    FrameHeader::event(0, 1),
-                    &reg_payload,
-                    &[ann.fd.as_fd().as_raw_fd()],
-                )
-                .unwrap();
-
-            let mut enc = Encoder::new();
-            packed.desc.encode(&mut enc).unwrap();
-            srv_sock
-                .send_frame(FrameHeader::event(1, 0), enc.bytes(), &[])
-                .unwrap();
-
-            // Wait for OK from child
-            let ack = loop {
-                match srv_sock.recv_frame().unwrap() {
-                    RecvOutcome::Frame(f) => break f,
-                    RecvOutcome::WouldBlock => std::thread::yield_now(),
-                    RecvOutcome::Closed => panic!("child closed early"),
-                }
-            };
-            assert_eq!(ack.payload, b"OK");
-
-            let mut status = 0;
-            unsafe { libc::waitpid(pid, &mut status, 0) };
-            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+            if let Some(nulls) = data.nulls() {
+                let nb = nulls.buffer();
+                assert!(mapped.contains_ptr(nb.as_ptr(), nb.len()));
+            }
         }
+
+        // Reply OK to parent
+        app_sock
+            .send_frame(FrameHeader::call(0, 1, 0, 0), b"OK", &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn pack_and_unpack_every_fdb_type_zero_copy_across_two_processes() {
+        let (_schema, batch, weights) = all_fdb_types_batch();
+        let (srv_sock, app_sock) = ChannelPair::service_to_app().unwrap();
+        let child_fd = app_sock.as_raw_fd();
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "arrow::tests::child_unpack_all_fdb_types_zero_copy",
+            "--ignored",
+        ])
+        .env("FRT_IPC_ARROW_CHILD_FD", child_fd.to_string());
+        // SAFETY: `pre_exec` only calls async-signal-safe `fcntl` to clear `FD_CLOEXEC` on `child_fd`.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(child_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(child_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(app_sock);
+
+        let mut pool = RegionPool::new();
+        let packed = pack_record_batch(&mut pool, 1, &batch, Some(&weights)).unwrap();
+        let ann = packed.new_region.expect("initial region announcement");
+
+        let mut reg_payload = Vec::with_capacity(12);
+        reg_payload.extend_from_slice(&ann.id.0.to_le_bytes());
+        reg_payload.extend_from_slice(&ann.size.to_le_bytes());
+        srv_sock
+            .send_frame(
+                FrameHeader::event(0, 1),
+                &reg_payload,
+                &[ann.fd.as_fd().as_raw_fd()],
+            )
+            .unwrap();
+
+        let mut enc = Encoder::new();
+        packed.desc.encode(&mut enc).unwrap();
+        srv_sock
+            .send_frame(FrameHeader::event(1, 0), enc.bytes(), &[])
+            .unwrap();
+
+        // Wait for OK from child
+        let ack = loop {
+            match srv_sock.recv_frame().unwrap() {
+                RecvOutcome::Frame(f) => break f,
+                RecvOutcome::WouldBlock => std::thread::yield_now(),
+                RecvOutcome::Closed => panic!("child closed early"),
+            }
+        };
+        assert_eq!(ack.payload, b"OK");
+
+        let status = child.wait().unwrap();
+        assert!(status.success(), "child unpack process failed: {status}");
     }
 
     #[test]
