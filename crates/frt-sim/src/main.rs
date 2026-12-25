@@ -1,5 +1,6 @@
-//! Random runs that compare `frt-sync` with a simple version of the same rules.
+//! Random runs that compare `frt-sync` and `frt-store` with simple versions of the same rules.
 
+mod apps;
 mod bytes;
 mod crash_copy;
 mod device;
@@ -20,7 +21,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|apps] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -34,15 +35,18 @@ enum Test {
     World,
     /// The same, and devices also return to older files.
     OldCopies,
+    /// Batches of several apps with different rights. Always with fdb.
+    Apps,
 }
 
 impl Test {
-    const ALL: [Test; 5] = [
+    const ALL: [Test; 6] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
         Test::World,
         Test::OldCopies,
+        Test::Apps,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
 
@@ -53,6 +57,7 @@ impl Test {
             Test::Crashes => "crashes",
             Test::World => "world",
             Test::OldCopies => "old-copies",
+            Test::Apps => "apps",
         }
     }
 }
@@ -91,6 +96,9 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
             _ => return Err(USAGE.into()),
         }
     }
+    if options.tests == [Test::Apps] {
+        options.store = StoreKind::Fdb;
+    }
     if options.tests == [Test::Crashes] && options.store == StoreKind::Memory {
         return Err("crashes need --store fdb".into());
     }
@@ -123,6 +131,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut changes = run::Counts::default();
     let mut device = device::Counts::default();
     let mut world = world::Counts::default();
+    let mut apps = apps::Counts::default();
     let old_copies = test == Test::OldCopies;
     for number in 0..options.runs {
         let seed = options.seed.wrapping_add(number);
@@ -134,6 +143,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::World | Test::OldCopies => {
                 world::run(store, &schema, seed, old_copies, &mut world)
             }
+            Test::Apps => apps::run(&schema, seed, &mut apps),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
         .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
@@ -142,6 +152,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Changes => (changes.changes, changes.all(), changes.too_rare()),
         Test::Device | Test::Crashes => (device.steps, device.all(), device.too_rare(store)),
         Test::World | Test::OldCopies => (world.events, world.all(), world.too_rare(old_copies)),
+        Test::Apps => (apps.steps, apps.all(), apps.too_rare()),
     };
     println!("{total} steps in {:.1?}", start.elapsed());
     for (name, count) in counts {

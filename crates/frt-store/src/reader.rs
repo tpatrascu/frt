@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use fdb::{CancelToken, ExecBatch, PreparedStatement, SqlBatchStream};
 
 use crate::answer::{Answer, answer, answer_to_preparing_again, is_outdated};
-use crate::app::{Inner, LAST_REPEAT, REPEATS, UserSession};
+use crate::app::{Inner, REPEATS, UserSession};
 use crate::grant::AppId;
 use crate::limits::{Deadline, Deadlines};
 
@@ -537,13 +537,14 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
     let mut attempt = 0;
     loop {
         let begun = {
-            let _unchanged = (attempt >= REPEATS).then(|| call.app.own.keep_rights());
-            begin(call, session)
+            let last = attempt == REPEATS;
+            let _unchanged = last.then(|| call.app.own.keep_rights());
+            begin(call, session, last)
         };
         let begun = match begun {
             Ok(begun) => begun,
             Err(Failure::Preparing(err) | Failure::Running(err))
-                if attempt < LAST_REPEAT && is_outdated(&err) =>
+                if attempt < REPEATS && is_outdated(&err) =>
             {
                 attempt += 1;
                 continue;
@@ -597,10 +598,15 @@ fn next_batch(call: &Call, stream: &mut SqlBatchStream<'_>) -> fdb::Result<Optio
 /// The query always is one batch ahead of the receiver. A result that fits into one batch is thus
 /// complete at once, and a change of rights cannot come in between. Of the others, no batch is
 /// handed out if the rights have changed since it was computed.
-fn begin<'a>(call: &Call, session: &'a mut UserSession) -> Result<Begun<'a>, Failure> {
+fn begin<'a>(
+    call: &Call,
+    session: &'a mut UserSession,
+    prepare_again: bool,
+) -> Result<Begun<'a>, Failure> {
     let own = &call.app.own;
     own.end_reading(&mut session.fdb)?;
-    let statement = (call.app.prepared(session, call.number)).map_err(Failure::Preparing)?;
+    let statement = call.app.prepared(session, call.number, prepare_again);
+    let statement = statement.map_err(Failure::Preparing)?;
     let version = own.start_reading(&mut session.fdb)?;
     let begun = (session.fdb)
         .execute_prepared_stream(&statement, &call.params)

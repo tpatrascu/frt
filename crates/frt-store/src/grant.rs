@@ -3,10 +3,11 @@
 //! The person using the device has approved a grant, but its texts may come from the app. So all
 //! names must be in the schema, and a condition must be a single expression.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use frt_sync::change::{Malformed, Reader, Writer};
-use frt_sync::schema::{ColumnNo, Schema, Table};
+use frt_sync::schema::{ColumnNo, Schema, Table, TableNo};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
@@ -75,7 +76,7 @@ impl Default for Limits {
     }
 }
 
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -116,6 +117,44 @@ fn columns(table: &Table, what: &str, names: &[String]) -> Result<Vec<ColumnNo>,
         found.push(no);
     }
     Ok(found)
+}
+
+/// A grant with numbers instead of names.
+///
+/// fdb only sees which rows are different after a change. What a change *says* goes to other
+/// devices too, so the store compares every step with these.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Rights {
+    spaces: Option<BTreeSet<u64>>,
+    tables: BTreeMap<TableNo, TableRights>,
+}
+
+/// All lists are sorted.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TableRights {
+    pub(crate) read: Vec<ColumnNo>,
+    pub(crate) insert: Vec<ColumnNo>,
+    pub(crate) update: Vec<ColumnNo>,
+    pub(crate) delete: bool,
+}
+
+impl Rights {
+    pub(crate) fn has_space(&self, space: u64) -> bool {
+        (self.spaces.as_ref()).is_none_or(|spaces| spaces.contains(&space))
+    }
+
+    /// `None` if the app cannot read anything of the table.
+    pub(crate) fn table(&self, no: TableNo) -> Option<&TableRights> {
+        self.tables.get(&no)
+    }
+
+    /// The values that the app may read, in the order of the columns of the table.
+    pub(crate) fn visible<T: Clone>(&self, no: TableNo, row: &[T]) -> Vec<T> {
+        let read = self.table(no).map_or(&[][..], |rights| &rights.read);
+        read.iter()
+            .map(|no| row[usize::from(no.0)].clone())
+            .collect()
+    }
 }
 
 impl TableGrant {
@@ -193,6 +232,33 @@ impl TableGrant {
 }
 
 impl Grant {
+    /// Only for a grant whose [`Self::statements`] fdb has accepted.
+    pub(crate) fn rights(&self, schema: &StoreSchema) -> Result<Rights, String> {
+        let mut tables = BTreeMap::new();
+        for grant in &self.tables {
+            let mut all = schema.tables().tables();
+            let (no, table) = all
+                .find(|(_, table)| table.name == grant.table)
+                .ok_or_else(|| format!("there is no shared table '{}'", grant.table))?;
+            let sorted = |what, names| {
+                let mut columns = columns(table, what, names)?;
+                columns.sort_unstable();
+                Ok::<_, String>(columns)
+            };
+            let rights = TableRights {
+                read: sorted("read", &grant.read)?,
+                insert: sorted("insert", &grant.insert)?,
+                update: sorted("update", &grant.update)?,
+                delete: grant.delete,
+            };
+            tables.insert(no, rights);
+        }
+        Ok(Rights {
+            spaces: (self.spaces.as_ref()).map(|spaces| spaces.iter().copied().collect()),
+            tables,
+        })
+    }
+
     /// The statements that give a user exactly these rights, whatever it had before. They must run
     /// as one change.
     pub(crate) fn statements(

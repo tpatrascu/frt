@@ -8,10 +8,7 @@ use crate::errors::Result;
 use crate::grant::{AppId, Grant};
 use crate::own::Moment;
 use crate::store::Store;
-use crate::test_store::{TempDir, ask, fill, open, queries, reports};
-
-#[path = "../../frt-sim/src/crash_copy.rs"]
-mod crash_copy;
+use crate::test_store::{TempDir, ask, crash_copy, fill, open, queries, reports};
 
 const APP: AppId = AppId(17);
 const OTHER: AppId = AppId(18);

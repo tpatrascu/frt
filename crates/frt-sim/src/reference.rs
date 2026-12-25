@@ -30,6 +30,11 @@ impl<'a> Reference<'a> {
         }
     }
 
+    /// Go on from these rows.
+    pub fn with_rows(schema: &'a Schema, tables: Tables) -> Self {
+        Self { schema, tables }
+    }
+
     pub fn schema(&self) -> &'a Schema {
         self.schema
     }

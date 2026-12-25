@@ -232,14 +232,27 @@ fn open_shared(
     open_table(db, &table.name, columns, indexes)
 }
 
+/// A table of the caller, which other devices never see.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalTable(Ids);
+
 /// Open a table that is not shared. Its key are the first columns, and none can be `NULL`.
 pub fn open_local(
     db: &Database,
     name: &str,
     columns: &[(&str, DataType)],
     key: usize,
-) -> Result<()> {
-    open_own(db, name, columns, key).map(|_| ())
+) -> Result<LocalTable> {
+    open_own(db, name, columns, key).map(LocalTable)
+}
+
+/// A row for a [`LocalTable`] whose key are numbers.
+#[derive(Debug, Clone)]
+pub struct LocalWrite {
+    pub table: LocalTable,
+    pub key: Vec<u64>,
+    /// The other columns. `None` deletes the row, if it is there.
+    pub others: Option<Vec<fdb::Value>>,
 }
 
 /// Open a table of the store. Its key are the first columns.
@@ -436,6 +449,16 @@ impl<'a> FdbTx<'a> {
         self.find(ids.table, ids.key, &values, |row| row.starts_with(&values))
     }
 
+    /// The row of a local table with this key, in the same version as everything else here.
+    pub fn local_row(&self, table: LocalTable, key: &[u64]) -> Result<Option<Vec<fdb::Value>>> {
+        Ok(self.find_own(table.0, key)?.map(|(_, row)| row))
+    }
+
+    /// All rows of a local table that have this number in the first column of their key.
+    pub fn local_rows(&self, table: LocalTable, first: u64) -> Result<Vec<Vec<fdb::Value>>> {
+        self.rows_of(table.0, first, 0, |_| true)
+    }
+
     /// Visible rows of this space in an own table, by the second column of its key.
     ///
     /// `goes_on` sees each row and tells whether to take it and go on.
@@ -443,12 +466,22 @@ impl<'a> FdbTx<'a> {
         &self,
         ids: Ids,
         from: u64,
+        goes_on: impl FnMut(&[fdb::Value]) -> bool,
+    ) -> Result<Vec<Vec<fdb::Value>>> {
+        self.rows_of(ids, self.space, from, goes_on)
+    }
+
+    fn rows_of(
+        &self,
+        ids: Ids,
+        first: u64,
+        from: u64,
         mut goes_on: impl FnMut(&[fdb::Value]) -> bool,
     ) -> Result<Vec<Vec<fdb::Value>>> {
         let mut rows = Vec::new();
-        let space = [fdb::Value::UInt64(self.space)];
+        let first = [fdb::Value::UInt64(first)];
         let from = fdb::Value::UInt64(from);
-        let (lower, upper) = encode_scan_bounds(&space, Some((&from, true)), None)
+        let (lower, upper) = encode_scan_bounds(&first, Some((&from, true)), None)
             .expect("neither of the two is NULL");
         self.at(Point::Read)?;
         let txn = self.txn();
@@ -552,6 +585,40 @@ impl<'a> FdbTx<'a> {
             let key = key.iter().copied().map(fdb::Value::UInt64);
             let row = key.chain(others).collect();
             self.txn_mut().insert(ids.table, row)?;
+        }
+        Ok(())
+    }
+
+    /// The same as [`Tx::write`], and rows of local tables in the same transaction. Returns the
+    /// version of the database with all of it.
+    pub fn write_with(
+        &mut self,
+        difference: &[RowChange],
+        records: &Records,
+        local: &[LocalWrite],
+    ) -> Result<u64> {
+        // Whatever happens, the next call begins a new transaction. Dropping this one undoes it.
+        self.txn();
+        let written = (self.write_rows(difference))
+            .and_then(|()| self.write_records(records))
+            .and_then(|()| self.write_local(local))
+            .and_then(|()| self.at(Point::Commit));
+        let txn = self.txn.take().expect("begun above");
+        written?;
+        let version = committed(txn.commit())?;
+        self.at(Point::Committed)?;
+        Ok(version)
+    }
+
+    fn write_local(&mut self, local: &[LocalWrite]) -> Result<()> {
+        for write in local {
+            let ids = write.table.0;
+            if let Some(others) = &write.others {
+                self.put(ids, &write.key, others.clone())?;
+            } else if let Some((id, _)) = self.find_own(ids, &write.key)? {
+                self.at(Point::Write)?;
+                self.txn_mut().delete(ids.table, id)?;
+            }
         }
         Ok(())
     }
@@ -749,15 +816,7 @@ impl Tx for FdbTx<'_> {
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
-        // Whatever happens, the next call begins a new transaction. Dropping this one undoes it.
-        self.txn();
-        let written = (self.write_rows(difference))
-            .and_then(|()| self.write_records(records))
-            .and_then(|()| self.at(Point::Commit));
-        let txn = self.txn.take().expect("begun above");
-        written?;
-        committed(txn.commit())?;
-        self.at(Point::Committed)
+        self.write_with(difference, records, &[]).map(|_| ())
     }
 }
 

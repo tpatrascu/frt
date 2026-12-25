@@ -3,20 +3,33 @@
 //! Only this file may use a session without a user or a transaction of its own, so that it can be
 //! reviewed in one go. A test searches the others for it.
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 use fdb::{DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind};
-use frt_sync::errors::Error as SyncError;
-use frt_sync::tx_fdb::{FdbStore, open_local};
+use frt_sync::errors::{Error as SyncError, Result as SyncResult};
+use frt_sync::ordered::{Computed, Member};
+use frt_sync::tx::{DeviceId, Tx};
+use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local};
 
 use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
-use crate::grant::{AppId, Grant};
+use crate::grant::{AppId, Grant, Rights};
 use crate::schema::StoreSchema;
 
 const MEMBERS: &str = "frt_members";
 const APPS: &str = "frt_apps";
+const ANSWERS: &str = "frt_answers";
+const USAGE: &str = "frt_usage";
+
+/// fdb keeps a tenth of its limit for making room, and at least this.
+const FDB_RESERVE_PAGES: u64 = 128;
+
+/// The store remembers the batches of so many sessions of an app. If another one saves something,
+/// the session that has saved nothing for the longest time is forgotten.
+const MAX_SESSIONS: usize = 32;
 
 /// No query needs longer, and it could not be open longer either.
 const MAX_QUERY_MS: u64 = 30_000;
@@ -24,6 +37,16 @@ const MAX_QUERY_MS: u64 = 30_000;
 /// A person, the same on all devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Person(pub u64);
+
+/// Who uses this database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// Chosen at random once for each database, and never used for a second one. Two devices with
+    /// the same number would destroy the history of their spaces.
+    pub device: DeviceId,
+    /// Whose roles count for the changes of all apps.
+    pub person: Person,
+}
 
 /// What a person may do in a space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,14 +102,83 @@ pub(crate) enum Moment {
 #[cfg(test)]
 type Hook = Box<dyn FnMut(Moment) + Send>;
 
+/// Called at every [`Point`] of a transaction that saves a change. Only for tests, which can let
+/// it fail or copy the files as they are then.
+pub type WriteHook = Arc<dyn Fn(Point) -> SyncResult<()> + Send + Sync>;
+
+/// The rights of all apps, as fdb has them.
+pub(crate) type AllRights = BTreeMap<AppId, Arc<Rights>>;
+
+/// Which batches of a session were saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Saved {
+    /// The largest number that was saved.
+    last: u64,
+    /// Bit `n` says whether `last - n` was saved.
+    before: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Known {
+    Saved,
+    /// Refused before, or never seen.
+    NotSaved,
+    /// Too old to know.
+    Forgotten,
+}
+
+impl Saved {
+    pub(crate) fn knows(self, number: u64) -> Known {
+        match self.last.checked_sub(number) {
+            None => Known::NotSaved,
+            Some(age) if age >= u64::from(u64::BITS) => Known::Forgotten,
+            Some(age) if self.before >> age & 1 == 1 => Known::Saved,
+            Some(_) => Known::NotSaved,
+        }
+    }
+
+    /// Only for a number that is [`Known::NotSaved`].
+    fn and(self, number: u64) -> Self {
+        match number.checked_sub(self.last) {
+            Some(more) => Self {
+                last: number,
+                before: u32::try_from(more)
+                    .ok()
+                    .and_then(|more| self.before.checked_shl(more))
+                    .unwrap_or(0)
+                    | 1,
+            },
+            None => Self {
+                before: self.before | 1 << (self.last - number),
+                ..self
+            },
+        }
+    }
+}
+
+/// The tables of this crate that are written together with changes.
+struct OwnTables {
+    /// `(space, person, role)`
+    members: LocalTable,
+    /// `(app, session, last, before, used)`. `used` is the version when it was written.
+    answers: LocalTable,
+    /// `(app, bytes)`
+    usage: LocalTable,
+}
+
 /// The database without limits.
 pub(crate) struct Own {
     store: FdbStore,
+    tables: OwnTables,
     schema: StoreSchema,
+    identity: Identity,
     /// Only one thread at a time changes apps and members.
     host: Mutex<SqlSession>,
-    /// Held for writing while rights change, see [`Own::keep_rights`].
-    rights: RwLock<()>,
+    /// Held for writing while rights or roles change, see [`Own::keep_rights`].
+    rights: RwLock<AllRights>,
+    /// Nobody knows whether the last change was saved, see [`Own::is_doubtful`].
+    doubtful: AtomicBool,
+    write_hook: Mutex<Option<WriteHook>>,
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<Hook>>,
 }
@@ -105,11 +197,20 @@ fn written(result: fdb::Result<SqlResult>) -> Result<()> {
 }
 
 fn damaged(table: &str) -> Error {
-    Error::Database(SyncError::Device(format!("a row of '{table}' is damaged")))
+    Error::Database(unreadable(table))
+}
+
+fn unreadable(table: &str) -> SyncError {
+    SyncError::Device(format!("a row of '{table}' is damaged"))
 }
 
 impl Own {
-    pub(crate) fn open(path: &Path, config: DbConfig, schema: StoreSchema) -> Result<Self> {
+    pub(crate) fn open(
+        path: &Path,
+        config: DbConfig,
+        schema: StoreSchema,
+        identity: Identity,
+    ) -> Result<Self> {
         let db = Arc::new(Database::open(path, config)?);
         // Before any app has rights, because all tables share one namespace.
         let members = [
@@ -117,7 +218,7 @@ impl Own {
             ("person", DataType::UInt64),
             ("role", DataType::Int32),
         ];
-        open_local(&db, MEMBERS, &members, 2)?;
+        let members = open_local(&db, MEMBERS, &members, 2)?;
         // An empty grant means that there is none.
         let apps = [
             ("app", DataType::UInt64),
@@ -126,6 +227,19 @@ impl Own {
             ("grant_next", DataType::VarBytes),
         ];
         open_local(&db, APPS, &apps, 1)?;
+        let answers = [
+            ("app", DataType::UInt64),
+            ("session", DataType::UInt64),
+            ("last", DataType::UInt64),
+            ("before", DataType::UInt64),
+            ("used", DataType::UInt64),
+        ];
+        let usage = [("app", DataType::UInt64), ("bytes", DataType::UInt64)];
+        let tables = OwnTables {
+            members,
+            answers: open_local(&db, ANSWERS, &answers, 2)?,
+            usage: open_local(&db, USAGE, &usage, 1)?,
+        };
         let store = FdbStore::open_with_defaults(
             Arc::clone(&db),
             schema.tables().clone(),
@@ -133,9 +247,13 @@ impl Own {
         )?;
         let own = Self {
             store,
+            tables,
             schema,
+            identity,
             host: Mutex::new(SqlSession::new(db)),
-            rights: RwLock::new(()),
+            rights: RwLock::default(),
+            doubtful: AtomicBool::new(false),
+            write_hook: Mutex::new(None),
             #[cfg(test)]
             hook: Mutex::new(None),
         };
@@ -199,18 +317,27 @@ impl Own {
         Ok(())
     }
 
-    /// The rights of all apps stay as they are while the guard exists.
+    /// The rights of all apps and the roles stay as they are while the guard exists.
     ///
     /// Every change of rights makes the prepared statements of all apps unusable. An app that
     /// loses this race again and again uses this once, and then it must succeed.
-    pub(crate) fn keep_rights(&self) -> RwLockReadGuard<'_, ()> {
+    ///
+    /// A thread must not ask for a second guard: it would wait for ever if somebody wants to change
+    /// the rights in between.
+    pub(crate) fn keep_rights(&self) -> RwLockReadGuard<'_, AllRights> {
         self.rights.read().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn change_rights(&self, statements: &[String]) -> Result<()> {
+    /// `new` are the rights of the app afterwards.
+    fn change_rights(&self, statements: &[String], app: AppId, new: Option<Rights>) -> Result<()> {
         let statements: Vec<_> = statements.iter().map(String::as_str).collect();
-        let _alone = self.rights.write().unwrap_or_else(|err| err.into_inner());
-        Ok(self.store.db().change_rights(&statements)?)
+        let mut rights = self.rights.write().unwrap_or_else(|err| err.into_inner());
+        self.store.db().change_rights(&statements)?;
+        match new {
+            Some(new) => rights.insert(app, Arc::new(new)),
+            None => rights.remove(&app),
+        };
+        Ok(())
     }
 
     fn read_app(&self, host: &mut SqlSession, app: AppId) -> Result<Option<Installed>> {
@@ -244,9 +371,14 @@ impl Own {
         ))
     }
 
+    /// The user must be gone already, so that no batch of the app can still be saved. The row in
+    /// `frt_apps` goes last. Until then, a crash only means that all of this happens again.
     fn delete_app(&self, host: &mut SqlSession, app: AppId) -> Result<()> {
-        let sql = "DELETE FROM frt_apps WHERE app = $1";
-        written(host.execute_params(sql, &[fdb::Value::UInt64(app.0)]))
+        for table in [ANSWERS, USAGE, APPS] {
+            let sql = format!("DELETE FROM {table} WHERE app = $1");
+            written(host.execute_params(&sql, &[fdb::Value::UInt64(app.0)]))?;
+        }
+        Ok(())
     }
 
     fn has_user(&self, host: &mut SqlSession, app: AppId) -> Result<bool> {
@@ -267,13 +399,14 @@ impl Own {
             Installed::Ready(grant) => Ok((Some(grant), None)),
             Installed::Changing { old, new } => {
                 let mut refused = None;
-                match new.statements(&self.schema, &app.user()) {
+                let statements = new.statements(&self.schema, &app.user());
+                match statements.and_then(|sql| Ok((sql, new.rights(&self.schema)?))) {
                     Err(reason) => refused = Some(reason),
-                    Ok(mut sql) => {
+                    Ok((mut sql, rights)) => {
                         if !self.has_user(host, app)? {
                             sql.insert(0, format!("CREATE USER {}", app.user()));
                         }
-                        match self.change_rights(&sql) {
+                        match self.change_rights(&sql, app, Some(rights)) {
                             Ok(()) => {}
                             // It depends only on the grant, so trying again would not help. fdb
                             // has changed nothing then.
@@ -294,7 +427,7 @@ impl Own {
             }
             Installed::Removing(_) => {
                 if self.has_user(host, app)? {
-                    self.change_rights(&[format!("DROP USER {}", app.user())])?;
+                    self.change_rights(&[format!("DROP USER {}", app.user())], app, None)?;
                 }
                 self.at(Moment::RightsChanged);
                 self.delete_app(host, app)?;
@@ -309,7 +442,11 @@ impl Own {
         let sql = "SELECT app, state, grant_now, grant_next FROM frt_apps ORDER BY app";
         for row in rows(host.execute(sql)?) {
             let (app, installed) = decode_app(&row)?;
-            self.finish(&mut host, app, installed)?;
+            if let (Some(grant), _) = self.finish(&mut host, app, installed)? {
+                let rights = grant.rights(&self.schema).map_err(Error::Grant)?;
+                let mut all = self.rights.write().unwrap_or_else(|err| err.into_inner());
+                all.insert(app, Arc::new(rights));
+            }
         }
         Ok(())
     }
@@ -385,6 +522,8 @@ impl Own {
     pub(crate) fn set_role(&self, space: u64, person: Person, role: Option<Role>) -> Result<()> {
         let mut host = lock(&self.host);
         let key = [space, person.0].map(fdb::Value::UInt64);
+        // A change that was allowed by the old role is saved before this returns, or never.
+        let _alone = self.rights.write().unwrap_or_else(|err| err.into_inner());
         written(match role {
             Some(role) => {
                 let row = [&key[..], &[fdb::Value::Int32(role.number())]].concat();
@@ -417,6 +556,170 @@ impl Own {
     }
 }
 
+/// Saving changes. Only the thread of the [`Writer`](crate::writer::Writer) does this.
+impl Own {
+    fn member(&self, space: u64) -> Member<'_> {
+        Member {
+            schema: self.schema.tables(),
+            space,
+            device: self.identity.device,
+        }
+    }
+
+    pub(crate) fn create_space(&self, space: u64, home: DeviceId) -> Result<()> {
+        Ok((self.member(space)).create(&mut self.store.space(space), home)?)
+    }
+
+    pub(crate) fn begin(&self, space: u64) -> OwnTx<'_> {
+        let mut tx = self.store.space(space);
+        if let Some(hook) = lock(&self.write_hook).clone() {
+            tx.set_hook(Some(Box::new(move |point| hook(point))));
+        }
+        OwnTx {
+            member: self.member(space),
+            own: self,
+            tx,
+        }
+    }
+
+    pub(crate) fn set_write_hook(&self, hook: Option<WriteHook>) {
+        *lock(&self.write_hook) = hook;
+    }
+
+    /// The last commit.
+    pub(crate) fn version(&self) -> u64 {
+        self.store.db().latest_commit_ts()
+    }
+
+    /// Nobody knows whether the last change was saved. Saving another one could save it twice, so
+    /// the database has to be opened again.
+    pub(crate) fn is_doubtful(&self) -> bool {
+        self.doubtful.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn needs_reopening(&self) -> bool {
+        self.is_doubtful() || self.store.db().cdc_degradation().is_some()
+    }
+
+    /// The bytes in use, and how many can be before fdb refuses ordinary writes. Looks at the files,
+    /// so it is not for every change.
+    pub(crate) fn size(&self) -> (u64, Option<u64>) {
+        let size = self.store.db().stats().size;
+        // Free pages are used again, while the file never becomes smaller.
+        let used = size.total_bytes().saturating_sub(size.free_data_bytes);
+        let least = FDB_RESERVE_PAGES * self.store.db().config().page_size as u64;
+        let limit = size.limit_bytes;
+        let writable = limit.map(|limit| limit.saturating_sub(least.max(limit / 10)));
+        (used, writable)
+    }
+}
+
+/// What saving a batch needs, all in one version of the database.
+pub(crate) struct OwnTx<'a> {
+    pub(crate) member: Member<'a>,
+    own: &'a Own,
+    tx: FdbTx<'a>,
+}
+
+impl OwnTx<'_> {
+    /// All rows, also those that are hidden from the app.
+    pub(crate) fn all(&self) -> &impl Tx {
+        &self.tx
+    }
+
+    /// What the person using this device may do in the space.
+    pub(crate) fn role(&self) -> SyncResult<Option<Role>> {
+        let key = [self.member.space, self.own.identity.person.0];
+        let row = self.tx.local_row(self.own.tables.members, &key)?;
+        row.map(|row| match row[..] {
+            [_, _, fdb::Value::Int32(role)] => Role::from_number(role),
+            _ => None,
+        })
+        .map(|role| role.ok_or_else(|| unreadable(MEMBERS)))
+        .transpose()
+    }
+
+    pub(crate) fn saved(&self, app: AppId, session: u64) -> SyncResult<Option<Saved>> {
+        let row = (self.tx).local_row(self.own.tables.answers, &[app.0, session])?;
+        row.map(|row| match numbers(&row)[..] {
+            [_, _, last, before, _] => Ok(Saved { last, before }),
+            _ => Err(unreadable(ANSWERS)),
+        })
+        .transpose()
+    }
+
+    pub(crate) fn used_bytes(&self, app: AppId) -> SyncResult<u64> {
+        let row = self.tx.local_row(self.own.tables.usage, &[app.0])?;
+        row.map_or(Ok(0), |row| match numbers(&row)[..] {
+            [_, bytes] => Ok(bytes),
+            _ => Err(unreadable(USAGE)),
+        })
+    }
+
+    /// Save a change together with its number and the bytes that the app uses then. Returns the
+    /// version of the database with all of it.
+    pub(crate) fn save(
+        mut self,
+        computed: &Computed,
+        app: AppId,
+        (session, number): (u64, u64),
+        used_bytes: u64,
+    ) -> SyncResult<u64> {
+        let tables = &self.own.tables;
+        let mut local = vec![LocalWrite {
+            table: tables.usage,
+            key: vec![app.0],
+            others: Some(vec![fdb::Value::UInt64(used_bytes)]),
+        }];
+        let saved = self.saved(app, session)?;
+        if saved.is_none()
+            && let Some(oldest) = self.oldest_session(app)?
+        {
+            local.push(LocalWrite {
+                table: tables.answers,
+                key: vec![app.0, oldest],
+                others: None,
+            });
+        }
+        let saved = saved.unwrap_or_default().and(number);
+        let others = [saved.last, saved.before, self.own.version()];
+        local.push(LocalWrite {
+            table: tables.answers,
+            key: vec![app.0, session],
+            others: Some(others.map(fdb::Value::UInt64).to_vec()),
+        });
+        // Also a panic leaves it like this.
+        self.own.doubtful.store(true, Ordering::Release);
+        let result = (self.tx).write_with(&computed.effect, &computed.records, &local);
+        let doubtful = matches!(result, Err(SyncError::Unknown(_)));
+        self.own.doubtful.store(doubtful, Ordering::Release);
+        result
+    }
+
+    /// The session that must go to make room for another one.
+    fn oldest_session(&self, app: AppId) -> SyncResult<Option<u64>> {
+        let rows = self.tx.local_rows(self.own.tables.answers, app.0)?;
+        if rows.len() < MAX_SESSIONS {
+            return Ok(None);
+        }
+        let sessions = rows.iter().map(|row| match numbers(row)[..] {
+            [_, session, _, _, used] => Ok((used, session)),
+            _ => Err(unreadable(ANSWERS)),
+        });
+        let sessions = sessions.collect::<SyncResult<Vec<_>>>()?;
+        Ok(sessions.into_iter().min().map(|(_, session)| session))
+    }
+}
+
+fn numbers(row: &[fdb::Value]) -> Vec<u64> {
+    (row.iter())
+        .filter_map(|value| match value {
+            fdb::Value::UInt64(number) => Some(*number),
+            _ => None,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 impl Own {
     /// Any statement.
@@ -428,8 +731,9 @@ impl Own {
         lock(&self.host).execute(sql).map(rows)
     }
 
-    pub(crate) fn version(&self) -> u64 {
-        self.store.db().latest_commit_ts()
+    pub(crate) fn stop_space(&self, space: u64) -> SyncResult<()> {
+        let stop = frt_sync::errors::Stop::RowsDiffer { number: 0 };
+        (self.member(space)).stop(&mut self.store.space(space), stop)
     }
 
     /// Take memory away from all queries until the result is dropped.

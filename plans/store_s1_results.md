@@ -91,3 +91,52 @@ An unaltered copy served as a control, and nothing was found in it.
 - **D:** Give the queries for SQL statements little memory, as long as a large sort cannot be cancelled.
 - **F:** Several hostile apps together could use up the memory for queries, or all threads for up to 2 s. Tested is one.
 - **G:** What a query costs compared with fdb alone.
+
+## C — Change batches by key
+
+**Done** on 2026-12-25 with fdb `85b432a`. `App::submit` gives a batch to the one thread that writes. The new files are `batch.rs`, `writer.rs` and `seen.rs`.
+
+| Exit check | Result |
+| --- | --- |
+| Rows, outbox, log and hashes equal those of the reference after random batches | 10,000 runs with fdb, 250,000 steps, without a difference. Up to three apps with changing rights, and a person with changing roles |
+| Every answer equals the one of a simple version of the rules | Yes, in the same runs. The simple version decides with loops over copies of all rows |
+| A crash at every write and commit, then the same batch again | It is there exactly once. A test does this for every point of one batch, and the random runs did it 6,261 times |
+| A failure of the disk at every call | Nothing is left behind, and the same number works afterwards |
+| Every row of the table of answers | Has a test |
+| Ten batches of one app at once | Another app waits for one of them at most |
+| Everything from `frt-sync` | All tests and all random runs still pass |
+
+**Planted mistakes.** I tried 30, each in a copy of the code, and 29 are found now. An unaltered copy served as a control.
+
+- **Two were missed at first,** so there are two more tests: a conflict that names the key of a hidden row, and a batch that looks at the time too rarely.
+- **One is not found because it changes no answer:** the rules get to see that a hidden row has a unique value. The answer leaves out hidden rows once more, so it stays the same.
+
+### Mistakes that the tests found
+
+- **A batch could be saved here and fail everywhere else.** It inserted a row, although a hidden one had the key, and deleted it again. For the app, nothing was different at the end, so fdb was not asked. On other devices, the insertion fails. If this device is the home, the histories contradict each other, and the space stops. Such a batch now always gets `DeletesOwnRow`. The runs needed about 4,000 attempts to find this, so I repeated 10,000 afterwards.
+- **From phase B: a query could get `Revoked` because the rights of another app had changed.** A slow thread could put back a statement prepared with the old rights, just before the last attempt. Now the last attempt always prepares the statement itself. The older test found this only on a busy computer. A new one finds it always.
+- **After a change of rights, the store checked with the old columns.** It had prepared the tables for the old rights, and fdb notices this only once it gets rows. The app got `Internal`, or its change was refused although it was allowed. Now everything prepared belongs to the rights it was made for. This took the random runs only seconds to find, and there is a fixed test now.
+- **Two rows of one batch with the same unique value** gave `Invalid` instead of a conflict.
+- **The store wanted to fill the database further than fdb allows.** fdb keeps a tenth of the space for making room, and at least 128 pages. The store now asks for the space that fdb leaves for writing.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **Every step needs its right, even if it changes nothing on this device** | It could change something on another device |
+| **An app that does not see all columns cannot delete a row and insert it again in one batch.** It gets `HiddenColumns` and can update the row instead | The hidden columns would get their defaults, and nobody would notice |
+| The rules run on the rows that the app sees, and then fdb checks the result against all rows | What the app cannot see does not exist for it, also in the reasons |
+| A unique value that is taken is only reported if the app could make the change otherwise | An app could else find out hidden values by trying |
+| An app that is full can still delete. The plan refused everything | It could not make room otherwise |
+| `frt_answers` remembers 64 numbers instead of 32, for the last 32 sessions of an app. An older number gets `Forgotten` | 32 batches can wait while another one runs. Without a limit for sessions, an app could fill the table by starting again and again |
+| Tests give a batch 60 s, except for those about time | On a busy computer, an ordinary batch took longer than the 0.5 s, and tests failed without a mistake |
+| Apps can use nine tenths of the space that fdb leaves for writing | Changes from other devices need room too |
+| After an unknown commit, all waiting batches end with `Closed`, and nothing more is written until the store is opened again | A repeated batch then finds its number, or not |
+| Whoever opens the store says which device and person this is | The broker knows it |
+
+### Open for the next phases
+
+- **E:** Housekeeping needs its own place in the queue. A full database may only need a checkpoint, which is housekeeping too.
+- **F:** The limit for the size of a change counts hidden columns too, because other devices apply the same limit. Near 32 MB, an app could learn something about their size.
+- **F:** A change of rights can wait for a query, and then writing waits for both, at most for the 2 s of a query.
+- **G:** What a batch costs, and how late one ends that takes too long. With a limit of 30 ms, 10,000 steps ended 37 to 110 ms late in an optimized build on a busy computer. That includes making the batch in the test.

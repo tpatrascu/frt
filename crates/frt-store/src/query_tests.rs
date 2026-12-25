@@ -14,7 +14,7 @@ use crate::grant::{AppId, Grant, Limits, TableGrant};
 use crate::reader::QueryRows;
 use crate::store::{Settings, Store};
 use crate::test_store::{
-    Logged, TempDir, ask, fill, names, open_logged, open_with, queries, reports, rows,
+    Logged, ME, TempDir, ask, fill, names, open_logged, open_with, queries, reports, rows,
 };
 
 const GREEDY: AppId = AppId(1);
@@ -478,7 +478,7 @@ fn a_shortage_of_memory_is_not_the_fault_of_the_app() {
 fn memory_is_limited_for_long_rows() {
     let dir = TempDir::new();
     let schema = crate::test_store::schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, Settings::default()).unwrap();
+    let store = Store::open_unsynced(dir.path(), schema, ME, Settings::default()).unwrap();
     let mb = "x".repeat(1_000_000);
     for from in (1..=400).step_by(20) {
         store.own().run(&format!(

@@ -67,27 +67,57 @@ type Layer = BTreeMap<TableNo, BTreeMap<Key, Option<Row>>>;
 ///
 /// If the change was made for another schema than that of `rows`.
 pub fn apply_change<T: Tx>(rows: &mut Rows<'_, T>, change: &Change) -> Result<Outcome> {
+    let layer = match apply_steps(rows, change)? {
+        Ok(layer) => layer,
+        Err(reason) => return Ok(Outcome::DoesNotApply(reason)),
+    };
+    if let Some(index) = find_taken(rows, &layer)? {
+        return Ok(Outcome::DoesNotApply(Reason::UniqueTaken(index)));
+    }
+    let effect = effect_of(rows, layer)?;
+    rows.replace(&effect)?;
+    Ok(Outcome::Applied(effect))
+}
+
+/// What a change would do if there were no unique indexes. `rows` stays as it is.
+///
+/// Whoever asks may have to know this before learning that a value is taken.
+pub fn effect_without_unique<T: Tx>(
+    rows: &mut Rows<'_, T>,
+    change: &Change,
+) -> Result<std::result::Result<Vec<RowChange>, Reason>> {
+    match apply_steps(rows, change)? {
+        Ok(layer) => effect_of(rows, layer).map(Ok),
+        Err(reason) => Ok(Err(reason)),
+    }
+}
+
+/// Everything except for the unique indexes.
+fn apply_steps<T: Tx>(
+    rows: &mut Rows<'_, T>,
+    change: &Change,
+) -> Result<std::result::Result<Layer, Reason>> {
     let mut layer = Layer::new();
     let mut bytes = 0;
     for (step_no, step) in change.steps().iter().enumerate() {
         match apply_step(rows, &mut layer, step)? {
             Ok(more) => bytes += more,
             Err(problem) => {
-                return Ok(Outcome::DoesNotApply(Reason::Step {
+                return Ok(Err(Reason::Step {
                     step: step_no,
                     problem,
                 }));
             }
         }
         if step_no > 0 && bytes > rows.schema().row_limit() {
-            let reason = Reason::RowsTooLarge { step: step_no };
-            return Ok(Outcome::DoesNotApply(reason));
+            return Ok(Err(Reason::RowsTooLarge { step: step_no }));
         }
     }
-    if let Some(index) = find_taken(rows, &layer)? {
-        return Ok(Outcome::DoesNotApply(Reason::UniqueTaken(index)));
-    }
+    Ok(Ok(layer))
+}
 
+/// The rows that are different now, sorted by table and key.
+fn effect_of<T: Tx>(rows: &mut Rows<'_, T>, layer: Layer) -> Result<Vec<RowChange>> {
     let mut effect = Vec::new();
     for (table, changed) in layer {
         for (key, new) in changed {
@@ -102,8 +132,7 @@ pub fn apply_change<T: Tx>(rows: &mut Rows<'_, T>, change: &Change) -> Result<Ou
             }
         }
     }
-    rows.replace(&effect)?;
-    Ok(Outcome::Applied(effect))
+    Ok(effect)
 }
 
 /// Returns the size of the row before and after the step.

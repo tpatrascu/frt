@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fdb::DbConfig;
+use frt_sync::tx::DeviceId;
 
 use crate::app::{App, Query, Shared};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
-use crate::own::{Own, Person, Role};
+use crate::limits::Rate;
+use crate::own::{Identity, Own, Person, Role, WriteHook};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
+use crate::writer::{Source, WriteLimits, Writer};
 
 /// Gets the original errors of apps, which can name what is hidden from them.
 pub type Log = Arc<dyn Fn(AppId, &str) + Send + Sync>;
@@ -27,6 +30,12 @@ pub struct Settings {
     pub query_threads: usize,
     /// How long a query can hold back housekeeping, also while its receiver does not read.
     pub query_open_time: Duration,
+    /// How long a batch may hold up all others before it is saved.
+    pub batch_time: Duration,
+    /// For the batches of each app.
+    pub batch_rate: Rate,
+    /// What the rows and changes of an app can take in the database.
+    pub app_bytes: u64,
     pub log: Log,
 }
 
@@ -37,6 +46,12 @@ impl Default for Settings {
             max_database_bytes: None,
             query_threads: 8,
             query_open_time: Duration::from_secs(30),
+            batch_time: Duration::from_millis(500),
+            batch_rate: Rate {
+                per_second: 50,
+                burst: 100,
+            },
+            app_bytes: 1 << 30,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
         }
     }
@@ -47,24 +62,36 @@ pub struct Store {
     own: Arc<Own>,
     apps: Mutex<BTreeMap<AppId, Arc<Shared>>>,
     reader: Arc<Reader>,
+    writer: Arc<Writer>,
     log: Log,
 }
 
 impl Store {
     /// Create the tables that are missing, and finish what a crash has interrupted.
-    pub fn open(path: &Path, schema: StoreSchema, settings: Settings) -> Result<Self> {
-        Self::open_with(path, schema, settings, true)
+    pub fn open(
+        path: &Path,
+        schema: StoreSchema,
+        identity: Identity,
+        settings: Settings,
+    ) -> Result<Self> {
+        Self::open_with(path, schema, identity, settings, true)
     }
 
     /// The same without putting every commit safely on disk. Only for tests, which do not simulate
     /// a power failure.
-    pub fn open_unsynced(path: &Path, schema: StoreSchema, settings: Settings) -> Result<Self> {
-        Self::open_with(path, schema, settings, false)
+    pub fn open_unsynced(
+        path: &Path,
+        schema: StoreSchema,
+        identity: Identity,
+        settings: Settings,
+    ) -> Result<Self> {
+        Self::open_with(path, schema, identity, settings, false)
     }
 
     fn open_with(
         path: &Path,
         schema: StoreSchema,
+        identity: Identity,
         settings: Settings,
         sync_on_commit: bool,
     ) -> Result<Self> {
@@ -77,11 +104,19 @@ impl Store {
         config.exec.in_memory_view_user_budget_bytes = 64 << 20;
         // A durable view of an app could make the commits of everybody fail.
         config.exec.user_views_in_memory_only = true;
-        let own = Arc::new(Own::open(path, config, schema)?);
+        let own = Arc::new(Own::open(path, config, schema, identity)?);
         let reader = Reader::new(settings.query_threads, settings.query_open_time);
+        let limits = WriteLimits {
+            batch_time: settings.batch_time,
+            batch_rate: settings.batch_rate,
+            app_bytes: settings.app_bytes,
+        };
+        let reader = reader.map_err(fdb::Error::from)?;
+        let writer = Writer::new(Arc::clone(&own), limits).map_err(fdb::Error::from);
         Ok(Self {
+            writer: writer.inspect_err(|_| reader.close())?,
+            reader,
             own,
-            reader: reader.map_err(fdb::Error::from)?,
             apps: Mutex::new(BTreeMap::new()),
             log: settings.log,
         })
@@ -112,7 +147,8 @@ impl Store {
             Arc::clone(apps.entry(app).or_insert_with(new))
         };
         let (own, log) = (Arc::clone(&self.own), Arc::clone(&self.log));
-        App::open(own, app, shared, queries, Arc::clone(&self.reader), log)
+        let threads = (Arc::clone(&self.reader), Arc::clone(&self.writer));
+        App::open(own, app, shared, queries, threads, log)
     }
 
     /// Replace all rights and limits of an app in one step. It goes on running, and calls that are
@@ -141,6 +177,28 @@ impl Store {
         self.own.grant_of(app)
     }
 
+    /// Begin a space, or join one that is empty so far. `home` decides the order of its changes.
+    pub fn create_space(&self, space: u64, home: DeviceId) -> Result<()> {
+        let created = (self.writer).run(Source::Sync, move |own| own.create_space(space, home));
+        created.unwrap_or_else(|| {
+            let text = "the store is closed, or must be opened again";
+            Err(Error::Database(frt_sync::errors::Error::Unknown(
+                text.into(),
+            )))
+        })
+    }
+
+    /// Whether the store must be closed and opened again, because the disk failed at the wrong
+    /// moment. Until then, it may save no more batches, and apps get `Closed`.
+    pub fn needs_reopening(&self) -> bool {
+        self.own.needs_reopening()
+    }
+
+    /// Only for tests.
+    pub fn set_write_hook(&self, hook: Option<WriteHook>) {
+        self.own.set_write_hook(hook);
+    }
+
     /// Set what a person may do in a space. `None` for somebody who is not a member.
     pub fn set_role(&self, space: u64, person: Person, role: Option<Role>) -> Result<()> {
         self.own.set_role(space, person, role)
@@ -156,14 +214,22 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub(crate) fn writer(&self) -> &Writer {
+        &self.writer
+    }
+
+    #[cfg(test)]
     pub(crate) fn reader(&self) -> &Reader {
         &self.reader
     }
 }
 
-/// Ends all queries. Apps that still exist get `Closed`.
+/// Ends all queries and waits for the batch that is being saved. Apps that still exist get
+/// `Closed`.
 impl Drop for Store {
     fn drop(&mut self) {
+        self.writer.close();
+        // It also ends the deadlines, which the writer has used until now.
         self.reader.close();
     }
 }

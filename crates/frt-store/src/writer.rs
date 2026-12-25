@@ -1,0 +1,593 @@
+//! The one thread that writes rows.
+//!
+//! Everybody else only reads. So nothing can come between checking a batch and saving it, and two
+//! writers never get in each other's way.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use fdb::CancelToken;
+use frt_sync::apply::{Problem, Reason, effect_without_unique};
+use frt_sync::change::{Change, Step};
+use frt_sync::errors::{Error, Result as SyncResult};
+use frt_sync::rows::Rows;
+use frt_sync::schema::{IndexNo, TableNo};
+use frt_sync::tx::{RowChange, Tx};
+use frt_sync::value::{Key, Row, row_bytes};
+
+use crate::answer::{Answer, answer};
+use crate::app::{Checker, Inner};
+use crate::batch::{
+    ChangeBatch, Conflict, ConflictKind, CurrentRow, Pending, Reject, Submitted, column_name,
+    rejected,
+};
+use crate::grant::{AppId, Rights};
+use crate::limits::Rate;
+use crate::own::{Known, Own, Role};
+use crate::seen::{Seen, Unseen};
+
+/// Batches of an app that wait. The next one gets `Busy`.
+const MAX_WAITING: usize = 32;
+/// The size of the database is looked up again after at most so many written bytes.
+const MAX_UNMEASURED_BYTES: u64 = 16 << 20;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Whoever wants to write. They take turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Source {
+    /// Changes from other devices, and spaces.
+    Sync,
+    App(AppId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WriteLimits {
+    pub(crate) batch_time: Duration,
+    pub(crate) batch_rate: Rate,
+    pub(crate) app_bytes: u64,
+}
+
+/// Dropping it without calling it tells whoever waits that it was not done.
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Queues {
+    waiting: BTreeMap<Source, VecDeque<Job>>,
+    /// When each source had its last turn. It keeps its place also while nothing of it waits.
+    /// Otherwise a source that always sends one batch after the other would always come first.
+    served: BTreeMap<Source, u64>,
+    turns: u64,
+    closing: bool,
+}
+
+impl Queues {
+    /// The next job of the source that has waited longest for its turn.
+    fn next(&mut self) -> Option<Job> {
+        let served = |source: &Source| self.served.get(source).copied().unwrap_or(0);
+        let source = *self.waiting.keys().min_by_key(|source| served(source))?;
+        let jobs = self.waiting.get_mut(&source)?;
+        let job = jobs.pop_front();
+        if jobs.is_empty() {
+            self.waiting.remove(&source);
+        }
+        self.turns += 1;
+        self.served.insert(source, self.turns);
+        job
+    }
+}
+
+/// What is known about the size of the database.
+#[derive(Debug, Default)]
+struct Room {
+    /// So much can be written before looking again.
+    unmeasured: u64,
+}
+
+pub(crate) struct Writer {
+    own: Arc<Own>,
+    limits: WriteLimits,
+    queues: Mutex<Queues>,
+    work: Condvar,
+    room: Mutex<Room>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Writer {
+    pub(crate) fn new(own: Arc<Own>, limits: WriteLimits) -> std::io::Result<Arc<Self>> {
+        let writer = Arc::new(Self {
+            own,
+            limits,
+            queues: Mutex::default(),
+            work: Condvar::new(),
+            room: Mutex::default(),
+            thread: Mutex::new(None),
+        });
+        let working = Arc::clone(&writer);
+        let thread = std::thread::Builder::new()
+            .name("frt-writer".into())
+            .spawn(move || working.work())?;
+        *lock(&writer.thread) = Some(thread);
+        Ok(writer)
+    }
+
+    fn work(&self) {
+        let mut queues = lock(&self.queues);
+        while !queues.closing {
+            let Some(job) = queues.next() else {
+                queues = (self.work.wait(queues)).unwrap_or_else(|err| err.into_inner());
+                continue;
+            };
+            drop(queues);
+            // Whoever waits for the job learns of a panic because its answer never comes.
+            let _ = catch_unwind(AssertUnwindSafe(job));
+            queues = lock(&self.queues);
+            // Nothing more can be saved until the database is opened again.
+            queues.closing |= self.own.is_doubtful();
+        }
+        let waiting = std::mem::take(&mut queues.waiting);
+        drop(queues);
+        drop(waiting);
+    }
+
+    /// Finish the current job and end the thread. The others are dropped.
+    pub(crate) fn close(&self) {
+        lock(&self.queues).closing = true;
+        self.work.notify_all();
+        let thread = lock(&self.thread).take();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+
+    fn add(&self, source: Source, limit: usize, job: Job) -> Result<(), Answer> {
+        let mut queues = lock(&self.queues);
+        if queues.closing {
+            return Err(Answer::Closed);
+        }
+        let jobs = queues.waiting.entry(source).or_default();
+        if jobs.len() >= limit {
+            return Err(Answer::Busy);
+        }
+        jobs.push_back(job);
+        drop(queues);
+        self.work.notify_one();
+        Ok(())
+    }
+
+    /// Do something of the store itself and wait for it. `None` if nothing can be written anymore.
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        source: Source,
+        job: impl FnOnce(&Own) -> T + Send + 'static,
+    ) -> Option<T> {
+        self.start(source, job).ok()?.recv().ok()
+    }
+
+    pub(crate) fn start<T: Send + 'static>(
+        &self,
+        source: Source,
+        job: impl FnOnce(&Own) -> T + Send + 'static,
+    ) -> Result<Receiver<T>, Answer> {
+        let (sender, receiver) = channel();
+        let own = Arc::clone(&self.own);
+        let job = Box::new(move || {
+            let _ = sender.send(job(&own));
+        });
+        self.add(source, usize::MAX, job)?;
+        Ok(receiver)
+    }
+
+    pub(crate) fn submit(
+        this: &Arc<Self>,
+        app: &Arc<Inner>,
+        (session, number): (u64, u64),
+        batch: ChangeBatch,
+    ) -> Result<Pending, Answer> {
+        if app.shared.is_removed() {
+            return Err(Answer::Revoked);
+        }
+        if number == 0 {
+            return Err(Answer::Invalid);
+        }
+        let (sender, receiver) = channel();
+        let pending = Pending { answer: receiver };
+        if batch.is_too_large() {
+            let _ = sender.send(Ok(Submitted::Rejected(Reject::TooLarge)));
+            return Ok(pending);
+        }
+        if !app.shared.takes_change(this.limits.batch_rate) {
+            return Err(Answer::Busy);
+        }
+        let (writer, source) = (Arc::clone(this), Source::App(app.id));
+        let app = Arc::clone(app);
+        let job = Box::new(move || {
+            let answer = catch_unwind(AssertUnwindSafe(|| {
+                writer.answer(&app, (session, number), &batch)
+            }));
+            let answer = answer.unwrap_or_else(|panic| {
+                let text = (panic.downcast_ref::<&str>().copied())
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+                app.write_text(&format!("panic in a batch: {}", text.unwrap_or("?")));
+                // While saving, nobody knows how far it came.
+                Err(if writer.own.is_doubtful() {
+                    Answer::Closed
+                } else {
+                    Answer::Internal
+                })
+            });
+            let _ = sender.send(answer);
+        });
+        this.add(source, MAX_WAITING, job)?;
+        Ok(pending)
+    }
+
+    fn answer(
+        &self,
+        app: &Inner,
+        call: (u64, u64),
+        batch: &ChangeBatch,
+    ) -> Result<Submitted, Answer> {
+        // Until the batch is saved, neither rights nor roles can change.
+        let all_rights = self.own.keep_rights();
+        let rights = all_rights.get(&app.id).filter(|_| !app.shared.is_removed());
+        let rights = rights.ok_or(Answer::Revoked)?;
+        // Not put back after a panic.
+        let checker = match lock(&app.checker).take() {
+            Some(checker) => Ok(checker),
+            None => Checker::new(app, rights),
+        };
+        let mut checker = checker.map_err(|err| {
+            app.write_text(&err.to_string());
+            answer(&err)
+        })?;
+        checker.set_rights(rights);
+        let token = CancelToken::new();
+        checker.session.fdb.set_cancel_token(Some(token.clone()));
+        let timer = token.clone();
+        let end = Instant::now() + self.limits.batch_time;
+        let deadline = (app.deadlines()).at(end, move || timer.cancel());
+        let result = self.save(app, rights, &mut checker, &token, call, batch);
+        drop(deadline);
+        checker.session.fdb.set_cancel_token(None);
+        let result = match result {
+            Ok(version) => Ok(Submitted::Committed { version }),
+            Err(Refusal::Conflict(conflict)) => Ok(Submitted::Conflict(conflict)),
+            Err(Refusal::Rejected(reject)) => Ok(Submitted::Rejected(reject)),
+            Err(Refusal::App(err)) => match answer(&err) {
+                Answer::Denied => {
+                    app.write_log(&checker.session, &err);
+                    Ok(Submitted::Rejected(Reject::Denied))
+                }
+                Answer::Timeout => Ok(Submitted::Rejected(Reject::Timeout)),
+                Answer::TooLarge => Ok(Submitted::Rejected(Reject::TooLarge)),
+                other => {
+                    app.write_log(&checker.session, &err);
+                    Err(other)
+                }
+            },
+            Err(Refusal::Store(Error::Stop(_))) => Ok(Submitted::Rejected(Reject::SpaceStopped)),
+            Err(Refusal::Store(err)) => {
+                app.write_text(&err.to_string());
+                match err {
+                    Error::Unknown(_) => Err(Answer::Closed),
+                    Error::Device(_) if self.is_full() => Ok(Submitted::Rejected(Reject::Full)),
+                    _ => Err(Answer::Internal),
+                }
+            }
+        };
+        *lock(&app.checker) = Some(checker);
+        result
+    }
+
+    /// Everything from the first look at the database to the commit. Returns its version.
+    fn save(
+        &self,
+        app: &Inner,
+        rights: &Rights,
+        checker: &mut Checker,
+        token: &CancelToken,
+        (session, number): (u64, u64),
+        batch: &ChangeBatch,
+    ) -> Result<u64, Refusal> {
+        let schema = self.own.schema();
+        checker.session.set_limits(&app.shared)?;
+        let tx = self.own.begin(batch.first_space().unwrap_or(0));
+        // Comes first, because everything else may have changed since the batch was saved.
+        match tx.saved(app.id, session)?.unwrap_or_default().knows(number) {
+            Known::Saved => return Ok(self.own.version()),
+            Known::Forgotten => return Err(Reject::Forgotten.into()),
+            Known::NotSaved => {}
+        }
+        let change = batch.translate(schema, rights)?;
+        if tx.role()?.is_none_or(|role| role < Role::Writer) {
+            return Err(Reject::Denied.into());
+        }
+
+        let seen = Seen::new(tx.all(), app, checker, token);
+        let computed =
+            match (tx.member.compute(&seen, &change)).map_err(|err| failed(&seen, err))? {
+                Ok(computed) => computed,
+                Err(reason) => return Err(refused(app, rights, &seen, &change, reason)?),
+            };
+        let checked = seen.checker().check(app, &computed.effect);
+        if let Err(err) = checked {
+            if is_conflict(&err) {
+                return Err(hidden_conflict(
+                    app,
+                    rights,
+                    &seen,
+                    &change,
+                    &computed.effect,
+                )?);
+            }
+            return Err(err.into());
+        }
+        if token.is_cancelled() {
+            return Err(Reject::Timeout.into());
+        }
+
+        let used = tx.used_bytes(app.id)?;
+        let (more, less) = sizes(&change, &computed.effect);
+        let next = used.saturating_add(more).saturating_sub(less);
+        // An app that is full must still be able to make room.
+        if !batch.only_deletes() {
+            let too_much = next > self.limits.app_bytes && more > less;
+            if too_much || !self.has_room(more) {
+                return Err(Reject::Full.into());
+            }
+        }
+        Ok(tx.save(&computed, app.id, (session, number), next)?)
+    }
+
+    /// Whether an app may still write so many bytes. The rest of the database is for changes from
+    /// other devices.
+    fn has_room(&self, bytes: u64) -> bool {
+        let mut room = lock(&self.room);
+        // The log has each row a second time.
+        let bytes = bytes.saturating_mul(2);
+        if let Some(rest) = room.unmeasured.checked_sub(bytes) {
+            room.unmeasured = rest;
+            return true;
+        }
+        let (used, writable) = self.own.size();
+        let Some(writable) = writable else {
+            room.unmeasured = MAX_UNMEASURED_BYTES;
+            return true;
+        };
+        let left = for_apps(writable).saturating_sub(used);
+        room.unmeasured = (left / 4).min(MAX_UNMEASURED_BYTES);
+        left > bytes
+    }
+
+    fn is_full(&self) -> bool {
+        let (used, writable) = self.own.size();
+        writable.is_some_and(|writable| used >= for_apps(writable))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        lock(&self.queues).waiting.values().map(VecDeque::len).sum()
+    }
+}
+
+/// How much apps can fill of what fdb lets anybody write. The rest is for other devices.
+fn for_apps(writable: u64) -> u64 {
+    writable / 10 * 9
+}
+
+/// The bytes that a change adds and removes. The change itself stays in the outbox or the log.
+fn sizes(change: &Change, effect: &[RowChange]) -> (u64, u64) {
+    let bytes = |row: &Option<Row>| row.as_ref().map_or(0, row_bytes) as u64;
+    let more = effect.iter().map(|change| bytes(&change.new)).sum::<u64>();
+    let less = effect.iter().map(|change| bytes(&change.old)).sum();
+    (more + change.encoded_len() as u64, less)
+}
+
+/// Why a batch is not saved.
+enum Refusal {
+    Conflict(Conflict),
+    Rejected(Reject),
+    /// fdb has refused something in the session of the app.
+    App(fdb::Error),
+    Store(Error),
+}
+
+impl From<Reject> for Refusal {
+    fn from(reject: Reject) -> Self {
+        Refusal::Rejected(reject)
+    }
+}
+
+impl From<fdb::Error> for Refusal {
+    fn from(err: fdb::Error) -> Self {
+        Refusal::App(err)
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(err: Error) -> Self {
+        Refusal::Store(err)
+    }
+}
+
+/// An error of the rules while they were working on the rows that the app sees.
+fn failed<T: Tx>(seen: &Seen<T>, err: Error) -> Refusal {
+    match seen.take_failure() {
+        Some(Unseen::Timeout) => Reject::Timeout.into(),
+        Some(Unseen::Fdb(err)) => err.into(),
+        None => err.into(),
+    }
+}
+
+fn is_conflict(err: &fdb::Error) -> bool {
+    matches!(
+        err,
+        fdb::Error::IngestConflict { .. } | fdb::Error::UniqueViolation { .. }
+    )
+}
+
+/// The answer if a change does not apply to the rows that the app sees.
+fn refused<T: Tx>(
+    app: &Inner,
+    rights: &Rights,
+    seen: &Seen<T>,
+    change: &Change,
+    reason: Reason,
+) -> Result<Refusal, Refusal> {
+    let tables = app.own.schema().tables();
+    let failed = |err| failed(seen, err);
+    let (step_no, problem) = match reason {
+        Reason::Step { step, problem } => (step, problem),
+        Reason::RowsTooLarge { .. } => return Ok(Reject::TooLarge.into()),
+        Reason::OtherSpace { step } => return Ok(Reject::OtherSpace { step }.into()),
+        Reason::UniqueTaken(index) => {
+            // Whether a value is taken can depend on columns that the app does not see. So it
+            // learns this only if it could make the change otherwise.
+            let mut rows = Rows::new(tables, seen);
+            let effect = effect_without_unique(&mut rows, change).map_err(failed)?;
+            let Ok(effect) = effect else {
+                return Err(Error::Bug("a change applies and does not apply".into()).into());
+            };
+            let checked = seen.checker().check(app, &effect);
+            // Two rows of the change can also have the same values.
+            if let Err(err) = checked
+                && !is_conflict(&err)
+                && !matches!(err, fdb::Error::IngestRejected { .. })
+            {
+                return Err(err.into());
+            }
+            let owner = other_owner(app, seen, &effect, index).map_err(failed)?;
+            return Ok(taken(app, rights, seen, index, owner)
+                .map_err(failed)?
+                .into());
+        }
+    };
+    let step = &change.steps()[step_no];
+    let table = tables.table(step.table);
+    let table = table.ok_or_else(|| Error::Bug("a change of an unknown table".into()))?;
+    let kind = match problem {
+        Problem::RowMissing => ConflictKind::Missing { step: step_no },
+        Problem::RowExists => ConflictKind::Exists { step: step_no },
+        Problem::NotExpected(no) => ConflictKind::NotExpected {
+            step: step_no,
+            column: column_name(table, no).into(),
+        },
+        other => {
+            let reject = rejected(step_no, table, other);
+            return Ok(reject.unwrap_or(Reject::WrongForm { step: step_no }).into());
+        }
+    };
+    let rows = vec![current(app, seen, step.table, &step.key).map_err(failed)?];
+    Ok(Conflict { kind, rows }.into())
+}
+
+impl From<Conflict> for Refusal {
+    fn from(conflict: Conflict) -> Self {
+        Refusal::Conflict(conflict)
+    }
+}
+
+/// The answer if a change applies to what the app sees and it may make it, but a hidden row is in
+/// the way. The app has to learn that, but nothing about the row.
+fn hidden_conflict<T: Tx>(
+    app: &Inner,
+    rights: &Rights,
+    seen: &Seen<T>,
+    change: &Change,
+    effect: &[RowChange],
+) -> Result<Refusal, Refusal> {
+    let failed = |err| failed(seen, err);
+    for row in effect {
+        if row.old.is_none()
+            && seen
+                .all()
+                .get(row.table, &row.key)
+                .map_err(failed)?
+                .is_some()
+        {
+            let is_it = |step: &Step| step.table == row.table && step.key == row.key;
+            let step = change.steps().iter().position(is_it).unwrap_or(0);
+            let kind = ConflictKind::Exists { step };
+            let rows = vec![current(app, seen, row.table, &row.key).map_err(failed)?];
+            return Ok(Conflict { kind, rows }.into());
+        }
+    }
+    for (index, _) in app.own.schema().tables().unique() {
+        if other_owner(app, seen, effect, index)
+            .map_err(failed)?
+            .is_some()
+        {
+            return Ok(taken(app, rights, seen, index, None)
+                .map_err(failed)?
+                .into());
+        }
+    }
+    Err(Error::Bug("fdb has found a conflict where there is none".into()).into())
+}
+
+/// The row outside of the change that has the values of a new row in a unique index, also if it is
+/// hidden.
+fn other_owner<T: Tx>(
+    app: &Inner,
+    seen: &Seen<T>,
+    effect: &[RowChange],
+    no: IndexNo,
+) -> SyncResult<Option<(TableNo, Key)>> {
+    let Some(index) = app.own.schema().tables().index(no) else {
+        return Ok(None);
+    };
+    let changed =
+        |key: &Key| (effect.iter()).any(|change| change.table == index.table && change.key == *key);
+    for change in effect.iter().filter(|change| change.table == index.table) {
+        if let Some(values) = change.new.as_ref().and_then(|new| index.values_of(new))
+            && let Some(owner) = seen.all().unique_owner(no, &values)?
+            && !changed(&owner)
+        {
+            return Ok(Some((index.table, owner)));
+        }
+    }
+    Ok(None)
+}
+
+fn taken<T: Tx>(
+    app: &Inner,
+    rights: &Rights,
+    seen: &Seen<T>,
+    no: IndexNo,
+    owner: Option<(TableNo, Key)>,
+) -> SyncResult<Conflict> {
+    let tables = app.own.schema().tables();
+    let mut columns = Vec::new();
+    if let Some(index) = tables.index(no)
+        && let (Some(table), Some(allowed)) = (tables.table(index.table), rights.table(index.table))
+    {
+        let read = index.columns.iter().filter(|no| allowed.read.contains(no));
+        columns.extend(read.map(|no| column_name(table, *no).to_owned()));
+    }
+    let mut rows = Vec::new();
+    // The owner can be hidden here too, and then not even its key may be named.
+    if let Some((table, key)) = owner
+        && seen.visible(table, &key)?.is_some()
+    {
+        rows.push(current(app, seen, table, &key)?);
+    }
+    let kind = ConflictKind::Taken { columns };
+    Ok(Conflict { kind, rows })
+}
+
+/// A row that the batch has named, or that the app may see.
+fn current<T: Tx>(app: &Inner, seen: &Seen<T>, no: TableNo, key: &Key) -> SyncResult<CurrentRow> {
+    let table = app.own.schema().tables().table(no);
+    Ok(CurrentRow {
+        table: table.map_or(String::new(), |table| table.name.clone()),
+        key: key.clone(),
+        row: seen.visible(no, key)?,
+    })
+}

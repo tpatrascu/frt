@@ -2,7 +2,7 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). Phases A and B are done
+- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to C are done
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
 - **Waiting on you:** two changes in fdb (also section 4). Only phase G needs them
 
@@ -74,6 +74,7 @@ frt/crates/
     src/reader.rs          threads for queries
     src/batch.rs           change batch -> change of frt-sync
     src/statement.rs       SQL statement -> steps by key
+    src/seen.rs            the rows as far as an app may see them
     src/writer.rs          queue and the one thread that writes
     src/limits.rs          deadlines, from C on also rate and bytes
     src/housekeeping.rs    indexes, VACUUM, checkpoints
@@ -176,8 +177,8 @@ D1 to D4 were accepted on 2026-12-25.
    | Bytes of the app, or database nearly full | `Rejected(Full)` |
    | Unknown whether it was written | None. Open the database again, look for the number in `frt_answers`, then answer |
 
-8. **Repeating.** An app has a random session number and counts its batches. `frt_answers` gets a row in the same transaction as the change, and keeps the last 32 of a session. The version of a commit is not known before it, so a repeated batch gets the current version. That is never too early for the app. Refused batches are not saved, because nothing was written.
-9. **Used bytes:** the rows added, less those removed, plus the encoded change. Apps are refused when the database has reached 90 % of its size, so that changes from other devices still fit. fdb looks at the files to find the size, so the store asks only after every 16 MB written.
+8. **Repeating.** An app has a random session number and counts its batches. `frt_answers` gets a row in the same transaction as the change, and keeps the last 64 of a session, for the last 32 sessions of an app. The version of a commit is not known before it, so a repeated batch gets the current version. That is never too early for the app. Refused batches are not saved, because nothing was written.
+9. **Used bytes:** the rows added, less those removed, plus the encoded change. Apps are refused when nine tenths of the space that fdb leaves for writing are used, so that changes from other devices still fit. A batch that only deletes is always allowed. fdb looks at the files to find the size, so the store asks only after every 16 MB written.
 
 **Exit check.** The rows, outbox and hashes after random batches equal those of the [reference](sync_two_stores_plan.md#4-a--changes-and-the-rules-in-memory) for the same changes. A crash at every write and commit, followed by sending the batch again, applies it exactly once. Every row of the table above has a test. All tests of `frt-sync` and all runs of `frt-sim` still pass.
 

@@ -1,5 +1,6 @@
 //! What an app can do with its grant, and what it learns when it tries something else.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
@@ -14,8 +15,8 @@ use crate::own::{Person, Role};
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 use crate::test_store::{
-    LISTS, Logged, TASKS, TempDir, ask, change, fill, names, open, open_logged, queries, reports,
-    schema, task,
+    LISTS, Logged, ME, TASKS, TempDir, ask, change, fill, names, open, open_logged, queries,
+    reports, schema, task,
 };
 
 const REPORTS: AppId = AppId(17);
@@ -358,6 +359,28 @@ fn an_app_does_not_notice_changes_for_another_one() {
     assert_eq!(logged.take(), [] as [String; 0]);
 }
 
+/// Another query can have prepared the statement with the old rights, and keep it only now.
+#[test]
+fn an_outdated_statement_can_come_back_at_any_time() {
+    let dir = TempDir::new();
+    let store = open(dir.path());
+    fill(&store);
+    let app = (store.install(REPORTS, &reports(), &queries(&[ALL_TASKS]))).unwrap();
+    let old = app.kept_statement(0).lock().unwrap().clone().unwrap();
+    store.install(OTHER, &everything(), &[]).unwrap();
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                *app.kept_statement(0).lock().unwrap() = Some(Arc::clone(&old));
+            }
+        });
+        let answers: Vec<_> = (0..50).map(|_| ask(&app, 0, &[]).map(|_| ())).collect();
+        finished.store(true, Ordering::Relaxed);
+        assert_eq!(answers, [Ok(()); 50]);
+    });
+}
+
 /// The app only gets a fixed answer, the log has the reason.
 #[test]
 fn errors_go_to_the_log() {
@@ -417,7 +440,7 @@ fn defaults_and_names_must_fit() {
     drop(open(dir.path()));
     drop(open(dir.path()));
     let other = default(ColumnNo(6), Value::Int64(1)).unwrap();
-    let opened = Store::open_unsynced(dir.path(), other, Settings::default());
+    let opened = Store::open_unsynced(dir.path(), other, ME, Settings::default());
     assert!(matches!(opened.err(), Some(Error::Database(_))));
 }
 
@@ -440,7 +463,7 @@ fn unusual_names_and_spaces_work() {
     let tables = Schema::new(vec![table], vec![]).unwrap();
     let strange = StoreSchema::new(tables, Defaults::new()).unwrap();
     let dir = TempDir::new();
-    let store = Store::open_unsynced(dir.path(), strange, Settings::default()).unwrap();
+    let store = Store::open_unsynced(dir.path(), strange, ME, Settings::default()).unwrap();
     let all = "SELECT * FROM \"Select \"\"x\"\"; DROP\"";
     store.own().run(&format!(
         "INSERT INTO \"Select \"\"x\"\"; DROP\" VALUES ({}, 1), (1, 2)",
@@ -488,6 +511,7 @@ fn only_one_file_works_without_a_user() {
         "SqlSession::new",
         "OwnedTransaction",
         "FdbStore",
+        "FdbTx",
         "Database::",
         "Database>",
         "&Database",

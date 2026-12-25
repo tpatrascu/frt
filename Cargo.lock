@@ -253,7 +253,7 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#39a6bf6749c8a06e8140b582915fc2aebc06848b"
+source = "git+file:///home/gigid/dev/fdb?branch=main#85b432a0d3d4441fa491e0685d658ccdf438555c"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -279,6 +279,7 @@ name = "frt-sim"
 version = "0.1.0"
 dependencies = [
  "fdb",
+ "frt-store",
  "frt-sync",
 ]
 

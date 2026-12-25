@@ -8,6 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
 # Always the latest commit: run `cargo update fdb` before the checks.
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }

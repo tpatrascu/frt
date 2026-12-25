@@ -1,10 +1,11 @@
 [package]
 name = "frt-sim"
-description = "Random runs that compare frt-sync with a simple version of the same rules"
+description = "Random runs that compare frt-sync and frt-store with simple versions of the same rules"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
 fdb.workspace = true
+frt-store.workspace = true
 frt-sync.workspace = true

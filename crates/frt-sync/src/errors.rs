@@ -179,19 +179,21 @@ impl From<Fdb> for Error {
 
 /// What the result of a commit means.
 ///
-/// If only the log for readers of changes is damaged, the transaction counts as written.
+/// Returns the version of the database with it. If only the log for readers of changes is damaged,
+/// the transaction counts as written.
 /// [`Database::cdc_degradation`](fdb::Database::cdc_degradation) tells that the database has to be
 /// opened again.
-pub(crate) fn committed(result: fdb::Result<u64>) -> Result<()> {
-    let Err(err) = result else {
-        return Ok(());
+pub(crate) fn committed(result: fdb::Result<u64>) -> Result<u64> {
+    let err = match result {
+        Ok(version) => return Ok(version),
+        Err(Fdb::CommittedWithDegradedCdc { commit_ts, .. }) => return Ok(commit_ts),
+        Err(err) => err,
     };
     let text = err.to_string();
     match class(&err) {
-        Class::Written => Ok(()),
         Class::Device | Class::View => Err(Error::Device(text)),
         Class::Unknown => Err(Error::Unknown(text)),
-        Class::Bug => Err(Error::Bug(text)),
+        Class::Bug | Class::Written => Err(Error::Bug(text)),
     }
 }
 
@@ -214,10 +216,10 @@ mod tests {
         let full = || Box::new(Fdb::Io(std::io::Error::other("full")));
         let written = Fdb::CommittedWithDegradedCdc {
             txn_id: TxnId(1),
-            commit_ts: 1,
+            commit_ts: 5,
             source: full(),
         };
-        assert_eq!(committed(Err(written)), Ok(()));
+        assert_eq!(committed(Err(written)), Ok(5));
         let unknown = Fdb::CommitOutcomeUnknown {
             txn_id: TxnId(1),
             commit_error: full(),

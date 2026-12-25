@@ -1,9 +1,9 @@
-//! Deadlines, watched by one thread.
+//! Deadlines, watched by one thread, and how often something may happen.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Action = Box<dyn FnOnce() + Send>;
 
@@ -131,10 +131,38 @@ impl Drop for Deadline {
     }
 }
 
+/// How many changes an app can make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    /// On average.
+    pub per_second: u32,
+    /// At once, if it has made none for a while.
+    pub burst: u32,
+}
+
+/// Counts what is left of a [`Rate`].
+#[derive(Debug, Default)]
+pub(crate) struct Allowance {
+    /// When everything is available again, seen from the last time.
+    full_at: Option<Instant>,
+}
+
+impl Allowance {
+    /// Whether one more is allowed now. If so, it counts.
+    pub(crate) fn take(&mut self, rate: Rate, now: Instant) -> bool {
+        let each = Duration::from_secs(1) / rate.per_second.max(1);
+        let full_at = self.full_at.map_or(now, |at| at.max(now)) + each;
+        let allowed = full_at - now <= each * rate.burst;
+        if allowed {
+            self.full_at = Some(full_at);
+        }
+        allowed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::channel;
-    use std::time::Duration;
 
     use super::*;
 
@@ -154,6 +182,26 @@ mod tests {
         assert_eq!(receiver.recv(), Ok((60, true)));
         assert!(receiver.try_recv().is_err());
         deadlines.close();
+    }
+
+    #[test]
+    fn a_rate_allows_bursts_but_no_more_on_average() {
+        let rate = Rate {
+            per_second: 10,
+            burst: 5,
+        };
+        let begin = Instant::now();
+        let mut allowance = Allowance::default();
+        let mut count = |ms: u64| {
+            let now = begin + Duration::from_millis(ms);
+            (0..100).filter(|_| allowance.take(rate, now)).count()
+        };
+        assert_eq!(count(0), 5);
+        assert_eq!(count(99), 0);
+        assert_eq!(count(100), 1);
+        assert_eq!(count(350), 2);
+        assert_eq!(count(400), 1);
+        assert_eq!(count(60_000), 5);
     }
 
     #[test]

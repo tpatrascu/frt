@@ -45,6 +45,17 @@ pub struct Entry {
     pub change: Change,
 }
 
+/// A change of this device that applies, but is not written yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Computed {
+    /// The rows that are different because of it, sorted by table and key.
+    pub effect: Vec<RowChange>,
+    /// What belongs into the same transaction.
+    pub records: Records,
+    /// The state of the space afterwards.
+    pub(crate) meta: Meta,
+}
+
 /// What happened to numbered changes or entries of another device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
@@ -90,13 +101,29 @@ impl Member<'_> {
         tx: &mut T,
         change: &Change,
     ) -> Result<(Outcome, Meta)> {
-        let mut meta = self.meta(tx)?;
-        let mut rows = Rows::new(self.schema, &*tx);
-        let outcome = self.apply(&mut rows, change)?;
-        let Outcome::Applied(effect) = &outcome else {
-            return Ok((outcome, meta));
+        let computed = match self.compute(tx, change)? {
+            Ok(computed) => computed,
+            Err(reason) => return Ok((Outcome::DoesNotApply(reason), self.meta(tx)?)),
         };
-        let difference = rows.difference();
+        tx.write(&computed.effect, &computed.records)?;
+        Ok((Outcome::Applied(computed.effect), computed.meta))
+    }
+
+    /// The first part of [`Member::local`]: work out what the change does, and write nothing.
+    ///
+    /// The caller can look at the effect and refuse it. Otherwise it writes effect and records
+    /// together, before anything else is written to this space.
+    pub fn compute<T: Tx>(
+        &self,
+        tx: &T,
+        change: &Change,
+    ) -> Result<std::result::Result<Computed, Reason>> {
+        let mut meta = self.meta(tx)?;
+        let outcome = self.apply(&mut Rows::new(self.schema, tx), change)?;
+        let effect = match &outcome {
+            Outcome::Applied(effect) => effect.clone(),
+            Outcome::DoesNotApply(reason) => return Ok(Err(*reason)),
+        };
         let mut records = Records::default();
         let number = meta.next_number;
         meta.next_number += 1;
@@ -113,8 +140,11 @@ impl Member<'_> {
             records.outbox.insert(number, write);
         }
         records.meta = Some(meta.clone());
-        tx.write(&difference, &records)?;
-        Ok((outcome, meta))
+        Ok(Ok(Computed {
+            effect,
+            records,
+            meta,
+        }))
     }
 
     /// Only on the home: put changes of another device at the end of the log. The first of them has
