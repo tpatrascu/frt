@@ -1,6 +1,5 @@
 //! What an app can do with its grant, and what it learns when it tries something else.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
@@ -372,7 +371,7 @@ fn an_outdated_statement_can_come_back_at_any_time() {
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !finished.load(Ordering::Relaxed) {
-                *app.kept_statement(0).lock().unwrap() = Some(Arc::clone(&old));
+                *app.kept_statement(0).lock().unwrap() = Some(old.clone());
             }
         });
         let answers: Vec<_> = (0..50).map(|_| ask(&app, 0, &[]).map(|_| ())).collect();

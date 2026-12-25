@@ -27,6 +27,9 @@ use crate::value::{Key, Row, Value};
 /// [`MAX_INDEX_ENTRY_BYTES`](crate::schema::MAX_INDEX_ENTRY_BYTES).
 const MIN_PAGE_SIZE: usize = 16 * 1024;
 
+/// How often rows are written again because the indexes of a table have changed meanwhile.
+const ATTEMPTS: usize = 5;
+
 /// A table together with the index of its key.
 #[derive(Debug, Clone, Copy)]
 struct Ids {
@@ -369,6 +372,9 @@ pub struct FdbTx<'a> {
     hook: Option<Hook<'a>>,
 }
 
+/// Rows of each table, and whether each of them comes (1) or goes (-1).
+type Weighted = BTreeMap<TableNo, (Vec<Vec<fdb::Value>>, Vec<i64>)>;
+
 /// What a transaction does next, or has just done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Point {
@@ -545,7 +551,7 @@ impl<'a> FdbTx<'a> {
     }
 
     fn write_rows(&mut self, difference: &[RowChange]) -> Result<()> {
-        let mut tables: BTreeMap<TableNo, (Vec<Vec<fdb::Value>>, Vec<i64>)> = BTreeMap::new();
+        let mut tables = Weighted::new();
         for change in difference {
             let (rows, weights) = tables.entry(change.table).or_default();
             for (row, weight) in [(&change.old, -1), (&change.new, 1)] {
@@ -555,23 +561,37 @@ impl<'a> FdbTx<'a> {
                 }
             }
         }
+        let mut attempt = 1;
+        loop {
+            let delta = self.delta(&tables)?;
+            if delta.is_empty() {
+                return Ok(());
+            }
+            self.at(Point::Write)?;
+            match self.txn_mut().apply_zset(&delta) {
+                // An index was finished or dropped just now. fdb notices that before it writes
+                // anything.
+                Err(fdb::Error::IngestTargetInvalid(_)) if attempt < ATTEMPTS => attempt += 1,
+                result => return Ok(result.map(|_| ())?),
+            }
+        }
+    }
+
+    /// Rows with their weights, in the form that fdb needs.
+    fn delta(&self, tables: &Weighted) -> Result<Vec<IngestDelta>> {
         let mut delta = Vec::new();
-        for (no, (rows, weights)) in tables {
+        for (&no, (rows, weights)) in tables {
             let table = (self.store.schema.table(no))
                 .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
             // Another index makes a target invalid, so it is not kept.
             self.at(Point::Read)?;
             let target = self.store.db.ingest_target(&table.name)?;
             self.check_unique(no, table)?;
-            let batch = rows_to_record_batch(target.schema(), &rows)?;
-            let rows = ExecBatch::with_weights(batch, weights.into())?;
+            let batch = rows_to_record_batch(target.schema(), rows)?;
+            let rows = ExecBatch::with_weights(batch, weights.clone().into())?;
             delta.push(IngestDelta { target, rows });
         }
-        if !delta.is_empty() {
-            self.at(Point::Write)?;
-            self.txn_mut().apply_zset(&delta)?;
-        }
-        Ok(())
+        Ok(delta)
     }
 
     /// Insert a row into an own table, or replace all of it.

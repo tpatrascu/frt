@@ -2,9 +2,9 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to D are done
+- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to E are done
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
-- **Waiting on you:** two changes in fdb (also section 4). Only phase G needs them
+- **Waiting on you:** three changes in fdb (also section 4). Phase F needs the last one, and phase G all of them
 
 ## 1. Goal
 
@@ -60,7 +60,7 @@ I tested fdb with a separate program, used as the store would use it. **The disk
 | While a unique index was being built on a shared table, 49 writes succeeded. The first one after that was refused as a problem of this device. After dropping the index, writing worked again | This was open since [phase C](sync_two_stores_results.md#open-for-the-next-phases-2) of the sync plan. Nothing breaks, and the store offers no way to create one |
 | fdb converts assigned values with the same function as `CAST` | A `SELECT` can compute exactly what an `UPDATE` would store (phase D) |
 
-**Not checked:** a database that is full, housekeeping during writes, and everything with ten million rows.
+**Not checked:** everything with ten million rows. A database that is full and housekeeping during writes were checked in phase E.
 
 ## 3. Structure
 
@@ -78,7 +78,8 @@ frt/crates/
     src/seen.rs            the rows as far as an app may see them
     src/writer.rs          queue and the one thread that writes
     src/limits.rs          deadlines, from C on also rate and bytes
-    src/housekeeping.rs    indexes, VACUUM, checkpoints
+    src/index.rs           indexes that apps ask for, and their names
+    src/housekeeping.rs    the thread for indexes, VACUUM, checkpoints
     src/answer.rs          answers and errors for apps, from those of fdb
     src/schema.rs          shared tables with their defaults
     src/errors.rs          errors for the host
@@ -119,6 +120,8 @@ D1 to D4 were accepted on 2026-12-25.
 **Needed in fdb: [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit).** Planning a query and reading through an index can use many times the allowed memory if rows are long. The store cannot prevent it, since the memory is used before it sees the first batch. Until then, "an app cannot exceed a limit" does not hold, and phase G cannot be completed. Phases A to F do not depend on it.
 
 **Also needed in fdb: a large sort must notice that it is cancelled.** `ORDER BY` uses the sort of the standard library, which cannot be stopped. fdb already has one that can (`stop::sort`). Until then, a query can exceed its time by up to 0.33 s. It only holds its own thread meanwhile. In phase D this would hold up the writer, so the queries for SQL statements get less memory there.
+
+**And, found in phase E: fdb must drop versions of a row that no transaction can see.** While a query is open, fdb keeps every version of a row since the query began, also those in between, and all of them must fit on one page. Each batch changes the row of its space. After 191 batches during one query, the next one failed as a problem of this device (`cannot split single row 1 MVCC version chain`), and with three apps after as many of all together. Writing works again once the query has ended. A query can be open for 30 s, so an app that reads slowly can stop everybody else from writing. The test `writing_goes_on_during_a_long_query` waits for this.
 
 ## 5. A — Opening, apps and rights
 

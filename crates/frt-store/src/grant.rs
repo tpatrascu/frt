@@ -108,7 +108,11 @@ fn parse_and_print(text: &str) -> Result<String, String> {
     Ok(printed)
 }
 
-fn columns(table: &Table, what: &str, names: &[String]) -> Result<Vec<ColumnNo>, String> {
+pub(crate) fn columns(
+    table: &Table,
+    what: &str,
+    names: &[String],
+) -> Result<Vec<ColumnNo>, String> {
     let mut found = Vec::new();
     for name in names {
         let position = table.columns.iter().position(|column| column.name == *name);
@@ -151,6 +155,12 @@ impl Rights {
     /// `None` if the app cannot read anything of the table.
     pub(crate) fn table(&self, no: TableNo) -> Option<&TableRights> {
         self.tables.get(&no)
+    }
+
+    /// Whether the app may read all these columns. There must be a table with this number.
+    pub(crate) fn reads(&self, no: TableNo, columns: &[ColumnNo]) -> bool {
+        self.table(no)
+            .is_some_and(|rights| columns.iter().all(|no| rights.read.contains(no)))
     }
 
     /// The values that the app may read, in the order of the columns of the table.

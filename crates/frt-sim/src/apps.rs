@@ -2,20 +2,24 @@
 //!
 //! The simple version works on copies of all rows. It decides everything with loops over them, and
 //! shares only the types with `frt-store`.
+//!
+//! Meanwhile, the apps also ask for indexes, and the store cleans its files after pauses that are
+//! hardly longer than a batch. None of this may change an answer or a row.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fdb::{Database, DbConfig, SqlSession};
 use frt_store::answer::Answer;
-use frt_store::app::{App, Query};
+use frt_store::app::{App, Package, Query};
 use frt_store::batch::{
     BatchStep, ChangeBatch, Conflict, ConflictKind, CurrentRow, Reject, RowStep, Submitted,
 };
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
+use frt_store::index::Index;
 use frt_store::limits::Rate;
 use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
@@ -262,6 +266,7 @@ struct ModelApp {
     /// The numbers that were saved.
     saved: BTreeSet<u64>,
     last: u64,
+    indexes: Vec<Index>,
 }
 
 /// Everything that the store must remember.
@@ -309,6 +314,26 @@ impl Clone for Model<'_> {
 }
 
 impl Model<'_> {
+    /// The names of all indexes that some app wants.
+    fn indexes(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for index in self.apps.iter().flat_map(|app| &app.indexes) {
+            let mut tables = self.schema.tables();
+            let (_, table) = tables.find(|(_, table)| table.name == index.table).unwrap();
+            let numbers = index
+                .columns
+                .iter()
+                .map(|name| column_no(table, name).unwrap());
+            let numbers: Vec<_> = numbers.map(|no| no.0.to_string()).collect();
+            names.insert(format!(
+                "frt_index_{}_on_{}",
+                numbers.join("_"),
+                index.table
+            ));
+        }
+        names
+    }
+
     /// Replace names, and check what does not depend on rows.
     fn translate(&self, rights: &Rights, batch: &[RowStep]) -> std::result::Result<Change, Reject> {
         let mut steps: Vec<Step> = Vec::new();
@@ -679,6 +704,34 @@ fn sizes(change: &Change, effect: &[RowChange]) -> (usize, usize) {
     (more, less)
 }
 
+/// Up to three indexes that an app may have.
+fn random_indexes(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Vec<Index> {
+    let mut indexes = Vec::new();
+    for _ in 0..rng.below(4) {
+        let rights = rng.pick(rights.tables);
+        let table = schema.table(rights.table).unwrap();
+        let mut columns: Vec<&str> = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let name = *rng.pick(rights.read);
+            let column = &table.columns[column_no(table, name).unwrap().0 as usize];
+            if column.indexable && !columns.contains(&name) {
+                columns.push(name);
+            }
+        }
+        if !columns.is_empty() {
+            indexes.push(Index::new(&table.name, &columns));
+        }
+    }
+    indexes
+}
+
+fn package(indexes: &[Index]) -> Package<'_> {
+    Package {
+        indexes,
+        ..Package::default()
+    }
+}
+
 /// A batch that mostly fits to what the app may do.
 fn random_batch(rng: &mut Rng, model: &Model, app: usize) -> Vec<RowStep> {
     let rights = &model.apps[app].rights;
@@ -750,7 +803,7 @@ pub struct Counts {
     happened: BTreeMap<&'static str, u64>,
 }
 
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 33] = [
     "saved",
     "saved without an effect",
     "conflict: missing",
@@ -777,6 +830,10 @@ const NAMES: [&str; 29] = [
     "repeated, refused before",
     "rights changed",
     "role changed",
+    "indexes changed",
+    "indexes created",
+    "tables cleaned",
+    "checkpoints",
     "failures of the device",
     "crashes before the commit",
     "crashes after the commit",
@@ -784,8 +841,12 @@ const NAMES: [&str; 29] = [
 
 impl Counts {
     fn add(&mut self, name: &'static str) {
+        self.add_all(name, 1);
+    }
+
+    fn add_all(&mut self, name: &'static str, count: u64) {
         assert!(NAMES.contains(&name), "{name}");
-        *self.happened.entry(name).or_default() += 1;
+        *self.happened.entry(name).or_default() += count;
     }
 
     pub fn all(&self) -> Vec<(&'static str, u64)> {
@@ -875,9 +936,55 @@ fn settings(app_bytes: usize) -> Settings {
 }
 
 pub fn open(path: &Path, schema: &Schema, app_bytes: usize) -> Result<Store> {
+    open_with(path, schema, settings(app_bytes))
+}
+
+fn open_with(path: &Path, schema: &Schema, settings: Settings) -> Result<Store> {
     let schema = StoreSchema::new(schema.clone(), defaults()).map_err(|err| err.to_string())?;
-    let store = Store::open_unsynced(path, schema, ME, settings(app_bytes));
+    let store = Store::open_unsynced(path, schema, ME, settings);
     store.map_err(|err| err.to_string())
+}
+
+/// The store cleans its files whenever nobody has written for so long.
+fn open_busy(path: &Path, schema: &Schema, app_bytes: usize, pause: Duration) -> Result<Store> {
+    let settings = Settings {
+        housekeeping_pause: pause,
+        max_log_bytes: 200_000,
+        ..settings(app_bytes)
+    };
+    open_with(path, schema, settings)
+}
+
+/// Wait until housekeeping has nothing left to do.
+fn finish(store: &Store) -> Result {
+    let begin = Instant::now();
+    while !store.is_quiet() {
+        if begin.elapsed() > Duration::from_secs(30) {
+            return Err(format!(
+                "housekeeping never ends: {:?}",
+                store.housekeeping()
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    match store.housekeeping().last_error {
+        Some(err) => Err(format!("housekeeping: {err}")),
+        None => Ok(()),
+    }
+}
+
+/// The indexes of a closed store that apps have asked for.
+fn check_indexes(path: &Path, model: &Model) -> Result {
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Database::open(path, config).map_err(|err| err.to_string())?;
+    let names = db.all_indexes().into_iter().map(|index| index.name);
+    let found: BTreeSet<_> = names
+        .filter(|name| name.starts_with("frt_index_"))
+        .collect();
+    expect("indexes", &found, &model.indexes())
 }
 
 pub fn id(app: usize) -> AppId {
@@ -965,7 +1072,8 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         app_bytes,
     };
     let text = |err: frt_store::errors::Error| err.to_string();
-    let store = open(dir.path(), schema, app_bytes)?;
+    let pause = Duration::from_micros(*rng.pick(&[0, 300, 3_000]));
+    let store = open_busy(dir.path(), schema, app_bytes, pause)?;
     for (position, space) in SPACES.into_iter().enumerate() {
         let home = if rng.percent(50) { ME.device } else { OTHER };
         store.create_space(space, home).map_err(text)?;
@@ -987,9 +1095,10 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         } else {
             *rng.pick(&RIGHTS)
         };
+        let indexes = random_indexes(&mut rng, schema, &rights);
         apps.push(
             store
-                .install(id(number), &rights.grant(schema), &[])
+                .install(id(number), &rights.grant(schema), package(&indexes))
                 .map_err(text)?,
         );
         model.apps.push(ModelApp {
@@ -997,6 +1106,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
             used: 0,
             saved: BTreeSet::new(),
             last: 0,
+            indexes,
         });
     }
 
@@ -1013,7 +1123,15 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
                 store
                     .change_grant(id(app), &rights.grant(schema))
                     .map_err(text)?;
-                model.apps[app].rights = rights;
+                let state = &mut model.apps[app];
+                state.rights = rights;
+                state.indexes.retain(|index| {
+                    rights.tables.iter().any(|rights| {
+                        let table = schema.table(rights.table).unwrap();
+                        let read = |name: &String| rights.read.contains(&name.as_str());
+                        table.name == index.table && index.columns.iter().all(read)
+                    })
+                });
                 continue;
             }
             4..8 => {
@@ -1030,6 +1148,14 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
                     .set_role(SPACES[space], ME.person, role)
                     .map_err(text)?;
                 model.roles[space] = role;
+                continue;
+            }
+            8..14 => {
+                let indexes = random_indexes(&mut rng, schema, &model.apps[app].rights);
+                counts.add("indexes changed");
+                done.push(format!("change the indexes of {app} to {indexes:?}"));
+                apps[app] = (store.open_app(id(app), package(&indexes))).map_err(text)?;
+                model.apps[app].indexes = indexes;
                 continue;
             }
             _ => {}
@@ -1062,8 +1188,16 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         })
         .map_err(|err| format!("{}\nin the last of them: {err}", done.join("\n")))?;
     }
+    let finished = finish(&store);
+    let kept = store.housekeeping();
+    counts.add_all("indexes created", kept.indexes_created);
+    counts.add_all("tables cleaned", kept.vacuums);
+    counts.add_all("checkpoints", kept.checkpoints);
     drop((apps, observer, store));
-    check_files(dir.path(), &model).map_err(|err| format!("{}\n{err}", done.join("\n")))
+    finished
+        .and_then(|()| check_files(dir.path(), &model))
+        .and_then(|()| check_indexes(dir.path(), &model))
+        .map_err(|err| format!("{}\n{err}", done.join("\n")))
 }
 
 struct Submission<'a> {
@@ -1131,7 +1265,10 @@ impl Submission<'_> {
         }
 
         let copies = Arc::new(Mutex::new(Vec::new()));
+        let mut held = None;
         if rng.percent(10) {
+            // A copy that is made during a checkpoint is not what a crash would leave.
+            held = Some(store.hold_housekeeping());
             let (from, to) = (path.to_owned(), Arc::clone(&copies));
             let left = AtomicUsize::new(rng.below(8));
             store.set_write_hook(Some(Arc::new(move |point| {
@@ -1145,6 +1282,7 @@ impl Submission<'_> {
         }
         let answer = submit(app, self.number, self.batch);
         store.set_write_hook(None);
+        drop(held);
         self.check(answer, fate.as_ref(), version)?;
         let copies = std::mem::take(&mut *copies.lock().unwrap());
         for (copy, committed) in copies {
@@ -1156,9 +1294,9 @@ impl Submission<'_> {
             if !committed {
                 check_files(copy.path(), &before)?;
             }
-            let store = open(copy.path(), model.schema, model.app_bytes)?;
+            let store = open_busy(copy.path(), model.schema, model.app_bytes, Duration::ZERO)?;
             let app = store
-                .open_app(id(self.app), &[])
+                .open_app(id(self.app), package(&model.apps[self.app].indexes))
                 .map_err(|err| err.to_string())?;
             let fate = fate.as_ref().filter(|_| !committed);
             for repeat in 0..2 {
@@ -1166,8 +1304,11 @@ impl Submission<'_> {
                 self.check(answer, fate.filter(|_| repeat == 0), &mut 0)
                     .map_err(|err| format!("after a crash, committed: {committed}: {err}"))?;
             }
+            let finished = finish(&store);
             drop((app, store));
-            check_files(copy.path(), model)
+            finished
+                .and_then(|()| check_files(copy.path(), model))
+                .and_then(|()| check_indexes(copy.path(), model))
                 .map_err(|err| format!("after a crash, committed: {committed}: {err}"))?;
         }
         Ok(())

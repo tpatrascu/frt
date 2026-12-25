@@ -190,3 +190,44 @@ An unaltered copy served as a control, and nothing was found in it.
 
 - **F:** A batch with many statements computes everything before each of them again. The 0.5 s of D4 limit this.
 - **G:** What a statement costs compared with fdb's own, and how late one ends that takes too long.
+
+## E — Indexes and housekeeping
+
+**Done** on 2026-12-25 with fdb `256ed6a`, **except for one limit that only fdb can remove:** a long query can stop everybody from writing ([below](#mistakes-that-the-tests-found-2)). The planted mistakes were tried with `a8cb808`. An app names its indexes in its `Package`. The new files are `index.rs` and `housekeeping.rs`.
+
+| Exit check | Result |
+| --- | --- |
+| Indexes, `VACUUM` and checkpoints during random writes | No write failed and no content changed, in 2,500 random runs with up to three apps. Meanwhile, 11,952 indexes were created, 124,703 tables cleaned and 24,177 checkpoints made |
+| After a crash at each point, the indexes equal the requests | Yes, after noting the requests, while an index is built, after creating one and after dropping one, and after 1,522 crashes in the random runs |
+| No processor time in 60 s without calls | None in any thread, and none of them woke up |
+| 100,000 changes to five rows with pauses | The data file stays between 5 and 10 MB. After 250,000 changes it still had the 9 MB that it had reached after 37,500. The log grows by 16 bytes with each transaction, see below |
+| Everything from phases A to D | All tests and all random runs still pass |
+
+**Planted mistakes.** I tried 30, each in a copy of the code, and all are found now. An unaltered copy served as a control, and nothing was found in it. In the first round, the tests missed nine:
+
+- **Two tests could not fail.** One closed the store only after its directory was gone, so building an index ended at once anyway. The other waited longer than the pause, so a full database was cleaned in time even if nobody asked for it.
+- For the other seven there was no test. Now there is one for each.
+
+### Mistakes that the tests found
+
+- **A batch could fail because an index was finished.** fdb then refuses rows for a table that was looked up before. `frt-sync` now looks it up again. It was clear beforehand that this had to change, and there is a test for the exact moment.
+- **A full database was a problem of the device.** The app got `Internal` instead of `Full`, and nobody cleaned up. `frt-sync` now has an error of its own for it.
+- **Open: a query that is open for long stops all writing.** While it is open, fdb keeps every version of a row since its beginning, and all of them must fit on one page. Each batch changes the row of its space. After 191 batches, the next one got `Internal`, with one app and with three. Once the query has ended, writing works again. The store cannot prevent this, so [fdb has to change](store_s1_plan.md#4-decisions-and-one-change-in-fdb). The test for it is ignored until then.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **An app names its indexes when it is opened, and the last list counts** | Another version of the app may need others |
+| If a change of rights takes a column away, the app also loses the indexes with it | The index could no longer be asked for |
+| A table is cleaned once as many rows can be removed as it has pages, and every table once after opening | `VACUUM` reads all pages. This way, it never costs more than the writing before it |
+| Dropping an index and beginning a new log get a turn on the writer thread | Both fail during a transaction, and on this thread no batch can have one |
+| A full database is cleaned at once, also while others write | Nobody could write otherwise |
+| What has failed is tried again only after something else has changed | An idle store must not wake up for it |
+| After a new index, all queries and statements are prepared again | fdb chooses indexes only when it prepares |
+
+### Open for the next phases
+
+- **F and G:** If queries overlap all the time, no index can be dropped and no new log begins. An app could make the log grow like this.
+- **G:** How long dropping a large index and the first round after opening hold up others, with ten million rows.
+- **G:** Each transaction leaves 16 bytes in the log of every checkpoint. With 1,000,000 transactions this is 16 MB. *Checked only for growth, not for its end.*

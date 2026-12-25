@@ -230,6 +230,7 @@ fn open(test: &Test, statements: &[Query]) -> Result<App, Error> {
         Package {
             queries: &queries,
             statements,
+            ..Package::default()
         },
     )
 }
@@ -606,6 +607,7 @@ fn an_app_with_a_bad_statement_is_not_installed() {
         let package = Package {
             queries: &[],
             statements: &statements,
+            ..Package::default()
         };
         let installed = test.store.install(id, &all(), package);
         let Err(Error::Statement {
@@ -762,6 +764,7 @@ fn a_statement_reads_only_so_many_bytes() {
     let package = Package {
         queries: &[],
         statements: &same,
+        ..Package::default()
     };
     let app = store.install(APP, &all(), package).unwrap();
     let submit = |number| {

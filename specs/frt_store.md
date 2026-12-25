@@ -255,11 +255,11 @@ An app that uses the tables of another app names the schema version in its manif
 
 ### 7.4 Indexes
 
-Indexes follow the rules of the [runtime design](frt_design_v1.md#42-apps-people-and-their-rights). The store keeps a list of which app needs which ordinary index, and removes an index with the last one.
+Indexes follow the rules of the [runtime design](frt_design_v1.md#42-apps-people-and-their-rights). The store keeps a list of which app needs which ordinary index, and removes an index with the last one. An app names its indexes when it is opened, and the last list counts. fdb can remove an index only while no query is open, so this waits for a gap.
 
 **Text columns in shared tables have a maximum length.** fdb limits the length of an index key, depending on the page size of the database. Since devices have different additional indexes, a long text could otherwise be accepted on one device and refused on another. Columns without such a length cannot be in an index.
 
-None of section 7 is tested yet.
+Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_results.md#e--indexes-and-housekeeping)).
 
 ## 8. Limits per app
 
@@ -350,6 +350,8 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 **Crash.** Everything committed is there again. Live queries start with `Reset` and a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 
 **Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. fdb does the first, the second and the creation of indexes in short steps ([FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps)), and [`vacuum_step`](../../fdb/docs/OPERATIONS.md#run-maintenance-checkpoint-vacuum-and-hint-sweeps) ends after a few pages, so the store need not split this work itself. Writes can still wait when the disk is slow: at 1,000,000 rows, the longest wait was below 10 ms in only some of the runs ([results](../../fdb/plans/frt_improvements_results.md)). A unique index also waits for open transactions, so it must not be created on the writer thread.
+
+The pause before housekeeping is 10 s. Only removing an index and beginning a new log need a turn on the writer thread, and both wait until no query is open. A table is cleaned once as many rows can be removed as it has pages, and every table once after opening. A full database is cleaned at once.
 
 **Backup.** fdb has no backup while a database is in use. For private data on one device, the store can keep a copy on another disk as a subscription. Shared spaces already have a copy on each member's device.
 

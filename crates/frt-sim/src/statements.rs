@@ -1134,6 +1134,7 @@ impl Step<'_> {
         let package = Package {
             queries: &[],
             statements: &registered,
+            ..Package::default()
         };
         let (outcome, reason) = match store.open_app(id(0), package) {
             Err(Error::Statement { reason, .. }) => {

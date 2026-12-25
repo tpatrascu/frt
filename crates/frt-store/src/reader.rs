@@ -18,6 +18,7 @@ use fdb::{CancelToken, ExecBatch, PreparedStatement, SqlBatchStream};
 use crate::answer::{Answer, answer, answer_to_preparing_again, is_outdated};
 use crate::app::{Inner, REPEATS, UserSession};
 use crate::grant::AppId;
+use crate::housekeeping::Housekeeping;
 use crate::limits::{Deadline, Deadlines};
 
 /// Queries of an app that can hold a version of the database or rows that nobody has read.
@@ -90,13 +91,14 @@ impl Running {
         self.cancelled || (self.allowed > 0 && self.unread_bytes < MAX_UNREAD_BYTES)
     }
 
+    /// Whether it can have a transaction.
+    fn reads(&self) -> bool {
+        matches!(self.state, State::Ready | State::Running | State::Paused)
+    }
+
     /// Whether it counts for [`MAX_OPEN`].
     fn is_open(&self) -> bool {
-        match self.state {
-            State::Waiting => false,
-            State::Over => !self.unread.is_empty() && !self.abandoned,
-            State::Ready | State::Running | State::Paused => true,
-        }
+        self.reads() || (self.state == State::Over && !self.unread.is_empty() && !self.abandoned)
     }
 }
 
@@ -112,18 +114,33 @@ struct Calls {
     served: u64,
 }
 
-#[derive(Default)]
 struct All {
+    housekeeping: Arc<Housekeeping>,
     next: u64,
     queries: BTreeMap<u64, Running>,
     /// Only apps that have queries.
     apps: BTreeMap<AppId, Calls>,
+    /// Queries that can have a transaction.
+    reading: usize,
     running: usize,
     served: u64,
     closing: bool,
 }
 
 impl All {
+    fn new(housekeeping: Arc<Housekeeping>) -> Self {
+        Self {
+            housekeeping,
+            next: 0,
+            queries: BTreeMap::new(),
+            apps: BTreeMap::new(),
+            reading: 0,
+            running: 0,
+            served: 0,
+            closing: false,
+        }
+    }
+
     /// The query that a free thread should serve next.
     fn choose(&self, threads: usize) -> Option<(AppId, u64)> {
         let free = threads - self.running;
@@ -149,12 +166,17 @@ impl All {
     fn change<T>(&mut self, id: u64, change: impl FnOnce(&mut Running) -> T) -> Option<T> {
         let query = self.queries.get_mut(&id)?;
         let calls = self.apps.entry(query.call.app.id).or_default();
-        let (state, open) = (query.state, query.is_open());
+        let (state, open, reads) = (query.state, query.is_open(), query.reads());
         let result = change(query);
         if query.state == State::Paused && query.can_go_on() {
             query.state = State::Ready;
         }
         calls.open = calls.open + usize::from(query.is_open()) - usize::from(open);
+        let before = self.reading;
+        self.reading = before + usize::from(query.reads()) - usize::from(reads);
+        if (before == 0) != (self.reading == 0) {
+            self.housekeeping.queries_open(self.reading > 0);
+        }
         if state != query.state {
             match state {
                 State::Waiting => calls.waiting.retain(|other| *other != id),
@@ -213,10 +235,14 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn new(threads: usize, open_time: Duration) -> std::io::Result<Arc<Self>> {
+    pub(crate) fn new(
+        threads: usize,
+        open_time: Duration,
+        housekeeping: Arc<Housekeeping>,
+    ) -> std::io::Result<Arc<Self>> {
         let threads = threads.max(1);
         let reader = Arc::new(Self {
-            all: Mutex::default(),
+            all: Mutex::new(All::new(housekeeping)),
             work: Condvar::new(),
             threads,
             open_time,

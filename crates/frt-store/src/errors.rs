@@ -24,6 +24,11 @@ pub enum Error {
         number: usize,
         reason: String,
     },
+    /// The same for an index.
+    Index {
+        number: usize,
+        reason: String,
+    },
     Installed(AppId),
     NotInstalled(AppId),
 }
@@ -38,6 +43,7 @@ impl fmt::Display for Error {
             Error::Grant(text) => write!(f, "the grant cannot be used: {text}"),
             Error::Query { number, reason } => write!(f, "query {number}: {reason}"),
             Error::Statement { number, reason } => write!(f, "statement {number}: {reason}"),
+            Error::Index { number, reason } => write!(f, "index {number}: {reason}"),
             Error::Installed(app) => write!(f, "{app} is already installed"),
             Error::NotInstalled(app) => write!(f, "{app} is not installed"),
         }

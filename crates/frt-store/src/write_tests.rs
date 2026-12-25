@@ -159,7 +159,7 @@ impl Test {
     pub(crate) fn commit(&mut self, steps: Vec<RowStep>) -> u64 {
         match self.submit(steps) {
             Ok(Submitted::Committed { version }) => version,
-            other => panic!("{other:?}"),
+            other => panic!("{other:?}, {:?}", self.logged.take()),
         }
     }
 

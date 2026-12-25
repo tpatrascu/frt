@@ -27,6 +27,7 @@ use crate::batch::{
     Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
 };
 use crate::grant::{AppId, Rights};
+use crate::housekeeping::Housekeeping;
 use crate::limits::Rate;
 use crate::own::{Known, Own, OwnTx, Role};
 use crate::seen::{Seen, Unseen};
@@ -45,6 +46,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) enum Source {
     /// Changes from other devices, and spaces.
     Sync,
+    /// Changes no rows, but must not meet a transaction.
+    Housekeeping,
     App(AppId),
     /// Only has a turn while nobody else waits.
     Preview(AppId),
@@ -72,7 +75,7 @@ struct Queues {
 
 impl Queues {
     /// The next job of the source that has waited longest for its turn.
-    fn next(&mut self) -> Option<Job> {
+    fn next(&mut self) -> Option<(Source, Job)> {
         let place = |source: &Source| {
             let served = self.served.get(source).copied().unwrap_or(0);
             (matches!(source, Source::Preview(_)), served)
@@ -85,7 +88,7 @@ impl Queues {
         }
         self.turns += 1;
         self.served.insert(source, self.turns);
-        job
+        job.map(|job| (source, job))
     }
 }
 
@@ -99,6 +102,7 @@ struct Room {
 pub(crate) struct Writer {
     own: Arc<Own>,
     limits: WriteLimits,
+    housekeeping: Arc<Housekeeping>,
     queues: Mutex<Queues>,
     work: Condvar,
     room: Mutex<Room>,
@@ -106,10 +110,15 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn new(own: Arc<Own>, limits: WriteLimits) -> std::io::Result<Arc<Self>> {
+    pub(crate) fn new(
+        own: Arc<Own>,
+        limits: WriteLimits,
+        housekeeping: Arc<Housekeeping>,
+    ) -> std::io::Result<Arc<Self>> {
         let writer = Arc::new(Self {
             own,
             limits,
+            housekeeping,
             queues: Mutex::default(),
             work: Condvar::new(),
             room: Mutex::default(),
@@ -126,13 +135,20 @@ impl Writer {
     fn work(&self) {
         let mut queues = lock(&self.queues);
         while !queues.closing {
-            let Some(job) = queues.next() else {
+            let Some((source, job)) = queues.next() else {
                 queues = (self.work.wait(queues)).unwrap_or_else(|err| err.into_inner());
                 continue;
             };
             drop(queues);
+            let writes = source != Source::Housekeeping;
+            if writes {
+                self.housekeeping.write_begins();
+            }
             // Whoever waits for the job learns of a panic because its answer never comes.
             let _ = catch_unwind(AssertUnwindSafe(job));
+            if writes {
+                self.housekeeping.write_ended();
+            }
             queues = lock(&self.queues);
             // Nothing more can be saved until the database is opened again.
             queues.closing |= self.own.is_doubtful();
@@ -276,7 +292,7 @@ impl Writer {
             app.write_text(&err.to_string());
             answer(&err)
         })?;
-        checker.set_rights(rights);
+        checker.set_rights(&self.own, rights);
         let token = CancelToken::new();
         checker.session.fdb.set_cancel_token(Some(token.clone()));
         let timer = token.clone();
@@ -309,7 +325,12 @@ impl Writer {
                 Answer::TooLarge => Ok(T::rejected(Reject::TooLarge)),
                 other => {
                     app.write_log(&checker.session, &err);
-                    Err(other)
+                    if matches!(err, fdb::Error::DatabaseFull { .. }) {
+                        self.housekeeping.needs_room();
+                        Ok(T::rejected(Reject::Full))
+                    } else {
+                        Err(other)
+                    }
                 }
             },
             Err(Refusal::Lost(text)) => {
@@ -329,7 +350,10 @@ impl Writer {
                 app.write_text(&err.to_string());
                 match err {
                     Error::Unknown(_) => Err(Answer::Closed),
-                    Error::Device(_) if self.is_full() => Ok(T::rejected(Reject::Full)),
+                    Error::Full(_) => {
+                        self.housekeeping.needs_room();
+                        Ok(T::rejected(Reject::Full))
+                    }
                     _ => Err(Answer::Internal),
                 }
             }
@@ -435,8 +459,11 @@ impl Writer {
         ready.used_bytes = used.saturating_add(more).saturating_sub(less);
         // An app that is full must still be able to make room.
         if !steps.iter().all(|step| step.op == Op::Delete) {
-            let too_much = ready.used_bytes > self.limits.app_bytes && more > less;
-            if too_much || !self.has_room(more) {
+            if ready.used_bytes > self.limits.app_bytes && more > less {
+                return Err(Reject::Full.into());
+            }
+            if !self.has_room(more) {
+                self.housekeeping.needs_room();
                 return Err(Reject::Full.into());
             }
         }
@@ -494,11 +521,6 @@ impl Writer {
         let left = for_apps(writable).saturating_sub(used);
         room.unmeasured = (left / 4).min(MAX_UNMEASURED_BYTES);
         left > bytes
-    }
-
-    fn is_full(&self) -> bool {
-        let (used, writable) = self.own.size();
-        writable.is_some_and(|writable| used >= for_apps(writable))
     }
 
     #[cfg(test)]

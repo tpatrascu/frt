@@ -16,6 +16,8 @@ pub enum Error {
     /// A problem of this device, such as a full disk. Nothing was written. Record nothing and try
     /// again later.
     Device(String),
+    /// The database has reached its limit. Nothing was written. Cleaning it may help.
+    Full(String),
     /// Nobody knows whether the last transaction was written. Open the database again and look
     /// before anything else, because a second attempt could write it twice.
     Unknown(String),
@@ -47,6 +49,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Device(text) => write!(f, "problem of this device: {text}"),
+            Error::Full(text) => write!(f, "no room on this device: {text}"),
             Error::Unknown(text) => write!(f, "unknown whether it was written: {text}"),
             Error::Bug(text) => write!(f, "mistake in the code: {text}"),
             Error::Stop(stop) => write!(f, "the histories differ: {stop:?}"),
@@ -60,6 +63,7 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Device,
+    Full,
     /// Evaluating the query of a view can report it, and that happens only while committing. Then
     /// it is a problem of this device. Anywhere else, we have passed something wrong to fdb.
     View,
@@ -84,7 +88,6 @@ fn class(err: &Fdb) -> Class {
         | Fdb::UnsupportedFormatVersion { .. }
         | Fdb::RecoveryRequired(_)
         | Fdb::CdcRepairRequired { .. }
-        | Fdb::DatabaseFull { .. }
         | Fdb::SpillLimitExceeded { .. }
         | Fdb::MemoryLimitExceeded { .. }
         | Fdb::BufferPoolFull
@@ -92,6 +95,8 @@ fn class(err: &Fdb) -> Class {
         | Fdb::PageFull { .. }
         | Fdb::PageVersionChainFull { .. }
         | Fdb::ScanCursorFailed => Class::Device,
+
+        Fdb::DatabaseFull { .. } => Class::Full,
 
         // Something else happened to the database at the same time.
         Fdb::WriteConflict { .. }
@@ -171,6 +176,7 @@ impl From<Fdb> for Error {
         let text = err.to_string();
         match class(&err) {
             Class::Device => Error::Device(text),
+            Class::Full => Error::Full(text),
             Class::Unknown => Error::Unknown(text),
             Class::View | Class::Bug | Class::Written => Error::Bug(text),
         }
@@ -192,6 +198,7 @@ pub(crate) fn committed(result: fdb::Result<u64>) -> Result<u64> {
     let text = err.to_string();
     match class(&err) {
         Class::Device | Class::View => Err(Error::Device(text)),
+        Class::Full => Err(Error::Full(text)),
         Class::Unknown => Err(Error::Unknown(text)),
         Class::Bug | Class::Written => Err(Error::Bug(text)),
     }

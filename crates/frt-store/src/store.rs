@@ -11,6 +11,7 @@ use frt_sync::tx::DeviceId;
 use crate::app::{App, Package, Shared};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
+use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
 use crate::own::{Identity, Own, Person, Role, WriteHook};
 use crate::reader::Reader;
@@ -36,6 +37,10 @@ pub struct Settings {
     pub batch_rate: Rate,
     /// What the rows and changes of an app can take in the database.
     pub app_bytes: u64,
+    /// How long nobody must have written before the store cleans its files.
+    pub housekeeping_pause: Duration,
+    /// After so many bytes in the log, the store does not wait for a pause to begin a new one.
+    pub max_log_bytes: u64,
     pub log: Log,
 }
 
@@ -52,6 +57,8 @@ impl Default for Settings {
                 burst: 100,
             },
             app_bytes: 1 << 30,
+            housekeeping_pause: Duration::from_secs(10),
+            max_log_bytes: 64 << 20,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
         }
     }
@@ -63,6 +70,7 @@ pub struct Store {
     apps: Mutex<BTreeMap<AppId, Arc<Shared>>>,
     reader: Arc<Reader>,
     writer: Arc<Writer>,
+    housekeeping: Arc<Housekeeping>,
     log: Log,
 }
 
@@ -105,21 +113,37 @@ impl Store {
         // A durable view of an app could make the commits of everybody fail.
         config.exec.user_views_in_memory_only = true;
         let own = Arc::new(Own::open(path, config, schema, identity)?);
-        let reader = Reader::new(settings.query_threads, settings.query_open_time);
+        let times = Times {
+            pause: settings.housekeeping_pause,
+            query_open_time: settings.query_open_time,
+            max_log_bytes: settings.max_log_bytes,
+        };
+        let housekeeping = Housekeeping::new(Arc::clone(&own), times)?;
+        let reader = Reader::new(
+            settings.query_threads,
+            settings.query_open_time,
+            Arc::clone(&housekeeping),
+        );
         let limits = WriteLimits {
             batch_time: settings.batch_time,
             batch_rate: settings.batch_rate,
             app_bytes: settings.app_bytes,
         };
         let reader = reader.map_err(fdb::Error::from)?;
-        let writer = Writer::new(Arc::clone(&own), limits).map_err(fdb::Error::from);
-        Ok(Self {
+        let writer = Writer::new(Arc::clone(&own), limits, Arc::clone(&housekeeping));
+        let writer = writer.map_err(fdb::Error::from);
+        // From here on, dropping the store ends the threads.
+        let store = Self {
             writer: writer.inspect_err(|_| reader.close())?,
             reader,
             own,
             apps: Mutex::new(BTreeMap::new()),
+            housekeeping,
             log: settings.log,
-        })
+        };
+        Housekeeping::start(&store.housekeeping, Arc::clone(&store.writer))
+            .map_err(fdb::Error::from)?;
+        Ok(store)
     }
 
     fn apps(&self) -> MutexGuard<'_, BTreeMap<AppId, Arc<Shared>>> {
@@ -136,13 +160,16 @@ impl Store {
     ) -> Result<App> {
         self.own.install(app, grant)?;
         let opened = self.open_app(app, package);
-        if let Err(Error::Query { .. } | Error::Statement { .. }) = opened {
+        if let Err(Error::Query { .. } | Error::Statement { .. } | Error::Index { .. }) = opened {
             self.remove(app)?;
         }
         opened
     }
 
     /// An app that was installed earlier.
+    ///
+    /// If it is opened with another package, the indexes of the last one count. They are created
+    /// later, while everything else goes on.
     pub fn open_app<'a>(&self, app: AppId, package: impl Into<Package<'a>>) -> Result<App> {
         let shared = {
             // Locked first, so that no change of the grant is missed.
@@ -153,18 +180,23 @@ impl Store {
         };
         let (own, log) = (Arc::clone(&self.own), Arc::clone(&self.log));
         let threads = (Arc::clone(&self.reader), Arc::clone(&self.writer));
-        App::open(own, app, shared, package.into(), threads, log)
+        let package = package.into();
+        let opened = App::open(own, app, shared, package, threads, log)?;
+        self.own.request_indexes(app, package.indexes)?;
+        self.housekeeping.update_indexes()?;
+        Ok(opened)
     }
 
     /// Replace all rights and limits of an app in one step. It goes on running, and calls that are
-    /// no longer allowed get [`Revoked`](crate::answer::Answer::Revoked).
+    /// no longer allowed get [`Revoked`](crate::answer::Answer::Revoked). It also loses the indexes
+    /// that it could not ask for anymore.
     pub fn change_grant(&self, app: AppId, grant: &Grant) -> Result<()> {
         let apps = self.apps();
         self.own.change_grant(app, grant)?;
         if let Some(shared) = apps.get(&app) {
             shared.set_limits(&grant.limits);
         }
-        Ok(())
+        self.housekeeping.update_indexes()
     }
 
     /// Take all rights from an app. Its sessions that are still open can do nothing more.
@@ -174,7 +206,7 @@ impl Store {
         if let Some(shared) = apps.remove(&app) {
             shared.remove();
         }
-        Ok(())
+        self.housekeeping.update_indexes()
     }
 
     /// The grant that an app has now.
@@ -199,6 +231,22 @@ impl Store {
         self.own.needs_reopening()
     }
 
+    /// What was done to keep the database fast and small.
+    pub fn housekeeping(&self) -> Housekept {
+        self.housekeeping.done()
+    }
+
+    /// Whether all indexes are as the apps want them, everything is clean, and the store sleeps.
+    pub fn is_quiet(&self) -> bool {
+        self.housekeeping.is_quiet()
+    }
+
+    /// Let housekeeping finish what it is doing, and nothing more until the result is dropped. Only
+    /// for tests, which copy the files.
+    pub fn hold_housekeeping(&self) -> Held<'_> {
+        self.housekeeping.hold()
+    }
+
     /// Only for tests.
     pub fn set_write_hook(&self, hook: Option<WriteHook>) {
         self.own.set_write_hook(hook);
@@ -206,7 +254,9 @@ impl Store {
 
     /// Set what a person may do in a space. `None` for somebody who is not a member.
     pub fn set_role(&self, space: u64, person: Person, role: Option<Role>) -> Result<()> {
-        self.own.set_role(space, person, role)
+        self.own.set_role(space, person, role)?;
+        self.housekeeping.has_written();
+        Ok(())
     }
 
     pub fn role(&self, space: u64, person: Person) -> Result<Option<Role>> {
@@ -216,6 +266,11 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn own(&self) -> &Own {
         &self.own
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keeper(&self) -> &Housekeeping {
+        &self.housekeeping
     }
 
     #[cfg(test)]
@@ -233,6 +288,7 @@ impl Store {
 /// `Closed`.
 impl Drop for Store {
     fn drop(&mut self) {
+        self.housekeeping.close();
         self.writer.close();
         // It also ends the deadlines, which the writer has used until now.
         self.reader.close();

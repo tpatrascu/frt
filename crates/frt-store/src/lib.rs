@@ -9,6 +9,8 @@ pub mod batch;
 mod deep;
 pub mod errors;
 pub mod grant;
+pub mod housekeeping;
+pub mod index;
 pub mod limits;
 pub mod own;
 pub mod reader;
@@ -20,6 +22,8 @@ mod writer;
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod housekeeping_tests;
 #[cfg(test)]
 mod query_tests;
 #[cfg(test)]

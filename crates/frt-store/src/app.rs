@@ -22,6 +22,7 @@ use crate::answer::{Answer, is_outdated};
 use crate::batch::{BatchStep, ChangeBatch, Pending, Previewed, RowStep, column_name};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Limits, Rights, quoted};
+use crate::index::Index;
 use crate::limits::{Allowance, Deadlines, Rate};
 use crate::own::{Own, TRYING};
 use crate::reader::{QueryRows, Reader};
@@ -92,6 +93,9 @@ pub struct Package<'a> {
     pub queries: &'a [Query],
     /// Each is one `INSERT`, `UPDATE` or `DELETE`, for the batches of the app.
     pub statements: &'a [Query],
+    /// Ordinary indexes that make the queries faster. The store creates them later, and drops those
+    /// that the app has asked for earlier.
+    pub indexes: &'a [Index],
 }
 
 /// An app that only reads, or changes rows by key.
@@ -99,7 +103,7 @@ impl<'a, Q: AsRef<[Query]> + ?Sized> From<&'a Q> for Package<'a> {
     fn from(queries: &'a Q) -> Self {
         Package {
             queries: queries.as_ref(),
-            statements: &[],
+            ..Package::default()
         }
     }
 }
@@ -159,8 +163,9 @@ impl Query {
     }
 }
 
-/// `None` if a change of rights has made it unusable. All sessions of the app can use it.
-type Prepared = Mutex<Option<Arc<PreparedStatement>>>;
+/// `None` if a change of rights has made it unusable. All sessions of the app can use it, as long as
+/// [`Own::plans`] returns this number.
+type Prepared = Mutex<Option<(u64, Arc<PreparedStatement>)>>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
@@ -294,9 +299,17 @@ impl App {
         })
     }
 
+    /// What [`Own::plans`] returned when the thread that writes last prepared something.
+    #[cfg(test)]
+    pub(crate) fn plans_of_writer(&self) -> Option<u64> {
+        lock(&self.inner.checker)
+            .as_ref()
+            .map(|checker| checker.plans)
+    }
+
     /// Where the statement of a query is kept.
     #[cfg(test)]
-    pub(crate) fn kept_statement(&self, number: usize) -> &Mutex<Option<Arc<PreparedStatement>>> {
+    pub(crate) fn kept_statement(&self, number: usize) -> &Prepared {
         &self.inner.queries[number].1
     }
 
@@ -362,12 +375,16 @@ impl Inner {
         again: bool,
     ) -> fdb::Result<Arc<PreparedStatement>> {
         let (query, prepared) = &self.queries[number];
-        if !again && let Some(prepared) = &*lock(prepared) {
+        let plans = self.own.plans();
+        if !again
+            && let Some((made_for, prepared)) = &*lock(prepared)
+            && *made_for == plans
+        {
             return Ok(Arc::clone(prepared));
         }
         // Not while holding the lock: another query with more time must not wait for this one.
         let new = Arc::new(session.fdb.prepare(&query.sql)?);
-        *lock(prepared) = Some(Arc::clone(&new));
+        *lock(prepared) = Some((plans, Arc::clone(&new)));
         Ok(new)
     }
 
@@ -379,7 +396,7 @@ impl Inner {
     pub(crate) fn forget(&self, number: usize, old: &Arc<PreparedStatement>) {
         let mut prepared = lock(&self.queries[number].1);
         // Another session may have prepared it again already.
-        if (prepared.as_ref()).is_some_and(|prepared| Arc::ptr_eq(prepared, old)) {
+        if (prepared.as_ref()).is_some_and(|(_, prepared)| Arc::ptr_eq(prepared, old)) {
             *prepared = None;
         }
     }
@@ -463,11 +480,13 @@ impl Inner {
 /// writes itself.
 ///
 /// The caller must hold [`Own::keep_rights`] during each call. What was prepared before can still
-/// be outdated then, so each call tries twice.
+/// be outdated then, or an index is finished just now, so each call tries more than once.
 pub(crate) struct Checker {
     pub(crate) session: UserSession,
     /// The rights of the app for which the tables are known.
     rights: Arc<Rights>,
+    /// What [`Own::plans`] has returned then.
+    plans: u64,
     /// The tables as the app sees them, for as long as the rights of all apps do not change.
     known: BTreeMap<TableNo, KnownTable>,
     /// The same for the statements that were used.
@@ -492,6 +511,7 @@ impl Checker {
     pub(crate) fn new(app: &Inner, rights: &Arc<Rights>) -> fdb::Result<Self> {
         Ok(Self {
             rights: Arc::clone(rights),
+            plans: app.own.plans(),
             session: app.session(&TRYING)?,
             known: BTreeMap::new(),
             statements: BTreeMap::new(),
@@ -505,21 +525,23 @@ impl Checker {
 
     /// Must come before the other calls. fdb only notices that a table is outdated once it gets rows,
     /// and by then these would have other columns.
-    pub(crate) fn set_rights(&mut self, rights: &Arc<Rights>) {
-        if !Arc::ptr_eq(&self.rights, rights) {
+    pub(crate) fn set_rights(&mut self, own: &Own, rights: &Arc<Rights>) {
+        let plans = own.plans();
+        if !Arc::ptr_eq(&self.rights, rights) || self.plans != plans {
             self.rights = Arc::clone(rights);
+            self.plans = plans;
             self.forget();
         }
     }
 
-    fn twice<T>(&mut self, mut call: impl FnMut(&mut Self) -> fdb::Result<T>) -> fdb::Result<T> {
-        match call(self) {
-            Err(err) if is_outdated(&err) => {
-                self.forget();
-                call(self)
+    fn repeat<T>(&mut self, mut call: impl FnMut(&mut Self) -> fdb::Result<T>) -> fdb::Result<T> {
+        for _ in 0..REPEATS {
+            match call(self) {
+                Err(err) if is_outdated(&err) => self.forget(),
+                result => return result,
             }
-            result => result,
         }
+        call(self)
     }
 
     fn know(&mut self, app: &Inner, no: TableNo) -> fdb::Result<()> {
@@ -552,7 +574,7 @@ impl Checker {
     /// The columns of a row that the app may read, or `None` if there is no such row for it.
     pub(crate) fn read(&mut self, app: &Inner, no: TableNo, key: &Key) -> fdb::Result<Option<Row>> {
         let params: Vec<_> = key.0.iter().map(to_fdb).collect();
-        let result = self.twice(|checker| {
+        let result = self.repeat(|checker| {
             checker.know(app, no)?;
             let by_key = &checker.known[&no].by_key;
             checker.session.fdb.execute_prepared(by_key, &params)
@@ -593,9 +615,11 @@ impl Checker {
         let limited = self.session.set_memory(memory.min(STATEMENT_MEMORY_BYTES));
         limited.map_err(Failure::Running)?;
         let mut result = self.compute_once(app, number, &params, before, token);
-        if let Err(Failure::Preparing(err) | Failure::Running(err)) = &result
-            && is_outdated(err)
-        {
+        for _ in 0..REPEATS {
+            match &result {
+                Err(Failure::Preparing(err) | Failure::Running(err)) if is_outdated(err) => {}
+                _ => break,
+            }
             self.forget();
             result = self.compute_once(app, number, &params, before, token);
         }
@@ -628,6 +652,7 @@ impl Checker {
             return steps(statement, session, prepared, params);
         }
         app.own.start_trying(session).map_err(Failure::Running)?;
+        app.own.count_dead(before);
         let result = match session.apply_zset(&delta) {
             Ok(_) => steps(statement, session, prepared, params),
             Err(err) => Err(Failure::Running(err)),
@@ -673,7 +698,7 @@ impl Checker {
     /// Ask fdb whether the app may make this change, and whether it fits to all rows, also to
     /// those that are hidden.
     pub(crate) fn check(&mut self, app: &Inner, changes: &[RowChange]) -> fdb::Result<()> {
-        self.twice(|checker| {
+        self.repeat(|checker| {
             let delta = checker.delta(app, changes)?;
             if !delta.is_empty() {
                 checker.session.fdb.check_zset(&delta)?;
@@ -730,7 +755,7 @@ impl TestChecker {
     pub(crate) fn check(&mut self, changes: &[RowChange]) -> std::result::Result<(), Answer> {
         let all = self.app.own.keep_rights();
         let rights = all.get(&self.app.id).ok_or(Answer::Revoked)?;
-        self.checker.set_rights(rights);
+        self.checker.set_rights(&self.app.own, rights);
         let result = self.checker.check(&self.app, changes);
         result.map_err(|err| {
             self.app.write_log(&self.checker.session, &err);

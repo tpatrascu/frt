@@ -3,26 +3,31 @@
 //! Only this file may use a session without a user or a transaction of its own, so that it can be
 //! reviewed in one go. A test searches the others for it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
-use fdb::{DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind};
+use fdb::{
+    CancelToken, DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind, VacuumStep,
+};
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
 use frt_sync::ordered::{Computed, Member};
-use frt_sync::tx::{DeviceId, Tx};
+use frt_sync::schema::TableNo;
+use frt_sync::tx::{DeviceId, RowChange, Tx};
 use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local};
 
 use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
-use crate::grant::{AppId, Grant, Rights};
+use crate::grant::{AppId, Grant, Rights, quoted};
+use crate::index::{Index, Parts, is_ours};
 use crate::schema::StoreSchema;
 
 const MEMBERS: &str = "frt_members";
 const APPS: &str = "frt_apps";
 const ANSWERS: &str = "frt_answers";
 const USAGE: &str = "frt_usage";
+const INDEXES: &str = "frt_indexes";
 
 /// fdb keeps a tenth of its limit for making room, and at least this.
 const FDB_RESERVE_PAGES: u64 = 128;
@@ -97,6 +102,10 @@ pub(crate) enum Moment {
     Announced,
     RightsChanged,
     End,
+    /// An app wants other indexes than before.
+    IndexesNoted,
+    IndexCreated,
+    IndexDropped,
 }
 
 #[cfg(test)]
@@ -166,6 +175,14 @@ struct OwnTables {
     usage: LocalTable,
 }
 
+/// Rows that nobody can see anymore, since somebody has asked last. Only `VACUUM` removes them.
+#[derive(Default)]
+struct Dead {
+    rows: BTreeMap<TableNo, u64>,
+    /// Each leaves about one such row in every table of the store.
+    commits: u64,
+}
+
 /// The database without limits.
 pub(crate) struct Own {
     store: FdbStore,
@@ -178,6 +195,9 @@ pub(crate) struct Own {
     rights: RwLock<AllRights>,
     /// Nobody knows whether the last change was saved, see [`Own::is_doubtful`].
     doubtful: AtomicBool,
+    dead: Mutex<Dead>,
+    /// See [`Own::plans`].
+    plans: AtomicU64,
     write_hook: Mutex<Option<WriteHook>>,
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<Hook>>,
@@ -227,6 +247,8 @@ impl Own {
             ("grant_next", DataType::VarBytes),
         ];
         open_local(&db, APPS, &apps, 1)?;
+        let indexes = [("name", DataType::VarChar), ("app", DataType::UInt64)];
+        open_local(&db, INDEXES, &indexes, 2)?;
         let answers = [
             ("app", DataType::UInt64),
             ("session", DataType::UInt64),
@@ -253,6 +275,8 @@ impl Own {
             host: Mutex::new(SqlSession::new(db)),
             rights: RwLock::default(),
             doubtful: AtomicBool::new(false),
+            dead: Mutex::default(),
+            plans: AtomicU64::new(0),
             write_hook: Mutex::new(None),
             #[cfg(test)]
             hook: Mutex::new(None),
@@ -385,7 +409,7 @@ impl Own {
     /// The user must be gone already, so that no batch of the app can still be saved. The row in
     /// `frt_apps` goes last. Until then, a crash only means that all of this happens again.
     fn delete_app(&self, host: &mut SqlSession, app: AppId) -> Result<()> {
-        for table in [ANSWERS, USAGE, APPS] {
+        for table in [ANSWERS, USAGE, INDEXES, APPS] {
             let sql = format!("DELETE FROM {table} WHERE app = $1");
             written(host.execute_params(&sql, &[fdb::Value::UInt64(app.0)]))?;
         }
@@ -430,6 +454,7 @@ impl Own {
                 let now = if refused.is_some() { old } else { Some(new) };
                 match &now {
                     Some(grant) => {
+                        self.fit_indexes(host, app, grant)?;
                         self.write_app(host, app, &Installed::Ready(grant.clone()))?;
                     }
                     None => self.delete_app(host, app)?,
@@ -564,6 +589,200 @@ impl Own {
             }
             Some(_) => Err(damaged(MEMBERS)),
         }
+    }
+}
+
+/// The indexes of apps, and keeping the files small. Only the thread for
+/// [`housekeeping`](crate::housekeeping) calls most of this.
+impl Own {
+    /// Replace the indexes that an app wants.
+    pub(crate) fn request_indexes(&self, app: AppId, indexes: &[Index]) -> Result<()> {
+        let mut host = lock(&self.host);
+        // Until the end, the rights cannot change.
+        let grant = self.current(&mut host, app)?;
+        let grant = grant.ok_or(Error::NotInstalled(app))?;
+        let rights = grant.rights(&self.schema).map_err(Error::Grant)?;
+        let mut wanted = BTreeSet::new();
+        for (number, index) in indexes.iter().enumerate() {
+            let parts = index.parts(self.schema.tables(), &rights);
+            let parts = parts.map_err(|reason| Error::Index { number, reason })?;
+            wanted.insert(parts.name());
+            if wanted.len() > grant.limits.indexes as usize {
+                let reason = format!("there can be only {}", grant.limits.indexes);
+                return Err(Error::Index { number, reason });
+            }
+        }
+        let before = self.indexes_of(&mut host, app)?;
+        // If only a part of this is written, it is written when the app is opened again.
+        for name in wanted.difference(&before) {
+            let sql = "INSERT INTO frt_indexes (name, app) VALUES ($1, $2)";
+            written(host.execute_params(sql, &index_row(name, app)))?;
+        }
+        self.forget_indexes(&mut host, app, before.difference(&wanted))?;
+        if wanted != before {
+            self.at(Moment::IndexesNoted);
+        }
+        Ok(())
+    }
+
+    fn indexes_of(&self, host: &mut SqlSession, app: AppId) -> Result<BTreeSet<String>> {
+        let sql = "SELECT name FROM frt_indexes WHERE app = $1";
+        let rows = rows(host.execute_params(sql, &[fdb::Value::UInt64(app.0)])?);
+        rows.iter().map(|row| index_name(row)).collect()
+    }
+
+    fn forget_indexes<'a>(
+        &self,
+        host: &mut SqlSession,
+        app: AppId,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Result<()> {
+        for name in names {
+            let sql = "DELETE FROM frt_indexes WHERE name = $1 AND app = $2";
+            written(host.execute_params(sql, &index_row(name, app)))?;
+        }
+        Ok(())
+    }
+
+    /// Forget the indexes that an app can no longer have.
+    fn fit_indexes(&self, host: &mut SqlSession, app: AppId, grant: &Grant) -> Result<()> {
+        let rights = grant.rights(&self.schema).map_err(Error::Grant)?;
+        let mut left = grant.limits.indexes;
+        let mut names = self.indexes_of(host, app)?;
+        names.retain(|name| {
+            let parts = Parts::from_name(name, self.schema.tables());
+            let fits = left > 0 && parts.is_some_and(|parts| parts.is_allowed(&rights));
+            left -= u32::from(fits);
+            !fits
+        });
+        self.forget_indexes(host, app, names.iter())
+    }
+
+    /// The indexes that some app wants.
+    pub(crate) fn wanted_indexes(&self) -> Result<BTreeSet<String>> {
+        let rows = rows(lock(&self.host).execute("SELECT DISTINCT name FROM frt_indexes")?);
+        let names = rows.iter().map(|row| index_name(row));
+        let mut names = names.collect::<Result<BTreeSet<_>>>()?;
+        names.retain(|name| Parts::from_name(name, self.schema.tables()).is_some());
+        Ok(names)
+    }
+
+    /// The finished indexes that were created for apps.
+    pub(crate) fn app_indexes(&self) -> BTreeSet<String> {
+        let all = self.store.db().all_indexes().into_iter();
+        all.map(|index| index.name)
+            .filter(|name| is_ours(name))
+            .collect()
+    }
+
+    /// Others can write meanwhile. For a large table, this takes minutes.
+    pub(crate) fn create_index(&self, name: &str, token: &CancelToken) -> fdb::Result<()> {
+        let Some(parts) = Parts::from_name(name, self.schema.tables()) else {
+            return Ok(());
+        };
+        let columns = parts
+            .columns
+            .iter()
+            .filter_map(|no| parts.table.column(*no));
+        let columns: Vec<_> = columns.map(|column| quoted(&column.name)).collect();
+        let sql = format!(
+            "CREATE INDEX {} ON {} ({})",
+            quoted(name),
+            quoted(&parts.table.name),
+            columns.join(", ")
+        );
+        // A session, because `Database::create_index` cannot be cancelled.
+        let mut session = SqlSession::new(Arc::clone(self.store.db()));
+        session.set_cancel_token(Some(token.clone()));
+        session.execute(&sql)?;
+        self.renew_plans();
+        self.at(Moment::IndexCreated);
+        Ok(())
+    }
+
+    /// Returns whether it is gone. It has to stay as long as anybody has a transaction.
+    pub(crate) fn drop_index(&self, name: &str) -> fdb::Result<bool> {
+        // Whoever keeps the rights has prepared something that must stay usable. Waiting for them
+        // would hold up everybody who comes after.
+        let Ok(_alone) = self.rights.try_write() else {
+            return Ok(false);
+        };
+        match self.store.db().drop_index(name) {
+            Ok(()) | Err(fdb::Error::IndexNotFound(_)) => {}
+            Err(fdb::Error::TransactionsActive(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+        self.at(Moment::IndexDropped);
+        Ok(true)
+    }
+
+    /// Changes when a statement that was prepared before could be computed faster now, because fdb
+    /// chooses indexes only while preparing it.
+    pub(crate) fn plans(&self) -> u64 {
+        self.plans.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn renew_plans(&self) {
+        self.plans.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Rows were changed in a transaction, whether it was committed or not.
+    pub(crate) fn count_dead(&self, changes: &[RowChange]) {
+        let mut dead = lock(&self.dead);
+        for change in changes {
+            *dead.rows.entry(change.table).or_default() += 1;
+        }
+    }
+
+    /// All tables, with the number of rows since the last call that `VACUUM` could remove.
+    pub(crate) fn take_dead(&self) -> Vec<(String, u64)> {
+        let dead = std::mem::take(&mut *lock(&self.dead));
+        let tables = self.store.db().list_tables().into_iter();
+        let counted = tables.map(|name| {
+            let mut shared = self.schema.tables().tables();
+            let rows = match shared.find(|(_, table)| table.name == name) {
+                Some((no, _)) => dead.rows.get(&no).copied().unwrap_or(0),
+                None => dead.commits,
+            };
+            (name, rows)
+        });
+        counted.collect()
+    }
+
+    /// Clean about so many pages of a table. The next call goes on from there.
+    pub(crate) fn vacuum_step(&self, table: &str, pages: usize) -> fdb::Result<VacuumStep> {
+        let db = self.store.db();
+        db.vacuum_step(db.table_id(table)?, pages)
+    }
+
+    /// Returns whether the log begins again. It cannot while anybody has a transaction.
+    pub(crate) fn checkpoint(&self) -> fdb::Result<bool> {
+        let before = self.log_written();
+        self.store.db().checkpoint()?;
+        // Everything in a new log was written since then.
+        let bytes = self.log_bytes();
+        Ok(bytes <= self.log_written() - before)
+    }
+
+    /// The bytes written to the log since the database was opened.
+    pub(crate) fn log_written(&self) -> u64 {
+        self.store.db().wal_stats().bytes_written
+    }
+
+    /// The size of the log. Looks at the files.
+    pub(crate) fn log_bytes(&self) -> u64 {
+        self.store.db().stats().size.wal_bytes
+    }
+}
+
+fn index_row(name: &str, app: AppId) -> [fdb::Value; 2] {
+    [fdb::Value::VarChar(name.into()), fdb::Value::UInt64(app.0)]
+}
+
+fn index_name(row: &[fdb::Value]) -> Result<String> {
+    match row {
+        [fdb::Value::VarChar(name)] => Ok(name.clone()),
+        _ => Err(damaged(INDEXES)),
     }
 }
 
@@ -704,6 +923,8 @@ impl OwnTx<'_> {
         let result = (self.tx).write_with(&computed.effect, &computed.records, &local);
         let doubtful = matches!(result, Err(SyncError::Unknown(_)));
         self.own.doubtful.store(doubtful, Ordering::Release);
+        self.own.count_dead(&computed.effect);
+        lock(&self.own.dead).commits += 1;
         result
     }
 

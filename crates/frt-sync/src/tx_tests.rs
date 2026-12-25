@@ -417,7 +417,7 @@ fn a_full_database_is_a_problem_of_this_device() {
         }
         assert!(written.len() < 100, "the limit has no effect");
     };
-    assert!(matches!(error, Error::Device(_)), "{error}");
+    assert!(matches!(error, Error::Full(_)), "{error}");
     let rows = tx.all_rows().unwrap();
     assert_eq!(rows[&TASKS].len(), written.len());
     // Removing something is still possible.
@@ -720,4 +720,29 @@ fn a_database_that_does_not_sync_its_commits_is_refused() {
     assert!(matches!(unsynced.map(|_| ()), Err(Error::Bug(_))));
     let dir = TempDir::new();
     FdbStore::open(database(&dir.0, DbConfig::default()), schema()).unwrap();
+}
+
+/// Apps on this device can get an index at any time, also between looking up a table and writing.
+#[test]
+fn an_index_that_appears_while_writing_is_no_problem() {
+    let dir = TempDir::new();
+    let store = open(&dir);
+    let left = std::cell::Cell::new(3);
+    let mut tx = store.space(SPACE);
+    tx.set_hook(Some(Box::new(|point| {
+        if point == Point::Write && left.get() > 0 {
+            left.set(left.get() - 1);
+            let table = store.db().table_id("tasks")?;
+            let name = format!("other_{}", left.get());
+            store.db().create_index(name, table, vec![2], false)?;
+        }
+        Ok(())
+    })));
+    let (rows, records) = start();
+    tx.write(&rows, &records).unwrap();
+    drop(tx);
+    assert_eq!(left.get(), 0);
+    let tx = store.space(SPACE);
+    assert_eq!(tx.get(TASKS, &task_key(1)).unwrap(), rows[0].new);
+    assert_eq!(tx.get(TASKS, &task_key(2)).unwrap(), rows[1].new);
 }
