@@ -16,7 +16,8 @@ use fdb::CancelToken;
 
 use crate::errors::Result;
 use crate::own::Own;
-use crate::writer::{Source, Writer};
+use crate::turns::Source;
+use crate::writer::Writer;
 
 /// How many pages are cleaned before looking whether somebody wants to write. Takes about 1 ms.
 const STEP_PAGES: usize = 16;

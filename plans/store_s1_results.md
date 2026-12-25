@@ -379,7 +379,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 | 2 | An open query stops all writing after about 190 batches | fdb | Drop versions that no transaction sees |
 | 3 | A large sort exceeds its time by up to 0.44 s | fdb | Use the sort that can be cancelled |
 | 4 | Long rows hold up everybody for up to 2.6 s | Store | [Solved](#4--long-rows) |
-| 5 | Several hostile apps add up | Store | Turns by used time instead of by batches, so an app that has used 0.5 s waits longer |
+| 5 | Several hostile apps add up | Store | [Solved](#5--several-hostile-apps) |
 | 6 | More than 8 ms p99 during expensive queries | Open | First find out how much is this disk, by repeating the runs on another one. Then try fewer threads for queries |
 | 7 | Creating a large index holds up writes for up to 2.7 s | Open | Find the cause first. Until then, create large indexes only when the user is idle |
 
@@ -417,3 +417,28 @@ Votes for rows with a text of 7.5 KB, longest of ten batches:
 - **Rows that get or lose a value in a unique index stay in one portion,** because fdb only allows them to swap values within one call. Rows that are deleted come first.
 
 **Mistakes that the runs found** while building it: the first version looked for unique values in the index of another table, and it wrote a row that sets its unique value to `NULL` after the row that takes this value. Both have a fixed test. The random runs use portions of 200 bytes and row limits of 250 and 500 bytes, so they reach all of this.
+
+### 5 — Several hostile apps
+
+**Solved** on 2026-12-25. Turns on the writer thread now go by used time, in the new file `turns.rs`:
+
+- **Each app has an account of the time that it has used.** The next turn goes to whoever would have used the least after it. For that, the store expects that a turn takes as long as the long ones of this app did lately.
+- **So an app with short batches only waits for the batch that is running,** however many hostile apps there are. An app with long batches still gets its share of the time.
+- **Nobody can save up time.** Whoever comes back after a pause begins with as much as the one of the others who has used the least.
+- **A turn counts for at most 0.5 s.** My first version had no such limit. When the disk stalled for several seconds, the harmless app had to pay for that, and then waited for up to 57 s.
+- Changes from other devices and housekeeping have accounts too. A `Preview` uses the account of its app, and still comes after everybody else.
+
+Writes of another app, ten per second, with a slow disk (a sync alone took 11 ms, 99 %: 78 ms):
+
+| Hostile apps | Median | Longest | Longest in the first 3 s | Longest before |
+| --- | --- | --- | --- | --- |
+| None | 15 ms | 61 ms | 136 ms | |
+| 1 | 0.52 s | 0.55 s | 0.54 s | 0.53 s |
+| 2 | 0.51 s | 0.51 s | 1.01 s | 1.07 s |
+| 3 | 0.51 s | 0.52 s | 1.01 s | 1.51 s |
+
+- **At first, the store does not know that an app is hostile.** So until each of them has had one long batch, their batches can still add up once.
+- **The median stays at 0.5 s,** because during an attack some batch is always running. Only a shorter `batch_time` would change that.
+- **A slow batch of its own** can make an app wait once for one batch of each hostile app, 1.5 s with three of them.
+
+The new test `several_hostile_apps_do_not_add_up` runs four hostile apps. The longest write took 0.51 s.

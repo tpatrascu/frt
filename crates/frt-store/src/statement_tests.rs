@@ -829,7 +829,7 @@ fn previews_come_after_all_waiting_batches() {
     let mut test = Test::new(&all());
     with_statements(&mut test, &[price(1)]);
     let (sender, receiver) = std::sync::mpsc::channel::<()>();
-    let source = crate::writer::Source::Sync;
+    let source = crate::turns::Source::Sync;
     let busy = test.store.writer().start(source, move |_| receiver.recv());
     let add = || batch(vec![sql(0, &[Value::Int64(1)])]);
     let preview = test.app.preview(add()).unwrap();

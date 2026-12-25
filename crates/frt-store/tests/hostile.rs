@@ -593,7 +593,60 @@ fn a_hostile_app_does_not_stop_another_one() {
     }
 }
 
-/// The same with the usual settings and in one space.
+/// Each of them uses all of the time that a batch may have. Whoever has short ones only waits for the
+/// one that is running.
+#[test]
+fn several_hostile_apps_do_not_add_up() {
+    let test = Test::new("several", ITS_SPACE, Duration::from_secs(5));
+    let statements = statements(ITS_SPACE);
+    let package = Package {
+        statements: &statements,
+        ..Package::default()
+    };
+    let install = |no: u64| {
+        test.store
+            .install(AppId(10 + no), &grant(), package)
+            .unwrap()
+    };
+    let apps: Vec<_> = (0..4).map(install).collect();
+    let stop = AtomicBool::new(false);
+    let longest = std::thread::scope(|scope| {
+        for app in &apps {
+            // Two sessions, so that the next batch waits already.
+            for session in 1..=2 {
+                let stop = &stop;
+                scope.spawn(move || {
+                    let endless = || BatchStep::Sql {
+                        statement: 0,
+                        params: vec![],
+                    };
+                    for number in 1.. {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let steps = vec![endless()];
+                        let sent = app.submit(session, number, ChangeBatch { steps });
+                        let _ = sent.and_then(Pending::wait);
+                    }
+                });
+            }
+        }
+        // Until the store knows them.
+        std::thread::sleep(Duration::from_secs(3));
+        let writes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Each of the 20 writes can wait for a whole batch.
+            test.writes(Duration::from_secs(2))
+        }));
+        stop.store(true, Ordering::Relaxed);
+        writes
+    });
+    let [longest, _] = longest.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    println!("longest write during four hostile apps: {longest:?}");
+    let limit = Settings::default().batch_time + COMMIT;
+    assert!(longest < limit, "{longest:?}");
+}
+
+/// All attacks of one app with the usual settings and in one space.
 #[test]
 #[ignore = "fails until fdb drops versions of a row that nobody can see"]
 fn a_hostile_app_does_not_stop_another_one_in_its_space() {

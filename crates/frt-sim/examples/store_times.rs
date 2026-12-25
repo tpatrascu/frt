@@ -1058,15 +1058,19 @@ fn hostile(setup: &Setup) -> Result<()> {
                 let _ = sent.and_then(Pending::wait);
             }));
         }
-        let begin = Instant::now();
-        let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
-        let times = write_until(&sender, Duration::from_millis(100), votes, || {
-            begin.elapsed() > Duration::from_secs(10)
-        })?;
-        println!(
-            "{count} hostile apps, writes of another one: {}",
-            show(times)
-        );
+        // At first, the store does not know that they are hostile.
+        for part in ["first 3 s", "then"] {
+            let begin = Instant::now();
+            let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
+            let time = Duration::from_secs(if part == "then" { 12 } else { 3 });
+            let times = write_until(&sender, Duration::from_millis(100), votes, || {
+                begin.elapsed() > time
+            })?;
+            println!(
+                "{count} hostile apps, {part}, writes of another one: {}",
+                show(times)
+            );
+        }
     }
     Ok(())
 }

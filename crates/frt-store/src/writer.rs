@@ -26,11 +26,12 @@ use crate::batch::{
     BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Pending,
     Previewed, Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
 };
-use crate::grant::{AppId, Rights};
+use crate::grant::Rights;
 use crate::housekeeping::Housekeeping;
 use crate::limits::Rate;
 use crate::own::{Known, Own, OwnTx, Role};
 use crate::seen::{Seen, Unseen};
+use crate::turns::{Source, Turns};
 
 /// Batches of an app that wait. The next one gets `Busy`.
 const MAX_WAITING: usize = 32;
@@ -39,18 +40,6 @@ const MAX_UNMEASURED_BYTES: u64 = 16 << 20;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-/// Whoever wants to write. They take turns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Source {
-    /// Changes from other devices, and spaces.
-    Sync,
-    /// Changes no rows, but must not meet a transaction.
-    Housekeeping,
-    App(AppId),
-    /// Only has a turn while nobody else waits.
-    Preview(AppId),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,34 +53,20 @@ pub(crate) struct WriteLimits {
 /// Dropping it without calling it tells whoever waits that it was not done.
 type Job = Box<dyn FnOnce() + Send>;
 
-#[derive(Default)]
 struct Queues {
     waiting: BTreeMap<Source, VecDeque<Job>>,
-    /// When each source had its last turn. It keeps its place also while nothing of it waits.
-    /// Otherwise a source that always sends one batch after the other would always come first.
-    served: BTreeMap<Source, u64>,
-    turns: u64,
+    turns: Turns,
     closing: bool,
 }
 
 impl Queues {
-    /// The next job of the source that has waited longest for its turn.
+    /// The next job. [`Turns::end`] must be called after it.
     fn next(&mut self) -> Option<(Source, Job)> {
-        let place = |source: &Source| {
-            let served = self.served.get(source).copied().unwrap_or(0);
-            (matches!(source, Source::Preview(_)), served)
-        };
-        let source = *self.waiting.keys().min_by_key(|source| place(source))?;
+        let source = self.turns.next(self.waiting.keys().copied())?;
         let jobs = self.waiting.get_mut(&source)?;
         let job = jobs.pop_front();
         if jobs.is_empty() {
             self.waiting.remove(&source);
-        }
-        self.turns += 1;
-        self.served.insert(source, self.turns);
-        if let Source::Preview(app) = source {
-            // Otherwise the app could hold up the others twice, with a batch right behind it.
-            self.served.insert(Source::App(app), self.turns);
         }
         job.map(|job| (source, job))
     }
@@ -124,7 +99,11 @@ impl Writer {
             own,
             limits,
             housekeeping,
-            queues: Mutex::default(),
+            queues: Mutex::new(Queues {
+                waiting: BTreeMap::new(),
+                turns: Turns::new(limits.batch_time),
+                closing: false,
+            }),
             work: Condvar::new(),
             room: Mutex::default(),
             thread: Mutex::new(None),
@@ -149,12 +128,15 @@ impl Writer {
             if writes {
                 self.housekeeping.write_begins();
             }
+            let begin = Instant::now();
             // Whoever waits for the job learns of a panic because its answer never comes.
             let _ = catch_unwind(AssertUnwindSafe(job));
+            let took = begin.elapsed();
             if writes {
                 self.housekeeping.write_ended();
             }
             queues = lock(&self.queues);
+            queues.turns.end(source, took);
             // Nothing more can be saved until the database is opened again.
             queues.closing |= self.own.is_doubtful();
         }
@@ -183,6 +165,7 @@ impl Writer {
             return Err(Answer::Busy);
         }
         jobs.push_back(job);
+        queues.turns.wait(source);
         drop(queues);
         self.work.notify_one();
         Ok(())

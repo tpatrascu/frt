@@ -187,6 +187,8 @@ Until the app has the change in its live view, with a disk sync ([results](../pl
 
 **One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 600 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put up to 2,000 rows into one batch.
 
+**Turns go by used time,** not by batches. Next is whoever would have used the least after their turn, judging by their long ones lately. So an app with short batches waits for at most the one that is running, also if several apps send batches of 0.5 s all the time. Only their first ones can add up.
+
 ### 6.2 SQL statements
 
 A step can also be an `INSERT`, `UPDATE` or `DELETE`. Apps register these like queries, and a batch contains only the number and the parameters. **The store never runs them.** At installation, it turns each into a query that returns the key, the old values and the new values:
@@ -300,7 +302,6 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 **These limits do not hold yet** ([results](../plans/store_s1_results.md#what-has-to-change-before-s2)):
 
 - A large sort ends up to 0.44 s after its time is over.
-- Several hostile apps add up. Three of them hold up another one for 1.5 s with each write.
 - A query that is open for long stops all writing after about 190 batches.
 - With a calculation that fails, an app can find out hidden values.
 
