@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/frt-sync", "crates/frt-store", "crates/frt-sim"]
+members = ["crates/frt-sync", "crates/frt-store", "crates/frt-sim", "crates/frt-ipc"]
 
 [workspace.package]
 version = "0.1.0"

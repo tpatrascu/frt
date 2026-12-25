@@ -1,0 +1,9 @@
+[package]
+name = "frt-ipc"
+description = "Typed versioned IPC over Unix SOCK_SEQPACKET channels and sealed shared memory"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"
