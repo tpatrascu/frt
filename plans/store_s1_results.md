@@ -314,7 +314,7 @@ From the call until the app has the change in its live view, 50 changes per seco
 | Move 1,000,000 rows, 5,000 at a time | 21 s, so just as fast | log at most 84 MB | 0.31 s |
 | First round of housekeeping after opening | 22 s | | 0.36 s |
 
-I did not find out what exactly holds up the writes around an index. Right after creating it, housekeeping also makes a checkpoint of the long log, and the disk is busy with it.
+What holds up the writes around an index was [found later](#7--creating-a-large-index).
 
 ### What rights and statements cost
 
@@ -381,7 +381,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 | 4 | Long rows hold up everybody for up to 2.6 s | Store | [Solved](#4--long-rows) |
 | 5 | Several hostile apps add up | Store | [Solved](#5--several-hostile-apps) |
 | 6 | More than 8 ms p99 during expensive queries | Disk | [Explained](#6--changes-during-expensive-queries). It holds with a constant disk. On this computer it is still missed |
-| 7 | Creating a large index holds up writes for up to 2.7 s | Open | Find the cause first. Until then, create large indexes only when the user is idle |
+| 7 | Creating a large index holds up writes for up to 5.7 s | fdb | [Cause found](#7--creating-a-large-index). Sort the entries before adding them. Until then, create large indexes only when the user is idle |
 
 **For S3:** move tables in portions of 5,000 rows, not 50,000. It takes no longer.
 
@@ -465,3 +465,29 @@ The new test `several_hostile_apps_do_not_add_up` runs four hostile apps. The lo
 - **Three threads for queries instead of eight:** 6.5, 19 and 35 ms instead of 10, 24 and 34 ms. But then three expensive queries would keep all other apps from reading.
 
 *Not measured:* a computer with a disk of its own. Run `store_times queries` there before changing anything. It now shows the parts of the time: until the commit, the commit, and from there to the view.
+
+### 7 — Creating a large index
+
+**Cause found** on 2026-12-25. **The solution belongs into fdb, so nothing changes in the store.**
+
+**fdb writes 42 GB to build an index of about 0.4 GB.** It adds the entries in the order of the rows, so each one belongs to another page of the index. These pages do not all fit into the cache of fdb. So for about every seventh row, it has to write a changed page to make room for another one: 1.36 million times 32 KB for ten million rows.
+
+**Why others wait:** Linux keeps these writes in memory at first, up to 0.8 GB of them, and begins to write them to the disk after 30 s. Meanwhile, the sync of the log that every change needs takes seconds. In five of the six runs, the longest one was above 0.3 s, and in the three where I looked at the moments, the waits began 25 to 31 s after the start. Nearly everything that the disk wrote came from the store, not from other programs.
+
+**A trial with sorted entries,** in a copy of fdb: collect 64 MB of entries, sort them, and then add them. About ten lines in `IndexBuild::fill`. Ten million rows:
+
+| | As now, six runs | Sorted, four runs |
+| --- | --- | --- |
+| Written to `data.pax` | 42 GB | **2.3 GB** |
+| Time | 72 to 121 s | **26, 26, 46 and 73 s** |
+| Longest wait of another write | 0.19, 0.31, 1.4, 2.0, 5.0 and 5.7 s | 0.04, 0.04, 1.0 and 2.7 s |
+| Log | 2.5 GB | 2.2 GB |
+
+The run with 73 s and 2.7 s was the first one, while other programs used all processors and the disk was slow from the start (9 ms for a sync alone). The two with 26 s ended before the 30 s after which Linux begins to write, which is a part of their advantage.
+
+**What remains is the checkpoint after it.** It syncs `data.pax` in one go, which took 3.4 to 4.3 s. Until then a change waited for up to 4.2 s, and with sorted entries for up to 2.5 s. This is also why dropping an index right after creating it seemed slow.
+
+- **More frequent syncs of `data.pax` do not help without sorting.** With one after every 8 MB, the disk really has to write all 42 GB: 205 s, and about 100 slow writes instead of 3 to 35.
+- **Together with sorting, they may help.** In three runs, the longest wait was 0.5 to 1.1 s, and 0.3 to 0.7 s after the build. But some waits then came during the build instead. This is too little to decide.
+
+**Proposal for fdb:** sort the entries in portions of limited size before adding them, and write `data.pax` in portions during a checkpoint. To check for the first part: `VACUUM` could remove a row after its entry was collected and before it is added. The trial has not run the tests of fdb, so it only shows the speed.

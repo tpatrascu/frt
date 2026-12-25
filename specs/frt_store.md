@@ -121,7 +121,7 @@ The largest tables can have ten million rows or more, for example long series of
 | --- | --- | --- |
 | Changing a row, reading by key | As fast as with 100,000 rows: 2.6 ms, p99 3.8 ms | None |
 | A list in an app | Only the range around the visible part is loaded ([4.4](frt_app.md#44-long-lists)) | `live_query!` demands `window:` for tables marked `large` in the schema |
-| Creating an index | About a minute. Others can write meanwhile, but single writes waited for up to 2.7 s, and some got `Timeout`. The log grows by 250 bytes per row until the index is complete, here to 2.5 GB | Large tables get their indexes at the start. Later ones only after asking the user, and not on the writer thread |
+| Creating an index | About a minute. Others can write meanwhile, but single writes waited for up to 5.7 s, and some got `Timeout`. fdb writes 42 GB for it, and [sorting the entries first](../plans/store_s1_results.md#7--creating-a-large-index) would avoid most of that. The log grows by 250 bytes per row until the index is complete, here to 2.5 GB | Large tables get their indexes at the start. Later ones only after asking the user, and not on the writer thread |
 | First copy on a new device | Expected: about three minutes, plus the transfer | In portions, readable before it is complete ([joining](frt_sync.md#9-joining-leaving-long-absence)) |
 | A new schema version of this table | Four minutes, and twice the disk space | In portions of 5,000 rows. With 50,000, others wait for up to 1.9 s, and it takes just as long. Tables that do not change are not copied ([7.2](#72-two-versions-on-one-device)) |
 | A view over the whole table | Expected: kept up to date step by step, but slow to create | Created during the installation, with progress |
