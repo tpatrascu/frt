@@ -259,5 +259,7 @@ pub fn open(path: &Path, schema: &Schema) -> Result<FdbStore> {
         sync_on_commit: false,
         ..DbConfig::default()
     };
-    FdbStore::open_unsynced(Arc::new(Database::open(path, config)?), schema.clone())
+    let store = FdbStore::open_unsynced(Arc::new(Database::open(path, config)?), schema.clone())?;
+    // Fewer bytes than many changes have here.
+    Ok(store.with_portions(200))
 }

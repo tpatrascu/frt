@@ -283,7 +283,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Resource | Starting value | How |
 | --- | --- | --- |
 | Time per query | 2 s | The store cancels it with [`set_cancel_token`](../../fdb/docs/RUST_API.md#cancel-a-statement), which works for every kind of statement, also for creating a view |
-| Time of a batch on the writer thread | 0.5 s | Store. It looks at the time until it begins to save, so a large batch can take longer |
+| Time of a batch on the writer thread | 0.5 s | Store. It looks at the time until the commit, also while it writes the rows. Undoing them comes on top, about 0.1 s for 15 MB |
 | Memory per query | 64 MiB, for a statement in a batch 8 MiB | `statement_memory_limit_bytes`. Large sorts then use the disk |
 | Threads per query | 1 | `worker_threads` |
 | Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
@@ -291,7 +291,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | Open, measured in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | Rows per change batch | 2,000 | Store. With 10,000, others waited for up to 1.1 s. Changes from other devices can have 10,000 |
-| Bytes per change batch | 4 MB for the change, 32 MB for its rows | As in the [sync](frt_sync.md). Too much for apps, see below |
+| Bytes per change batch | 4 MB for the change, 8 MB for its rows before and after | Store. Only columns that the app sees count for the rows, and one row is always allowed. For all columns together, the 32 MB of the [sync](frt_sync.md) also hold |
 | Changes per second | 50 on average, short bursts allowed | Store |
 | Indexes | 3 | Grant |
 | Disk space for rows | 1 GiB | Store counts the bytes that an app adds, without columns that are hidden from it. fdb only limits the [whole database](../../fdb/docs/OPERATIONS.md#a-full-database), so one app could use up the room of the others |
@@ -300,7 +300,6 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 **These limits do not hold yet** ([results](../plans/store_s1_results.md#what-has-to-change-before-s2)):
 
 - A large sort ends up to 0.44 s after its time is over.
-- A batch with 2,000 long rows holds up everybody for up to 2.6 s.
 - Several hostile apps add up. Three of them hold up another one for 1.5 s with each write.
 - A query that is open for long stops all writing after about 190 batches.
 - With a calculation that fails, an app can find out hidden values.

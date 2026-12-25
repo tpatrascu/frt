@@ -20,6 +20,11 @@ use crate::schema::StoreSchema;
 /// up to a second.
 pub const MAX_ROWS: usize = 2_000;
 
+/// The most bytes of the rows that a batch of an app changes, before and after. Only counts the columns
+/// that the app sees, because otherwise it could find out how long the others are. One row is always
+/// allowed.
+pub const MAX_ROW_BYTES: usize = 8_000_000;
+
 /// Steps that are saved completely or not at all. All of them are about the same space.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ChangeBatch {
@@ -166,7 +171,7 @@ pub enum Reject {
         step: usize,
         column: String,
     },
-    /// Too many steps, bytes or rows. The app can divide the batch.
+    /// Too many steps, bytes or rows, or too long rows. The app can divide the batch.
     TooLarge,
     /// The batch would have held up everybody else for too long. The app can divide it.
     Timeout,

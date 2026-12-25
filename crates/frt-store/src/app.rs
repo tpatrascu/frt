@@ -10,7 +10,7 @@ use fdb::{
     CancelToken, ExecBatch, IngestDelta, IngestTarget, PreparedStatement, SqlResult, SqlSession,
     StatementKind,
 };
-use frt_sync::schema::{ColumnNo, ColumnType, MAX_CHANGE_ROW_BYTES, TableNo};
+use frt_sync::schema::{ColumnNo, ColumnType, TableNo};
 use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
 use frt_sync::value::{Key, Row, Value, row_bytes};
@@ -18,7 +18,9 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::answer::{Answer, is_outdated};
-use crate::batch::{BatchStep, ChangeBatch, MAX_ROWS, Pending, Previewed, RowStep, column_name};
+use crate::batch::{
+    BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep, column_name,
+};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Limits, Rights, quoted};
 use crate::index::Index;
@@ -733,7 +735,7 @@ fn steps(
                 .map_err(|err| Failure::Running(fdb::Error::SqlExec(err.to_string())))?;
             bytes += row_bytes(&row);
             // As with changes, one row is always allowed.
-            if rows > 1 && bytes > MAX_CHANGE_ROW_BYTES {
+            if rows > 1 && bytes > MAX_ROW_BYTES {
                 return Err(Failure::TooLarge);
             }
             steps.extend(statement.step(row));

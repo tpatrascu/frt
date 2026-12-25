@@ -378,7 +378,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 | 1 | An app can find out hidden values with a calculation that fails | fdb | Check the rights first |
 | 2 | An open query stops all writing after about 190 batches | fdb | Drop versions that no transaction sees |
 | 3 | A large sort exceeds its time by up to 0.44 s | fdb | Use the sort that can be cancelled |
-| 4 | Long rows hold up everybody for up to 2.6 s | Store | A limit of about 8 MB for the rows of a batch, before and after. How hidden columns count has to be decided |
+| 4 | Long rows hold up everybody for up to 2.6 s | Store | [Solved](#4--long-rows) |
 | 5 | Several hostile apps add up | Store | Turns by used time instead of by batches, so an app that has used 0.5 s waits longer |
 | 6 | More than 8 ms p99 during expensive queries | Open | First find out how much is this disk, by repeating the runs on another one. Then try fewer threads for queries |
 | 7 | Creating a large index holds up writes for up to 2.7 s | Open | Find the cause first. Until then, create large indexes only when the user is idle |
@@ -389,5 +389,31 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 
 - An app can make the log grow with queries that overlap. A pause without queries now and then would solve it, and would delay queries by up to 2 s.
 - *Not measured:* the 16 bytes that each transaction leaves in the log of every checkpoint.
-- Near 32 MB, the size of a change still counts hidden columns. This belongs to problem 4.
+- Near 32 MB, the size of a change still counts hidden columns. All devices use this limit, so the store cannot leave them out. An app could only notice it with hidden values of more than 12 KB per row on average.
 - After fdb has changed: run the four ignored tests, and remove the exception from the twin test.
+
+## After G — Solve the problems of the store
+
+Numbers 4 to 7 of the [list](#what-has-to-change-before-s2). All of them were measured with fdb `e2eed3d`, while other programs also used this computer.
+
+### 4 — Long rows
+
+**Solved** on 2026-12-25. No batch with long rows holds up the others for more than 0.64 s now, before it was 2.9 s. Two things were necessary:
+
+- **The rows of a batch can have 8 MB,** before and after together (`batch_row_bytes`). Above it, the app gets `TooLarge`. Only the columns that it sees count, so the limit tells nothing about the others. One row is always allowed.
+- **The 0.5 s of a batch now count until its commit.** Before, they ended when the store began to write, and writing took most of the time: 2.5 of 2.9 s in the longest batch. The store writes the rows in portions of 1 MB and looks at the time in between. Without this, long hidden values would get around the first limit.
+
+Votes for rows with a text of 7.5 KB, longest of ten batches:
+
+| Rows | The app sees the text | It does not | It does not, and the change goes to the outbox |
+| --- | --- | --- | --- |
+| 250 | 0.12 s | 0.12 s | 0.12 s |
+| 500 | 0.29 s | 0.24 s | 0.25 s |
+| 1,000 | `TooLarge` after 0.15 s | 0.47 s | 0.55 s, two of them `Timeout` after 0.63 s |
+| 2,000 | `TooLarge` after 0.30 s | `Timeout` after 0.59 s | `Timeout` after 0.60 s |
+
+- **What comes on top of the 0.5 s** is undoing what was written, about 0.1 s here.
+- **A slow disk now leads to `Timeout`** instead of making everybody wait, unless the commit itself is slow.
+- **Rows that get or lose a value in a unique index stay in one portion,** because fdb only allows them to swap values within one call. Rows that are deleted come first.
+
+**Mistakes that the runs found** while building it: the first version looked for unique values in the index of another table, and it wrote a row that sets its unique value to `NULL` after the row that takes this value. Both have a fixed test. The random runs use portions of 200 bytes and row limits of 250 and 500 bytes, so they reach all of this.

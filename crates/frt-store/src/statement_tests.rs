@@ -756,7 +756,7 @@ fn a_statement_reads_only_so_many_bytes() {
         let sql = "INSERT INTO tasks (space, id, title) VALUES";
         store.own().run(&format!("{sql} (7, {id}, '{mb}')"));
     };
-    (100..115).for_each(add);
+    (100..103).for_each(add);
     let same = [Query::new("UPDATE tasks SET title = title", &[])];
     let package = Package {
         queries: &[],
@@ -770,7 +770,7 @@ fn a_statement_reads_only_so_many_bytes() {
     };
     // Each title comes twice, as the old and as the new value.
     assert!(matches!(submit(1), Ok(Submitted::Committed { .. })));
-    (115..117).for_each(add);
+    (103..105).for_each(add);
     assert_eq!(submit(2), Ok(Submitted::Rejected(Reject::TooLarge)));
 }
 

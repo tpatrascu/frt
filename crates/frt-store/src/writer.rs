@@ -56,6 +56,7 @@ pub(crate) enum Source {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WriteLimits {
     pub(crate) batch_time: Duration,
+    pub(crate) batch_row_bytes: usize,
     pub(crate) batch_rate: Rate,
     pub(crate) app_bytes: u64,
 }
@@ -350,6 +351,7 @@ impl Writer {
                 }
             },
             Err(Refusal::Store(Error::Stop(_))) => Ok(T::rejected(Reject::SpaceStopped)),
+            Err(Refusal::Store(Error::Stopped)) => Ok(T::rejected(Reject::Timeout)),
             Err(Refusal::Store(err)) => {
                 app.write_text(&err.to_string());
                 match err {
@@ -388,7 +390,8 @@ impl Writer {
         let version = match self.work_out(call, batch)? {
             Some(ready) => {
                 let (computed, used) = (&ready.computed, ready.used_bytes);
-                (ready.tx).save(computed, app, (session, number), used)?
+                // Long rows that are hidden from the app take their time only here.
+                (ready.tx).save(computed, app, (session, number), used, call.token)?
             }
             // The number is not remembered. If the batch comes again, it is as if it had arrived
             // only then.
@@ -492,10 +495,15 @@ impl Writer {
                 Ok(computed) => computed,
                 Err(reason) => return Err(refused(app, rights, &seen, &change, reason)?),
             };
-        let checked = seen.checker().check(app, &computed.effect);
+        let effect = &computed.effect;
+        let (new, old) = row_sizes(effect, |table, row| row_bytes(&rights.visible(table, row)));
+        // One row can always be changed, also if it is longer.
+        if effect.len() > 1 && new + old > self.limits.batch_row_bytes as u64 {
+            return Err(Reject::TooLarge.into());
+        }
+        let checked = seen.checker().check(app, effect);
         if let Err(err) = checked {
             if is_conflict(&err) {
-                let effect = &computed.effect;
                 return Err(hidden_conflict(app, rights, &seen, &change, effect)?);
             }
             return Err(err.into());
@@ -551,14 +559,20 @@ fn sizes(
     effect: &[RowChange],
     bytes: impl Fn(TableNo, &Row) -> usize,
 ) -> (u64, u64) {
-    let (mut more, mut less) = (change.encoded_len() as u64, 0);
+    let (new, old) = row_sizes(effect, bytes);
+    (change.encoded_len() as u64 + new, old)
+}
+
+/// The bytes of all rows after a change and before it.
+fn row_sizes(effect: &[RowChange], bytes: impl Fn(TableNo, &Row) -> usize) -> (u64, u64) {
+    let (mut new, mut old) = (0, 0);
     for change in effect {
         let bytes =
             |row: &Option<Row>| row.as_ref().map_or(0, |row| bytes(change.table, row)) as u64;
-        more += bytes(&change.new);
-        less += bytes(&change.old);
+        new += bytes(&change.new);
+        old += bytes(&change.old);
     }
-    (more, less)
+    (new, old)
 }
 
 /// What every step of the work on a batch needs.

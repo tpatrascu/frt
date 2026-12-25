@@ -10,8 +10,8 @@ use std::sync::Arc;
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::index::key::encode_scan_bounds;
 use fdb::{
-    ColumnDef, DataType, Database, ExecBatch, IndexId, IngestDelta, OrdValue, OwnedTransaction,
-    RowId, TableId,
+    CancelToken, ColumnDef, DataType, Database, ExecBatch, IndexId, IngestDelta, OrdValue,
+    OwnedTransaction, RowId, TableId,
 };
 
 use crate::change::{Change, decode_effect, encode_effect};
@@ -21,7 +21,7 @@ use crate::tx::{
     DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
     RowChange, Tx,
 };
-use crate::value::{Key, Row, Value};
+use crate::value::{Key, Row, Value, row_bytes};
 
 /// Smaller pages would refuse keys that the schema allows, see
 /// [`MAX_INDEX_ENTRY_BYTES`](crate::schema::MAX_INDEX_ENTRY_BYTES).
@@ -29,6 +29,10 @@ const MIN_PAGE_SIZE: usize = 16 * 1024;
 
 /// How often rows are written again because the indexes of a table have changed meanwhile.
 const ATTEMPTS: usize = 5;
+
+/// Rows are written in portions of about so many bytes, before and after. Between them, a transaction
+/// can be stopped. fdb takes about 25 ms for one.
+const PORTION_BYTES: usize = 1 << 20;
 
 /// A table together with the index of its key.
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +74,7 @@ pub struct FdbStore {
     /// In the order of the schema.
     unique: Vec<IndexId>,
     own: OwnTables,
+    portion_bytes: usize,
 }
 
 impl FdbStore {
@@ -166,7 +171,14 @@ impl FdbStore {
             tables,
             unique,
             own,
+            portion_bytes: PORTION_BYTES,
         })
+    }
+
+    /// Write rows in smaller portions. For tests, whose rows are short.
+    pub fn with_portions(mut self, bytes: usize) -> Self {
+        self.portion_bytes = bytes;
+        self
     }
 
     pub fn db(&self) -> &Arc<Database> {
@@ -183,6 +195,7 @@ impl FdbStore {
             store: self,
             space,
             txn: OnceCell::new(),
+            stop: None,
             hook: None,
         }
     }
@@ -369,6 +382,7 @@ pub struct FdbTx<'a> {
     space: u64,
     /// Begins with the first call after a write.
     txn: OnceCell<OwnedTransaction>,
+    stop: Option<CancelToken>,
     hook: Option<Hook<'a>>,
 }
 
@@ -403,8 +417,18 @@ impl<'a> FdbTx<'a> {
         self.hook = hook;
     }
 
+    /// Once the token is cancelled, every call ends with [`Error::Stopped`] before it does the next
+    /// thing in fdb. A commit that has begun is finished.
+    pub fn set_stop(&mut self, token: Option<CancelToken>) {
+        self.stop = token;
+    }
+
     /// Stands before every call of fdb, and behind the commit.
     fn at(&self, point: Point) -> Result<()> {
+        let stopped = self.stop.as_ref().is_some_and(CancelToken::is_cancelled);
+        if stopped && point != Point::Committed {
+            return Err(Error::Stopped);
+        }
         self.hook.as_ref().map_or(Ok(()), |hook| hook(point))
     }
 
@@ -551,8 +575,57 @@ impl<'a> FdbTx<'a> {
     }
 
     fn write_rows(&mut self, difference: &[RowChange]) -> Result<()> {
+        for portion in self.portions(difference) {
+            self.write_portion(&portion)?;
+        }
+        Ok(())
+    }
+
+    /// Divide a change so that fdb can write the portions one after the other.
+    ///
+    /// Two rows can swap their values in a unique index, which fdb only accepts within one call. So
+    /// all rows that get or lose such a value stay together, however many bytes they have. Rows
+    /// that are deleted come first and make their values free.
+    fn portions<'r>(&self, difference: &'r [RowChange]) -> Vec<Vec<&'r RowChange>> {
+        let bytes = |change: &RowChange| -> usize {
+            let rows = change.old.iter().chain(&change.new);
+            rows.map(row_bytes).sum()
+        };
+        if difference.iter().map(bytes).sum::<usize>() <= self.store.portion_bytes {
+            return vec![difference.iter().collect()];
+        }
+        let passes = |change: &&RowChange| {
+            let unique = self.store.schema.unique().map(|(_, index)| index);
+            let mut unique = unique.filter(|index| index.table == change.table);
+            unique.any(|index| {
+                let values = |row: &Option<Row>| row.as_ref().and_then(|row| index.values_of(row));
+                values(&change.old) != values(&change.new)
+            })
+        };
+        let (deleted, others): (Vec<_>, Vec<_>) =
+            (difference.iter()).partition(|change| change.new.is_none());
+        let (passing, others): (Vec<_>, Vec<_>) = others.into_iter().partition(passes);
+        let mut portions = Vec::new();
+        for (rows, divide) in [(deleted, true), (passing, false), (others, true)] {
+            let (mut portion, mut left) = (Vec::new(), self.store.portion_bytes);
+            for change in rows {
+                portion.push(change);
+                left = left.saturating_sub(bytes(change));
+                if divide && left == 0 {
+                    portions.push(std::mem::take(&mut portion));
+                    left = self.store.portion_bytes;
+                }
+            }
+            if !portion.is_empty() {
+                portions.push(portion);
+            }
+        }
+        portions
+    }
+
+    fn write_portion(&mut self, portion: &[&RowChange]) -> Result<()> {
         let mut tables = Weighted::new();
-        for change in difference {
+        for change in portion {
             let (rows, weights) = tables.entry(change.table).or_default();
             for (row, weight) in [(&change.old, -1), (&change.new, 1)] {
                 if let Some(row) = row {

@@ -20,7 +20,7 @@ use frt_sync::tx_fdb::{FdbStore, row_from_fdb, to_fdb};
 use frt_sync::value::{Key, Row, Value};
 
 use crate::apps::{
-    ME, OBSERVER, OTHER, RIGHTS, Rights, SPACES, TableRights, defaults, id, observe,
+    ByteLimits, ME, OBSERVER, OTHER, RIGHTS, Rights, SPACES, TableRights, defaults, id, observe,
     observer_queries, open,
 };
 use crate::device::expect;
@@ -983,7 +983,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     };
     let (dir, copy) = (TempDir::new(), TempDir::new());
     {
-        let store = open(dir.path(), schema, 1 << 30)?;
+        let store = open(dir.path(), schema, ByteLimits::LARGE)?;
         for space in SPACES {
             store.create_space(space, OTHER).map_err(text)?;
             let role = Some(Role::Writer);
@@ -1006,7 +1006,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     }
     copy_files(dir.path(), copy.path()).map_err(text)?;
 
-    let store = open(dir.path(), schema, 1 << 30)?;
+    let store = open(dir.path(), schema, ByteLimits::LARGE)?;
     let mut original = Original::open(copy.path(), schema)?;
     let observer = store
         .open_app(OBSERVER, &observer_queries(schema))

@@ -1,7 +1,7 @@
 //! How long the store takes for the batches of apps, with real databases on a disk.
 //!
 //! ```text
-//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|hostile|log [ROWS]
+//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|long|hostile|log [ROWS]
 //! ```
 //!
 //! The first run with a number of rows fills a table and keeps its files in `TMPDIR`, as
@@ -29,7 +29,7 @@ use frt_sync::change::{Change, Op, Step};
 use frt_sync::ordered::Member;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema};
 use frt_sync::tx::DeviceId;
-use frt_sync::tx_fdb::{Defaults, FdbStore};
+use frt_sync::tx_fdb::{Defaults, FdbStore, Point};
 use frt_sync::value::{Key, Value};
 
 use fdb::{Database, SqlResult, SqlSession, StatementKind};
@@ -929,6 +929,100 @@ fn large(setup: &Setup) -> Result<()> {
     Ok(())
 }
 
+/// The parts of the time of a batch: until it begins to write, until the commit, and until that is done.
+struct Phases {
+    begin: Mutex<Instant>,
+    /// When a [`Point`] was reached for the first time.
+    reached: Mutex<BTreeMap<&'static str, Duration>>,
+}
+
+impl Phases {
+    fn watch(store: &Store) -> Arc<Self> {
+        let phases = Arc::new(Self {
+            begin: Mutex::new(Instant::now()),
+            reached: Mutex::default(),
+        });
+        let watched = Arc::clone(&phases);
+        store.set_write_hook(Some(Arc::new(move |point| {
+            let name = match point {
+                Point::Read => return Ok(()),
+                Point::Write => "writes",
+                Point::Commit => "commits",
+                Point::Committed => "committed",
+            };
+            let begin = *watched.begin.lock().unwrap();
+            let mut reached = watched.reached.lock().unwrap();
+            reached.entry(name).or_insert_with(|| begin.elapsed());
+            Ok(())
+        })));
+        phases
+    }
+
+    fn begin(&self) {
+        self.reached.lock().unwrap().clear();
+        *self.begin.lock().unwrap() = Instant::now();
+    }
+}
+
+/// Votes for rows with a long text, by an app that sees the text and by one that does not.
+fn long(setup: &Setup) -> Result<()> {
+    let dir = setup.copy("long")?;
+    Disk::check(&dir)?;
+    let store = setup.open(&dir.0, true, settings())?;
+    let seeing = store.install(APP, &grant(false), &[])?;
+    let other = store.install(OTHER, &grant(true), &[])?;
+    let (seeing, other) = (Sender::new(&seeing), Sender::new(&other));
+    // The rows of a change to `AWAY` also go to the outbox.
+    let places = [
+        ("home", HOME, 20_000),
+        ("away", AWAY, setup.rows / 2 + 20_000),
+    ];
+    for (_, space, first) in places {
+        for from in (first..first + 4_000).step_by(100) {
+            let long = |id| {
+                BatchStep::Row(RowStep {
+                    set: vec![("note".into(), Value::Text("x".repeat(7_500)))],
+                    ..step(space, id)
+                })
+            };
+            seeing.save((from..from + 100).map(long).collect())?;
+        }
+    }
+    let phases = Phases::watch(&store);
+    let cases = [
+        ("sees the text", &seeing, places[0]),
+        ("does not", &other, places[0]),
+        ("does not", &other, places[1]),
+    ];
+    for (name, sender, (place, space, first)) in cases {
+        for count in [250, 500, 1_000, 2_000] {
+            let mut answers: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+            let mut longest = (Duration::ZERO, String::new());
+            for n in 0..10 {
+                let from = first + n * count % 4_000;
+                let steps = (from..from + count).map(|id| vote(space, id)).collect();
+                phases.begin();
+                let begin = Instant::now();
+                let answer = match sender.send(steps)? {
+                    Submitted::Committed { .. } => "saved".into(),
+                    other => format!("{other:?}"),
+                };
+                let took = begin.elapsed();
+                answers.entry(answer).or_default().push(took);
+                if took > longest.0 {
+                    longest = (took, format!("{:.2?}", phases.reached.lock().unwrap()));
+                }
+            }
+            for (answer, times) in answers {
+                println!("{place}, {count} rows, {name}: {answer}: {}", show(times));
+            }
+            println!("  the longest: {}", longest.1);
+        }
+    }
+    store.set_write_hook(None);
+    Ok(())
+}
+
 /// Several apps that use the thread for writing as much as they can.
 fn hostile(setup: &Setup) -> Result<()> {
     let dir = setup.copy("hostile")?;
@@ -1030,10 +1124,12 @@ fn main() -> Result<()> {
         Some("move") => move_rows(setup),
         Some("rights") => rights(setup),
         Some("large") => large(setup),
+        Some("long") => long(setup),
         Some("hostile") => hostile(setup),
         Some("log") => log(setup),
         _ => Err(
-            "which one? load, change, queries, index, clean, move, rights, large, hostile or log"
+            "which one? load, change, queries, index, clean, move, rights, large, long, \
+             hostile or log"
                 .into(),
         ),
     }

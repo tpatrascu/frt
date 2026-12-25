@@ -9,6 +9,7 @@ use fdb::DbConfig;
 use frt_sync::tx::DeviceId;
 
 use crate::app::{App, Package, Shared};
+use crate::batch::MAX_ROW_BYTES;
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
@@ -31,8 +32,10 @@ pub struct Settings {
     pub query_threads: usize,
     /// How long a query can hold back housekeeping, also while its receiver does not read.
     pub query_open_time: Duration,
-    /// How long a batch may hold up all others before it is saved.
+    /// How long a batch may hold up all others until its commit.
     pub batch_time: Duration,
+    /// See [`MAX_ROW_BYTES`].
+    pub batch_row_bytes: usize,
     /// For the batches of each app.
     pub batch_rate: Rate,
     /// What the rows and changes of an app can take in the database.
@@ -52,6 +55,7 @@ impl Default for Settings {
             query_threads: 8,
             query_open_time: Duration::from_secs(30),
             batch_time: Duration::from_millis(500),
+            batch_row_bytes: MAX_ROW_BYTES,
             batch_rate: Rate {
                 per_second: 50,
                 burst: 100,
@@ -126,6 +130,7 @@ impl Store {
         );
         let limits = WriteLimits {
             batch_time: settings.batch_time,
+            batch_row_bytes: settings.batch_row_bytes,
             batch_rate: settings.batch_rate,
             app_bytes: settings.app_bytes,
         };

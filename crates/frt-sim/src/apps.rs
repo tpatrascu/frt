@@ -291,7 +291,7 @@ struct Model<'a> {
     spaces: Vec<MemTx<'a>>,
     roles: [Option<Role>; 2],
     apps: Vec<ModelApp>,
-    app_bytes: usize,
+    limits: ByteLimits,
 }
 
 fn member(schema: &Schema, space: u64) -> Member<'_> {
@@ -322,7 +322,7 @@ impl Clone for Model<'_> {
             spaces: self.spaces.clone(),
             roles: self.roles,
             apps: self.apps.clone(),
-            app_bytes: self.app_bytes,
+            limits: self.limits,
         }
     }
 }
@@ -651,6 +651,10 @@ impl Model<'_> {
             }
         }
         let effect = difference(&visible, after.tables());
+        let (new, old) = self.row_sizes(rights, &effect);
+        if effect.len() > 1 && new + old > self.limits.rows {
+            return rejected(Reject::TooLarge);
+        }
         if !self.may(rights, &effect) {
             return rejected(Reject::Denied);
         }
@@ -671,7 +675,7 @@ impl Model<'_> {
         }
         let (more, less) = self.sizes(rights, &change, &effect);
         let only_deletes = change.steps().iter().all(|step| step.op == Op::Delete);
-        if !only_deletes && more > less && app.used + more - less > self.app_bytes {
+        if !only_deletes && more > less && app.used + more - less > self.limits.app {
             return rejected(Reject::Full);
         }
         Fate::Saved(change)
@@ -752,7 +756,13 @@ impl Model<'_> {
 
     /// What a change adds and removes for the limit of an app, which only counts what it sees.
     fn sizes(&self, rights: &Rights, change: &Change, effect: &[RowChange]) -> (usize, usize) {
-        let (mut more, mut less) = (change.encode().len(), 0);
+        let (new, old) = self.row_sizes(rights, effect);
+        (change.encode().len() + new, old)
+    }
+
+    /// What an app sees of all rows after a change and before it.
+    fn row_sizes(&self, rights: &Rights, effect: &[RowChange]) -> (usize, usize) {
+        let (mut more, mut less) = (0, 0);
         for row in effect {
             for (values, size) in [(&row.new, &mut more), (&row.old, &mut less)] {
                 let Some(values) = values else {
@@ -1007,22 +1017,48 @@ impl Counts {
 
 static LAST_LOG: Mutex<String> = Mutex::new(String::new());
 
-fn settings(app_bytes: usize) -> Settings {
+/// The limits for bytes that a run can make smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteLimits {
+    /// What an app can use.
+    pub app: usize,
+    /// The rows of a batch, before and after.
+    pub rows: usize,
+}
+
+impl ByteLimits {
+    /// Nothing in a run comes near these.
+    pub const LARGE: Self = Self {
+        app: 1 << 30,
+        rows: 1 << 30,
+    };
+
+    /// Often some that random batches reach. The rows of a few steps have 500 bytes.
+    pub fn random(rng: &mut Rng, app: [usize; 2]) -> Self {
+        Self {
+            app: *rng.pick(&[app[0], app[1], Self::LARGE.app, Self::LARGE.app]),
+            rows: *rng.pick(&[250, 500, Self::LARGE.rows, Self::LARGE.rows]),
+        }
+    }
+}
+
+fn settings(limits: ByteLimits) -> Settings {
     Settings {
         batch_time: Duration::from_secs(60),
         batch_rate: Rate {
             per_second: 1_000_000,
             burst: 1_000_000,
         },
-        app_bytes: app_bytes as u64,
+        app_bytes: limits.app as u64,
+        batch_row_bytes: limits.rows,
         // Refusals of fdb are expected here. The last one can explain a failure.
         log: Arc::new(|_, text| *LAST_LOG.lock().unwrap() = text.into()),
         ..Settings::default()
     }
 }
 
-pub fn open(path: &Path, schema: &Schema, app_bytes: usize) -> Result<Store> {
-    open_with(path, schema, settings(app_bytes))
+pub fn open(path: &Path, schema: &Schema, limits: ByteLimits) -> Result<Store> {
+    open_with(path, schema, settings(limits))
 }
 
 fn open_with(path: &Path, schema: &Schema, settings: Settings) -> Result<Store> {
@@ -1032,11 +1068,16 @@ fn open_with(path: &Path, schema: &Schema, settings: Settings) -> Result<Store> 
 }
 
 /// The store cleans its files whenever nobody has written for so long.
-pub fn open_busy(path: &Path, schema: &Schema, app_bytes: usize, pause: Duration) -> Result<Store> {
+pub fn open_busy(
+    path: &Path,
+    schema: &Schema,
+    limits: ByteLimits,
+    pause: Duration,
+) -> Result<Store> {
     let settings = Settings {
         housekeeping_pause: pause,
         max_log_bytes: 200_000,
-        ..settings(app_bytes)
+        ..settings(limits)
     };
     open_with(path, schema, settings)
 }
@@ -1173,18 +1214,18 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
 fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Result {
     let mut rng = Rng::new(seed);
     let dir = TempDir::new();
-    let app_bytes = *rng.pick(&[1_500, 3_000, 1 << 30, 1 << 30]);
+    let limits = ByteLimits::random(&mut rng, [1_500, 3_000]);
     let mut model = Model {
         schema,
         rows: Reference::new(schema),
         spaces: SPACES.map(|_| MemTx::new(schema)).to_vec(),
         roles: [Some(Role::Writer), Some(Role::Owner)],
         apps: Vec::new(),
-        app_bytes,
+        limits,
     };
     let text = |err: frt_store::errors::Error| err.to_string();
     let pause = Duration::from_micros(*rng.pick(&[0, 300, 3_000]));
-    let store = open_busy(dir.path(), schema, app_bytes, pause)?;
+    let store = open_busy(dir.path(), schema, limits, pause)?;
     for (position, space) in SPACES.into_iter().enumerate() {
         let home = if rng.percent(50) { ME.device } else { OTHER };
         store.create_space(space, home).map_err(text)?;
@@ -1451,7 +1492,7 @@ impl Submission<'_> {
             if !committed {
                 check_files(copy.path(), &before)?;
             }
-            let store = open_busy(copy.path(), model.schema, model.app_bytes, Duration::ZERO)?;
+            let store = open_busy(copy.path(), model.schema, model.limits, Duration::ZERO)?;
             let app = store
                 .open_app(id(self.app), package(&model.apps[self.app].indexes, &[]))
                 .map_err(|err| err.to_string())?;

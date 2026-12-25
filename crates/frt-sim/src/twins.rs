@@ -30,8 +30,8 @@ use frt_sync::schema::{ColumnNo, ColumnType, Schema, TableNo};
 use frt_sync::value::{Key, Row, Value};
 
 use crate::apps::{
-    ME, OBSERVER, OTHER, RIGHTS, Rights, SPACES, ask, id, observe, observer_queries, open_busy,
-    random_batch,
+    ByteLimits, ME, OBSERVER, OTHER, RIGHTS, Rights, SPACES, ask, id, observe, observer_queries,
+    open_busy, random_batch,
 };
 use crate::reference::{Reference, Tables};
 use crate::rng::Rng;
@@ -146,7 +146,7 @@ struct Twin {
     schema: Schema,
     dir: TempDir,
     store: Option<Store>,
-    app_bytes: usize,
+    limits: ByteLimits,
     pause: Duration,
     app: Option<App>,
     /// Can do everything. It makes what the app must not see.
@@ -164,7 +164,7 @@ impl Twin {
             schema,
             dir: TempDir::new(),
             store: None,
-            app_bytes: 1 << 30,
+            limits: ByteLimits::LARGE,
             pause: Duration::from_micros(*rng.pick(&[0, 300, 3_000, 10_000_000])),
             app: None,
             observer: None,
@@ -198,7 +198,7 @@ impl Twin {
     }
 
     fn open(&mut self) -> Result {
-        let store = open_busy(self.dir.path(), &self.schema, self.app_bytes, self.pause)?;
+        let store = open_busy(self.dir.path(), &self.schema, self.limits, self.pause)?;
         self.store = Some(store);
         Ok(())
     }
@@ -246,12 +246,12 @@ impl Twin {
             let set = |store: &Store, role| store.set_role(space, ME.person, role).map_err(text);
             set(self.store(), Some(Role::Owner))?;
             let mut answer = self.submit(&steps);
-            if let Ok(Submitted::Rejected(Reject::Full)) = answer {
-                // The limit is meant for the app.
-                let app_bytes = std::mem::replace(&mut self.app_bytes, 1 << 30);
+            if let Ok(Submitted::Rejected(Reject::Full | Reject::TooLarge)) = answer {
+                // The limits are meant for the app.
+                let limits = std::mem::replace(&mut self.limits, ByteLimits::LARGE);
                 self.open_again()?;
                 answer = self.submit(&steps);
-                self.app_bytes = app_bytes;
+                self.limits = limits;
                 self.open_again()?;
             }
             set(self.store(), *role)?;
@@ -425,10 +425,10 @@ impl Pair {
             }
         }
         // Only now, because all of this can be too much for a small limit.
-        let app_bytes = *rng.pick(&[100, 400, 1 << 30, 1 << 30]);
-        if app_bytes < 1 << 30 {
+        let limits = ByteLimits::random(rng, [100, 400]);
+        if limits != ByteLimits::LARGE {
             for twin in &mut self.twins {
-                twin.app_bytes = app_bytes;
+                twin.limits = limits;
                 twin.open_again()?;
             }
         }
@@ -845,7 +845,7 @@ impl Pair {
             .filter(|(_, row)| self.rights.sees(rights.table, row))
             .map(|(key, _)| key.clone())
             .collect();
-        let is_small = self.twins[0].app_bytes < 1 << 30;
+        let is_small = self.twins[0].limits.app < ByteLimits::LARGE.app;
         if !is_small || visible.len() < 2 || rights.update.is_empty() {
             return Ok("nothing to fill".into());
         }

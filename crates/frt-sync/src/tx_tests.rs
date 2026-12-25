@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use fdb::{Database, DbConfig, SqlSession};
+use fdb::{CancelToken, Database, DbConfig, SqlSession};
 
 use crate::apply::{Outcome, apply_change};
 use crate::change::Change;
@@ -333,6 +333,97 @@ fn a_problem_at_any_call_leaves_nothing_behind() {
     // Reading, one call per table, four kinds of records, and committing.
     assert!(failures > 20, "only {failures} calls");
     assert_ne!(content(&store.space(SPACE)).unwrap(), before);
+}
+
+/// Many rows, some of which pass their unique titles around: 1 to 2, 2 to a new row, that of a deleted
+/// row to 1, and that of a row that has none afterwards to 5.
+fn large_change() -> (Vec<RowChange>, Vec<RowChange>) {
+    let before = [(1, "a"), (2, "b"), (3, "c"), (5, "e"), (6, "f")];
+    let after = [(1, "c"), (2, "a"), (4, "b"), (5, "f"), (6, "")];
+    let title = |id: u64| format!("{id}");
+    let many = 10..40;
+    let start = (before.iter().map(|&(id, title)| row(id, None, Some(title))))
+        .chain(many.clone().map(|id| row(id, None, Some(&title(id)))));
+    let title_of = |rows: &[(u64, &'static str)], id| {
+        (rows.iter().find(|row| row.0 == id)).map(|&(_, title)| title)
+    };
+    let passed = (1..=6).map(|id| {
+        let mut passed = row(id, title_of(&before, id), title_of(&after, id));
+        if let Some(new) = passed.new.as_mut().filter(|new| new[2] == text("")) {
+            new[2] = Value::Null;
+        }
+        passed
+    });
+    let voted = many.map(|id| RowChange {
+        new: Some(task(id, &title(id), 1)),
+        ..row(id, Some(&title(id)), None)
+    });
+    (start.collect(), passed.chain(voted).collect())
+}
+
+/// In every size of the portions, the result is the same. fdb would refuse a title that another row
+/// still has.
+#[test]
+fn a_change_can_be_written_in_portions() {
+    let (start, change) = large_change();
+    for bytes in [1, 200, 1_000, 1 << 20] {
+        let dir = TempDir::new();
+        let store = open(&dir).with_portions(bytes);
+        let mut tx = store.space(SPACE);
+        tx.write(&start, &Records::default()).unwrap();
+        let writes = Cell::new(0);
+        tx.set_hook(Some(Box::new(|point| {
+            writes.set(writes.get() + u64::from(point == Point::Write));
+            Ok(())
+        })));
+        tx.write(&change, &Records::default()).unwrap();
+        drop(tx);
+        match bytes {
+            // The deleted row, the five with other titles, and each of the others.
+            1 => assert_eq!(writes.get(), 32),
+            200 | 1_000 => assert!((3..32).contains(&writes.get()), "{writes:?}"),
+            _ => assert_eq!(writes.get(), 1),
+        }
+        let rows = store.space(SPACE).all_rows().unwrap();
+        let expected = change.iter().filter_map(|change| {
+            let new = change.new.clone()?;
+            Some((change.key.clone(), new))
+        });
+        assert_eq!(rows[&TASKS], expected.collect(), "{bytes}");
+    }
+}
+
+#[test]
+fn a_transaction_can_be_stopped_until_its_commit() {
+    let (start, change) = large_change();
+    let dir = TempDir::new();
+    let store = open(&dir).with_portions(1);
+    let records = Records::default();
+    store.space(SPACE).write(&start, &records).unwrap();
+    let before = store.space(SPACE).all_rows().unwrap();
+    for (point, last) in [(Point::Write, 1), (Point::Write, 20), (Point::Commit, 1)] {
+        let mut tx = store.space(SPACE);
+        let (token, reached) = (CancelToken::new(), Cell::new(0));
+        tx.set_stop(Some(token.clone()));
+        let hook_token = token.clone();
+        tx.set_hook(Some(Box::new(move |at| {
+            reached.set(reached.get() + u64::from(at == point));
+            if reached.get() == last {
+                hook_token.cancel();
+            }
+            Ok(())
+        })));
+        let written = tx.write(&change, &records);
+        if point == Point::Commit {
+            // Too late to look at it again.
+            assert_eq!(written, Ok(()));
+            assert_ne!(store.space(SPACE).all_rows().unwrap(), before);
+            continue;
+        }
+        assert_eq!(written, Err(Error::Stopped));
+        assert_eq!(tx.write(&change, &records), Err(Error::Stopped));
+        assert_eq!(store.space(SPACE).all_rows().unwrap(), before);
+    }
 }
 
 fn sql(store: &FdbStore, sql: &str) -> fdb::Result<()> {

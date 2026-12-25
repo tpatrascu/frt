@@ -895,13 +895,14 @@ impl OwnTx<'_> {
     }
 
     /// Save a change together with its number and the bytes that the app uses then. Returns the
-    /// version of the database with all of it.
+    /// version of the database with all of it. The token can stop it until the commit.
     pub(crate) fn save(
         mut self,
         computed: &Computed,
         app: AppId,
         (session, number): (u64, u64),
         used_bytes: u64,
+        token: &CancelToken,
     ) -> SyncResult<u64> {
         let tables = &self.own.tables;
         let mut local = vec![LocalWrite {
@@ -926,6 +927,7 @@ impl OwnTx<'_> {
             key: vec![app.0, session],
             others: Some(others.map(fdb::Value::UInt64).to_vec()),
         });
+        self.tx.set_stop(Some(token.clone()));
         // Also a panic leaves it like this.
         self.own.doubtful.store(true, Ordering::Release);
         let result = (self.tx).write_with(&computed.effect, &computed.records, &local);

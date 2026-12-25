@@ -16,6 +16,8 @@ pub enum Error {
     /// A problem of this device, such as a full disk. Nothing was written. Record nothing and try
     /// again later.
     Device(String),
+    /// The caller has [stopped](crate::tx_fdb::FdbTx::set_stop) the transaction. Nothing was written.
+    Stopped,
     /// The database has reached its limit. Nothing was written. Cleaning it may help.
     Full(String),
     /// Nobody knows whether the last transaction was written. Open the database again and look
@@ -49,6 +51,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Device(text) => write!(f, "problem of this device: {text}"),
+            Error::Stopped => write!(f, "stopped"),
             Error::Full(text) => write!(f, "no room on this device: {text}"),
             Error::Unknown(text) => write!(f, "unknown whether it was written: {text}"),
             Error::Bug(text) => write!(f, "mistake in the code: {text}"),

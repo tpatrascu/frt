@@ -24,7 +24,7 @@ use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 use crate::test_store::{
     Logged, ME, TASKS, TempDir, ask, crash_copy, fill, names, open, open_with, queries, reports,
-    schema,
+    schema, schema_with_titles,
 };
 use crate::writer::Source;
 
@@ -704,6 +704,82 @@ fn a_batch_ends_when_its_time_is_over() {
         matches!(next, Ok(Submitted::Committed { .. }))
     });
     assert!(next);
+}
+
+/// The title of each row has 1 MB.
+fn with_long_rows(count: u64, settings: Settings) -> (TempDir, Store) {
+    let dir = TempDir::new();
+    let schema = schema_with_titles(1 << 20);
+    let store = Store::open_unsynced(dir.path(), schema, ME, settings).unwrap();
+    prepare(&store);
+    let title = "x".repeat(1_000_000);
+    for id in 100..100 + count {
+        store.own().run(&format!(
+            "INSERT INTO tasks (space, id, title) VALUES (7, {id}, '{title}')"
+        ));
+    }
+    (dir, store)
+}
+
+#[test]
+fn long_rows_count_as_far_as_the_app_sees_them() {
+    let (_dir, store) = with_long_rows(10, patient());
+    let mut blind = editor();
+    blind.tables[0].read.retain(|name| name != "title");
+    blind.tables[0].insert.clear();
+    blind.tables[0].update.retain(|name| name != "title");
+    let seeing = store.install(APP, &editor(), &[]).unwrap();
+    let blind = store.install(OTHER, &blind, &[]).unwrap();
+    let submit = |app: &App, number, steps: Vec<RowStep>| {
+        app.submit(SESSION, number, batch(steps)).unwrap().wait()
+    };
+    let mark = |ids: std::ops::Range<u64>| ids.map(done).collect::<Vec<_>>();
+    // Each row counts before and after.
+    let too_large = Ok(Submitted::Rejected(Reject::TooLarge));
+    assert_eq!(submit(&seeing, 1, mark(100..104)), too_large);
+    let preview = seeing.preview(batch(mark(100..104))).unwrap().wait();
+    assert_eq!(preview, Ok(Previewed::Rejected(Reject::TooLarge)));
+    let saved = |answer| matches!(answer, Ok(Submitted::Committed { .. }));
+    assert!(saved(submit(&seeing, 2, mark(100..103))));
+    assert!(saved(submit(&blind, 1, mark(103..110))));
+}
+
+#[test]
+fn one_row_can_be_longer_than_the_limit() {
+    let settings = Settings {
+        batch_row_bytes: 1_000,
+        ..patient()
+    };
+    let (_dir, store) = with_long_rows(2, settings);
+    let app = store.install(APP, &editor(), &[]).unwrap();
+    let submit = |number, steps| app.submit(SESSION, number, batch(steps)).unwrap().wait();
+    let answer = submit(1, vec![done(100), done(101)]);
+    assert_eq!(answer, Ok(Submitted::Rejected(Reject::TooLarge)));
+    let answer = submit(2, vec![done(100)]);
+    assert!(matches!(answer, Ok(Submitted::Committed { .. })));
+}
+
+/// Long rows that are hidden from the app take their time only then.
+#[test]
+fn a_batch_ends_also_while_it_writes() {
+    let settings = Settings {
+        batch_time: Duration::from_millis(500),
+        ..Settings::default()
+    };
+    let mut test = Test::with(&editor(), settings);
+    let before = content(&test.store);
+    let slow = Arc::new(AtomicUsize::new(1));
+    let left = Arc::clone(&slow);
+    hook(&test.store, move |point| {
+        if point == Point::Write && left.swap(0, Ordering::Relaxed) == 1 {
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        Ok(())
+    });
+    assert_eq!(test.reject(vec![done(1)]), Reject::Timeout);
+    assert_eq!(content(&test.store), before);
+    assert!(!test.store.needs_reopening());
+    test.commit(vec![done(1)]);
 }
 
 /// Also if fdb is not asked as the app, because the rows are new.
