@@ -52,9 +52,15 @@ pub use socket::{
 };
 pub use staging::{
     DEFAULT_MAX_STAGING_AREAS, DEFAULT_MAX_STAGING_POOL_BYTES, StagingId, StagingPool,
-    WritableStaging, atomic_copy_to_vec,
+    StagingSnapshot, WritableStaging, atomic_copy_to_vec,
 };
 pub use transport::{ClientStream, ClientTransport, TypedStream};
 pub use wire::{
     Decoder, EncodeError, Encoder, HandleCursor, MAX_DEPTH, Malformed, decode, decode_with_handles,
 };
+
+/// Coordinates unit-test `Command::spawn` (`fork`+`exec`) with in-process `F_SEAL_WRITE` tests
+/// so another test thread cannot `fork()` during the brief window between `mmap(MAP_SHARED)` and
+/// `madvise(MADV_DONTFORK)` and transiently inherit a writable VMA (which causes `EBUSY`).
+#[cfg(test)]
+pub(crate) static TEST_FORK_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());

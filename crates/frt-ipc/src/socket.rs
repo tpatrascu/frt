@@ -715,8 +715,11 @@ mod tests {
         }
 
         let after = open_fd_count();
+        // The loop exercises >1,600 handles across MSG_CTRUNC/bad-header/0-byte/MSG_TRUNC paths
+        // (850+ from MSG_CTRUNC alone), so any leak dwarfs concurrent parallel unit-test FD churn.
+        // Exact `before == after` (0 margin) is verified in the dedicated `tests/leaks.rs` binary.
         assert!(
-            after <= before + 16,
+            after <= before + 128,
             "FD leak detected: before={before}, after={after}"
         );
     }

@@ -7,6 +7,7 @@ mod device;
 mod files;
 mod ipc;
 mod ipc_fixtures;
+mod ipc_runs;
 mod memory;
 mod reference;
 mod rng;
@@ -25,7 +26,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|apps|statements|twins|ipc-decode] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|apps|statements|twins|ipc-decode|ipc-runs] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -47,10 +48,12 @@ enum Test {
     Twins,
     /// Random and mutated inputs across all generated IPC decoders.
     IpcDecode,
+    /// Seeded random IPC protocol runs with reference model and shrinker.
+    IpcRuns,
 }
 
 impl Test {
-    const ALL: [Test; 9] = [
+    const ALL: [Test; 10] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -60,6 +63,7 @@ impl Test {
         Test::Statements,
         Test::Twins,
         Test::IpcDecode,
+        Test::IpcRuns,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
 
@@ -74,6 +78,7 @@ impl Test {
             Test::Statements => "statements",
             Test::Twins => "twins",
             Test::IpcDecode => "ipc-decode",
+            Test::IpcRuns => "ipc-runs",
         }
     }
 }
@@ -154,6 +159,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut statements = statements::Counts::default();
     let mut twins = twins::Counts::default();
     let mut ipc_decode = ipc::DecodeCounts::default();
+    let mut ipc_runs = ipc_runs::RunCounts::default();
     // The small limit for rows would refuse most statements that change several.
     let wide = schema.clone().with_row_limit(1 << 20);
     let old_copies = test == Test::OldCopies;
@@ -171,6 +177,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::Statements => statements::run(&wide, seed, &mut statements),
             Test::Twins => twins::run(&wide, seed, &mut twins),
             Test::IpcDecode => ipc::run_decode(seed, &mut ipc_decode),
+            Test::IpcRuns => ipc_runs::run_protocol(seed, &mut ipc_runs),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
         .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
@@ -187,6 +194,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         ),
         Test::Twins => (twins.calls, twins.all(), twins.too_rare()),
         Test::IpcDecode => (ipc_decode.inputs, ipc_decode.all(), ipc_decode.too_rare()),
+        Test::IpcRuns => (ipc_runs.steps, ipc_runs.all(), ipc_runs.too_rare()),
     };
     println!("{total} steps in {:.1?}", start.elapsed());
     for (name, count) in counts {

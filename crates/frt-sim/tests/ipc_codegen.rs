@@ -624,12 +624,13 @@ fn hostile_newer_wire_payload_on_v1_channel_is_rejected() {
     // 1. v2 method Ping sent on v1 channel
     let (srv_sock, cli_sock) = ChannelPair::service_to_service().unwrap();
     let handle = spawn_server(3, srv_sock);
-    let _client = SyncClient::handshake(cli_sock, 1);
+    let client = SyncClient::handshake(cli_sock, 1);
     let (method_id, bytes, _) = sample_v3::sample::Call::Ping { seq: 1 }.encode(2).unwrap();
-    _client
+    client
         .sock
         .send_frame(FrameHeader::call(method_id, 1, 0, 0), &bytes, &[])
         .unwrap();
+    drop(client);
     assert_eq!(
         handle.join().unwrap(),
         Err(Malformed::FeatureAboveVersion {
@@ -658,6 +659,7 @@ fn hostile_newer_wire_payload_on_v1_channel_is_rejected() {
         .sock
         .send_frame(FrameHeader::call(method_id, 1, 0, 0), &bytes, &[])
         .unwrap();
+    drop(client);
     assert_eq!(handle.join().unwrap(), Err(Malformed::BytesLeftOver));
 
     // 3. v2 union case Label encoded inside Echo on v1 channel
@@ -695,6 +697,7 @@ fn hostile_newer_wire_payload_on_v1_channel_is_rejected() {
         .sock
         .send_frame(FrameHeader::call(method_id, 1, 0, 0), enc.bytes(), &[])
         .unwrap();
+    drop(client);
     assert_eq!(
         handle.join().unwrap(),
         Err(Malformed::FeatureAboveVersion {

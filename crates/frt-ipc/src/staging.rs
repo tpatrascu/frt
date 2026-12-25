@@ -70,6 +70,63 @@ pub unsafe fn atomic_copy_to_vec(src: *const u8, len: usize) -> Vec<u8> {
     out
 }
 
+/// Immutable owned snapshot copied atomically out of a writable staging area.
+///
+/// Always owns its own heap copy so concurrent app writes to the staging `memfd` can never mutate
+/// bytes after [`StagingPool::snapshot_copy`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagingSnapshot {
+    bytes: Vec<u8>,
+}
+
+impl StagingSnapshot {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl Deref for StagingSnapshot {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for StagingSnapshot {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq<[u8]> for StagingSnapshot {
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for StagingSnapshot {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for StagingSnapshot {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for StagingSnapshot {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 struct ServiceStaging {
     _fd: OwnedFd,
     ptr: NonNull<u8>,
@@ -182,13 +239,13 @@ impl StagingPool {
     }
 
     /// Atomically copy `[offset..offset + len)` out of the staging area into a fresh owned
-    /// `Vec<u8>`, safe even while a hostile app mutates the staging area concurrently.
+    /// [`StagingSnapshot`], safe even while a hostile app mutates the staging area concurrently.
     pub fn snapshot_copy(
         &self,
         id: StagingId,
         offset: usize,
         len: usize,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<StagingSnapshot, Error> {
         let area = self.areas.get(&id).ok_or(Error::NotFound)?;
         let end = offset.checked_add(len).ok_or(Error::Invalid)?;
         if end > area.len {
@@ -196,7 +253,8 @@ impl StagingPool {
         }
         // SAFETY: `offset + len <= area.len`, and `area.ptr` is mapped for `area.len` bytes with
         // `F_SEAL_SHRINK | F_SEAL_GROW`.
-        Ok(unsafe { atomic_copy_to_vec(area.ptr.as_ptr().add(offset), len) })
+        let bytes = unsafe { atomic_copy_to_vec(area.ptr.as_ptr().add(offset), len) };
+        Ok(StagingSnapshot { bytes })
     }
 
     /// Remove and unmap a staging area, reclaiming its quota.
@@ -336,10 +394,15 @@ mod tests {
             let off = iter % 13;
             let len = 4096 + (iter % 17);
             let snap = pool.snapshot_copy(id, off, len).unwrap();
-            // Hash the snapshot immediately and again after a brief pause: it must never change!
-            let before = snap.clone();
-            thread::yield_now();
-            assert_eq!(snap, before);
+            // Compare two reads of `&snap[..]` separated by concurrent writes: an uncopied live
+            // slice would mutate mid-check!
+            let first_pass = snap.as_slice().to_vec();
+            thread::sleep(std::time::Duration::from_micros(200));
+            assert_eq!(
+                snap.as_slice(),
+                first_pass.as_slice(),
+                "staging snapshot mutated mid-check!"
+            );
         }
 
         stop.store(true, Ordering::Relaxed);

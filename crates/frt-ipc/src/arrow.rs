@@ -1261,7 +1261,10 @@ mod tests {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn().unwrap();
+        let mut child = {
+            let _fork_guard = crate::TEST_FORK_LOCK.write().unwrap();
+            cmd.spawn().unwrap()
+        };
         drop(app_sock);
 
         let mut pool = RegionPool::new();

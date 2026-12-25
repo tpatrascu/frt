@@ -365,6 +365,7 @@ mod tests {
                 Ok(())
             });
         }
+        let _fork_guard = crate::TEST_FORK_LOCK.write().unwrap();
         cmd.spawn().unwrap()
     }
 
@@ -376,6 +377,7 @@ mod tests {
 
     #[test]
     fn normal_fill_unmap_seal_succeeds_even_with_open_fd_and_map_private() {
+        let _fork_guard = crate::TEST_FORK_LOCK.read().unwrap();
         let mut pool = BufferPool::new();
         let size = 16 * 1024;
         let (id, app_fd) = pool.allocate(size).unwrap();
