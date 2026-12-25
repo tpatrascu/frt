@@ -1,7 +1,7 @@
 //! How long the store takes for the batches of apps, with real databases on a disk.
 //!
 //! ```text
-//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|long|hostile|log [ROWS]
+//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|long|hostile|log [ROWS [CHANGES [THREADS]]]
 //! ```
 //!
 //! The first run with a number of rows fills a table and keeps its files in `TMPDIR`, as
@@ -383,11 +383,15 @@ impl Disk {
 /// From the call until the app has the change in its live view.
 ///
 /// The cases take turns, so that a disturbance hits all of them.
-fn change(setup: &Setup, queries: bool) -> Result<()> {
+fn change(setup: &Setup, queries: bool, count: u64, threads: usize) -> Result<()> {
     let dir = setup.copy("change")?;
     let mut disk = Disk::new(&dir)?;
 
-    let store = setup.open(&dir.0, true, settings())?;
+    let settings = Settings {
+        query_threads: threads,
+        ..settings()
+    };
+    let store = setup.open(&dir.0, true, settings)?;
     let sql = statements(&[(VOTE_SQL, 2)]);
     let package = Package {
         statements: &sql,
@@ -406,6 +410,7 @@ fn change(setup: &Setup, queries: bool) -> Result<()> {
     ]);
     let other = store.install(OTHER, &grant(true), &expensive)?;
     let changes = follow(&store)?;
+    let phases = Phases::watch(&store);
     let sender = Sender::new(&app);
     for n in 0..100 {
         sender.save(vec![vote(AWAY, setup.live(AWAY, n))])?;
@@ -437,8 +442,10 @@ fn change(setup: &Setup, queries: bool) -> Result<()> {
     ];
     let mut times = vec![Vec::new(); cases.len()];
     let (mut answered, mut disk_alone) = (Vec::new(), Vec::new());
+    // Until the commit, the commit, and from there until the change is in the view.
+    let mut parts = [Vec::new(), Vec::new(), Vec::new()];
     let start = Instant::now();
-    for n in 0..3_000 {
+    for n in 0..count {
         // As often as an app may.
         let next = start + MODEST_PAUSE * n as u32;
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
@@ -449,6 +456,7 @@ fn change(setup: &Setup, queries: bool) -> Result<()> {
         } else {
             setup.any(space, n)
         };
+        phases.begin();
         let begin = Instant::now();
         let version = sender.save(vec![make(space, row)])?;
         let took = begin.elapsed();
@@ -461,7 +469,14 @@ fn change(setup: &Setup, queries: bool) -> Result<()> {
         loop {
             let (commit, at) = changes.recv()?;
             if commit == version {
-                times[no].push(at.saturating_duration_since(begin));
+                let all = at.saturating_duration_since(begin);
+                times[no].push(all);
+                let reached = phases.reached.lock().unwrap();
+                let (commits, committed) = (reached["commits"], reached["committed"]);
+                parts[0].push(commits);
+                parts[1].push(committed - commits);
+                // The view can have it before the commit returns.
+                parts[2].push(all.saturating_sub(committed));
                 break;
             }
             if begin.elapsed() > Duration::from_secs(10) {
@@ -469,11 +484,17 @@ fn change(setup: &Setup, queries: bool) -> Result<()> {
             }
         }
     }
-    println!("50 changes per second, expensive queries: {queries}");
+    println!("50 changes per second, expensive queries: {queries}, {threads} threads for them");
     for ((name, ..), times) in cases.iter().zip(&times) {
         println!("  {name}: {}", show(times.clone()));
     }
     println!("  all that are in the view: {}", show(times[..4].concat()));
+    for (name, part) in ["until the commit", "the commit", "to the view"]
+        .iter()
+        .zip(parts)
+    {
+        println!("    {name}: {}", show(part));
+    }
     println!("  the answers to these: {}", show(answered));
     println!("  the disk alone, in between: {}", show(disk_alone));
     drop(disturbing);
@@ -522,24 +543,39 @@ impl Files {
     }
 }
 
+/// Longer batches are printed with the parts of their time.
+const SLOW: Duration = Duration::from_millis(250);
+
 /// Change a row with these pauses until something is done. Returns the time of each batch, and
-/// prints the answers of those that were refused.
+/// prints the answers of those that were refused, and slow ones.
 fn write_until(
+    store: &Store,
     sender: &Sender<'_>,
     pause: Duration,
     make: impl Fn(u64) -> Vec<BatchStep>,
     mut done: impl FnMut() -> bool,
 ) -> Result<Vec<Duration>> {
     let mut times = Vec::new();
+    let phases = Phases::watch(store);
     let start = Instant::now();
     for n in 0.. {
         if done() {
             break;
         }
         let steps = make(n);
+        phases.begin();
         let begin = Instant::now();
         let answer = sender.send(steps)?;
         times.push(begin.elapsed());
+        if begin.elapsed() > SLOW {
+            // `Instant` shows the clock that other tools use too, such as `strace`.
+            println!(
+                "  slow at {:.1?}, {begin:?}: {:.1?}, {:.1?}",
+                begin - start,
+                times[times.len() - 1],
+                phases.reached.lock().unwrap()
+            );
+        }
         if !matches!(answer, Submitted::Committed { .. }) {
             let (at, took) = (start.elapsed(), begin.elapsed());
             println!("  refused at {at:.1?}, after {took:.1?}: {answer:?}");
@@ -566,7 +602,7 @@ fn index(setup: &Setup) -> Result<()> {
         ..Package::default()
     };
     store.install(OTHER, &grant(true), package)?;
-    let times = write_until(&sender, MODEST_PAUSE, votes, || {
+    let times = write_until(&store, &sender, MODEST_PAUSE, votes, || {
         store.housekeeping().indexes_created == 1
     })?;
     let took = begin.elapsed();
@@ -574,7 +610,7 @@ fn index(setup: &Setup) -> Result<()> {
     println!("  {before} MB before, {}", files.show());
     let begin = Instant::now();
     store.open_app(OTHER, Package::default())?;
-    let times = write_until(&sender, MODEST_PAUSE, votes, || {
+    let times = write_until(&store, &sender, MODEST_PAUSE, votes, || {
         store.housekeeping().indexes_dropped == 1
     })?;
     println!("drop it: {:.1?}, writes: {}", begin.elapsed(), show(times));
@@ -609,7 +645,7 @@ fn clean(setup: &Setup) -> Result<()> {
     let begin = Instant::now();
     let tables = store.housekeeping().vacuums;
     let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
-    let times = write_until(&sender, pause * 3, votes, || {
+    let times = write_until(&store, &sender, pause * 3, votes, || {
         begin.elapsed() > Duration::from_secs(30)
     })?;
     let tables = store.housekeeping().vacuums - tables;
@@ -691,7 +727,7 @@ fn move_rows(setup: &Setup) -> Result<()> {
                 Ok(times)
             });
             let votes = |n| vec![vote(SMALL, n % 100)];
-            let writes = write_until(&sender, MODEST_PAUSE, votes, || mover.is_finished());
+            let writes = write_until(store, &sender, MODEST_PAUSE, votes, || mover.is_finished());
             let portions = mover.join().map_err(|_| "panic")??;
             Ok((portions, writes?))
         })?;
@@ -1063,7 +1099,7 @@ fn hostile(setup: &Setup) -> Result<()> {
             let begin = Instant::now();
             let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
             let time = Duration::from_secs(if part == "then" { 12 } else { 3 });
-            let times = write_until(&sender, Duration::from_millis(100), votes, || {
+            let times = write_until(&store, &sender, Duration::from_millis(100), votes, || {
                 begin.elapsed() > time
             })?;
             println!(
@@ -1102,7 +1138,7 @@ fn log(setup: &Setup) -> Result<()> {
             let any = |m| vote(HOME, setup.any(HOME, n * 500 + m));
             (0..500).map(any).collect()
         };
-        write_until(&sender, Duration::from_millis(50), votes, || {
+        write_until(&store, &sender, Duration::from_millis(50), votes, || {
             if begin.elapsed() > Duration::from_secs(5) * (sizes.len() as u32 + 1) {
                 let log = std::fs::metadata(dir.0.join("wal.log")).map_or(0, |data| data.len());
                 sizes.push(log / 1_000_000);
@@ -1118,11 +1154,18 @@ fn log(setup: &Setup) -> Result<()> {
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let rows = arguments.get(1).map_or(Ok(100_000), |text| text.parse())?;
+    let number = |at: usize, default| arguments.get(at).map_or(Ok(default), |text| text.parse());
+    // Only for `change` and `queries`.
+    let (count, threads) = (
+        number(2, 3_000)?,
+        number(3, Settings::default().query_threads as u64)?,
+    );
+    let threads = threads as usize;
     let setup = &Setup::new(rows)?;
     match arguments.first().map(String::as_str) {
         Some("load") => setup.loaded().map(|_| ()),
-        Some("change") => change(setup, false),
-        Some("queries") => change(setup, true),
+        Some("change") => change(setup, false, count, threads),
+        Some("queries") => change(setup, true, count, threads),
         Some("index") => index(setup),
         Some("clean") => clean(setup),
         Some("move") => move_rows(setup),

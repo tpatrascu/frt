@@ -183,7 +183,7 @@ Until the app has the change in its live view, with a disk sync ([results](../pl
 | 100,000 | Four expensive ones | 2.4 to 2.8 ms | 15 to 43 ms |
 | 10,000,000 | Four expensive ones | 2.4 to 2.9 ms | 8 to 19 ms |
 
-**The target is 8 ms p99, and it is missed during expensive queries.** A large part of that is the disk of this computer. Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
+**The target is 8 ms p99, and on this computer it is missed during expensive queries,** because its disk gets slower while the processors are busy. With a disk that always takes 1.5 ms, and no other busy programs, p99 is below 8 ms ([results](../plans/store_s1_results.md#6--changes-during-expensive-queries)). Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
 
 **One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 600 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put up to 2,000 rows into one batch.
 

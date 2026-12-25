@@ -380,7 +380,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 | 3 | A large sort exceeds its time by up to 0.44 s | fdb | Use the sort that can be cancelled |
 | 4 | Long rows hold up everybody for up to 2.6 s | Store | [Solved](#4--long-rows) |
 | 5 | Several hostile apps add up | Store | [Solved](#5--several-hostile-apps) |
-| 6 | More than 8 ms p99 during expensive queries | Open | First find out how much is this disk, by repeating the runs on another one. Then try fewer threads for queries |
+| 6 | More than 8 ms p99 during expensive queries | Disk | [Explained](#6--changes-during-expensive-queries). It holds with a constant disk. On this computer it is still missed |
 | 7 | Creating a large index holds up writes for up to 2.7 s | Open | Find the cause first. Until then, create large indexes only when the user is idle |
 
 **For S3:** move tables in portions of 5,000 rows, not 50,000. It takes no longer.
@@ -442,3 +442,26 @@ Writes of another app, ten per second, with a slow disk (a sync alone took 11 ms
 - **A slow batch of its own** can make an app wait once for one batch of each hostile app, 1.5 s with three of them.
 
 The new test `several_hostile_apps_do_not_add_up` runs four hostile apps. The longest write took 0.51 s.
+
+### 6 — Changes during expensive queries
+
+**Explained** on 2026-12-25, **and the store stays as it is.** With a constant disk the target of 8 ms holds. On this computer it is still missed, because its disk gets slower as soon as the processors are busy.
+
+**How much is the disk?** This computer has only one, so I could not try another real one. Instead, a disk that always takes the same time took its place: the files are in memory, and each sync waits for 1.5 ms. Four expensive queries, p99 until the change is in the view, 400 changes for each run:
+
+| Disk | Other programs use | p99 |
+| --- | --- | --- |
+| Always 1.5 ms | Less than one processor | **7.1 and 7.7 ms** |
+| Always 1.5 ms | 2 to 3 of 8 processors | 16 and 16 ms |
+| The one of this computer | Less than one processor | 13 ms |
+| The one of this computer | 1.5 to 3 of 8 processors | 18 to 32 ms, three runs |
+
+- **There is little room:** other programs that need processors are enough to miss the target, also with a constant disk.
+- **The queries write nothing to the disk, and still slow it down.** Syncs of another program had a median of 1.4 to 1.7 ms alone, 1.8 to 7.4 ms next to four endless loops without any files, and 3.7 to 4.7 ms next to the queries. The computer is a virtual machine, so its disk probably needs processor time of the host too. I did not check that.
+
+**Two changes were tried, and neither is worth it:**
+
+- **A lower priority for the threads of the queries** (`nice` 10) made changes faster: 5.2 ms with the constant disk and 8.9 ms with this one, on a quiet computer. **But queries pay for it.** While other programs kept all processors busy, the test with large sorts took 22 to 29 s instead of 10 s, and one query got `Timeout`. Next to the hostile app, the longest query of the other one took 24 to 46 ms instead of 13 to 17 ms.
+- **Three threads for queries instead of eight:** 6.5, 19 and 35 ms instead of 10, 24 and 34 ms. But then three expensive queries would keep all other apps from reading.
+
+*Not measured:* a computer with a disk of its own. Run `store_times queries` there before changing anything. It now shows the parts of the time: until the commit, the commit, and from there to the view.
