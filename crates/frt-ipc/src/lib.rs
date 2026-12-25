@@ -7,6 +7,7 @@
 pub mod frame;
 pub mod handle;
 pub mod socket;
+pub mod transport;
 pub mod wire;
 
 pub use frame::{
@@ -19,6 +20,7 @@ pub use handle::{
 pub use socket::{
     ChannelPair, ReceivedFrame, RecvBorrow, RecvError, RecvOutcome, SendError, Socket,
 };
+pub use transport::{ClientStream, ClientTransport, TypedStream};
 pub use wire::{
     Decoder, EncodeError, Encoder, HandleCursor, MAX_DEPTH, Malformed, decode, decode_with_handles,
 };

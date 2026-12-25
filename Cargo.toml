@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/frt-sync", "crates/frt-store", "crates/frt-sim", "crates/frt-ipc"]
+members = [
+    "crates/frt-sync",
+    "crates/frt-store",
+    "crates/frt-sim",
+    "crates/frt-ipc",
+    "crates/frt-ipc-gen",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,6 +14,8 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+frt-ipc = { path = "crates/frt-ipc" }
+frt-ipc-gen = { path = "crates/frt-ipc-gen" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
 # Always the latest commit: run `cargo update fdb` before the checks.
