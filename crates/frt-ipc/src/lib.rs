@@ -4,15 +4,23 @@
 //! - A service never blocks waiting on an app.
 //! - A service never trusts bytes that an app can still modify.
 
+#[cfg(feature = "arrow")]
+pub mod arrow;
 pub mod channel;
 #[path = "loop.rs"]
 pub mod event_loop;
 pub mod frame;
 pub mod handle;
+pub mod region;
 pub mod socket;
 pub mod transport;
 pub mod wire;
 
+#[cfg(feature = "arrow")]
+pub use arrow::{
+    ArrowIpcError, BatchDesc, BufferRef, ColumnDesc, PackedBatch, UnpackedBatch, pack_record_batch,
+    unpack_record_batch,
+};
 pub use channel::{
     ChannelMode, ChannelState, CloseReason, DEFAULT_CALL_TIMEOUT, MAX_OPEN_CALLS,
     MAX_OUTBOUND_BYTES, MAX_OUTBOUND_HANDLES, ProtocolEvent,
@@ -27,6 +35,11 @@ pub use frame::{
 };
 pub use handle::{
     BufferFd, ChannelFd, FileFd, Handle, HandleError, HandleKind, HandleSet, RegionFd, StagingFd,
+};
+pub use region::{
+    BatchId, BatchWriter, BufferSlice, DEDICATED_THRESHOLD_BYTES, DEFAULT_REGION_BYTES,
+    MAX_POOL_BYTES, MappedRegion, NewRegion, REGION_ALIGN, RegionError, RegionId, RegionMap,
+    RegionPool, RegionSlice, align_up,
 };
 pub use socket::{
     ChannelPair, ReceivedFrame, RecvBorrow, RecvError, RecvOutcome, SendError, Socket,

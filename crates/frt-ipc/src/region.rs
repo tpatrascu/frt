@@ -1,0 +1,1100 @@
+//! Read-only shared-memory regions from a service/store to an app (`specs/frt_ipc.md` section 6).
+//!
+//! - Sender (`RegionPool`) creates `memfd` regions (`MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL`),
+//!   maps them writable, and seals `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL`
+//!   before sending any descriptor to the app.
+//! - Regions are 4 MiB by default (with one prepared reserve region kept ready), bump-allocated on
+//!   64-byte boundaries with zeroed padding, and reused from offset 0 once every `BatchId` in a
+//!   region has been released.
+//! - Batches larger than 1 MiB receive a dedicated page-rounded region returned immediately on
+//!   release.
+//! - Per-app memory is capped at 64 MiB (`RegionError::RegionFull`), so the store never waits on
+//!   an app. `retire_generation()` marks all existing regions non-reusable after rights changes.
+//! - Receiver (`RegionMap`) verifies `fstat` size and all four seals (`D4`) before mapping
+//!   `PROT_READ, MAP_SHARED | MAP_POPULATE` into `Arc<MappedRegion>`.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::io;
+use std::ops::Deref;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::panic::RefUnwindSafe;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+
+use crate::handle::{
+    Handle, HandleError, MAX_REGION_BYTES, REGION_REQUIRED_SEALS, RegionFd, add_seals,
+    create_memfd, get_seals,
+};
+
+/// Default size of a shared-memory region (4 MiB).
+pub const DEFAULT_REGION_BYTES: usize = 4 * 1024 * 1024;
+/// Batches larger than 1 MiB get their own dedicated region so releasing frees all pages at once.
+pub const DEDICATED_THRESHOLD_BYTES: usize = 1024 * 1024;
+/// Maximum total region memory per app per database (64 MiB).
+pub const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
+/// Alignment of every buffer inside a region (64 bytes, per Arrow recommendation).
+pub const REGION_ALIGN: usize = 64;
+
+/// Identifier of one shared-memory region within a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RegionId(pub u32);
+
+/// Monotonic identifier of one published batch within a [`RegionPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BatchId(pub u64);
+
+/// Byte range inside a region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BufferSlice {
+    pub region: RegionId,
+    pub offset: u32,
+    pub length: u32,
+}
+
+/// Announcement produced the first time a newly allocated region is handed to an app.
+#[derive(Debug)]
+pub struct NewRegion {
+    pub id: RegionId,
+    pub fd: RegionFd,
+    pub size: u64,
+}
+
+/// Error from allocating, mapping, or slicing a shared-memory region.
+#[derive(Debug)]
+pub enum RegionError {
+    /// Adding this batch would exceed the per-app 64 MiB pool limit (store should emit `Reset`).
+    RegionFull,
+    /// Single batch exceeds the maximum pool/region size.
+    TooLarge,
+    /// Received `RegionFd` failed seal or size validation.
+    InvalidHandle(HandleError),
+    /// Declared size did not match `fstat` size.
+    SizeMismatch { expected: u64, actual: u64 },
+    /// Referenced region ID has not been announced/mapped.
+    UnknownRegion(RegionId),
+    /// Buffer offset is not a multiple of [`REGION_ALIGN`] (64 bytes).
+    UnalignedOffset(u32),
+    /// Buffer range overflows or exceeds the mapped region length.
+    OutOfBounds {
+        offset: u32,
+        length: u32,
+        region_len: usize,
+    },
+    /// Underlying OS error (`memfd_create`, `ftruncate`, `mmap`, `fcntl`).
+    Io(io::Error),
+}
+
+impl fmt::Display for RegionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RegionFull => write!(f, "shared-memory region pool full (64 MiB limit reached)"),
+            Self::TooLarge => write!(f, "batch exceeds maximum region size"),
+            Self::InvalidHandle(e) => write!(f, "invalid region handle: {e}"),
+            Self::SizeMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "region size mismatch: expected {expected}, actual {actual}"
+                )
+            }
+            Self::UnknownRegion(id) => write!(f, "unknown region {}", id.0),
+            Self::UnalignedOffset(off) => write!(f, "unaligned region offset {off}"),
+            Self::OutOfBounds {
+                offset,
+                length,
+                region_len,
+            } => write!(
+                f,
+                "region slice [{offset}..+{length}] out of bounds for len {region_len}"
+            ),
+            Self::Io(e) => write!(f, "region I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RegionError {}
+
+impl From<io::Error> for RegionError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<HandleError> for RegionError {
+    fn from(e: HandleError) -> Self {
+        Self::InvalidHandle(e)
+    }
+}
+
+/// Round `n` up to a multiple of `align` (which must be a non-zero power of two).
+pub const fn align_up(n: usize, align: usize) -> usize {
+    let mask = align - 1;
+    (n + mask) & !mask
+}
+
+fn page_size() -> usize {
+    let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if sz > 0 { sz as usize } else { 4096 }
+}
+
+// ---------------------------------------------------------------------------
+// Sender / store side: RegionPool
+// ---------------------------------------------------------------------------
+
+struct PoolRegion {
+    id: RegionId,
+    fd: OwnedFd,
+    ptr: NonNull<u8>,
+    size: usize,
+    cursor: usize,
+    live_batches: HashSet<BatchId>,
+    dedicated: bool,
+    retired: bool,
+    announced: bool,
+}
+
+// SAFETY: `PoolRegion` owns its unique `mmap` mapping and `OwnedFd`; only `&mut RegionPool`
+// mutates unwritten regions behind `cursor`.
+unsafe impl Send for PoolRegion {}
+
+impl PoolRegion {
+    fn create(
+        id: RegionId,
+        size: usize,
+        dedicated: bool,
+        prefault: bool,
+    ) -> Result<Self, RegionError> {
+        if size == 0 || (size as u64) > MAX_REGION_BYTES {
+            return Err(RegionError::TooLarge);
+        }
+        let fd = create_memfd(c"frt-region", size as u64)?;
+        let raw_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if raw_ptr == libc::MAP_FAILED {
+            return Err(RegionError::Io(io::Error::last_os_error()));
+        }
+        let ptr = NonNull::new(raw_ptr.cast::<u8>()).expect("mmap returned non-null");
+
+        // Seal BEFORE handing out any FD: size is fixed and no future writable mapping or
+        // write(2)/pwrite(2)/fallocate(2) can succeed, while our existing mapping stays writable.
+        if let Err(err) = add_seals(fd.as_fd(), REGION_REQUIRED_SEALS) {
+            unsafe {
+                libc::munmap(ptr.as_ptr().cast(), size);
+            }
+            return Err(RegionError::Io(err));
+        }
+
+        if prefault {
+            let page = page_size();
+            let mut off = 0;
+            while off < size {
+                unsafe {
+                    ptr::write_volatile(ptr.as_ptr().add(off), 0);
+                }
+                off += page;
+            }
+        }
+
+        Ok(Self {
+            id,
+            fd,
+            ptr,
+            size,
+            cursor: 0,
+            live_batches: HashSet::new(),
+            dedicated,
+            retired: false,
+            announced: false,
+        })
+    }
+
+    fn is_reusable(&self) -> bool {
+        !self.dedicated && !self.retired && self.live_batches.is_empty()
+    }
+
+    fn available_from_cursor(&self) -> usize {
+        self.size
+            .saturating_sub(align_up(self.cursor, REGION_ALIGN))
+    }
+
+    fn clone_region_fd(&self) -> Result<RegionFd, RegionError> {
+        let dup = self.fd.try_clone()?;
+        Ok(RegionFd::from_received(dup)?)
+    }
+
+    /// Expose raw mapped bytes (primarily for verification tests scanning for leaked bytes).
+    fn raw_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for PoolRegion {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.size);
+        }
+    }
+}
+
+/// Per-app shared-memory region pool owned by a store or service.
+pub struct RegionPool {
+    next_region_id: u32,
+    next_batch_id: u64,
+    default_region_bytes: usize,
+    dedicated_threshold_bytes: usize,
+    max_total_bytes: usize,
+    total_bytes: usize,
+    active_region: Option<RegionId>,
+    regions: HashMap<RegionId, PoolRegion>,
+    batch_to_region: HashMap<BatchId, RegionId>,
+}
+
+impl Default for RegionPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegionPool {
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_REGION_BYTES,
+            DEDICATED_THRESHOLD_BYTES,
+            MAX_POOL_BYTES,
+        )
+    }
+
+    pub fn with_limits(
+        default_region_bytes: usize,
+        dedicated_threshold_bytes: usize,
+        max_total_bytes: usize,
+    ) -> Self {
+        let page = page_size();
+        let default_region_bytes = align_up(default_region_bytes.max(page), page);
+        Self {
+            next_region_id: 1,
+            next_batch_id: 1,
+            default_region_bytes,
+            dedicated_threshold_bytes,
+            max_total_bytes,
+            total_bytes: 0,
+            active_region: None,
+            regions: HashMap::new(),
+            batch_to_region: HashMap::new(),
+        }
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
+    }
+
+    pub fn region_count(&self) -> usize {
+        self.regions.len()
+    }
+
+    pub fn live_batch_count(&self) -> usize {
+        self.batch_to_region.len()
+    }
+
+    /// Inspect raw bytes of an active region (useful in tests scanning for leaked hidden data).
+    pub fn region_raw_bytes(&self, id: RegionId) -> Option<&[u8]> {
+        self.regions.get(&id).map(PoolRegion::raw_bytes)
+    }
+
+    /// Prepare one reserve region in advance if capacity permits and no idle region is already ready.
+    pub fn ensure_reserve(&mut self) -> Result<(), RegionError> {
+        let has_idle = self
+            .regions
+            .values()
+            .any(|r| r.is_reusable() && Some(r.id) != self.active_region);
+        if has_idle {
+            return Ok(());
+        }
+        if self.total_bytes + self.default_region_bytes > self.max_total_bytes {
+            return Ok(());
+        }
+        let id = self.alloc_region_id();
+        let region = PoolRegion::create(id, self.default_region_bytes, false, true)?;
+        self.total_bytes += region.size;
+        self.regions.insert(id, region);
+        Ok(())
+    }
+
+    /// Begin writing a batch requiring up to `total_aligned_bytes` of 64-byte-aligned space.
+    ///
+    /// Dropping the returned [`BatchWriter`] without calling [`BatchWriter::finish`] cleanly
+    /// leaves the region untouched.
+    pub fn begin_batch(
+        &mut self,
+        total_aligned_bytes: usize,
+    ) -> Result<BatchWriter<'_>, RegionError> {
+        let needed = align_up(total_aligned_bytes, REGION_ALIGN);
+        if needed > self.max_total_bytes || (needed as u64) > MAX_REGION_BYTES {
+            return Err(RegionError::TooLarge);
+        }
+
+        let region_id =
+            if needed > self.dedicated_threshold_bytes || needed > self.default_region_bytes {
+                let page = page_size();
+                let size = align_up(needed.max(page), page);
+                self.reclaim_idle_to_fit(size);
+                if self.total_bytes + size > self.max_total_bytes {
+                    return Err(RegionError::RegionFull);
+                }
+                let id = self.alloc_region_id();
+                let region = PoolRegion::create(id, size, true, false)?;
+                self.total_bytes += region.size;
+                self.regions.insert(id, region);
+                id
+            } else {
+                self.pick_or_create_standard_region(needed)?
+            };
+
+        // Try to maintain one prepared reserve region for standard pools.
+        if needed <= self.dedicated_threshold_bytes {
+            let _ = self.ensure_reserve();
+        }
+
+        let start = {
+            let r = self.regions.get(&region_id).unwrap();
+            align_up(r.cursor, REGION_ALIGN)
+        };
+        Ok(BatchWriter {
+            pool: self,
+            region_id,
+            start,
+            pos: start,
+            limit: start + needed,
+            committed: false,
+        })
+    }
+
+    /// Release completed batches reported by the app.
+    ///
+    /// Returns the IDs of any dedicated or retired regions that became empty and were unmapped.
+    /// Standard non-retired regions become immediately reusable from offset 0 with zero new FDs.
+    pub fn release(&mut self, released: &[BatchId]) -> Vec<RegionId> {
+        let mut dropped = Vec::new();
+        for &batch_id in released {
+            let Some(region_id) = self.batch_to_region.remove(&batch_id) else {
+                continue;
+            };
+            let should_drop = if let Some(region) = self.regions.get_mut(&region_id) {
+                region.live_batches.remove(&batch_id);
+                if region.live_batches.is_empty() {
+                    if region.dedicated || region.retired {
+                        true
+                    } else {
+                        // All batches in this standard region are gone -> reset for reuse!
+                        region.cursor = 0;
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_drop && let Some(removed) = self.regions.remove(&region_id) {
+                self.total_bytes -= removed.size;
+                if self.active_region == Some(region_id) {
+                    self.active_region = None;
+                }
+                dropped.push(region_id);
+            }
+        }
+        dropped
+    }
+
+    /// Mark all existing regions non-reusable (e.g. after a change of app rights).
+    ///
+    /// Empty regions are unmapped immediately; regions still holding live batches are unmapped as
+    /// soon as their batches are released and are never written to again.
+    pub fn retire_generation(&mut self) -> Vec<RegionId> {
+        self.active_region = None;
+        let mut dropped = Vec::new();
+        let ids: Vec<RegionId> = self.regions.keys().copied().collect();
+        for id in ids {
+            let drop_now = if let Some(r) = self.regions.get_mut(&id) {
+                r.retired = true;
+                r.live_batches.is_empty()
+            } else {
+                false
+            };
+            if drop_now && let Some(removed) = self.regions.remove(&id) {
+                self.total_bytes -= removed.size;
+                dropped.push(id);
+            }
+        }
+        dropped
+    }
+
+    fn alloc_region_id(&mut self) -> RegionId {
+        let id = RegionId(self.next_region_id);
+        self.next_region_id = self.next_region_id.checked_add(1).expect("region ID wrap");
+        id
+    }
+
+    fn alloc_batch_id(&mut self) -> BatchId {
+        let id = BatchId(self.next_batch_id);
+        self.next_batch_id = self.next_batch_id.checked_add(1).expect("batch ID wrap");
+        id
+    }
+
+    fn reclaim_idle_to_fit(&mut self, needed_bytes: usize) {
+        if self.total_bytes + needed_bytes <= self.max_total_bytes {
+            return;
+        }
+        // Drop unannounced reserve regions first, then idle reusable regions.
+        let mut candidates: Vec<(bool, RegionId)> = self
+            .regions
+            .values()
+            .filter(|r| r.live_batches.is_empty())
+            .map(|r| (r.announced, r.id))
+            .collect();
+        candidates.sort_by_key(|&(announced, id)| (announced, id));
+        for (_, id) in candidates {
+            if self.total_bytes + needed_bytes <= self.max_total_bytes {
+                break;
+            }
+            if let Some(removed) = self.regions.remove(&id) {
+                self.total_bytes -= removed.size;
+                if self.active_region == Some(id) {
+                    self.active_region = None;
+                }
+            }
+        }
+    }
+
+    fn pick_or_create_standard_region(&mut self, needed: usize) -> Result<RegionId, RegionError> {
+        // 1. Continue bump-allocating in the current active region if it fits.
+        if let Some(active_id) = self.active_region
+            && let Some(r) = self.regions.get(&active_id)
+            && !r.retired
+            && !r.dedicated
+            && r.available_from_cursor() >= needed
+        {
+            return Ok(active_id);
+        }
+
+        // 2. Reuse an already-announced empty region first (zero new FDs!).
+        if let Some(reused_id) = self
+            .regions
+            .values()
+            .filter(|r| r.is_reusable() && r.announced && r.size >= needed)
+            .map(|r| r.id)
+            .min()
+        {
+            self.regions.get_mut(&reused_id).unwrap().cursor = 0;
+            self.active_region = Some(reused_id);
+            return Ok(reused_id);
+        }
+
+        // 3. Promote a prepared unannounced reserve region if one exists.
+        if let Some(reserve_id) = self
+            .regions
+            .values()
+            .filter(|r| r.is_reusable() && !r.announced && r.size >= needed)
+            .map(|r| r.id)
+            .min()
+        {
+            self.regions.get_mut(&reserve_id).unwrap().cursor = 0;
+            self.active_region = Some(reserve_id);
+            return Ok(reserve_id);
+        }
+
+        // 4. Allocate a fresh 4 MiB region if within the 64 MiB cap.
+        if self.total_bytes + self.default_region_bytes > self.max_total_bytes {
+            return Err(RegionError::RegionFull);
+        }
+        let id = self.alloc_region_id();
+        let region = PoolRegion::create(id, self.default_region_bytes, false, false)?;
+        self.total_bytes += region.size;
+        self.regions.insert(id, region);
+        self.active_region = Some(id);
+        Ok(id)
+    }
+}
+
+/// Scoped writer for placing one or more 64-byte-aligned buffers of a single batch into a region.
+pub struct BatchWriter<'a> {
+    pool: &'a mut RegionPool,
+    region_id: RegionId,
+    start: usize,
+    pos: usize,
+    limit: usize,
+    committed: bool,
+}
+
+impl<'a> BatchWriter<'a> {
+    pub fn region_id(&self) -> RegionId {
+        self.region_id
+    }
+
+    /// Reserve a 64-byte-aligned slice of `len` bytes inside the batch, zeroing any alignment
+    /// padding, and return its descriptor plus writable slice.
+    pub fn alloc_aligned(&mut self, len: usize) -> (BufferSlice, &mut [u8]) {
+        let aligned = align_up(self.pos, REGION_ALIGN);
+        let end = aligned
+            .checked_add(len)
+            .expect("batch writer offset overflow");
+        assert!(
+            end <= self.limit,
+            "BatchWriter capacity exceeded: need {end}, limit {}",
+            self.limit
+        );
+        let region = self.pool.regions.get_mut(&self.region_id).unwrap();
+        // Zero any inter-buffer padding between `self.pos` and `aligned`.
+        if aligned > self.pos {
+            unsafe {
+                ptr::write_bytes(region.ptr.as_ptr().add(self.pos), 0, aligned - self.pos);
+            }
+        }
+        self.pos = end;
+        let slice = BufferSlice {
+            region: self.region_id,
+            offset: aligned as u32,
+            length: len as u32,
+        };
+        let buf = unsafe { std::slice::from_raw_parts_mut(region.ptr.as_ptr().add(aligned), len) };
+        (slice, buf)
+    }
+
+    /// Copy `data` into a 64-byte-aligned slot, zeroing any inter-buffer padding.
+    pub fn write_aligned(&mut self, data: &[u8]) -> BufferSlice {
+        let (slice, dst) = self.alloc_aligned(data.len());
+        dst.copy_from_slice(data);
+        slice
+    }
+
+    /// Commit the batch, advancing the region cursor and returning its `BatchId` plus an optional
+    /// [`NewRegion`] announcement if the app has not yet received this region's descriptor.
+    pub fn finish(mut self) -> Result<(BatchId, Option<NewRegion>), RegionError> {
+        let batch_id = self.pool.alloc_batch_id();
+        let region = self.pool.regions.get_mut(&self.region_id).unwrap();
+
+        // Zero trailing padding up to the next 64-byte boundary.
+        let end_aligned = align_up(self.pos, REGION_ALIGN).min(region.size);
+        if end_aligned > self.pos {
+            unsafe {
+                ptr::write_bytes(region.ptr.as_ptr().add(self.pos), 0, end_aligned - self.pos);
+            }
+        }
+        // Also zero any unused gap between previous cursor and `self.start`.
+        if self.start > region.cursor {
+            unsafe {
+                ptr::write_bytes(
+                    region.ptr.as_ptr().add(region.cursor),
+                    0,
+                    self.start - region.cursor,
+                );
+            }
+        }
+
+        let announcement = if !region.announced {
+            let fd = region.clone_region_fd()?;
+            let size = region.size as u64;
+            region.announced = true;
+            Some(NewRegion {
+                id: self.region_id,
+                fd,
+                size,
+            })
+        } else {
+            None
+        };
+
+        region.cursor = end_aligned;
+        region.live_batches.insert(batch_id);
+        self.pool.batch_to_region.insert(batch_id, self.region_id);
+        self.committed = true;
+        Ok((batch_id, announcement))
+    }
+}
+
+impl Drop for BatchWriter<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            // If we created a fresh dedicated region for this uncommitted batch, drop it cleanly.
+            let drop_dedicated = self
+                .pool
+                .regions
+                .get(&self.region_id)
+                .is_some_and(|r| r.dedicated && r.live_batches.is_empty());
+            if drop_dedicated && let Some(removed) = self.pool.regions.remove(&self.region_id) {
+                self.pool.total_bytes -= removed.size;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receiver / app side: MappedRegion & RegionMap
+// ---------------------------------------------------------------------------
+
+/// Read-only `mmap` of a sealed shared-memory region held via `Arc<MappedRegion>`.
+pub struct MappedRegion {
+    id: RegionId,
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: The kernel enforces read-only immutability for the app via `F_SEAL_FUTURE_WRITE`, and
+// published batches are never modified by the store while live.
+unsafe impl Send for MappedRegion {}
+unsafe impl Sync for MappedRegion {}
+impl RefUnwindSafe for MappedRegion {}
+
+impl fmt::Debug for MappedRegion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MappedRegion")
+            .field("id", &self.id)
+            .field("ptr", &self.ptr)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl MappedRegion {
+    /// Validate seals and size, then map `PROT_READ` into this process.
+    ///
+    /// Uses only `fcntl(F_GET_SEALS)` and `mmap`, both inside the 54-call app sandbox allowlist.
+    pub fn map(
+        id: RegionId,
+        fd: RegionFd,
+        expected_size: u64,
+        populate: bool,
+    ) -> Result<Self, RegionError> {
+        if fd.size() != expected_size {
+            return Err(RegionError::SizeMismatch {
+                expected: expected_size,
+                actual: fd.size(),
+            });
+        }
+        // Re-verify all four seals defensively (D4).
+        let seals = get_seals(fd.as_fd())?;
+        if (seals & REGION_REQUIRED_SEALS) != REGION_REQUIRED_SEALS {
+            return Err(RegionError::InvalidHandle(HandleError::MissingSeals {
+                required: REGION_REQUIRED_SEALS,
+                actual: seals,
+            }));
+        }
+        let len = usize::try_from(expected_size).map_err(|_| RegionError::TooLarge)?;
+        let flags = if populate {
+            libc::MAP_SHARED | libc::MAP_POPULATE
+        } else {
+            libc::MAP_SHARED
+        };
+        let raw_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                flags,
+                fd.as_fd().as_raw_fd(),
+                0,
+            )
+        };
+        if raw_ptr == libc::MAP_FAILED {
+            return Err(RegionError::Io(io::Error::last_os_error()));
+        }
+        let ptr = NonNull::new(raw_ptr.cast::<u8>()).expect("mmap returned non-null");
+        // `fd` drops here and closes; the kernel VMA keeps the mapping alive until `munmap`.
+        Ok(Self { id, ptr, len })
+    }
+
+    pub fn id(&self) -> RegionId {
+        self.id
+    }
+
+    pub fn base_ptr(&self) -> NonNull<u8> {
+        self.ptr
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    /// Check whether a raw byte slice `[ptr..ptr+len)` resides directly inside this mapping.
+    pub fn contains_ptr(&self, ptr: *const u8, len: usize) -> bool {
+        let base = self.ptr.as_ptr() as usize;
+        let end = base + self.len;
+        let p = ptr as usize;
+        match p.checked_add(len) {
+            Some(p_end) => p >= base && p_end <= end,
+            None => false,
+        }
+    }
+}
+
+impl Drop for MappedRegion {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+        }
+    }
+}
+
+/// Borrowed slice backed by an `Arc<MappedRegion>` so the mapping stays alive until dropped.
+#[derive(Clone, Debug)]
+pub struct RegionSlice {
+    region: Arc<MappedRegion>,
+    offset: usize,
+    length: usize,
+}
+
+impl RegionSlice {
+    pub fn region(&self) -> &Arc<MappedRegion> {
+        &self.region
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.region.as_slice()[self.offset..self.offset + self.length]
+    }
+}
+
+impl Deref for RegionSlice {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_bytes()
+    }
+}
+
+/// App-side registry of mapped read-only regions and released `BatchId`s waiting to be reported.
+#[derive(Default)]
+pub struct RegionMap {
+    regions: HashMap<RegionId, Arc<MappedRegion>>,
+    released: Vec<BatchId>,
+}
+
+impl RegionMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate and map a newly announced region using `MAP_POPULATE`.
+    pub fn insert(
+        &mut self,
+        id: RegionId,
+        fd: RegionFd,
+        expected_size: u64,
+    ) -> Result<Arc<MappedRegion>, RegionError> {
+        self.insert_with_populate(id, fd, expected_size, true)
+    }
+
+    /// Validate and map a region with explicit control over `MAP_POPULATE`.
+    pub fn insert_with_populate(
+        &mut self,
+        id: RegionId,
+        fd: RegionFd,
+        expected_size: u64,
+        populate: bool,
+    ) -> Result<Arc<MappedRegion>, RegionError> {
+        let mapped = Arc::new(MappedRegion::map(id, fd, expected_size, populate)?);
+        self.regions.insert(id, Arc::clone(&mapped));
+        Ok(mapped)
+    }
+
+    pub fn get(&self, id: RegionId) -> Option<&Arc<MappedRegion>> {
+        self.regions.get(&id)
+    }
+
+    pub fn remove(&mut self, id: RegionId) -> Option<Arc<MappedRegion>> {
+        self.regions.remove(&id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.regions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    /// Validate alignment and bounds, returning a zero-copy [`RegionSlice`].
+    pub fn slice(
+        &self,
+        region: RegionId,
+        offset: u32,
+        length: u32,
+    ) -> Result<RegionSlice, RegionError> {
+        let mapped = self
+            .regions
+            .get(&region)
+            .ok_or(RegionError::UnknownRegion(region))?;
+        if !(offset as usize).is_multiple_of(REGION_ALIGN) {
+            return Err(RegionError::UnalignedOffset(offset));
+        }
+        let off = offset as usize;
+        let len = length as usize;
+        let end = off.checked_add(len).ok_or(RegionError::OutOfBounds {
+            offset,
+            length,
+            region_len: mapped.len(),
+        })?;
+        if end > mapped.len() {
+            return Err(RegionError::OutOfBounds {
+                offset,
+                length,
+                region_len: mapped.len(),
+            });
+        }
+        Ok(RegionSlice {
+            region: Arc::clone(mapped),
+            offset: off,
+            length: len,
+        })
+    }
+
+    /// Record a `BatchId` as no longer needed so it can be sent back on the next `Take`.
+    pub fn record_release(&mut self, batch: BatchId) {
+        self.released.push(batch);
+    }
+
+    /// Drain all recorded released `BatchId`s.
+    pub fn take_released(&mut self) -> Vec<BatchId> {
+        std::mem::take(&mut self.released)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FrameHeader;
+    use crate::socket::{ChannelPair, RecvOutcome};
+
+    #[test]
+    fn region_reuses_without_new_fds_and_never_reuses_while_batch_live() {
+        // Use 64 KiB regions with 128 KiB cap for fast deterministic testing.
+        let mut pool = RegionPool::with_limits(64 * 1024, 32 * 1024, 128 * 1024);
+        let mut map = RegionMap::new();
+
+        // Write batch 1 (24 KiB) -> creates & announces region 1.
+        let (b1, ann1, s1) = {
+            let mut w = pool.begin_batch(24 * 1024).unwrap();
+            let s = w.write_aligned(&vec![0x11; 24 * 1024]);
+            let (b, ann) = w.finish().unwrap();
+            (b, ann, s)
+        };
+        let ann1 = ann1.expect("first batch announces region");
+        let reg1 = ann1.id;
+        map.insert(ann1.id, ann1.fd, ann1.size).unwrap();
+        assert_eq!(s1.offset, 0);
+
+        // Write batch 2 (24 KiB) -> fits in same region 1, zero new FDs!
+        let (b2, ann2, s2) = {
+            let mut w = pool.begin_batch(24 * 1024).unwrap();
+            let s = w.write_aligned(&vec![0x22; 24 * 1024]);
+            let (b, ann) = w.finish().unwrap();
+            (b, ann, s)
+        };
+        assert!(ann2.is_none());
+        assert_eq!(s2.region, reg1);
+        assert_eq!(s2.offset, 24 * 1024);
+
+        // Release b1 ONLY; b2 is STILL live so region 1 MUST NOT be reused from offset 0!
+        assert!(pool.release(&[b1]).is_empty());
+        let (b3, ann3, _s3) = {
+            let mut w = pool.begin_batch(24 * 1024).unwrap();
+            let s = w.write_aligned(&vec![0x33; 24 * 1024]);
+            let (b, ann) = w.finish().unwrap();
+            (b, ann, s)
+        };
+        // Doesn't fit after 48 KiB in 64 KiB region 1, so moves to reserve region 2!
+        let ann3 = ann3.expect("second region announced");
+        assert_ne!(ann3.id, reg1);
+        map.insert(ann3.id, ann3.fd, ann3.size).unwrap();
+        // Verify b2's bytes in region 1 are STILL intact!
+        assert!(
+            map.slice(s2.region, s2.offset, s2.length)
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0x22)
+        );
+
+        // Now release b2 -> region 1 is completely empty and becomes reusable!
+        assert!(pool.release(&[b2]).is_empty());
+        // Write batch 4 (30 KiB): doesn't fit in region 2? 24 + 30 = 54 <= 64 -> fits in region 2.
+        // Release b3 as well, then allocate 40 KiB -> reuses an already-announced region with NO new FD!
+        let (b4, ann4, _) = {
+            let mut w = pool.begin_batch(30 * 1024).unwrap();
+            let s = w.write_aligned(&vec![0x44; 30 * 1024]);
+            let (b, ann) = w.finish().unwrap();
+            (b, ann, s)
+        };
+        assert!(ann4.is_none());
+
+        // Now region 2 has 54 KiB used; next 24 KiB MUST reuse region 1 from offset 0 with NO new FD!
+        let (b5, ann5, s5) = {
+            let mut w = pool.begin_batch(24 * 1024).unwrap();
+            let s = w.write_aligned(&vec![0x55; 24 * 1024]);
+            let (b, ann) = w.finish().unwrap();
+            (b, ann, s)
+        };
+        assert!(ann5.is_none(), "reusing region 1 must not create a new FD");
+        assert_eq!(s5.region, reg1);
+        assert_eq!(s5.offset, 0);
+        assert!(
+            map.slice(s5.region, s5.offset, s5.length)
+                .unwrap()
+                .iter()
+                .all(|&b| b == 0x55)
+        );
+        let _ = (b3, b4, b5);
+    }
+
+    #[test]
+    fn pool_cap_returns_region_full_and_retire_never_reuses_old_regions() {
+        // 64 MiB cap with 4 MiB default regions.
+        let mut pool = RegionPool::new();
+        let mut regions_seen = HashSet::new();
+        let mut batches = Vec::new();
+
+        // Fill up to 64 MiB by writing 2 MiB dedicated batches (32 * 2 MiB = 64 MiB).
+        for _ in 0..32 {
+            let mut w = pool.begin_batch(2 * 1024 * 1024).unwrap();
+            let s = w.write_aligned(&[0xaa; 128]);
+            let (b, ann) = w.finish().unwrap();
+            assert!(ann.is_some());
+            regions_seen.insert(s.region);
+            batches.push(b);
+        }
+        assert_eq!(pool.total_bytes(), 64 * 1024 * 1024);
+
+        // Next batch MUST fail with RegionFull instead of blocking or growing past 64 MiB.
+        assert!(matches!(
+            pool.begin_batch(64 * 1024),
+            Err(RegionError::RegionFull)
+        ));
+
+        // Releasing all dedicated regions frees all 64 MiB immediately.
+        let dropped = pool.release(&batches);
+        assert_eq!(dropped.len(), 32);
+        assert_eq!(pool.total_bytes(), 0);
+
+        // Standard region allocation, then retire_generation() must NEVER reuse old regions.
+        let mut w = pool.begin_batch(4096).unwrap();
+        let s_old = w.write_aligned(&[1u8; 64]);
+        let (b_old, _) = w.finish().unwrap();
+        pool.release(&[b_old]);
+        let dropped_retired = pool.retire_generation();
+        assert!(dropped_retired.contains(&s_old.region));
+
+        let mut w2 = pool.begin_batch(4096).unwrap();
+        let s_new = w2.write_aligned(&[2u8; 64]);
+        let (_, ann_new) = w2.finish().unwrap();
+        assert_ne!(s_new.region, s_old.region);
+        assert!(ann_new.is_some());
+    }
+
+    #[test]
+    fn hostile_app_cannot_write_resize_punch_or_mprotect_received_region() {
+        let mut pool = RegionPool::with_limits(64 * 1024, 32 * 1024, 256 * 1024);
+        let mut w = pool.begin_batch(1024).unwrap();
+        let s = w.write_aligned(b"trusted store bytes");
+        let (_bid, ann) = w.finish().unwrap();
+        let ann = ann.unwrap();
+
+        // Send the region FD over a real service-to-app SOCK_SEQPACKET socket.
+        let (srv, app) = ChannelPair::service_to_app().unwrap();
+        srv.send_frame(
+            FrameHeader::event(0, 1),
+            &[0],
+            &[ann.fd.as_fd().as_raw_fd()],
+        )
+        .unwrap();
+        drop(ann.fd);
+
+        let RecvOutcome::Frame(frame) = app.recv_frame().unwrap() else {
+            panic!("expected frame");
+        };
+        let mut hs = frame.handles;
+        let received = RegionFd::from_received(hs.take(0).unwrap()).unwrap();
+        let fd = received.as_fd().as_raw_fd();
+
+        // 1. pwrite must fail with EPERM.
+        let rc = unsafe { libc::pwrite(fd, b"evil".as_ptr().cast(), 4, 0) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        // 2. ftruncate must fail with EPERM.
+        let rc = unsafe { libc::ftruncate(fd, 4096) };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        // 3. fallocate(PUNCH_HOLE) must fail with EPERM.
+        let rc = unsafe {
+            libc::fallocate(
+                fd,
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                0,
+                4096,
+            )
+        };
+        assert_eq!(rc, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+
+        // 4. mmap(PROT_WRITE, MAP_SHARED) must fail with EPERM / EACCES.
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                ann.size as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(ptr, libc::MAP_FAILED);
+
+        // 5. Map PROT_READ succeeds, then mprotect(PROT_WRITE) must fail.
+        let mapped = MappedRegion::map(ann.id, received, ann.size, true).unwrap();
+        let rc = unsafe {
+            libc::mprotect(
+                mapped.base_ptr().as_ptr().cast(),
+                mapped.len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        assert_eq!(rc, -1);
+
+        // 6. Store's prior writable mapping STILL works and app sees new batches!
+        let mut w2 = pool.begin_batch(1024).unwrap();
+        let s2 = w2.write_aligned(b"second store batch");
+        let (_b2, ann2) = w2.finish().unwrap();
+        assert!(ann2.is_none());
+        assert_eq!(
+            &mapped.as_slice()[s.offset as usize..s.offset as usize + s.length as usize],
+            b"trusted store bytes"
+        );
+        assert_eq!(
+            &mapped.as_slice()[s2.offset as usize..s2.offset as usize + s2.length as usize],
+            b"second store batch"
+        );
+    }
+}
