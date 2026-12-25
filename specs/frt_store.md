@@ -1,6 +1,6 @@
 # FRT: store, V1
 
-**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built and measured, but **not finished:** [seven problems](../plans/store_s1_results.md#what-has-to-change-before-s2) come before S2. With it, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
@@ -13,7 +13,7 @@ The store is the only process that opens a database. It turns fdb, which is a li
 - **fdb decides what an app may read and change.** The store says which app is asking, and never decides that itself ([section 3](#3-sessions-and-rights)).
 - **Live queries** share views. Parameters are taken out of a query, so that a thousand lists need one view and not a thousand ([section 4](#4-registered-queries)).
 - **Changes wait in the store,** merged by key, until the app takes them ([section 5](#5-live-groups)).
-- **All writes go through one thread,** in one transaction each, together with the record for other devices ([section 6](#6-writing)). In my test this took 1.3 ms with a disk sync.
+- **All writes go through one thread,** in one transaction each, together with the record for other devices ([section 6](#6-writing)). With a disk sync, this takes 2.5 ms until the app sees the change.
 - **Large content** such as 3D models of many GB lies next to the database, cut into parts that are read without a copy ([section 9](#9-large-objects)).
 
 ## 2. Structure
@@ -53,13 +53,13 @@ Tables whose names begin with `frt_` belong to the store. Apps have no rights to
 
 ## 3. Sessions and rights
 
-An app gets one session per database. The store sets the app as its user, and the app cannot change that.
+An app gets one session per database. The store sets the app as its user, and the app cannot change that. In fact there are several: one for each query that runs, and one for the thread that writes.
 
 **From grant to rights.** The broker sends the approved grant. The store changes all rights of the app in one step (`change_rights`), so there is never a moment with half of them. It then creates missing indexes. Every app with live queries also gets the right `CREATE VIEW` ([4.2](#42-one-view-for-many-parameters)).
 
 **A change of rights affects all apps.** Prepared statements then fail with `RightsChanged` and Z-set targets with `IngestTargetInvalid`, also those of apps whose rights stayed the same. The store prepares them again and repeats the call, so the app notices nothing.
 
-**fdb accepts more than an app may send.** Within its rights, an app could also run `COMMIT`, `SHOW TABLES`, `CREATE VIEW` or a write that nobody records. The store therefore tells fdb which kinds it allows, with [`set_allowed`](../../fdb/docs/RUST_API.md#allow-only-some-statements): `Query` for a query, and `Write` for a step of a change. `Write` also includes `MERGE` and `TRUNCATE`. The store refuses these two itself, since it reads the SQL of a step anyway ([6.2](#62-sql-statements)). It allows `Schema` only while it creates a view for a live query itself.
+**fdb accepts more than an app may send.** Within its rights, an app could also run `COMMIT`, `SHOW TABLES`, `CREATE VIEW` or a write that nobody records. The store therefore tells fdb which kinds it allows, with [`set_allowed`](../../fdb/docs/RUST_API.md#allow-only-some-statements). **For SQL of an app this is only `Query`,** because the store never runs a statement that writes, but turns it into a query ([6.2](#62-sql-statements)). It allows `Schema` only while it creates a view for a live query itself.
 
 **Errors.** What fdb returns to a session with an app names nothing hidden, and is sometimes only `Withheld`. The original (`last_original_error`) goes to the log of the store and never to the app.
 
@@ -68,13 +68,13 @@ An app gets one session per database. The store sets the app as its user, and th
 | Question | Checked by | Against |
 | --- | --- | --- |
 | May this **app** do that? | fdb | Rights from the grant on this device |
-| May this **person** do that? | Store | Role in `members`, for each space that is touched |
+| May this **person** do that? | Store | Role in `frt_members`, for the space of the batch |
 
 **When the right to read a table changes,** also to a larger one, fdb drops the materialized views that the app has created on it. Their readers fail with `RightsChanged`, and nothing more is delivered once the change has returned. The store starts new regions and creates what is still allowed again. If the app has lost something, it is told `Revoked`.
 
 **The same holds for shared views,** if each app follows them with a [reader of its own](../../fdb/docs/RUST_API.md#follow-a-view-with-the-rights-of-a-user). fdb then ends the reader of an app that loses its rights, and those of the others go on. The store no longer has to end live queries before it changes rights. The view itself is still dropped together with the user that created it ([4.2](#42-one-view-for-many-parameters)).
 
-The store itself works without a user, so it may do everything. Such code exists in only four places: the role check, the outbox, applying changes from other devices, and housekeeping. Live queries are no longer among them, because their changes come from readers with the rights of the app. They belong in one module, so that they can be reviewed together.
+The store itself works without a user, so it may do everything. Such code exists in only four places: the role check, the outbox, applying changes from other devices, and housekeeping. Live queries are no longer among them, because their changes come from readers with the rights of the app. They are in one file, `own.rs`, so that they can be reviewed together. A test searches the other files for such code.
 
 ## 4. Registered queries
 
@@ -115,16 +115,16 @@ SELECT space, list, id, title FROM tasks WHERE NOT done
 
 ### 4.3 Tables with ten million rows
 
-The largest tables can have ten million rows or more, for example long series of measurements. The following is estimated from tests with up to a million rows, and must be measured early ([S1](#12-order-of-work)):
+The largest tables can have ten million rows or more, for example long series of measurements. Measured in step S1 ([results](../plans/store_s1_results.md#a-table-with-ten-million-rows)), except for the lines marked as expected:
 
-| Operation | Expected at 10 million rows | Consequence |
+| Operation | With 10 million rows | Consequence |
 | --- | --- | --- |
-| Changing a row, reading by key | Hardly slower | None |
+| Changing a row, reading by key | As fast as with 100,000 rows: 2.6 ms, p99 3.8 ms | None |
 | A list in an app | Only the range around the visible part is loaded ([4.4](frt_app.md#44-long-lists)) | `live_query!` demands `window:` for tables marked `large` in the schema |
-| Creating an index | Minutes. Others can write meanwhile, but the log grows by about 190 bytes per row until the index is complete | Large tables get their indexes at the start. Later ones only after asking the user, and not on the writer thread |
-| First copy on a new device | About three minutes, plus the transfer | In portions, readable before it is complete ([joining](frt_sync.md#9-joining-leaving-long-absence)) |
-| A new schema version of this table | Minutes, and twice the disk space | Tables that do not change are not copied ([7.2](#72-two-versions-on-one-device)) |
-| A view over the whole table | Kept up to date step by step, but slow to create | Created during the installation, with progress |
+| Creating an index | About a minute. Others can write meanwhile, but single writes waited for up to 2.7 s, and some got `Timeout`. The log grows by 250 bytes per row until the index is complete, here to 2.5 GB | Large tables get their indexes at the start. Later ones only after asking the user, and not on the writer thread |
+| First copy on a new device | Expected: about three minutes, plus the transfer | In portions, readable before it is complete ([joining](frt_sync.md#9-joining-leaving-long-absence)) |
+| A new schema version of this table | Four minutes, and twice the disk space | In portions of 5,000 rows. With 50,000, others wait for up to 1.9 s, and it takes just as long. Tables that do not change are not copied ([7.2](#72-two-versions-on-one-device)) |
+| A view over the whole table | Expected: kept up to date step by step, but slow to create | Created during the installation, with progress |
 
 **Measurements that are never changed** can also be stored as parts of a [large object](#9-large-objects), in columns. The table then contains one row per block with time range, smallest and largest value. That suits data that is only read and drawn. Rows are right for values that are searched, linked or changed one by one.
 
@@ -156,46 +156,62 @@ A new live query starts with a snapshot and its changes from exactly the same co
 
 ## 6. Writing
 
-### 6.1 One transaction
+### 6.1 One batch
+
+A batch changes **one space**, because a change has its place in the log of one space. All of this happens on the writer thread:
 
 ```text
-begin
-  1  role of the person in each space                      store
-  2  read the current rows by key, compare with `expect`   as the app
-  3  compute the new rows from `set` and `add`
-  4  apply_zset(-current, +new)                            as the app
-  5  add to the outbox: change, old rows, new rows         store
-commit                                                     one disk sync
+1  the same number as before? return the first answer             store
+2  read the rows by key, as far as the app may see them           as the app
+3  SQL steps: compute the new rows with SELECT                    as the app
+4  role of the person in the space                                store
+5  apply the change to the rows in memory                         rules of the sync
+6  check_zset with the difference, in the columns the app reads   as the app
+7  write difference, outbox, answer and used bytes, commit        store, one disk sync
 ```
 
-fdb applies the rights per call and not per transaction. So the store switches between the app and itself with `set_user` while the transaction is open. In step 5, it reads the complete rows itself, because the app may not see all columns.
+fdb checks the rights in steps 2, 3 and 6, in the session of the app, and writes nothing there. Step 7 is a transaction of the store, because it needs the complete rows, and the app may not see all columns. Both see the same rows, **since no other thread writes any.** Whatever breaks this rule breaks the rights.
 
-| Measured, 20,000 tasks, one view | Median | p99 |
-| --- | --- | --- |
-| All five steps, with disk sync, until the view change is read | 1.3 ms | 2.5 ms |
-| Only an update, the same way | 1.1 ms | 2.0 ms |
-| All five steps, without disk sync | 0.06 ms | 0.18 ms |
+What the app cannot see does not exist for it, also in the reasons for refusing a batch. Only a key or unique value that is taken by a hidden row is reported, and only if the app could make the change otherwise.
 
-The safety steps cost about 0.04 ms. The rest is the disk. These tests ran without rights. According to fdb's own measurements, checking them adds 2 to 10 µs per written row.
+Until the app has the change in its live view, with a disk sync ([results](../plans/store_s1_results.md#g--measure-and-decide)):
 
-**One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 750 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put many rows into one batch.
+| Rows in the table | Queries of another app | Median | p99 |
+| --- | --- | --- | --- |
+| 100,000 | None | 2.5 ms | 3.8 ms |
+| 10,000,000 | None | 2.6 ms | 3.8 ms |
+| 100,000 | Four expensive ones | 2.4 to 2.8 ms | 15 to 43 ms |
+| 10,000,000 | Four expensive ones | 2.4 to 2.9 ms | 8 to 19 ms |
+
+**The target is 8 ms p99, and it is missed during expensive queries.** A large part of that is the disk of this computer. Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
+
+**One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 600 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put up to 2,000 rows into one batch.
 
 ### 6.2 SQL statements
 
-A step can also be an `INSERT`, `UPDATE` or `DELETE`. The store runs it as the app, in the same transaction, so later steps see the result of earlier ones:
+A step can also be an `INSERT`, `UPDATE` or `DELETE`. Apps register these like queries, and a batch contains only the number and the parameters. **The store never runs them.** At installation, it turns each into a query that returns the key, the old values and the new values:
 
-1. Read the rows that the statement will change, with its own `WHERE`.
-2. Run it with `RETURNING`, which gives the new rows.
-3. Note the difference as changes by key: `set` for changed columns, `add` for `SET votes = votes + 1`.
-4. Columns of the row that `WHERE` or `SET` used become `expect`, with their old values. So `WHERE owner IS NULL` must still hold when the home puts the change in order.
+```sql
+-- the app registers
+UPDATE tasks SET votes = votes + 1, title = $2 WHERE space = $1 AND owner IS NULL
+-- the store prepares
+SELECT space, id,  owner, votes, title,  CAST(votes + 1 AS BIGINT), CAST($2 AS VARCHAR)
+FROM tasks WHERE space = $1 AND owner IS NULL LIMIT 2001
+```
+
+1. Run the query as the app. If earlier steps of the batch have changed something, apply them first in a transaction that is always rolled back.
+2. Turn each row into a change by key: `set` for changed columns, `add` for `SET votes = votes + 1`.
+3. Columns of the row that `WHERE` or `SET` used become `expect`, with their old values. So `WHERE owner IS NULL` must still hold when the home puts the change in order.
+
+A query can be cancelled at once. A cancelled `UPDATE` would first have to undo its rows, and hold up everybody meanwhile.
+
+**Refused at installation:** `MERGE`, `TRUNCATE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, `RETURNING`, changing a key, and views as targets.
 
 **What cannot be carried over:** conditions on other rows, such as a `count(*)` or a subquery. They are true on this device at the time of the commit, but no other device checks them. Rules of that kind need a unique index or a [server with the whole database](frt_server.md).
 
-`Preview` runs the staged steps in the same way, returns the changed rows and rolls back.
+`Preview` does the same without writing, and returns the changed rows. It has its turn after all waiting batches.
 
 The limits for time, memory and rows apply to the whole batch.
-
-**Built and tested in phase D of step S1,** but not with `RETURNING`: the store turns the statement into a query and works out the changes from its rows ([plan, section 8](../plans/store_s1_plan.md)). Phase G corrects this section.
 
 ### 6.3 Answers
 
@@ -203,10 +219,11 @@ The limits for time, memory and rows apply to the whole batch.
 | --- | --- | --- |
 | `Committed(version)` | Saved on this device | Do nothing. The change arrives with the next bundle |
 | `Conflict(rows)` | A row is not as `expect` says, or a unique value is taken | Show both values, or run the command again |
-| `Rejected(reason)` | Missing right or role, wrong type, limit reached | Tell the user. Repeating does not help |
+| `Rejected(reason)` | Missing right or role, wrong type, limit reached | Tell the user. Repeating does not help. A batch that is too large can be divided |
+| `Busy` | Too many changes per second, or 32 batches waiting | Send it again later |
 | `Offline` | The space is on a [server](frt_server.md#6-writing) that cannot be reached | Keep the draft |
 
-**Repeating is safe.** The app numbers its batches. If it sends one again because the answer got lost, the store returns the first answer.
+**Repeating is safe.** The app numbers its batches. If it sends one again because the answer got lost, the store does not save it twice, and returns `Committed` with the current version. It remembers the last 64 numbers of a session.
 
 **Waiting for more than "Saved".** With `done_when = Confirmed` or higher, the store sends a second message when that level is reached. If the app has been closed by then, the state is in the outbox and can be queried.
 
@@ -265,18 +282,28 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 
 | Resource | Starting value | How |
 | --- | --- | --- |
-| Time per statement | 2 s | The store cancels it with [`set_cancel_token`](../../fdb/docs/RUST_API.md#cancel-a-statement), which works for every kind of statement, also for creating a view |
-| Memory per query | 64 MiB | `statement_memory_limit_bytes`. Large sorts then use the disk |
+| Time per query | 2 s | The store cancels it with [`set_cancel_token`](../../fdb/docs/RUST_API.md#cancel-a-statement), which works for every kind of statement, also for creating a view |
+| Time of a batch on the writer thread | 0.5 s | Store. It looks at the time until it begins to save, so a large batch can take longer |
+| Memory per query | 64 MiB, for a statement in a batch 8 MiB | `statement_memory_limit_bytes`. Large sorts then use the disk |
 | Threads per query | 1 | `worker_threads` |
-| Queries at the same time | 4 | Further ones wait |
+| Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
 | Live queries | 100 | Store |
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | Open, measured in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
-| Rows per change batch | 10,000, more for importers | Store |
+| Rows per change batch | 2,000 | Store. With 10,000, others waited for up to 1.1 s. Changes from other devices can have 10,000 |
+| Bytes per change batch | 4 MB for the change, 32 MB for its rows | As in the [sync](frt_sync.md). Too much for apps, see below |
 | Changes per second | 50 on average, short bursts allowed | Store |
 | Indexes | 3 | Grant |
 | Disk space for rows | 1 GiB | Store counts the bytes that an app adds, without columns that are hidden from it. fdb only limits the [whole database](../../fdb/docs/OPERATIONS.md#a-full-database), so one app could use up the room of the others |
 | Disk space for large objects | 10 GiB, more after asking the user | Store. It always leaves 10% of the disk free |
+
+**These limits do not hold yet** ([results](../plans/store_s1_results.md#what-has-to-change-before-s2)):
+
+- A large sort ends up to 0.44 s after its time is over.
+- A batch with 2,000 long rows holds up everybody for up to 2.6 s.
+- Several hostile apps add up. Three of them hold up another one for 1.5 s with each write.
+- A query that is open for long stops all writing after about 190 batches.
+- With a calculation that fails, an app can find out hidden values.
 
 **When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`, also those of other apps that share it. The store writes the reason to its log and tells the apps. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
 
@@ -359,7 +386,7 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **S1** ([plan](../plans/store_s1_plan.md)) | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
+| **S1** ([plan](../plans/store_s1_plan.md)), not finished | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
 | **S2** | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
 | **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |
@@ -371,12 +398,12 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 - All members of a space use the same schema version. New versions may remove columns.
 - The first member with the right to change something switches the space by using the new version.
 
-**For step S1,** decided on 2026-12-25. Where sections 3, 6 and 8 say something else, these apply. Phase G of the [plan](../plans/store_s1_plan.md#4-decisions-and-one-change-in-fdb) corrects those sections:
+**For step S1,** decided on 2026-12-25 ([plan](../plans/store_s1_plan.md#4-decisions-and-one-change-in-fdb)):
 
 - The store computes SQL statements of apps with a `SELECT` and writes the result itself. It never runs them.
 - One batch changes one space.
 - Apps register their SQL statements in advance, like queries. A batch contains only number and parameters.
-- A batch may use the writer for at most 0.5 s. The 2 s remain for queries.
+- A batch may use the writer for at most 0.5 s, and since phase G it has at most 2,000 rows. The 2 s remain for queries.
 
 ## Appendix A: measurements and tests
 

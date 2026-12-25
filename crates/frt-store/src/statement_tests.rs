@@ -45,11 +45,11 @@ fn a_statement_becomes_a_query() {
         ),
         "SELECT \"space\", \"id\", \"title\", \"due\", \"price\", \
          CAST(price + 1 AS BIGINT), CAST(1 AS BIGINT), CAST($2 AS VARCHAR) \
-         FROM tasks WHERE space = $1 AND due IS NULL LIMIT 10001"
+         FROM tasks WHERE space = $1 AND due IS NULL LIMIT 2001"
     );
     assert_eq!(
         query("delete from Tasks as t where t.done -- all of them", &[]),
-        "SELECT \"space\", \"id\", \"done\" FROM Tasks AS t WHERE t.done LIMIT 10001"
+        "SELECT \"space\", \"id\", \"done\" FROM Tasks AS t WHERE t.done LIMIT 2001"
     );
     assert_eq!(
         query(
@@ -65,7 +65,7 @@ fn a_statement_becomes_a_query() {
             &[]
         ),
         "SELECT CAST(c0 AS BIGINT UNSIGNED), CAST(c1 AS BIGINT UNSIGNED), CAST(c2 AS VARCHAR) \
-         FROM (SELECT 7, id, title FROM tasks LIMIT 3) AS new (c0, c1, c2) LIMIT 10001"
+         FROM (SELECT 7, id, title FROM tasks LIMIT 3) AS new (c0, c1, c2) LIMIT 2001"
     );
 }
 
@@ -684,10 +684,7 @@ fn statements_have_limits_for_rows_and_time() {
     };
     let mut test = Test::new(&all());
     let unchanged = Query::new("UPDATE tasks SET done = FALSE", &[]);
-    with_statements(
-        &mut test,
-        &[rows(10_000), rows(10_001), price(1), unchanged],
-    );
+    with_statements(&mut test, &[rows(2_000), rows(2_001), price(1), unchanged]);
     let too_large = Ok(Submitted::Rejected(Reject::TooLarge));
     assert_eq!(submit(&mut test, vec![sql(1, &[])]), too_large);
     let steps = vec![done(1).into(), sql(0, &[])];

@@ -1,0 +1,1040 @@
+//! How long the store takes for the batches of apps, with real databases on a disk.
+//!
+//! ```text
+//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|hostile|log [ROWS]
+//! ```
+//!
+//! The first run with a number of rows fills a table and keeps its files in `TMPDIR`, as
+//! `frt_loaded_ROWS`. The others copy them. The numbers say something only on an idle computer, and
+//! `TMPDIR` must not be in memory.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use frt_store::app::{App, Package, Query};
+use frt_store::batch::{BatchStep, ChangeBatch, MAX_ROWS, Pending, RowStep, Submitted};
+use frt_store::grant::{AppId, Grant, Limits, TableGrant};
+use frt_store::index::Index;
+use frt_store::limits::Rate;
+use frt_store::own::{Identity, Person, Role};
+use frt_store::schema::StoreSchema;
+use frt_store::store::{Settings, Store};
+use frt_sync::apply::Outcome;
+use frt_sync::change::{Change, Op, Step};
+use frt_sync::ordered::Member;
+use frt_sync::schema::{ColumnNo, ColumnType, Schema};
+use frt_sync::tx::DeviceId;
+use frt_sync::tx_fdb::{Defaults, FdbStore};
+use frt_sync::value::{Key, Value};
+
+use fdb::{Database, SqlResult, SqlSession, StatementKind};
+
+#[path = "../src/crash_copy.rs"]
+mod crash_copy;
+mod measure;
+#[path = "../src/tables.rs"]
+#[allow(dead_code)]
+mod tables;
+
+use measure::{Result, TempDir, part, size, sync_disk};
+
+const ME: Identity = Identity {
+    device: DeviceId(1),
+    person: Person(1),
+};
+/// Half of the rows each. Changes to the first one are confirmed at once, because this device is
+/// its home. Those to the second one stay in the outbox.
+const HOME: u64 = 1;
+const AWAY: u64 = 2;
+/// Has only a few rows.
+const SMALL: u64 = 3;
+/// The app whose changes are measured, and the one that disturbs it. More of those follow.
+const APP: AppId = AppId(1);
+const OTHER: AppId = AppId(2);
+/// So many rows are in the live view, spread evenly over both spaces.
+const LIVE: u64 = 200;
+const MODEST_PAUSE: Duration = Duration::from_millis(20);
+
+struct Setup {
+    rows: u64,
+    schema: StoreSchema,
+}
+
+fn title(id: u64) -> String {
+    format!("Buy something for the garden {id}, 0")
+}
+
+fn number(value: u64) -> Value {
+    Value::UInt64(value)
+}
+
+/// Without queries.
+fn statements(sql: &[(&str, usize)]) -> Vec<Query> {
+    let query = |&(sql, params): &(&str, usize)| Query::new(sql, &vec![ColumnType::UInt64; params]);
+    sql.iter().map(query).collect()
+}
+
+impl Setup {
+    fn new(rows: u64) -> Result<Self> {
+        let schema = tables::schema();
+        let mut tables: Vec<_> = schema.tables().map(|(_, table)| table.clone()).collect();
+        for column in tables.iter_mut().flat_map(|table| &mut table.columns) {
+            if column.name == "note" {
+                // So that a batch can reach the largest size with the most rows.
+                column.ty = ColumnType::Text { max_bytes: 10_000 };
+            }
+        }
+        let unique = schema.unique().map(|(_, index)| index.clone()).collect();
+        let schema = Schema::new(tables, unique)?;
+        let schema = StoreSchema::new(schema, Defaults::new())?;
+        Ok(Self { rows, schema })
+    }
+
+    /// The space of a row. Rows are in the order of their keys.
+    fn space(&self, id: u64) -> u64 {
+        if id < self.rows / 2 { HOME } else { AWAY }
+    }
+
+    /// A row of the live view, in this space.
+    fn live(&self, space: u64, n: u64) -> u64 {
+        let half = if space == HOME { 0 } else { LIVE / 2 };
+        (half + n * 37 % (LIVE / 2)) * (self.rows / LIVE) + 7
+    }
+
+    /// Any row of the space. Neighbours are far apart.
+    fn any(&self, space: u64, n: u64) -> u64 {
+        let half = self.rows / 2;
+        n * 7_919_317 % half + if space == HOME { 0 } else { half }
+    }
+
+    fn row(&self, id: u64) -> Vec<fdb::Value> {
+        use fdb::Value::{Bool, Int64, Null, UInt64, VarChar};
+        vec![
+            UInt64(self.space(id)),
+            UInt64(id),
+            UInt64(id % (self.rows / LIVE)),
+            VarChar(title(id)),
+            Bool(false),
+            Int64(0),
+            Null,
+        ]
+    }
+
+    fn loaded(&self) -> Result<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("frt_loaded_{}", self.rows));
+        if !dir.exists() {
+            let part = dir.with_extension("part");
+            let _ = std::fs::remove_dir_all(&part);
+            std::fs::create_dir_all(&part)?;
+            measure::load(&part, self.schema.tables(), self.rows, |id| self.row(id))?;
+            std::fs::rename(&part, &dir)?;
+        }
+        Ok(dir)
+    }
+
+    fn copy(&self, name: &str) -> Result<TempDir> {
+        let loaded = self.loaded()?;
+        let dir = TempDir::new(name)?;
+        crash_copy::crash_copy(&loaded, &dir.0);
+        sync_disk()?;
+        Ok(dir)
+    }
+
+    fn open(&self, dir: &Path, sync: bool, settings: Settings) -> Result<Store> {
+        let open = if sync {
+            Store::open
+        } else {
+            Store::open_unsynced
+        };
+        let store = open(dir, self.schema.clone(), ME, settings)?;
+        for (space, home) in [(HOME, 1), (AWAY, 9), (SMALL, 1)] {
+            if store.role(space, ME.person)?.is_none() {
+                store.create_space(space, DeviceId(home))?;
+                store.set_role(space, ME.person, Some(Role::Writer))?;
+            }
+        }
+        Ok(store)
+    }
+}
+
+/// As usual, but without a limit for the changes per second.
+fn settings() -> Settings {
+    Settings {
+        batch_rate: Rate {
+            per_second: 1_000_000,
+            burst: 1_000_000,
+        },
+        app_bytes: u64::MAX,
+        log: Arc::new(|_, _| ()),
+        ..Settings::default()
+    }
+}
+
+/// Everything in `tasks`. `limited` hides a column and needs a condition for each row.
+fn grant(limited: bool) -> Grant {
+    let all = ["space", "id", "list", "title", "done", "votes", "note"];
+    let names = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let seen = if limited { &all[..6] } else { &all[..] };
+    Grant {
+        spaces: None,
+        tables: vec![TableGrant {
+            table: "tasks".into(),
+            read: names(seen),
+            insert: names(seen),
+            update: names(&seen[2..]),
+            delete: true,
+            condition: limited.then(|| "list IS NOT NULL".into()),
+        }],
+        limits: Limits::default(),
+    }
+}
+
+fn step(space: u64, id: u64) -> RowStep {
+    RowStep {
+        table: "tasks".into(),
+        op: Op::Update,
+        key: vec![number(space), number(id)],
+        set: vec![],
+        add: vec![],
+        expect: vec![],
+    }
+}
+
+fn vote(space: u64, id: u64) -> BatchStep {
+    BatchStep::Row(RowStep {
+        add: vec![("votes".into(), 1)],
+        ..step(space, id)
+    })
+}
+
+const VOTE_SQL: &str = "UPDATE tasks SET votes = votes + 1 WHERE space = $1 AND id = $2";
+
+fn vote_by_sql(space: u64, id: u64) -> BatchStep {
+    BatchStep::Sql {
+        statement: 0,
+        params: vec![number(space), number(id)],
+    }
+}
+
+/// Counts the batches of an app.
+struct Sender<'a> {
+    app: &'a App,
+    last: AtomicU64,
+}
+
+impl<'a> Sender<'a> {
+    fn new(app: &'a App) -> Self {
+        let last = AtomicU64::new(0);
+        Self { app, last }
+    }
+
+    fn send(&self, steps: Vec<BatchStep>) -> Result<Submitted> {
+        let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
+        let answer = self.app.submit(1, number, ChangeBatch { steps });
+        answer
+            .and_then(Pending::wait)
+            .map_err(|answer| format!("{answer:?}").into())
+    }
+
+    /// Returns the version.
+    fn save(&self, steps: Vec<BatchStep>) -> Result<u64> {
+        match self.send(steps)? {
+            Submitted::Committed { version } => Ok(version),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+}
+
+fn show(mut times: Vec<Duration>) -> String {
+    if times.is_empty() {
+        return "none".into();
+    }
+    times.sort();
+    let [p50, p95, p99, longest] = [50, 95, 99, 100].map(|percent| part(&times, percent));
+    let count = times.len();
+    format!("{p50:.2?}, 95 %: {p95:.2?}, 99 %: {p99:.2?}, longest: {longest:.2?} ({count})")
+}
+
+/// The database itself, to do what the store cannot do yet.
+fn database(store: &Store) -> Result<Arc<Database>> {
+    let db = store.run_unlimited(Box::new(Arc::clone));
+    db.ok_or_else(|| "the store is closed".into())
+}
+
+/// A live view as the app, until there are live queries. Returns the time of every change in it.
+fn follow(store: &Store) -> Result<Receiver<(u64, Instant)>> {
+    let db = database(store)?;
+    let user = format!("app_{}", APP.0);
+    let right = format!("GRANT CREATE VIEW ON DATABASE TO {user}");
+    db.change_rights(&[right.as_str()])?;
+    let mut session = SqlSession::new(db);
+    session.set_user(Some(&user))?;
+    session.execute(
+        "CREATE MATERIALIZED VIEW live REFRESH SYNC IN MEMORY AS \
+         SELECT space, id, title, votes FROM tasks WHERE list = 7",
+    )?;
+    let (mut reader, mut rows) = session.open_view_cdc_reader_with_snapshot("live")?;
+    let mut count = 0;
+    while let Some(batch) = rows.next_batch()? {
+        count += batch.num_rows() as u64;
+    }
+    if count != LIVE {
+        return Err(format!("{count} rows in the view").into());
+    }
+    let (sender, receiver) = channel();
+    std::thread::spawn(move || {
+        // Ends with an error once the view is gone, or when nobody listens anymore.
+        while let Ok(change) = reader.next_batch_blocking(Some(Duration::from_secs(1))) {
+            let Some(mut change) = change else {
+                if sender.send((0, Instant::now())).is_err() {
+                    break;
+                }
+                continue;
+            };
+            while let Ok(Some(_)) = change.rows.next_batch() {}
+            if sender.send((change.commit_ts, Instant::now())).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(receiver)
+}
+
+/// Calls something again and again until it is dropped.
+struct Always {
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Always {
+    fn start(count: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let work = Arc::new(work);
+        let start = |no| {
+            let (stop, work) = (Arc::clone(&stop), Arc::clone(&work));
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    work(no);
+                }
+            })
+        };
+        let threads = (0..count).map(start).collect();
+        Self { stop, threads }
+    }
+}
+
+impl Drop for Always {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Read a query to its end.
+fn run_query(app: &App, no: usize, params: &[Value]) -> String {
+    let mut rows = match app.query(no, params, u64::MAX) {
+        Ok(rows) => rows,
+        Err(answer) => return format!("{answer:?}"),
+    };
+    while let Some(batch) = rows.next_batch() {
+        if let Err(answer) = batch {
+            return format!("{answer:?}");
+        }
+    }
+    "complete".into()
+}
+
+/// What the disk takes without a database. It can be slow for minutes for reasons outside of this
+/// computer, and then a measurement has to be repeated.
+struct Disk(std::fs::File);
+
+impl Disk {
+    fn new(dir: &TempDir) -> Result<Self> {
+        Ok(Self(std::fs::File::create(dir.0.join("probe"))?))
+    }
+
+    fn sync(&mut self) -> Result<Duration> {
+        self.sync_bytes(4_096)
+    }
+
+    fn sync_bytes(&mut self, count: usize) -> Result<Duration> {
+        let bytes = vec![1; count];
+        let begin = Instant::now();
+        self.0.write_all(&bytes)?;
+        self.0.sync_data()?;
+        Ok(begin.elapsed())
+    }
+
+    fn check(dir: &TempDir) -> Result<()> {
+        let mut disk = Self::new(dir)?;
+        let times = (0..200).map(|_| disk.sync()).collect::<Result<_>>()?;
+        println!("disk alone: {}", show(times));
+        Ok(())
+    }
+}
+
+/// From the call until the app has the change in its live view.
+///
+/// The cases take turns, so that a disturbance hits all of them.
+fn change(setup: &Setup, queries: bool) -> Result<()> {
+    let dir = setup.copy("change")?;
+    let mut disk = Disk::new(&dir)?;
+
+    let store = setup.open(&dir.0, true, settings())?;
+    let sql = statements(&[(VOTE_SQL, 2)]);
+    let package = Package {
+        statements: &sql,
+        ..Package::default()
+    };
+    let app = store.install(APP, &grant(true), package)?;
+    let expensive = statements(&[
+        (
+            "SELECT count(*) FROM generate_series(1, 100000000000) AS s (n)",
+            0,
+        ),
+        (
+            "SELECT count(*) FROM tasks a, tasks b WHERE a.title || b.title LIKE '%x%y%'",
+            0,
+        ),
+    ]);
+    let other = store.install(OTHER, &grant(true), &expensive)?;
+    let changes = follow(&store)?;
+    let sender = Sender::new(&app);
+    for n in 0..100 {
+        sender.save(vec![vote(AWAY, setup.live(AWAY, n))])?;
+    }
+    while changes.try_recv().is_ok() {}
+    sync_disk()?;
+    let answers = Arc::new(Mutex::new(BTreeMap::<String, u64>::new()));
+    let disturbing = queries.then(|| {
+        let answers = Arc::clone(&answers);
+        let always = Always::start(4, move |no| {
+            let answer = run_query(&other, no % 2, &[]);
+            *answers.lock().unwrap().entry(answer).or_default() += 1;
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        always
+    });
+    type Make = fn(u64, u64) -> BatchStep;
+    let cases: [(&str, u64, bool, Make); 5] = [
+        ("by key, nothing in the outbox", HOME, true, vote),
+        ("by SQL, nothing in the outbox", HOME, true, vote_by_sql),
+        ("by key, 100 and more in the outbox", AWAY, true, vote),
+        (
+            "by SQL, 100 and more in the outbox",
+            AWAY,
+            true,
+            vote_by_sql,
+        ),
+        ("by key, any row, only the answer", HOME, false, vote),
+    ];
+    let mut times = vec![Vec::new(); cases.len()];
+    let (mut answered, mut disk_alone) = (Vec::new(), Vec::new());
+    let start = Instant::now();
+    for n in 0..3_000 {
+        // As often as an app may.
+        let next = start + MODEST_PAUSE * n as u32;
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        let no = n as usize % cases.len();
+        let (_, space, live, make) = cases[no];
+        let row = if live {
+            setup.live(space, n)
+        } else {
+            setup.any(space, n)
+        };
+        let begin = Instant::now();
+        let version = sender.save(vec![make(space, row)])?;
+        let took = begin.elapsed();
+        disk_alone.push(disk.sync()?);
+        if !live {
+            times[no].push(took);
+            continue;
+        }
+        answered.push(took);
+        loop {
+            let (commit, at) = changes.recv()?;
+            if commit == version {
+                times[no].push(at.saturating_duration_since(begin));
+                break;
+            }
+            if begin.elapsed() > Duration::from_secs(10) {
+                return Err("the view does not change anymore".into());
+            }
+        }
+    }
+    println!("50 changes per second, expensive queries: {queries}");
+    for ((name, ..), times) in cases.iter().zip(&times) {
+        println!("  {name}: {}", show(times.clone()));
+    }
+    println!("  all that are in the view: {}", show(times[..4].concat()));
+    println!("  the answers to these: {}", show(answered));
+    println!("  the disk alone, in between: {}", show(disk_alone));
+    drop(disturbing);
+    if queries {
+        println!("  the expensive queries: {:?}", answers.lock().unwrap());
+    } else {
+        let begin = Instant::now();
+        for n in 0..2_000 {
+            sender.save(vec![vote(HOME, setup.any(HOME, 10_000 + n))])?;
+        }
+        let each = begin.elapsed() / 2_000;
+        println!("without a pause: {each:.2?} each");
+    }
+    let evicted = database(&store)?.view_memory_stats("live")?.evicted_at;
+    match evicted {
+        None => Ok(()),
+        Some(at) => Err(format!("the view was given up: {at:?}").into()),
+    }
+}
+
+/// The largest sizes of the log and of all files, until it is dropped.
+struct Files {
+    largest: Arc<[AtomicU64; 2]>,
+    _always: Always,
+}
+
+impl Files {
+    fn watch(dir: &Path) -> Self {
+        let largest = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+        let (dir, to) = (dir.to_owned(), Arc::clone(&largest));
+        let always = Always::start(1, move |_| {
+            let log = std::fs::metadata(dir.join("wal.log")).map_or(0, |data| data.len());
+            to[0].fetch_max(log, Ordering::Relaxed);
+            to[1].fetch_max(size(&dir).unwrap_or(0), Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+        });
+        Self {
+            largest,
+            _always: always,
+        }
+    }
+
+    fn show(&self) -> String {
+        let [log, all] = [0, 1].map(|no| self.largest[no].load(Ordering::Relaxed) / 1_000_000);
+        format!("at most {log} MB in the log, {all} MB in all files")
+    }
+}
+
+/// Change a row with these pauses until something is done. Returns the time of each batch, and
+/// prints the answers of those that were refused.
+fn write_until(
+    sender: &Sender<'_>,
+    pause: Duration,
+    make: impl Fn(u64) -> Vec<BatchStep>,
+    mut done: impl FnMut() -> bool,
+) -> Result<Vec<Duration>> {
+    let mut times = Vec::new();
+    let start = Instant::now();
+    for n in 0.. {
+        if done() {
+            break;
+        }
+        let steps = make(n);
+        let begin = Instant::now();
+        let answer = sender.send(steps)?;
+        times.push(begin.elapsed());
+        if !matches!(answer, Submitted::Committed { .. }) {
+            let (at, took) = (start.elapsed(), begin.elapsed());
+            println!("  refused at {at:.1?}, after {took:.1?}: {answer:?}");
+        }
+        std::thread::sleep(pause.saturating_sub(begin.elapsed()));
+    }
+    Ok(times)
+}
+
+/// Create and drop an index of an app while another one writes.
+fn index(setup: &Setup) -> Result<()> {
+    let dir = setup.copy("index")?;
+    Disk::check(&dir)?;
+    let store = setup.open(&dir.0, true, settings())?;
+    let app = store.install(APP, &grant(true), &[])?;
+    let sender = Sender::new(&app);
+    let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
+    let before = size(&dir.0)? / 1_000_000;
+    let files = Files::watch(&dir.0);
+    let begin = Instant::now();
+    let indexes = [Index::new("tasks", &["list", "votes"])];
+    let package = Package {
+        indexes: &indexes,
+        ..Package::default()
+    };
+    store.install(OTHER, &grant(true), package)?;
+    let times = write_until(&sender, MODEST_PAUSE, votes, || {
+        store.housekeeping().indexes_created == 1
+    })?;
+    let took = begin.elapsed();
+    println!("create an index: {took:.1?}, writes: {}", show(times));
+    println!("  {before} MB before, {}", files.show());
+    let begin = Instant::now();
+    store.open_app(OTHER, Package::default())?;
+    let times = write_until(&sender, MODEST_PAUSE, votes, || {
+        store.housekeeping().indexes_dropped == 1
+    })?;
+    println!("drop it: {:.1?}, writes: {}", begin.elapsed(), show(times));
+    let done = store.housekeeping();
+    println!("  {done:?}");
+    Ok(())
+}
+
+/// The first round of housekeeping after opening, which reads every table completely.
+fn clean(setup: &Setup) -> Result<()> {
+    let dir = setup.copy("clean")?;
+    Disk::check(&dir)?;
+    let pause = Duration::from_millis(100);
+    let settings = || Settings {
+        housekeeping_pause: pause,
+        ..settings()
+    };
+    let store = setup.open(&dir.0, true, settings())?;
+    let app = store.install(APP, &grant(true), &[])?;
+    let begin = Instant::now();
+    while !store.is_quiet() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let alone = begin.elapsed().saturating_sub(pause);
+    println!("clean everything, alone: {alone:.1?}");
+    drop((app, store));
+
+    let store = setup.open(&dir.0, true, settings())?;
+    let app = store.open_app(APP, &[])?;
+    let sender = Sender::new(&app);
+    // It begins again after each batch, and goes on where it was.
+    let begin = Instant::now();
+    let tables = store.housekeeping().vacuums;
+    let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
+    let times = write_until(&sender, pause * 3, votes, || {
+        begin.elapsed() > Duration::from_secs(30)
+    })?;
+    let tables = store.housekeeping().vacuums - tables;
+    println!(
+        "while others write: {tables} tables in 30 s, writes: {}",
+        show(times)
+    );
+    Ok(())
+}
+
+/// Copy the table into the one of the next schema version, while others write to another space.
+fn move_rows(setup: &Setup) -> Result<()> {
+    for portion in [50_000, 5_000] {
+        let dir = setup.copy("move")?;
+        Disk::check(&dir)?;
+        let store = setup.open(&dir.0, true, settings())?;
+        let app = store.install(APP, &grant(true), &[])?;
+        let sender = Sender::new(&app);
+        let rows = (0..100).map(|n| {
+            let set = [
+                ("list", number(1)),
+                ("title", Value::Text(format!("t{n}"))),
+                ("done", Value::Bool(false)),
+                ("votes", Value::Int64(0)),
+            ];
+            BatchStep::Row(RowStep {
+                op: Op::Insert,
+                set: set.map(|(name, value)| (name.into(), value)).to_vec(),
+                ..step(SMALL, n)
+            })
+        });
+        sender.save(rows.collect())?;
+        for sql in [
+            "CREATE TABLE tasks_v2 (space BIGINT UNSIGNED NOT NULL, id BIGINT UNSIGNED NOT NULL, \
+             list BIGINT UNSIGNED, title VARCHAR, done BOOLEAN NOT NULL, votes BIGINT NOT NULL, \
+             note VARCHAR, PRIMARY KEY (space, id))",
+            "CREATE UNIQUE INDEX tasks_v2_title ON tasks_v2 (space, title)",
+        ] {
+            let done = store.run_unlimited(Box::new(move |db| {
+                (SqlSession::new(Arc::clone(db)).execute(sql))
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            }));
+            done.ok_or("closed")??;
+        }
+        // A part is enough to compare the smaller portions.
+        let until = if portion == 50_000 {
+            setup.rows
+        } else {
+            setup.rows.min(1_000_000)
+        };
+        let before = size(&dir.0)? / 1_000_000;
+        let files = Files::watch(&dir.0);
+        let begin = Instant::now();
+        let (portions, times) = std::thread::scope(|scope| -> Result<_> {
+            let store = &store;
+            let mover = scope.spawn(move || -> std::result::Result<Vec<Duration>, String> {
+                let mut times = Vec::new();
+                for from in (0..until).step_by(portion as usize) {
+                    // A portion can have rows of two spaces only if the number of rows is odd.
+                    let space = setup.space(from);
+                    let to = from + portion;
+                    let job = move |db: &Arc<Database>| {
+                        let begin = Instant::now();
+                        let sql = "INSERT INTO tasks_v2 \
+                                   SELECT space, id, list, title, done, votes, note FROM tasks \
+                                   WHERE space = $1 AND id >= $2 AND id < $3";
+                        let params = [space, from, to].map(fdb::Value::UInt64);
+                        let mut session = SqlSession::new(Arc::clone(db));
+                        let done = session.execute_params(sql, &params);
+                        match done.map_err(|err| err.to_string())? {
+                            SqlResult::Mutation { .. } => Ok(begin.elapsed()),
+                            _ => Err("nothing was moved".to_string()),
+                        }
+                    };
+                    let done = store.run_unlimited(Box::new(job));
+                    times.push(done.ok_or("closed")??);
+                }
+                Ok(times)
+            });
+            let votes = |n| vec![vote(SMALL, n % 100)];
+            let writes = write_until(&sender, MODEST_PAUSE, votes, || mover.is_finished());
+            let portions = mover.join().map_err(|_| "panic")??;
+            Ok((portions, writes?))
+        })?;
+        println!(
+            "move {until} rows, {portion} at a time: {:.1?}",
+            begin.elapsed()
+        );
+        println!("  each portion: {}", show(portions));
+        println!("  writes: {}", show(times));
+        println!("  {before} MB before, {}", files.show());
+        println!("  {:?}", store.housekeeping());
+    }
+    Ok(())
+}
+
+/// The same change on every way through the store, without waiting for the disk.
+fn rights(setup: &Setup) -> Result<()> {
+    const COUNT: u64 = 5_000;
+    let measure = |name: &str, call: &mut dyn FnMut(u64) -> Result<()>| -> Result<()> {
+        let mut times = Vec::new();
+        for n in 0..COUNT + 200 {
+            let begin = Instant::now();
+            call(n)?;
+            // The first ones prepare something.
+            if n >= 200 {
+                times.push(begin.elapsed());
+            }
+        }
+        println!("{name}: {}", show(times));
+        Ok(())
+    };
+    let dir = setup.copy("rights")?;
+    let by_key = "SELECT id, title, votes FROM tasks WHERE space = $1 AND id = $2";
+    {
+        let store = setup.open(&dir.0, false, settings())?;
+        let sql = statements(&[(VOTE_SQL, 2)]);
+        let queries = statements(&[(by_key, 2)]);
+        let package = Package {
+            queries: &queries,
+            statements: &sql,
+            ..Package::default()
+        };
+        let apps = [
+            (
+                "app that sees everything",
+                store.install(APP, &grant(false), package)?,
+            ),
+            (
+                "app with a condition",
+                store.install(OTHER, &grant(true), package)?,
+            ),
+        ];
+        for (name, app) in &apps {
+            let sender = Sender::new(app);
+            measure(&format!("{name}, by key"), &mut |n| {
+                sender
+                    .save(vec![vote(HOME, setup.any(HOME, n))])
+                    .map(|_| ())
+            })?;
+            measure(&format!("{name}, by SQL"), &mut |n| {
+                (sender.save(vec![vote_by_sql(HOME, setup.any(HOME, n))])).map(|_| ())
+            })?;
+            measure(&format!("{name}, query"), &mut |n| {
+                let params = [number(HOME), number(setup.any(HOME, n))];
+                match run_query(app, 0, &params).as_str() {
+                    "complete" => Ok(()),
+                    other => Err(other.into()),
+                }
+            })?;
+        }
+        let db = database(&store)?;
+        for user in [None, Some("app_2")] {
+            let mut session = SqlSession::new(Arc::clone(&db));
+            session.set_user(user)?;
+            session.set_allowed(&[StatementKind::Query, StatementKind::Write]);
+            for (what, sql) in [("UPDATE", VOTE_SQL), ("query", by_key)] {
+                let prepared = session.prepare(sql)?;
+                measure(&format!("fdb alone, {user:?}, {what}"), &mut |n| {
+                    let params = [HOME, setup.any(HOME, n)].map(fdb::Value::UInt64);
+                    session.execute_prepared(&prepared, &params)?;
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    let db = measure::open(&dir.0, 16, false)?;
+    let schema = setup.schema.tables();
+    let store = FdbStore::open_unsynced(db, schema.clone())?;
+    let member = Member {
+        schema,
+        space: HOME,
+        device: ME.device,
+    };
+    measure("frt-sync alone, without an app", &mut |n| {
+        let key = Key(vec![number(HOME), number(setup.any(HOME, n))]);
+        let step = Step {
+            table: tables::TASKS,
+            key,
+            op: Op::Update,
+            set: vec![],
+            add: vec![(ColumnNo(5), 1)],
+            expect: vec![],
+        };
+        let change = Change::new(schema, vec![step])?;
+        match member.local(&mut store.space(HOME), &change)? {
+            Outcome::Applied(_) => Ok(()),
+            Outcome::DoesNotApply(reason) => Err(format!("{reason:?}").into()),
+        }
+    })
+}
+
+/// Batches up to the largest allowed one, and how late those end that take too long.
+fn large(setup: &Setup) -> Result<()> {
+    let dir = setup.copy("large")?;
+    let mut disk = Disk::new(&dir)?;
+    let store = setup.open(&dir.0, true, settings())?;
+    let sql = statements(&[
+        (
+            "UPDATE tasks SET votes = votes + 1 WHERE space = $1 AND id >= $2 AND id < $3",
+            3,
+        ),
+        (
+            "DELETE FROM tasks WHERE space = $1 AND votes = \
+             (SELECT count(*) FROM generate_series(1, 100000000000) AS s (n))",
+            1,
+        ),
+    ]);
+    let package = Package {
+        statements: &sql,
+        ..Package::default()
+    };
+    let app = store.install(APP, &grant(false), package)?;
+    let sender = Sender::new(&app);
+    let note = |id, bytes| {
+        BatchStep::Row(RowStep {
+            set: vec![("note".into(), Value::Text("x".repeat(bytes)))],
+            ..step(HOME, id)
+        })
+    };
+    type Make<'a> = Box<dyn Fn(u64) -> Vec<BatchStep> + 'a>;
+    let mut cases: Vec<(String, Make<'_>)> = Vec::new();
+    for count in [500, 1_000, MAX_ROWS as u64] {
+        let near = move |n: u64| n * count % (setup.rows / 2 - count);
+        cases.push((
+            format!("{count} neighbours by key"),
+            Box::new(move |n| {
+                (near(n)..near(n) + count)
+                    .map(|id| vote(HOME, id))
+                    .collect()
+            }),
+        ));
+        cases.push((
+            format!("{count} neighbours by SQL"),
+            Box::new(move |n| {
+                let params = [HOME, near(n), near(n) + count].map(number).to_vec();
+                vec![BatchStep::Sql {
+                    statement: 0,
+                    params,
+                }]
+            }),
+        ));
+        cases.push((
+            format!("{count} rows anywhere by key"),
+            Box::new(move |n| {
+                let any = |m| vote(HOME, setup.any(HOME, n * count + m));
+                (0..count).map(any).collect()
+            }),
+        ));
+    }
+    cases.push((
+        "1,900 long texts by key".into(),
+        Box::new(move |n| {
+            (n * 1_900..(n + 1) * 1_900)
+                .map(|id| note(id, 2_000))
+                .collect()
+        }),
+    ));
+    // As many bytes as a batch can touch, before and after. The first case makes the rows long.
+    cases.push((
+        "500 rows of 7.5 KB, new texts".into(),
+        Box::new(move |n| {
+            (20_000 + n * 500..20_500 + n * 500)
+                .map(|id| note(id, 7_500))
+                .collect()
+        }),
+    ));
+    for count in [50, 100, 200] {
+        cases.push((
+            format!("{count} rows of 7.5 KB, other texts"),
+            Box::new(move |n| {
+                (20_000 + n * count..20_000 + (n + 1) * count)
+                    .map(|id| note(id, 7_500))
+                    .collect()
+            }),
+        ));
+    }
+    for count in [200, 500, 1_000, 2_000] {
+        cases.push((
+            format!("{count} rows of 7.5 KB, only a vote"),
+            Box::new(move |n| {
+                let from = 20_000 + n * count % 4_000;
+                (from..from + count).map(|id| vote(HOME, id)).collect()
+            }),
+        ));
+    }
+    cases.push((
+        "endless statement".into(),
+        Box::new(|_| {
+            vec![BatchStep::Sql {
+                statement: 1,
+                params: vec![number(HOME)],
+            }]
+        }),
+    ));
+    for (name, make) in cases {
+        let mut disk_alone = Vec::new();
+        let mut answers: BTreeMap<String, Vec<Duration>> = BTreeMap::new();
+        for n in 0..10 {
+            // As much at once as the largest change.
+            disk_alone.push(disk.sync_bytes(4_000_000)?);
+            let steps = make(n);
+            let begin = Instant::now();
+            let answer = match sender.send(steps)? {
+                Submitted::Committed { .. } => "saved".into(),
+                other => format!("{other:?}"),
+            };
+            answers.entry(answer).or_default().push(begin.elapsed());
+        }
+        for (answer, times) in answers {
+            println!("{name}: {answer}: {}", show(times));
+        }
+        println!("  4 MB on the disk alone: {}", show(disk_alone));
+    }
+    println!("{:?}", store.housekeeping());
+    Ok(())
+}
+
+/// Several apps that use the thread for writing as much as they can.
+fn hostile(setup: &Setup) -> Result<()> {
+    let dir = setup.copy("hostile")?;
+    Disk::check(&dir)?;
+    let store = setup.open(&dir.0, true, settings())?;
+    let sql = statements(&[(
+        "DELETE FROM tasks WHERE space = $1 AND votes = \
+         (SELECT count(*) FROM generate_series(1, 100000000000) AS s (n))",
+        1,
+    )]);
+    let app = store.install(APP, &grant(true), &[])?;
+    let sender = Sender::new(&app);
+    for count in 0..=3 {
+        let mut attacks = Vec::new();
+        for no in 0..count {
+            let package = Package {
+                statements: &sql,
+                ..Package::default()
+            };
+            let id = AppId(10 + no);
+            let hostile = match store.grant_of(id)? {
+                None => store.install(id, &grant(true), package)?,
+                Some(_) => store.open_app(id, package)?,
+            };
+            let number = AtomicU64::new(0);
+            attacks.push(Always::start(2, move |_| {
+                let steps = vec![BatchStep::Sql {
+                    statement: 0,
+                    params: vec![Value::UInt64(HOME)],
+                }];
+                let number = number.fetch_add(1, Ordering::Relaxed) + 1;
+                let sent = hostile.submit(count, number, ChangeBatch { steps });
+                let _ = sent.and_then(Pending::wait);
+            }));
+        }
+        let begin = Instant::now();
+        let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
+        let times = write_until(&sender, Duration::from_millis(100), votes, || {
+            begin.elapsed() > Duration::from_secs(10)
+        })?;
+        println!(
+            "{count} hostile apps, writes of another one: {}",
+            show(times)
+        );
+    }
+    Ok(())
+}
+
+/// How far the log grows while queries overlap all the time.
+fn log(setup: &Setup) -> Result<()> {
+    for overlap in [false, true] {
+        let dir = setup.copy("log")?;
+        Disk::check(&dir)?;
+        let store = setup.open(&dir.0, true, settings())?;
+        let app = store.install(APP, &grant(true), &[])?;
+        let endless = statements(&[(
+            "SELECT count(*) FROM generate_series(1, 100000000000) AS s (n)",
+            0,
+        )]);
+        let other = store.install(OTHER, &grant(true), &endless)?;
+        let sender = Sender::new(&app);
+        // Three queries of 2 s each, not at the same time.
+        let _queries = overlap.then(|| {
+            let always = Always::start(3, move |_| {
+                run_query(&other, 0, &[]);
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            always
+        });
+        let begin = Instant::now();
+        let mut sizes = Vec::new();
+        let votes = |n| {
+            let any = |m| vote(HOME, setup.any(HOME, n * 500 + m));
+            (0..500).map(any).collect()
+        };
+        write_until(&sender, Duration::from_millis(50), votes, || {
+            if begin.elapsed() > Duration::from_secs(5) * (sizes.len() as u32 + 1) {
+                let log = std::fs::metadata(dir.0.join("wal.log")).map_or(0, |data| data.len());
+                sizes.push(log / 1_000_000);
+            }
+            sizes.len() == 6
+        })?;
+        println!("overlapping queries: {overlap}, MB in the log every 5 s: {sizes:?}");
+        println!("  {:?}", store.housekeeping());
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let rows = arguments.get(1).map_or(Ok(100_000), |text| text.parse())?;
+    let setup = &Setup::new(rows)?;
+    match arguments.first().map(String::as_str) {
+        Some("load") => setup.loaded().map(|_| ()),
+        Some("change") => change(setup, false),
+        Some("queries") => change(setup, true),
+        Some("index") => index(setup),
+        Some("clean") => clean(setup),
+        Some("move") => move_rows(setup),
+        Some("rights") => rights(setup),
+        Some("large") => large(setup),
+        Some("hostile") => hostile(setup),
+        Some("log") => log(setup),
+        _ => Err(
+            "which one? load, change, queries, index, clean, move, rights, large, hostile or log"
+                .into(),
+        ),
+    }
+}

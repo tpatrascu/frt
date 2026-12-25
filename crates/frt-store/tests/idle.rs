@@ -70,7 +70,8 @@ fn check(time: Duration) {
     std::fs::create_dir_all(&dir.0).unwrap();
     let settings = Settings {
         housekeeping_pause: Duration::from_millis(300),
-        batch_time: Duration::from_secs(60),
+        // Its deadline still wakes a thread once when it is over, so that must be before `used`.
+        batch_time: Duration::from_secs(2),
         ..Settings::default()
     };
     let store = Store::open_unsynced(&dir.0, schema(), ME, settings).unwrap();

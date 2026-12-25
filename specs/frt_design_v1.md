@@ -654,17 +654,17 @@ added by the store, never by the app:
 
 There is no `BEGIN` and `COMMIT` over the channel. While an app is staging, no transaction is open, so an app that never commits blocks nobody.
 
-In one transaction, the store does this for each step
+A batch changes one space. The thread that writes does this ([store](frt_store.md#61-one-batch)):
 
-1. checks the role of the person in the space of each row,
-2. reads the current row by its key and checks `expect`,
-3. computes the new row from `set` and `add`,
-4. passes `-current, +new` to `apply_zset`,
-5. writes the change to the outbox, together with the exact old and new rows, so that it can be reversed.
+1. checks the role of the person in the space,
+2. reads the current rows by key and checks `expect`,
+3. computes the new rows from `set` and `add`,
+4. passes `-current, +new` to `check_zset`, which writes nothing,
+5. writes the rows and the change to the outbox in one transaction, together with the exact old and new rows, so that it can be reversed.
 
-**SQL statements** take the place of steps 2 to 4. The store reads the rows that the statement will change, runs it, and notes the difference as changes by key ([store](frt_store.md#62-sql-statements)). Other devices get these changes and never the SQL text: they hold only a part of the rows, so the same statement could change different ones there.
+**SQL statements** take the place of steps 2 to 4. The store never runs the statement, but computes with a query which rows it would leave, and notes the difference as changes by key ([store](frt_store.md#62-sql-statements)). Other devices get these changes and never the SQL text: they hold only a part of the rows, so the same statement could change different ones there.
 
-Steps 2 to 4 run as the app, so fdb checks its rights, and an app cannot use `expect` to ask about columns it may not read. Steps 1 and 5 are the store's own and unrestricted, because apps cannot read all of `members`, and the outbox needs the complete rows.
+Steps 2 and 4 run as the app, so fdb checks its rights, and an app cannot use `expect` to ask about columns it may not read. Steps 1 and 5 are the store's own and unrestricted, because apps cannot read all of `members`, and the outbox needs the complete rows.
 
 The whole user action takes one message. Apps cannot change the key of a row. A new key would mean delete and insert, and fdb would then reset the hidden columns to their defaults. Moving a row to another space changes its key, so the store does that itself, with all columns.
 

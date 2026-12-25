@@ -13,7 +13,7 @@ use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
-use crate::own::{Identity, Own, Person, Role, WriteHook};
+use crate::own::{Identity, Own, Person, Role, UnlimitedJob, WriteHook};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
 use crate::writer::{Source, WriteLimits, Writer};
@@ -250,6 +250,12 @@ impl Store {
     /// Only for tests.
     pub fn set_write_hook(&self, hook: Option<WriteHook>) {
         self.own.set_write_hook(hook);
+    }
+
+    /// Do something with the database that the store cannot do yet, while nobody else writes. `None`
+    /// if the store can write nothing anymore. Only for measurements.
+    pub fn run_unlimited<T: Send + 'static>(&self, job: UnlimitedJob<T>) -> Option<T> {
+        (self.writer).run(Source::Sync, move |own| own.run_unlimited(job))
     }
 
     /// Set what a person may do in a space. `None` for somebody who is not a member.

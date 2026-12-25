@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use fdb::CancelToken;
 use frt_sync::apply::{Problem, Reason, effect_without_unique};
-use frt_sync::change::{Change, MAX_STEPS, Op, Step};
+use frt_sync::change::{Change, Op, Step};
 use frt_sync::errors::{Error, Result as SyncResult};
 use frt_sync::ordered::Computed;
 use frt_sync::rows::Rows;
@@ -23,8 +23,8 @@ use frt_sync::value::{Key, Row, row_bytes};
 use crate::answer::{Answer, answer, answer_to_preparing_again};
 use crate::app::{Checker, Failure, Inner};
 use crate::batch::{
-    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, Pending, Previewed,
-    Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
+    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Pending,
+    Previewed, Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
 };
 use crate::grant::{AppId, Rights};
 use crate::housekeeping::Housekeeping;
@@ -445,7 +445,7 @@ impl Writer {
                         return Err(Reject::Timeout.into());
                     }
                     steps.extend(found?);
-                    if steps.len() > MAX_STEPS {
+                    if steps.len() > MAX_ROWS {
                         return Err(Reject::TooLarge.into());
                     }
                 }

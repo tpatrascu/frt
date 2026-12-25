@@ -2,9 +2,9 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). Phases A to F are done. Of F, two tests wait for fdb, and one of them shows that **an app can find out hidden values**
+- **Results:** [store_s1_results.md](store_s1_results.md). All phases are done, but **S1 is not finished.** The results of phase G name [seven problems](store_s1_results.md#what-has-to-change-before-s2) that have to be solved before S2
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
-- **Waiting on you:** four changes in fdb (also section 4). Phase G needs all of them, and phase F the last two
+- **Waiting on you:** three changes in fdb (also section 4), and how to solve the four other problems. The fourth change in fdb, FI-14, is done
 
 ## 1. Goal
 
@@ -50,7 +50,7 @@ I tested fdb with a separate program, used as the store would use it. **The disk
 | **`UPDATE` and `DELETE` hold the writer after they are cancelled,** because their rows must be undone. For 2,000 rows of 100 KB, it took another 3 to 5 s, with three such programs at once | The store never runs the statement of an app. It computes the new rows with a `SELECT` (phase D) |
 | Queries end less than 1 ms after they are cancelled: joins, `LIKE`, endless series. **A large `ORDER BY` can take up to 0.33 s,** measured in phase B with 64 MiB of memory. With 8 MiB it took at most 40 ms | The time limit works for everything that only reads, except for large sorts. Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
 | **A cancelled stream can end without an error,** as if it were complete. Found in phase B: this happened in up to 54 of 60 attempts, although fdb's documentation promises `Cancelled`. Fixed in fdb `15f00cc` | The store looks at the token after every batch, and drops whatever came after it was cancelled. It keeps doing so |
-| **Planning a query does not count long values.** Reading 200 MB in 2,000 rows used 306 MB with a limit of 16 MiB. Measured again on 2026-12-25: fdb reads long values for its statistics, and an index scan reads 64 rows before it checks their size. Otherwise the limit is kept | Only fdb can solve this ([section 4](#4-decisions-and-one-change-in-fdb)) |
+| **Planning a query does not count long values.** Reading 200 MB in 2,000 rows used 306 MB with a limit of 16 MiB. Measured again on 2026-12-25: fdb reads long values for its statistics, and an index scan reads 64 rows before it checks their size. Otherwise the limit is kept | Fixed in fdb `20d3cba` ([section 4](#4-decisions-and-one-change-in-fdb)) |
 | **Preparing an `UPDATE` or `DELETE` inside an open transaction takes 5 ms,** at 10,000 rows as well as at a million. Outside it takes 0.05 ms, and running it 0.16 ms | Everything is prepared in advance |
 | An open transaction that has changed a row lets every other write to this row fail | Only the writer thread ever writes, also for a `Preview` |
 | `COMMIT` and `SHOW` are refused if their kind is not allowed. A hidden column or table "does not exist", also in the original error | As in the spec |
@@ -117,7 +117,7 @@ D1 to D4 were accepted on 2026-12-25.
 | **D3** | **SQL statements are registered,** like queries. A batch contains only number and parameters | Prepared in advance, and no hostile SQL reaches fdb's parser | Sending SQL text belongs to the right "own queries" of S4 |
 | **D4** | **A batch may use the writer for 0.5 s,** not for the 2 s of a query | Everybody else waits meanwhile, also changes from other devices | An app can stop the store for 2 s again and again |
 
-**Needed in fdb: [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit).** Planning a query and reading through an index can use many times the allowed memory if rows are long. The store cannot prevent it, since the memory is used before it sees the first batch. Until then, "an app cannot exceed a limit" does not hold, and phase G cannot be completed. Phases A to F do not depend on it.
+**Needed in fdb: [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit).** Planning a query and reading through an index can use many times the allowed memory if rows are long. The store cannot prevent it, since the memory is used before it sees the first batch. **Done on 2026-12-25** in fdb `20d3cba`, and the test for it always runs.
 
 **Also needed in fdb: a large sort must notice that it is cancelled.** `ORDER BY` uses the sort of the standard library, which cannot be stopped. fdb already has one that can (`stop::sort`). Until then, a query can exceed its time by up to 0.33 s. It only holds its own thread meanwhile. In phase D this would hold up the writer, so the queries for SQL statements get less memory there.
 
@@ -221,7 +221,7 @@ This fails if any title begins with "s", even if the app may not see that row, a
    A counter that was `NULL` stays `NULL`. This goes into `expect`, because the sum would do something on a device where it has a number.
 3. `DELETE` works the same way without new values. `INSERT ... SELECT` runs its query, and `INSERT ... VALUES` is turned into one. The store fills in the defaults.
 4. **Refuse at installation,** with a reason for the developer: `MERGE`, `TRUNCATE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, `RETURNING`, changing a key column, views as targets, and more than one statement. Each of them can be added later. Conditions on other rows, such as a subquery, get a warning, because no other device checks them.
-5. Stop after 10,000 rows, 32 MB or 0.5 s, and answer `Rejected(TooLarge)` or `Timeout`. Nothing has been written then.
+5. Stop after 10,000 rows (2,000 since phase G), 32 MB or 0.5 s, and answer `Rejected(TooLarge)` or `Timeout`. Nothing has been written then.
 6. A later step must see the earlier ones. Only for a batch with an SQL step after another step, apply the earlier ones to a transaction in the session of the app, run the query there, and always roll back.
 7. `Preview` does steps 1 to 7 of the path and returns the changed rows with their visible columns. It runs on the writer thread, but after all waiting changes. It uses up the turn of its app, so a batch right behind it comes after those of the others.
 
@@ -266,6 +266,8 @@ This fails if any title begins with "s", even if the app may not see that row, a
 
 ## 11. G — Measure and decide
 
+**Done,** see the [results](store_s1_results.md#g--measure-and-decide). The design has to change.
+
 On an idle computer, with the disk sync on:
 
 1. **A change comes back:** from the call until a reader with the rights of the app has the change of a live view. The view lives in memory and holds 200 of the rows. Measure with 100,000 and ten million rows, by key and by SQL, with 0 and 100 changes in the outbox, and with four expensive queries of another app at the same time.
@@ -286,9 +288,10 @@ cargo run --locked --release -p frt-sim -- --test twins --runs 300        # from
 ```
 
 - **Independent runs go side by side,** but at most as many as the computer has cores to spare, and never during a measurement.
-- Runs that do not measure the disk use a directory in memory.
+- Runs and tests that do not measure the disk use a directory in memory. One test fails if the disk is busy.
 - The test `hostile` measures how long an app waits. If it fails on a busy computer, repeat it on a quiet one.
 - Copies with planted mistakes get their own build directory.
+- `cargo run --release -p frt-sim --example store_times -- MODE [ROWS]` measures what phase G has measured. `TMPDIR` must be on a disk then.
 - Each phase leaves everything passing and is one commit.
 
 ## 13. Main risks
@@ -298,6 +301,6 @@ cargo run --locked --release -p frt-sim -- --test twins --runs 300        # from
 | The computed rows differ from what fdb would do | D, comparison with fdb | Refuse more kinds of statements at installation. Every refused kind is one less to compare |
 | Something is written between check and commit | F, random runs | One thread writes. Only `own.rs` can begin a transaction |
 | An app learns something from the order of the checks | F, twin test | Rights first, reasons afterwards |
-| Large batches hold up everybody. 10,000 steps took [0.33 s](sync_two_stores_results.md#times) | G | Lower the limit of rows per batch for apps, not for importers |
-| fdb does not limit memory for long rows in time | G | Everything else can be finished. The limit is then listed as not kept, and S1 stays open |
+| Large batches hold up everybody. 10,000 steps took [0.33 s](sync_two_stores_results.md#times) | G | Lower the limit of rows per batch for apps, not for importers. *Since phase G: 2,000 for apps, but long rows still take too long* |
+| fdb does not limit memory for long rows in time | G | Did not happen. It is the three other changes in fdb that keep S1 open |
 | Preparing everything again after each change of rights takes long with many apps | A | Prepare only when the app calls the next time |

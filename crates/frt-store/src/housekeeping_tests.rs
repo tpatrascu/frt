@@ -10,7 +10,7 @@ use frt_sync::schema::ColumnType;
 use frt_sync::value::Value;
 
 use crate::app::{App, Package, Query};
-use crate::batch::{BatchStep, ChangeBatch, Reject, RowStep, Submitted};
+use crate::batch::{BatchStep, ChangeBatch, MAX_ROWS, Reject, RowStep, Submitted};
 use crate::errors::Error;
 use crate::grant::AppId;
 use crate::index::Index;
@@ -372,6 +372,10 @@ fn after_a_crash_the_indexes_are_as_requested() {
     until(&names(&["3"]));
     store.remove(APP).unwrap();
     until(&[]);
+    // The index is gone from the list a little earlier than the store learns of it.
+    while store.housekeeping().indexes_dropped < 3 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     *store.own().hook.lock().unwrap() = None;
 
     let copies = std::mem::take(&mut *copies.lock().unwrap());
@@ -691,7 +695,7 @@ fn a_database_that_is_full_for_a_statement_is_cleaned_too() {
     }
     let title = text(&"x".repeat(100));
     let new = |id| BatchStep::Row(insert(id, &[("title", title.clone())]));
-    let mut steps: Vec<_> = (0..2_000).map(|id| new(1_000 + id)).collect();
+    let mut steps: Vec<_> = (1..MAX_ROWS as u64).map(|id| new(1_000 + id)).collect();
     steps.push(BatchStep::Sql {
         statement: 0,
         params: vec![],

@@ -115,6 +115,10 @@ type Hook = Box<dyn FnMut(Moment) + Send>;
 /// it fail or copy the files as they are then.
 pub type WriteHook = Arc<dyn Fn(Point) -> SyncResult<()> + Send + Sync>;
 
+/// Something with the whole database, see
+/// [`Store::run_unlimited`](crate::store::Store::run_unlimited).
+pub type UnlimitedJob<T> = Box<dyn FnOnce(&Arc<Database>) -> T + Send>;
+
 /// The rights of all apps, as fdb has them.
 pub(crate) type AllRights = BTreeMap<AppId, Arc<Rights>>;
 
@@ -287,6 +291,10 @@ impl Own {
 
     pub(crate) fn schema(&self) -> &StoreSchema {
         &self.schema
+    }
+
+    pub(crate) fn run_unlimited<T>(&self, job: UnlimitedJob<T>) -> T {
+        job(self.store.db())
     }
 
     /// The most memory that a query can be allowed.

@@ -7,13 +7,18 @@ use std::collections::BTreeSet;
 use std::sync::mpsc::Receiver;
 
 use frt_sync::apply::Problem;
-use frt_sync::change::{Change, MAX_CHANGE_BYTES, MAX_STEPS, Malformed, Op, Step};
+use frt_sync::change::{Change, MAX_CHANGE_BYTES, Malformed, Op, Step};
 use frt_sync::schema::{ColumnNo, Table, TableNo};
 use frt_sync::value::{Key, Row, Value, row_bytes};
 
 use crate::answer::Answer;
 use crate::grant::{Rights, TableRights};
 use crate::schema::StoreSchema;
+
+/// The most rows that a batch of an app can change, also through its statements. Fewer than a change
+/// can have, because everybody else waits for the batch: with ten million rows, 10,000 of them took
+/// up to a second.
+pub const MAX_ROWS: usize = 2_000;
 
 /// Steps that are saved completely or not at all. All of them are about the same space.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -254,7 +259,7 @@ impl ChangeBatch {
             }
             bytes += 8 * step.add.len();
         }
-        self.steps.len() > MAX_STEPS || bytes > MAX_CHANGE_BYTES
+        self.steps.len() > MAX_ROWS || bytes > MAX_CHANGE_BYTES
     }
 }
 

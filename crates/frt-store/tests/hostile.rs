@@ -284,7 +284,7 @@ impl Hostile<'_> {
                         attack,
                         session,
                         &mut number,
-                        (0..10_001).map(delete).collect(),
+                        (0..2_001).map(delete).collect(),
                     );
                 }
                 "batches with many rows" => {
@@ -296,7 +296,7 @@ impl Hostile<'_> {
                     };
                     let steps = (0..2_000).map(|id| step(op, self.space, from + id, title));
                     self.batch(attack, session, &mut number, steps.collect());
-                    let steps = (0..10_000).map(|id| step(Op::Update, self.space, id + 1, None));
+                    let steps = (0..2_000).map(|id| step(Op::Update, self.space, id + 1, None));
                     self.batch(attack, session, &mut number, steps.collect());
                 }
                 "endless statement" | "statement with much memory" => {

@@ -10,7 +10,6 @@ use fdb::{
     CancelToken, ExecBatch, IngestDelta, IngestTarget, PreparedStatement, SqlResult, SqlSession,
     StatementKind,
 };
-use frt_sync::change::MAX_STEPS;
 use frt_sync::schema::{ColumnNo, ColumnType, MAX_CHANGE_ROW_BYTES, TableNo};
 use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
@@ -19,7 +18,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::answer::{Answer, is_outdated};
-use crate::batch::{BatchStep, ChangeBatch, Pending, Previewed, RowStep, column_name};
+use crate::batch::{BatchStep, ChangeBatch, MAX_ROWS, Pending, Previewed, RowStep, column_name};
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Limits, Rights, quoted};
 use crate::index::Index;
@@ -724,7 +723,7 @@ fn steps(
     while let Some(batch) = stream.next_batch() {
         let batch = batch.map_err(Failure::Running)?;
         rows += batch.num_rows();
-        if rows > MAX_STEPS {
+        if rows > MAX_ROWS {
             return Err(Failure::TooLarge);
         }
         let mut values = Vec::new();

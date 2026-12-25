@@ -673,7 +673,7 @@ fn a_failing_calculation_does_not_tell_what_hidden_rows_contain() {
 fn large_batches_can_be_divided() {
     let mut test = Test::new(&editor());
     let steps = |count: u64| (0..count).map(|id| delete(1_000 + id)).collect::<Vec<_>>();
-    assert_eq!(test.reject(steps(10_001)), Reject::TooLarge);
+    assert_eq!(test.reject(steps(2_001)), Reject::TooLarge);
     // More bytes than a change can have, although each step alone would be too long as well.
     let long = |id| insert(id, &[("title", text(&"x".repeat(1 << 20)))]);
     assert_eq!(test.reject((0..4).map(long).collect()), Reject::TooLarge);
@@ -689,10 +689,10 @@ fn a_batch_ends_when_its_time_is_over() {
         },
     );
     test.store.own().run(
-        "INSERT INTO tasks (space, id, title) SELECT 7, 100 + g, 't' FROM generate_series(0, 9999) AS s(g)",
+        "INSERT INTO tasks (space, id, title) SELECT 7, 100 + g, 't' FROM generate_series(0, 1999) AS s(g)",
     );
     let begin = Instant::now();
-    let many = (0..10_000).map(|id| done(100 + id)).collect();
+    let many = (0..2_000).map(|id| done(100 + id)).collect();
     assert_eq!(test.reject(many), Reject::Timeout);
     println!(
         "late: {:?}",

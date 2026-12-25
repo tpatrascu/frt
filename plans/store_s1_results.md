@@ -62,7 +62,7 @@ An unaltered copy served as a control, and nothing was found in it.
 - **Another app gets its answers meanwhile.** During the four queries for the time limit, the longest answer took 5 to 8 ms on an idle computer, and up to 85 ms on a busy one.
 - **Batches contain nothing but their rows.** The batches of seven queries were searched for values of hidden rows and columns, without a find.
 - **A panic ends one query,** and its session is not used again. The tests plant the panic just before fdb is called.
-- **Open: memory with long rows** waits for [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit), **and time with large sorts** for a sort in fdb that can be cancelled. Both have a test that is ignored until then. The second one was found late, because on a busy computer the sort got less far in its 300 ms.
+- **Open: memory with long rows** waits for [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit), **and time with large sorts** for a sort in fdb that can be cancelled. Both have a test that is ignored until then. *Since phase G, the memory is limited, and its test always runs.* The second one was found late, because on a busy computer the sort got less far in its 300 ms.
 
 **Planted mistakes.** I tried 25, each in a copy of the code. In the first round, the tests missed four, and two more made them hang instead of fail. Now 24 are found. An unaltered copy served as a control, and nothing was found in it. Not found is a `ROLLBACK` that is not repeated when the rights of another app change. The store then only throws away a session and makes a new one, or very rarely says `Revoked` instead of `Busy`.
 
@@ -280,3 +280,114 @@ I also put back both mistakes that were corrected in this phase. The runs find t
 - **G:** Near 32 MB, the size of a change still counts hidden columns. This was already open after phase C, and nobody has tried to use it.
 - **G:** Queries that overlap all the time still prevent dropping indexes and beginning a new log. This was open after phase E. The hostile test does not run long enough to show how far the log grows.
 - **After fdb has changed:** run both ignored tests, and remove the exception from the twin test.
+
+## G — Measure and decide
+
+**Done** on 2026-12-25. Measured with fdb `20d3cba` and checked with `e2eed3d`, which came meanwhile. **S1 is not finished: three limits do not hold, and the target time is missed while another app runs expensive queries.** What has to change before S2 is [at the end](#what-has-to-change-before-s2). The program is `store_times` in the examples of `frt-sim`. Everything was measured with the disk sync on, except the table about rights.
+
+**fdb.** FI-14 is there, and the memory limit now holds with long rows: 400 rows of 1 MB need 0.13 MB for the ids and 17 MB for the texts, with a limit of 16 MiB. The three other changes are missing. I ran their four tests again with both versions, and all of them fail. A large sort ended up to 0.44 s late this time.
+
+### A change comes back
+
+From the call until the app has the change in its live view, 50 changes per second, 2,400 for each line:
+
+| Rows in the table | Queries of another app | Median | p99 | Disk alone, p99 |
+| --- | --- | --- | --- | --- |
+| 100,000 | None | 2.5 ms | **3.8 ms** | 2.5 ms |
+| 10,000,000 | None | 2.6 ms | **3.8 ms** | 2.4 ms |
+| 100,000 | Four expensive ones | 2.4 to 2.8 ms | **15 to 43 ms**, five runs | 11 to 43 ms |
+| 10,000,000 | Four expensive ones | 2.4 to 2.9 ms | **8 to 19 ms**, five runs | 5 to 19 ms |
+
+- **Without expensive queries, the target of 8 ms holds,** also with ten million rows. By key or by SQL, and with 0 or 100 changes in the outbox, p99 is between 3.6 and 4.3 ms.
+- **With four expensive queries, all ten runs miss it.** The best had 8.3 ms, while the disk alone had 4.7 ms. This and one more run used the newer fdb.
+- **The disk is a large part of it, but not all.** "Disk alone" is a sync of 4 KB after each change, in the same run. This disk sometimes has slow phases, also when nothing else runs. Busy processors alone, without a database, only raised its p99 from 3 to 4 ms to 4 to 7 ms. In memory, a trial with the fdb before had a p99 of 4.4 ms with the same queries.
+- **A lower priority for the threads of the queries does not help:** 4.0 instead of 4.4 ms in the same trial.
+
+### A table with ten million rows
+
+| Operation | Time | Files | Longest wait of another write |
+| --- | --- | --- | --- |
+| Load it, 50,000 rows at a time, without a disk sync | 187 s | 3.0 GB | |
+| Create an index | 45 to 71 s, five runs | **The log grows to 2.5 GB,** all files to 5.9 GB | **2.7 s.** In two of the runs, two writes got `Timeout` |
+| Drop it | 0.6 to 4.7 s | | 1.9 s. In three of the runs, one to three writes got `Timeout` |
+| Move it, 50,000 rows at a time | 215 s | 3.0 to 6.2 GB, log at most 173 MB | **1.9 s** |
+| Move 1,000,000 rows, 5,000 at a time | 21 s, so just as fast | log at most 84 MB | 0.31 s |
+| First round of housekeeping after opening | 22 s | | 0.36 s |
+
+I did not find out what exactly holds up the writes around an index. Right after creating it, housekeeping also makes a checkpoint of the long log, and the disk is busy with it.
+
+### What rights and statements cost
+
+Median, without a disk sync, one row:
+
+| | 100,000 rows | 10,000,000 rows |
+| --- | --- | --- |
+| Change by key, app that sees everything | 0.38 ms | 0.42 ms |
+| Change by key, app with a condition and a hidden column | 0.42 ms | 0.43 ms |
+| The same two by SQL | 0.44 and 0.46 ms | 0.47 and 0.46 ms |
+| `frt-sync` alone, without an app | 0.19 ms | 0.18 ms |
+| `UPDATE` in fdb alone, as the app | 0.02 ms | 0.05 ms |
+| Query by key through the store | 0.06 ms | 0.08 ms |
+| The same in fdb alone, as the app | 0.02 ms | 0.03 ms |
+
+So an app costs about 0.2 ms per change: for reading and checking with its rights, its answers and used bytes, and the way to the other thread and back. I did not measure these separately. A statement costs up to 0.06 ms more than the same change by key. Next to the disk, none of this matters.
+
+### The largest batch
+
+With the old limit of 10,000 rows and ten million rows in the table, **one batch held up everybody for up to 1.1 s.** Statements over 10,000 rows, and 10,000 rows far apart, always got `Timeout`. The store looks at the time only until it begins to save, and saving takes as long again. **So the limit for apps is 2,000 rows now:**
+
+| Batch | 100,000 rows | 10,000,000 rows |
+| --- | --- | --- |
+| 2,000 neighbours by key or SQL | 0.13 s | 0.18 s |
+| 2,000 rows far apart | 0.15 s, and **0.70 s and one `Timeout` in a slow phase of the disk** | 0.40 s |
+| 1,900 new texts of 2 KB | 0.22 s, and **5.0 s in a slow phase** | 0.25 s, and **5.0 s in a slow phase** |
+| 500 rows of 7.5 KB, only a counter changes | 0.18 s | 0.17 s |
+| **2,000 rows of 7.5 KB, only a counter changes** | **2.6 s** | **2.4 s** |
+| A statement that never ends | `Timeout` after 0.50 s, at most 0.98 s | `Timeout` after 0.50 s, at most 0.58 s |
+
+These are the longest of ten or more batches. In the slow phases, writing 4 MB without a database also took up to 1.3 s.
+
+### Several apps
+
+- **Hostile apps add up.** With one, two and three of them, another app waits for up to 0.53, 1.07 and 1.51 s for each write.
+- **Queries that overlap all the time make the log grow without end:** 211 MB after 30 s with 10,000 rows per second, and nothing stops it. Without them it stays at 65 MB or less, as intended.
+
+### Checks
+
+All tests, all random runs and the slow tests pass, except the four that wait for fdb. Three older tests had failed first, two of them also with the code of phase F:
+
+- **The test for indexes after a crash** stopped listening too early if the files were on a disk. Now it waits for the store.
+- **The idle test over a minute** gave its batches 60 s, so an old deadline woke a thread within that minute. Now it gives them 2 s. With the real 0.5 s, this cannot happen.
+- **A test sent 2,000 rows and a statement,** which is more than the new limit.
+
+`a_long_log_does_not_wait_for_a_pause` fails when the disk is busy, also with the code of phase F. Like all tests that do not measure the disk, it needs a directory in memory.
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **An app can change at most 2,000 rows in a batch, not 10,000** | See above. The [plan](store_s1_plan.md#13-main-risks) names this answer. Changes from other devices can still have 10,000 |
+| **No smaller limit for bytes yet,** although long rows need one | The bytes of a change count hidden columns too. A limit that is easy to reach would tell an app how long hidden values are. Without counting them, long hidden values would escape it |
+| The store has `run_unlimited`, which gives the database to the program that measures | Live views and moving tables come in S2 and S3 |
+| The test for memory is a program of its own | It counts the memory of the whole process |
+
+### What has to change before S2
+
+| # | Problem | Who | Proposal |
+| --- | --- | --- | --- |
+| 1 | An app can find out hidden values with a calculation that fails | fdb | Check the rights first |
+| 2 | An open query stops all writing after about 190 batches | fdb | Drop versions that no transaction sees |
+| 3 | A large sort exceeds its time by up to 0.44 s | fdb | Use the sort that can be cancelled |
+| 4 | Long rows hold up everybody for up to 2.6 s | Store | A limit of about 8 MB for the rows of a batch, before and after. How hidden columns count has to be decided |
+| 5 | Several hostile apps add up | Store | Turns by used time instead of by batches, so an app that has used 0.5 s waits longer |
+| 6 | More than 8 ms p99 during expensive queries | Open | First find out how much is this disk, by repeating the runs on another one. Then try fewer threads for queries |
+| 7 | Creating a large index holds up writes for up to 2.7 s | Open | Find the cause first. Until then, create large indexes only when the user is idle |
+
+**For S3:** move tables in portions of 5,000 rows, not 50,000. It takes no longer.
+
+### Open for the next steps
+
+- An app can make the log grow with queries that overlap. A pause without queries now and then would solve it, and would delay queries by up to 2 s.
+- *Not measured:* the 16 bytes that each transaction leaves in the log of every checkpoint.
+- Near 32 MB, the size of a change still counts hidden columns. This belongs to problem 4.
+- After fdb has changed: run the four ignored tests, and remove the exception from the twin test.

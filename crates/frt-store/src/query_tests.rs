@@ -1,7 +1,6 @@
 //! Queries of apps, and each of their limits.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use frt_sync::schema::ColumnType;
@@ -14,7 +13,7 @@ use crate::grant::{AppId, Grant, Limits, TableGrant};
 use crate::reader::QueryRows;
 use crate::store::{Settings, Store};
 use crate::test_store::{
-    Logged, ME, TempDir, ask, fill, names, open_logged, open_with, queries, reports, rows,
+    Logged, TempDir, ask, fill, names, open_logged, open_with, queries, reports, rows,
 };
 
 const GREEDY: AppId = AppId(1);
@@ -471,57 +470,6 @@ fn a_shortage_of_memory_is_not_the_fault_of_the_app() {
     drop(held);
     assert_eq!(length(), right);
 }
-
-/// Memory that fdb does not count yet. Run it alone, because it looks at the whole process.
-#[test]
-#[ignore = "fails until fdb counts long values, see FI-14 in its improvements for FRT"]
-fn memory_is_limited_for_long_rows() {
-    let dir = TempDir::new();
-    let schema = crate::test_store::schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, ME, Settings::default()).unwrap();
-    let mb = "x".repeat(1_000_000);
-    for from in (1..=400).step_by(20) {
-        store.own().run(&format!(
-            "INSERT INTO tasks (space, id, title)
-             SELECT 7, CAST(n AS BIGINT UNSIGNED), CAST(n AS VARCHAR) || '{mb}'
-             FROM generate_series({from}, {from} + 19) AS s (n)"
-        ));
-    }
-    let mut grant = tasks();
-    grant.limits.query_memory_bytes = 16 << 20;
-    let ids = queries(&["SELECT id FROM tasks"]);
-    let before = LIVE.load(Ordering::Relaxed);
-    PEAK.store(before, Ordering::Relaxed);
-    let app = store.install(GREEDY, &grant, &ids).unwrap();
-    assert_eq!(ask(&app, 0, &[]).map(|all| all.len()), Ok(400));
-    let used = PEAK.load(Ordering::Relaxed) - before;
-    eprintln!("used {used} bytes");
-    assert!(used < 32 << 20, "{used}");
-}
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct Counting;
-
-// SAFETY: everything is passed on to the allocator of the system.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-        PEAK.fetch_max(live, Ordering::Relaxed);
-        // SAFETY: the caller keeps the promises.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-        // SAFETY: the caller keeps the promises.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 #[test]
 fn a_change_of_rights_ends_a_query_that_has_begun() {

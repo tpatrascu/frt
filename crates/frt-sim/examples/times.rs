@@ -10,9 +10,6 @@
 //! not be in memory.
 
 use std::collections::VecDeque;
-use std::error::Error;
-use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,18 +23,17 @@ use frt_sync::tx::{DeviceId, Limit, Tx};
 use frt_sync::tx_fdb::FdbStore;
 use frt_sync::value::{Key, Value};
 
-use fdb::exec::batch::rows_to_record_batch;
-use fdb::{Database, DbConfig, ExecBatch, IngestDelta, SqlSession};
+use fdb::{ExecBatch, SqlSession};
 
 #[path = "../src/crash_copy.rs"]
 mod crash_copy;
+mod measure;
 #[path = "../src/tables.rs"]
 #[allow(dead_code)]
 mod tables;
 
+use measure::{Result, TempDir, open, part, size, sync_disk};
 use tables::{TASK_TITLE, TASKS};
-
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const SPACE: u64 = 1;
 const HOME: DeviceId = DeviceId(1);
@@ -51,23 +47,6 @@ const LIVE: u64 = 100_000;
 
 /// Messages as bytes, with the device that each is for.
 type Encoded = Vec<(DeviceId, Vec<u8>)>;
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Result<Self> {
-        let name = format!("frt_times_{}_{name}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&path)?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 struct Setup {
     schema: Schema,
@@ -103,10 +82,8 @@ impl<'a> Device<'a> {
             "CREATE MATERIALIZED VIEW live REFRESH SYNC IN MEMORY AS \
              SELECT space, id, title, votes FROM tasks WHERE done = false",
         )?;
-        // The files were just written or copied. Without this, the first commits would wait until
-        // the system has put gigabytes on the disk.
-        if sync && !Command::new("sync").status()?.success() {
-            return Err("sync has failed".into());
+        if sync {
+            sync_disk()?;
         }
         let device = Self {
             store,
@@ -185,29 +162,6 @@ impl<'a> Device<'a> {
     }
 }
 
-fn open(path: &Path, cache_mib: usize, sync: bool) -> Result<Arc<Database>> {
-    let mut config = DbConfig {
-        sync_on_commit: sync,
-        ..DbConfig::default()
-    };
-    config.buffer_pool_pages = cache_mib * 1024 * 1024 / config.page_size;
-    Ok(Arc::new(Database::open(path, config)?))
-}
-
-fn size(path: &Path) -> Result<u64> {
-    let mut sum = 0;
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let data = entry.metadata()?;
-        sum += if data.is_dir() {
-            size(&entry.path())?
-        } else {
-            data.len()
-        };
-    }
-    Ok(sum)
-}
-
 fn encoded(messages: Vec<Outgoing>) -> Encoded {
     (messages.into_iter())
         .map(|outgoing| (outgoing.to, outgoing.message.encode()))
@@ -218,28 +172,8 @@ impl Setup {
     /// Files with all rows and without a space.
     fn load(&self, name: &str) -> Result<TempDir> {
         let dir = TempDir::new(name)?;
-        let begin = Instant::now();
-        let db = open(&dir.0, 256, false)?;
-        FdbStore::open_unsynced(Arc::clone(&db), self.schema.clone())?;
-        let mut from = 0;
-        while from < self.rows {
-            let to = (from + 50_000).min(self.rows);
-            let rows: Vec<_> = (from..to).map(|id| task(id, self.stride())).collect();
-            let target = db.ingest_target("tasks")?;
-            let weights = vec![1; rows.len()];
-            let batch = rows_to_record_batch(target.schema(), &rows)?;
-            let rows = ExecBatch::with_weights(batch, weights.into())?;
-            let mut txn = db.begin_owned_txn();
-            txn.apply_zset(&[IngestDelta { target, rows }])?;
-            txn.commit()?;
-            from = to;
-        }
-        db.checkpoint()?;
-        drop(db);
-        if self.rows > LIVE {
-            let (time, mb) = (begin.elapsed(), size(&dir.0)? / 1_000_000);
-            println!("{} rows, {mb} MB, in {time:.1?}", self.rows);
-        }
+        let row = |id| task(id, self.stride());
+        measure::load(&dir.0, &self.schema, self.rows, row)?;
         Ok(dir)
     }
 
@@ -336,7 +270,7 @@ fn task(id: u64, stride: u64) -> Vec<fdb::Value> {
 /// The median, the time that 5 % exceed, and the longest.
 fn middle(mut times: Vec<Duration>) -> String {
     times.sort();
-    let at = |part: usize| times[(times.len() * part / 100).min(times.len() - 1)];
+    let at = |percent| part(&times, percent);
     format!(
         "{:.2?} (95 %: {:.2?}, longest: {:.2?})",
         at(50),

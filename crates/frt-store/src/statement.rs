@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::ops::ControlFlow;
 
-use frt_sync::change::{MAX_STEPS, Op};
+use frt_sync::change::Op;
 use frt_sync::schema::{ColumnNo, ColumnType, Table, TableNo};
 use frt_sync::value::{Row, Value};
 use sqlparser::ast::{
@@ -19,7 +19,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
 use crate::app::Query;
-use crate::batch::{RowStep, column_name};
+use crate::batch::{MAX_ROWS, RowStep, column_name};
 use crate::deep::with_deep_stack;
 use crate::grant::{Rights, TableRights, quoted};
 use crate::schema::StoreSchema;
@@ -460,7 +460,7 @@ impl<'a> Compiler<'a> {
                     "SELECT {} FROM ({source}) AS new ({}) LIMIT {}",
                     select.join(", "),
                     names.join(", "),
-                    MAX_STEPS + 1
+                    MAX_ROWS + 1
                 );
                 let nulls = vec!["NULL"; columns.len()].join(", ");
                 let count = format!("SELECT * FROM ({source}) AS new UNION ALL SELECT {nulls}");
@@ -721,7 +721,7 @@ impl Changes {
             "SELECT {} FROM {}{condition} LIMIT {}",
             select.join(", "),
             target.text,
-            MAX_STEPS + 1
+            MAX_ROWS + 1
         );
         let old = |no: ColumnNo| Old {
             column: target.column(no).into(),
