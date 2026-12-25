@@ -1,0 +1,19 @@
+//! One database for several apps, each with its own rights and limits.
+//!
+//! An app is hostile. It gets an [`app::App`], whose sessions run as a user of fdb with the rights
+//! from a [`grant::Grant`]. Everything that runs without a user is in [`own`].
+
+pub mod answer;
+pub mod app;
+pub mod errors;
+pub mod grant;
+pub mod own;
+pub mod schema;
+pub mod store;
+
+#[cfg(test)]
+mod crash_tests;
+#[cfg(test)]
+mod rights_tests;
+#[cfg(test)]
+mod test_store;

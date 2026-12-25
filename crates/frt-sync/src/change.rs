@@ -464,19 +464,19 @@ pub(crate) fn decode_effect(schema: &Schema, bytes: &[u8]) -> Result<Vec<RowChan
 }
 
 /// Writes the parts of a message.
-pub(crate) struct Writer(pub(crate) Vec<u8>);
+pub struct Writer(pub Vec<u8>);
 
 impl Writer {
-    pub(crate) fn bytes(&mut self, bytes: &[u8]) {
+    pub fn bytes(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
 
-    pub(crate) fn number(&mut self, number: u16) {
+    pub fn number(&mut self, number: u16) {
         self.bytes(&number.to_le_bytes());
     }
 
     /// A length in bytes or a number of elements.
-    pub(crate) fn length(&mut self, length: usize) {
+    pub fn length(&mut self, length: usize) {
         let length = u32::try_from(length).expect("a change has at most MAX_CHANGE_BYTES");
         self.bytes(&length.to_le_bytes());
     }
@@ -492,26 +492,26 @@ impl Writer {
 }
 
 /// The bytes that were not read yet.
-pub(crate) struct Reader<'a>(pub(crate) &'a [u8]);
+pub struct Reader<'a>(pub &'a [u8]);
 
 impl<'a> Reader<'a> {
-    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
+    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
         let (array, rest) = self.0.split_first_chunk().ok_or(Malformed::Truncated)?;
         self.0 = rest;
         Ok(*array)
     }
 
-    pub(crate) fn number(&mut self) -> Result<u16, Malformed> {
+    pub fn number(&mut self) -> Result<u16, Malformed> {
         Ok(u16::from_le_bytes(self.array()?))
     }
 
-    pub(crate) fn length(&mut self) -> Result<usize, Malformed> {
+    pub fn length(&mut self) -> Result<usize, Malformed> {
         let length = u32::from_le_bytes(self.array()?);
         usize::try_from(length).map_err(|_| Malformed::Truncated)
     }
 
     /// Read a length and return that many bytes behind it.
-    pub(crate) fn record(&mut self) -> Result<Reader<'a>, Malformed> {
+    pub fn record(&mut self) -> Result<Reader<'a>, Malformed> {
         let length = self.length()?;
         let (record, rest) = self
             .0
@@ -522,7 +522,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Read `count` elements that take at least `min_len` bytes each.
-    pub(crate) fn list<T>(
+    pub fn list<T>(
         &mut self,
         count: usize,
         min_len: usize,
@@ -549,7 +549,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub(crate) fn end(&self) -> Result<(), Malformed> {
+    pub fn end(&self) -> Result<(), Malformed> {
         if self.0.is_empty() {
             Ok(())
         } else {

@@ -283,6 +283,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "frt-store"
+version = "0.1.0"
+dependencies = [
+ "fdb",
+ "frt-sync",
+ "sqlparser",
+]
+
+[[package]]
 name = "frt-sync"
 version = "0.1.0"
 dependencies = [

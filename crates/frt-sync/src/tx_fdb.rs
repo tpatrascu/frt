@@ -10,8 +10,8 @@ use std::sync::Arc;
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::index::key::encode_scan_bounds;
 use fdb::{
-    ColumnDef, DataType, Database, ExecBatch, IndexId, IngestDelta, OwnedTransaction, RowId,
-    TableId,
+    ColumnDef, DataType, Database, ExecBatch, IndexId, IngestDelta, OrdValue, OwnedTransaction,
+    RowId, TableId,
 };
 
 use crate::change::{Change, decode_effect, encode_effect};
@@ -52,6 +52,12 @@ const OUTBOX_STATE: usize = 4;
 const STATE_APPLIED: i32 = 0;
 const STATE_BLOCKED: i32 = 1;
 
+/// What fdb fills in for a column that an app cannot see or did not give. `NULL` if it is not here.
+///
+/// The rules do not know them: the device of the author fills them in, so that a change contains
+/// the value itself. They must be valid for their columns.
+pub type Defaults = BTreeMap<(TableNo, ColumnNo), Value>;
+
 /// A database with the shared tables and those of the store.
 pub struct FdbStore {
     db: Arc<Database>,
@@ -77,6 +83,15 @@ impl FdbStore {
 
     /// The same without that condition. Only for tests, which do not simulate a power failure.
     pub fn open_unsynced(db: Arc<Database>, schema: Schema) -> Result<Self> {
+        Self::open_with_defaults(db, schema, &Defaults::new())
+    }
+
+    /// The caller makes sure that the database syncs its commits, see [`FdbStore::open`].
+    pub fn open_with_defaults(
+        db: Arc<Database>,
+        schema: Schema,
+        defaults: &Defaults,
+    ) -> Result<Self> {
         let page_size = db.config().page_size;
         if page_size < MIN_PAGE_SIZE {
             return Err(Error::Bug(format!(
@@ -85,7 +100,7 @@ impl FdbStore {
         }
         let mut tables = Vec::new();
         for (no, table) in schema.tables() {
-            tables.push(open_shared(&db, &schema, no, table)?);
+            tables.push(open_shared(&db, &schema, defaults, no, table)?);
         }
         let unique = (schema.unique())
             .map(|(_, index)| Ok(db.index_by_name(&index.name)?.index_id))
@@ -191,9 +206,23 @@ fn positions(columns: &[ColumnNo]) -> Vec<usize> {
 /// `(name, columns, unique, primary)`, as fdb wants it.
 type IndexSpec = (String, Vec<usize>, bool, bool);
 
-fn open_shared(db: &Database, schema: &Schema, no: TableNo, table: &Table) -> Result<Ids> {
-    let columns = (table.columns.iter())
-        .map(|column| ColumnDef::new(&column.name, data_type(column.ty), column.nullable))
+fn open_shared(
+    db: &Database,
+    schema: &Schema,
+    defaults: &Defaults,
+    no: TableNo,
+    table: &Table,
+) -> Result<Ids> {
+    let columns = (0..)
+        .map(ColumnNo)
+        .zip(&table.columns)
+        .map(|(column_no, column)| {
+            let new = ColumnDef::new(&column.name, data_type(column.ty), column.nullable);
+            match defaults.get(&(no, column_no)) {
+                Some(default) => new.with_default(to_fdb(default)),
+                None => new,
+            }
+        })
         .collect();
     let mut indexes = vec![key_index(&table.name, positions(&table.key))];
     for (_, index) in schema.unique_of(no) {
@@ -201,6 +230,16 @@ fn open_shared(db: &Database, schema: &Schema, no: TableNo, table: &Table) -> Re
         indexes.push((index.name.clone(), columns, true, false));
     }
     open_table(db, &table.name, columns, indexes)
+}
+
+/// Open a table that is not shared. Its key are the first columns, and none can be `NULL`.
+pub fn open_local(
+    db: &Database,
+    name: &str,
+    columns: &[(&str, DataType)],
+    key: usize,
+) -> Result<()> {
+    open_own(db, name, columns, key).map(|_| ())
 }
 
 /// Open a table of the store. Its key are the first columns.
@@ -229,7 +268,16 @@ fn open_table(
     let table = db.table_id(name)?;
     let same_columns = {
         let stored = db.table_schema(table)?.columns;
-        let form = |column: &ColumnDef| (column.name.clone(), column.data_type, column.nullable);
+        let form = |column: &ColumnDef| {
+            let default = column.default.clone().map(OrdValue);
+            let default = default.filter(|value| value.0 != fdb::Value::Null);
+            (
+                column.name.clone(),
+                column.data_type,
+                column.nullable,
+                default,
+            )
+        };
         stored.iter().map(form).eq(columns.iter().map(form))
     };
     // Another unique index could refuse a change that all other devices accept. Ordinary indexes
@@ -251,12 +299,12 @@ fn open_table(
     match key {
         Some(key) if same_columns && unique == expected => Ok(Ids { table, key }),
         _ => Err(Error::Bug(format!(
-            "table '{name}' has other columns or unique indexes than the schema"
+            "table '{name}' has other columns, defaults or unique indexes than the schema"
         ))),
     }
 }
 
-fn to_fdb(value: &Value) -> fdb::Value {
+pub fn to_fdb(value: &Value) -> fdb::Value {
     match value {
         Value::Null => fdb::Value::Null,
         Value::Bool(value) => fdb::Value::Bool(*value),

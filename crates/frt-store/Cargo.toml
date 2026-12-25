@@ -1,0 +1,11 @@
+[package]
+name = "frt-store"
+description = "One database for several apps, each with its own rights and limits"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fdb.workspace = true
+frt-sync.workspace = true
+sqlparser.workspace = true

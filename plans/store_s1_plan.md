@@ -2,7 +2,7 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** record them in `store_s1_results.md` in this directory
+- **Results:** [store_s1_results.md](store_s1_results.md). Phase A is done
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
 - **Waiting on you:** one change in fdb (also section 4). Only phase G needs it
 
@@ -77,6 +77,8 @@ frt/crates/
     src/limits.rs          deadlines, rate, bytes
     src/housekeeping.rs    indexes, VACUUM, checkpoints
     src/answer.rs          answers and errors for apps, from those of fdb
+    src/schema.rs          shared tables with their defaults
+    src/errors.rs          errors for the host
   frt-sync/                small additions, see phase C
   frt-sim/
     src/apps.rs            random runs with several apps, `--test apps`
@@ -118,21 +120,21 @@ D1 to D4 were accepted on 2026-12-25.
 
    ```sql
    frt_members (space, person, role)              -- reader, writer, owner
-   frt_apps    (app, user_name, grant, state)
+   frt_apps    (app, state, grant_now, grant_next)
    frt_answers (session, number, answer)          -- phase C
    frt_usage   (app, bytes)                       -- phase C
    frt_indexes (name, app)                        -- phase E
    ```
 
-   In S1 the host fills `frt_members`. Y2 replaces that with signed entries.
+   In S1 the host fills `frt_members`. Y2 replaces that with signed entries. The last three tables are created with the phases that need them.
 2. Keep the default of every shared column with the schema. `frt-sync` does not know defaults, and should not: the author's store fills them in, so that a change contains the value itself.
 3. Write `grant.rs`. A grant names tables, columns, actions, spaces, an optional condition and the limits. It becomes the statements for one call of `change_rights`.
    - The name of the user is a number, `app_17`, and never comes from the app.
    - The store quotes all names itself. A condition is parsed as **one** expression and printed again, so it cannot contain a second statement. fdb refuses everything in it that could fail.
    - Tables that begin with `frt_`, and rights to a table without its key, are refused.
-4. Make installing safe against crashes. `change_rights` is a transaction of its own, so first save the grant as `changing`, then change the rights, then save it as `ready`. Opening the store repeats what is still `changing`. Removing an app works the same way.
+4. Make installing safe against crashes. `change_rights` is a transaction of its own, so first save the old and the new grant as `changing`, then change the rights, then save the new one as `ready`. Opening the store repeats what is still `changing`. If fdb refuses the new grant, the old one stays. Removing an app works the same way.
 5. One app gets several sessions: one per query thread and one for the writer. All have the user, one worker thread, a memory limit and only the allowed kinds.
-6. Prepare queries and statements at installation, outside of any transaction. If a call fails with `RightsChanged`, `StatementInvalidated` or `IngestTargetInvalid`, prepare again and repeat, at most three times. If preparing fails now, the app has lost the right and gets `Revoked`.
+6. Prepare queries at installation, outside of any transaction. SQL statements follow in phase D. If a call fails with `RightsChanged`, `StatementInvalidated` or `IngestTargetInvalid`, prepare again and repeat. After three attempts, no rights may change until the call has succeeded. If preparing fails now, the app has lost the right and gets `Revoked`.
 7. Write `answer.rs`: one function without a wildcard, so that a new error in fdb stops the build until somebody decides. Only the [fixed list](../specs/frt_ipc.md#2-channels) of errors leaves the store. The original error goes to the log.
 
 **Exit check.** The grant from the [runtime design](../specs/frt_design_v1.md#42-apps-people-and-their-rights) gives exactly its rows and columns. For each of the four actions, one test uses the right and one lacks it. After a crash at every point of installing, changing and removing, the rights equal the saved grant once the store is open again. Changing the rights of one app 1,000 times during queries of another never gives that one an error, unless it has already received a batch.

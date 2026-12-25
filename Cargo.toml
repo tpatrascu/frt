@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/frt-sync", "crates/frt-sim"]
+members = ["crates/frt-sync", "crates/frt-store", "crates/frt-sim"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,8 @@ publish = false
 frt-sync = { path = "crates/frt-sync" }
 # Always the latest commit: run `cargo update fdb` before the checks.
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
+# The version that fdb uses, so that both read SQL in the same way.
+sqlparser = "0.64"
 
 # The random runs should notice an overflow instead of continuing with a wrong number.
 [profile.release]

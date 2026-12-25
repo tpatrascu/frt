@@ -184,7 +184,8 @@ fn column(table: &Table, no: ColumnNo) -> &Column {
     (table.column(no)).expect("the change was made for this schema")
 }
 
-fn check_value(table: &Table, no: ColumnNo, value: &Value) -> std::result::Result<(), Problem> {
+/// Whether a value fits into a column. `no` must be a column of the table.
+pub fn check_value(table: &Table, no: ColumnNo, value: &Value) -> std::result::Result<(), Problem> {
     let column = column(table, no);
     let too_long = match (column.ty, value) {
         (_, Value::Null) if column.nullable => false,
