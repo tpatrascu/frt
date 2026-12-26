@@ -18,3 +18,7 @@ libc = "0.2"
 [[test]]
 name = "launch"
 harness = false
+
+[[test]]
+name = "scope_and_bwrap"
+harness = false

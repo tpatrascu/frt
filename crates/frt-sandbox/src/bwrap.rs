@@ -1,0 +1,498 @@
+//! `bubblewrap` verification (CVE-2026-41163 setuid refusal, CVE-2026-87766 version warning) and
+//! minimal-mount command-line builder.
+//!
+//! Mounts ONLY into a fresh empty root with `/usr/lib` (plus `/usr/lib64` if present),
+//! `/etc/ld.so.cache`, `/dev/null`, `/frt-launch`, and either `/app` (read-only) or
+//! `/store/bin/store` + `/db` (for stores). Never mounts `/usr/bin`, `/proc`, `/home`, full
+//! `/dev`, or anything beneath a writable directory, and remounts `/` read-only so `/tmp` and
+//! `/` are read-only even before Landlock runs.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::profiles::Profile;
+
+/// Default location of `bubblewrap` on Linux distributions.
+pub const DEFAULT_BWRAP_PATH: &str = "/usr/bin/bwrap";
+
+/// Upstream `bubblewrap` version fixing CVE-2026-87766.
+pub const MIN_UNWARNED_BWRAP_VERSION: BwrapVersion = BwrapVersion {
+    major: 0,
+    minor: 12,
+    patch: 0,
+};
+
+/// Parsed semantic version of `bubblewrap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BwrapVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl fmt::Display for BwrapVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Verified metadata for a `bwrap` binary.
+#[derive(Debug, Clone)]
+pub struct BwrapInfo {
+    pub path: PathBuf,
+    pub version: BwrapVersion,
+    pub warnings: Vec<String>,
+}
+
+/// Errors refusing to run `bubblewrap`.
+#[derive(Debug)]
+pub enum BwrapError {
+    NotFound { path: PathBuf, source: io::Error },
+    NotRegularFile { path: PathBuf },
+    SetuidOrSetgid { path: PathBuf, mode: u32 },
+    VersionExecFailed { path: PathBuf, source: io::Error },
+    VersionParseFailed { path: PathBuf, output: String },
+}
+
+impl fmt::Display for BwrapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound { path, source } => {
+                write!(f, "bwrap not found at {}: {source}", path.display())
+            }
+            Self::NotRegularFile { path } => {
+                write!(f, "bwrap path {} is not a regular file", path.display())
+            }
+            Self::SetuidOrSetgid { path, mode } => write!(
+                f,
+                "refusing to run {} because setuid/setgid bit is set (mode {:04o}; CVE-2026-41163)",
+                path.display(),
+                mode & 0o7777
+            ),
+            Self::VersionExecFailed { path, source } => {
+                write!(f, "failed to run `{} --version`: {source}", path.display())
+            }
+            Self::VersionParseFailed { path, output } => write!(
+                f,
+                "could not parse `{} --version` output: {:?}",
+                path.display(),
+                output
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BwrapError {}
+
+/// Parse `"bubblewrap 0.11.1"` (or `"bubblewrap 0.12.0-rc1"`) into [`BwrapVersion`].
+pub fn parse_bwrap_version(output: &str) -> Option<BwrapVersion> {
+    let token = output
+        .split_whitespace()
+        .find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut parts = token.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch_raw = parts.next().unwrap_or("0");
+    let patch_digits: String = patch_raw
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let patch = if patch_digits.is_empty() {
+        0
+    } else {
+        patch_digits.parse::<u32>().ok()?
+    };
+    Some(BwrapVersion {
+        major,
+        minor,
+        patch,
+    })
+}
+
+/// Inspect `bwrap_path`: refuse if setuid/setgid is set (CVE-2026-41163), parse version, and
+/// record a warning if `< 0.12.0` (CVE-2026-87766).
+pub fn check_bwrap(bwrap_path: &Path) -> Result<BwrapInfo, BwrapError> {
+    // Follow symlinks so a symlink to a setuid binary is caught too.
+    let meta = fs::metadata(bwrap_path).map_err(|source| BwrapError::NotFound {
+        path: bwrap_path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(BwrapError::NotRegularFile {
+            path: bwrap_path.to_path_buf(),
+        });
+    }
+    let mode = meta.mode();
+    if (mode & (libc::S_ISUID | libc::S_ISGID)) != 0 {
+        return Err(BwrapError::SetuidOrSetgid {
+            path: bwrap_path.to_path_buf(),
+            mode,
+        });
+    }
+
+    let out = Command::new(bwrap_path)
+        .arg("--version")
+        .output()
+        .map_err(|source| BwrapError::VersionExecFailed {
+            path: bwrap_path.to_path_buf(),
+            source,
+        })?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() {
+        return Err(BwrapError::VersionParseFailed {
+            path: bwrap_path.to_path_buf(),
+            output: format!(
+                "exit {}: {} {}",
+                out.status,
+                text,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        });
+    }
+    let version = parse_bwrap_version(&text).ok_or_else(|| BwrapError::VersionParseFailed {
+        path: bwrap_path.to_path_buf(),
+        output: text,
+    })?;
+
+    let mut warnings = Vec::new();
+    if version < MIN_UNWARNED_BWRAP_VERSION {
+        warnings.push(format!(
+            "bubblewrap {version} is older than {MIN_UNWARNED_BWRAP_VERSION} (CVE-2026-87766); \
+             FRT mitigates this by mounting only into a fresh empty root and never beneath \
+             writable paths"
+        ));
+    }
+
+    Ok(BwrapInfo {
+        path: bwrap_path.to_path_buf(),
+        version,
+        warnings,
+    })
+}
+
+/// What application or service files are mounted into the sandbox's fresh empty root.
+#[derive(Debug, Clone)]
+pub enum MountLayout {
+    /// Read-only application package directory mounted at `/app`.
+    AppPackage {
+        package_dir: PathBuf,
+        /// Target executable path inside the sandbox (normally `/app/bin/app`).
+        target_in_sandbox: PathBuf,
+    },
+    /// Single host binary mounted read-only at `/app/bin/app` (used by `frt-escape` and tests).
+    AppBinary { host_binary: PathBuf },
+    /// Store service: binary mounted read-only at `/store/bin/store` and database folder mounted
+    /// read-write at `/db`.
+    Store {
+        host_binary: PathBuf,
+        db_dir: PathBuf,
+    },
+}
+
+impl MountLayout {
+    /// Target executable path as seen inside the sandbox.
+    #[must_use]
+    pub fn target_in_sandbox(&self) -> &Path {
+        match self {
+            Self::AppPackage {
+                target_in_sandbox, ..
+            } => target_in_sandbox.as_path(),
+            Self::AppBinary { .. } => Path::new("/app/bin/app"),
+            Self::Store { .. } => Path::new("/store/bin/store"),
+        }
+    }
+
+    /// Read-only directories inside the sandbox to pass to `frt-launch --ro-dir`.
+    #[must_use]
+    pub fn landlock_ro_dirs(&self) -> Vec<PathBuf> {
+        match self {
+            Self::AppPackage { .. } | Self::AppBinary { .. } => vec![PathBuf::from("/app")],
+            Self::Store { .. } => Vec::new(),
+        }
+    }
+
+    /// Read-write directories inside the sandbox to pass to `frt-launch --rw-dir`.
+    #[must_use]
+    pub fn landlock_rw_dirs(&self) -> Vec<PathBuf> {
+        match self {
+            Self::AppPackage { .. } | Self::AppBinary { .. } => Vec::new(),
+            Self::Store { .. } => vec![PathBuf::from("/db")],
+        }
+    }
+}
+
+/// Complete specification for invoking `bwrap` + `/frt-launch`.
+#[derive(Debug, Clone)]
+pub struct BwrapSpec {
+    pub bwrap_path: PathBuf,
+    pub launch_bin: PathBuf,
+    pub profile: Profile,
+    pub layout: MountLayout,
+    /// Highest inherited FD kept for the target process (e.g. `3` for one broker channel, `2` for
+    /// stdio only).
+    pub max_keep_fd: u32,
+    /// Optional bootstrap FD passed to `frt-launch --boot-fd` for `SECCOMP_RET_USER_NOTIF`
+    /// listener handoff.
+    pub boot_fd: Option<i32>,
+    /// Extra read-only `(host_path, sandbox_path)` bind mounts (for tests, e.g. `/other/true`).
+    /// Never permitted beneath `/db` or any writable path.
+    pub extra_ro_binds: Vec<(PathBuf, PathBuf)>,
+    /// Arguments passed to the target executable inside the sandbox.
+    pub target_args: Vec<OsString>,
+}
+
+impl BwrapSpec {
+    /// Build the exact `bwrap` argument list (excluding argv[0] = `bwrap_path`).
+    pub fn build_args(&self) -> io::Result<Vec<OsString>> {
+        // Validate profile matches mount layout.
+        match (&self.profile, &self.layout) {
+            (Profile::Store, MountLayout::Store { db_dir, .. }) => {
+                if !db_dir.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("store db_dir {} is not a directory", db_dir.display()),
+                    ));
+                }
+            }
+            (Profile::Store, _) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Profile::Store requires MountLayout::Store",
+                ));
+            }
+            (Profile::App | Profile::AppJit, MountLayout::Store { .. }) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MountLayout::Store requires Profile::Store",
+                ));
+            }
+            (Profile::App | Profile::AppJit, _) => {}
+        }
+
+        // Enforce CVE-2026-87766 Rule 2: never mount anything beneath a writable directory (`/db`).
+        for (_host, sandbox) in &self.extra_ro_binds {
+            if sandbox == Path::new("/db") || sandbox.starts_with("/db/") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to mount {} beneath writable /db (CVE-2026-87766)",
+                        sandbox.display()
+                    ),
+                ));
+            }
+        }
+
+        let mut args: Vec<OsString> = Vec::with_capacity(64);
+        let push_s = |v: &mut Vec<OsString>, s: &str| v.push(OsString::from(s));
+        let push_p = |v: &mut Vec<OsString>, p: &Path| v.push(p.as_os_str().to_os_string());
+
+        // Namespace, capability, lifetime, environment, and session isolation.
+        for flag in [
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--cap-drop",
+            "ALL",
+            "--die-with-parent",
+            "--clearenv",
+            "--new-session",
+        ] {
+            push_s(&mut args, flag);
+        }
+
+        // Fresh empty root with minimal shared libraries only — never `/usr/bin`, `/proc`,
+        // `/home`, or full `/dev`.
+        push_s(&mut args, "--ro-bind");
+        push_s(&mut args, "/usr/lib");
+        push_s(&mut args, "/usr/lib");
+        push_s(&mut args, "--symlink");
+        push_s(&mut args, "usr/lib");
+        push_s(&mut args, "/lib");
+
+        if Path::new("/usr/lib64").exists() {
+            push_s(&mut args, "--ro-bind");
+            push_s(&mut args, "/usr/lib64");
+            push_s(&mut args, "/usr/lib64");
+            push_s(&mut args, "--symlink");
+            push_s(&mut args, "usr/lib64");
+            push_s(&mut args, "/lib64");
+        }
+
+        if Path::new("/etc/ld.so.cache").exists() {
+            push_s(&mut args, "--ro-bind");
+            push_s(&mut args, "/etc/ld.so.cache");
+            push_s(&mut args, "/etc/ld.so.cache");
+        }
+
+        // Empty `/tmp` (made read-only by `--remount-ro /` below) and minimal `/dev/null` only.
+        push_s(&mut args, "--dir");
+        push_s(&mut args, "/tmp");
+        push_s(&mut args, "--dir");
+        push_s(&mut args, "/dev");
+        push_s(&mut args, "--dev-bind");
+        push_s(&mut args, "/dev/null");
+        push_s(&mut args, "/dev/null");
+
+        // Launcher binary mounted read-only at `/frt-launch` (never granted execute in Landlock so
+        // the target binary cannot re-exec it).
+        push_s(&mut args, "--ro-bind");
+        push_p(&mut args, &self.launch_bin);
+        push_s(&mut args, "/frt-launch");
+
+        // Layout-specific mounts.
+        match &self.layout {
+            MountLayout::AppPackage { package_dir, .. } => {
+                push_s(&mut args, "--ro-bind");
+                push_p(&mut args, package_dir);
+                push_s(&mut args, "/app");
+            }
+            MountLayout::AppBinary { host_binary } => {
+                push_s(&mut args, "--dir");
+                push_s(&mut args, "/app");
+                push_s(&mut args, "--dir");
+                push_s(&mut args, "/app/bin");
+                push_s(&mut args, "--ro-bind");
+                push_p(&mut args, host_binary);
+                push_s(&mut args, "/app/bin/app");
+            }
+            MountLayout::Store {
+                host_binary,
+                db_dir,
+            } => {
+                push_s(&mut args, "--dir");
+                push_s(&mut args, "/store");
+                push_s(&mut args, "--dir");
+                push_s(&mut args, "/store/bin");
+                push_s(&mut args, "--ro-bind");
+                push_p(&mut args, host_binary);
+                push_s(&mut args, "/store/bin/store");
+                push_s(&mut args, "--bind");
+                push_p(&mut args, db_dir);
+                push_s(&mut args, "/db");
+            }
+        }
+
+        for (host, sandbox) in &self.extra_ro_binds {
+            push_s(&mut args, "--ro-bind");
+            push_p(&mut args, host);
+            push_p(&mut args, sandbox);
+        }
+
+        // Remount the synthetic root tmpfs read-only so `/`, `/tmp`, and `/dev` reject writes with
+        // EROFS even before Landlock runs, while separate bind mounts (`/dev/null`, `/db`) retain
+        // their own mount flags.
+        push_s(&mut args, "--remount-ro");
+        push_s(&mut args, "/");
+
+        // Invoke `/frt-launch`.
+        push_s(&mut args, "--");
+        push_s(&mut args, "/frt-launch");
+        push_s(&mut args, "--profile");
+        push_s(&mut args, self.profile.as_str());
+        push_s(&mut args, "--max-keep-fd");
+        push_s(&mut args, &self.max_keep_fd.to_string());
+        if let Some(bfd) = self.boot_fd {
+            push_s(&mut args, "--boot-fd");
+            push_s(&mut args, &bfd.to_string());
+        }
+        for dir in self.layout.landlock_ro_dirs() {
+            push_s(&mut args, "--ro-dir");
+            push_p(&mut args, &dir);
+        }
+        for dir in self.layout.landlock_rw_dirs() {
+            push_s(&mut args, "--rw-dir");
+            push_p(&mut args, &dir);
+        }
+        push_s(&mut args, "--");
+        push_p(&mut args, self.layout.target_in_sandbox());
+        args.extend(self.target_args.iter().cloned());
+
+        Ok(args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn parses_bwrap_version_strings() {
+        assert_eq!(
+            parse_bwrap_version("bubblewrap 0.11.1"),
+            Some(BwrapVersion {
+                major: 0,
+                minor: 11,
+                patch: 1
+            })
+        );
+        assert_eq!(
+            parse_bwrap_version("bubblewrap 0.12.0-rc1\n"),
+            Some(BwrapVersion {
+                major: 0,
+                minor: 12,
+                patch: 0
+            })
+        );
+        assert_eq!(parse_bwrap_version("not a version"), None);
+    }
+
+    #[test]
+    fn real_system_bwrap_passes_check_and_warns_below_0_12() {
+        let info = check_bwrap(Path::new(DEFAULT_BWRAP_PATH))
+            .expect("system /usr/bin/bwrap must pass check");
+        if info.version < MIN_UNWARNED_BWRAP_VERSION {
+            assert!(
+                !info.warnings.is_empty(),
+                "expected CVE-2026-87766 warning for bwrap {}",
+                info.version
+            );
+        }
+    }
+
+    #[test]
+    fn mock_setuid_binary_is_refused() {
+        let dir = PathBuf::from(format!("/var/tmp/frt-setuid-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("bwrap");
+        fs::write(&fake, b"#!/bin/sh\necho bubblewrap 0.12.0\n").unwrap();
+        // Set mode 4755 (setuid bit on regular file owned by current user).
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o4755)).unwrap();
+
+        let err = check_bwrap(&fake).expect_err("setuid bwrap must be refused");
+        assert!(
+            matches!(err, BwrapError::SetuidOrSetgid { .. }),
+            "expected SetuidOrSetgid, got {err:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bwrap_spec_forbids_mounting_beneath_db() {
+        let dir = PathBuf::from(format!("/var/tmp/frt-bwrap-db-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let spec = BwrapSpec {
+            bwrap_path: PathBuf::from(DEFAULT_BWRAP_PATH),
+            launch_bin: PathBuf::from("/usr/bin/true"),
+            profile: Profile::Store,
+            layout: MountLayout::Store {
+                host_binary: PathBuf::from("/usr/bin/true"),
+                db_dir: dir.clone(),
+            },
+            max_keep_fd: 3,
+            boot_fd: Some(4),
+            extra_ro_binds: vec![(PathBuf::from("/usr/bin/true"), PathBuf::from("/db/evil"))],
+            target_args: Vec::new(),
+        };
+        assert!(spec.build_args().is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

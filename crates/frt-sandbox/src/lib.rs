@@ -8,9 +8,12 @@
 use std::io;
 
 pub mod bpf;
+pub mod bwrap;
+pub mod checks;
 pub mod landlock;
 pub mod listener;
 pub mod profiles;
+pub mod systemd;
 
 #[cfg(test)]
 mod doc_check;
@@ -20,6 +23,14 @@ pub use bpf::{
     SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS, SECCOMP_RET_USER_NOTIF, SeccompData,
     X32_SYSCALL_BIT, build_filter1, build_filter2, eval_filter, eval_stack,
 };
+pub use bwrap::{
+    BwrapError, BwrapInfo, BwrapSpec, BwrapVersion, DEFAULT_BWRAP_PATH, MIN_UNWARNED_BWRAP_VERSION,
+    MountLayout, check_bwrap, parse_bwrap_version,
+};
+pub use checks::{
+    SandboxedProcess, StartupCheckConfig, StartupCheckError, StartupChecks, StartupReport,
+    spawn_sandboxed,
+};
 pub use landlock::{LandlockConfig, MIN_LANDLOCK_ABI};
 pub use listener::{
     DEFAULT_DISTINCT_WARN_THRESHOLD, DEFAULT_MAX_REFUSED_PER_SEC, DrainOutcome, SeccompListener,
@@ -28,6 +39,10 @@ pub use listener::{
 pub use profiles::{
     MAX_TESTED_SYSCALL_NR, Profile, SyscallEntry, SyscallGroup, SyscallRule, disallowed_syscalls,
     profile_entries, render_profile_markdown, syscall_name,
+};
+pub use systemd::{
+    FRT_SLICE, ScopedChild, StdioMode, SystemdError, check_systemd, list_active_frt_scopes,
+    scope_cgroup_dir, spawn_in_scope, stop_scope, unique_unit_name,
 };
 
 /// `PR_SET_MDWE` from `<linux/prctl.h>`.
