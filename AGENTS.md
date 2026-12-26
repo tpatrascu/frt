@@ -1,5 +1,9 @@
 # Agent instructions
 
+## Backwards compatibility policy
+
+This project is in the research and development state, do not preserve backwards compatibility of on disk file formats, memory formats, ABIs, APIs across iterations. All should be version V1 and you should update that version.
+
 ## Ignored directories
 
 - Do not read, search, index, edit, or write anything under `proompts/`.
