@@ -493,6 +493,49 @@ mod tests {
     }
 
     #[test]
+    fn bwrap_spec_includes_all_mandatory_hardening_flags() {
+        let spec = BwrapSpec {
+            bwrap_path: PathBuf::from(DEFAULT_BWRAP_PATH),
+            launch_bin: PathBuf::from("/usr/bin/true"),
+            profile: Profile::App,
+            layout: MountLayout::AppBinary {
+                host_binary: PathBuf::from("/usr/bin/true"),
+            },
+            max_keep_fd: 3,
+            boot_fd: Some(4),
+            extra_ro_binds: Vec::new(),
+            target_args: Vec::new(),
+        };
+        let args: Vec<String> = spec
+            .build_args()
+            .unwrap()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for flag in [
+            "--unshare-all",
+            "--unshare-user",
+            "--disable-userns",
+            "--die-with-parent",
+            "--clearenv",
+            "--new-session",
+        ] {
+            assert!(
+                args.iter().any(|a| a == flag),
+                "missing mandatory bwrap flag {flag} in {args:?}"
+            );
+        }
+        assert!(
+            args.windows(2).any(|w| w == ["--cap-drop", "ALL"]),
+            "missing mandatory `--cap-drop ALL` in {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--remount-ro", "/"]),
+            "missing mandatory `--remount-ro /` in {args:?}"
+        );
+    }
+
+    #[test]
     fn bwrap_spec_forbids_mounting_beneath_db() {
         let dir = PathBuf::from(format!("/var/tmp/frt-bwrap-db-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

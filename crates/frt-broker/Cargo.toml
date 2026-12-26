@@ -1,14 +1,17 @@
 [package]
 name = "frt-broker"
-description = "FRT broker B1 and sandboxed store host wrapping frt-store"
+description = "FRT broker B1 (fixed config, channels, seccomp listener) and sandboxed store host"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+fdb.workspace = true
+frt-ipc.workspace = true
+frt-sandbox.workspace = true
 frt-store.workspace = true
 frt-sync.workspace = true
-
-[dev-dependencies]
-frt-sandbox.workspace = true
 libc = "0.2"
+
+[build-dependencies]
+frt-ipc-gen.workspace = true

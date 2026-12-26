@@ -86,6 +86,29 @@ impl SeccompListener {
         self.fd.as_raw_fd()
     }
 
+    /// Read one pending notification directly via `SECCOMP_IOCTL_NOTIF_RECV` when the caller
+    /// already observed `EPOLLIN`/`POLLIN`.
+    fn recv_ready(&self) -> io::Result<Option<SeccompNotif>> {
+        // The kernel mandates that `seccomp_notif` is zero-initialized before `RECV`.
+        let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::ioctl(
+                self.fd.as_raw_fd(),
+                SECCOMP_IOCTL_NOTIF_RECV,
+                &mut notif as *mut SeccompNotif,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => Ok(None),
+                _ => Err(err),
+            }
+        } else {
+            Ok(Some(notif))
+        }
+    }
+
     /// Non-blocking poll check followed by `SECCOMP_IOCTL_NOTIF_RECV`.
     ///
     /// Returns:
@@ -109,25 +132,7 @@ impl SeccompListener {
         if prc == 0 || (pfd.revents & libc::POLLIN) == 0 {
             return Ok(None);
         }
-
-        // The kernel mandates that `seccomp_notif` is zero-initialized before `RECV`.
-        let mut notif: SeccompNotif = unsafe { std::mem::zeroed() };
-        let rc = unsafe {
-            libc::ioctl(
-                self.fd.as_raw_fd(),
-                SECCOMP_IOCTL_NOTIF_RECV,
-                &mut notif as *mut SeccompNotif,
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            match err.raw_os_error() {
-                Some(libc::ENOENT | libc::EINTR | libc::EAGAIN) => Ok(None),
-                _ => Err(err),
-            }
-        } else {
-            Ok(Some(notif))
-        }
+        self.recv_ready()
     }
 
     /// Reply `-EPERM` to notification `id`.
@@ -169,8 +174,13 @@ impl SeccompListener {
         max_batch: usize,
     ) -> io::Result<DrainOutcome> {
         let mut outcome = DrainOutcome::default();
-        for _ in 0..max_batch {
-            let Some(notif) = self.try_recv()? else {
+        for i in 0..max_batch {
+            let next = if i == 0 {
+                self.recv_ready()?
+            } else {
+                self.try_recv()?
+            };
+            let Some(notif) = next else {
                 break;
             };
             let nr = notif.data.nr as u32;

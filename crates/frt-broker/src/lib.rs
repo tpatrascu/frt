@@ -1,5 +1,314 @@
-//! FRT broker B1 and sandboxed `frt-store` host.
+//! FRT broker B1: fixed configuration, startup checks, sandboxed store & app launching, direct
+//! channel brokering (`RequestDatabase -> Granted | Denied`), and single-`epoll` refused-syscall
+//! monitoring with flood protection.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+pub mod process;
+pub mod serve;
 pub mod store_host;
+
+#[allow(clippy::all, dead_code)]
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/ipc_b1.rs"));
+}
+
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use frt_sandbox::Limits;
+use frt_sandbox::bwrap::{DEFAULT_BWRAP_PATH, MountLayout};
+use frt_sandbox::checks::{StartupCheckConfig, StartupCheckError, StartupChecks, StartupReport};
+use frt_sandbox::listener::{
+    DEFAULT_DISTINCT_WARN_THRESHOLD, DEFAULT_MAX_REFUSED_PER_SEC, SyscallTracker,
+};
+use frt_sandbox::systemd::StdioMode;
+
+use crate::process::{ProcessTable, spawn_app, spawn_store, wait_app_until};
+use crate::serve::{AppRefusedStats, BrokerLoop, InitialBrokerState, ListenerOwner};
+
+/// Paths to the trusted runtime binaries used by the broker.
+#[derive(Debug, Clone)]
+pub struct BrokerPaths {
+    pub bwrap_path: PathBuf,
+    pub launch_bin: PathBuf,
+    pub escape_bin: PathBuf,
+    pub store_host_bin: PathBuf,
+}
+
+impl BrokerPaths {
+    #[must_use]
+    pub fn with_defaults(
+        launch_bin: impl Into<PathBuf>,
+        escape_bin: impl Into<PathBuf>,
+        store_host_bin: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            bwrap_path: PathBuf::from(DEFAULT_BWRAP_PATH),
+            launch_bin: launch_bin.into(),
+            escape_bin: escape_bin.into(),
+            store_host_bin: store_host_bin.into(),
+        }
+    }
+}
+
+/// Fixed B1 store configuration entry.
+#[derive(Debug, Clone)]
+pub struct StoreEntry {
+    pub name: String,
+    pub db_dir: PathBuf,
+    pub limits: Limits,
+    /// Whether to seed the B1 demo database with visible & hidden rows on startup.
+    pub seed_demo: bool,
+    pub stdio: StdioMode,
+}
+
+/// Fixed B1 application configuration entry.
+#[derive(Debug, Clone)]
+pub struct AppEntry {
+    pub app_id: u64,
+    pub layout: MountLayout,
+    pub jit: bool,
+    pub limits: Limits,
+    pub granted_databases: Vec<String>,
+    pub args: Vec<OsString>,
+    pub extra_ro_binds: Vec<(PathBuf, PathBuf)>,
+    pub stdio: StdioMode,
+    /// Per-second refused-syscall limit (`Some(1000)` by default; `None` for `frt-escape --full`).
+    pub max_refused_per_sec: Option<u32>,
+    pub distinct_warn_threshold: usize,
+}
+
+impl AppEntry {
+    #[must_use]
+    pub fn binary(app_id: u64, host_binary: impl Into<PathBuf>) -> Self {
+        Self {
+            app_id,
+            layout: MountLayout::AppBinary {
+                host_binary: host_binary.into(),
+            },
+            jit: false,
+            limits: Limits::APP_DEFAULT,
+            granted_databases: Vec::new(),
+            args: Vec::new(),
+            extra_ro_binds: Vec::new(),
+            stdio: StdioMode::Null,
+            max_refused_per_sec: Some(DEFAULT_MAX_REFUSED_PER_SEC),
+            distinct_warn_threshold: DEFAULT_DISTINCT_WARN_THRESHOLD,
+        }
+    }
+}
+
+/// Complete fixed configuration for Broker B1.
+#[derive(Debug, Clone)]
+pub struct FixedConfig {
+    pub paths: BrokerPaths,
+    pub stores: Vec<StoreEntry>,
+    pub apps: Vec<AppEntry>,
+    pub quick_escape_timeout: Duration,
+}
+
+/// Error returned when starting the broker fails.
+#[derive(Debug)]
+pub enum BrokerError {
+    StartupCheck(StartupCheckError),
+    SpawnStore { name: String, source: io::Error },
+    SpawnApp { app_id: u64, source: io::Error },
+    EventLoop(io::Error),
+}
+
+impl fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartupCheck(e) => write!(f, "broker startup self-check failed: {e}"),
+            Self::SpawnStore { name, source } => {
+                write!(f, "failed to launch store `{name}`: {source}")
+            }
+            Self::SpawnApp { app_id, source } => {
+                write!(f, "failed to launch app {app_id}: {source}")
+            }
+            Self::EventLoop(e) => write!(f, "failed to start broker epoll loop: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+/// Live B1 broker daemon handle. Dropping it stops the event loop and every transient `.scope`
+/// unit so zero child processes remain.
+pub struct Broker {
+    report: StartupReport,
+    event_loop: BrokerLoop,
+    processes: Arc<Mutex<ProcessTable>>,
+}
+
+impl Broker {
+    /// Run mandatory startup checks (`bwrap`, userns, Landlock ABI >= 6, `systemd --user`, and
+    /// `frt-escape --quick`), then start every configured store and app in its sandbox.
+    pub fn start(cfg: FixedConfig) -> Result<Self, BrokerError> {
+        let report = StartupChecks::run(&StartupCheckConfig {
+            bwrap_path: cfg.paths.bwrap_path.clone(),
+            launch_bin: Some(cfg.paths.launch_bin.clone()),
+            escape_bin: Some(cfg.paths.escape_bin.clone()),
+            quick_escape_timeout: cfg.quick_escape_timeout,
+        })
+        .map_err(BrokerError::StartupCheck)?;
+
+        let processes = Arc::new(Mutex::new(ProcessTable::default()));
+        let mut store_channels = Vec::with_capacity(cfg.stores.len());
+        let mut app_channels = Vec::with_capacity(cfg.apps.len());
+        let mut listeners = Vec::with_capacity(cfg.stores.len() + cfg.apps.len());
+
+        // Launch stores first so apps can connect immediately.
+        for store in &cfg.stores {
+            let (proc, ctrl_sock, lfd) = spawn_store(
+                &cfg.paths.bwrap_path,
+                &cfg.paths.launch_bin,
+                &cfg.paths.store_host_bin,
+                &store.name,
+                &store.db_dir,
+                store.limits,
+                store.seed_demo,
+                store.stdio,
+            )
+            .map_err(|source| {
+                processes.lock().unwrap().stop_all();
+                BrokerError::SpawnStore {
+                    name: store.name.clone(),
+                    source,
+                }
+            })?;
+            processes
+                .lock()
+                .unwrap()
+                .insert_store(store.name.clone(), proc);
+            store_channels.push((store.name.clone(), ctrl_sock));
+            listeners.push((
+                ListenerOwner::Store(store.name.clone()),
+                lfd,
+                SyscallTracker::new(),
+            ));
+        }
+
+        // Launch apps.
+        for app in &cfg.apps {
+            let (proc, broker_sock, lfd) = spawn_app(
+                &cfg.paths.bwrap_path,
+                &cfg.paths.launch_bin,
+                app.app_id,
+                app.layout.clone(),
+                app.jit,
+                app.limits,
+                &app.args,
+                &app.extra_ro_binds,
+                app.stdio,
+            )
+            .map_err(|source| {
+                processes.lock().unwrap().stop_all();
+                BrokerError::SpawnApp {
+                    app_id: app.app_id,
+                    source,
+                }
+            })?;
+            processes.lock().unwrap().insert_app(app.app_id, proc);
+            let grants: HashSet<String> = app.granted_databases.iter().cloned().collect();
+            app_channels.push((app.app_id, broker_sock, grants));
+            listeners.push((
+                ListenerOwner::App(app.app_id),
+                lfd,
+                SyscallTracker::with_limits(app.distinct_warn_threshold, app.max_refused_per_sec),
+            ));
+        }
+
+        let event_loop = BrokerLoop::spawn(InitialBrokerState {
+            app_channels,
+            store_channels,
+            listeners,
+            processes: Arc::clone(&processes),
+        })
+        .map_err(|e| {
+            processes.lock().unwrap().stop_all();
+            BrokerError::EventLoop(e)
+        })?;
+
+        Ok(Self {
+            report,
+            event_loop,
+            processes,
+        })
+    }
+
+    #[must_use]
+    pub fn startup_report(&self) -> &StartupReport {
+        &self.report
+    }
+
+    #[must_use]
+    pub fn app_stats(&self, app_id: u64) -> Option<AppRefusedStats> {
+        self.event_loop.app_stats(app_id)
+    }
+
+    #[must_use]
+    pub fn store_stats(&self, name: &str) -> Option<AppRefusedStats> {
+        self.event_loop.store_stats(name)
+    }
+
+    #[must_use]
+    pub fn app_pid(&self, app_id: u64) -> Option<u32> {
+        self.processes.lock().unwrap().app_pid(app_id)
+    }
+
+    #[must_use]
+    pub fn store_pid(&self, name: &str) -> Option<u32> {
+        self.processes.lock().unwrap().store_pid(name)
+    }
+
+    #[must_use]
+    pub fn broker_thread_tid(&self) -> Option<i32> {
+        self.event_loop.thread_tid()
+    }
+
+    /// Wait up to `timeout` for app `app_id` to exit.
+    pub fn wait_app(&self, app_id: u64, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        wait_app_until(&self.processes, app_id, timeout)
+    }
+
+    /// Read captured stdout and stderr of app `app_id` (only when `StdioMode::Piped` was used).
+    pub fn take_app_output(&self, app_id: u64) -> (String, String) {
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        if let Ok(mut tbl) = self.processes.lock()
+            && let Some(p) = tbl.app_mut(app_id)
+        {
+            if let Some(mut o) = p.scoped.child_mut().stdout.take() {
+                let _ = io::Read::read_to_string(&mut o, &mut stdout);
+            }
+            if let Some(mut e) = p.scoped.child_mut().stderr.take() {
+                let _ = io::Read::read_to_string(&mut e, &mut stderr);
+            }
+        }
+        (stdout, stderr)
+    }
+
+    /// Shut down the broker event loop and stop every managed store and app scope.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.event_loop.shutdown();
+        self.processes.lock().unwrap().stop_all();
+    }
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
