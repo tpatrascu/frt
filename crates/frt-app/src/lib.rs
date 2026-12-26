@@ -8,15 +8,20 @@
 //! This crate protects nothing. A hostile app can leave it out, so the store checks everything
 //! itself.
 
+pub mod backend;
 pub mod background;
 pub mod btree;
 pub mod bundle;
+pub mod command;
 pub mod local;
 pub mod overlay;
 pub mod query;
 pub mod row;
 pub mod source;
+pub mod stage;
 pub mod staging;
+#[cfg(feature = "in-process-store")]
+pub mod store_backend;
 pub mod table;
 pub mod value;
 pub mod views;
@@ -33,11 +38,19 @@ mod test_rows;
 #[cfg(test)]
 mod window_tests;
 
+pub use backend::{
+    Backend, ChangeBatch, Conflict, ConflictKind, CurrentRow, Previewed, PreviewedRow, Reason,
+    Rejected, RowStep, SqlStep, Statement, Step, StoreError, Submitted,
+};
 pub use background::{Preparation, PreparedUpdate, Worker};
 pub use btree::CountedBTree;
 pub use bundle::{Batch, BatchId, Bundle, BundleError, Change, ChangeSummary, ChangedRow, Version};
+pub use command::{
+    Command, CommandError, CommandInfo, CommandRunner, DoneWhen, MAX_RETRIES, Result, Saved,
+    execute,
+};
 pub use local::{DEFAULT_MEMORY_BYTES, LocalViewTable, ViewError, ViewState};
-pub use macros::{live_query, local_view, queries, query, schema};
+pub use macros::{command, live_query, local_view, queries, query, schema};
 pub use overlay::{StageOverlay, StagedRow};
 pub use query::{
     Condition, KeyPart, LiveQuery, Query, QueryInfo, QueryKind, SingleQuery, Source, StagedColumns,
@@ -45,6 +58,7 @@ pub use query::{
 };
 pub use row::{Column, ColumnMask, OrdValue, Row};
 pub use source::{SourceReport, ViewSource};
+pub use stage::{Stage, TrackedRow};
 pub use staging::{Counter, NewValues, SavedRow, Staging, TableInfo, TableKey};
 pub use table::LiveTable;
 pub use value::{FromColumn, Timestamp, ToValue};

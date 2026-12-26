@@ -5,7 +5,7 @@ use frt_app_schema::AppSchema;
 use proc_macro2::Span;
 
 use crate::input::{Kind, Queries, Single};
-use crate::{query, schema};
+use crate::{command, query, schema};
 
 const SCHEMA: &str = "#![schema = \"../frt-app/tests/schema.sql\"]";
 
@@ -218,5 +218,97 @@ fn tables_that_would_get_the_same_names_are_refused() {
     for (text, expected) in cases {
         let err = types(&text).unwrap_err().to_string();
         assert!(err.starts_with(expected), "{err}");
+    }
+}
+
+/// The code for a command with these parameters after `tx`.
+fn act(options: &str, parameters: &str, body: &str) -> Result<String, Vec<String>> {
+    let options = format!("schema = \"../frt-app/tests/schema.sql\", {options}");
+    let function = format!("fn act(tx: &mut Stage, {parameters}) -> Result {{ {body} }}");
+    let expanded = syn::parse_str::<command::Options>(&options)
+        .and_then(|options| command::expand(&options, syn::parse_str(&function)?));
+    let tokens = expanded.map_err(|errors| {
+        let errors = errors.into_iter().map(|err| err.to_string());
+        errors.collect::<Vec<_>>()
+    })?;
+    syn::parse2::<syn::File>(tokens.clone()).unwrap();
+    Ok(tokens.to_string())
+}
+
+#[test]
+fn a_command_knows_its_options_and_statements() {
+    let sql = r#"tx.sql("DELETE FROM tasks WHERE id = $id.id OR list = $id.id AND votes = $n")"#;
+    let code = act(
+        "retry, done_when = Agreed",
+        "id: TaskId, n: i64, x: Other",
+        sql,
+    )
+    .unwrap();
+    for part in [
+        "pub struct Act",
+        "name : \"act\"",
+        "DoneWhen :: Agreed",
+        "retry : true",
+        "id = $1 OR list = $1 AND votes = $2",
+        "id . id",
+    ] {
+        let part = part.replace("pub struct Act", "struct Act");
+        assert!(code.contains(&part), "{part} is not in {code}");
+    }
+    let code = act("", "", "Ok(())").unwrap();
+    assert!(code.contains("retry : false") && code.contains("DoneWhen :: Saved"));
+    assert!(code.contains("statements : & []"));
+    // Another object can have a function with this name.
+    assert!(act("", "db: Db", "db.sql(\"nothing\")").is_ok());
+    // Also in a block or an expression.
+    let nested = r#"if a { for _ in 0..2 { tx.sql("DELETE FROM nothing")?; } } Ok(())"#;
+    has_error(act("", "a: bool", nested), "there is no table 'nothing'");
+}
+
+#[test]
+fn a_command_says_what_is_wrong() {
+    let ok = "Ok(())";
+    has_error(act("retry, retry", "", ok), "`retry` is there twice");
+    has_error(act("again", "", ok), "there is no option `again`");
+    has_error(act("", "(a, b): (u64, u64)", ok), "needs a name");
+    let sql = |values: &str| format!("tx.sql(\"DELETE FROM tasks WHERE id = ?\", {values})");
+    let typed = |values: &str| act("", "id: TaskId, n: Option<u64>, o: Other", &sql(values));
+    for right in ["id.id", "(n)", "(n,)", "((n),)", "id.space as u64"] {
+        assert!(typed(right).is_ok(), "{right}");
+    }
+    has_error(typed("5"), "a constant can be in the SQL itself");
+    has_error(typed("o"), "this type is not known");
+    has_error(typed("id.nothing"), "does not see which type");
+    has_error(
+        typed("(n, n)"),
+        "it has 1 parameters (?), but there are 2 values",
+    );
+    has_error(typed("n, n"), "several values belong into parentheses");
+    // Every statement is checked.
+    let two = r#"tx.sql("DELETE FROM a")?; tx.sql("DELETE FROM b")"#;
+    assert_eq!(act("", "", two).unwrap_err().len(), 2);
+    let function = |text: &str| {
+        let result = command::expand(&command::Options::default(), syn::parse_str(text).unwrap());
+        result.unwrap_err().to_string()
+    };
+    for (text, expected) in [
+        (
+            "async fn a(tx: &mut Stage) -> Result { }",
+            "cannot be async",
+        ),
+        (
+            "fn a<T>(tx: &mut Stage, t: T) -> Result { }",
+            "cannot be generic",
+        ),
+        ("fn a(tx: &mut Stage) { }", "must return"),
+        ("fn a(tx: &Stage) -> Result { }", "must be `tx: &mut Stage`"),
+        ("fn a(&mut self) -> Result { }", "without `self`"),
+        (
+            "fn _1(tx: &mut Stage) -> Result { }",
+            "needs a name with a letter",
+        ),
+    ] {
+        let error = function(text);
+        assert!(error.contains(expected), "{text}: {error}");
     }
 }

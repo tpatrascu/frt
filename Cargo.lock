@@ -731,6 +731,8 @@ dependencies = [
  "arrow-schema",
  "fdb-query",
  "frt-app-macros",
+ "frt-store",
+ "frt-sync",
 ]
 
 [[package]]

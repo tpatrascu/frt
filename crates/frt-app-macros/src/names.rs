@@ -81,6 +81,11 @@ fn pascal(name: &str) -> String {
     words.map(word).collect()
 }
 
+/// The type for the data of a command: `CompleteTask` for `complete_task`.
+pub fn command_name(function: &str, span: Span) -> Option<Ident> {
+    ident(&pascal(function), span)
+}
+
 /// `None` if Rust cannot have such a name. Keywords get `r#`.
 pub fn ident(name: &str, span: Span) -> Option<Ident> {
     if name.contains('#') {

@@ -10,3 +10,9 @@ arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 fdb-query.workspace = true
 frt-app-macros.workspace = true
+frt-store = { workspace = true, optional = true }
+frt-sync = { workspace = true, optional = true }
+
+[features]
+# A store in the same process, only for tests. An app never contains the store.
+in-process-store = ["dep:frt-store", "dep:frt-sync"]

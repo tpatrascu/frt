@@ -78,6 +78,19 @@ impl Translated {
                 return Err(Error::new(format!("the parameter ${name} is there twice")));
             }
         }
+        let result = Self::with_some_of(sql, declared)?;
+        let used = |param: &Param| result.params.iter().any(|used| used.param == param.name);
+        match declared.iter().find(|param| !used(param)) {
+            Some(Param { name, .. }) => {
+                Err(Error::new(format!("the parameter ${name} is not used")))
+            }
+            None => Ok(result),
+        }
+    }
+
+    /// The same if some of the parameters can be missing in the text, as in a command, which can use
+    /// them for something else.
+    pub fn with_some_of(sql: &str, declared: &[Param]) -> Result<Self> {
         let mut writer = Writer::new(sql);
         let tokens = tokens(sql)?;
         for (no, token) in tokens.iter().enumerate() {
@@ -95,14 +108,7 @@ impl Translated {
             let param = find(declared, name, field).map_err(|text| Error::at(token.span, text))?;
             writer.replace(token.span.start, end, param);
         }
-        let result = writer.finish();
-        let used = |param: &Param| result.params.iter().any(|used| used.param == param.name);
-        match declared.iter().find(|param| !used(param)) {
-            Some(Param { name, .. }) => {
-                Err(Error::new(format!("the parameter ${name} is not used")))
-            }
-            None => Ok(result),
-        }
+        Ok(writer.finish())
     }
 
     /// Translate a statement with a `?` for each value, as in

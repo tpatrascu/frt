@@ -211,6 +211,7 @@ D1 to D6 were accepted on 2026-12-25.
      - Key edits inside a long-lived `Stage` expose a live overlay (`StageOverlay`) consumable by `LocalViewTable` before commit.
    - `ensure!(cond, msg)` macro returns `Err(CommandError::Ensure(msg))` and drops the `Stage` without submitting anything.
 2. Add `#[command]` to `frt-app-macros`:
+   - A `?` needs a value whose type the macro can see. Values with names (`$id.space`) refer to the parameters of the command.
    - Parses `#[command]`, `#[command(done_when = Saved | Confirmed | Received | Agreed)]`, and `#[command(retry)]`.
    - Generates the plain-data command struct from the function's arguments after `tx: &mut Stage`, implements `Command`, and compile-time checks every `tx.sql("...", params)` literal inside the function body using `frt-app-schema/dml.rs`!
 3. Write `command.rs` in `frt-app`:

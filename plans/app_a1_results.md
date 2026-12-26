@@ -1,7 +1,7 @@
 # Results: the app library, first step
 
 - **Plan:** [app_a1_plan.md](app_a1_plan.md)
-- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D)
+- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D and E)
 
 ## A — `CountedBTree` and `LiveTable`
 
@@ -129,3 +129,42 @@ Done. A `LocalViewSet` has the live queries of an app and the views over them, a
 - **A live query applies its bundle on the thread of the set.** The second thread from phase A is not connected to a `LocalViewSet`. Phase G shows from which size on that matters.
 - **Lists whose `key:` comes from a `UNIQUE`** do not show staged changes, because the app cannot find the row by its primary key.
 - **The queries in the random runs are fixed,** because the macros need them when the simulation is compiled. Their parameters, rows and changes are random.
+
+## E — Commands
+
+Done. `#[command]` makes a type with plain data from a function, and checks its SQL. A `Stage` collects changes by key and with SQL, and notes what the command has read. The `CommandRunner` runs commands one after the other on a thread that sleeps in between. With the feature `in-process-store`, all of it runs with a real `frt-store`. Without it, `frt-app` still depends only on `fdb-query`.
+
+| Point of the exit check | Shown by |
+| --- | --- |
+| `CompleteTask` and `ClaimTask` run from end to end | 16 tests with a real store |
+| Other columns do not conflict, the same task does | Another commit happens exactly between the command and its own commit |
+| `add` never conflicts | The same, by key and in SQL. If the command has read the value, it does conflict |
+| `ensure!` never reaches the store | A connection that counts all batches |
+| `preview()` changes nothing | All rows and the version are the same afterwards. I did not compare the files of the database byte by byte, because the store also writes on its own |
+| Three repetitions with `retry`, otherwise none | Somebody else is always faster: four tries in all, or one |
+| Wrong SQL does not compile | 15 more programs with one mistake each, and more cases without the compiler |
+
+**Planted mistakes.** All 28 were found, each in its own copy of the repository. Among them are numbers 14, 15 and 16 of the plan. In one of them, the macro no longer compares the type of a value with what it saw. My test case for this was too weak at first: it used a `&str`, which cannot be a value anyway. With a `String`, it finds the mistake. A copy without a mistake passed.
+
+### Decided while building
+
+| Question | Decision |
+| --- | --- |
+| The store has no call that reads one row | The package gets one query by key for each table. This is only in the adapter for tests. For real apps, `frt-store` should have such a call |
+| How does a statement get the number that the store wants? | The command lists its statements, and the adapter finds the number by the text. `frt build` can do that in A2 |
+| How does the macro know the types of the values for `?` | It sees parameters, their fields, `let value: i64 = ...` and `value as i64`. The compiler then checks that this was right. The example in the specification used whole keys as values, which cannot work with two columns. It is corrected |
+| Where are the conditions checked if a statement comes first? | In a step before the statement. Otherwise a command that reads votes, adds one with SQL and then changes the title would always conflict with itself |
+| What does a second `get` of the same row return? | The same values as the first one. A form that stays open for long therefore conflicts if somebody has changed what the user saw, which is right |
+| What if an area inserts a row and deletes it again? | Nothing is sent, because the store refuses that |
+| What if a command changes nothing? | It is done, without a version |
+| What happens when the `CommandRunner` is dropped? | It finishes the commands that it was given |
+| What if a command panics? | Its result says so, and the next one runs |
+
+**Failed once:** `queries_and_statements_use_a_new_index` in `frt-store` ran into a time limit while other tests and random runs used all processors. Phase E changes nothing there. Alone, it passed six times out of six, and so did the whole suite.
+
+### Open
+
+- **`done_when` is only passed on.** The store can report only *Saved* so far, so the app must not show a command with a higher level as done. The next levels come with synchronization.
+- **After a conflict in a form,** there is no function yet that accepts the new values and keeps the changes. That belongs to drafts in A3.
+- **If the store answers `Busy`,** for example because of too many changes per second, the command fails. The library does not wait and try again.
+- **`get` reads all columns.** An app that may not read some of them cannot be installed with the adapter.

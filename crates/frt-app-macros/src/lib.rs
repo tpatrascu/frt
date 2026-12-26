@@ -4,6 +4,7 @@
 //! parser and planner of fdb. They protect nothing. A hostile app can leave them out, so the store
 //! checks everything itself.
 
+mod command;
 mod input;
 mod names;
 mod query;
@@ -45,6 +46,16 @@ pub fn local_view(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn queries(input: TokenStream) -> TokenStream {
     finish(syn::parse::<Queries>(input).and_then(|queries| query::expand(&queries)))
+}
+
+/// See `frt_app::command`.
+#[proc_macro_attribute]
+pub fn command(options: TokenStream, function: TokenStream) -> TokenStream {
+    let expand = || {
+        let options: command::Options = syn::parse(options)?;
+        command::expand(&options, syn::parse(function)?)
+    };
+    finish(expand())
 }
 
 fn single(input: TokenStream, kind: Kind) -> TokenStream {

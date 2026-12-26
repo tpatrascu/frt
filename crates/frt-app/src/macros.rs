@@ -161,3 +161,51 @@ pub use frt_app_macros::local_view;
 /// }
 /// ```
 pub use frt_app_macros::queries;
+
+/// A command: a function that collects the changes for one action of the user. They are saved
+/// together, or not at all.
+///
+/// ```
+/// # mod schema { frt_app::schema!("tests/schema.sql"); }
+/// use frt_app::{Command, DoneWhen, Stage, command, ensure};
+/// use schema::{Tables, TaskId};
+///
+/// #[command(done_when = Confirmed, retry, schema = "tests/schema.sql")]
+/// fn postpone(tx: &mut Stage, id: TaskId, days: i64) -> frt_app::Result<()> {
+///     let task = tx.tasks().get(id)?;
+///     ensure!(!task.done(), "'{}' is done", task.title());
+///     tx.tasks().add(id, |t| t.votes, -1)?;
+///     tx.sql("UPDATE tasks SET pos = pos + $days WHERE space = $id.space AND id = $id.id")
+/// }
+///
+/// let command = Postpone { id: TaskId { space: 1, id: 2 }, days: 3 };
+/// assert_eq!(Postpone::INFO.done_when, DoneWhen::Confirmed);
+/// # _ = command;
+/// ```
+///
+/// **The type** `Postpone` has the data. A [`CommandRunner`](crate::CommandRunner) runs it.
+///
+/// **What the function reads becomes a condition** for the rows that it changes, see
+/// [`Stage`](crate::Stage). If somebody else was faster, the command fails with a conflict.
+///
+/// | Option | Meaning |
+/// | --- | --- |
+/// | `done_when = Confirmed` | When the user sees it as done, see [`DoneWhen`](crate::DoneWhen). Without it, once it is saved |
+/// | `retry` | After a conflict, the function runs again with the new values, at most three times. So it must check everything that matters, and do nothing outside of `tx` |
+/// | `schema = "path"` | Where `schema.sql` is, if not next to `Cargo.toml` |
+///
+/// **`tx.sql("...")`** adds one `INSERT`, `UPDATE` or `DELETE`, which is checked while the app is
+/// compiled. It can name the parameters of the command, such as `$days` and `$id.space`, or have a
+/// `?` for each value: `tx.sql("... VALUES (?, ?)", (id.space, days))`. The macro must see the type
+/// of each value, so that is a parameter, `let value: i64 = ...` or `value as i64`.
+///
+/// A name that is not there does not compile:
+///
+/// ```compile_fail
+/// # mod schema { frt_app::schema!("tests/schema.sql"); }
+/// #[frt_app::command(schema = "tests/schema.sql")]
+/// fn finish(tx: &mut frt_app::Stage) -> frt_app::Result<()> {
+///     tx.sql("UPDATE tasks SET finished = TRUE")
+/// }
+/// ```
+pub use frt_app_macros::command;

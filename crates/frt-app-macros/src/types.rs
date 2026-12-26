@@ -66,6 +66,11 @@ fn optional(ty: TokenStream, nullable: bool) -> TokenStream {
     }
 }
 
+/// The type of a value in the code of a command.
+pub fn rust_type(data_type: DataType, nullable: bool) -> TokenStream {
+    optional(owned(data_type), nullable)
+}
+
 fn owned(data_type: DataType) -> TokenStream {
     match data_type {
         DataType::Bool => quote!(bool),

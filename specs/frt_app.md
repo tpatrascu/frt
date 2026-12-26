@@ -155,19 +155,25 @@ A command is one user action. It collects changes in a **staging area**, and the
 fn claim_task(tx: &mut Stage, id: TaskId, me: UserId) -> Result<()> {
     let task = tx.tasks().get(id)?;
     ensure!(task.owner().is_none(), "already taken");
-    tx.tasks().update(id, |t| t.owner(Some(me)))?;                           // by key
-    tx.sql("INSERT INTO history (task, who) VALUES (?, ?)", (id, me))        // or SQL
+    tx.tasks().update(id, |t| t.owner(Some(me.id)))?;                        // by key
+    tx.sql("INSERT INTO history (task, who) VALUES (?, ?)", (id.id, me.id))  // or SQL
 }
 ```
+
+`#[command]` creates the type `ClaimTask { id, me }`, which contains only data. The values of a statement can also have names: `tx.sql("DELETE FROM tasks WHERE space = $id.space AND id = $id.id")`. For a `?`, the macro must see the type of the value. So it is a parameter of the command, `let value: i64 = ...` or `value as i64`. A constant can be in the SQL itself.
 
 ### 5.1 How it runs
 
 1. The library runs the function on the thread for commands, one after the other. The UI never waits for it.
-2. `get` asks the store for the saved row, about 0.03 ms per call. Each column that the function reads is noted with its value.
+2. `get` asks the store for the saved row, about 0.03 ms per call. Each column that the function reads is noted with its value. A second `get` of the same row returns the same values, so that the conditions fit together.
 3. Nothing is written yet. `update` and `sql` only add to the staging area.
-4. When the function ends, the area is committed as **one** change batch. The noted values become `expect`. If the function returns an error, the area is dropped.
+4. When the function ends, the area is committed as **one** change batch. The noted values become `expect`, for the rows that the command changes. If the function returns an error, the area is dropped.
 
 The store then checks them again within its transaction. So it does not matter if something changed in between: the answer is a conflict, never a wrong write.
+
+**A row that is only read is not checked.** The store asks for the right to change a table before it checks a row, and most commands do not have that for everything they read. If the result depends on such a row, the command says so: `tx.expect_unchanged(&list)?`.
+
+**`get` does not know what an SQL statement of the same area will do,** because only the store knows. Conditions for a row that a statement might change are checked before it.
 
 **The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`, or in SQL as `SET votes = votes + 1`. That never conflicts, while `t.votes(6)` means exactly 6. It is a function and not a field, so that setting a column to the value that it already has also counts as a change.
 
@@ -178,6 +184,8 @@ let stage = cx.stage::<TaskForm>(key);     // survives until commit or drop, als
 stage.tasks().update(id, |t| t.title(text))?;
 stage.commit()?;                           // everything, as one transaction
 ```
+
+After a conflict, the area keeps its changes, so that the user can still see them. Many changes of the same row become one step, so an area does not grow with every input. SQL works only in a `#[command]`, because only that can check it.
 
 Each area is separate, so two forms can be committed independently. Changes by key are shown on top of the saved data at once ([UI](frt_ui.md#46-edits-by-the-user)). The effect of an SQL statement is known only to the store: it shows after the commit, or before it with `stage.preview()`.
 

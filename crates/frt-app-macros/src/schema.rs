@@ -26,6 +26,7 @@ pub fn all_types(schema: &AppSchema, span: Span) -> syn::Result<TokenStream> {
     let error = |text: String| syn::Error::new(span, text);
     // Other errors would only show in the generated code.
     let mut used = HashMap::from([(TABLES.to_owned(), "the trait for all tables".to_owned())]);
+    let mut keys = Vec::new();
     let mut functions = TokenStream::new();
     let mut implementations = TokenStream::new();
     let mut types = TokenStream::new();
@@ -57,6 +58,7 @@ pub fn all_types(schema: &AppSchema, span: Span) -> syn::Result<TokenStream> {
             }
         });
         types.extend(table_types(table, &names).map_err(error)?);
+        keys.push(names.key);
     }
     let tables = Ident::new(TABLES, Span::call_site());
     Ok(quote! {
@@ -69,6 +71,10 @@ pub fn all_types(schema: &AppSchema, span: Span) -> syn::Result<TokenStream> {
         impl<S: ::frt_app::Staging> #tables for S {
             #implementations
         }
+
+        /// All tables, for the installation of the app.
+        #[allow(dead_code)]
+        pub const TABLES: &[::frt_app::TableInfo] = &[#(<#keys as ::frt_app::TableKey>::TABLE),*];
 
         #types
     })

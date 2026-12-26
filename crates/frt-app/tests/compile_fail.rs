@@ -333,6 +333,159 @@ const CASES: &[Case] = &[
         at: "id, 1)",
         message: &["no field `id` on type `&TaskCounters`"],
     },
+    Case {
+        name: "statement_with_wrong_column",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("UPDATE tasks SET finished = TRUE WHERE id = $id.id")
+        }"#,
+        at: r#""UPDATE tasks SET finished"#,
+        message: &["'tasks' has no column 'finished'"],
+    },
+    Case {
+        name: "statement_that_reads",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("SELECT id FROM tasks")
+        }"#,
+        at: r#""SELECT id FROM tasks")"#,
+        message: &["only INSERT, UPDATE and DELETE can change rows"],
+    },
+    Case {
+        name: "statement_that_changes_a_key",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("UPDATE tasks SET id = ? WHERE id = 1", id.id)
+        }"#,
+        at: r#""UPDATE tasks SET id"#,
+        message: &["id"],
+    },
+    Case {
+        name: "statement_with_unknown_name",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId, votes: i64) -> Result<()> {
+            tx.sql("DELETE FROM tasks WHERE votes = $vote")
+        }"#,
+        at: r#""DELETE FROM tasks"#,
+        message: &["there is no parameter $vote, only $id, $votes"],
+    },
+    Case {
+        name: "statement_with_a_value_missing",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("DELETE FROM tasks WHERE space = ? AND id = ?", (id.space,))
+        }"#,
+        at: r#""DELETE FROM tasks"#,
+        message: &["it has 2 parameters (?), but there are 1 values"],
+    },
+    Case {
+        name: "statement_with_a_whole_key",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("DELETE FROM tasks WHERE id = ?", id)
+        }"#,
+        at: r#"id)"#,
+        message: &["a key has several values. Use id.space, id.id"],
+    },
+    Case {
+        name: "statement_with_a_value_of_unknown_type",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("DELETE FROM tasks WHERE id = ?", id.id.max(5))
+        }"#,
+        at: r#"id.id.max(5))"#,
+        message: &[
+            "does not see which type this value has",
+            "`let value: i64 = ...`",
+        ],
+    },
+    Case {
+        name: "statement_with_wrong_type",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId, title: String) -> Result<()> {
+            tx.sql("DELETE FROM tasks WHERE votes = $title AND id = $id.id")
+        }"#,
+        at: r#""DELETE FROM tasks WHERE votes"#,
+        message: &["cannot compare INT64 and VARCHAR"],
+    },
+    Case {
+        name: "value_with_another_type_than_it_seems",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId, votes: i64) -> Result<()> {
+            let votes = "text".to_owned();
+            let _ = id;
+            tx.sql("DELETE FROM tasks WHERE votes = ?", (votes,))
+        }"#,
+        at: r#"votes,))"#,
+        message: &["mismatched types"],
+    },
+    Case {
+        name: "statement_that_is_no_text",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            let text = "DELETE FROM tasks";
+            tx.sql(text)
+        }"#,
+        at: r#"tx.sql(text)"#,
+        message: &["needs its SQL as a text in quotes"],
+    },
+    Case {
+        name: "statement_outside_of_a_command",
+        code: r#"schema!("schema.sql"); 
+        fn finish(tx: &mut Stage) -> Result<()> {
+            tx.sql("DELETE FROM tasks")
+        }"#,
+        at: r#"sql("DELETE FROM tasks")"#,
+        message: &["no method named `sql`"],
+    },
+    Case {
+        name: "command_with_a_reference",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId, title: &str) -> Result<()> {
+            tx.tasks().update(id, |t| t.title(title))
+        }"#,
+        at: r#"&str)"#,
+        message: &["Use String instead of &str"],
+    },
+    Case {
+        name: "command_without_an_area",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(id: TaskId) -> Result<()> { Ok(()) }"#,
+        at: r#"finish(id: TaskId)"#,
+        message: &["the first parameter of a command must be `tx: &mut Stage`"],
+    },
+    Case {
+        name: "command_with_unknown_level",
+        code: r#"schema!("schema.sql"); 
+        #[command(done_when = Shared)]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            Ok(())
+        }"#,
+        at: r#"Shared)"#,
+        message: &["done_when can be Saved, Confirmed, Received, Agreed"],
+    },
+    Case {
+        name: "setting_a_column_to_another_type",
+        code: r#"schema!("schema.sql"); 
+        #[command]
+        fn finish(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.tasks().update(id, |t| t.done(5))
+        }"#,
+        at: r#"5))"#,
+        message: &["mismatched types"],
+    },
 ];
 
 /// What must compile, so that no case fails because of the package.
@@ -365,6 +518,22 @@ const CORRECT: &str = r#"
     local_view! {
         Few() from Tasks(id: u64, title: String, pos: f64) -> FewRow { key: id }
         = "SELECT id FROM Tasks WHERE pos > 1"
+    }
+    #[command(done_when = Received, retry)]
+    pub fn postpone(tx: &mut Stage, r#type: TaskId, mut days: i64, why: Option<String>) -> Result<()> {
+        let task = tx.tasks().get(r#type)?;
+        ensure!(task.votes() > days, "only {} votes", task.votes());
+        days += 1;
+        tx.sql("UPDATE tasks SET votes = $days, title = $why WHERE id = $type.id")?;
+        let half: f64 = 0.5;
+        tx.sql("UPDATE tasks SET pos = ? WHERE id = ?", (half, (days * 2) as u64))?;
+        if why.is_some() {
+            tx.sql("DELETE FROM tasks WHERE title = 'a $5 ? note' AND done = ?", true)?;
+        }
+        tx.tasks().delete(r#type)
+    }
+    fn runs(runner: &CommandRunner, id: TaskId) {
+        runner.run(Postpone { r#type: id, days: 3, why: None }, |_| {});
     }
 "#;
 
