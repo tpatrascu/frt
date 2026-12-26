@@ -5,6 +5,9 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 pub mod grants;
+pub mod install;
+mod reconcile;
+pub use install::{Choices, DatabaseChoice, Offer, Update};
 pub mod process;
 mod queries_file;
 pub mod serve;
@@ -148,6 +151,7 @@ impl std::error::Error for BrokerError {}
 /// Live broker daemon handle. Dropping it stops the event loop and every transient `.scope`
 /// unit so zero child processes remain.
 pub struct Broker {
+    worker: Option<install::Worker>,
     report: StartupReport,
     event_loop: BrokerLoop,
     processes: Arc<Mutex<ProcessTable>>,
@@ -250,6 +254,7 @@ impl Broker {
         })?;
 
         Ok(Self {
+            worker: None,
             report,
             event_loop,
             processes,
@@ -314,6 +319,8 @@ impl Broker {
     }
 
     fn shutdown_inner(&mut self) {
+        // Keep the exclusive home lock until every scope has stopped.
+        let _lock = self.worker.take().and_then(install::Worker::stop);
         self.event_loop.shutdown();
         self.processes.lock().unwrap().stop_all();
     }

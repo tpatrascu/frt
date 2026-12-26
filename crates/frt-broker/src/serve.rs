@@ -73,7 +73,119 @@ pub struct InitialBrokerState {
     pub db_name_map: HashMap<String, DatabaseId>,
 }
 
+type Response<T> = std::sync::mpsc::Sender<io::Result<T>>;
+
+pub(crate) struct Launch {
+    pub id: u64,
+    pub holder: AppId,
+    pub package_hash: [u8; 32],
+    pub names: HashMap<String, DatabaseId>,
+}
+
+enum Endpoint {
+    Store { index: u64, db: Option<DatabaseId> },
+    App(Launch),
+}
+
+/// Nonblocking commands into the loop. Only the management thread waits on a store.
+pub(crate) struct LoopControl(Arc<SharedControl>);
+
+impl LoopControl {
+    fn request<T>(&self, cmd: impl FnOnce(Response<T>) -> ControlCmd) -> io::Result<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.0.push(cmd(tx));
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|e| match e {
+                std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "store did not confirm within 5 seconds",
+                ),
+                _ => io::Error::other("broker or store channel closed"),
+            })?
+    }
+
+    pub fn package_hash(&self, id: u64) -> io::Result<Option<[u8; 32]>> {
+        self.request(|reply| ControlCmd::PackageHash { id, reply })
+    }
+
+    pub fn attach_store(
+        &self,
+        index: u64,
+        db: Option<DatabaseId>,
+        socket: Socket,
+        listener: SeccompListener,
+    ) -> io::Result<()> {
+        self.request(|reply| ControlCmd::Attach {
+            endpoint: Endpoint::Store { index, db },
+            socket,
+            listener,
+            reply,
+        })
+    }
+    pub fn attach_app(
+        &self,
+        launch: Launch,
+        socket: Socket,
+        listener: SeccompListener,
+    ) -> io::Result<()> {
+        self.request(|reply| ControlCmd::Attach {
+            endpoint: Endpoint::App(launch),
+            socket,
+            listener,
+            reply,
+        })
+    }
+
+    pub fn rpc(&self, index: u64, call: StoreControlCall) -> io::Result<StoreControlReply> {
+        let (method, bytes, handles) = call
+            .encode(1)
+            .map_err(|e| io::Error::other(format!("store call: {e:?}")))?;
+        self.request(|reply| ControlCmd::Rpc {
+            index,
+            method,
+            bytes,
+            handles,
+            reply,
+        })
+    }
+
+    pub fn publish(&self, grants: GrantTable) -> io::Result<()> {
+        self.request(|reply| ControlCmd::Publish {
+            grants: Box::new(grants),
+            reply,
+        })
+    }
+
+    pub fn notify(&self, outcome: RevokeOutcome) {
+        self.0.push(ControlCmd::Notify(outcome));
+    }
+}
+
+type Management = Option<std::sync::mpsc::Sender<crate::install::Work>>;
+
 enum ControlCmd {
+    Attach {
+        endpoint: Endpoint,
+        socket: Socket,
+        listener: SeccompListener,
+        reply: Response<()>,
+    },
+    Rpc {
+        index: u64,
+        method: u16,
+        bytes: Vec<u8>,
+        handles: HandleSet,
+        reply: Response<StoreControlReply>,
+    },
+    Publish {
+        grants: Box<GrantTable>,
+        reply: Response<()>,
+    },
+    Notify(RevokeOutcome),
+    PackageHash {
+        id: u64,
+        reply: Response<Option<[u8; 32]>>,
+    },
     GetAppStats {
         app_id: u64,
         reply: Arc<(Mutex<Option<Option<AppRefusedStats>>>, Condvar)>,
@@ -142,6 +254,17 @@ pub struct BrokerLoop {
 
 impl BrokerLoop {
     pub fn spawn(initial: InitialBrokerState) -> io::Result<Self> {
+        Self::spawn_managed(initial, None)
+    }
+
+    pub(crate) fn control(&self) -> LoopControl {
+        LoopControl(Arc::clone(&self.shared))
+    }
+
+    pub(crate) fn spawn_managed(
+        initial: InitialBrokerState,
+        management: Management,
+    ) -> io::Result<Self> {
         let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
         if ep_raw < 0 {
             return Err(io::Error::last_os_error());
@@ -166,7 +289,7 @@ impl BrokerLoop {
         let bg_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("frt-broker".into())
-            .spawn(move || run_broker_loop(epfd, wakefd, timer, initial, bg_shared))?;
+            .spawn(move || run_broker_loop(epfd, wakefd, timer, initial, bg_shared, management))?;
 
         Ok(Self {
             shared,
@@ -239,7 +362,19 @@ impl Drop for BrokerLoop {
     }
 }
 
+impl AppChEntry {
+    fn new(launch: Launch, socket: Socket) -> Self {
+        Self {
+            launch,
+            socket,
+            pending_revocations: vec![],
+            state: ChannelState::new(ChannelMode::ServiceToApp, BROKER_VERSION),
+            epoll_out_armed: false,
+        }
+    }
+}
 struct AppChEntry {
+    launch: Launch,
     // An app can already have received our Hello while its own is still in the epoll batch.
     pending_revocations: Vec<GrantId>,
     socket: Socket,
@@ -248,7 +383,7 @@ struct AppChEntry {
 }
 
 struct PendingDbGrant {
-    app_id: u64,
+    launch_id: u64,
     app_call_id: u32,
     grant_id: GrantId,
     db_id: DatabaseId,
@@ -256,8 +391,21 @@ struct PendingDbGrant {
     app_end: Option<Socket>,
 }
 
+impl StoreChEntry {
+    fn new(db_id: Option<DatabaseId>, socket: Socket) -> Self {
+        Self {
+            db_id,
+            socket,
+            state: ChannelState::new(ChannelMode::ServiceToApp, 1),
+            epoll_out_armed: false,
+            pending: HashMap::new(),
+            management: HashMap::new(),
+        }
+    }
+}
 struct StoreChEntry {
-    db_id: DatabaseId,
+    db_id: Option<DatabaseId>,
+    management: HashMap<u32, (u16, Response<StoreControlReply>)>,
     socket: Socket,
     state: ChannelState,
     epoll_out_armed: bool,
@@ -372,11 +520,29 @@ fn flush_store_channel(epfd: RawFd, store_idx: u64, entry: &mut StoreChEntry) ->
 
 fn notify_revoked_apps(epfd: RawFd, outcome: &RevokeOutcome, apps: &mut HashMap<u64, AppChEntry>) {
     for revoked in &outcome.revoked_grants {
-        let Some(app_entry) = apps.get_mut(&revoked.holder) else {
-            continue;
-        };
-        app_entry.pending_revocations.push(revoked.id);
-        let _ = flush_app_channel(epfd, revoked.holder, app_entry);
+        for (&launch, entry) in apps
+            .iter_mut()
+            .filter(|(_, a)| a.launch.holder == revoked.holder)
+        {
+            entry.pending_revocations.push(revoked.id);
+            let _ = flush_app_channel(epfd, launch, entry);
+        }
+    }
+}
+
+fn expire(
+    ep: RawFd,
+    outcome: RevokeOutcome,
+    apps: &mut HashMap<u64, AppChEntry>,
+    management: &Management,
+) {
+    if outcome.is_empty() {
+        return;
+    }
+    if let Some(worker) = management {
+        let _ = worker.send(crate::install::Work::Expired(outcome));
+    } else {
+        notify_revoked_apps(ep, &outcome, apps);
     }
 }
 
@@ -386,6 +552,7 @@ fn run_broker_loop(
     mut timer: ExpiryTimer,
     initial: InitialBrokerState,
     shared: Arc<SharedControl>,
+    management: Management,
 ) {
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     shared.tid.store(tid, Ordering::Release);
@@ -406,15 +573,8 @@ fn run_broker_loop(
         let db_id = *db_name_map
             .entry(name)
             .or_insert_with_key(|k| synthetic_fixed_db_id(k));
-        let state = ChannelState::new(ChannelMode::ServiceToApp, 1);
         let fd = socket.as_raw_fd();
-        let mut entry = StoreChEntry {
-            db_id,
-            socket,
-            state,
-            epoll_out_armed: false,
-            pending: HashMap::new(),
-        };
+        let mut entry = StoreChEntry::new(Some(db_id), socket);
         let _ = epoll_add(ep, fd, KIND_STORE_CH | (store_idx & ID_MASK), false);
         if flush_store_channel(ep, store_idx, &mut entry) {
             store_by_db_id.insert(db_id, store_idx);
@@ -426,14 +586,16 @@ fn run_broker_loop(
 
     // Register app broker channels (`Broker @2`; B1 clients negotiate version 1 automatically).
     for (app_id, socket) in initial.app_channels {
-        let state = ChannelState::new(ChannelMode::ServiceToApp, BROKER_VERSION);
         let fd = socket.as_raw_fd();
-        let mut entry = AppChEntry {
-            pending_revocations: Vec::new(),
+        let mut entry = AppChEntry::new(
+            Launch {
+                id: app_id,
+                holder: app_id,
+                names: db_name_map.clone(),
+                package_hash: [0; 32],
+            },
             socket,
-            state,
-            epoll_out_armed: false,
-        };
+        );
         let _ = epoll_add(ep, fd, KIND_APP_CH | (app_id & ID_MASK), false);
         if flush_app_channel(ep, app_id, &mut entry) {
             apps.insert(app_id, entry);
@@ -463,7 +625,10 @@ fn run_broker_loop(
     }
 
     // Expire any already-due `Date` grants and arm `timerfd` solely for the nearest future expiry.
-    let _ = timer.sync_with_grants(&mut grants, now_unix_secs(), true);
+    let mut next_listener = listeners.len() as u64;
+    if let Ok(expired) = timer.sync_with_grants(&mut grants, now_unix_secs(), true) {
+        expire(ep, expired, &mut apps, &management);
+    }
 
     let mut recv_buf = Box::new([0u8; frt_ipc::MAX_MESSAGE_BYTES]);
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
@@ -527,6 +692,113 @@ fn run_broker_loop(
                     };
                     for cmd in cmds {
                         match cmd {
+                            ControlCmd::Attach {
+                                endpoint,
+                                socket,
+                                listener,
+                                reply,
+                            } => {
+                                next_listener += 1;
+                                let lid = next_listener;
+                                let result = (|| {
+                                    epoll_add(
+                                        ep,
+                                        listener.as_raw_fd(),
+                                        KIND_LISTENER | lid,
+                                        false,
+                                    )?;
+                                    let fd = socket.as_raw_fd();
+                                    let owner = match endpoint {
+                                        Endpoint::Store { index, db } => {
+                                            epoll_add(ep, fd, KIND_STORE_CH | index, false)?;
+                                            let mut entry = StoreChEntry::new(db, socket);
+                                            if !flush_store_channel(ep, index, &mut entry) {
+                                                return Err(io::Error::other(
+                                                    "store handshake failed",
+                                                ));
+                                            }
+                                            stores.insert(index, entry);
+                                            if let Some(id) = db {
+                                                store_by_db_id.insert(id, index);
+                                                ListenerOwner::Store(frt_package::format_hex_32(
+                                                    &id,
+                                                ))
+                                            } else {
+                                                ListenerOwner::Store("checker".into())
+                                            }
+                                        }
+                                        Endpoint::App(launch) => {
+                                            let id = launch.id;
+                                            epoll_add(ep, fd, KIND_APP_CH | id, false)?;
+                                            let mut entry = AppChEntry::new(launch, socket);
+                                            if !flush_app_channel(ep, id, &mut entry) {
+                                                return Err(io::Error::other(
+                                                    "app handshake failed",
+                                                ));
+                                            }
+                                            apps.insert(id, entry);
+                                            ListenerOwner::App(id)
+                                        }
+                                    };
+                                    // Successive checkers share one diagnostics slot.
+                                    if matches!(owner, ListenerOwner::Store(_)) {
+                                        listeners.retain(|_, l| {
+                                            l.owner != owner || l.listener.is_some()
+                                        });
+                                    }
+                                    listeners.insert(
+                                        lid,
+                                        ListenerEntry {
+                                            owner,
+                                            listener: Some(listener),
+                                            tracker: SyscallTracker::new(),
+                                            stopped_for_flood: false,
+                                        },
+                                    );
+                                    Ok(())
+                                })();
+                                let _ = reply.send(result);
+                            }
+                            ControlCmd::Rpc {
+                                index,
+                                method,
+                                bytes,
+                                handles,
+                                reply,
+                            } => {
+                                let Some(entry) = stores.get_mut(&index) else {
+                                    let _ = reply.send(Err(io::Error::other("store offline")));
+                                    continue;
+                                };
+                                match entry.state.start_call(method, false, 0, &bytes, handles) {
+                                    Ok(id) if flush_store_channel(ep, index, entry) => {
+                                        entry.management.insert(id, (method, reply));
+                                    }
+                                    _ => {
+                                        let _ = reply
+                                            .send(Err(io::Error::other("cannot send store call")));
+                                    }
+                                }
+                            }
+                            ControlCmd::Publish {
+                                grants: next,
+                                reply,
+                            } => {
+                                let outcome = grants.publish(*next);
+                                notify_revoked_apps(ep, &outcome, &mut apps);
+                                let result = timer
+                                    .sync_with_grants(&mut grants, now_unix_secs(), true)
+                                    .map(|expired| expire(ep, expired, &mut apps, &management));
+                                let _ = reply.send(result);
+                            }
+                            ControlCmd::Notify(outcome) => {
+                                notify_revoked_apps(ep, &outcome, &mut apps)
+                            }
+
+                            ControlCmd::PackageHash { id, reply } => {
+                                let _ = reply
+                                    .send(Ok(apps.get(&id).map(|app| app.launch.package_hash)));
+                            }
                             ControlCmd::GetAppStats { app_id, reply } => {
                                 let target = ListenerOwner::App(app_id);
                                 let stat =
@@ -558,9 +830,14 @@ fn run_broker_loop(
                             ControlCmd::RevokeGrant { grant_id, reply } => {
                                 let outcome = grants.revoke(grant_id);
                                 if !outcome.is_empty() {
-                                    notify_revoked_apps(ep, &outcome, &mut apps);
-                                    let _ =
-                                        timer.sync_with_grants(&mut grants, now_unix_secs(), false);
+                                    if management.is_none() {
+                                        notify_revoked_apps(ep, &outcome, &mut apps);
+                                    }
+                                    if let Ok(expired) =
+                                        timer.sync_with_grants(&mut grants, now_unix_secs(), false)
+                                    {
+                                        expire(ep, expired, &mut apps, &management);
+                                    }
                                 }
                                 send_reply(&reply, outcome);
                             }
@@ -593,7 +870,7 @@ fn run_broker_loop(
                     if let Ok(outcome) = timer.on_readable(&mut grants, now_unix_secs())
                         && !outcome.is_empty()
                     {
-                        notify_revoked_apps(ep, &outcome, &mut apps);
+                        expire(ep, outcome, &mut apps, &management);
                     }
                     continue;
                 }
@@ -637,7 +914,7 @@ fn run_broker_loop(
                                                     &mut apps,
                                                     &mut stores,
                                                     &store_by_db_id,
-                                                    &db_name_map,
+                                                    &management,
                                                     &mut grants,
                                                     &mut timer,
                                                 );
@@ -683,10 +960,14 @@ fn run_broker_loop(
                         if remove_app && let Some(mut entry) = apps.remove(&id) {
                             epoll_del(ep, entry.socket.as_raw_fd());
                             entry.state.close(CloseReason::PeerClosed);
-                            let outcome = grants.revoke_app_closes(id);
+                            let outcome = grants.revoke_app_closes(entry.launch.holder);
                             if !outcome.is_empty() {
-                                notify_revoked_apps(ep, &outcome, &mut apps);
-                                let _ = timer.sync_with_grants(&mut grants, now_unix_secs(), false);
+                                expire(ep, outcome, &mut apps, &management);
+                                if let Ok(expired) =
+                                    timer.sync_with_grants(&mut grants, now_unix_secs(), false)
+                                {
+                                    expire(ep, expired, &mut apps, &management);
+                                }
                             }
                         }
                     }
@@ -719,6 +1000,7 @@ fn run_broker_loop(
                                                     Ok((payload, handles)),
                                                     &mut stores,
                                                     &mut apps,
+                                                    &management,
                                                     &mut grants,
                                                     &mut timer,
                                                 );
@@ -731,6 +1013,7 @@ fn run_broker_loop(
                                                     Err(error),
                                                     &mut stores,
                                                     &mut apps,
+                                                    &management,
                                                     &mut grants,
                                                     &mut timer,
                                                 );
@@ -741,11 +1024,13 @@ fn run_broker_loop(
                                                 handles,
                                             }) => {
                                                 use crate::proto::store_control::Event;
-                                                if let Ok(Event::ChannelClosed { number }) =
-                                                    Event::decode(1, event_id, &payload, handles)
+                                                if let Some(db) = stores[&id].db_id
+                                                    && let Ok(Event::ChannelClosed { number }) =
+                                                        Event::decode(
+                                                            1, event_id, &payload, handles,
+                                                        )
                                                 {
-                                                    grants
-                                                        .remove_channel(stores[&id].db_id, number);
+                                                    grants.remove_channel(db, number);
                                                 }
                                             }
                                             Ok(_) => {}
@@ -788,13 +1073,18 @@ fn run_broker_loop(
 
                         if remove_store && let Some(mut entry) = stores.remove(&id) {
                             epoll_del(ep, entry.socket.as_raw_fd());
-                            store_by_db_id.remove(&entry.db_id);
+                            if let Some(db) = entry.db_id
+                                && store_by_db_id.get(&db) == Some(&id)
+                            {
+                                store_by_db_id.remove(&db);
+                                grants.forget_store(db);
+                            }
                             // Deny any apps waiting on this store.
                             for (_, pending) in entry.pending.drain() {
-                                if let Some(app_entry) = apps.get_mut(&pending.app_id) {
+                                if let Some(app_entry) = apps.get_mut(&pending.launch_id) {
                                     send_broker_denied(
                                         ep,
-                                        pending.app_id,
+                                        pending.launch_id,
                                         pending.app_call_id,
                                         app_entry,
                                     );
@@ -857,11 +1147,15 @@ fn run_broker_loop(
                             if let Some(mut app_entry) = apps.remove(&app_id) {
                                 epoll_del(ep, app_entry.socket.as_raw_fd());
                                 app_entry.state.close(CloseReason::LocalClose);
-                            }
-                            let outcome = grants.revoke_app_closes(app_id);
-                            if !outcome.is_empty() {
-                                notify_revoked_apps(ep, &outcome, &mut apps);
-                                let _ = timer.sync_with_grants(&mut grants, now_unix_secs(), false);
+                                let outcome = grants.revoke_app_closes(app_entry.launch.holder);
+                                if !outcome.is_empty() {
+                                    expire(ep, outcome, &mut apps, &management);
+                                    if let Ok(expired) =
+                                        timer.sync_with_grants(&mut grants, now_unix_secs(), false)
+                                    {
+                                        expire(ep, expired, &mut apps, &management);
+                                    }
+                                }
                             }
                             stop_flooder_async(Arc::clone(&processes), app_id);
                         }
@@ -896,7 +1190,7 @@ fn send_reply<T>(cell: &Arc<(Mutex<Option<T>>, Condvar)>, value: T) {
 #[allow(clippy::too_many_arguments)]
 fn handle_broker_call(
     epfd: RawFd,
-    app_id: u64,
+    launch_id: u64,
     call_id: u32,
     method: u16,
     payload: &[u8],
@@ -904,21 +1198,21 @@ fn handle_broker_call(
     apps: &mut HashMap<u64, AppChEntry>,
     stores: &mut HashMap<u64, StoreChEntry>,
     store_by_db_id: &HashMap<DatabaseId, u64>,
-    db_name_map: &HashMap<String, DatabaseId>,
+    management: &Management,
     grants: &mut GrantTable,
     timer: &mut ExpiryTimer,
 ) {
     let ver = apps
-        .get(&app_id)
+        .get(&launch_id)
         .and_then(|e| e.state.negotiated_version())
         .unwrap_or(1);
 
     let call = match BrokerCall::decode(ver, method, payload, handles) {
         Ok(c) => c,
         Err(_) => {
-            if let Some(entry) = apps.get_mut(&app_id) {
+            if let Some(entry) = apps.get_mut(&launch_id) {
                 let _ = entry.state.send_reply_error(call_id, Error::Invalid);
-                let _ = flush_app_channel(epfd, app_id, entry);
+                let _ = flush_app_channel(epfd, launch_id, entry);
             }
             return;
         }
@@ -931,20 +1225,22 @@ fn handle_broker_call(
                 && let Ok(expired) = timer.sync_with_grants(grants, now_secs, true)
                 && !expired.is_empty()
             {
-                notify_revoked_apps(epfd, &expired, apps);
+                expire(epfd, expired, apps, management);
             }
 
-            let resolved = db_name_map
+            let launch = &apps[&launch_id].launch;
+            let resolved = launch
+                .names
                 .get(&name)
                 .copied()
                 .and_then(|db_id| {
                     grants
-                        .active_database_grant(app_id, &db_id, now_secs)
+                        .active_database_grant(launch.holder, &db_id, now_secs)
                         .map(|g| (g.id, db_id))
                 })
                 .or_else(|| {
                     grants
-                        .find_passed_on_by_name(app_id, &name, now_secs)
+                        .find_passed_on_by_name(launch.holder, &name, now_secs)
                         .map(|g| {
                             let GrantObject::Database(db_id) = g.object;
                             (g.id, db_id)
@@ -952,15 +1248,15 @@ fn handle_broker_call(
                 });
 
             let Some((grant_id, db_id)) = resolved else {
-                if let Some(entry) = apps.get_mut(&app_id) {
-                    send_broker_denied(epfd, app_id, call_id, entry);
+                if let Some(entry) = apps.get_mut(&launch_id) {
+                    send_broker_denied(epfd, launch_id, call_id, entry);
                 }
                 return;
             };
 
             let Some(&store_idx) = store_by_db_id.get(&db_id) else {
-                if let Some(entry) = apps.get_mut(&app_id) {
-                    send_broker_denied(epfd, app_id, call_id, entry);
+                if let Some(entry) = apps.get_mut(&launch_id) {
+                    send_broker_denied(epfd, launch_id, call_id, entry);
                 }
                 return;
             };
@@ -969,8 +1265,8 @@ fn handle_broker_call(
             let (store_sock, app_sock) = match ChannelPair::service_to_app() {
                 Ok(pair) => pair,
                 Err(_) => {
-                    if let Some(entry) = apps.get_mut(&app_id) {
-                        send_broker_denied(epfd, app_id, call_id, entry);
+                    if let Some(entry) = apps.get_mut(&launch_id) {
+                        send_broker_denied(epfd, launch_id, call_id, entry);
                     }
                     return;
                 }
@@ -979,8 +1275,8 @@ fn handle_broker_call(
             let store_fd = match ChannelFd::from_received(store_sock.into_owned_fd()) {
                 Ok(fd) => fd,
                 Err(_) => {
-                    if let Some(entry) = apps.get_mut(&app_id) {
-                        send_broker_denied(epfd, app_id, call_id, entry);
+                    if let Some(entry) = apps.get_mut(&launch_id) {
+                        send_broker_denied(epfd, launch_id, call_id, entry);
                     }
                     return;
                 }
@@ -990,19 +1286,19 @@ fn handle_broker_call(
             let add_app_call = StoreControlCall::AddApp {
                 grant_id,
                 number: channel_number,
-                app_id,
+                app_id: launch.holder,
                 channel: store_fd,
             };
             let Ok((ctrl_method, ctrl_payload, ctrl_handles)) = add_app_call.encode(1) else {
-                if let Some(entry) = apps.get_mut(&app_id) {
-                    send_broker_denied(epfd, app_id, call_id, entry);
+                if let Some(entry) = apps.get_mut(&launch_id) {
+                    send_broker_denied(epfd, launch_id, call_id, entry);
                 }
                 return;
             };
 
             let Some(store_entry) = stores.get_mut(&store_idx) else {
-                if let Some(entry) = apps.get_mut(&app_id) {
-                    send_broker_denied(epfd, app_id, call_id, entry);
+                if let Some(entry) = apps.get_mut(&launch_id) {
+                    send_broker_denied(epfd, launch_id, call_id, entry);
                 }
                 return;
             };
@@ -1015,7 +1311,7 @@ fn handle_broker_call(
                     store_entry.pending.insert(
                         ctrl_call_id,
                         PendingDbGrant {
-                            app_id,
+                            launch_id,
                             app_call_id: call_id,
                             grant_id,
                             db_id,
@@ -1026,8 +1322,8 @@ fn handle_broker_call(
                     let _ = flush_store_channel(epfd, store_idx, store_entry);
                 }
                 Err(_) => {
-                    if let Some(entry) = apps.get_mut(&app_id) {
-                        send_broker_denied(epfd, app_id, call_id, entry);
+                    if let Some(entry) = apps.get_mut(&launch_id) {
+                        send_broker_denied(epfd, launch_id, call_id, entry);
                     }
                 }
             }
@@ -1043,9 +1339,22 @@ fn handle_store_control_reply(
     result: Result<(Vec<u8>, HandleSet), Error>,
     stores: &mut HashMap<u64, StoreChEntry>,
     apps: &mut HashMap<u64, AppChEntry>,
+    management: &Management,
     grants: &mut GrantTable,
     timer: &mut ExpiryTimer,
 ) {
+    if let Some((method, reply)) = stores
+        .get_mut(&store_idx)
+        .and_then(|s| s.management.remove(&ctrl_call_id))
+    {
+        let decoded = result
+            .map_err(|e| io::Error::other(format!("store RPC: {e:?}")))
+            .and_then(|(bytes, handles)| {
+                StoreControlReply::decode(1, method, &bytes, handles).map_err(io::Error::other)
+            });
+        let _ = reply.send(decoded);
+        return;
+    }
     let Some(pending) = stores
         .get_mut(&store_idx)
         .and_then(|s| s.pending.remove(&ctrl_call_id))
@@ -1058,7 +1367,7 @@ fn handle_store_control_reply(
         && let Ok(expired) = timer.sync_with_grants(grants, now_secs, true)
         && !expired.is_empty()
     {
-        notify_revoked_apps(epfd, &expired, apps);
+        expire(epfd, expired, apps, management);
     }
 
     let ok = match result {
@@ -1079,7 +1388,7 @@ fn handle_store_control_reply(
     // Re-check grant liveness after the store replied (guards against concurrent revocation).
     let still_active = ok && grants.is_active(pending.grant_id, now_secs);
 
-    let Some(app_entry) = apps.get_mut(&pending.app_id) else {
+    let Some(app_entry) = apps.get_mut(&pending.launch_id) else {
         return;
     };
 
@@ -1091,10 +1400,14 @@ fn handle_store_control_reply(
         let reply =
             BrokerReply::RequestDatabase(BrokerRequestDatabaseReply::Granted { channel: ch_fd });
         if let Ok((_method, bytes, handles)) = reply.encode(ver) {
-            let _ = app_entry
+            if app_entry
                 .state
-                .send_reply_final(pending.app_call_id, &bytes, handles);
-            let _ = flush_app_channel(epfd, pending.app_id, app_entry);
+                .send_reply_final(pending.app_call_id, &bytes, handles)
+                .is_err()
+                || !flush_app_channel(epfd, pending.launch_id, app_entry)
+            {
+                return;
+            }
 
             if let Ok(Some(once_outcome)) = grants.record_channel(
                 pending.grant_id,
@@ -1102,21 +1415,23 @@ fn handle_store_control_reply(
                 pending.channel_number,
                 now_secs,
             ) {
-                notify_revoked_apps(epfd, &once_outcome, apps);
-                let _ = timer.sync_with_grants(grants, now_secs, false);
+                expire(epfd, once_outcome, apps, management);
+                if let Ok(expired) = timer.sync_with_grants(grants, now_secs, false) {
+                    expire(epfd, expired, apps, management);
+                }
             }
             return;
         }
     }
 
-    send_broker_denied(epfd, pending.app_id, pending.app_call_id, app_entry);
+    send_broker_denied(epfd, pending.launch_id, pending.app_call_id, app_entry);
 }
 
-fn send_broker_denied(epfd: RawFd, app_id: u64, call_id: u32, app_entry: &mut AppChEntry) {
+fn send_broker_denied(epfd: RawFd, launch_id: u64, call_id: u32, app_entry: &mut AppChEntry) {
     let ver = app_entry.state.negotiated_version().unwrap_or(1);
     let reply = BrokerReply::RequestDatabase(BrokerRequestDatabaseReply::Denied);
     if let Ok((_method, bytes, handles)) = reply.encode(ver) {
         let _ = app_entry.state.send_reply_final(call_id, &bytes, handles);
-        let _ = flush_app_channel(epfd, app_id, app_entry);
+        let _ = flush_app_channel(epfd, launch_id, app_entry);
     }
 }

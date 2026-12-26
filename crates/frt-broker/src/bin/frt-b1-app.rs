@@ -346,9 +346,49 @@ fn run_bench_refused_1000() {
     println!("refused_1000_us={dt_us}");
 }
 
+// Exercise revocation of direct channels from inside an installed package.
+fn hold_database(name: &str, count: usize) {
+    use frt_broker::proto::broker::Event;
+    let fd = unsafe { OwnedFd::from_raw_fd(3) };
+    let driver = AppLoop::spawn(|| {}).unwrap();
+    let ch = driver.add_channel(
+        Socket::from_owned_fd(fd, false).unwrap(),
+        2,
+        ChannelMode::AppToService,
+    );
+    assert_eq!(ch.wait_handshake(), Ok(2));
+    let broker = BrokerClient::new(ch.clone());
+    let mut channels = Vec::new();
+    for _ in 0..count {
+        let RequestDatabaseReply::Granted { channel } =
+            broker.request_database(name.to_owned()).unwrap()
+        else {
+            panic!("expected grant")
+        };
+        let sock = Socket::from_owned_fd(channel.into_owned_fd(), false).unwrap();
+        let db = driver.add_channel(sock, 1, ChannelMode::AppToService);
+        assert_eq!(db.wait_handshake(), Ok(1));
+        channels.push(db);
+    }
+    let event = ch.recv_event().expect("expected revocation");
+    let Event::Revoked { grant } =
+        Event::decode(2, event.event_id, &event.payload, event.handles).unwrap();
+    assert!(matches!(
+        broker.request_database(name.to_owned()),
+        Ok(RequestDatabaseReply::Denied)
+    ));
+    for db in channels {
+        assert!(db.recv_event().is_none());
+        assert!(DbClient::new(db).query(0, vec![]).is_err());
+    }
+    println!("revoked {grant}");
+    driver.shutdown();
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
+        [flag, db, n] if flag == "--hold-database" => hold_database(db, n.parse().unwrap()),
         [flag, db] if flag == "--request-denied" => run_request_denied(db),
         [flag, db] if flag == "--db-roundtrip" => run_db_roundtrip(db, false),
         [flag, db] if flag == "--db-while-broker-idle" => run_db_roundtrip(db, true),

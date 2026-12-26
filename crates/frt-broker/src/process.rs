@@ -48,6 +48,14 @@ impl ProcessTable {
         self.apps.insert(app_id, proc);
     }
 
+    pub(crate) fn take_store(&mut self, name: &str) -> Option<ManagedProcess> {
+        self.stores.remove(name)
+    }
+
+    pub(crate) fn take_app(&mut self, launch: u64) -> Option<ManagedProcess> {
+        self.apps.remove(&launch)
+    }
+
     pub fn app_pid(&self, app_id: u64) -> Option<u32> {
         self.apps.get(&app_id).map(|p| p.pid)
     }
@@ -261,22 +269,18 @@ pub fn spawn_app(
 /// Stop an offending flooder scope asynchronously on a short-lived thread so the broker's single
 /// `epoll` loop never blocks on `systemctl --user stop`.
 pub fn stop_flooder_async(processes: Arc<Mutex<ProcessTable>>, app_id: u64) {
-    let unit = {
-        let mut tbl = processes.lock().unwrap_or_else(|e| e.into_inner());
-        tbl.kill_app_fast(app_id)
-    };
-    if let Some(unit_name) = unit {
-        let _ = thread::Builder::new()
-            .name(format!("frt-stop-{app_id}"))
-            .spawn(move || {
-                let _ = stop_scope(&unit_name);
-                if let Ok(mut tbl) = processes.lock()
-                    && let Some(p) = tbl.app_mut(app_id)
-                {
-                    let _ = p.scoped.try_wait();
-                }
-            });
-    }
+    let _ = thread::Builder::new()
+        .name(format!("frt-stop-{app_id}"))
+        .spawn(move || {
+            let unit = processes.lock().unwrap().kill_app_fast(app_id);
+            let Some(unit_name) = unit else { return };
+            let _ = stop_scope(&unit_name);
+            if let Ok(mut tbl) = processes.lock()
+                && let Some(p) = tbl.app_mut(app_id)
+            {
+                let _ = p.scoped.try_wait();
+            }
+        });
 }
 
 /// Wait up to `timeout` for an app to exit, polling `try_wait` briefly.

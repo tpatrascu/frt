@@ -234,6 +234,25 @@ impl GrantTable {
         state: &BrokerState,
         now_unix_secs: u64,
     ) -> Result<(Self, RevokeOutcome), GrantError> {
+        let mut table = Self::load(state)?;
+        // Revoke all AppCloses grants and all overdue Date grants (plus their descendants).
+        let startup_roots: Vec<GrantId> = table
+            .grants
+            .values()
+            .filter(|g| match g.until {
+                GrantUntil::AppCloses => true,
+                GrantUntil::Date(t) => t <= now_unix_secs,
+                GrantUntil::Revoked | GrantUntil::Once => false,
+            })
+            .map(|g| g.id)
+            .collect();
+        let expired = table.revoke_many(startup_roots);
+
+        Ok((table, expired))
+    }
+
+    // Reload during management without treating a running app as closed.
+    pub(crate) fn load(state: &BrokerState) -> Result<Self, GrantError> {
         if state.next_grant_id < 1 {
             return Err(GrantError::InvalidState(
                 "next_grant_id must be at least 1".into(),
@@ -305,20 +324,43 @@ impl GrantTable {
             }
         }
 
-        // Revoke all AppCloses grants and all overdue Date grants (plus their descendants).
-        let startup_roots: Vec<GrantId> = table
-            .grants
-            .values()
-            .filter(|g| match g.until {
-                GrantUntil::AppCloses => true,
-                GrantUntil::Date(t) => t <= now_unix_secs,
-                GrantUntil::Revoked | GrantUntil::Once => false,
-            })
-            .map(|g| g.id)
-            .collect();
-        let expired = table.revoke_many(startup_roots);
+        Ok(table)
+    }
 
-        Ok((table, expired))
+    /// Keep channel numbers and any revocations that raced a management operation. A
+    /// previously issued ID missing from this loop must never be brought back by a snapshot.
+    pub(crate) fn publish(&mut self, mut next: Self) -> RevokeOutcome {
+        let stale: Vec<_> = next
+            .grants
+            .keys()
+            .copied()
+            .filter(|id| *id < self.next_grant_id && !self.grants.contains_key(id))
+            .collect();
+        next.revoke_many(stale);
+        let dropped: Vec<_> = self
+            .grants
+            .keys()
+            .copied()
+            .filter(|id| !next.grants.contains_key(id))
+            .collect();
+        let revoked = self.revoke_many(dropped);
+        next.next_channel_number = self.next_channel_number;
+        next.channels_by_grant = std::mem::take(&mut self.channels_by_grant);
+        next.channel_to_grant = std::mem::take(&mut self.channel_to_grant);
+        *self = next;
+        revoked
+    }
+
+    pub(crate) fn forget_store(&mut self, db: DatabaseId) {
+        let numbers: Vec<_> = self
+            .channel_to_grant
+            .keys()
+            .filter(|ch| ch.db_id == db)
+            .map(|ch| ch.number)
+            .collect();
+        for n in numbers {
+            self.remove_channel(db, n);
+        }
     }
 
     /// Write the active grants and `next_grant_id` back into `state` (sorted ascending by
@@ -1094,5 +1136,30 @@ impl ExpiryTimer {
         handle_timer_read(grants, ev, now_unix_secs, |target| {
             self.set_target(target, true)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishing_a_busy_workers_snapshot_preserves_revocations_and_new_channels() {
+        let mut live = GrantTable::populate_fixed(&[(1, vec!["a".into()]), (2, vec!["b".into()])]);
+        let snapshot = live.clone();
+        let db = synthetic_fixed_db_id("b");
+        let revoked = live.grants_for_holder(1)[0].id;
+        let kept = live.grants_for_holder(2)[0].id;
+        live.revoke(revoked);
+        let number = live.next_channel_number();
+        live.record_channel(kept, db, number, 0).unwrap();
+        assert!(live.publish(snapshot).is_empty());
+        assert!(!live.is_active(revoked, 0));
+        assert_eq!(
+            live.channels_for_grant(kept),
+            vec![OpenChannel { db_id: db, number }]
+        );
+        assert!(live.next_channel_number() > number);
+        live.assert_invariants();
     }
 }

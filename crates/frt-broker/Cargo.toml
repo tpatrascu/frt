@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 blake3 = "1.8.9"
+getrandom = "0.4.4"
 fdb.workspace = true
 frt-app-schema = { workspace = true, features = ["store"] }
 sqlparser.workspace = true

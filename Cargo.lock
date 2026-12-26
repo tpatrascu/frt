@@ -770,6 +770,7 @@ dependencies = [
  "frt-sandbox",
  "frt-store",
  "frt-sync",
+ "getrandom",
  "libc",
  "sqlparser",
 ]
