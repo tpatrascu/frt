@@ -1,5 +1,20 @@
 # Broker B2 results
 
+Belongs to the [plan](broker_b2_plan.md) and the [broker specification](../specs/frt_broker.md).
+
+## Decision
+
+**Keep the design. No limit of [section 12](broker_b2_plan.md#12-h--measure-and-decide) was exceeded under its conditions.** One change is recommended for B3: check packages outside the management worker, because [revoking waits for them](#revoking-during-an-installation).
+
+| Limit | Measured | Verdict |
+| --- | --- | --- |
+| Verifying and unpacking 100 MB takes at most 2 s | **125 and 132 ms** median in two runs. Up to 7.6 s when the disk [stalled](#a-disk-that-stalls) | Pass on an idle computer |
+| Revoking takes at most 100 ms median | **12 and 24 ms** median, 30 ms max. With a passed-on grant 20 and 30 ms, 41 ms max | Pass |
+| | 128 to 143 ms median while a package of 100 MB is unpacked | Not covered by the limit, but above it |
+| An honest app's broker reply is delayed by at most 5 ms | **3.8 ms** max during installations, 2.0 ms during revocations, 2.7 ms with nothing else to do (worst of all runs) | Pass |
+| Nothing wakes up while idle | **0 wakeups, 0 ns** in 60 s | Pass |
+| No changed package installs | 0 in the [tests of phase G](#end-to-end-tests) | Pass |
+
 ## Phase E — Store side
 
 The package store starts with `--serve /db` and waits for `Open` before accessing the database. Only the B1 fixture opts into `--demo` or `--seed-demo`. The checker runs once with `--check`, the App profile, an AppBinary mount and FD 3. It has no database mount.
@@ -100,3 +115,76 @@ Each mistake was made in its own copy with its own `CARGO_TARGET_DIR`. The 18 mi
 
 - `handler_can_add_and_close_a_socket_before_returning` expects the peer to see the close at once. It arrived 10 µs to 3 ms late. The likely cause is that another test forks a child, which holds a copy of the socket until `exec`.
 - `epoll_echo_stream_credit_cancel_timeout_coalesce_and_final_message_before_close` checks the wake flag as soon as it has the event, but the loop calls `on_wake` only after queuing the event.
+
+## Phase H — Measurements
+
+[tests/bench_b2.rs](../crates/frt-broker/tests/bench_b2.rs), release build, 2026-12-27. Virtual machine (KVM) with 6 processors of an i7-1165G7 and 16 GB, ext4 on a virtual disk, kernel `7.0.0-56-generic`, systemd `259.9`, bubblewrap `0.11.1`, Rust `1.100.1`. The B1 results name another processor, so the two are not directly comparable. The step hook of phase G provides the times inside an operation. Production code did not change.
+
+### Installing
+
+Median of 10 in ms, **for two complete runs**. In the second one, the disk was slow while the packages of 1 and 10 MB were measured. The first row shows that: it is a plain write and sync of the same file.
+
+| | 1 MB | 10 MB | 100 MB | 2,000 files of 4 KiB |
+| --- | --- | --- | --- | --- |
+| Plain write and sync, to compare | 2.3 / 37 | 9.7 / 436 | 86 / 89 | 25 / 20 |
+| Verify only | 0.3 / 0.4 | 2.3 / 2.3 | 22 / 21 | 4.2 / 3.9 |
+| **Verify and unpack** | **6.5 / 74** | **16 / 510** | **125 / 132** | **151 / 148** |
+| of this: verify and write | 0.5 / 0.5 | 4.0 / 3.9 | 39 / 38 | 72 / 70 |
+| of this: sync | 5.9 / 73 | 11 / 505 | 82 / 94 | 76 / 73 |
+| **Offer**, with the checker | **47 / 111** | **56 / 469** | **144 / 144** | **192 / 178** |
+| **Accept**, with a new database | **68 / 217** | **74 / 260** | **83 / 86** | **69 / 65** |
+
+- **The checker** takes 36 to 41 ms: about 16 to 20 ms until its sandbox runs, and 21 to 22 ms for the check and its end.
+- **Accepting** a package takes 65 to 86 ms on a quiet disk. About half is the first opening of the new database (31 to 33 ms). Starting the store's sandbox takes 16 to 20 ms, installing the rights 7 to 8 ms, and the two state writes 2 to 3 ms each.
+- **Syncing** is most of the time for small and large packages. 2,000 files cost about as much as 100 MB in one file.
+- Without the package in the page cache, 100 MB took 153 and 136 ms. The host probably still had it in its own cache, so this says little about a cold disk.
+
+### State, start and idle
+
+| | Median | Max |
+| --- | --- | --- |
+| State write, 9,913 bytes with 50 apps and 5 databases (100 writes, two runs) | 2.3 / 2.3 ms | 8.0 ms |
+| `Broker::open` with 50 apps and 5 databases (10 starts, two runs) | 273 / 277 ms | 302 ms |
+| Until the first request of an app is answered | 293 / 292 ms | 321 ms |
+
+**Idle for 60 s:** 5 installed apps, 2 databases, one app running with an open database, and a grant that expires in one hour. All 26 threads of the broker, the stores, the app and their sandboxes had 0 context switches and used 0 ns. The kernel's timer for the grant was armed.
+
+### Revoking
+
+From `revoke` until the app has seen the end of its last channel, 40 times each, two runs:
+
+| | Median | Max |
+| --- | --- | --- |
+| One app with 3 channels | 12 / 24 ms | 30 ms |
+| Also a passed-on grant, 5 channels in total | 20 / 30 ms | 41 ms |
+
+On a quiet disk, the state write takes 3 ms, and removing the rights in fdb 7 to 9 ms per app.
+
+### Honest app
+
+An app asks the broker about every 0.5 ms (last run):
+
+| Meanwhile | Requests | Median | p99 | Max |
+| --- | --- | --- | --- | --- |
+| Nothing | 8,329 | 30 µs | 87 µs | 0.7 ms |
+| 5 installations of 100 MB | 6,486 | 29 µs | 164 µs | 3.0 ms |
+| 100 revocations in a row (1.03 s) | 1,752 | 36 µs | 92 µs | 0.2 ms |
+
+### Revoking during an installation
+
+The plan did not ask for this. One worker unpacks packages and also removes rights in the stores. When a grant was revoked 20 ms after the offer of a 100 MB package began (4 runs of 10):
+
+- **New requests were denied within 3 ms** (3 of the runs. The first one only looked every 10 ms).
+- **Open channels stayed usable until the offer was finished:** 128 to 143 ms median, and **7.6 s** once when the disk stalled.
+
+The same applies to a grant that expires. An offer changes no state, so it can unpack and check on its own thread, and only `accept` needs the worker. **Recommended for B3.**
+
+### A disk that stalls
+
+Sometimes the disk of this machine becomes much slower for some seconds, often after a build:
+
+- In one run, three offers of 100 MB took 3.9, 4.8 and 7.6 s, and in another run one took 7.5 s. Nearly all of it was unpacking.
+- Plain writes of 100 MB without our code went from 90 ms to about 1 s in the same way.
+- **I could not reproduce the longest stalls** while recording the activity of the disk. That the disk causes them too is likely, but not proven.
+
+No store missed its 5 s deadline in these measurements, but a stall of 7.6 s shows that this [can happen](#planted-mistakes) on an ordinary computer. The broker then ends a healthy store, or does not start. B3 restarts stores and should decide what a slow disk means.

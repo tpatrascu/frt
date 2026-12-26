@@ -346,6 +346,28 @@ fn run_bench_refused_1000() {
     println!("refused_1000_us={dt_us}");
 }
 
+/// Nanoseconds of `CLOCK_MONOTONIC`, which every process on the computer shares.
+fn monotonic_ns() -> u64 {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) },
+        0
+    );
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn print_latencies(mut us: Vec<u64>) {
+    us.sort_unstable();
+    let n = us.len();
+    println!(
+        "count={n} median_us={} p95_us={} p99_us={} max_us={}",
+        us[n / 2],
+        us[n * 95 / 100],
+        us[n * 99 / 100],
+        us[n - 1]
+    );
+}
+
 fn script_value(text: &str) -> DbValue {
     if let Ok(flag) = text.parse() {
         DbValue::Bool(flag)
@@ -385,6 +407,9 @@ fn script_query(
 /// - `cut QUERY PARAM...`: repeat the query until its rights are revoked
 /// - `insert TABLE SPACE ID COLUMN=VALUE...`: must be committed. `_` in a text means a space
 /// - `event`: wait for `Broker::Revoked` and print its grant
+/// - `latency`: ask the broker about every 0.5 ms until an event arrives, and print how long the
+///   answers took
+/// - `time`: print the monotonic time
 /// - `closed`: every open database channel must end, and calls on it must fail
 /// - `hold`: wait until the broker closes its channel
 fn run_script(commands: &[String]) {
@@ -466,6 +491,18 @@ fn run_script(commands: &[String]) {
                     Event::decode(2, event.event_id, &event.payload, event.handles).unwrap();
                 println!("revoked {grant}");
             }
+            ["latency"] => {
+                let mut us = Vec::new();
+                while ch.try_recv_event().is_none() {
+                    let start = Instant::now();
+                    let reply = broker.request_database("no-such-db".to_owned());
+                    us.push(start.elapsed().as_micros() as u64);
+                    assert!(matches!(reply, Ok(RequestDatabaseReply::Denied)));
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                print_latencies(us);
+            }
+            ["time"] => println!("time {}", monotonic_ns()),
             ["closed"] => {
                 for db in dbs.drain(..) {
                     let ch = db.into_inner();

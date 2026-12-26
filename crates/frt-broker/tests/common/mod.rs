@@ -74,6 +74,19 @@ impl Home {
         schema: &str,
         signer: u8,
     ) -> PathBuf {
+        self.with_assets(name, version, dbs, sql, schema, signer, &[])
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_assets(
+        &self,
+        name: &str,
+        version: u64,
+        dbs: &str,
+        sql: &str,
+        schema: &str,
+        signer: u8,
+        assets: &[(String, Vec<u8>)],
+    ) -> PathBuf {
         let key = SigningKey::from_bytes(&[signer; 32]);
         let publisher = format_publisher_key(&key.verifying_key().to_bytes());
         let text = format!(
@@ -88,6 +101,7 @@ impl Home {
         if !sql.is_empty() {
             entries.push(("queries.sql", sql.as_bytes()))
         }
+        entries.extend(assets.iter().map(|(p, body)| (p.as_str(), body.as_slice())));
         let (bytes, _) = pkg::pack_entries_to_vec(&entries, &key).unwrap();
         let path = self.0.join("package");
         fs::write(&path, bytes).unwrap();

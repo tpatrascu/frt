@@ -1,15 +1,15 @@
 # FRT: broker, V1
 
-**Status:** step B1 implemented and verified ([results](../plans/sandbox_broker_b1_results.md)), 2026-12-26. Steps B2 to B6 (packages, grants file, freezing, prompts, app-to-app, connectors) are not yet implemented.
+**Status:** steps B1 and B2 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md) and [B2](../plans/broker_b2_results.md)), 2026-12-27. Steps B3 to B6 (freezing, prompts, app-to-app, connectors) are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 2, 3 and 5.4.
-**Based on:** B1 implementation and measurements on this machine ([appendix A](#appendix-a-tests)).
+**Based on:** the implementation of B1 and B2 and measurements ([appendix A](#appendix-a-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
 
 The broker starts every other process and decides what each app may reach.
 
-- **Packages.** An app is a signed folder with a program and a list of what it needs. Most of that list is computed from its queries ([section 3](#3-packages)).
+- **Packages.** An app is one signed file with a program and a list of what it needs. Most of that list is computed from its queries ([section 3](#3-packages)).
 - **Grants.** Every permission is one record: who, which object, which rights, since when, until when. Grants form a tree, so revoking one also ends everything derived from it ([section 4](#4-grants)).
 - **Reach.** Before a grant is made, the broker computes which data could flow to which people because of it, also through other apps ([4.4](#44-where-data-can-flow)).
 - **Processes.** Apps and stores start on demand, freeze when hidden and end when unused ([section 6](#6-life-of-a-process)).
@@ -27,13 +27,14 @@ The broker starts every other process and decides what each app may reach.
 
 The broker has the full rights of the user, so a mistake in it is worse than anywhere else. It therefore stays small: no database engine, no renderer, no parser except those for the package manifest and its own messages.
 
-**Its state is one file** with grants, installed apps and layout, well below 1 MB. Each change writes a new file, syncs it and renames it over the old one.
+**Its state is one file** with grants, installed apps, databases and layout, at most 1 MiB. Each change writes a new file, syncs it and renames it over the old one. The file contains its own hash. If it is damaged, the broker does not start and leaves the file as it is.
 
 ```text
 ~/.local/share/frt/
-  broker/state         grants, installed apps, layout
+  broker/state         grants, installed apps, databases, layout
+  broker/lock          locked while the broker runs, so that there is only one
   apps/<hash>/         one folder per installed package, read-only
-  databases/<id>/      one fdb database each, opened only by its store
+  databases/<id>/      one fdb database each, opened only by its store, with a copy of its schema.sql
   sync/                connection key and addresses, only for the sync service
 ```
 
@@ -41,28 +42,48 @@ The broker has the full rights of the user, so a mistake in it is worse than any
 
 ### 3.1 Content
 
+A package is one file, for example `tasks.frt`, with these contents:
+
 ```text
-tasks.frt/
-  manifest.toml        name, publisher, version, needs
-  signature            over the hashes of all files
-  bin/app              the program
-  schema.sql           tables of the databases it defines
-  migrations/          how rows get from one schema version to the next
-  queries.sql          registered queries and their indexes, written by the build tool
-  interfaces/          definitions of the interfaces it provides or wants
-  assets/              icons, fonts, models
+manifest.toml        name, publisher, version, needs
+bin/app              the program
+schema.sql           tables of the database it defines
+migrations/          how rows get from one schema version to the next
+queries.sql          registered queries and their indexes, written by the build tool
+interfaces/          definitions of the interfaces it provides or wants
+assets/              icons, fonts, models
 ```
+
+Other names at the top are refused. **The file starts with a signed index,** so the broker checks the signature before it writes anything:
+
+```text
+"FRTPKG\0\1"          8 bytes
+length of the index   4 bytes, at most 4 MiB
+index                 format, key of the publisher, then path, size and BLAKE3 hash of every file
+signature             Ed25519 over "frt-package-v1\0" and the index, 64 bytes
+contents              of all files, in the order of the index. Nothing may follow
+```
+
+- `manifest.toml` comes first, the others are sorted by path. Nothing is compressed.
+- The format has no links, special files or file modes. The broker sets the modes itself.
+- **Limits:** 20,000 files, 1 GiB in total, 64 KiB for the manifest, 1 MiB each for `schema.sql` and `queries.sql`.
 
 ```toml
 [app]
 name      = "Tasks"
-publisher = "ed25519:9f3c..."
+publisher = "ed25519:9f3c..."        # the key in 64 lowercase hex digits
 version   = 14                       # whole numbers, only upward
 runtime   = 1
 
 [database.tasks]
-defines  = "schema.sql"              # another app writes: uses = "<publisher>/Tasks"
-needs    = ["read tasks", "change tasks", "read lists"]
+defines  = "schema.sql"
+needs    = [
+    "read tasks(space, id, title, done) where not archived",
+    "insert tasks(space, id, title, done)",
+    "update tasks(title, done)",
+    "delete tasks",
+    "read lists(space, id, name)",
+]
 optional = ["own queries"]
 
 [[provides]]
@@ -76,6 +97,31 @@ optional  = true
 optional = ["3d", "notifications"]   # also possible: "jit", "background"
 ```
 
+An app that uses the database of another app names publisher, app and database:
+
+```toml
+[database.work]                      # the name that this app uses for it
+uses  = "ed25519:9f3c.../Tasks/tasks"
+needs = ["read tasks(space, id, title) where not archived"]
+```
+
+**The syntax of needs:**
+
+| Need | Meaning |
+| --- | --- |
+| `read <table>(<columns>)` | Read these columns |
+| `read <table>(<columns>) where <condition>` | Only in rows that meet the condition. It may use columns that the app cannot read |
+| `insert <table>(<columns>)`, `update <table>(<columns>)` | Set these columns in new or existing rows |
+| `delete <table>` | Delete rows |
+| `own queries` | Queries that are not in `queries.sql` |
+
+- Whoever changes a table also needs to read it. Each table has at most one need of each kind.
+- An optional item can add columns or kinds of changes, but never widen a condition.
+- **The broker does not understand conditions.** It passes them to the store, which checks them against the schema.
+- The manifest is a small part of TOML: tables, whole numbers, booleans, strings and lists of strings. Anything unknown is refused.
+- **Not available yet:** interfaces, connectors, own queries and all rights except `jit`. If an app needs one of them, the installation stops with the reason. Optional ones are shown as unavailable.
+- A package can define one database and use several others.
+
 - **The identity of an app is publisher and name.** Two apps called "Tasks" from different publishers are different apps. The prompt shows this.
 - **Needs come from the queries and commands.** The build tool lists the tables and columns they use. A need that no query explains is marked in the prompt.
 - **Every package is signed,** also while it is being developed. The build tool creates the publisher's key on first use and reminds the developer to back it up. Without the key, there can be no more updates under the same identity.
@@ -84,10 +130,10 @@ optional = ["3d", "notifications"]   # also possible: "jit", "background"
 ### 3.2 Installing and updating
 
 1. The user picks a package file, or opens one that a teammate sent. Sharing a space never installs anything. When a space [switches](frt_store.md#71-one-schema-version-per-space) to a new version, the package is offered to the members, and each one decides.
-2. The broker checks signature and hashes, unpacks into a new folder named after the hash, and makes it read-only. File names with `..`, links and special files are refused.
-3. The [store](frt_store.md#4-registered-queries) checks whether the queries fit the schema, without changing anything. If one does not, the installation stops.
+2. The broker checks signature and hashes while it unpacks into a temporary folder, and makes that read-only. File names with `..` are refused.
+3. A sandboxed process without any database checks whether the needs and [queries](frt_store.md#4-registered-queries) fit the schema. If one does not, the installation stops.
 4. The user sees **one page with everything in the manifest** and accepts or declines. Until then, the app has not run and no database has changed.
-5. After that, the store sets the rights and prepares the queries.
+5. After that, the broker renames the folder to the hash of its index, and the store sets the rights and prepares the queries. If the user declines, the folder is deleted.
 
 The page for an app that reports on tasks could look like this:
 
@@ -113,9 +159,13 @@ The user can choose the projects and leave out optional items, but not the needs
 
 **Packages are passed on as files.** There is no store and no catalog in V1. The signature proves that an update comes from the same publisher as the installed version. It does not say whether that publisher can be trusted, and the page says so when a publisher is new on this device. The broker has no network, so the user or a teammate has to bring the new file.
 
-**Updates** must be signed with the same key and have a higher version. If the needs are unchanged, nobody is asked. If they grow, the app continues with the old version until the user agrees. A running app changes to the new version at its next start.
+**Updates** must be signed with the same key and have a higher version. If the needs are unchanged, nobody is asked. If they grow, the app continues with the old version until the user agrees. A running app changes to the new version at its next start, but loses dropped rights at once.
 
-**Removing** an app ends its processes, its grants and its rights in databases. Data stays, because it belongs to the database. The user can delete it separately.
+- Every change of a condition counts as growth, except adding one where there was none. The broker cannot tell whether another condition allows less.
+- An update never brings back a grant that the user has revoked.
+- Until the store can [switch](frt_store.md#71-one-schema-version-per-space) versions, an update with another `schema.sql` is refused.
+
+**Removing** an app ends its processes, its grants and its rights in databases. Data stays, because it belongs to the database. The user can delete it separately. If the app is installed again, it finds its data and gets its old number. The package folder is deleted at the next start of the broker.
 
 ## 4. Grants
 
@@ -129,12 +179,18 @@ struct Grant {
     rights: Rights,           // depends on the kind of object
     from:   Source,           // Install | Prompt | Picked | PassedOnBy(GrantId)
     until:  Until,            // Revoked | Date | AppCloses | Once
+    choices: Choices,         // spaces and accepted optional items
 }
 ```
 
 A **capability** is a channel that was opened because of a grant. One grant can have several open channels, for example one per running pane. The broker keeps a table of them, so it knows what to close.
 
-For a database, `rights` only says that a grant exists. The details are stored in that database, so that they cannot disagree with what fdb enforces.
+**For a database, the grant keeps the choices of the user,** not the rights themselves. The rights follow from the manifest and these choices. A grant that was passed on contains its narrower rights, because no manifest has them.
+
+- fdb enforces the copy of the rights in the database. At every start, the broker compares it with the grants and corrects the database. This also repairs a crash in the middle of an installation or a revocation.
+- Grants that ran out while the broker was not running are removed first.
+- An app has at most one grant per database. How two of them combine is decided in B5.
+- **Each database has its own copy of `schema.sql`,** and the state contains its hash. So other apps can use the database after the app that defined it was removed.
 
 ### 4.2 Asking
 
@@ -160,6 +216,13 @@ An app can ask the broker to give another app a narrower copy of its own grant. 
 | Another app | The channel is closed. Both sides notice | Messages already received |
 | File | Nothing more is handed out | An open handle stays valid until the app closes. The broker therefore restarts the app |
 | 3D | The GPU process ends | |
+
+For a database, this happens in a fixed order:
+
+1. The broker refuses new requests at once, also those that a store is still answering. The next steps wait until a running installation is finished ([measured](#appendix-a-tests)).
+2. It writes the new state. From here on, the grant is gone even after a crash.
+3. The store removes the rights and closes the channels. If it does not confirm this within 5 seconds, the broker ends the store.
+4. The app gets `Revoked`.
 
 ### 4.4 Where data can flow
 
@@ -322,7 +385,25 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 
 ## Appendix A: tests
 
-Initial probe made on 2026-12-23; step B1 implemented and measured on 2026-12-26 ([full results](../plans/sandbox_broker_b1_results.md)) as a normal user on kernel `7.0.0-56-generic`, systemd `259.9`, bubblewrap `0.11.1`.
+**Step B2,** measured on 2026-12-27 in a virtual machine with 6 processors of an i7-1165G7 ([full results](../plans/broker_b2_results.md)). Medians on a quiet disk:
+
+| | Time |
+| --- | --- |
+| Verify and unpack 100 MB | 125 to 132 ms |
+| Verify and unpack 2,000 files of 4 KiB | 148 to 151 ms |
+| Check needs and queries in the sandbox | 36 to 41 ms |
+| Accept, with a new database | 65 to 86 ms |
+| Write the state (50 apps, 5 databases) | 2.3 ms |
+| Revoke, until the app sees the end of its last channel | 12 to 24 ms |
+| Start with 50 apps and 5 databases, until the first request is answered | 293 ms |
+
+- **Changed packages:** no changed, shortened or extended package was installed, and none left a trace.
+- **Crashes:** the broker was killed at every step of installing, updating, removing and revoking. Each operation had happened completely or not at all.
+- **Honest app:** at most 3.8 ms for an answer of the broker during installations of 100 MB.
+- **Idle:** 0 wakeups in 60 s with 5 installed apps and a grant that expires in one hour.
+- **Known weakness:** open channels of a revoked grant stay open until a package that is being unpacked is finished. New requests are denied at once.
+
+**Step B1.** Initial probe made on 2026-12-23; step B1 implemented and measured on 2026-12-26 ([full results](../plans/sandbox_broker_b1_results.md)) as a normal user on kernel `7.0.0-56-generic`, systemd `259.9`, bubblewrap `0.11.1`.
 
 - **B1 end-to-end:** `frt-broker` runs `StartupChecks` (including `frt-escape --quick`), launches a sandboxed `frt-store` and sandboxed apps inside `frt.slice` scopes, serves `Broker::RequestDatabase` over `frt-ipc` in one `epoll` thread alongside all `SECCOMP_RET_USER_NOTIF` listener FDs, and cleans up every scope on drop (0 leftover scopes).
 - **Startup (release, 40 runs):** `bwrap` + `frt-launch` (no scope) median 8.36 ms; full `systemd-run --user --scope` + `bwrap` + `frt-launch` + listener handoff median 48.84 ms (max 74.74 ms); `frt-escape --quick` median 49.29 ms (max 70.91 ms); sandboxed `frt-store` + app start, open, direct grant, and first query median 72.04 ms (max 96.04 ms).
@@ -331,4 +412,4 @@ Initial probe made on 2026-12-23; step B1 implemented and measured on 2026-12-26
 - **Limits & freezing:** `MemoryMax`, `TasksMax`, `CPUWeight`, and writable `cgroup.freeze` verified without root; `io` controller is unavailable to normal users.
 - **Limiting addresses:** `IPAddressDeny=any` on a user unit had no effect. A request to a server on the same computer still succeeded.
 
-**Not tested yet:** packages, signatures, persistent grants, revoking, crash-loop restarts, prompts, data-flow graph, app-to-app channels, connectors, and the systemd file descriptor store.
+**Not tested yet:** power failures, crash-loop restarts, prompts, data-flow graph, app-to-app channels, connectors, and the systemd file descriptor store.
