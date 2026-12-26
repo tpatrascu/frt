@@ -821,7 +821,10 @@ dependencies = [
  "frt-ipc-gen",
  "frt-store",
  "frt-sync",
+ "frt-ui",
  "libc",
+ "masonry",
+ "masonry_core",
 ]
 
 [[package]]

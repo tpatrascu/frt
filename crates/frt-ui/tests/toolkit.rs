@@ -1859,10 +1859,20 @@ fn layer_commit_header_10k_list_external3d_dirty_row_resize_and_a11y() {
     driver.notify_changed();
 
     let h0 = driver.host().stats();
+    let ls0 = driver.list::<Task>(TASKS_QUERY).unwrap().stats();
     let f2 = driver
         .on_frame(2, 16_000_000, &mut source)
         .expect("f2")
         .expect("single-row commit");
+    let lsd = driver
+        .list::<Task>(TASKS_QUERY)
+        .unwrap()
+        .stats()
+        .delta_since(ls0);
+    assert_eq!(
+        lsd.bindings.bindings_evaluated, 1,
+        "toggling done on one visible row must evaluate ONLY the done binding (not title)"
+    );
     assert_eq!(driver.host().stats().delta_since(h0).layout_passes, 0);
     assert!(f2.commit.a11y.is_none());
     assert_eq!(

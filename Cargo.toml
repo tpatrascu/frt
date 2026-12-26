@@ -30,6 +30,7 @@ frt-ipc-gen = { path = "crates/frt-ipc-gen" }
 frt-sandbox = { path = "crates/frt-sandbox" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
+frt-ui = { path = "crates/frt-ui" }
 # Always the latest commit: run `cargo update fdb` before the checks.
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
 # The SQL and the views of fdb without storage, for apps.

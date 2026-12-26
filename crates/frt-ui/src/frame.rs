@@ -847,8 +847,38 @@ impl<C: 'static> FrameDriver<C> {
         };
 
         if let Some(ev) = mapped_event {
+            let was_dirty = self.host.needs_redraw();
             self.host.handle_pointer_event(ev);
             self.drain_commands_and_dirty_focused(outbox);
+            if !was_dirty && self.host.needs_redraw() {
+                let size = self.host.size();
+                if let Some((qid, ref row_key)) = resolved_hit {
+                    if let Some(&idx) = self.table_indices.get(&qid)
+                        && let Some(desc) = self.tables[idx].list_layer_descriptor()
+                        && let Some(rect) = self.tables[idx].current_row_rect(row_key, &self.host)
+                    {
+                        let mut tmp = DirtyRectTracker::new();
+                        tmp.mark_logical_rect(rect, scale, size.width, size.height);
+                        route_list_dirty_rects(
+                            desc.widget_id,
+                            &self.host,
+                            &mut tmp,
+                            &mut self.list_dirty,
+                            size.width,
+                            size.height,
+                        );
+                    }
+                } else if let Some(pos) = phys_pos {
+                    let hover_rect = Rect::new(
+                        (pos.x / scale) - 32.0,
+                        (pos.y / scale) - 32.0,
+                        (pos.x / scale) + 32.0,
+                        (pos.y / scale) + 32.0,
+                    );
+                    self.dirty
+                        .mark_logical_rect(hover_rect, scale, size.width, size.height);
+                }
+            }
         }
         resolved_hit
     }
