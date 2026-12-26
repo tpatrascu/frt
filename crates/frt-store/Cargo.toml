@@ -9,3 +9,6 @@ publish.workspace = true
 fdb.workspace = true
 frt-sync.workspace = true
 sqlparser.workspace = true
+
+[dev-dependencies]
+libc = "0.2"

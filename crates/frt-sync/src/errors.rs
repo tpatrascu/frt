@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn recovery_is_distinct_from_an_ordinary_device_failure() {
-        let recovery = || Fdb::RecoveryRequired(fdb::TableId(7));
+        let recovery = || Fdb::RecoveryRequired(None);
         let expected = Error::RecoveryRequired(recovery().to_string());
         assert_eq!(Error::from(recovery()), expected);
         assert_eq!(committed(Err(recovery())), Err(expected));

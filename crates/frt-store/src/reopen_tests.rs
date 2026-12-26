@@ -18,7 +18,7 @@ use crate::write_tests::{
 };
 
 fn recovery() -> Fdb {
-    Fdb::RecoveryRequired(fdb::TableId(4321))
+    Fdb::RecoveryRequired(None)
 }
 
 fn io() -> Fdb {

@@ -579,7 +579,7 @@ dependencies = [
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#66196af7ea75f2711237b2727a31377c8005c9c9"
+source = "git+file:///home/gigid/dev/fdb?branch=main#51f530fb94d129ecc76633f38994b8cbb7d427de"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -594,7 +594,7 @@ dependencies = [
 [[package]]
 name = "fdb-query"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#66196af7ea75f2711237b2727a31377c8005c9c9"
+source = "git+file:///home/gigid/dev/fdb?branch=main#51f530fb94d129ecc76633f38994b8cbb7d427de"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -849,6 +849,7 @@ version = "0.1.0"
 dependencies = [
  "fdb",
  "frt-sync",
+ "libc",
  "sqlparser",
 ]
 

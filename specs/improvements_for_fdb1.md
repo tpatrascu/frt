@@ -1,7 +1,7 @@
 # FRT: what changes in the store with fdb part 5
 
 **Status.** Partly implemented. See the [implementation plan](../plans/improvements_for_fdb1_plan.md) for the remaining work and checks.
-**Scope.** The [store](frt_store.md) and [part 5 of the fdb improvements](../../fdb/specs/frt_improvements_5.md#6-for-frt). Reviewed against FRT `47fd902` with both fdb crates updated to `312142a`. Checked again at FRT `41d12c0` with fdb `66196af`, which adds FI-26: [results](#checked-with-fdb-66196af).
+**Scope.** The [store](frt_store.md) and [part 5 of the fdb improvements](../../fdb/specs/frt_improvements_5.md#6-for-frt). Reviewed against FRT `47fd902` with both fdb crates updated to `312142a`. Checked again at FRT `41d12c0` with fdb `66196af`, which adds FI-26: [results](#checked-with-fdb-66196af). The fix for failed syncs was checked at FRT `d2ec508` with fdb `51f530f`: [results](#checked-with-fdb-51f530f).
 
 **Upgrade warning.** The new fdb rejected a [test database checkpointed by the old version](../plans/improvements_for_fdb1_plan.md) with `CorruptWal`. Preserve existing files and use a fresh database for testing. `66196af` does not change the files again.
 
@@ -9,11 +9,11 @@
 
 | # | Change | Status |
 | --- | --- | --- |
-| [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done. `66196af` needs no change in the code |
+| [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done. `66196af` needs no change in the code, `51f530f` only in two tests |
 | [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phases B and C done](../plans/improvements_for_fdb1_results.md). Automatic restart belongs to [broker B3](frt_broker.md) |
 | [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | [Phase E done](../plans/improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
 | [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | [Phase F done](../plans/improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works): second batch stays for end detection without extra credit |
-| [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **New. Waits for a fix in fdb** |
+| [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **Done** with fdb `51f530f`: [change and test in the store](#the-change-in-the-store) |
 | [6](#6-live-queries-that-fdb-can-skip) | Measure that fdb skips live queries that a commit does not concern | New, for store S2. FI-26 is available |
 
 FI-21 now contains panics while computing views. [Store S2](../plans/store_s2_plan.md) can use this and FI-19. Its eviction handling needs to recognize `EvictionReason::Panicked` and keep the text private.
@@ -41,7 +41,7 @@ In a copy of `41d12c0`, only `Cargo.lock` was changed with `cargo update fdb fdb
 
 | Case | Today |
 | --- | --- |
-| Ordinary `Io` while saving a batch | `Error::Device`. The app gets `Internal` and can try again. **Not safe if a sync has failed,** see [5](#5-a-failed-sync-can-lose-later-commits) |
+| Ordinary `Io` while saving a batch | `Error::Device`. The app gets `Internal` and can try again. Up to fdb `66196af`, this is not safe if a sync has failed, see [5](#5-a-failed-sync-can-lose-later-commits) |
 | `RecoveryRequired`, an unknown outcome or a panic during the save | The writer stops. The failed batch and waiting batches get `Closed`. The host can inspect `Store::reopen_reason()` |
 | Temporary writes while trying a statement or preview | The checker inspects the original of a `Withheld` error immediately. A fatal apply or rollback returns `Closed` to the app and keeps the reason private |
 | Recovery or unknown outcome during housekeeping | The executing thread stops writes. Housekeeping keeps `last_error` and suspends retries |
@@ -73,7 +73,7 @@ In a copy of `41d12c0`, only `Cargo.lock` was changed with `cargo update fdb fdb
 - a store process that signals recovery is replaced by a new one, and the app can write again without being restarted itself;
 - the test for the idle store still passes.
 
-The existing test for a simulated `Device` error in [write_tests.rs](../crates/frt-store/src/write_tests.rs) expects that the store goes on. That stays right for `Device`, once fdb reports a failed sync differently ([5](#5-a-failed-sync-can-lose-later-commits)).
+The existing test for a simulated `Device` error in [write_tests.rs](../crates/frt-store/src/write_tests.rs) expects that the store goes on. That stays right for `Device`, because the fixed fdb reports a failed sync of a commit differently ([5](#5-a-failed-sync-can-lose-later-commits)).
 
 ## 3. Ask the session for its version
 
@@ -105,7 +105,7 @@ FI-24 removes unrelated grant interruptions and index creation/removal does not 
 
 ## 5. A failed sync can lose later commits
 
-**Problem.** If `fdatasync` fails, fdb calls it again for the next commit. Linux can report such a failure only once: it then treats the data as written, although it never reached the disk. The second call succeeds, and fdb takes everything before it as saved.
+**Problem,** up to fdb `66196af`. If `fdatasync` fails, fdb calls it again for the next commit. Linux can report such a failure only once: it then treats the data as written, although it never reached the disk. The second call succeeds, and fdb takes everything before it as saved.
 
 **What tests showed,** with fdb `66196af` and simulated failures ([bug report](../../fdb/review/66196af/BUG_REPORT.md)). After one failed sync and a later power failure:
 
@@ -121,11 +121,47 @@ Without the power failure, nothing was lost.
 | Does the store notice? | No. It gets an ordinary `Io` and goes on, as decided in [2](#2-open-the-database-again-after-a-failed-write). Housekeeping also repeats a failed checkpoint |
 | Does opening again help? | No. The files keep the damaged part |
 
-**Change in fdb,** proposed in the bug report: after a failed sync of the log or the data file, fdb accepts no more writes. The commit returns `CommitOutcomeUnknown`, and later writes ask for opening again. Opening writes a new log and all pages that the log changes.
+### The fix in fdb
 
-**Change in the store: none expected,** because it already stops after `CommitOutcomeUnknown` and `RecoveryRequired`. If fdb adds a new error for this, the matches in [frt-sync](../crates/frt-sync/src/errors.rs) and [frt-store](../crates/frt-store/src/answer.rs) need it too. Stopping after every `Io` instead is not advised: a full disk would then also close the store, and opening again would not repair the files.
+Made on 2026-12-26 in `51f530f`, as [proposed in the bug report](../../fdb/review/66196af/BUG_REPORT.md#fix).
 
-**Done when** fdb has a test for this, and a store test lets a sync fail: the store stops, and after opening again and a simulated power failure every batch that was reported as saved is there exactly once.
+- **A failed sync is final** until the database is opened again. This covers the log, its directory, the data file and the change log.
+- **A commit** that waited for it returns `CommitOutcomeUnknown`. **A checkpoint** returns an ordinary `Io`.
+- **Everything later that writes** returns `RecoveryRequired(None)`. Reading goes on.
+- **Opening** writes a new log and all pages that the log names.
+- **A failed write,** for example on a full disk, stays an ordinary `Io`.
+
+The files keep their format. Commits that were lost before do not come back.
+
+### The change in the store
+
+`RecoveryRequired` now contains an `Option<TableId>`. Only two tests had to follow, in [errors.rs](../crates/frt-sync/src/errors.rs) and [reopen_tests.rs](../crates/frt-store/src/reopen_tests.rs).
+
+**The host learns of it at once.** If the sync fails during housekeeping, the store gets only an `Io`. Without a change, `needs_reopening()` would stay `false` until the next batch, so an idle store would not ask for a restart when it would disturb nobody. So after an `Io`, `Own::maintain` in [own.rs](../crates/frt-store/src/own.rs) calls `checkpoint()` once more. After a failed sync, that returns `RecoveryRequired(None)` immediately. On a full disk it is only one more failed attempt.
+
+**If the sync of a *new* log fails** before it replaces the old one, the store goes on. That is right, because the old log stays in use.
+
+### Checked with fdb `51f530f`
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt`, `cargo check --workspace --all-targets`, `cargo clippy` for the store and sync | No errors or warnings |
+| Unit tests of `frt-store` and `frt-sync`, `in_process` of `frt-app` | 147, 116 and 16 passed, 4 of the store are ignored by default and were not run |
+| `hostile`, `memory` and `idle`, one after another, with the idle test of one minute | 6 passed, one ignored in `hostile` was not run |
+| [failed_sync.rs](../crates/frt-store/tests/failed_sync.rs): one sync of a real store fails, at 27 different places | The host gets the signal without another batch, the next batch gets `Closed`, and queries still work. After opening again, with and without a power failure, every saved batch is there exactly once. The refused one can be sent again under its number |
+| The same test with `66196af`, or without the change in `own.rs` | Fails, as it should |
+
+In an earlier run, `no_limit_can_be_exceeded_alone` in `hostile` failed once for a reason that was not recorded. With several runs at the same time, tests of this program exceed their time limits, with `66196af` too.
+
+### What is left
+
+For [phase D](../plans/improvements_for_fdb1_plan.md#5-d--replace-the-store-process-with-b3):
+
+- **Opening can fail with `Io`** if the disk still has a problem. Trying again later loses nothing, so the planned waiting times fit.
+- **Opening after a crash takes longer:** with a log of 64 MB, which is also the default of `max_log_bytes`, about 345 ms instead of 147 ms.
+- **`CorruptPage` remains possible** after a power failure in the middle of writing a page, also without a failed sync. This is a separate fault in fdb and still open. Trying again does not help, so the broker should report it instead of restarting the store again and again.
+
+Stopping after every `Io` instead is still not advised, because a full disk would then also close the store.
 
 ## 6. Live queries that fdb can skip
 

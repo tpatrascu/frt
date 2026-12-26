@@ -1046,6 +1046,12 @@ impl Own {
         let result = self.attempt(point).and_then(|()| write());
         if let Err(err) = &result {
             self.observe_fdb_error(err);
+            // Only the next write tells whether a sync has failed. An idle store has none.
+            if matches!(err, fdb::Error::Io(_))
+                && let Err(err) = self.store.db().checkpoint()
+            {
+                self.observe_fdb_error(&err);
+            }
         }
         self.check_cdc();
         result
