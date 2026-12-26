@@ -707,6 +707,10 @@ fn net<R: Row>(arrived: &[Arrived]) -> Result<Vec<SameKey<R::Key>>, BundleError>
                     continue;
                 };
                 let (place, weight) = ((number, row as u32), batch.weight(row));
+                // Not a row at all, so it must not be the place of an equal one.
+                if weight == 0 {
+                    continue;
+                }
                 let rows = sums.entry(at).or_default();
                 match rows.iter_mut().find(|(other, _)| equal(*other, place)) {
                     Some((_, sum)) => *sum = sum.saturating_add(weight),

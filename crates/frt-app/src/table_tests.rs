@@ -297,6 +297,27 @@ fn small_batches_are_released_at_once_and_large_ones_stay() {
     assert_eq!(kept, title, "it was not copied");
 }
 
+#[test]
+fn a_row_with_weight_0_keeps_no_batch_in_use() {
+    let row = |id| task(id, "a title that is long", id);
+    let nothing = shared(1, weighted(&[(row(0), 0)]));
+    // The same row is there, and twice more in a way that cancels out.
+    let mut rows: Vec<_> = (0..3_000).map(|id| (row(id), 1)).collect();
+    rows.extend([(row(0), 1), (row(0), -1)]);
+    let batches = vec![nothing, shared(2, weighted(&rows))];
+    let mut table = Table::new();
+    let change = Change::Snapshot(batches);
+    let version = Version(1);
+    table.apply_bundle(Bundle { version, change }).unwrap();
+    let only = ChunkInfo {
+        batch: Some(BatchId(2)),
+        live_rows: 3_000,
+        total_rows: 3_002,
+    };
+    assert_eq!(table.chunks().collect::<Vec<_>>(), [only]);
+    table.check().unwrap();
+}
+
 /// Where the values of a batch are in memory.
 fn memory(batch: &RecordBatch) -> Vec<std::ops::Range<usize>> {
     let columns = batch.columns().iter().map(|column| column.to_data());

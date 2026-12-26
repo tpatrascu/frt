@@ -1,7 +1,7 @@
 # Results: the app library, first step
 
 - **Plan:** [app_a1_plan.md](app_a1_plan.md)
-- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D and E)
+- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D to F)
 
 ## A — `CountedBTree` and `LiveTable`
 
@@ -168,3 +168,19 @@ Done. `#[command]` makes a type with plain data from a function, and checks its 
 - **After a conflict in a form,** there is no function yet that accepts the new values and keeps the changes. That belongs to drafts in A3.
 - **If the store answers `Busy`,** for example because of too many changes per second, the command fails. The library does not wait and try again.
 - **`get` reads all columns.** An app that may not read some of them cannot be installed with the adapter.
+
+## F — Prove that it holds
+
+Done. The random runs are longer than before and use new seeds. They found one mistake, which is corrected.
+
+| Point of the exit check | Shown by |
+| --- | --- |
+| 10,000 `app-table` runs | Seeds 100,000 to 109,999 with 209,195 steps, no difference |
+| 2,000 `app-views` runs against fdb | 4,000 runs, seeds 200,000 to 203,999, with 67,656 steps and 772,465 comparisons, no difference |
+| Programs that must not compile | All are refused, with one error each at the right place |
+| Tests with a real store | All 16 pass |
+| The 16 planted mistakes of the plan | All are found, in 22 variants, each in its own copy of the present code. An unaltered copy passes everything. Number 8, a large table without `window:`, is found only by the programs that must not compile |
+
+**What the runs found.** Seed 107,342 released a batch one change earlier than the reference. A row with weight 0 is no row. But if a bundle contained the same row several times, `LiveTable` could take the one with weight 0 as its place. The values on the screen were still right, because both rows are equal. Only the wrong batch counted as used, so the store could get it back too late, and the right one too early. Early only means that the rest was copied first, so nothing could read memory that the store writes over. `net` in `table.rs` now ignores such rows. A test shows it, and it fails without the correction.
+
+**One rule to know:** from 1,000 runs on, `frt-sim` also fails if something happens fewer than 50 times. For `app-views`, 1,000 runs are too few for this: an outdated update from the second thread happens about 40 times. With 2,000 it is 73 to 79 times.
