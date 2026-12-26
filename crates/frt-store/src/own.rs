@@ -355,8 +355,8 @@ impl Own {
 
     /// The rights of all apps and the roles stay as they are while the guard exists.
     ///
-    /// Every change of rights makes the prepared statements of all apps unusable. An app that
-    /// loses this race again and again uses this once, and then it must succeed.
+    /// When a change of rights keeps invalidating a statement, hold this guard for the last
+    /// attempt to prepare and run it.
     ///
     /// A thread must not ask for a second guard: it would wait for ever if somebody wants to change
     /// the rights in between.
@@ -999,7 +999,7 @@ pub(crate) const TRYING: [StatementKind; 2] = [StatementKind::Query, StatementKi
 fn transaction(session: &mut SqlSession, sql: &str, kinds: &[StatementKind]) -> fdb::Result<()> {
     session.set_allowed(&[StatementKind::Transaction]);
     let result = loop {
-        // Also this fails if the rights of any app change meanwhile, although it needs none.
+        // Even a transaction command can race a change of this user's rights.
         match session.execute(sql) {
             Err(err) if is_outdated(&err) => {}
             result => break result,

@@ -31,7 +31,7 @@ use crate::statement::Statement;
 use crate::store::Log;
 use crate::writer::Writer;
 
-/// How often a call is repeated because the rights of some app have changed meanwhile. The last time,
+/// How often a call is repeated because its statement became outdated. The last time,
 /// the rights are kept as they are and everything is prepared again, so that nobody loses this race
 /// for ever.
 pub(crate) const REPEATS: usize = 3;
@@ -488,7 +488,7 @@ pub(crate) struct Checker {
     rights: Arc<Rights>,
     /// What [`Own::plans`] has returned then.
     plans: u64,
-    /// The tables as the app sees them, for as long as the rights of all apps do not change.
+    /// The tables as the app sees them with these rights.
     known: BTreeMap<TableNo, KnownTable>,
     /// The same for the statements that were used.
     statements: BTreeMap<usize, (Statement, PreparedStatement)>,

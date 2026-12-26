@@ -312,7 +312,6 @@ fn a_grant_that_fdb_refuses_changes_nothing() {
     ));
 }
 
-/// fdb ends the prepared statements of all apps when the rights of one change.
 #[test]
 fn an_app_does_not_notice_changes_for_another_one() {
     let dir = TempDir::new();
@@ -366,7 +365,7 @@ fn an_outdated_statement_can_come_back_at_any_time() {
     fill(&store);
     let app = (store.install(REPORTS, &reports(), &queries(&[ALL_TASKS]))).unwrap();
     let old = app.kept_statement(0).lock().unwrap().clone().unwrap();
-    store.install(OTHER, &everything(), &[]).unwrap();
+    store.change_grant(REPORTS, &everything()).unwrap();
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -374,9 +373,11 @@ fn an_outdated_statement_can_come_back_at_any_time() {
                 *app.kept_statement(0).lock().unwrap() = Some(old.clone());
             }
         });
-        let answers: Vec<_> = (0..50).map(|_| ask(&app, 0, &[]).map(|_| ())).collect();
+        let answers: Vec<_> = (0..50)
+            .map(|_| ask(&app, 0, &[]).map(|rows| rows.len()))
+            .collect();
         finished.store(true, Ordering::Relaxed);
-        assert_eq!(answers, [Ok(()); 50]);
+        assert_eq!(answers, [Ok(3); 50]);
     });
 }
 

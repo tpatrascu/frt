@@ -1330,7 +1330,6 @@ fn a_removed_app_can_save_nothing() {
     assert_eq!(outbox(&test.store), 1);
 }
 
-/// A change of rights for another app makes everything that was prepared unusable.
 #[test]
 fn an_app_does_not_notice_changes_for_another_one_while_writing() {
     let mut test = Test::new(&editor());

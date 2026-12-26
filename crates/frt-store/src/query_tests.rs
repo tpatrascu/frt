@@ -472,7 +472,7 @@ fn a_shortage_of_memory_is_not_the_fault_of_the_app() {
 }
 
 #[test]
-fn a_change_of_rights_ends_a_query_that_has_begun() {
+fn only_a_change_of_its_own_rights_ends_a_query_on_a_table() {
     let dir = TempDir::new();
     let store = open_quiet(&dir, Settings::default());
     many_tasks(&store, 5_000);
@@ -481,18 +481,26 @@ fn a_change_of_rights_ends_a_query_that_has_begun() {
     store.install(MODEST, &tasks(), &[]).unwrap();
     let begin = || {
         let mut found = app.query(0, &[], 1).unwrap();
-        assert!(!first(&mut found).is_empty());
-        found
+        let count = first(&mut found).len();
+        assert!(count > 0 && count < 5_000);
+        (found, count)
     };
 
-    // It has lost nothing and can ask again.
-    let mut found = begin();
+    let (mut found, count) = begin();
     store.change_grant(MODEST, &reports()).unwrap();
+    found.allow(u64::MAX);
+    let (more, error) = rest(&mut found);
+    assert_eq!(error, None);
+    assert_eq!(count + more.len(), 5_000);
+
+    // Its own rights changed, but it can still read the title and ask again.
+    let (mut found, _) = begin();
+    store.change_grant(GREEDY, &reports()).unwrap();
     found.allow(u64::MAX);
     assert_eq!(rest(&mut found), (vec![], Some(Answer::Busy)));
     assert_eq!(ask(&app, 0, &[]).map(|all| all.len()), Ok(5_000));
 
-    let mut found = begin();
+    let (mut found, _) = begin();
     let mut nothing = tasks();
     nothing.tables.clear();
     store.change_grant(GREEDY, &nothing).unwrap();
@@ -501,7 +509,7 @@ fn a_change_of_rights_ends_a_query_that_has_begun() {
     assert_eq!(ask(&app, 0, &[]), Err(Answer::Revoked));
 
     store.change_grant(GREEDY, &tasks()).unwrap();
-    let mut found = begin();
+    let (mut found, _) = begin();
     store.remove(GREEDY).unwrap();
     found.allow(u64::MAX);
     assert_eq!(rest(&mut found), (vec![], Some(Answer::Revoked)));

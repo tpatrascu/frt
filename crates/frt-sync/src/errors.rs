@@ -115,6 +115,7 @@ fn class(err: &Fdb) -> Class {
             Class::Device
         }
         Fdb::Arrow(_)
+        | Fdb::Panicked(_)
         | Fdb::InvalidConfig(_)
         | Fdb::InvalidSchema(_)
         | Fdb::TypeMismatch { .. }
@@ -218,9 +219,13 @@ mod tests {
 
     #[test]
     fn a_failing_view_is_a_problem_of_the_device_only_while_committing() {
-        let err = || Fdb::SqlExec("division by zero".into());
-        assert!(matches!(committed(Err(err())), Err(Error::Device(_))));
-        assert!(matches!(Error::from(err()), Error::Bug(_)));
+        for err in [
+            || Fdb::SqlExec("division by zero".into()),
+            || Fdb::Panicked("panic in a view".into()),
+        ] {
+            assert!(matches!(committed(Err(err())), Err(Error::Device(_))));
+            assert!(matches!(Error::from(err()), Error::Bug(_)));
+        }
     }
 
     /// Trying again would write the change twice.

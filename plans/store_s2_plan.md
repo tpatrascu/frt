@@ -4,7 +4,7 @@
 - **Database:** always the latest `main` of fdb. The checks in section 2 were made at `c29dba3`
 - **Results:** will be in `store_s2_results.md` in this directory
 - **Decided:** D1 to D7 as proposed, on 2026-12-26 ([section 4](#4-decisions-and-one-change-in-fdb))
-- **Waiting for:** [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents) in fdb. It is specified, but not built. Only phase C needs it
+- **Database prerequisites available.** The [fdb update](improvements_for_fdb1_plan.md) includes [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents) for phase C and FI-21 for running app views
 
 ## 1. Goal
 
@@ -187,6 +187,7 @@ follow      all snapshots there? then one bundle with everything up to V
    | `OutOfMemory` | `TooLarge` |
    | `TooSlow`, `UserTooSlow`, or creating takes more than 2 s | `Timeout` |
    | `Failed`, for example a division by zero | `Invalid` |
+   | `Panicked` | `Internal`. Keep the panic text in the host log |
 
    `UserTooSlow` can also end views of the same app that were not slow. They are created again in the same way.
 4. **Memory of fdb.** It reserves the whole pool for each app with a view, so its standard value of 256 MiB is enough for four apps. Set 1 GiB, for 16 apps. This is only a limit. What is really used is measured in phase F. The next app with a view gets `Busy`.

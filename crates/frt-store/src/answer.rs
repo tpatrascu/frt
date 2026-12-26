@@ -25,7 +25,7 @@ pub enum Answer {
 }
 
 /// Whether something that was prepared earlier can no longer be used, but perhaps still be
-/// prepared again. fdb reports this to all apps when the rights of one change.
+/// prepared again, for example after a change of the rights it depends on.
 pub(crate) fn is_outdated(err: &Fdb) -> bool {
     matches!(
         err,
@@ -77,6 +77,7 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
 
         // The device, or a mistake in our code.
         Fdb::Io(_)
+        | Fdb::Panicked(_)
         | Fdb::Arrow(_)
         | Fdb::Withheld
         | Fdb::DatabaseFull { .. }

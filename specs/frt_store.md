@@ -58,7 +58,7 @@ An app gets one session per database. The store sets the app as its user, and th
 
 **From grant to rights.** The broker sends the approved grant. The store changes all rights of the app in one step (`change_rights`), so there is never a moment with half of them. It then creates missing indexes. Every app with live queries also gets the right `CREATE VIEW` ([4.2](#42-one-view-for-many-parameters)).
 
-**A change of rights affects all apps.** Prepared statements then fail with `RightsChanged` and Z-set targets with `IngestTargetInvalid`, also those of apps whose rights stayed the same. The store prepares them again and repeats the call, so the app notices nothing.
+**A change of rights affects only calls that depend on them.** fdb checks the user and the creators of any views the call uses, including nested views. If a statement or Z-set target becomes invalid, the store prepares it again where it can retry safely. Once a query has delivered rows, an interruption ends it with `Busy` if the app can ask again or `Revoked` if it lost access.
 
 **fdb accepts more than an app may send.** Within its rights, an app could also run `COMMIT`, `SHOW TABLES`, `CREATE VIEW` or a write that nobody records. The store therefore tells fdb which kinds it allows, with [`set_allowed`](../../fdb/docs/RUST_API.md#allow-only-some-statements). **For SQL of an app this is only `Query`,** because the store never runs a statement that writes, but turns it into a query ([6.2](#62-sql-statements)). It allows `Schema` only while it creates a view for a live query itself.
 

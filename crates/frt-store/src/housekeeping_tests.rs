@@ -743,6 +743,8 @@ fn an_index_that_fails_is_tried_again_later() {
     assert_eq!(there(store), [] as [String; 0]);
 
     store.own().run("DELETE FROM tasks WHERE id > 1000");
+    // The deletion itself can fill the log. Make room for the write that wakes housekeeping.
+    store.own().run("CHECKPOINT");
     test.commit(vec![delete(1)]);
     let begin = Instant::now();
     while there(&test.store).is_empty() {
