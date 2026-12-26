@@ -20,6 +20,8 @@ pub enum Error {
     Stopped,
     /// The database has reached its limit. Nothing was written. Cleaning it may help.
     Full(String),
+    /// The change failed. Reopen the database before attempting another write.
+    RecoveryRequired(String),
     /// Nobody knows whether the last transaction was written. Open the database again and look
     /// before anything else, because a second attempt could write it twice.
     Unknown(String),
@@ -53,6 +55,7 @@ impl fmt::Display for Error {
             Error::Device(text) => write!(f, "problem of this device: {text}"),
             Error::Stopped => write!(f, "stopped"),
             Error::Full(text) => write!(f, "no room on this device: {text}"),
+            Error::RecoveryRequired(text) => write!(f, "reopen the database: {text}"),
             Error::Unknown(text) => write!(f, "unknown whether it was written: {text}"),
             Error::Bug(text) => write!(f, "mistake in the code: {text}"),
             Error::Stop(stop) => write!(f, "the histories differ: {stop:?}"),
@@ -67,6 +70,7 @@ impl std::error::Error for Error {}
 enum Class {
     Device,
     Full,
+    RecoveryRequired,
     /// Evaluating the query of a view can report it, and that happens only while committing. Then
     /// it is a problem of this device. Anywhere else, we have passed something wrong to fdb.
     View,
@@ -89,7 +93,6 @@ fn class(err: &Fdb) -> Class {
         | Fdb::ViewCheckpointCorrupt { .. }
         | Fdb::UnsupportedFileFormat { .. }
         | Fdb::UnsupportedFormatVersion { .. }
-        | Fdb::RecoveryRequired(_)
         | Fdb::CdcRepairRequired { .. }
         | Fdb::SpillLimitExceeded { .. }
         | Fdb::MemoryLimitExceeded { .. }
@@ -100,6 +103,7 @@ fn class(err: &Fdb) -> Class {
         | Fdb::ScanCursorFailed => Class::Device,
 
         Fdb::DatabaseFull { .. } => Class::Full,
+        Fdb::RecoveryRequired(_) => Class::RecoveryRequired,
 
         // Something else happened to the database at the same time.
         Fdb::WriteConflict { .. }
@@ -184,6 +188,7 @@ impl From<Fdb> for Error {
         match class(&err) {
             Class::Device => Error::Device(text),
             Class::Full => Error::Full(text),
+            Class::RecoveryRequired => Error::RecoveryRequired(text),
             Class::Unknown => Error::Unknown(text),
             Class::View | Class::Bug | Class::Written => Error::Bug(text),
         }
@@ -206,6 +211,7 @@ pub(crate) fn committed(result: fdb::Result<u64>) -> Result<u64> {
     match class(&err) {
         Class::Device | Class::View => Err(Error::Device(text)),
         Class::Full => Err(Error::Full(text)),
+        Class::RecoveryRequired => Err(Error::RecoveryRequired(text)),
         Class::Unknown => Err(Error::Unknown(text)),
         Class::Bug | Class::Written => Err(Error::Bug(text)),
     }
@@ -216,6 +222,32 @@ mod tests {
     use fdb::TxnId;
 
     use super::*;
+
+    #[test]
+    fn recovery_is_distinct_from_an_ordinary_device_failure() {
+        let recovery = || Fdb::RecoveryRequired(fdb::TableId(7));
+        let expected = Error::RecoveryRequired(recovery().to_string());
+        assert_eq!(Error::from(recovery()), expected);
+        assert_eq!(committed(Err(recovery())), Err(expected));
+
+        for error in [
+            || Fdb::Io(std::io::Error::other("full disk")),
+            || Fdb::WriteConflict {
+                row_id: 3,
+                holder: TxnId(4),
+            },
+            || Fdb::Cancelled,
+        ] {
+            assert!(matches!(Error::from(error()), Error::Device(_)));
+            assert!(matches!(committed(Err(error())), Err(Error::Device(_))));
+        }
+        let full = || Fdb::DatabaseFull {
+            used: 100,
+            limit: 100,
+        };
+        assert!(matches!(Error::from(full()), Error::Full(_)));
+        assert!(matches!(committed(Err(full())), Err(Error::Full(_))));
+    }
 
     #[test]
     fn a_failing_view_is_a_problem_of_the_device_only_while_committing() {

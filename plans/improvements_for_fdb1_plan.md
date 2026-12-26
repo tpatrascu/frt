@@ -9,11 +9,11 @@
 | Proposal | Finding | Work |
 | --- | --- | --- |
 | 1. Build | `ViewWithoutContents` was handled in `5f7bdd7`. FI-21 added `Panicked` | A is included with this plan |
-| 2. Reopen | FI-20 fixed the failed log append. FRT still misses `RecoveryRequired` and unknown outcomes outside batch saves. No host acts on the signal | B and C in the store, D with [broker B3](../specs/frt_broker.md) |
+| 2. Reopen | FI-20 fixed the failed log append. The store now records the first reason to reopen and signals once | [B done](improvements_for_fdb1_results.md). C extends coverage, D with [broker B3](../specs/frt_broker.md) |
 | 3. Snapshot version | FI-25 is available. The loop around `BEGIN` remains | E can start after A |
 | 4. One batch ahead | FI-24 removes unrelated grant interruptions. Index changes and end-of-stream handling still need tests | F can start after A. Keep the current reader if the tests fail |
 
-Prioritize B and C. They protect an embedded store even before the broker can replace a process. Ship the host exit and broker restart together. E and F need no broker work.
+Prioritize C next. It completes coverage for an embedded store even before the broker can replace a process. Ship the host exit and broker restart together. E and F need no broker work.
 
 ## 2. A — Upgrade and keep the existing contracts
 
@@ -23,6 +23,8 @@ Prioritize B and C. They protect an embedded store even before the broker can re
 - FI-19 and FI-21 are available for [store S2](store_s2_plan.md). When wiring its view readers, handle `EvictionReason::Panicked` separately from an ordinary query failure. Verify a failed in-memory view leaves other views and commits usable. FI-22 and FI-23 require no new FRT feature here. FI-26 is independent.
 
 ## 3. B — Decide once when to reopen
+
+**Done** with fdb `312142a`. See [results and remaining paths](improvements_for_fdb1_results.md).
 
 In [sync errors](../crates/frt-sync/src/errors.rs), preserve `RecoveryRequired` as a distinct error through both `From<fdb::Error>` and `committed`. Use a name such as `RecoveryRequired` instead of grouping ordinary I/O with it. Cover both conversion paths with unit tests.
 

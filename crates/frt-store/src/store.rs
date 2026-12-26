@@ -46,6 +46,10 @@ pub struct Settings {
     /// After so many bytes in the log, the store does not wait for a pause to begin a new one.
     pub max_log_bytes: u64,
     pub log: Log,
+    /// Called once on the writer thread when this database needs reopening, after the
+    /// current job has finished and waiting jobs have been released. Only signal the host.
+    /// Do not wait, call the store or drop it here. See [`Store::reopen_reason`].
+    pub on_reopen: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Default for Settings {
@@ -65,6 +69,7 @@ impl Default for Settings {
             housekeeping_pause: Duration::from_secs(10),
             max_log_bytes: 64 << 20,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
+            on_reopen: None,
         }
     }
 }
@@ -136,7 +141,12 @@ impl Store {
             app_bytes: settings.app_bytes,
         };
         let reader = reader.map_err(fdb::Error::from)?;
-        let writer = Writer::new(Arc::clone(&own), limits, Arc::clone(&housekeeping));
+        let writer = Writer::new(
+            Arc::clone(&own),
+            limits,
+            Arc::clone(&housekeeping),
+            settings.on_reopen,
+        );
         let writer = writer.map_err(fdb::Error::from);
         // From here on, dropping the store ends the threads.
         let store = Self {
@@ -231,10 +241,15 @@ impl Store {
         })
     }
 
-    /// Whether the store must be closed and opened again, because the disk failed at the wrong
-    /// moment. Until then, it may save no more batches, and apps get `Closed`.
+    /// Once true, the store accepts no more batches until it is closed and opened again.
+    /// A save in progress alone never sets this.
     pub fn needs_reopening(&self) -> bool {
-        self.own.needs_reopening()
+        self.reopen_reason().is_some()
+    }
+
+    /// The first reason for reopening, for the host only. It can contain private data.
+    pub fn reopen_reason(&self) -> Option<&str> {
+        self.own.reopen_reason()
     }
 
     /// What was done to keep the database fast and small.

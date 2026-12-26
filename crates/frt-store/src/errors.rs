@@ -6,8 +6,8 @@ use crate::grant::AppId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The database. After [`Unknown`](frt_sync::errors::Error::Unknown), open the store again
-    /// before anything else.
+    /// The database. After [`Unknown`](frt_sync::errors::Error::Unknown) or
+    /// [`RecoveryRequired`](frt_sync::errors::Error::RecoveryRequired), reopen before writing.
     Database(frt_sync::errors::Error),
     /// The tables cannot be used.
     Schema(String),

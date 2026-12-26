@@ -1,6 +1,7 @@
 //! Saving batches: every answer that an app can get, and what is in the database afterwards.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1143,6 +1144,181 @@ fn hook(store: &Store, hook: impl Fn(Point) -> Result<(), SyncError> + Send + Sy
     store.set_write_hook(Some(Arc::new(hook)));
 }
 
+fn with_signal(grant: &Grant) -> (Test, Receiver<()>) {
+    let (signal, received) = mpsc::channel();
+    let settings = Settings {
+        on_reopen: Some(Arc::new(move || signal.send(()).unwrap())),
+        ..patient()
+    };
+    (Test::with(grant, settings), received)
+}
+
+fn signalled(received: &Receiver<()>) {
+    received.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
+#[test]
+fn recovery_required_closes_the_writer_and_preserves_the_reason() {
+    for at in [Point::Read, Point::Write] {
+        check_recovery_required(at);
+    }
+}
+
+fn check_recovery_required(at: Point) {
+    let (mut test, received) = with_signal(&editor());
+    hook(&test.store, move |point| {
+        if point == at {
+            return Err(SyncError::RecoveryRequired("table 7".into()));
+        }
+        Ok(())
+    });
+    assert_eq!(test.submit(vec![done(1)]), Err(Answer::Closed));
+    signalled(&received);
+    assert!(test.store.needs_reopening());
+    assert!(test.store.reopen_reason().unwrap().contains("table 7"));
+    assert!(test.logged.take()[0].contains("table 7"));
+    assert_eq!(test.submit(vec![done(1)]), Err(Answer::Closed));
+    assert_eq!(outbox(&test.store), 0);
+    ask(&test.app, 0, &[]).unwrap();
+    drop((test.app, test.store));
+    assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    let store = open(test.dir.path());
+    assert!(!store.needs_reopening());
+    let app = store.open_app(APP, &[]).unwrap();
+    let saved = app.submit(SESSION, 1, batch(vec![done(1)])).unwrap().wait();
+    assert!(matches!(saved, Ok(Submitted::Committed { .. })));
+    assert_eq!(outbox(&store), 1);
+}
+
+#[test]
+fn two_failures_wake_an_idle_writer_once() {
+    let (test, received) = with_signal(&editor());
+    let own = test.store.own();
+    let together = Barrier::new(2);
+    let causes = [
+        SyncError::RecoveryRequired("first table".into()),
+        SyncError::Unknown("other table".into()),
+    ];
+    std::thread::scope(|scope| {
+        for cause in &causes {
+            scope.spawn(|| {
+                together.wait();
+                let result = own.observe_write::<()>(Err(cause.clone()));
+                assert_eq!(result, Err(cause.clone()));
+            });
+        }
+    });
+    signalled(&received);
+    let reason = test.store.reopen_reason().unwrap();
+    assert!(causes.iter().any(|cause| cause.to_string() == reason));
+    own.observe_write(Ok(())).unwrap();
+    own.request_reopen("later".into());
+    assert_eq!(test.store.reopen_reason(), Some(reason));
+    drop(test);
+    assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+#[test]
+fn a_save_in_progress_neither_requests_nor_clears_a_reopen() {
+    for race in [false, true] {
+        let (test, received) = with_signal(&editor());
+        let (entered, paused) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        hook(&test.store, move |point| {
+            if point == Point::Commit {
+                entered.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+            Ok(())
+        });
+        let pending = test.app.submit(SESSION, 1, batch(vec![done(1)])).unwrap();
+        signalled(&paused);
+        assert!(!test.store.needs_reopening());
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
+        if race {
+            let err = SyncError::RecoveryRequired("another write".into());
+            assert_eq!(
+                test.store.own().observe_write::<()>(Err(err.clone())),
+                Err(err)
+            );
+            assert!(test.store.needs_reopening());
+        }
+        resume.send(()).unwrap();
+        assert!(matches!(pending.wait(), Ok(Submitted::Committed { .. })));
+        assert_eq!(test.store.needs_reopening(), race);
+        assert_eq!(outbox(&test.store), 1);
+        if race {
+            signalled(&received);
+        }
+        drop(test);
+        assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+}
+
+/// Force an actual CDC append error after publication. Only the directory of the
+/// logical log is unavailable. The WAL is intact and repairs the gap on reopen.
+#[test]
+fn a_degraded_commit_keeps_its_version_and_survives_reopen() {
+    for host in [false, true] {
+        let (test, received) = with_signal(&editor());
+        let held = test.store.hold_housekeeping();
+        test.store
+            .run_unlimited(Box::new(|db| {
+                db.update_cdc_config(|config| {
+                    config.capture = fdb::CdcCaptureMode::AllTables;
+                    config.segment_size_bytes = 512;
+                })
+                .unwrap();
+            }))
+            .unwrap();
+        let before = test.store.own().version();
+        let cdc = test.dir.path().join("cdc");
+        let aside = test.dir.path().join("aside");
+        std::fs::rename(&cdc, &aside).unwrap();
+        if host {
+            test.store
+                .set_role(7, ME.person, Some(Role::Owner))
+                .unwrap();
+        } else {
+            let pending = test.app.submit(SESSION, 1, batch(vec![done(1)])).unwrap();
+            assert_eq!(
+                pending.wait(),
+                Ok(Submitted::Committed {
+                    version: before + 1
+                })
+            );
+        }
+        std::fs::rename(&aside, &cdc).unwrap();
+        signalled(&received);
+        assert!(test.store.needs_reopening());
+        assert_eq!(test.store.own().version(), before + 1);
+        assert_eq!(
+            test.app.submit(SESSION, 2, batch(vec![done(1)])).err(),
+            Some(Answer::Closed)
+        );
+        drop(held);
+        drop((test.app, test.store));
+        let store = open(test.dir.path());
+        assert!(!store.needs_reopening());
+        if host {
+            assert_eq!(store.role(7, ME.person), Ok(Some(Role::Owner)));
+        } else {
+            assert_eq!(outbox(&store), 1);
+            assert_eq!(
+                number(
+                    &store,
+                    "SELECT count(*) FROM tasks WHERE id = 1 AND space = 7 AND done"
+                ),
+                1
+            );
+        }
+    }
+}
+
 /// The disk fails at every single call, and then the same batch is sent again.
 #[test]
 fn a_failure_leaves_nothing_behind() {
@@ -1183,7 +1359,7 @@ fn a_failure_leaves_nothing_behind() {
 #[test]
 fn after_an_unknown_commit_the_store_must_be_opened_again() {
     for at in [Point::Commit, Point::Committed] {
-        let test = Test::new(&all());
+        let (test, received) = with_signal(&all());
         let more = || {
             let mut step = update(1, &[]);
             step.add = named(&[("price", 1)]);
@@ -1201,11 +1377,12 @@ fn after_an_unknown_commit_the_store_must_be_opened_again() {
         drop(held);
         assert_eq!(first.wait(), Err(Answer::Closed));
         assert_eq!(second.wait(), Err(Answer::Closed));
+        signalled(&received);
         assert!(test.store.needs_reopening());
-        let next = test.app.submit(SESSION, 3, more());
-        // The thread may still be about to notice it.
-        let next = next.and_then(crate::batch::Pending::wait);
-        assert_eq!(next, Err(Answer::Closed));
+        assert_eq!(
+            test.app.submit(SESSION, 3, more()).err(),
+            Some(Answer::Closed)
+        );
         assert!(test.store.create_space(20, HOME).is_err());
         ask(&test.app, 0, &[]).unwrap();
 
@@ -1363,7 +1540,7 @@ fn an_app_writes_with_its_new_rights_at_once() {
 
 #[test]
 fn a_panic_ends_only_one_batch_unless_it_was_being_saved() {
-    let mut test = Test::new(&editor());
+    let (mut test, received) = with_signal(&editor());
     let panic_at = |test: &Test, wanted: Point| {
         hook(&test.store, move |point| {
             assert!(point != wanted, "planted");
@@ -1372,11 +1549,15 @@ fn a_panic_ends_only_one_batch_unless_it_was_being_saved() {
     };
     panic_at(&test, Point::Read);
     assert_eq!(test.submit(vec![done(1)]), Err(Answer::Internal));
+    assert!(!test.store.needs_reopening());
+    assert_eq!(received.try_recv(), Err(mpsc::TryRecvError::Empty));
     test.store.set_write_hook(None);
     assert!(test.logged.take()[0].contains("panic in a batch"));
     test.commit(vec![done(1)]);
     panic_at(&test, Point::Commit);
     assert_eq!(test.submit(vec![delete(1)]), Err(Answer::Closed));
+    signalled(&received);
+    assert!(test.store.reopen_reason().unwrap().contains("planted"));
     assert!(test.store.needs_reopening());
 }
 

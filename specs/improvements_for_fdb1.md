@@ -10,7 +10,7 @@
 | # | Change | Status |
 | --- | --- | --- |
 | [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done |
-| [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | Next. Automatic restart belongs to [broker B3](frt_broker.md) |
+| [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phase B done](../plans/improvements_for_fdb1_results.md). Phase C covers remaining writes. Automatic restart belongs to [broker B3](frt_broker.md) |
 | [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | Ready with FI-25 |
 | [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | Test index changes and byte limits first. FI-24 is available |
 
@@ -24,19 +24,19 @@ The exhaustive matches in [frt-sync](../crates/frt-sync/src/errors.rs) and [frt-
 
 **Problem.** [FI-20 fixed the lost commits after a failed log write](../../fdb/plans/frt_improvements_results.md#21-fi-20--what-could-not-be-logged-is-not-in-the-log). An ordinary `Io` can stay a device error. A table can still return `RecoveryRequired` for every subsequent change until the database is opened again.
 
-**What the store does today:**
+**After phase B**
 
 | Case | Today |
 | --- | --- |
-| `Io` or `RecoveryRequired` while saving a batch | `Error::Device`, the app gets `Internal`, and **the next batch is saved as if nothing had happened** |
+| Ordinary `Io` while saving a batch | `Error::Device`. The app gets `Internal` and can try again |
+| `RecoveryRequired`, an unknown outcome or a panic during the save | The writer stops. The failed batch and waiting batches get `Closed`. The host can inspect `Store::reopen_reason()` |
 | Temporary writes while trying a statement or preview | A user session can return `Withheld`. The host can inspect `last_original_error()` |
 | `RecoveryRequired` in housekeeping | Only a text in `last_error` |
-| `RecoveryRequired` while changing grants, roles or indexes, or creating a space | Only the caller gets the error |
-| `CommitOutcomeUnknown` in the row above | **`needs_reopening` stays `false`,** because only `OwnTx::save` sets `doubtful` |
-| Unknown outcome during a batch save | The writer stops. [The host](../crates/frt-broker/src/store_host.rs) never checks `needs_reopening()` |
-| Degraded CDC | `needs_reopening()` reports it, but the writer only checks `is_doubtful()` |
+| Recovery or unknown outcome during a host statement through `Own::written` or space creation | The caller gets the error and the store requests reopening |
+| Degraded CDC at a batch or host commit | The commit counts as saved. The store requests reopening |
+| Reopen requested | The writer calls `Settings::on_reopen` once if set. [The broker host](../crates/frt-broker/src/store_host.rs) still needs to connect it in phase D |
 
-**Change.**
+**Target behavior across phases B to D**
 
 1. **Keep recovery distinct.** Preserve `RecoveryRequired` through sync error conversion. Keep `Io` and `WriteConflict` as `Device`, and `DatabaseFull` as `Full`.
 2. **A mark that stays.** `Own` gets a second flag, `must_reopen`, which nothing clears. `doubtful` cannot be used for it: `save` overwrites it after every batch and would erase what another thread has noted.

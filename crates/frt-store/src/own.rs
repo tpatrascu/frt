@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, Weak};
 
 use fdb::{
     CancelToken, DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind, VacuumStep,
@@ -24,6 +24,7 @@ use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant, Rights, quoted};
 use crate::index::{Index, Parts, is_ours};
 use crate::schema::StoreSchema;
+use crate::writer::Writer;
 
 const MEMBERS: &str = "frt_members";
 const APPS: &str = "frt_apps";
@@ -197,8 +198,11 @@ pub(crate) struct Own {
     host: Mutex<SqlSession>,
     /// Held for writing while rights or roles change, see [`Own::keep_rights`].
     rights: RwLock<AllRights>,
-    /// Nobody knows whether the last change was saved, see [`Own::is_doubtful`].
+    /// Set only around write_with, so the writer knows where a panic happened.
     doubtful: AtomicBool,
+    /// First cause wins for the lifetime of the open database.
+    must_reopen: OnceLock<String>,
+    writer: OnceLock<Weak<Writer>>,
     dead: Mutex<Dead>,
     /// See [`Own::plans`].
     plans: AtomicU64,
@@ -209,15 +213,6 @@ pub(crate) struct Own {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-/// The result of a statement that has written something.
-fn written(result: fdb::Result<SqlResult>) -> Result<()> {
-    match result {
-        // It counts as written, only readers of changes notice.
-        Ok(_) | Err(fdb::Error::CommittedWithDegradedCdc { .. }) => Ok(()),
-        Err(err) => Err(err.into()),
-    }
 }
 
 fn damaged(table: &str) -> Error {
@@ -272,13 +267,18 @@ impl Own {
             host: Mutex::new(SqlSession::new(db)),
             rights: RwLock::default(),
             doubtful: AtomicBool::new(false),
+            must_reopen: OnceLock::new(),
+            writer: OnceLock::new(),
             dead: Mutex::default(),
             plans: AtomicU64::new(0),
             write_hook: Mutex::new(None),
             #[cfg(test)]
             hook: Mutex::new(None),
         };
+        own.check_cdc();
+        own.writable()?;
         own.finish_all()?;
+        own.writable()?;
         Ok(own)
     }
 
@@ -287,7 +287,9 @@ impl Own {
     }
 
     pub(crate) fn run_unlimited<T>(&self, job: UnlimitedJob<T>) -> T {
-        job(self.store.db())
+        let result = job(self.store.db());
+        self.check_cdc();
+        result
     }
 
     /// The most memory that a query can be allowed.
@@ -368,7 +370,7 @@ impl Own {
     fn change_rights(&self, statements: &[String], app: AppId, new: Option<Rights>) -> Result<()> {
         let statements: Vec<_> = statements.iter().map(String::as_str).collect();
         let mut rights = self.rights.write().unwrap_or_else(|err| err.into_inner());
-        self.store.db().change_rights(&statements)?;
+        self.written(|| self.store.db().change_rights(&statements))?;
         match new {
             Some(new) => rights.insert(app, Arc::new(new)),
             None => rights.remove(&app),
@@ -399,12 +401,14 @@ impl Own {
             bytes(now),
             bytes(next),
         ];
-        written(host.execute_params(
-            "INSERT INTO frt_apps (app, state, grant_now, grant_next) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (app) DO UPDATE SET state = excluded.state,
-                 grant_now = excluded.grant_now, grant_next = excluded.grant_next",
-            &row,
-        ))
+        self.written(|| {
+            host.execute_params(
+                "INSERT INTO frt_apps (app, state, grant_now, grant_next) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (app) DO UPDATE SET state = excluded.state,
+                     grant_now = excluded.grant_now, grant_next = excluded.grant_next",
+                &row,
+            )
+        })
     }
 
     /// The user must be gone already, so that no batch of the app can still be saved. The row in
@@ -412,7 +416,7 @@ impl Own {
     fn delete_app(&self, host: &mut SqlSession, app: AppId) -> Result<()> {
         for table in [ANSWERS, USAGE, INDEXES, APPS] {
             let sql = format!("DELETE FROM {table} WHERE app = $1");
-            written(host.execute_params(&sql, &[fdb::Value::UInt64(app.0)]))?;
+            self.written(|| host.execute_params(&sql, &[fdb::Value::UInt64(app.0)]))?;
         }
         Ok(())
     }
@@ -564,7 +568,7 @@ impl Own {
         ];
         // A change that was allowed by the old role is saved before this returns, or never.
         let _alone = self.rights.write().unwrap_or_else(|err| err.into_inner());
-        written(match role {
+        self.written(|| match role {
             Some(role) => {
                 let row = [
                     key[0].clone(),
@@ -627,7 +631,7 @@ impl Own {
         // If only a part of this is written, it is written when the app is opened again.
         for name in wanted.difference(&before) {
             let sql = "INSERT INTO frt_indexes (name, app) VALUES ($1, $2)";
-            written(host.execute_params(sql, &index_row(name, app)))?;
+            self.written(|| host.execute_params(sql, &index_row(name, app)))?;
         }
         self.forget_indexes(&mut host, app, before.difference(&wanted))?;
         if wanted != before {
@@ -650,7 +654,7 @@ impl Own {
     ) -> Result<()> {
         for name in names {
             let sql = "DELETE FROM frt_indexes WHERE name = $1 AND app = $2";
-            written(host.execute_params(sql, &index_row(name, app)))?;
+            self.written(|| host.execute_params(sql, &index_row(name, app)))?;
         }
         Ok(())
     }
@@ -809,7 +813,11 @@ impl Own {
 
     pub(crate) fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
         let person = PersonKey::from_u64_id(self.identity.person.0);
-        Ok((self.member(space)).create_for_store(&mut self.store.space(space), home, person)?)
+        self.writable()?;
+        let result =
+            self.member(space)
+                .create_for_store(&mut self.store.space(space), home, person);
+        Ok(self.observe_write(result)?)
     }
 
     pub(crate) fn begin(&self, space: u64) -> OwnTx<'_> {
@@ -833,14 +841,83 @@ impl Own {
         self.store.db().latest_commit_ts()
     }
 
-    /// Nobody knows whether the last change was saved. Saving another one could save it twice, so
-    /// the database has to be opened again.
+    /// Only the writer can tell a panic during a save from a save still in progress.
     pub(crate) fn is_doubtful(&self) -> bool {
         self.doubtful.load(Ordering::Acquire)
     }
 
-    pub(crate) fn needs_reopening(&self) -> bool {
-        self.is_doubtful() || self.store.db().cdc_degradation().is_some()
+    pub(crate) fn attach_writer(&self, writer: &Arc<Writer>) {
+        self.writer
+            .set(Arc::downgrade(writer))
+            .expect("one writer per store");
+    }
+
+    /// Stop the queue without waiting for the writer. It can be this very thread.
+    pub(crate) fn request_reopen(&self, reason: String) {
+        if self.must_reopen.set(reason).is_ok()
+            && let Some(writer) = self.writer.get().and_then(Weak::upgrade)
+        {
+            writer.stop();
+        }
+    }
+
+    pub(crate) fn must_reopen(&self) -> bool {
+        self.must_reopen.get().is_some()
+    }
+
+    pub(crate) fn reopen_reason(&self) -> Option<&str> {
+        self.check_cdc();
+        self.must_reopen.get().map(String::as_str)
+    }
+
+    fn writable(&self) -> SyncResult<()> {
+        match self.must_reopen.get() {
+            Some(reason) => Err(SyncError::RecoveryRequired(reason.clone())),
+            None => Ok(()),
+        }
+    }
+
+    /// Sync returns the actual commit version even if the change log failed.
+    fn check_cdc(&self) {
+        if !self.must_reopen()
+            && let Some(failure) = self.store.db().cdc_degradation()
+        {
+            self.request_reopen(format!(
+                "CDC at commit {}: {}",
+                failure.at_commit_ts, failure.reason
+            ));
+        }
+    }
+
+    /// Also used when preparing a batch fails before it reaches the final save.
+    pub(crate) fn write_failed(&self, err: &SyncError) -> bool {
+        let closed = matches!(err, SyncError::Unknown(_) | SyncError::RecoveryRequired(_));
+        if closed && !self.must_reopen() {
+            self.request_reopen(err.to_string());
+        }
+        closed
+    }
+
+    pub(crate) fn observe_write<T>(&self, result: SyncResult<T>) -> SyncResult<T> {
+        if let Err(err) = &result {
+            self.write_failed(err);
+        }
+        self.check_cdc();
+        result
+    }
+
+    /// Host statements have no return value. A degraded commit still succeeded.
+    fn written<T>(&self, write: impl FnOnce() -> fdb::Result<T>) -> Result<()> {
+        self.writable()?;
+        let result = match write() {
+            Ok(_) => Ok(()),
+            Err(err @ fdb::Error::CommittedWithDegradedCdc { .. }) => {
+                self.request_reopen(err.to_string());
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        };
+        Ok(self.observe_write(result)?)
     }
 
     /// The bytes in use, and how many can be before fdb refuses ordinary writes. Looks at the files,
@@ -930,11 +1007,12 @@ impl OwnTx<'_> {
             others: Some(others.map(fdb::Value::UInt64).to_vec()),
         });
         self.tx.set_stop(Some(token.clone()));
-        // Also a panic leaves it like this.
+        self.own.writable()?;
+        // A panic leaves the guard set for the writer's panic handler.
         self.own.doubtful.store(true, Ordering::Release);
         let result = (self.tx).write_with(&computed.effect, &computed.records, &local);
-        let doubtful = matches!(result, Err(SyncError::Unknown(_)));
-        self.own.doubtful.store(doubtful, Ordering::Release);
+        let result = self.own.observe_write(result);
+        self.own.doubtful.store(false, Ordering::Release);
         self.own.count_dead(&computed.effect);
         lock(&self.own.dead).commits += 1;
         result

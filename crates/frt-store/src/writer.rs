@@ -94,6 +94,7 @@ impl Writer {
         own: Arc<Own>,
         limits: WriteLimits,
         housekeeping: Arc<Housekeeping>,
+        on_reopen: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<Arc<Self>> {
         let writer = Arc::new(Self {
             own,
@@ -108,17 +109,27 @@ impl Writer {
             room: Mutex::default(),
             thread: Mutex::new(None),
         });
+        writer.own.attach_writer(&writer);
         let working = Arc::clone(&writer);
         let thread = std::thread::Builder::new()
             .name("frt-writer".into())
-            .spawn(move || working.work())?;
+            .spawn(move || {
+                working.work();
+                // No queue, rights or session locks are held. The caller already has
+                // the result of the last job, including a successful degraded commit.
+                if working.own.must_reopen()
+                    && let Some(signal) = on_reopen
+                {
+                    signal();
+                }
+            })?;
         *lock(&writer.thread) = Some(thread);
         Ok(writer)
     }
 
     fn work(&self) {
         let mut queues = lock(&self.queues);
-        while !queues.closing {
+        while !queues.closing && !self.own.must_reopen() {
             let Some((source, job)) = queues.next() else {
                 queues = (self.work.wait(queues)).unwrap_or_else(|err| err.into_inner());
                 continue;
@@ -137,18 +148,21 @@ impl Writer {
             }
             queues = lock(&self.queues);
             queues.turns.end(source, took);
-            // Nothing more can be saved until the database is opened again.
-            queues.closing |= self.own.is_doubtful();
         }
         let waiting = std::mem::take(&mut queues.waiting);
         drop(queues);
         drop(waiting);
     }
 
-    /// Finish the current job and end the thread. The others are dropped.
-    pub(crate) fn close(&self) {
+    /// Wake even an idle writer. Only the owner of the store may join the thread.
+    pub(crate) fn stop(&self) {
         lock(&self.queues).closing = true;
         self.work.notify_all();
+    }
+
+    /// Finish the current job and end the thread. The others are dropped.
+    pub(crate) fn close(&self) {
+        self.stop();
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             let _ = thread.join();
@@ -157,7 +171,7 @@ impl Writer {
 
     fn add(&self, source: Source, limit: usize, job: Job) -> Result<(), Answer> {
         let mut queues = lock(&self.queues);
-        if queues.closing {
+        if queues.closing || self.own.must_reopen() {
             return Err(Answer::Closed);
         }
         let jobs = queues.waiting.entry(source).or_default();
@@ -226,6 +240,9 @@ impl Writer {
         batch: ChangeBatch,
         work: impl Fn(&Self, &mut Call<'_>, &ChangeBatch) -> Result<T, Refusal> + Send + 'static,
     ) -> Result<Pending<T>, Answer> {
+        if this.own.must_reopen() {
+            return Err(Answer::Closed);
+        }
         if app.shared.is_removed() {
             return Err(Answer::Revoked);
         }
@@ -248,13 +265,15 @@ impl Writer {
             let answer = answer.unwrap_or_else(|panic| {
                 let text = (panic.downcast_ref::<&str>().copied())
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
-                app.write_text(&format!("panic in a batch: {}", text.unwrap_or("?")));
-                // While saving, nobody knows how far it came.
-                Err(if writer.own.is_doubtful() {
+                let reason = format!("panic in a batch: {}", text.unwrap_or("?"));
+                let answer = if writer.own.is_doubtful() {
+                    writer.own.request_reopen(reason.clone());
                     Answer::Closed
                 } else {
                     Answer::Internal
-                })
+                };
+                app.write_text(&reason);
+                Err(answer)
             });
             let _ = sender.send(answer);
         });
@@ -336,14 +355,15 @@ impl Writer {
             Err(Refusal::Store(Error::Stop(_))) => Ok(T::rejected(Reject::SpaceStopped)),
             Err(Refusal::Store(Error::Stopped)) => Ok(T::rejected(Reject::Timeout)),
             Err(Refusal::Store(err)) => {
+                let closed = self.own.write_failed(&err);
                 app.write_text(&err.to_string());
-                match err {
-                    Error::Unknown(_) => Err(Answer::Closed),
-                    Error::Full(_) => {
-                        self.housekeeping.needs_room();
-                        Ok(T::rejected(Reject::Full))
-                    }
-                    _ => Err(Answer::Internal),
+                if closed {
+                    Err(Answer::Closed)
+                } else if matches!(err, Error::Full(_)) {
+                    self.housekeeping.needs_room();
+                    Ok(T::rejected(Reject::Full))
+                } else {
+                    Err(Answer::Internal)
                 }
             }
         };

@@ -358,10 +358,10 @@ impl Housekeeping {
     fn next(&self, notes: &mut Notes) -> Option<Task> {
         let mut state = lock(&self.state);
         while !state.closing {
-            let sleep = if state.held > 0 {
+            let sleep = if state.held > 0 || self.own.must_reopen() {
                 Sleep::default()
             } else if self.own.is_doubtful() {
-                // Either a batch is being saved right now, or nothing may be written anymore.
+                // A batch is being saved right now.
                 Sleep {
                     write: true,
                     ..Sleep::default()
@@ -525,7 +525,7 @@ impl Housekeeping {
         };
         let must_stop = || {
             let state = lock(&self.state);
-            state.closing || (!urgent && state.changes != changes)
+            state.closing || self.own.must_reopen() || (!urgent && state.changes != changes)
         };
         for (name, dead) in self.own.take_dead() {
             // Nobody knows what was left when the database was closed.
