@@ -445,6 +445,99 @@ impl Member<'_> {
         Ok((true, meta))
     }
 
+    /// Atomically apply one or more signed governance operations along with optional invitation
+    /// table updates (e.g. marking an invitation `used = true` in the same transaction as
+    /// `AddMember` + `AddDevice`).
+    pub(crate) fn local_gov_batch_signed<T: Tx>(
+        &self,
+        tx: &mut T,
+        home_secret: Option<&DeviceSecret>,
+        ops: &[SignedGovOp],
+        invites: BTreeMap<Hash, crate::tx::InviteRecord>,
+    ) -> Result<(bool, Meta)> {
+        let mut meta = self.meta(tx)?;
+        if ops.is_empty() {
+            return Ok((false, meta));
+        }
+        let before_hash = meta.log_hash;
+        let first_log_number = meta.log_number + 1;
+        let entry_epoch = meta.epoch;
+        let mut space_members = self.load_members(tx, &meta)?;
+        let mut records = Records {
+            invites,
+            ..Records::default()
+        };
+        let is_home = meta.home == self.device;
+        let first_dev_num = meta.next_number;
+        let mut encoded_payloads = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            let number = meta.next_number;
+            let delta = match space_members.apply_gov(self.device, number, op) {
+                Ok(delta) => delta,
+                Err(_) => return Ok((false, self.meta(tx)?)),
+            };
+            meta.next_number += 1;
+            let payload = LogPayload::Governance(Box::new(op.clone()));
+            if is_home {
+                let entry = Entry {
+                    device: self.device,
+                    device_number: number,
+                    payload: payload.clone(),
+                };
+                encoded_payloads.push(payload.encode());
+                apply_gov_delta(&mut meta, &mut records, delta, None, self.space);
+                append(
+                    &mut meta,
+                    &mut records,
+                    entry_epoch,
+                    &entry,
+                    true,
+                    &[],
+                    None,
+                );
+            } else {
+                let write = OutboxWrite::Add(payload, OutboxState::Applied(Vec::new()));
+                records.outbox.insert(number, write);
+            }
+        }
+
+        if is_home && let Some(secret) = home_secret {
+            let epoch_rec = tx
+                .epochs()?
+                .remove(&entry_epoch)
+                .ok_or_else(|| Error::Bug(format!("missing epoch {entry_epoch} key on home")))?;
+            let env = Envelope::seal(
+                self.space,
+                entry_epoch,
+                &epoch_rec.key,
+                secret,
+                first_dev_num,
+                &encoded_payloads,
+            )
+            .map_err(|err| Error::Device(format!("failed to seal gov batch envelope: {err}")))?;
+            let batch = OrderBatch::sign(
+                secret,
+                epoch_rec.space_tag,
+                meta.term,
+                first_log_number,
+                before_hash,
+                meta.log_hash,
+                vec![OrderedItem::full(env)],
+            )
+            .map_err(|err| Error::Bug(format!("failed to sign gov batch OrderBatch: {err}")))?;
+            let head = encode_batch_head(&batch);
+            let ptr = encode_batch_ref(first_log_number);
+            for (idx, log_entry) in records.log.iter_mut().enumerate() {
+                log_entry.order_sig = Some(if idx == 0 { head.clone() } else { ptr.clone() });
+            }
+            meta.checkpoint = batch.checkpoint();
+        }
+        records.meta = Some(meta.clone());
+        tx.write(&[], &records)?;
+        Ok((true, meta))
+    }
+
     /// The first part of [`Member::local`]: work out what the change does, and write nothing.
     ///
     /// The caller can look at the effect and refuse it. Otherwise it writes effect and records

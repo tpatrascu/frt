@@ -263,6 +263,174 @@ impl FdbStore {
             hook: None,
         }
     }
+
+    /// Insert a portion of rows into a shared table in a single transaction via `apply_zset`.
+    pub(crate) fn insert_shared_portion(&self, no: TableNo, rows: &[Row]) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let table = self
+            .schema
+            .table(no)
+            .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
+        let fdb_rows: Vec<Vec<fdb::Value>> = rows
+            .iter()
+            .map(|row| row.iter().map(to_fdb).collect())
+            .collect();
+        let weights = vec![1i64; fdb_rows.len()];
+        let mut attempt = 1;
+        loop {
+            let mut txn = self.db.begin_owned_txn();
+            let target = self.db.ingest_target(&table.name)?;
+            let batch = rows_to_record_batch(target.schema(), &fdb_rows)?;
+            let exec = ExecBatch::with_weights(batch, weights.clone().into())?;
+            match txn.apply_zset(&[IngestDelta { target, rows: exec }]) {
+                Err(fdb::Error::IngestTargetInvalid(_)) if attempt < ATTEMPTS => {
+                    attempt += 1;
+                    continue;
+                }
+                result => {
+                    result?;
+                }
+            }
+            committed(txn.commit())?;
+            return Ok(());
+        }
+    }
+
+    /// Delete up to `limit` visible rows of `space` from shared table `no` in a single
+    /// transaction. Returns the number of rows deleted (`0` when none remain).
+    pub(crate) fn delete_shared_portion(
+        &self,
+        space: u64,
+        no: TableNo,
+        limit: usize,
+    ) -> Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let table = self
+            .schema
+            .table(no)
+            .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
+        let ids = self.tables[usize::from(no.0)];
+        let prefix = [fdb::Value::UInt64(space)];
+        let (lower, upper) =
+            encode_scan_bounds(&prefix, None, None).expect("space prefix is non-null");
+
+        let mut attempt = 1;
+        loop {
+            let mut txn = self.db.begin_owned_txn();
+            let mut fdb_rows = Vec::new();
+            txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
+                if let Some(row) = txn.get(ids.table, id)? {
+                    fdb_rows.push(row.values);
+                    if fdb_rows.len() >= limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            if fdb_rows.is_empty() {
+                let _ = txn.finish_readonly();
+                return Ok(0);
+            }
+            let count = fdb_rows.len();
+            let weights = vec![-1i64; count];
+            let target = self.db.ingest_target(&table.name)?;
+            let batch = rows_to_record_batch(target.schema(), &fdb_rows)?;
+            let exec = ExecBatch::with_weights(batch, weights.into())?;
+            match txn.apply_zset(&[IngestDelta { target, rows: exec }]) {
+                Err(fdb::Error::IngestTargetInvalid(_)) if attempt < ATTEMPTS => {
+                    attempt += 1;
+                    continue;
+                }
+                result => {
+                    result?;
+                }
+            }
+            committed(txn.commit())?;
+            return Ok(count);
+        }
+    }
+
+    /// Delete all `frt_*` metadata rows belonging to `space` (in `portion_rows` chunks for
+    /// `frt_log` and `frt_outbox`, then atomically removing the remaining metadata rows).
+    pub(crate) fn purge_space_metadata(&self, space: u64, portion_rows: usize) -> Result<()> {
+        let prefix = [fdb::Value::UInt64(space)];
+        let (lower, upper) =
+            encode_scan_bounds(&prefix, None, None).expect("space prefix is non-null");
+        let delete_own_portion = |ids: Ids, limit: usize| -> Result<usize> {
+            let mut txn = self.db.begin_owned_txn();
+            let mut row_ids = Vec::new();
+            txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
+                if txn.get(ids.table, id)?.is_some() {
+                    row_ids.push(id);
+                    if row_ids.len() >= limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            if row_ids.is_empty() {
+                let _ = txn.finish_readonly();
+                return Ok(0);
+            }
+            let count = row_ids.len();
+            for id in row_ids {
+                txn.delete(ids.table, id)?;
+            }
+            committed(txn.commit())?;
+            Ok(count)
+        };
+
+        // Drain potentially large tables (`frt_log`, `frt_outbox`) in bounded portions.
+        for ids in [self.own.log, self.own.outbox] {
+            while delete_own_portion(ids, portion_rows)? > 0 {}
+        }
+
+        // Remove the small metadata tables and `frt_space` together in one transaction.
+        let mut txn = self.db.begin_owned_txn();
+        for ids in [
+            self.own.seen,
+            self.own.members,
+            self.own.devices,
+            self.own.epochs,
+            self.own.invites,
+            self.own.space,
+        ] {
+            let mut row_ids = Vec::new();
+            txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
+                if txn.get(ids.table, id)?.is_some() {
+                    row_ids.push(id);
+                }
+                Ok(true)
+            })?;
+            for id in row_ids {
+                txn.delete(ids.table, id)?;
+            }
+        }
+        committed(txn.commit())?;
+        Ok(())
+    }
+
+    /// Count rows belonging to `space` in a shared table (for join preview).
+    pub(crate) fn count_shared_space_rows(&self, space: u64, no: TableNo) -> Result<u64> {
+        let ids = self.tables[usize::from(no.0)];
+        let prefix = [fdb::Value::UInt64(space)];
+        let (lower, upper) =
+            encode_scan_bounds(&prefix, None, None).expect("space prefix is non-null");
+        let txn = self.db.begin_owned_txn();
+        let mut count = 0u64;
+        txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
+            if txn.get(ids.table, id)?.is_some() {
+                count += 1;
+            }
+            Ok(true)
+        })?;
+        let _ = txn.finish_readonly();
+        Ok(count)
+    }
 }
 
 fn data_type(ty: ColumnType) -> DataType {
@@ -969,72 +1137,17 @@ impl Tx for FdbTx<'_> {
     }
 
     fn meta(&self) -> Result<Option<Meta>> {
-        use fdb::Value::{Null, UInt64, VarBytes};
-
         let Some((_, row)) = self.find_own(self.store.own.space, &[self.space])? else {
             return Ok(None);
         };
-        let [
-            _,
-            VarBytes(home),
-            UInt64(term),
-            UInt64(epoch),
-            UInt64(next_number),
-            UInt64(log_number),
-            VarBytes(log),
-            checkpoint_sig,
-            VarBytes(row_lthash),
-            stopped,
-        ] = &row[..]
-        else {
-            return Err(damaged("frt_space"));
-        };
-        Ok(Some(Meta {
-            home: DeviceKey(bytes32(home).ok_or_else(|| damaged("frt_space"))?),
-            term: *term,
-            epoch: *epoch,
-            next_number: *next_number,
-            log_number: *log_number,
-            log_hash: Hash(bytes32(log).ok_or_else(|| damaged("frt_space"))?),
-            checkpoint: match checkpoint_sig {
-                Null => None,
-                VarBytes(bytes) => {
-                    Some(HomeCheckpoint::decode(bytes).map_err(|_| damaged("frt_space"))?)
-                }
-                _ => return Err(damaged("frt_space")),
-            },
-            row_lthash: LtHash16::from_bytes(row_lthash).ok_or_else(|| damaged("frt_space"))?,
-            stopped: match stopped {
-                Null => None,
-                VarBytes(stop) => Some(decode_stop(stop).ok_or_else(|| damaged("frt_space"))?),
-                _ => return Err(damaged("frt_space")),
-            },
-        }))
+        decode_meta_row(&row).map(Some)
     }
 
     fn outbox(&self) -> Result<Vec<OutboxEntry>> {
-        use fdb::Value::{Int32, Null, UInt64, VarBytes};
-
         let schema = &self.store.schema;
         let rows = self.own_rows(self.store.own.outbox, 0, |_| true)?;
-        let entry = |row: Vec<fdb::Value>| {
-            let [_, UInt64(number), VarBytes(payload), effect, Int32(state)] = &row[..] else {
-                return None;
-            };
-            Some(OutboxEntry {
-                number: *number,
-                payload: LogPayload::decode(schema, payload).ok()?,
-                state: match (effect, *state) {
-                    (VarBytes(effect), STATE_APPLIED) => {
-                        OutboxState::Applied(decode_effect(schema, effect).ok()?)
-                    }
-                    (Null, STATE_BLOCKED) => OutboxState::Blocked,
-                    _ => return None,
-                },
-            })
-        };
-        (rows.into_iter())
-            .map(|row| entry(row).ok_or_else(|| damaged("frt_outbox")))
+        rows.into_iter()
+            .map(|row| decode_outbox_row(schema, &row))
             .collect()
     }
 
@@ -1092,69 +1205,20 @@ impl Tx for FdbTx<'_> {
 
     fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         let rows = self.own_space_rows(self.store.own.seen)?;
-        (rows.into_iter())
-            .map(|row| match &row[..] {
-                [_, fdb::Value::VarBytes(device), fdb::Value::UInt64(number)] => {
-                    let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_seen"))?);
-                    Ok((device, *number))
-                }
-                _ => Err(damaged("frt_seen")),
-            })
-            .collect()
+        rows.into_iter().map(|row| decode_seen_row(&row)).collect()
     }
 
     fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
         let rows = self.own_space_rows(self.store.own.members)?;
-        (rows.into_iter())
-            .map(|row| match &row[..] {
-                [_, fdb::Value::VarBytes(person), fdb::Value::Int32(role)] => {
-                    let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_members"))?);
-                    let role = Role::from_i32(*role).ok_or_else(|| damaged("frt_members"))?;
-                    Ok((person, role))
-                }
-                _ => Err(damaged("frt_members")),
-            })
+        rows.into_iter()
+            .map(|row| decode_member_row(&row))
             .collect()
     }
 
     fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
-        use fdb::Value::{Bool, Null, VarBytes};
-
         let rows = self.own_space_rows(self.store.own.devices)?;
-        (rows.into_iter())
-            .map(|row| {
-                let [
-                    _,
-                    VarBytes(device),
-                    VarBytes(person),
-                    VarBytes(x25519),
-                    cert,
-                    Bool(active),
-                ] = &row[..]
-                else {
-                    return Err(damaged("frt_devices"));
-                };
-                let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_devices"))?);
-                let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_devices"))?);
-                let x25519 = X25519Public(bytes32(x25519).ok_or_else(|| damaged("frt_devices"))?);
-                let cert = match cert {
-                    Null => None,
-                    VarBytes(bytes) => {
-                        Some(DeviceCert::decode(bytes).map_err(|_| damaged("frt_devices"))?)
-                    }
-                    _ => return Err(damaged("frt_devices")),
-                };
-                Ok((
-                    device,
-                    DeviceRecord {
-                        device,
-                        person,
-                        x25519,
-                        cert,
-                        active: *active,
-                    },
-                ))
-            })
+        rows.into_iter()
+            .map(|row| decode_device_row(&row))
             .collect()
     }
 
@@ -1221,6 +1285,121 @@ impl Drop for FdbTx<'_> {
 
 fn bytes32(bytes: &[u8]) -> Option<[u8; 32]> {
     bytes.try_into().ok()
+}
+
+pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
+    use fdb::Value::{Null, UInt64, VarBytes};
+
+    let [
+        _,
+        VarBytes(home),
+        UInt64(term),
+        UInt64(epoch),
+        UInt64(next_number),
+        UInt64(log_number),
+        VarBytes(log),
+        checkpoint_sig,
+        VarBytes(row_lthash),
+        stopped,
+    ] = row
+    else {
+        return Err(damaged("frt_space"));
+    };
+    Ok(Meta {
+        home: DeviceKey(bytes32(home).ok_or_else(|| damaged("frt_space"))?),
+        term: *term,
+        epoch: *epoch,
+        next_number: *next_number,
+        log_number: *log_number,
+        log_hash: Hash(bytes32(log).ok_or_else(|| damaged("frt_space"))?),
+        checkpoint: match checkpoint_sig {
+            Null => None,
+            VarBytes(bytes) => {
+                Some(HomeCheckpoint::decode(bytes).map_err(|_| damaged("frt_space"))?)
+            }
+            _ => return Err(damaged("frt_space")),
+        },
+        row_lthash: LtHash16::from_bytes(row_lthash).ok_or_else(|| damaged("frt_space"))?,
+        stopped: match stopped {
+            Null => None,
+            VarBytes(stop) => Some(decode_stop(stop).ok_or_else(|| damaged("frt_space"))?),
+            _ => return Err(damaged("frt_space")),
+        },
+    })
+}
+
+pub(crate) fn decode_outbox_row(schema: &Schema, row: &[fdb::Value]) -> Result<OutboxEntry> {
+    use fdb::Value::{Int32, Null, UInt64, VarBytes};
+
+    let [_, UInt64(number), VarBytes(payload), effect, Int32(state)] = row else {
+        return Err(damaged("frt_outbox"));
+    };
+    Ok(OutboxEntry {
+        number: *number,
+        payload: LogPayload::decode(schema, payload).map_err(|_| damaged("frt_outbox"))?,
+        state: match (effect, *state) {
+            (VarBytes(effect), STATE_APPLIED) => OutboxState::Applied(
+                decode_effect(schema, effect).map_err(|_| damaged("frt_outbox"))?,
+            ),
+            (Null, STATE_BLOCKED) => OutboxState::Blocked,
+            _ => return Err(damaged("frt_outbox")),
+        },
+    })
+}
+
+pub(crate) fn decode_seen_row(row: &[fdb::Value]) -> Result<(DeviceKey, u64)> {
+    match row {
+        [_, fdb::Value::VarBytes(device), fdb::Value::UInt64(number)] => {
+            let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_seen"))?);
+            Ok((device, *number))
+        }
+        _ => Err(damaged("frt_seen")),
+    }
+}
+
+pub(crate) fn decode_member_row(row: &[fdb::Value]) -> Result<(PersonKey, Role)> {
+    match row {
+        [_, fdb::Value::VarBytes(person), fdb::Value::Int32(role)] => {
+            let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_members"))?);
+            let role = Role::from_i32(*role).ok_or_else(|| damaged("frt_members"))?;
+            Ok((person, role))
+        }
+        _ => Err(damaged("frt_members")),
+    }
+}
+
+pub(crate) fn decode_device_row(row: &[fdb::Value]) -> Result<(DeviceKey, DeviceRecord)> {
+    use fdb::Value::{Bool, Null, VarBytes};
+
+    let [
+        _,
+        VarBytes(device),
+        VarBytes(person),
+        VarBytes(x25519),
+        cert,
+        Bool(active),
+    ] = row
+    else {
+        return Err(damaged("frt_devices"));
+    };
+    let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_devices"))?);
+    let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_devices"))?);
+    let x25519 = X25519Public(bytes32(x25519).ok_or_else(|| damaged("frt_devices"))?);
+    let cert = match cert {
+        Null => None,
+        VarBytes(bytes) => Some(DeviceCert::decode(bytes).map_err(|_| damaged("frt_devices"))?),
+        _ => return Err(damaged("frt_devices")),
+    };
+    Ok((
+        device,
+        DeviceRecord {
+            device,
+            person,
+            x25519,
+            cert,
+            active: *active,
+        },
+    ))
 }
 
 /// Never leaves the device. Fixed 48-byte encoding: `case (8) || device (32) || number (8)`.

@@ -13,6 +13,7 @@ pub mod exchange;
 pub mod governance;
 pub mod hash;
 pub mod identity;
+pub mod join;
 pub mod limits;
 pub mod message;
 pub mod ordered;

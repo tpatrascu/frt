@@ -283,6 +283,44 @@ impl<'a> Session<'a> {
         Ok((true, messages))
     }
 
+    /// Atomically commit one or more governance operations plus optional invitation table updates
+    /// (used by [`crate::join::redeem_invitation`]).
+    pub(crate) fn local_gov_batch_with_invites<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        ops: &[SignedGovOp],
+        invites: BTreeMap<Hash, crate::tx::InviteRecord>,
+    ) -> Result<(bool, Meta, Vec<Outgoing>)> {
+        let meta = self.member.meta(tx)?;
+        if self.has_lost_entries(&meta) {
+            return Err(Error::Device(format!(
+                "the home first fetches the entries up to {}, which it has lost",
+                self.known_end()
+            )));
+        }
+        let seen = tx.seen()?;
+        let epochs = tx.epochs()?;
+        let (applied, after_meta) =
+            self.member
+                .local_gov_batch_signed(tx, Some(&self.secret), ops, invites)?;
+        if !applied {
+            return Ok((false, after_meta, vec![]));
+        }
+        let tag = epochs
+            .get(&after_meta.epoch)
+            .ok_or_else(|| Error::Bug(format!("missing epoch {} key", after_meta.epoch)))?
+            .space_tag;
+        let is_home = after_meta.home == self.member.device;
+        let messages = (self.partners.iter())
+            .filter(|&&partner| is_home || partner == after_meta.home)
+            .map(|&to| Outgoing {
+                to,
+                message: self.have_with(&after_meta, tag, seen.clone()),
+            })
+            .collect();
+        Ok((true, after_meta, messages))
+    }
+
     /// Take an authenticated wire message from another device.
     ///
     /// Unauthenticated, forged, unknown-space, revoked-sender, or flood-exceeding messages are
