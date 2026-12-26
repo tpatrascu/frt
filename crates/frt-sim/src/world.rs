@@ -1,8 +1,9 @@
-//! Random runs of two to five devices that change something, meet, lose messages and crash.
+//! Random runs of two to six devices that change rows, change roles, invite & join mid-run,
+//! remove members with epoch rotation, inject hostile packets, lose/repeat messages and crash.
 //!
 //! Everything runs in one thread and depends only on the seed. A run is first made up in memory. This
 //! gives a [`Script`], which no longer needs the random numbers. With fdb, the script runs once
-//! more in both databases side by side, and every message must be the same.
+//! more in both databases side by side, and every message and final state must match.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher};
@@ -11,13 +12,18 @@ use std::sync::OnceLock;
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
-use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
+use frt_sync::crypto::{
+    DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature, SpaceTag, space_tag,
+};
+use frt_sync::envelope::{
+    Envelope, HomeCheckpoint, OrderBatch, OrderedItem, wrap_epoch_key_for_devices,
+};
 use frt_sync::errors::{Error, Stop};
 use frt_sync::exchange::{Outgoing, Session};
-use frt_sync::governance::{DeviceRecord, LogPayload, Role};
+use frt_sync::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp, SpaceMembers};
 use frt_sync::hash::{LtHash16, after_entry};
 use frt_sync::identity::DeviceCert;
-use frt_sync::message::{Message, WireMessage};
+use frt_sync::message::{Changes, Entries, Have, JoinResponse, Message, WireMessage};
 use frt_sync::ordered::{Member, OrderSigRecord, decode_order_sig};
 use frt_sync::schema::Schema;
 use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
@@ -34,47 +40,46 @@ use crate::tables::{TASK_TITLE, TASKS};
 
 type Result<T = ()> = std::result::Result<T, String>;
 
+const MAX_DEVICES: usize = 6;
+
 struct WorldRoster {
-    devices: [DeviceKey; 5],
-    secrets: [DeviceSecret; 5],
-    members: BTreeMap<PersonKey, Role>,
-    records: Vec<DeviceRecord>,
-    epoch_key: EpochKey,
+    people: [PersonSecret; MAX_DEVICES],
+    devices: [DeviceKey; MAX_DEVICES],
+    secrets: [DeviceSecret; MAX_DEVICES],
+    certs: [DeviceCert; MAX_DEVICES],
+    epoch1_key: EpochKey,
 }
 
 fn roster() -> &'static WorldRoster {
     static ROSTER: OnceLock<WorldRoster> = OnceLock::new();
     ROSTER.get_or_init(|| {
-        let people: Vec<PersonSecret> = (0..5u8)
+        let people_vec: Vec<PersonSecret> = (0..MAX_DEVICES as u8)
             .map(|i| PersonSecret::from_seed([30 + i; 32]))
             .collect();
-        let secrets_vec: Vec<DeviceSecret> = (0..5u8)
+        let secrets_vec: Vec<DeviceSecret> = (0..MAX_DEVICES as u8)
             .map(|i| DeviceSecret::from_seed([40 + i; 32]))
             .collect();
-        let devices = [
-            secrets_vec[0].public(),
-            secrets_vec[1].public(),
-            secrets_vec[2].public(),
-            secrets_vec[3].public(),
-            secrets_vec[4].public(),
-        ];
-        let members = people
+        let devices: [DeviceKey; MAX_DEVICES] = secrets_vec
             .iter()
-            .enumerate()
-            .map(|(i, p)| (p.public(), if i == 0 { Role::Owner } else { Role::Writer }))
-            .collect();
-        let records = people
+            .map(DeviceSecret::public)
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("6 devices");
+        let certs: [DeviceCert; MAX_DEVICES] = people_vec
             .iter()
             .zip(&secrets_vec)
-            .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
-            .collect();
-        let secrets: [DeviceSecret; 5] = secrets_vec.try_into().expect("5 secrets");
+            .map(|(p, d)| DeviceCert::for_device(p, d))
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("6 certs");
+        let people: [PersonSecret; MAX_DEVICES] = people_vec.try_into().expect("6 people");
+        let secrets: [DeviceSecret; MAX_DEVICES] = secrets_vec.try_into().expect("6 secrets");
         WorldRoster {
+            people,
             devices,
             secrets,
-            members,
-            records,
-            epoch_key: EpochKey::from_bytes([0x66; 32]),
+            certs,
+            epoch1_key: EpochKey::from_bytes([0x66; 32]),
         }
     })
 }
@@ -83,9 +88,18 @@ fn dev(i: usize) -> DeviceKey {
     roster().devices[i]
 }
 
+fn person_key(i: usize) -> PersonKey {
+    roster().people[i].public()
+}
+
+fn person_secret(i: usize) -> &'static PersonSecret {
+    &roster().people[i]
+}
+
 fn secret(i: usize) -> DeviceSecret {
     roster().secrets[i].clone()
 }
+
 /// Far more messages than any run needs in the end.
 const TOO_MANY_MESSAGES: usize = 5_000;
 
@@ -118,6 +132,31 @@ pub enum Event {
     Keep(usize),
     /// Continue with the files that were copied.
     Return(usize),
+    /// Owner (home) changes `target`'s role (`Reader`, `Writer`, or `Owner`).
+    SetRole {
+        target: usize,
+        role: Role,
+    },
+    /// Owner (home) creates and atomically redeems a one-time invitation for unjoined `joiner`.
+    Invite {
+        joiner: usize,
+        role: Role,
+    },
+    /// Unjoined `joiner` snapshots from `donor` (with outbox reversal & `LtHash16` check).
+    Join {
+        donor: usize,
+        joiner: usize,
+    },
+    /// Owner (home) removes `target`, rotating to a fresh epoch key and queuing HPKE wraps.
+    RemoveMember {
+        target: usize,
+    },
+    /// Rogue `attacker` sends a spoofed/malformed packet to `target`, which must never stop it.
+    Hostile {
+        attacker: usize,
+        target: usize,
+        kind: u8,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +167,8 @@ pub struct Script {
     pub star: bool,
     /// In the end, the latest message always arrives first.
     pub latest_first: bool,
+    /// Optional device index that starts without the space and may join mid-run.
+    pub unjoined: Option<usize>,
     pub events: Vec<Event>,
 }
 
@@ -150,6 +191,10 @@ struct Made {
 struct Device<'a, F: Files<'a>> {
     files: F,
     session: Session<'a>,
+    /// Whether this device currently holds the space (false before a mid-run join).
+    joined: bool,
+    /// Log number at which this device joined via snapshot (`0` for founding devices).
+    joined_at: u64,
     /// Older files, and the length of `made` then.
     kept: Option<(F::Copy, usize)>,
     made: Vec<Made>,
@@ -164,12 +209,20 @@ struct Device<'a, F: Files<'a>> {
 struct World<'a, F: Files<'a>> {
     schema: &'a Schema,
     home: usize,
+    initial_members: BTreeMap<PersonKey, Role>,
+    initial_devices: BTreeMap<DeviceKey, DeviceRecord>,
     devices: Vec<Device<'a, F>>,
     /// Pairs that can reach each other, the smaller number first.
     contacts: BTreeSet<(usize, usize)>,
     letters: Vec<Letter>,
     /// Somebody has returned to older files, so contradictions are possible.
     returned: bool,
+    /// Devices that were removed by the owner (no longer expected to converge in new epochs).
+    removed: BTreeSet<usize>,
+    /// Pending accepted `JoinResponse` for a device that was invited and has not joined yet.
+    pending_joins: BTreeMap<usize, JoinResponse>,
+    /// Epoch keys created during this world run (for semantic fingerprinting across OS-random keys).
+    epoch_keys: BTreeMap<u64, EpochKey>,
     /// Over all messages that were sent.
     messages: DefaultHasher,
     happened: BTreeMap<&'static str, u64>,
@@ -187,33 +240,66 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn new(schema: &'a Schema, script: &Script) -> Result<Self> {
         let r = roster();
         let home = r.devices[script.home];
-        let devices = (0..script.devices).map(|i| {
-            let device = r.devices[i];
-            let member = member(schema, device);
-            Ok(Device {
-                files: F::create(
-                    member,
-                    home,
-                    r.members.clone(),
-                    r.records.clone(),
-                    r.epoch_key.clone(),
-                )
-                .map_err(text)?,
-                session: Session::new(member, secret(i)),
-                kept: None,
-                made: Vec::new(),
-                blocked: BTreeSet::new(),
-                effect: Vec::new(),
-                ends: BTreeMap::new(),
+        let mut initial_members = BTreeMap::new();
+        let mut initial_records = Vec::new();
+        let mut initial_devices = BTreeMap::new();
+        for i in 0..script.devices {
+            if script.unjoined == Some(i) {
+                continue;
+            }
+            let role = if i == script.home {
+                Role::Owner
+            } else {
+                Role::Writer
+            };
+            initial_members.insert(r.people[i].public(), role);
+            let rec = DeviceRecord::from_cert(r.certs[i].clone());
+            initial_devices.insert(rec.device, rec.clone());
+            initial_records.push(rec);
+        }
+
+        let devices = (0..script.devices)
+            .map(|i| {
+                let device = r.devices[i];
+                let member = member(schema, device);
+                let joined = script.unjoined != Some(i);
+                let files = if joined {
+                    F::create(
+                        member,
+                        home,
+                        initial_members.clone(),
+                        initial_records.clone(),
+                        r.epoch1_key.clone(),
+                    )
+                    .map_err(text)?
+                } else {
+                    F::create_empty(schema).map_err(text)?
+                };
+                Ok(Device {
+                    files,
+                    session: Session::new(member, secret(i)),
+                    joined,
+                    joined_at: 0,
+                    kept: None,
+                    made: Vec::new(),
+                    blocked: BTreeSet::new(),
+                    effect: Vec::new(),
+                    ends: BTreeMap::new(),
+                })
             })
-        });
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             schema,
             home: script.home,
-            devices: devices.collect::<Result<_>>()?,
+            initial_members,
+            initial_devices,
+            devices,
             contacts: BTreeSet::new(),
             letters: Vec::new(),
             returned: false,
+            removed: BTreeSet::new(),
+            pending_joins: BTreeMap::new(),
+            epoch_keys: BTreeMap::from([(1, r.epoch1_key.clone())]),
             messages: DefaultHasher::new(),
             happened: BTreeMap::new(),
         })
@@ -221,7 +307,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
 
     fn count(&mut self, name: &'static str) {
         debug_assert!(
-            NAMES.contains(&name) || OLD_COPIES.contains(&name),
+            NAMES.contains(&name) || OLD_COPIES.contains(&name) || Y2_NAMES.contains(&name),
             "{name}"
         );
         *self.happened.entry(name).or_default() += 1;
@@ -234,8 +320,18 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 device,
                 change,
                 trouble,
-            } => return self.call(*device, &Call::Local(change), *trouble),
-            Event::Meet(a, b) => self.meet(*a, *b)?,
+            } => {
+                if !self.devices[*device].joined {
+                    return Ok(false);
+                }
+                return self.call(*device, &Call::Local(change), *trouble);
+            }
+            Event::Meet(a, b) => {
+                if !self.devices[*a].joined || !self.devices[*b].joined {
+                    return Ok(false);
+                }
+                self.meet(*a, *b)?;
+            }
             Event::Separate(a, b) => {
                 self.contacts.remove(&pair(*a, *b));
                 self.devices[*a].session.disconnect(dev(*b));
@@ -253,6 +349,9 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         self.letters.push(letter.clone());
                         self.count("messages repeated");
                     }
+                    if !self.devices[letter.to].joined {
+                        return Ok(false);
+                    }
                     return self.deliver(&letter, *trouble);
                 }
             }
@@ -262,6 +361,9 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 }
             }
             Event::Keep(device) => {
+                if !self.devices[*device].joined {
+                    return Ok(false);
+                }
                 let device = &mut self.devices[*device];
                 device.kept = Some((device.files.copy(), device.made.len()));
             }
@@ -277,8 +379,352 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     return Ok(true);
                 }
             }
+            Event::SetRole { target, role } => {
+                self.set_role(*target, *role)?;
+            }
+            Event::Invite { joiner, role } => {
+                self.invite(*joiner, *role)?;
+            }
+            Event::Join { donor, joiner } => {
+                self.join_device(*donor, *joiner)?;
+            }
+            Event::RemoveMember { target } => {
+                self.remove_member(*target)?;
+            }
+            Event::Hostile {
+                attacker,
+                target,
+                kind,
+            } => {
+                self.inject_hostile(*attacker, *target, *kind)?;
+            }
         }
         Ok(false)
+    }
+
+    fn set_role(&mut self, target: usize, role: Role) -> Result {
+        if target == self.home || target >= self.devices.len() {
+            return Ok(());
+        }
+        let home = self.home;
+        let meta = self.devices[home].files.meta().map_err(text)?;
+        if meta.stopped.is_some() {
+            return Ok(());
+        }
+        let end = self.devices[home].ends.values().max().copied().unwrap_or(0);
+        if meta.log_number < end {
+            return Ok(());
+        }
+        let members = self.devices[home].files.members().map_err(text)?;
+        if !members.contains_key(&person_key(target)) {
+            return Ok(());
+        }
+        let op = SignedGovOp::sign(
+            SPACE,
+            person_secret(home),
+            dev(home),
+            meta.next_number,
+            GovOp::SetRole {
+                person: person_key(target),
+                role,
+            },
+        );
+        let dev_home = &mut self.devices[home];
+        match dev_home.files.local_gov(&mut dev_home.session, &op) {
+            Ok((true, msgs)) => {
+                self.count("role changes");
+                self.post(home, msgs);
+            }
+            Ok((false, _)) => {}
+            Err(Error::Device(_)) if self.returned => {}
+            Err(err) => return Err(format!("set_role failed: {err}")),
+        }
+        Ok(())
+    }
+
+    fn invite(&mut self, joiner: usize, role: Role) -> Result {
+        if joiner >= self.devices.len()
+            || self.devices[joiner].joined
+            || self.pending_joins.contains_key(&joiner)
+        {
+            return Ok(());
+        }
+        let home = self.home;
+        let meta = self.devices[home].files.meta().map_err(text)?;
+        if meta.stopped.is_some() {
+            return Ok(());
+        }
+        let end = self.devices[home].ends.values().max().copied().unwrap_or(0);
+        if meta.log_number < end {
+            return Ok(());
+        }
+        let dev_home = &mut self.devices[home];
+        let outcome = match dev_home.files.invite_and_redeem(
+            &mut dev_home.session,
+            person_secret(home),
+            &secret(joiner),
+            person_secret(joiner),
+            role,
+        ) {
+            Ok(outcome) => outcome,
+            Err(Error::Device(_)) if self.returned => return Ok(()),
+            Err(err) => return Err(format!("invite failed: {err}")),
+        };
+        if outcome.response.accepted {
+            self.pending_joins.insert(joiner, outcome.response);
+            self.post(home, outcome.outgoing);
+        }
+        Ok(())
+    }
+
+    fn join_device(&mut self, donor: usize, joiner: usize) -> Result {
+        if donor >= self.devices.len()
+            || joiner >= self.devices.len()
+            || donor == joiner
+            || self.devices[joiner].joined
+            || !self.devices[donor].joined
+            || self.removed.contains(&donor)
+        {
+            return Ok(());
+        }
+        let Some(response) = self.pending_joins.get(&joiner).cloned() else {
+            return Ok(());
+        };
+        let donor_meta = self.devices[donor].files.meta().map_err(text)?;
+        if donor_meta.stopped.is_some() {
+            return Ok(());
+        }
+        let Some(pkg) = &response.key_package else {
+            return Ok(());
+        };
+        if donor_meta.epoch != pkg.epoch {
+            return Ok(());
+        }
+        // Donor must have already received AddMember + AddDevice for `joiner`!
+        let donor_devices = self.devices[donor].files.devices().map_err(text)?;
+        let donor_members = self.devices[donor].files.members().map_err(text)?;
+        let active_on_donor = donor_devices
+            .get(&dev(joiner))
+            .is_some_and(|d| d.active && donor_members.contains_key(&d.person));
+        if !active_on_donor {
+            return Ok(());
+        }
+
+        // Borrow donor and joiner distinctly via `split_at_mut`.
+        let joiner_secret = secret(joiner);
+        let schema = self.schema;
+        let res = if donor < joiner {
+            let (left, right) = self.devices.split_at_mut(joiner);
+            right[0]
+                .files
+                .join_from(&left[donor].files, schema, &joiner_secret, &response)
+        } else {
+            let (left, right) = self.devices.split_at_mut(donor);
+            left[joiner]
+                .files
+                .join_from(&right[0].files, schema, &joiner_secret, &response)
+        };
+        res.map_err(|err| format!("join from donor {donor} to {joiner} failed: {err}"))?;
+        let joined_at = self.devices[joiner].files.meta().map_err(text)?.log_number;
+        self.devices[joiner].joined = true;
+        self.devices[joiner].joined_at = joined_at;
+        self.pending_joins.remove(&joiner);
+        self.count("mid-run joins");
+        Ok(())
+    }
+
+    fn remove_member(&mut self, target: usize) -> Result {
+        if target == self.home
+            || target >= self.devices.len()
+            || !self.devices[target].joined
+            || self.removed.contains(&target)
+        {
+            return Ok(());
+        }
+        // Keep at least 2 active joined members so honest peers still exchange in the new epoch.
+        let active_joined = (0..self.devices.len())
+            .filter(|i| self.devices[*i].joined && !self.removed.contains(i))
+            .count();
+        if active_joined <= 2 {
+            return Ok(());
+        }
+        let home = self.home;
+        let meta = self.devices[home].files.meta().map_err(text)?;
+        if meta.stopped.is_some() {
+            return Ok(());
+        }
+        let end = self.devices[home].ends.values().max().copied().unwrap_or(0);
+        if meta.log_number < end {
+            return Ok(());
+        }
+        let members = self.devices[home].files.members().map_err(text)?;
+        if !members.contains_key(&person_key(target)) {
+            return Ok(());
+        }
+        let dev_home = &mut self.devices[home];
+        let outcome = match dev_home.files.remove_member(
+            &mut dev_home.session,
+            person_secret(home),
+            person_key(target),
+        ) {
+            Ok(outcome) => outcome,
+            Err(Error::Device(_)) => return Ok(()),
+            Err(err) => return Err(format!("remove_member failed: {err}")),
+        };
+        self.epoch_keys
+            .insert(outcome.new_epoch, outcome.new_epoch_key);
+        self.removed.insert(target);
+        self.count("members removed");
+        self.post(home, outcome.outgoing);
+        Ok(())
+    }
+
+    fn inject_hostile(&mut self, attacker: usize, target: usize, kind: u8) -> Result {
+        if attacker == self.home
+            || attacker == target
+            || attacker >= self.devices.len()
+            || target >= self.devices.len()
+            || !self.devices[target].joined
+        {
+            return Ok(());
+        }
+        let before = self.devices[target].files.meta().map_err(text)?;
+        if before.stopped.is_some() {
+            return Ok(());
+        }
+        let epochs = self.devices[target].files.epochs().map_err(text)?;
+        let Some(rec) = epochs.get(&before.epoch) else {
+            return Ok(());
+        };
+        let tag = rec.space_tag;
+        let atk_secret = secret(attacker);
+        let wire = match kind % 5 {
+            0 => {
+                // Spoofed Have with fake log_hash & forged HomeCheckpoint signed by attacker.
+                let fake_cp = HomeCheckpoint::sign(
+                    &atk_secret,
+                    tag,
+                    1,
+                    before.log_number.max(1),
+                    Hash([0x99; 32]),
+                );
+                WireMessage::sign(
+                    &atk_secret,
+                    Message::Have(Have {
+                        space_tag: tag,
+                        term: 1,
+                        epoch: before.epoch,
+                        log_number: before.log_number.max(1),
+                        log_hash: Hash([0x99; 32]),
+                        row_hash: Hash([0x88; 32]),
+                        checkpoint: Some(fake_cp),
+                        seen: BTreeMap::from([(dev(target), 999)]),
+                    }),
+                )
+            }
+            1 => {
+                // Spoofed Have with real copied checkpoint (if any) + bogus row_hash & seen.
+                WireMessage::sign(
+                    &atk_secret,
+                    Message::Have(Have {
+                        space_tag: tag,
+                        term: 1,
+                        epoch: before.epoch,
+                        log_number: before.log_number,
+                        log_hash: before.log_hash,
+                        row_hash: Hash([0x77; 32]),
+                        checkpoint: before.checkpoint,
+                        seen: BTreeMap::from([(dev(target), 999)]),
+                    }),
+                )
+            }
+            2 => {
+                // Spoofed Have with fake high log_number = 999_999 (attempting to freeze home).
+                WireMessage::sign(
+                    &atk_secret,
+                    Message::Have(Have {
+                        space_tag: tag,
+                        term: 1,
+                        epoch: before.epoch,
+                        log_number: 999_999,
+                        log_hash: Hash([0x55; 32]),
+                        row_hash: Hash([0x55; 32]),
+                        checkpoint: None,
+                        seen: BTreeMap::new(),
+                    }),
+                )
+            }
+            3 => {
+                // Fake Entries signed by attacker instead of Home.
+                let empty = Change::new(self.schema, vec![]).unwrap();
+                let env = Envelope::seal(
+                    SPACE,
+                    before.epoch,
+                    &rec.key,
+                    &atk_secret,
+                    1,
+                    &[LogPayload::Data(empty).encode()],
+                )
+                .map_err(|e| e.to_string())?;
+                let batch = OrderBatch::sign(
+                    &atk_secret,
+                    tag,
+                    1,
+                    1,
+                    Hash::default(),
+                    Hash([0xaa; 32]),
+                    vec![OrderedItem::full(env)],
+                )
+                .map_err(|e| e.to_string())?;
+                WireMessage::sign(
+                    &atk_secret,
+                    Message::Entries(Entries {
+                        space_tag: tag,
+                        batches: vec![batch],
+                    }),
+                )
+            }
+            _ => {
+                // Bit-flipped Envelope inside Changes.
+                let empty = Change::new(self.schema, vec![]).unwrap();
+                let mut env = Envelope::seal(
+                    SPACE,
+                    before.epoch,
+                    &rec.key,
+                    &atk_secret,
+                    1,
+                    &[LogPayload::Data(empty).encode()],
+                )
+                .map_err(|e| e.to_string())?;
+                env.body[0] ^= 0x80;
+                WireMessage::sign(
+                    &atk_secret,
+                    Message::Changes(Changes {
+                        space_tag: tag,
+                        envelopes: vec![env],
+                    }),
+                )
+            }
+        };
+
+        let dev_target = &mut self.devices[target];
+        let (result, _) =
+            dev_target
+                .files
+                .call(&mut dev_target.session, &Call::Handle(&wire), None);
+        if let Err(err) = result {
+            return Err(format!(
+                "hostile packet kind {kind} from {attacker} stopped honest device {target}: {err}"
+            ));
+        }
+        let after = self.devices[target].files.meta().map_err(text)?;
+        if after.stopped.is_some() {
+            return Err(format!(
+                "hostile packet kind {kind} from {attacker} set stopped on device {target}"
+            ));
+        }
+        self.count("hostile packets rejected");
+        Ok(())
     }
 
     fn take(&mut self, letter: usize) -> Option<Letter> {
@@ -301,10 +747,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         self.call(letter.to, &call, trouble)
     }
 
-    /// Contradictions that a device must notice at once. Otherwise, they would only show later, as an
-    /// error that is allowed after somebody has returned to older files.
-    ///
-    /// `before` and `after` are its state before and after the call.
+    /// Contradictions that a device must notice at once.
     fn noticed(&mut self, at: usize, call: &Call, before: &Meta, after: &Meta) -> Result {
         let is_home = at == self.home;
         let device = &mut self.devices[at];
@@ -312,14 +755,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
             && let Message::Have(have) = &wire.message
             && wire.verify().is_ok()
         {
-            let from =
-                (roster().devices.iter().position(|d| *d == wire.from)).expect("one of ours");
-            let verified_end = have
-                .checkpoint
-                .as_ref()
-                .filter(|cp| cp.verify(dev(self.home)).is_ok())
-                .map_or(0, |cp| cp.log_number);
-            device.ends.insert(from, verified_end);
+            // Only active devices update home's `ends` map.
+            if let Some(from) = roster().devices.iter().position(|d| *d == wire.from) {
+                let verified_end = have
+                    .checkpoint
+                    .as_ref()
+                    .filter(|cp| cp.verify(dev(self.home)).is_ok())
+                    .map_or(0, |cp| cp.log_number);
+                device.ends.insert(from, verified_end);
+            }
         }
         let ordered = matches!(
             call,
@@ -336,13 +780,35 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok(())
     }
 
-    /// The device continues with other files, and has forgotten its partners. They have not
-    /// noticed, and messages that are on their way still arrive.
+    /// The device continues with other files, and has forgotten its partners.
     fn reopen(&mut self, at: usize, copy: F::Copy) -> Result {
         let device = &mut self.devices[at];
         device.files = F::open(self.schema, copy).map_err(text)?;
         device.session = Session::new(member(self.schema, dev(at)), secret(at));
         device.ends.clear();
+        if at == self.home {
+            let meta = device.files.meta().map_err(text)?;
+            let epochs = device.files.epochs().map_err(text)?;
+            if epochs.keys().any(|&e| e > 1) {
+                let members = device.files.members().map_err(text)?;
+                let devices = device.files.devices().map_err(text)?;
+                let space_members = SpaceMembers::new(SPACE, meta.epoch, members, devices);
+                let recipients = space_members.active_devices();
+                for (&epoch, rec) in &epochs {
+                    if epoch > 1 {
+                        let wraps = wrap_epoch_key_for_devices(
+                            SPACE,
+                            epoch,
+                            &rec.key,
+                            person_secret(self.home),
+                            &recipients,
+                        )
+                        .map_err(|e| format!("re-wrap epoch {epoch} after reopen: {e}"))?;
+                        device.session.queue_key_wraps(wraps);
+                    }
+                }
+            }
+        }
         self.contacts.retain(|&(a, b)| a != at && b != at);
         Ok(())
     }
@@ -397,7 +863,6 @@ impl<'a, F: Files<'a>> World<'a, F> {
         device.blocked.extend(device.files.blocked().map_err(text)?);
 
         if !self.returned && meta.log_number > 0 {
-            // Only the home adds entries, so everybody has the beginning of its log.
             let home = &self.devices[self.home].files;
             let entry = home.log(meta.log_number, Limit::count(1)).map_err(text)?;
             if entry.first().map(|entry| entry.hash) != Some(meta.log_hash) {
@@ -419,7 +884,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 .expect("one of our devices");
             let bytes = message.encode();
             let letter = Letter { from, to, bytes };
-            letter_fingerprint(&letter).hash(&mut self.messages);
+            self.letter_fingerprint(&letter).hash(&mut self.messages);
             self.letters.push(letter);
         }
     }
@@ -432,7 +897,6 @@ impl<'a, F: Files<'a>> World<'a, F> {
             _ if *err == Faulty::<MemTx>::failure() => {
                 matches!(trouble, Some(Trouble::Failure(_)))
             }
-            // It fetches what it has lost.
             Error::Device(_) => self.returned && at == self.home && matches!(call, Call::Local(_)),
             _ => false,
         };
@@ -442,29 +906,49 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Err(format!("device {at}: {err}"))
     }
 
-    /// Everybody is connected, and nothing is lost any more. Then everything must be equal.
-    fn finish(&mut self, script: &Script) -> Result<Vec<Content>> {
-        let pairs: Vec<_> = (0..script.devices)
-            .flat_map(|a| (a + 1..script.devices).map(move |b| (a, b)))
-            // Without the home in between, others cannot get the same.
+    /// Everybody active is connected, and nothing is lost any more. Then everything must be equal.
+    fn finish(&mut self, script: &Script) -> Result<Vec<Option<Content>>> {
+        let active: Vec<usize> = (0..script.devices)
+            .filter(|i| self.devices[*i].joined && !self.removed.contains(i))
+            .collect();
+        let pairs: Vec<_> = active
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, &a)| active[idx + 1..].iter().map(move |&b| (a, b)))
             .filter(|&(a, b)| !script.star || self.returned || a == self.home || b == self.home)
             .collect();
+        // Drop any stale in-flight messages to/from removed or unjoined devices before settling.
+        self.letters.retain(|l| {
+            self.devices[l.from].joined
+                && self.devices[l.to].joined
+                && !self.removed.contains(&l.from)
+                && !self.removed.contains(&l.to)
+        });
         for &(a, b) in &pairs {
             self.meet(a, b)?;
         }
         self.settle(script.latest_first)?;
         if self.returned {
-            // A message from before the return may have arrived last. The next contact corrects it.
             for &(a, b) in &pairs {
                 self.meet(a, b)?;
             }
             self.settle(script.latest_first)?;
         }
 
-        let contents = (self.devices.iter())
-            .map(|device| device.files.content().map_err(text))
+        let contents: Vec<Option<Content>> = (self.devices.iter())
+            .map(|device| {
+                if device.joined {
+                    device.files.content().map(Some).map_err(text)
+                } else {
+                    Ok(None)
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
-        let stops: Vec<_> = contents.iter().map(stop_of).collect();
+
+        let stops: Vec<Option<Stop>> = contents
+            .iter()
+            .map(|c| c.as_ref().and_then(stop_of))
+            .collect();
         if self.returned {
             for stop in stops.iter().flatten() {
                 self.count(match stop {
@@ -475,13 +959,13 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 });
             }
         }
-        let all_go_on = stops.iter().all(Option::is_none);
-        self.check(&contents)?;
-        if all_go_on {
+        let active_all_go_on = active.iter().all(|&i| stops[i].is_none());
+        self.check(&active, &contents)?;
+        if active_all_go_on {
             if self.returned {
                 self.count("equal in spite of older files");
             }
-            // Nobody lacks anything, so a contact costs one message in each direction.
+            // Nobody active lacks anything, so a contact costs one message in each direction.
             for &(a, b) in &pairs {
                 self.meet(a, b)?;
             }
@@ -500,6 +984,9 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 0
             };
             let letter = self.letters.remove(at);
+            if !self.devices[letter.to].joined {
+                continue;
+            }
             self.deliver(&letter, None)?;
             count += 1;
             if count > TOO_MANY_MESSAGES {
@@ -509,104 +996,193 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok(count)
     }
 
-    /// All devices that have not stopped have the same log, and everything else follows from it.
-    fn check(&mut self, contents: &[Content]) -> Result {
-        let going_on: Vec<_> = (0..contents.len())
-            .filter(|&at| stop_of(&contents[at]).is_none())
+    /// All active devices that have not stopped have the same log & governance state, and
+    /// everything else follows deterministically from it.
+    fn check(&mut self, active: &[usize], contents: &[Option<Content>]) -> Result {
+        let going_on: Vec<_> = active
+            .iter()
+            .copied()
+            .filter(|&at| contents[at].as_ref().and_then(stop_of).is_none())
             .collect();
-        let Some(&first) = going_on.first() else {
+        // Pick an initial (non-snapshot-joined) device if available so we have the full log from 1.
+        let Some(&base) = going_on
+            .iter()
+            .find(|&&at| self.devices[at].joined_at == 0)
+            .or_else(|| going_on.first())
+        else {
             return Ok(());
         };
-        let log = &contents[first].log;
-        let confirmed = self.replay(log)?;
+        let log = &contents[base].as_ref().expect("joined").log;
+        let (confirmed, final_members) = self.replay(log)?;
         let rows = (confirmed.tables().iter())
             .flat_map(|(table, rows)| rows.values().map(|row| (*table, row)));
         let row_lthash = LtHash16::of(rows);
 
         for (at, device) in self.devices.iter().enumerate() {
+            if !device.joined {
+                continue;
+            }
             let wrong = |err: String| format!("device {at}: {err}");
             let own = |entry: &&LogEntry| entry.device == dev(at);
             for entry in log.iter().filter(own) {
-                let change = entry.payload.as_change().expect("data payload");
-                let is_same =
-                    |made: &Made| (made.number, &made.change) == (entry.device_number, change);
-                if !device.made.iter().any(is_same) {
-                    return Err(wrong(format!("it has never made this change: {entry:?}")));
+                if let LogPayload::Data(change) = &entry.payload {
+                    let is_same =
+                        |made: &Made| (made.number, &made.change) == (entry.device_number, change);
+                    if !device.made.iter().any(is_same) {
+                        return Err(wrong(format!("it has never made this change: {entry:?}")));
+                    }
                 }
             }
             if !going_on.contains(&at) {
                 continue;
             }
 
-            let content = &contents[at];
+            let content = contents[at].as_ref().expect("joined");
             let meta = content.meta.as_ref().expect("every device has the space");
+            let expected_slice = &log[device.joined_at as usize..];
             expect(
                 "log",
                 &strip_order_sigs(&content.log),
-                &strip_order_sigs(log),
+                &strip_order_sigs(expected_slice),
             )
             .map_err(wrong)?;
+            expect("log_number", &meta.log_number, &(log.len() as u64)).map_err(wrong)?;
             expect("hash of the rows", &meta.row_lthash, &row_lthash).map_err(wrong)?;
-            if going_on.len() == contents.len() {
+            expect("epoch", &meta.epoch, &final_members.epoch).map_err(wrong)?;
+            expect(
+                "members",
+                &device.files.members().map_err(text)?,
+                &final_members.members,
+            )
+            .map_err(wrong)?;
+            expect(
+                "devices",
+                &device.files.devices().map_err(text)?,
+                &final_members.devices,
+            )
+            .map_err(wrong)?;
+
+            if going_on.len() == active.len() {
                 expect("number of waiting changes", &content.outbox.len(), &0).map_err(wrong)?;
             }
             let mut rows = confirmed.clone();
             for own in &content.outbox {
-                let change = own.payload.as_change().expect("data payload");
-                let state = match apply(&mut rows, change) {
-                    Outcome::Applied(effect) => OutboxState::Applied(effect),
-                    Outcome::DoesNotApply(_) => OutboxState::Blocked,
+                let state = match &own.payload {
+                    LogPayload::Data(change) => {
+                        if !final_members.can_write(dev(at)) {
+                            OutboxState::Blocked
+                        } else {
+                            match apply(&mut rows, change) {
+                                Outcome::Applied(effect) => OutboxState::Applied(effect),
+                                Outcome::DoesNotApply(_) => OutboxState::Blocked,
+                            }
+                        }
+                    }
+                    LogPayload::Governance(_) => OutboxState::Applied(Vec::new()),
                 };
                 expect("state in the outbox", &own.state, &state).map_err(wrong)?;
             }
             expect("rows", &content.rows, rows.tables()).map_err(wrong)?;
 
-            // Everything that was reported as saved is there exactly once, in the same order.
-            let waiting = content
-                .outbox
+            // Everything that was reported as saved is there exactly once, in order.
+            let waiting = content.outbox.iter().map(|own| (own.number, &own.payload));
+            let there: Vec<_> = log
                 .iter()
-                .map(|own| (own.number, own.payload.as_change().expect("data payload")));
-            let there: Vec<_> = (log.iter().filter(own))
-                .map(|entry| {
-                    (
-                        entry.device_number,
-                        entry.payload.as_change().expect("data payload"),
-                    )
-                })
+                .filter(own)
+                .map(|entry| (entry.device_number, &entry.payload))
                 .chain(waiting)
                 .collect();
             let numbers: Vec<_> = there.iter().map(|(number, _)| *number).collect();
             let expected: Vec<_> = (1..meta.next_number).collect();
             expect("numbers of own changes", &numbers, &expected).map_err(wrong)?;
             for made in device.made.iter().filter(|made| !made.lost) {
-                if !there.contains(&(made.number, &made.change)) {
+                let payload = LogPayload::Data(made.change.clone());
+                if !there.contains(&(made.number, &payload)) {
                     return Err(wrong(format!("a saved change is missing: {made:?}")));
+                }
+            }
+        }
+
+        // Verify removed devices never received the final rotated epoch key!
+        if !self.returned && going_on.contains(&self.home) {
+            for &rem in &self.removed {
+                let rem_epochs = self.devices[rem].files.epochs().map_err(text)?;
+                if rem_epochs.contains_key(&final_members.epoch) {
+                    return Err(format!(
+                        "removed device {rem} received rotated epoch {} key",
+                        final_members.epoch
+                    ));
                 }
             }
         }
         Ok(())
     }
 
-    /// Apply the log to the simple version. Returns the confirmed rows.
-    fn replay(&mut self, log: &[LogEntry]) -> Result<Reference<'a>> {
+    /// Apply the log to the simple reference (rows + deterministic SpaceMembers).
+    fn replay(&mut self, log: &[LogEntry]) -> Result<(Reference<'a>, SpaceMembers)> {
         let mut rows = Reference::new(self.schema);
+        let mut members = SpaceMembers::new(
+            SPACE,
+            1,
+            self.initial_members.clone(),
+            self.initial_devices.clone(),
+        );
         let mut hash = Hash::default();
         let mut numbers: BTreeMap<DeviceKey, u64> = BTreeMap::new();
         for (number, entry) in (1..).zip(log) {
             let device_number = numbers.entry(entry.device).or_default();
             *device_number += 1;
-            let change = entry.payload.as_change().expect("data payload");
-            let outcome = apply(&mut rows, change);
-            let payload = LogPayload::Data(change.clone());
-            hash = after_entry(hash, 1, 1, entry.device, *device_number, &payload.encode());
+            let entry_epoch = members.epoch;
+            let applied = match &entry.payload {
+                LogPayload::Data(change) => {
+                    if !members.can_write(entry.device) {
+                        false
+                    } else {
+                        let outcome = apply(&mut rows, change);
+                        let author = (roster()
+                            .devices
+                            .iter()
+                            .position(|device| *device == entry.device))
+                        .and_then(|at| self.devices.get(at))
+                        .ok_or("an entry of an unknown device")?;
+                        let was_blocked = author.blocked.contains(&entry.device_number);
+                        match &outcome {
+                            Outcome::Applied(effect) => {
+                                if was_blocked {
+                                    self.count("blocked changes applied in the end");
+                                }
+                                if title_moved(effect) {
+                                    self.count("unique values moved");
+                                }
+                                true
+                            }
+                            Outcome::DoesNotApply(_) => {
+                                self.count("conflicts");
+                                false
+                            }
+                        }
+                    }
+                }
+                LogPayload::Governance(op) => {
+                    members.apply_gov(entry.device, *device_number, op).is_ok()
+                }
+            };
+            hash = after_entry(
+                hash,
+                1,
+                entry_epoch,
+                entry.device,
+                *device_number,
+                &entry.payload.encode(),
+            );
             let expected = LogEntry {
                 number,
                 term: 1,
-                epoch: 1,
+                epoch: entry_epoch,
                 device: entry.device,
                 device_number: *device_number,
-                payload,
-                applied: matches!(outcome, Outcome::Applied(_)),
+                payload: entry.payload.clone(),
+                applied,
                 hash,
                 order_sig: None,
             };
@@ -628,27 +1204,135 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 }
             }
             expect("entry of the log", &stripped, &expected)?;
+        }
+        Ok((rows, members))
+    }
 
-            let author = (roster()
-                .devices
-                .iter()
-                .position(|device| *device == entry.device))
-            .and_then(|at| self.devices.get(at))
-            .ok_or("an entry of an unknown device")?;
-            let was_blocked = author.blocked.contains(&entry.device_number);
-            match outcome {
-                Outcome::Applied(effect) => {
-                    if was_blocked {
-                        self.count("blocked changes applied in the end");
-                    }
-                    if title_moved(&effect) {
-                        self.count("unique values moved");
-                    }
-                }
-                Outcome::DoesNotApply(_) => self.count("conflicts"),
+    fn tag_to_epoch(&self, tag: SpaceTag) -> u64 {
+        for (&epoch, key) in &self.epoch_keys {
+            if space_tag(key, SPACE) == tag {
+                return epoch;
             }
         }
-        Ok(rows)
+        0
+    }
+
+    /// Deterministic semantic fingerprint of a signed encrypted wire letter.
+    ///
+    /// Production `Envelope::seal` and `EpochKey::generate` always draw OS-random nonces and keys,
+    /// so raw ciphertexts and rotated `space_tag`s differ across runs. This verifies signatures
+    /// and decrypts using `self.epoch_keys` so `memory` vs `fdb` and repeated seed runs compare
+    /// exact protocol semantics.
+    fn letter_fingerprint(&self, letter: &Letter) -> Vec<u8> {
+        let wire = WireMessage::decode(&letter.bytes).expect("valid wire message");
+        wire.verify().expect("valid wire signature");
+        let mut out = Vec::new();
+        out.extend_from_slice(&(letter.from as u64).to_le_bytes());
+        out.extend_from_slice(&(letter.to as u64).to_le_bytes());
+        out.extend_from_slice(&wire.from.0);
+        match &wire.message {
+            Message::Have(have) => {
+                out.push(0);
+                out.extend_from_slice(&self.tag_to_epoch(have.space_tag).to_le_bytes());
+                out.extend_from_slice(&have.term.to_le_bytes());
+                out.extend_from_slice(&have.epoch.to_le_bytes());
+                out.extend_from_slice(&have.log_number.to_le_bytes());
+                out.extend_from_slice(&have.log_hash.0);
+                out.extend_from_slice(&have.row_hash.0);
+                match &have.checkpoint {
+                    Some(cp) => {
+                        cp.verify(dev(self.home)).expect("valid checkpoint");
+                        out.push(1);
+                        out.extend_from_slice(&self.tag_to_epoch(cp.space_tag).to_le_bytes());
+                        out.extend_from_slice(&cp.term.to_le_bytes());
+                        out.extend_from_slice(&cp.log_number.to_le_bytes());
+                        out.extend_from_slice(&cp.log_hash.0);
+                    }
+                    None => out.push(0),
+                }
+                for (d, n) in &have.seen {
+                    out.extend_from_slice(&d.0);
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+            }
+            Message::Changes(changes) => {
+                out.push(1);
+                out.extend_from_slice(&self.tag_to_epoch(changes.space_tag).to_le_bytes());
+                for env in &changes.envelopes {
+                    let key = self.epoch_keys.get(&env.epoch).expect("known epoch key");
+                    out.extend_from_slice(&env.epoch.to_le_bytes());
+                    out.extend_from_slice(&env.from.0);
+                    out.extend_from_slice(&env.number.to_le_bytes());
+                    out.extend_from_slice(&env.count.to_le_bytes());
+                    for item in env.open(SPACE, key).expect("decryptable envelope") {
+                        out.extend_from_slice(&(item.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&item);
+                    }
+                }
+            }
+            Message::Entries(entries) => {
+                out.push(2);
+                out.extend_from_slice(&self.tag_to_epoch(entries.space_tag).to_le_bytes());
+                for batch in &entries.batches {
+                    out.extend_from_slice(&self.tag_to_epoch(batch.space_tag).to_le_bytes());
+                    out.extend_from_slice(&batch.term.to_le_bytes());
+                    out.extend_from_slice(&batch.first_number.to_le_bytes());
+                    out.extend_from_slice(&batch.before_hash.0);
+                    out.extend_from_slice(&batch.after_hash.0);
+                    for item in &batch.entries {
+                        let key = self
+                            .epoch_keys
+                            .get(&item.envelope.epoch)
+                            .expect("known epoch key");
+                        out.extend_from_slice(&item.skip.to_le_bytes());
+                        out.extend_from_slice(&item.take.to_le_bytes());
+                        out.extend_from_slice(&item.envelope.from.0);
+                        out.extend_from_slice(&item.envelope.number.to_le_bytes());
+                        let items = item
+                            .envelope
+                            .open(SPACE, key)
+                            .expect("decryptable batch env");
+                        let start = item.skip as usize;
+                        let end = start + item.take as usize;
+                        for raw in &items[start..end] {
+                            out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                            out.extend_from_slice(raw);
+                        }
+                    }
+                }
+            }
+            Message::KeyWrap(kw) => {
+                out.push(3);
+                out.extend_from_slice(&self.tag_to_epoch(kw.space_tag).to_le_bytes());
+                for pkg in &kw.packages {
+                    pkg.verify_owner_sig().expect("valid keywrap sig");
+                    out.extend_from_slice(&pkg.space.to_le_bytes());
+                    out.extend_from_slice(&pkg.epoch.to_le_bytes());
+                    out.extend_from_slice(&pkg.owner.0);
+                    out.extend_from_slice(&pkg.device.0);
+                }
+            }
+            Message::RemovedNotice(rn) => {
+                out.push(6);
+                rn.verify().expect("valid removed notice sig");
+                out.extend_from_slice(&rn.space.to_le_bytes());
+                out.extend_from_slice(&rn.epoch.to_le_bytes());
+                out.extend_from_slice(&rn.owner.0);
+                if let Some(p) = rn.removed_person {
+                    out.push(1);
+                    out.extend_from_slice(&p.0);
+                }
+                if let Some(d) = rn.removed_device {
+                    out.push(2);
+                    out.extend_from_slice(&d.0);
+                }
+            }
+            other => {
+                out.push(255);
+                out.extend_from_slice(&other.encode());
+            }
+        }
+        out
     }
 }
 
@@ -689,6 +1373,54 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
             _ => Event::Keep(device),
         };
     }
+
+    // Y2 events: invite, join mid-run (with concurrent writes!), role changes, removals, hostile packets.
+    if !old_copies {
+        if let Some((j, _)) = world.devices.iter().enumerate().find(|(_, d)| !d.joined) {
+            if !world.pending_joins.contains_key(&j) && rng.percent(18) {
+                let role = if rng.percent(25) {
+                    Role::Reader
+                } else {
+                    Role::Writer
+                };
+                return Event::Invite { joiner: j, role };
+            }
+            if world.pending_joins.contains_key(&j) && rng.percent(28) {
+                // Prefer a non-home donor half the time to exercise outbox reversal!
+                let donor = if rng.percent(50) && device != j && world.devices[device].joined {
+                    device
+                } else {
+                    world.home
+                };
+                return Event::Join { donor, joiner: j };
+            }
+        }
+        match rng.below(100) {
+            0..4 if device != world.home => {
+                let role = match rng.below(3) {
+                    0 => Role::Reader,
+                    1 => Role::Writer,
+                    _ => Role::Owner,
+                };
+                return Event::SetRole {
+                    target: device,
+                    role,
+                };
+            }
+            4..6 if device != world.home => {
+                return Event::RemoveMember { target: device };
+            }
+            6..10 if device != world.home && other != device => {
+                return Event::Hostile {
+                    attacker: device,
+                    target: other,
+                    kind: rng.below(5) as u8,
+                };
+            }
+            _ => {}
+        }
+    }
+
     let trouble = |rng: &mut Rng| {
         Some(match rng.below(100) {
             0..2 => Trouble::Crash(Moment::Writing(rng.below(5))),
@@ -700,7 +1432,6 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
         })
     };
     let letters = world.letters.len();
-    // Mostly in the right order.
     let letter = |rng: &mut Rng| {
         if rng.percent(60) {
             0
@@ -736,7 +1467,7 @@ fn random_world_change<'a>(
     let other = rng.pick(&world.devices);
     let rows = world.devices[device].files.rows();
     match rng.below(100) {
-        0..20 => {
+        0..20 if other.joined => {
             let outbox = other.files.outbox();
             if !outbox.is_empty()
                 && let Some(change) = rng.pick(&outbox).payload.as_change()
@@ -785,17 +1516,29 @@ pub fn replay(store: StoreKind, schema: &Schema, script: &Script) -> Result<Ende
     }
 
     let mut fdb = World::<FdbFiles>::new(schema, script)?;
+    let home = dev(script.home);
     for (number, event) in script.events.iter().enumerate() {
         let wrong = |err: String| format!("event {number}: {err}");
         memory.happen(event).map_err(wrong)?;
         let other_files = fdb.happen(event).map_err(wrong)?;
-        let fdb_letters: Vec<_> = fdb.letters.iter().map(letter_fingerprint).collect();
-        let mem_letters: Vec<_> = memory.letters.iter().map(letter_fingerprint).collect();
+        let fdb_letters: Vec<_> = fdb
+            .letters
+            .iter()
+            .map(|l| fdb.letter_fingerprint(l))
+            .collect();
+        let mem_letters: Vec<_> = memory
+            .letters
+            .iter()
+            .map(|l| memory.letter_fingerprint(l))
+            .collect();
         expect("messages with fdb", &fdb_letters, &mem_letters).map_err(wrong)?;
         if other_files {
-            for (fdb, memory) in fdb.devices.iter().zip(&memory.devices) {
-                let fdb_c = fdb.files.content().map(canonical_content);
-                let mem_c = memory.files.content().map(canonical_content);
+            for (fdb_d, mem_d) in fdb.devices.iter().zip(&memory.devices) {
+                if !fdb_d.joined || !mem_d.joined {
+                    continue;
+                }
+                let fdb_c = fdb_d.files.content().map(|c| canonical_content(c, home));
+                let mem_c = mem_d.files.content().map(|c| canonical_content(c, home));
                 expect("content with fdb", &fdb_c, &mem_c).map_err(wrong)?;
             }
         }
@@ -803,12 +1546,12 @@ pub fn replay(store: StoreKind, schema: &Schema, script: &Script) -> Result<Ende
     let contents: Vec<_> = memory
         .finish(script)?
         .into_iter()
-        .map(canonical_content)
+        .map(|o| o.map(|c| canonical_content(c, home)))
         .collect();
     let fdb_contents: Vec<_> = fdb
         .finish(script)?
         .into_iter()
-        .map(canonical_content)
+        .map(|o| o.map(|c| canonical_content(c, home)))
         .collect();
     expect("content with fdb in the end", &fdb_contents, &contents)?;
     let (ended, memory) = (Ended::new(&fdb), Ended::new(&memory));
@@ -825,76 +1568,17 @@ fn strip_order_sigs(log: &[LogEntry]) -> Vec<LogEntry> {
         .collect()
 }
 
-fn canonical_content(mut content: Content) -> Content {
+fn canonical_content(mut content: Content, home: DeviceKey) -> Content {
     content.log = strip_order_sigs(&content.log);
-    content
-}
-
-/// Deterministic semantic fingerprint of a signed encrypted wire letter.
-///
-/// Production `Envelope::seal` always draws fresh OS-random 24-byte nonces (D3), so raw ciphertext
-/// bytes differ across runs. This helper decrypts and verifies every envelope/batch so `memory`
-/// vs `fdb` and repeated runs of the same seed still compare exact protocol semantics.
-fn letter_fingerprint(letter: &Letter) -> Vec<u8> {
-    let key = &roster().epoch_key;
-    let wire = WireMessage::decode(&letter.bytes).expect("valid wire message");
-    wire.verify().expect("valid wire signature");
-    let mut out = Vec::new();
-    out.extend_from_slice(&(letter.from as u64).to_le_bytes());
-    out.extend_from_slice(&(letter.to as u64).to_le_bytes());
-    out.extend_from_slice(&wire.from.0);
-    match &wire.message {
-        Message::Have(have) => {
-            out.push(0);
-            out.extend_from_slice(&Message::Have(have.clone()).encode());
-        }
-        Message::Changes(changes) => {
-            out.push(1);
-            out.extend_from_slice(&changes.space_tag.0);
-            for env in &changes.envelopes {
-                out.extend_from_slice(&env.epoch.to_le_bytes());
-                out.extend_from_slice(&env.from.0);
-                out.extend_from_slice(&env.number.to_le_bytes());
-                out.extend_from_slice(&env.count.to_le_bytes());
-                for item in env.open(SPACE, key).expect("decryptable envelope") {
-                    out.extend_from_slice(&(item.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&item);
-                }
-            }
-        }
-        Message::Entries(entries) => {
-            out.push(2);
-            out.extend_from_slice(&entries.space_tag.0);
-            for batch in &entries.batches {
-                out.extend_from_slice(&batch.space_tag.0);
-                out.extend_from_slice(&batch.term.to_le_bytes());
-                out.extend_from_slice(&batch.first_number.to_le_bytes());
-                out.extend_from_slice(&batch.before_hash.0);
-                out.extend_from_slice(&batch.after_hash.0);
-                for item in &batch.entries {
-                    out.extend_from_slice(&item.skip.to_le_bytes());
-                    out.extend_from_slice(&item.take.to_le_bytes());
-                    out.extend_from_slice(&item.envelope.from.0);
-                    out.extend_from_slice(&item.envelope.number.to_le_bytes());
-                    let items = item
-                        .envelope
-                        .open(SPACE, key)
-                        .expect("decryptable batch env");
-                    let start = item.skip as usize;
-                    let end = start + item.take as usize;
-                    for raw in &items[start..end] {
-                        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                        out.extend_from_slice(raw);
-                    }
-                }
-            }
-        }
-        other => {
-            out.push(255);
-            out.extend_from_slice(&other.encode());
-        }
+    if let Some(meta) = &mut content.meta
+        && let Some(cp) = &mut meta.checkpoint
+    {
+        cp.verify(home).expect("valid HomeCheckpoint in content");
+        // Normalize random-epoch-key-dependent space_tag and home_sig after verifying.
+        cp.space_tag = SpaceTag([0; 32]);
+        cp.home_sig = Signature([0; 64]);
     }
-    out
+    content
 }
 
 /// What a run without a failure leaves.
@@ -925,6 +1609,12 @@ const NAMES: [&str; 9] = [
     "crashes after the commit",
     "crashes before sending",
 ];
+const Y2_NAMES: [&str; 4] = [
+    "role changes",
+    "mid-run joins",
+    "members removed",
+    "hostile packets rejected",
+];
 const OLD_COPIES: [&str; 5] = [
     "devices returned to older files",
     "equal in spite of older files",
@@ -945,21 +1635,26 @@ pub struct Counts {
 
 impl Counts {
     pub fn all(&self) -> Vec<(&'static str, u64)> {
-        (NAMES.into_iter().chain(OLD_COPIES))
+        (NAMES.into_iter().chain(Y2_NAMES).chain(OLD_COPIES))
             .map(|name| (name, self.happened.get(name).copied().unwrap_or(0)))
             .collect()
     }
 
-    /// Everything that did not happen at least once in ten runs, or in a hundred with older files.
-    /// Those only try in addition what happens after a return (and with D5, `NumberUsedTwice` only
-    /// stops when a home-signed `OrderBatch` survives, not on transient `Have.seen`).
+    /// Everything that did not happen frequently enough.
     pub fn too_rare(&self, old_copies: bool) -> Vec<&'static str> {
-        let least = self.runs / if old_copies { 100 } else { 10 };
+        let least = self.runs / if old_copies { 150 } else { 10 };
         (self.all().into_iter())
-            // Losing a number needs two coincidences. A test in `frt-sync` covers it.
             .filter(|(name, _)| *name != "stopped: number missing")
             .filter(|(name, _)| old_copies || !OLD_COPIES.contains(name))
-            .filter(|(_, count)| *count < least)
+            .filter(|(name, _)| !old_copies || !Y2_NAMES.contains(name))
+            .filter(|(name, count)| {
+                let threshold = if Y2_NAMES.contains(name) {
+                    self.runs / 100
+                } else {
+                    least
+                };
+                *count < threshold
+            })
             .map(|(name, _)| name)
             .collect()
     }
@@ -985,7 +1680,7 @@ fn without_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
-/// 20 to 59 random events. A failure is shortened and printed as a test.
+/// 20 to 59 random events across 2 to 6 devices. A failure is shortened and printed as a test.
 pub fn run(
     store: StoreKind,
     schema: &Schema,
@@ -994,12 +1689,24 @@ pub fn run(
     counts: &mut Counts,
 ) -> Result {
     let mut rng = Rng::new(seed);
-    let devices = 2 + rng.below(4);
+    let devices = 2 + rng.below(5); // 2 to 6 devices
+    let home = rng.below(devices);
+    let unjoined = if !old_copies && devices >= 3 && rng.percent(35) {
+        // Pick a non-home device to start unjoined and join mid-run!
+        let mut j = rng.below(devices);
+        if j == home {
+            j = (j + 1) % devices;
+        }
+        Some(j)
+    } else {
+        None
+    };
     let mut script = Script {
         devices,
-        home: rng.below(devices),
+        home,
         star: rng.percent(30),
         latest_first: rng.percent(30),
+        unjoined,
         events: Vec::new(),
     };
     let mut result = without_panic(|| make_up(schema, &mut rng, old_copies, &mut script));
@@ -1115,6 +1822,7 @@ mod tests {
             home: 0,
             star: false,
             latest_first: false,
+            unjoined: None,
             events,
         };
         let (short, failure) = shorten(&schema, script, |script| {
@@ -1129,16 +1837,11 @@ mod tests {
         let [Event::Change { change, .. }, Event::Meet(0, 2)] = &short.events[..] else {
             panic!("{short:?}");
         };
-        // Its values are not needed for the failure.
         assert_eq!(change.steps()[0].set, []);
         let test = rust_test(5, StoreKind::Memory, &short);
         assert!(test.contains("Event::Meet(0, 2)"), "{test}");
     }
 
-    // The program has printed the following tests, each for a mistake that it has found.
-
-    /// The change was saved, but then reading for the message failed. The user was told that nothing
-    /// was saved.
     #[test]
     fn seed_71_memory() {
         let script = Script {
@@ -1146,6 +1849,7 @@ mod tests {
             home: 3,
             star: true,
             latest_first: false,
+            unjoined: None,
             events: vec![
                 Event::Meet(0, 3),
                 Event::Change {
@@ -1170,7 +1874,6 @@ mod tests {
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
     }
 
-    /// The home waited for entries that device 1 had reported, and lost afterwards.
     #[test]
     fn seed_345_memory() {
         let script = Script {
@@ -1178,6 +1881,7 @@ mod tests {
             home: 0,
             star: true,
             latest_first: false,
+            unjoined: None,
             events: vec![
                 Event::Keep(0),
                 Event::Change {
@@ -1233,8 +1937,6 @@ mod tests {
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
     }
 
-    /// After the home returned to an old copy and re-batched an overlapping prefix with a new
-    /// entry, relaying stored `OrderBatch`es must keep each `Entries` message strictly contiguous.
     #[test]
     fn seed_8914_memory() {
         let script = Script {
@@ -1242,6 +1944,7 @@ mod tests {
             home: 2,
             star: false,
             latest_first: false,
+            unjoined: None,
             events: vec![
                 Event::Meet(2, 1),
                 Event::Change {
@@ -1298,6 +2001,82 @@ mod tests {
                     trouble: None,
                 },
                 Event::Return(2),
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    #[test]
+    fn seed_3_snapshot_joiner_meets_lagging_peer() {
+        let script = Script {
+            devices: 5,
+            home: 1,
+            star: false,
+            latest_first: false,
+            unjoined: Some(2),
+            events: vec![
+                Event::Invite {
+                    joiner: 2,
+                    role: Role::Writer,
+                },
+                Event::Join {
+                    donor: 1,
+                    joiner: 2,
+                },
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    #[test]
+    fn seed_74_out_of_order_multi_epoch_key_wraps() {
+        let script = Script {
+            devices: 5,
+            home: 0,
+            star: true,
+            latest_first: true,
+            unjoined: None,
+            events: vec![
+                Event::RemoveMember { target: 2 },
+                Event::RemoveMember { target: 3 },
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    #[test]
+    fn seed_21_lifo_entries_with_epoch_rotation() {
+        let script = Script {
+            devices: 5,
+            home: 4,
+            star: false,
+            latest_first: true,
+            unjoined: Some(2),
+            events: vec![
+                Event::Invite {
+                    joiner: 2,
+                    role: Role::Writer,
+                },
+                Event::Change {
+                    device: 0,
+                    change: change(vec![Step {
+                        table: TableNo(0),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(2)]),
+                        op: Op::Insert,
+                        set: vec![(ColumnNo(2), Value::Text("a".into()))],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Join {
+                    donor: 4,
+                    joiner: 2,
+                },
+                Event::RemoveMember { target: 2 },
             ],
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();

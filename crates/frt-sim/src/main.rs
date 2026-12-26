@@ -5,6 +5,7 @@ mod bytes;
 mod crash_copy;
 mod device;
 mod files;
+mod hostile;
 mod ipc;
 mod ipc_fixtures;
 mod ipc_runs;
@@ -26,7 +27,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|apps|statements|twins|ipc-decode|ipc-runs] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|ipc-decode|ipc-runs] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -40,6 +41,8 @@ enum Test {
     World,
     /// The same, and devices also return to older files.
     OldCopies,
+    /// Automated hostile-member security suite covering `frt_sync.md` section 12.
+    SyncHostile,
     /// Batches of several apps with different rights. Always with fdb.
     Apps,
     /// SQL statements of an app, compared with fdb. Always with fdb.
@@ -53,12 +56,13 @@ enum Test {
 }
 
 impl Test {
-    const ALL: [Test; 10] = [
+    const ALL: [Test; 11] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
         Test::World,
         Test::OldCopies,
+        Test::SyncHostile,
         Test::Apps,
         Test::Statements,
         Test::Twins,
@@ -74,6 +78,7 @@ impl Test {
             Test::Crashes => "crashes",
             Test::World => "world",
             Test::OldCopies => "old-copies",
+            Test::SyncHostile => "sync-hostile",
             Test::Apps => "apps",
             Test::Statements => "statements",
             Test::Twins => "twins",
@@ -147,6 +152,13 @@ fn run_all(options: &Options) -> Result<(), String> {
 }
 
 fn run_test(test: Test, options: &Options) -> Result<(), String> {
+    if test == Test::SyncHostile {
+        let start = Instant::now();
+        println!("--test sync-hostile");
+        hostile::run_all()?;
+        println!("done in {:.1?}", start.elapsed());
+        return Ok(());
+    }
     let schema = tables::schema();
     let store = options.store;
     let start = Instant::now();
@@ -173,6 +185,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::World | Test::OldCopies => {
                 world::run(store, &schema, seed, old_copies, &mut world)
             }
+            Test::SyncHostile => unreachable!("handled above"),
             Test::Apps => apps::run(&schema, seed, &mut apps),
             Test::Statements => statements::run(&wide, seed, &mut statements),
             Test::Twins => twins::run(&wide, seed, &mut twins),
@@ -186,6 +199,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Changes => (changes.changes, changes.all(), changes.too_rare()),
         Test::Device | Test::Crashes => (device.steps, device.all(), device.too_rare(store)),
         Test::World | Test::OldCopies => (world.events, world.all(), world.too_rare(old_copies)),
+        Test::SyncHostile => unreachable!("handled above"),
         Test::Apps => (apps.steps, apps.all(), apps.too_rare()),
         Test::Statements => (
             statements.statements,

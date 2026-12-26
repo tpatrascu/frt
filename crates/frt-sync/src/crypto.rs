@@ -770,6 +770,32 @@ mod tests {
                 .verify(DOMAIN_DEVICE_CERT, b"hello", &Signature(small_r_sig))
                 .is_err()
         );
+
+        // Small-order R with matching S = (k * a) mod L satisfies the non-strict verification
+        // equation [S]B - [k]A == R (identity), so `Verifier::verify` accepts it while
+        // `verify_strict` MUST reject it because R has small order.
+        let small_r_valid_non_strict = Signature([
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 51, 95, 40, 171, 54, 69, 148, 202, 215, 16, 92, 83, 96, 150, 76, 130, 87, 62,
+            134, 126, 151, 81, 157, 32, 33, 131, 161, 237, 202, 65, 33, 14,
+        ]);
+        let vk = validate_ed25519_public(&person.public().0).unwrap();
+        let dom_input = domain_input(DOMAIN_DEVICE_CERT, b"hello").unwrap();
+        assert!(
+            ed25519_dalek::Verifier::verify(
+                &vk,
+                &dom_input,
+                &ed25519_dalek::Signature::from_bytes(&small_r_valid_non_strict.0)
+            )
+            .is_ok(),
+            "test vector must satisfy non-strict verification so it isolates verify_strict"
+        );
+        assert_eq!(
+            person
+                .public()
+                .verify(DOMAIN_DEVICE_CERT, b"hello", &small_r_valid_non_strict),
+            Err(CryptoError::InvalidSignature)
+        );
     }
 
     /// Official draft-irtf-cfrg-xchacha Appendix A.1 test vector.

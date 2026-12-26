@@ -4,14 +4,20 @@
 //! ever sees what the original did afterwards.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
-use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey};
-use frt_sync::errors::Result;
+use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
+use frt_sync::errors::{Error, Result};
 use frt_sync::exchange::{Outgoing, Session};
-use frt_sync::governance::{DeviceRecord, Role};
-use frt_sync::message::WireMessage;
+use frt_sync::governance::{DeviceRecord, Role, SignedGovOp};
+use frt_sync::identity::{DeviceCert, JoinRequest};
+use frt_sync::join::{
+    AdmissionOutcome, JoinHooks, RemovalOutcome, create_invitation, join_from_donor,
+    join_in_memory, redeem_invitation, remove_member,
+};
+use frt_sync::message::{JoinResponse, WireMessage};
 use frt_sync::ordered::Member;
 use frt_sync::schema::{IndexNo, Schema, TableNo};
 use frt_sync::tx::{
@@ -102,10 +108,13 @@ pub trait Files<'a>: Sized {
     fn create(
         member: Member<'a>,
         home: DeviceKey,
-        members: std::collections::BTreeMap<PersonKey, Role>,
+        members: BTreeMap<PersonKey, Role>,
         devices: Vec<DeviceRecord>,
         epoch_key: EpochKey,
     ) -> Result<Self>;
+
+    /// A device with an empty store that has not joined the space yet.
+    fn create_empty(schema: &'a Schema) -> Result<Self>;
 
     fn open(schema: &'a Schema, copy: Self::Copy) -> Result<Self>;
 
@@ -120,7 +129,40 @@ pub trait Files<'a>: Sized {
         trouble: Option<Trouble>,
     ) -> (Result<Done>, Option<(Self::Copy, Moment)>);
 
+    fn local_gov(
+        &mut self,
+        session: &mut Session,
+        op: &SignedGovOp,
+    ) -> Result<(bool, Vec<Outgoing>)>;
+
+    fn invite_and_redeem(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        joiner: &DeviceSecret,
+        joiner_person: &PersonSecret,
+        role: Role,
+    ) -> Result<AdmissionOutcome>;
+
+    fn remove_member(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        target: PersonKey,
+    ) -> Result<RemovalOutcome>;
+
+    fn join_from(
+        &mut self,
+        donor: &Self,
+        schema: &'a Schema,
+        joiner_secret: &DeviceSecret,
+        response: &JoinResponse,
+    ) -> Result<()>;
+
     fn meta(&self) -> Result<Meta>;
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>>;
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>>;
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>>;
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>>;
     fn blocked(&self) -> Result<Vec<u64>>;
     fn content(&self) -> Result<Content>;
@@ -156,13 +198,17 @@ impl<'a> Files<'a> for MemFiles<'a> {
     fn create(
         member: Member<'a>,
         home: DeviceKey,
-        members: std::collections::BTreeMap<PersonKey, Role>,
+        members: BTreeMap<PersonKey, Role>,
         devices: Vec<DeviceRecord>,
         epoch_key: EpochKey,
     ) -> Result<Self> {
         let mut tx = MemTx::new(member.schema);
         member.create_with_roster(&mut tx, home, members, devices, epoch_key)?;
         Ok(Self(tx))
+    }
+
+    fn create_empty(schema: &'a Schema) -> Result<Self> {
+        Ok(Self(MemTx::new(schema)))
     }
 
     fn open(_: &'a Schema, copy: MemTx<'a>) -> Result<Self> {
@@ -193,8 +239,69 @@ impl<'a> Files<'a> for MemFiles<'a> {
         (result, Some(copy))
     }
 
+    fn local_gov(
+        &mut self,
+        session: &mut Session,
+        op: &SignedGovOp,
+    ) -> Result<(bool, Vec<Outgoing>)> {
+        session.local_gov(&mut self.0, op)
+    }
+
+    fn invite_and_redeem(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        joiner: &DeviceSecret,
+        joiner_person: &PersonSecret,
+        role: Role,
+    ) -> Result<AdmissionOutcome> {
+        let inv = create_invitation(
+            &mut self.0,
+            SPACE,
+            "Sim".into(),
+            owner.public(),
+            session.member().device,
+            role,
+        )?;
+        let cert = DeviceCert::for_device(joiner_person, joiner);
+        let req = JoinRequest::create(&inv, joiner, cert)
+            .map_err(|err| Error::Device(err.to_string()))?;
+        redeem_invitation(session, &mut self.0, owner, &req)
+    }
+
+    fn remove_member(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        target: PersonKey,
+    ) -> Result<RemovalOutcome> {
+        remove_member(session, &mut self.0, owner, target)
+    }
+
+    fn join_from(
+        &mut self,
+        donor: &Self,
+        schema: &'a Schema,
+        joiner_secret: &DeviceSecret,
+        response: &JoinResponse,
+    ) -> Result<()> {
+        join_in_memory(&donor.0, &mut self.0, schema, joiner_secret, response)
+    }
+
     fn meta(&self) -> Result<Meta> {
         meta_of(&self.0)
+    }
+
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+        self.0.members()
+    }
+
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+        self.0.devices()
+    }
+
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+        self.0.epochs()
     }
 
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>> {
@@ -286,7 +393,7 @@ impl<'a> Files<'a> for FdbFiles {
     fn create(
         member: Member<'a>,
         home: DeviceKey,
-        members: std::collections::BTreeMap<PersonKey, Role>,
+        members: BTreeMap<PersonKey, Role>,
         devices: Vec<DeviceRecord>,
         epoch_key: EpochKey,
     ) -> Result<Self> {
@@ -299,6 +406,10 @@ impl<'a> Files<'a> for FdbFiles {
             epoch_key,
         )?;
         Ok(files)
+    }
+
+    fn create_empty(schema: &'a Schema) -> Result<Self> {
+        Self::open(schema, TempDir::new())
     }
 
     fn open(schema: &'a Schema, dir: TempDir) -> Result<Self> {
@@ -350,8 +461,82 @@ impl<'a> Files<'a> for FdbFiles {
         (result, Some(copy))
     }
 
+    fn local_gov(
+        &mut self,
+        session: &mut Session,
+        op: &SignedGovOp,
+    ) -> Result<(bool, Vec<Outgoing>)> {
+        session.local_gov(&mut self.store.space(SPACE), op)
+    }
+
+    fn invite_and_redeem(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        joiner: &DeviceSecret,
+        joiner_person: &PersonSecret,
+        role: Role,
+    ) -> Result<AdmissionOutcome> {
+        let inv = create_invitation(
+            &mut self.store.space(SPACE),
+            SPACE,
+            "Sim".into(),
+            owner.public(),
+            session.member().device,
+            role,
+        )?;
+        let cert = DeviceCert::for_device(joiner_person, joiner);
+        let req = JoinRequest::create(&inv, joiner, cert)
+            .map_err(|err| Error::Device(err.to_string()))?;
+        redeem_invitation(session, &mut self.store.space(SPACE), owner, &req)
+    }
+
+    fn remove_member(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        target: PersonKey,
+    ) -> Result<RemovalOutcome> {
+        remove_member(session, &mut self.store.space(SPACE), owner, target)
+    }
+
+    fn join_from(
+        &mut self,
+        donor: &Self,
+        _schema: &'a Schema,
+        joiner_secret: &DeviceSecret,
+        response: &JoinResponse,
+    ) -> Result<()> {
+        join_from_donor(
+            &donor.store,
+            &self.store,
+            joiner_secret,
+            response,
+            JoinHooks::default(),
+        )?;
+        if !donor.store.db().list_cdc_slots().is_empty() {
+            return Err(Error::Bug("donor CDC slot leaked after join".into()));
+        }
+        if !self.store.db().list_subscriptions()?.is_empty() {
+            return Err(Error::Bug("joiner subscription leaked after join".into()));
+        }
+        Ok(())
+    }
+
     fn meta(&self) -> Result<Meta> {
         meta_of(&self.store.space(SPACE))
+    }
+
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+        self.store.space(SPACE).members()
+    }
+
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+        self.store.space(SPACE).devices()
+    }
+
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+        self.store.space(SPACE).epochs()
     }
 
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>> {

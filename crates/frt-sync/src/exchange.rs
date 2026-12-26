@@ -139,30 +139,18 @@ impl<'a> Session<'a> {
     /// A device can be reached now. Also after the connection was interrupted for a moment, since
     /// messages may be lost.
     pub fn connect<T: Tx>(&mut self, tx: &T, partner: DeviceKey) -> Result<Vec<Outgoing>> {
-        let meta = self.member.meta(tx)?;
-        let mut out = Vec::new();
+        let _meta = self.member.meta(tx)?;
         if let Some(notice) = self.pending_removals.get(&partner) {
-            out.push(self.sign_outgoing(partner, Message::RemovedNotice(notice.clone())));
-            return Ok(out);
+            return Ok(vec![
+                self.sign_outgoing(partner, Message::RemovedNotice(notice.clone())),
+            ]);
         }
         let have = self.have(tx)?;
         self.partners.insert(partner);
-        // Proactively deliver any queued epoch key wrap for this partner.
-        if let Some(pkg) = self.pending_key_wraps.get(&(meta.epoch, partner)) {
-            let tag = self.epoch_tag(tx, meta.epoch)?;
-            out.push(self.sign_outgoing(
-                partner,
-                Message::KeyWrap(KeyWrap {
-                    space_tag: tag,
-                    packages: vec![pkg.clone()],
-                }),
-            ));
-        }
-        out.push(Outgoing {
+        Ok(vec![Outgoing {
             to: partner,
             message: have,
-        });
-        Ok(out)
+        }])
     }
 
     pub fn disconnect(&mut self, partner: DeviceKey) {
@@ -191,11 +179,14 @@ impl<'a> Session<'a> {
         // Read before saving so nothing fails after commit.
         let seen = tx.seen()?;
         let epochs = tx.epochs()?;
+        if meta.home == self.member.device && !epochs.contains_key(&meta.epoch) {
+            return Err(Error::Device(format!(
+                "waiting for epoch {} key before ordering local changes",
+                meta.epoch
+            )));
+        }
         let (outcome, meta) = self.member.local_signed(tx, &self.secret, change)?;
-        let tag = epochs
-            .get(&meta.epoch)
-            .ok_or_else(|| Error::Bug(format!("missing epoch {} key", meta.epoch)))?
-            .space_tag;
+        let (have_epoch, tag) = best_epoch_in_map(&epochs, meta.epoch)?;
         let is_home = meta.home == self.member.device;
         let messages = match outcome {
             Outcome::DoesNotApply(_) => vec![],
@@ -204,7 +195,7 @@ impl<'a> Session<'a> {
                 .filter(|&&partner| is_home || partner == meta.home)
                 .map(|&to| Outgoing {
                     to,
-                    message: self.have_with(&meta, tag, seen.clone()),
+                    message: self.have_with(&meta, have_epoch, tag, seen.clone()),
                 })
                 .collect(),
         };
@@ -235,7 +226,7 @@ impl<'a> Session<'a> {
             )));
         }
         let seen = tx.seen()?;
-        let mut epochs = tx.epochs()?;
+        let epochs = tx.epochs()?;
         let new_tag = new_epoch_key
             .as_ref()
             .map(|k| space_tag(k, self.member.space));
@@ -245,11 +236,12 @@ impl<'a> Session<'a> {
         if !applied {
             return Ok((false, vec![]));
         }
-        let tag = match epochs.remove(&meta.epoch) {
-            Some(rec) => rec.space_tag,
-            None => {
-                new_tag.ok_or_else(|| Error::Bug(format!("missing epoch {} key", meta.epoch)))?
-            }
+        let (have_epoch, tag) = match epochs.get(&meta.epoch) {
+            Some(rec) => (meta.epoch, rec.space_tag),
+            None => match new_tag {
+                Some(t) => (meta.epoch, t),
+                None => best_epoch_in_map(&epochs, meta.epoch)?,
+            },
         };
         let is_home = meta.home == self.member.device;
         let mut messages = Vec::new();
@@ -261,23 +253,31 @@ impl<'a> Session<'a> {
                 messages.push(self.sign_outgoing(partner, Message::RemovedNotice(notice.clone())));
                 continue;
             }
-            if let Some(pkg) = self.pending_key_wraps.get(&(meta.epoch, partner)) {
-                // Deliver key wrap under the previous epoch's tag if we have it so the partner
-                // recognizes the space even before learning the new tag.
-                let wrap_tag = epochs
-                    .get(&meta.epoch.saturating_sub(1))
-                    .map_or(tag, |r| r.space_tag);
+            let wrap_tag = epochs
+                .get(&have_epoch.saturating_sub(1))
+                .map_or(tag, |r| r.space_tag);
+            let mut pkgs: Vec<EpochKeyPackage> = self
+                .pending_key_wraps
+                .iter()
+                .filter(|&(&(e, dev), _)| {
+                    e == meta.epoch && (dev == partner || (!is_home && partner == meta.home))
+                })
+                .map(|(_, pkg)| pkg.clone())
+                .collect();
+            pkgs.sort_by_key(|p| p.device);
+            pkgs.dedup_by_key(|p| p.device);
+            if !pkgs.is_empty() {
                 messages.push(self.sign_outgoing(
                     partner,
                     Message::KeyWrap(KeyWrap {
                         space_tag: wrap_tag,
-                        packages: vec![pkg.clone()],
+                        packages: pkgs,
                     }),
                 ));
             }
             messages.push(Outgoing {
                 to: partner,
-                message: self.have_with(&meta, tag, seen.clone()),
+                message: self.have_with(&meta, have_epoch, tag, seen.clone()),
             });
         }
         Ok((true, messages))
@@ -306,16 +306,13 @@ impl<'a> Session<'a> {
         if !applied {
             return Ok((false, after_meta, vec![]));
         }
-        let tag = epochs
-            .get(&after_meta.epoch)
-            .ok_or_else(|| Error::Bug(format!("missing epoch {} key", after_meta.epoch)))?
-            .space_tag;
+        let (have_epoch, tag) = best_epoch_in_map(&epochs, after_meta.epoch)?;
         let is_home = after_meta.home == self.member.device;
         let messages = (self.partners.iter())
             .filter(|&&partner| is_home || partner == after_meta.home)
             .map(|&to| Outgoing {
                 to,
-                message: self.have_with(&after_meta, tag, seen.clone()),
+                message: self.have_with(&after_meta, have_epoch, tag, seen.clone()),
             })
             .collect();
         Ok((true, after_meta, messages))
@@ -438,11 +435,9 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn epoch_tag<T: Tx>(&self, tx: &T, epoch: u64) -> Result<SpaceTag> {
-        tx.epochs()?
-            .get(&epoch)
-            .map(|rec| rec.space_tag)
-            .ok_or_else(|| Error::Bug(format!("missing epoch {epoch} key")))
+    fn best_epoch_tag<T: Tx>(&self, tx: &T, target_epoch: u64) -> Result<(u64, SpaceTag)> {
+        let epochs = tx.epochs()?;
+        best_epoch_in_map(&epochs, target_epoch)
     }
 
     fn on_removed_notice<T: Tx>(
@@ -537,21 +532,49 @@ impl<'a> Session<'a> {
         }
 
         let mut answers = Vec::new();
-        // Deliver any queued HPKE epoch key wraps for epochs newer than the peer's current epoch.
-        if have.epoch < meta.epoch {
-            for epoch in (have.epoch + 1)..=meta.epoch {
-                if let Some(pkg) = self.pending_key_wraps.get(&(epoch, from)) {
+        // Deliver queued HPKE epoch key wraps for the next newer epoch (one epoch per KeyWrap
+        // message, keeping KeyWrap's single-epoch wire invariant and avoiding out-of-order churn).
+        let max_known_epoch = epochs
+            .keys()
+            .copied()
+            .max()
+            .unwrap_or(meta.epoch)
+            .max(meta.epoch);
+        if have.epoch < max_known_epoch {
+            for epoch in (have.epoch + 1)..=max_known_epoch {
+                let pkgs: Vec<EpochKeyPackage> = if meta.home != me && from == meta.home {
+                    let mut epoch_pkgs: Vec<EpochKeyPackage> = self
+                        .pending_key_wraps
+                        .iter()
+                        .filter(|&(&(e, _), _)| e == epoch)
+                        .map(|(_, pkg)| pkg.clone())
+                        .collect();
+                    epoch_pkgs.sort_by_key(|p| p.device);
+                    epoch_pkgs
+                } else {
+                    self.pending_key_wraps
+                        .get(&(epoch, from))
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                };
+                if !pkgs.is_empty() {
                     answers.push(Message::KeyWrap(KeyWrap {
                         space_tag: have.space_tag,
-                        packages: vec![pkg.clone()],
+                        packages: pkgs,
                     }));
+                    break;
                 }
             }
         }
 
         let number = have.log_number;
         if number < meta.log_number {
-            answers.push(self.entries(tx, meta, have.log_number)?);
+            if let Some(entries_msg) =
+                self.entries(tx, have.space_tag, have.log_number, have.epoch)?
+            {
+                answers.push(entries_msg);
+            }
             return Ok(answers
                 .into_iter()
                 .map(|m| self.sign_outgoing(from, m))
@@ -904,14 +927,15 @@ impl<'a> Session<'a> {
 
     fn have<T: Tx>(&self, tx: &T) -> Result<WireMessage> {
         let meta = self.member.meta(tx)?;
-        let tag = self.epoch_tag(tx, meta.epoch)?;
-        Ok(self.have_with(&meta, tag, tx.seen()?))
+        let (have_epoch, tag) = self.best_epoch_tag(tx, meta.epoch)?;
+        Ok(self.have_with(&meta, have_epoch, tag, tx.seen()?))
     }
 
     /// `seen` may be from before the last own change.
     fn have_with(
         &self,
         meta: &Meta,
+        have_epoch: u64,
         space_tag: SpaceTag,
         mut seen: BTreeMap<DeviceKey, u64>,
     ) -> WireMessage {
@@ -923,7 +947,7 @@ impl<'a> Session<'a> {
             Message::Have(Have {
                 space_tag,
                 term: meta.term,
-                epoch: meta.epoch,
+                epoch: have_epoch,
                 log_number: meta.log_number,
                 log_hash: meta.log_hash,
                 row_hash: meta.row_hash(),
@@ -934,13 +958,24 @@ impl<'a> Session<'a> {
     }
 
     /// Collect home-signed [`OrderBatch`]es from `frt_log` following `after_log_number`.
-    fn entries<T: Tx>(&self, tx: &T, meta: &Meta, after_log_number: u64) -> Result<Message> {
+    ///
+    /// Tagged with `space_tag` (the recipient's known routing tag from `Have`) and restricted to
+    /// batches whose envelopes use epochs `<= max_epoch` so we never flood a peer with entries it
+    /// cannot decrypt yet before installing a newer [`KeyWrap`].
+    ///
+    /// Returns `Ok(None)` if this device joined via snapshot (or trimmed history) after
+    /// `after_log_number`, or if the next stored batch requires an epoch newer than `max_epoch`.
+    fn entries<T: Tx>(
+        &self,
+        tx: &T,
+        space_tag: SpaceTag,
+        after_log_number: u64,
+        max_epoch: u64,
+    ) -> Result<Option<Message>> {
         let first = after_log_number + 1;
         let stored = tx.log(first, MESSAGE_LIMIT)?;
-        if stored.is_empty() {
-            return Err(Error::Bug(format!(
-                "missing log entries starting at {first}"
-            )));
+        if stored.is_empty() || stored[0].number > first {
+            return Ok(None);
         }
         let mut batches: Vec<OrderBatch> = Vec::new();
         let mut total_entries = 0usize;
@@ -980,6 +1015,13 @@ impl<'a> Session<'a> {
                     }
                 }
             };
+            if batch
+                .entries
+                .iter()
+                .any(|item| item.envelope.epoch > max_epoch)
+            {
+                break;
+            }
             let batch_count = batch
                 .total_entries()
                 .ok_or_else(|| Error::Bug("invalid stored OrderBatch".into()))?
@@ -1010,8 +1052,10 @@ impl<'a> Session<'a> {
             batches.push(batch);
         }
 
-        let space_tag = self.epoch_tag(tx, meta.epoch)?;
-        Ok(Message::Entries(Entries { space_tag, batches }))
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Message::Entries(Entries { space_tag, batches })))
     }
 
     /// Pack our own unconfirmed payloads after `last` into one signed, encrypted [`Envelope`].
@@ -1022,6 +1066,10 @@ impl<'a> Session<'a> {
         epochs: &BTreeMap<u64, EpochRecord>,
         last: u64,
     ) -> Result<Option<Message>> {
+        let Some(epoch_rec) = epochs.get(&meta.epoch) else {
+            // Waiting for the rotated epoch's KeyWrap before encrypting new changes.
+            return Ok(None);
+        };
         let device = self.member.device;
         let first = last + 1;
         if first == meta.next_number {
@@ -1053,9 +1101,6 @@ impl<'a> Session<'a> {
                 number: first,
             }));
         }
-        let epoch_rec = epochs
-            .get(&meta.epoch)
-            .ok_or_else(|| Error::Bug(format!("missing epoch {} key", meta.epoch)))?;
         let env = Envelope::seal(
             self.member.space,
             meta.epoch,
@@ -1070,6 +1115,24 @@ impl<'a> Session<'a> {
             envelopes: vec![env],
         })))
     }
+}
+
+fn best_epoch_in_map(
+    epochs: &BTreeMap<u64, EpochRecord>,
+    target_epoch: u64,
+) -> Result<(u64, SpaceTag)> {
+    if let Some(rec) = epochs.get(&target_epoch) {
+        return Ok((target_epoch, rec.space_tag));
+    }
+    // Never advertise an epoch newer than `target_epoch` (e.g. if a newer KeyWrap arrived out of
+    // order before an intermediate epoch's KeyWrap): advertising the newer epoch would stop peers
+    // from sending the missing intermediate epoch key.
+    epochs
+        .range(..=target_epoch)
+        .next_back()
+        .or_else(|| epochs.iter().next())
+        .map(|(&e, rec)| (e, rec.space_tag))
+        .ok_or_else(|| Error::Bug(format!("missing epoch {target_epoch} key")))
 }
 
 /// The hash of our log up to an entry. `None` if the entry does not exist.
