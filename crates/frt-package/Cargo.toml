@@ -14,3 +14,7 @@ libc = "0.2"
 
 [build-dependencies]
 frt-ipc-gen.workspace = true
+
+[[test]]
+name = "unpack_sandbox"
+harness = false

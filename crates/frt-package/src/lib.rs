@@ -15,6 +15,7 @@ pub mod index;
 pub mod manifest;
 pub mod pack;
 pub mod path;
+pub mod unpack;
 pub mod verify;
 
 use std::fmt;
@@ -44,6 +45,12 @@ pub use pack::{
 pub use path::{
     BIN_APP_PATH, MANIFEST_PATH, MAX_PATH_BYTES, MAX_PATH_DEPTH, PathError, PathListError,
     QUERIES_PATH, SCHEMA_PATH, validate_entry_paths, validate_path, validate_source_dir_path,
+};
+pub use unpack::{
+    CleanupReport, DEFAULT_MAX_OPEN_SYNC_FDS, InstalledPackage, READONLY_EXEC_MODE,
+    READONLY_FILE_MODE, STAGING_PREFIX, StagedPackage, UnpackSink, UnpackTimings,
+    WRITABLE_DIR_MODE, cleanup_apps_dir, ensure_apps_dir, entry_mode, open_package_file_nofollow,
+    remove_readonly_tree, unpack_file, unpack_file_with_limits, unpack_reader,
 };
 pub use verify::{
     DiscardSink, EntrySink, PackageReader, VerifiedHeader, verify_file, verify_reader,
