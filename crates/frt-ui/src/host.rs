@@ -1,0 +1,760 @@
+//! Headless Masonry Core host with in-memory fonts, IME bug workarounds, and instrumentation.
+
+use std::any::TypeId;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use fontique::Blob;
+use masonry::theme::default_property_set;
+use masonry::widgets::TextAction;
+use masonry_core::accesskit::{ActionRequest, Node, Role, TreeUpdate};
+use masonry_core::app::{
+    RenderRoot, RenderRootOptions, RenderRootSignal, VisualLayerPlan, WindowSizePolicy,
+};
+use masonry_core::core::{
+    AccessCtx, ChildrenIds, ComposeCtx, CursorIcon, DefaultProperties, ErasedAction, FromDynWidget,
+    Handled, Ime, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PointerEvent,
+    PropertiesRef, RegisterCtx, SubwindowId, SubwindowType, TextEvent, UpdateCtx, Widget, WidgetId,
+    WidgetMut, WidgetPod, WidgetRef, WidgetTag, WindowEvent,
+};
+use masonry_core::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
+use masonry_core::imaging::Painter;
+use masonry_core::kurbo::{Axis, Point, Rect, Size};
+use masonry_core::layout::{LenReq, Length};
+use masonry_core::properties::Dimensions;
+
+/// Configuration for creating a headless [`MasonryHost`].
+#[derive(Debug, Clone)]
+pub struct HostConfig {
+    /// Physical pane size in pixels.
+    pub size: PhysicalSize<u32>,
+    /// Display scale factor (physical pixels per logical pixel).
+    pub scale_factor: f64,
+    /// In-memory font blobs (TTF/OTF/TTC) supplied by the UI service or embedded by the app.
+    ///
+    /// System font discovery is unconditionally disabled (`use_system_fonts: false`) so the
+    /// toolkit never touches `/etc/fonts` or `/usr/share/fonts` inside the app sandbox.
+    pub fonts: Vec<Vec<u8>>,
+    /// Window sizing policy (defaults to [`WindowSizePolicy::User`]).
+    pub size_policy: WindowSizePolicy,
+    /// Optional override for Masonry default properties. Uses [`default_property_set`] if `None`.
+    pub default_properties: Option<Arc<DefaultProperties>>,
+}
+
+impl HostConfig {
+    /// Create a host configuration for the given physical pixel dimensions and in-memory fonts.
+    pub fn new(width: u32, height: u32, fonts: Vec<Vec<u8>>) -> Self {
+        Self {
+            size: PhysicalSize::new(width, height),
+            scale_factor: 1.0,
+            fonts,
+            size_policy: WindowSizePolicy::User,
+            default_properties: None,
+        }
+    }
+
+    /// Set the display scale factor.
+    pub fn with_scale_factor(mut self, scale_factor: f64) -> Self {
+        self.scale_factor = scale_factor;
+        self
+    }
+
+    /// Set the window sizing policy.
+    pub fn with_size_policy(mut self, size_policy: WindowSizePolicy) -> Self {
+        self.size_policy = size_policy;
+        self
+    }
+
+    /// Override Masonry's default properties.
+    pub fn with_default_properties(mut self, properties: DefaultProperties) -> Self {
+        self.default_properties = Some(Arc::new(properties));
+        self
+    }
+}
+
+/// Typed per-frame signals collected from [`RenderRoot`].
+#[derive(Debug)]
+pub enum HostSignal {
+    /// A widget emitted an action (after IME preedit suppression).
+    Action {
+        widget_id: WidgetId,
+        action: ErasedAction,
+    },
+    /// Masonry requested a redraw.
+    RequestRedraw,
+    /// Masonry requested an animation frame.
+    RequestAnimFrame,
+    /// An IME composition session started on the focused text widget.
+    StartIme,
+    /// The IME composition session ended.
+    EndIme,
+    /// The focused text widget's IME cursor/composition area moved.
+    ImeMoved {
+        position: LogicalPosition<f64>,
+        size: LogicalSize<f64>,
+    },
+    /// Mouse pointer cursor shape changed.
+    SetCursor(CursorIcon),
+    /// A widget copied text to the clipboard.
+    ClipboardStore(String),
+    /// A text event went unhandled by every widget.
+    UnhandledTextEvent(TextEvent),
+    /// Content-sized window requested a new size.
+    SetSize(PhysicalSize<u32>),
+    /// A widget requested an overlay subwindow (popup, tooltip, menu).
+    NewSubwindow {
+        id: SubwindowId,
+        kind: SubwindowType,
+        root: NewWidget<dyn Widget>,
+        position: Point,
+    },
+    /// An overlay subwindow was removed.
+    RemoveSubwindow(SubwindowId),
+    /// An overlay subwindow moved.
+    RepositionSubwindow(SubwindowId, Point),
+    /// Any other window-level signal (title, focus, drag, minimize, exit, etc.).
+    Other(RenderRootSignal),
+}
+
+/// Exact counters for Masonry passes and rendering work performed by [`MasonryHost`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HostStats {
+    /// Number of Masonry layout passes executed on the widget tree.
+    pub layout_passes: u64,
+    /// Number of Masonry compose passes executed on the widget tree.
+    pub compose_passes: u64,
+    /// Number of Masonry accessibility tree builds executed.
+    pub accessibility_passes: u64,
+    /// Number of times `RenderRoot::redraw()` was called.
+    pub redraw_calls: u64,
+    /// Total pixel area rasterized into layer buffers.
+    pub rasterized_pixels: u64,
+    /// Total dirty rects rasterized into layer buffers.
+    pub dirty_rects_drawn: u64,
+    /// Total non-empty frames / layer commits emitted.
+    pub layer_commits: u64,
+}
+
+impl HostStats {
+    /// Compute the delta `self - earlier`.
+    pub fn delta_since(self, earlier: Self) -> Self {
+        Self {
+            layout_passes: self.layout_passes.saturating_sub(earlier.layout_passes),
+            compose_passes: self.compose_passes.saturating_sub(earlier.compose_passes),
+            accessibility_passes: self
+                .accessibility_passes
+                .saturating_sub(earlier.accessibility_passes),
+            redraw_calls: self.redraw_calls.saturating_sub(earlier.redraw_calls),
+            rasterized_pixels: self
+                .rasterized_pixels
+                .saturating_sub(earlier.rasterized_pixels),
+            dirty_rects_drawn: self
+                .dirty_rects_drawn
+                .saturating_sub(earlier.dirty_rects_drawn),
+            layer_commits: self.layer_commits.saturating_sub(earlier.layer_commits),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PassCounters {
+    layout_passes: AtomicU64,
+    compose_passes: AtomicU64,
+    accessibility_passes: AtomicU64,
+}
+
+/// Transparent root wrapper that counts Masonry layout, compose, and accessibility passes
+/// without altering measurement, geometry, hit-testing, or painting.
+struct InstrumentedRoot {
+    child: WidgetPod<dyn Widget>,
+    counters: Arc<PassCounters>,
+}
+
+impl InstrumentedRoot {
+    fn new(child: NewWidget<impl Widget + ?Sized>, counters: Arc<PassCounters>) -> Self {
+        Self {
+            child: child.erased().to_pod(),
+            counters,
+        }
+    }
+
+    fn child_id(&self) -> WidgetId {
+        self.child.id()
+    }
+}
+
+impl Widget for InstrumentedRoot {
+    type Action = NoAction;
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.child);
+    }
+
+    fn property_changed(&mut self, _ctx: &mut UpdateCtx<'_>, _property_type: TypeId) {}
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        _len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        ctx.redirect_measurement(&mut self.child, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        self.counters.layout_passes.fetch_add(1, Ordering::Relaxed);
+        ctx.run_layout(&mut self.child, size);
+        ctx.place_child(&mut self.child, Point::ORIGIN);
+        ctx.derive_baselines(&self.child);
+    }
+
+    fn compose(&mut self, _ctx: &mut ComposeCtx<'_>) {
+        self.counters.compose_passes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn paint(
+        &mut self,
+        _ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _painter: &mut Painter<'_>,
+    ) {
+    }
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(
+        &mut self,
+        _ctx: &mut AccessCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _node: &mut Node,
+    ) {
+        self.counters
+            .accessibility_passes
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.child.id()])
+    }
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+}
+
+/// Headless Masonry Core host with in-memory font loading, IME workarounds (D4),
+/// gated AccessKit generation, and pass instrumentation.
+pub struct MasonryHost {
+    root: RenderRoot,
+    content_root_id: WidgetId,
+    raw_signals: Rc<RefCell<Vec<RenderRootSignal>>>,
+    signals: Vec<HostSignal>,
+    counters: Arc<PassCounters>,
+    stats: HostStats,
+    use_system_fonts: bool,
+    access_tree_active: bool,
+    needs_redraw: bool,
+    ime_composing: bool,
+    ime_widget: Option<WidgetId>,
+    last_ime_area: Option<(LogicalPosition<f64>, LogicalSize<f64>)>,
+}
+
+impl MasonryHost {
+    /// Construct a new headless [`MasonryHost`] around `root_widget`.
+    pub fn new(root_widget: NewWidget<impl Widget + ?Sized>, config: HostConfig) -> Self {
+        let counters = Arc::new(PassCounters::default());
+        let wrapped = InstrumentedRoot::new(root_widget, Arc::clone(&counters));
+        let content_root_id = wrapped.child_id();
+        let instrumented_root = wrapped.prepare().with_props(Dimensions::MAX);
+
+        let raw_signals = Rc::new(RefCell::new(Vec::<RenderRootSignal>::new()));
+        let sink_queue = Rc::clone(&raw_signals);
+
+        let mut fonts = config.fonts.into_iter();
+        let first_font = fonts.next().map(|bytes| Blob::new(Arc::new(bytes)));
+
+        // D1: Always disable system fonts so the app never probes /etc/fonts or /usr/share/fonts.
+        let use_system_fonts = false;
+        let options = RenderRootOptions {
+            default_properties: config
+                .default_properties
+                .unwrap_or_else(|| Arc::new(default_property_set())),
+            use_system_fonts,
+            size_policy: config.size_policy,
+            size: config.size,
+            scale_factor: config.scale_factor,
+            test_font: first_font,
+        };
+
+        let mut root = RenderRoot::new(
+            instrumented_root,
+            move |signal| {
+                sink_queue.borrow_mut().push(signal);
+            },
+            options,
+        );
+
+        // Register any additional in-memory fonts (e.g. CJK or emoji fallback fonts).
+        for bytes in fonts {
+            root.register_fonts(Blob::new(Arc::new(bytes)));
+        }
+
+        // Masonry 0.5 initializes every new WidgetState with `request_anim = true, needs_anim = true`.
+        // Running a single zero-interval animation pass clears that initial flag on static widgets.
+        let _ = root.handle_window_event(WindowEvent::AnimFrame(std::time::Duration::ZERO));
+
+        let mut host = Self {
+            root,
+            content_root_id,
+            raw_signals,
+            signals: Vec::new(),
+            counters,
+            stats: HostStats::default(),
+            use_system_fonts,
+            access_tree_active: false,
+            needs_redraw: true,
+            ime_composing: false,
+            ime_widget: None,
+            last_ime_area: None,
+        };
+        host.drain_raw_signals(false);
+        host
+    }
+
+    /// Register an additional in-memory font blob at runtime.
+    pub fn register_font(&mut self, bytes: Vec<u8>) {
+        self.root.register_fonts(Blob::new(Arc::new(bytes)));
+        self.drain_raw_signals(false);
+    }
+
+    /// Returns whether system font discovery was enabled (always `false` in FRT).
+    pub fn uses_system_fonts(&self) -> bool {
+        self.use_system_fonts
+    }
+
+    /// Returns the `WidgetId` of the user's root widget inside the host wrapper.
+    pub fn content_root_id(&self) -> WidgetId {
+        self.content_root_id
+    }
+
+    /// Returns the current physical window size.
+    pub fn size(&self) -> PhysicalSize<u32> {
+        self.root.size()
+    }
+
+    /// Returns the current scale factor.
+    pub fn scale_factor(&self) -> f64 {
+        self.root.scale_factor()
+    }
+
+    /// Returns whether AccessKit accessibility tree generation is enabled.
+    pub fn access_tree_active(&self) -> bool {
+        self.access_tree_active
+    }
+
+    /// Toggle AccessKit tree generation (off by default, matching FRT's screen-reader gating).
+    pub fn set_screen_reader_active(&mut self, active: bool) {
+        if active == self.access_tree_active {
+            return;
+        }
+        self.access_tree_active = active;
+        let event = if active {
+            WindowEvent::EnableAccessTree
+        } else {
+            WindowEvent::DisableAccessTree
+        };
+        let _ = self.root.handle_window_event(event);
+        self.drain_raw_signals(false);
+    }
+
+    /// Returns whether an IME composition is currently in progress.
+    pub fn is_ime_composing(&self) -> bool {
+        self.ime_composing
+    }
+
+    /// Returns the most recently reported IME cursor area, if any.
+    pub fn last_ime_area(&self) -> Option<(LogicalPosition<f64>, LogicalSize<f64>)> {
+        self.last_ime_area
+    }
+
+    /// Returns whether Masonry has pending visual or accessibility changes that require a redraw.
+    pub fn needs_redraw(&self) -> bool {
+        self.needs_redraw
+    }
+
+    /// Returns whether any widget in the tree is requesting animation frames.
+    pub fn needs_anim(&self) -> bool {
+        self.root.needs_anim()
+    }
+
+    /// Explicitly mark the host as needing a redraw (for example after an external layer change).
+    pub fn mark_needs_redraw(&mut self) {
+        self.needs_redraw = true;
+    }
+
+    /// Returns a snapshot of all instrumentation counters.
+    pub fn stats(&self) -> HostStats {
+        HostStats {
+            layout_passes: self.counters.layout_passes.load(Ordering::Relaxed),
+            compose_passes: self.counters.compose_passes.load(Ordering::Relaxed),
+            accessibility_passes: self.counters.accessibility_passes.load(Ordering::Relaxed),
+            redraw_calls: self.stats.redraw_calls,
+            rasterized_pixels: self.stats.rasterized_pixels,
+            dirty_rects_drawn: self.stats.dirty_rects_drawn,
+            layer_commits: self.stats.layer_commits,
+        }
+    }
+
+    /// Record rasterization statistics from the renderer layer.
+    pub fn record_raster_stats(&mut self, pixels: u64, dirty_rects: u64, committed: bool) {
+        self.stats.rasterized_pixels += pixels;
+        self.stats.dirty_rects_drawn += dirty_rects;
+        if committed {
+            self.stats.layer_commits += 1;
+        }
+    }
+
+    /// Drain all signals collected since the last call.
+    pub fn take_signals(&mut self) -> Vec<HostSignal> {
+        std::mem::take(&mut self.signals)
+    }
+
+    /// Borrow currently queued signals without draining them.
+    pub fn signals(&self) -> &[HostSignal] {
+        &self.signals
+    }
+
+    /// Handle a window-level event (resize, rescale, animation frame, accessibility toggle).
+    pub fn handle_window_event(&mut self, event: WindowEvent) -> Handled {
+        match event {
+            WindowEvent::EnableAccessTree => self.access_tree_active = true,
+            WindowEvent::DisableAccessTree => self.access_tree_active = false,
+            _ => {}
+        }
+        let handled = self.root.handle_window_event(event);
+        self.drain_raw_signals(false);
+        handled
+    }
+
+    /// Handle a pointer event.
+    pub fn handle_pointer_event(&mut self, event: PointerEvent) -> Handled {
+        let handled = self.root.handle_pointer_event(event);
+        self.sync_ime_focus();
+        self.drain_raw_signals(false);
+        handled
+    }
+
+    /// Handle a text or IME event, applying the D4 workarounds for Masonry 0.5's `TextArea`:
+    ///
+    /// 1. When composing and `Ime::Commit` arrives, inject `Ime::Preedit("", None)` first so
+    ///    `PlainEditor::insert_or_replace_selection` does not drop bytes from the committed text.
+    /// 2. Suppress `TextAction::Changed` emitted by `TextArea` during active `Ime::Preedit`
+    ///    composition so uncommitted preedit text never reaches app handlers.
+    pub fn handle_text_event(&mut self, event: TextEvent) -> Handled {
+        self.sync_ime_focus();
+
+        match event {
+            TextEvent::Ime(Ime::Preedit(text, cursor)) => {
+                if text.is_empty() {
+                    self.ime_composing = false;
+                    self.ime_widget = None;
+                } else {
+                    self.ime_composing = true;
+                    self.ime_widget = self.root.focused_widget();
+                }
+                let handled = self
+                    .root
+                    .handle_text_event(TextEvent::Ime(Ime::Preedit(text, cursor)));
+                // Workaround #2 (D4): Masonry 0.5 emits TextAction::Changed during Preedit
+                // despite its own comment saying not to. Suppress it.
+                self.drain_raw_signals(true);
+                self.sync_ime_focus();
+                handled
+            }
+            TextEvent::Ime(Ime::Commit(text)) => {
+                if self.ime_composing {
+                    // Workaround #1 (D4): Masonry 0.5 drops leading bytes when Commit runs
+                    // while a compose range is still active. Clear compose first.
+                    let _ = self
+                        .root
+                        .handle_text_event(TextEvent::Ime(Ime::Preedit(String::new(), None)));
+                    self.drain_raw_signals(true);
+                    self.ime_composing = false;
+                    self.ime_widget = None;
+                }
+                let handled = self
+                    .root
+                    .handle_text_event(TextEvent::Ime(Ime::Commit(text)));
+                self.drain_raw_signals(false);
+                self.sync_ime_focus();
+                handled
+            }
+            TextEvent::Ime(Ime::Disabled) => {
+                self.ime_composing = false;
+                self.ime_widget = None;
+                let handled = self.root.handle_text_event(TextEvent::Ime(Ime::Disabled));
+                self.drain_raw_signals(true);
+                handled
+            }
+            other => {
+                let handled = self.root.handle_text_event(other);
+                self.sync_ime_focus();
+                self.drain_raw_signals(false);
+                handled
+            }
+        }
+    }
+
+    /// Handle an AccessKit action request.
+    pub fn handle_access_event(&mut self, request: ActionRequest) {
+        self.root.handle_access_event(request);
+        self.sync_ime_focus();
+        self.drain_raw_signals(false);
+    }
+
+    /// Deliver due Masonry timers.
+    pub fn handle_timers(&mut self) {
+        self.root.handle_timers();
+        self.drain_raw_signals(false);
+    }
+
+    /// Run `RenderRoot::redraw()` only if Masonry signaled that something needs redrawing.
+    ///
+    /// Returns `None` on clean frames with zero paint passes and zero AccessKit builds.
+    pub fn redraw_if_needed(&mut self) -> Option<(VisualLayerPlan, Option<TreeUpdate>)> {
+        if !self.needs_redraw {
+            return None;
+        }
+        Some(self.redraw())
+    }
+
+    /// Force a Masonry paint pass (and optional AccessKit pass if `access_tree_active`).
+    pub fn redraw(&mut self) -> (VisualLayerPlan, Option<TreeUpdate>) {
+        self.stats.redraw_calls += 1;
+        let (plan, tree_update) = self.root.redraw();
+        // `RenderRoot::redraw()` runs `run_rewrite_passes()` *before* `run_paint_pass()`, which
+        // emits a redundant `RequestRedraw` for the paint pass that immediately follows.
+        let _ = self.drain_raw_signals_inner(false, true);
+        self.needs_redraw = self.root.needs_rewrite_passes();
+        let a11y = if self.access_tree_active {
+            tree_update
+        } else {
+            None
+        };
+        (plan, a11y)
+    }
+
+    /// Returns the currently focused widget, if any.
+    pub fn focused_widget(&self) -> Option<WidgetId> {
+        self.root.focused_widget()
+    }
+
+    /// Focus a widget by ID (or clear focus with `None`).
+    pub fn focus_on(&mut self, id: Option<WidgetId>) -> bool {
+        let ok = self.root.focus_on(id);
+        self.sync_ime_focus();
+        self.drain_raw_signals(false);
+        ok
+    }
+
+    /// Set the fallback widget for text events when nothing is focused.
+    pub fn set_focus_fallback(&mut self, id: Option<WidgetId>) -> bool {
+        self.root.set_focus_fallback(id)
+    }
+
+    /// Returns the current cursor icon.
+    pub fn cursor_icon(&self) -> CursorIcon {
+        self.root.cursor_icon()
+    }
+
+    /// Check whether a widget exists in the Masonry tree.
+    pub fn has_widget(&self, id: WidgetId) -> bool {
+        self.root.has_widget(id)
+    }
+
+    /// Fetch a read-only reference to a widget by ID.
+    pub fn get_widget(&self, id: WidgetId) -> Option<WidgetRef<'_, dyn Widget>> {
+        self.root.get_widget(id)
+    }
+
+    /// Fetch a read-only reference to a widget by tag.
+    pub fn get_widget_with_tag<W: Widget + FromDynWidget + ?Sized>(
+        &self,
+        tag: WidgetTag<W>,
+    ) -> Option<WidgetRef<'_, W>> {
+        self.root.get_widget_with_tag(tag)
+    }
+
+    /// Return a widget's axis-aligned bounding box in window logical coordinates.
+    pub fn widget_bounding_box(&self, id: WidgetId) -> Option<Rect> {
+        self.root.get_widget(id).map(|w| w.ctx().bounding_box())
+    }
+
+    /// Return a widget's border-box transformed into window logical coordinates.
+    pub fn widget_window_rect(&self, id: WidgetId) -> Option<Rect> {
+        let w = self.root.get_widget(id)?;
+        let rect = w.ctx().border_box();
+        let transform = w.ctx().window_transform();
+        Some(transform.transform_rect_bbox(rect))
+    }
+
+    /// Mutate a specific widget by ID and collect any resulting Masonry signals.
+    #[track_caller]
+    pub fn edit_widget<R>(
+        &mut self,
+        id: WidgetId,
+        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
+    ) -> R {
+        let res = self.root.edit_widget(id, f);
+        self.sync_ime_focus();
+        self.drain_raw_signals(false);
+        res
+    }
+
+    /// Mutate a specific widget by tag and collect any resulting Masonry signals.
+    #[track_caller]
+    pub fn edit_widget_with_tag<R, W: Widget + FromDynWidget + ?Sized>(
+        &mut self,
+        tag: WidgetTag<W>,
+        f: impl FnOnce(WidgetMut<'_, W>) -> R,
+    ) -> R {
+        let res = self.root.edit_widget_with_tag(tag, f);
+        self.sync_ime_focus();
+        self.drain_raw_signals(false);
+        res
+    }
+
+    /// Mutate the user's root widget inside the host wrapper.
+    pub fn edit_content_root<R>(&mut self, f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R) -> R {
+        self.edit_widget(self.content_root_id, f)
+    }
+
+    /// Add an overlay subwindow (popup, tooltip, menu) at `pos` in window coordinates.
+    pub fn add_subwindow(
+        &mut self,
+        id: SubwindowId,
+        root: NewWidget<impl Widget + ?Sized>,
+        pos: Point,
+    ) -> SubwindowId {
+        let id = self.root.add_subwindow(id, root, pos);
+        self.drain_raw_signals(false);
+        id
+    }
+
+    /// Remove an overlay subwindow.
+    pub fn remove_subwindow(&mut self, id: SubwindowId) {
+        self.root.remove_subwindow(id);
+        self.drain_raw_signals(false);
+    }
+
+    /// Reposition an overlay subwindow.
+    pub fn reposition_subwindow(&mut self, id: SubwindowId, new_origin: Point) {
+        self.root.reposition_subwindow(id, new_origin);
+        self.drain_raw_signals(false);
+    }
+
+    /// Access the underlying Masonry [`RenderRoot`] directly when needed.
+    pub fn render_root(&self) -> &RenderRoot {
+        &self.root
+    }
+
+    /// Mutable access to the underlying Masonry [`RenderRoot`].
+    ///
+    /// Prefer the wrapper methods on [`MasonryHost`] so IME state and signals stay synchronized.
+    pub fn render_root_mut(&mut self) -> &mut RenderRoot {
+        &mut self.root
+    }
+
+    fn sync_ime_focus(&mut self) {
+        if self.ime_composing && self.root.focused_widget() != self.ime_widget {
+            self.ime_composing = false;
+            self.ime_widget = None;
+        }
+    }
+
+    fn drain_raw_signals(&mut self, suppress_text_changed: bool) {
+        let _ = self.drain_raw_signals_inner(suppress_text_changed, false);
+    }
+
+    fn drain_raw_signals_inner(
+        &mut self,
+        suppress_text_changed: bool,
+        ignore_satisfied_redraw: bool,
+    ) -> bool {
+        let mut saw_anim = false;
+        let raw: Vec<RenderRootSignal> = std::mem::take(&mut *self.raw_signals.borrow_mut());
+        for signal in raw {
+            match signal {
+                RenderRootSignal::Action(action, widget_id) => {
+                    if suppress_text_changed
+                        && matches!(
+                            action.downcast_ref::<TextAction>(),
+                            Some(TextAction::Changed(_))
+                        )
+                    {
+                        continue;
+                    }
+                    self.signals.push(HostSignal::Action { widget_id, action });
+                }
+                RenderRootSignal::RequestRedraw => {
+                    if !ignore_satisfied_redraw {
+                        self.needs_redraw = true;
+                        self.signals.push(HostSignal::RequestRedraw);
+                    }
+                }
+                RenderRootSignal::RequestAnimFrame => {
+                    saw_anim = true;
+                    self.signals.push(HostSignal::RequestAnimFrame);
+                }
+                RenderRootSignal::StartIme => {
+                    self.signals.push(HostSignal::StartIme);
+                }
+                RenderRootSignal::EndIme => {
+                    self.ime_composing = false;
+                    self.ime_widget = None;
+                    self.signals.push(HostSignal::EndIme);
+                }
+                RenderRootSignal::ImeMoved(position, size) => {
+                    self.last_ime_area = Some((position, size));
+                    self.signals.push(HostSignal::ImeMoved { position, size });
+                }
+                RenderRootSignal::SetCursor(cursor) => {
+                    self.signals.push(HostSignal::SetCursor(cursor));
+                }
+                RenderRootSignal::ClipboardStore(text) => {
+                    self.signals.push(HostSignal::ClipboardStore(text));
+                }
+                RenderRootSignal::UnhandledTextEvent(event) => {
+                    self.signals.push(HostSignal::UnhandledTextEvent(event));
+                }
+                RenderRootSignal::SetSize(size) => {
+                    self.signals.push(HostSignal::SetSize(size));
+                }
+                RenderRootSignal::NewSubwindow(id, kind, root, position) => {
+                    self.signals.push(HostSignal::NewSubwindow {
+                        id,
+                        kind,
+                        root,
+                        position,
+                    });
+                }
+                RenderRootSignal::RemoveSubwindow(id) => {
+                    self.signals.push(HostSignal::RemoveSubwindow(id));
+                }
+                RenderRootSignal::RepositionSubwindow(id, pos) => {
+                    self.signals.push(HostSignal::RepositionSubwindow(id, pos));
+                }
+                other => {
+                    self.signals.push(HostSignal::Other(other));
+                }
+            }
+        }
+        saw_anim
+    }
+}

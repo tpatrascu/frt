@@ -13,6 +13,7 @@ members = [
     "crates/frt-launch",
     "crates/frt-escape",
     "crates/frt-broker",
+    "crates/frt-ui",
 ]
 
 [workspace.package]
