@@ -617,11 +617,13 @@ pub(crate) enum WidgetHandler<C> {
     TextCancel(Box<dyn Fn() -> C>),
 }
 
+type BoundEvalFn = Box<dyn Fn(&TableLookup<'_>, &FrameStateStore) -> Option<BoundValue>>;
+
 struct BindingEntry {
     source: BindingSource,
     target: PropertyTarget,
     last_value: BoundValue,
-    eval: Box<dyn Fn(&TableLookup<'_>, &FrameStateStore) -> Option<BoundValue>>,
+    eval: BoundEvalFn,
 }
 
 /// Flat binding and handler table populated once when the retained screen tree is built.
@@ -687,7 +689,7 @@ impl<C> BindingTable<C> {
         source: BindingSource,
         target: PropertyTarget,
         initial: BoundValue,
-        eval: Box<dyn Fn(&TableLookup<'_>, &FrameStateStore) -> Option<BoundValue>>,
+        eval: BoundEvalFn,
     ) {
         let idx = self.entries.len();
         if let Some(query) = source.query {

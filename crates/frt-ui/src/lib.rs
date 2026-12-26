@@ -3,6 +3,7 @@
 pub mod binding;
 pub mod elements;
 pub mod host;
+pub mod list;
 pub mod render;
 
 pub use binding::{
@@ -16,6 +17,9 @@ pub use elements::{
 };
 pub use frt_app::Version;
 pub use host::{HostConfig, HostSignal, HostStats, MasonryHost};
+pub use list::{
+    KeyedList, KeyedListConfig, KeyedListStats, KeyedListWidget, RowSlotBuilder, ScrollAnchor,
+};
 pub use parley::GenericFamily;
 pub use render::{
     CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelRect, RasterResult, RenderError,

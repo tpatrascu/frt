@@ -607,3 +607,348 @@ fn external_3d_participates_in_layout_and_paints_zero_cpu_pixels() {
         }
     }
 }
+
+// ---- Phase C: KeyedList tests ----
+
+fn make_task_rows(range: std::ops::Range<i64>) -> Vec<TaskRow<'static>> {
+    range
+        .map(|id| TaskRow {
+            id,
+            done: id % 5 == 0,
+            title: if id % 2 == 0 {
+                "Even task title"
+            } else {
+                "Odd task title"
+            },
+            due: if id % 7 == 0 { 10 } else { 100 },
+            note: "unbound",
+        })
+        .collect()
+}
+
+fn delta_many(version: u64, changes: &[(Option<TaskRow<'_>>, Option<TaskRow<'_>>)]) -> Bundle {
+    let mut rows = Vec::with_capacity(changes.len() * 2);
+    let mut weights = Vec::with_capacity(changes.len() * 2);
+    for (old, new) in changes {
+        if let Some(o) = old {
+            rows.push(*o);
+            weights.push(-1i64);
+        }
+        if let Some(n) = new {
+            rows.push(*n);
+            weights.push(1i64);
+        }
+    }
+    let batch = make_batch(&rows);
+    let exec = ExecBatch::with_weights(batch, Int64Array::from(weights)).expect("weighted");
+    Bundle::delta(Version(version), Batch::from(exec))
+}
+
+#[test]
+fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
+    use frt_ui::{KeyedList, KeyedListConfig, RawWidget};
+
+    // Build 10,000 tasks with keys 1_000..11_000 (leaving room to insert 500 rows above).
+    let initial_rows = make_task_rows(1_000..11_000);
+    let mut live = LiveTable::<Task>::new();
+    let snap_summary = live
+        .apply_bundle(Bundle::snapshot(Version(1), make_batch(&initial_rows)))
+        .expect("10k snapshot");
+
+    let (width, height) = (1920u32, 1080u32);
+    let list_height = 1044.0; // 29 rows × 36 px
+    let row_height = 36.0;
+
+    let (mut list, list_widget) = KeyedList::<Task, TaskCmd>::new(
+        TASKS_QUERY,
+        KeyedListConfig::new(row_height, f64::from(width), list_height).with_overscan_screens(1.0),
+        |row| {
+            row.checkbox(
+                ColumnMask::of(COL_DONE),
+                |t| t.done,
+                Some(Box::new(|key, next| TaskCmd::Toggle(*key, next))),
+            );
+            row.label(ColumnMask::of(COL_TITLE), |t| Arc::from(t.title));
+            row.when_badge(ColumnMask::of(COL_DUE), |t| is_overdue(t.due), "Overdue");
+        },
+    );
+
+    let root = UiColumn::<TaskCmd>::new()
+        .gap(0.0)
+        .child(Label::new("Tasks (10,000)"))
+        .child(RawWidget(list_widget));
+    let (widget_tree, _bindings) = build_ui(root);
+    let mut host = MasonryHost::new(
+        widget_tree,
+        HostConfig::new(width, height, load_test_fonts()),
+    );
+    let frame_state = FrameStateStore::new();
+    let mut dirty = DirtyRectTracker::new();
+
+    // Initial materialize + first draw.
+    list.sync_with_table(&live, Some(&snap_summary), &frame_state, &mut host, None);
+    let _ = host.redraw_if_needed().expect("initial draw");
+    assert!(!host.needs_redraw());
+    let _ = host.take_signals();
+
+    // Materialized window should be ~2 screens (at scroll_y = 0: visible 29 + 1 screen below),
+    // far smaller than 10,000!
+    assert!(
+        list.allocated_slot_count() <= 100,
+        "expected bounded pool <= 100 slots for 10k rows, got {}",
+        list.allocated_slot_count()
+    );
+    assert_eq!(list.visible_rows_in_viewport().len(), 29);
+
+    // 1. Update 1,000 off-screen rows (keys 5_000..6_000): MUST cause 0 widget edits, 0 layouts,
+    // 0 paints, 0 redraws!
+    let offscreen_changes: Vec<_> = (5_000..6_000)
+        .map(|id| {
+            let old = initial_rows[(id - 1_000) as usize];
+            let new = TaskRow {
+                done: !old.done,
+                title: "Edited offscreen",
+                ..old
+            };
+            (Some(old), Some(new))
+        })
+        .collect();
+    let offscreen_sum = live
+        .apply_bundle(delta_many(2, &offscreen_changes))
+        .expect("offscreen delta");
+
+    let ls0 = list.stats();
+    let hs0 = host.stats();
+    let touched = list.sync_with_table(
+        &live,
+        Some(&offscreen_sum),
+        &frame_state,
+        &mut host,
+        Some((&mut dirty, width, height)),
+    );
+    let lsd = list.stats().delta_since(ls0);
+    let hsd = host.stats().delta_since(hs0);
+    assert_eq!(touched, 0);
+    assert_eq!(lsd.offscreen_updates_skipped, 1_000);
+    assert_eq!(lsd.bindings.bindings_evaluated, 0);
+    assert_eq!(lsd.bindings.bindings_applied, 0);
+    assert_eq!(hsd.layout_passes, 0);
+    assert_eq!(hsd.redraw_calls, 0);
+    assert!(!host.needs_redraw());
+    assert!(host.redraw_if_needed().is_none());
+    assert!(dirty.is_empty());
+
+    // 2. Scroll to row 500 (key 1_500) + fractional offset 12 px, then insert 500 rows ABOVE
+    // (keys 0..500): visible keys and their exact pixel offsets MUST NOT JUMP!
+    list.scroll_to_px(
+        500.0 * row_height + 12.0,
+        &live,
+        &frame_state,
+        &mut host,
+        None,
+    );
+    let _ = host.redraw_if_needed();
+    let before_visible = list.visible_rows_in_viewport();
+    assert_eq!(before_visible[0], (1_500, -12.0));
+    assert_eq!(before_visible[1], (1_501, 24.0));
+
+    let inserted_above: Vec<_> = make_task_rows(0..500)
+        .into_iter()
+        .map(|r| (None, Some(r)))
+        .collect();
+    let insert_sum = live
+        .apply_bundle(delta_many(3, &inserted_above))
+        .expect("insert 500 above");
+
+    let hs0 = host.stats();
+    list.sync_with_table(
+        &live,
+        Some(&insert_sum),
+        &frame_state,
+        &mut host,
+        Some((&mut dirty, width, height)),
+    );
+    let after_visible = list.visible_rows_in_viewport();
+    assert_eq!(
+        after_visible, before_visible,
+        "inserting 500 rows above the viewport must keep exact visible keys and pixel offsets"
+    );
+    assert_eq!(
+        host.stats().delta_since(hs0).layout_passes,
+        0,
+        "key-anchored insert above materialized window must not trigger layout"
+    );
+    assert!(
+        !host.needs_redraw(),
+        "key-anchored insert above materialized window must not trigger redraw"
+    );
+
+    // 3. Delete the anchored row itself (key 1_500): must fall back cleanly to neighbor key 1_501
+    // at its exact previous y offset (24 px) without jumping to row 0!
+    let row_1500 = initial_rows[500];
+    let del_sum = live
+        .apply_bundle(delta_many(4, &[(Some(row_1500), None)]))
+        .expect("delete anchor");
+    list.sync_with_table(&live, Some(&del_sum), &frame_state, &mut host, None);
+    let _ = host.redraw_if_needed();
+    let after_del = list.visible_rows_in_viewport();
+    assert!(
+        after_del.iter().any(|(k, _)| *k == 1_501),
+        "neighbor key 1_501 must stay visible after anchor deletion, got: {:?}",
+        &after_del[..5.min(after_del.len())]
+    );
+
+    // 4. Scroll all the way across all 10,500 rows in increments of 100 rows and back:
+    // pool size MUST remain small and bounded while recycling thousands of slots!
+    let mut pos = 0usize;
+    while pos < live.len() {
+        list.scroll_to_row(pos, &live, &frame_state, &mut host, None);
+        let _ = host.redraw_if_needed();
+        pos += 200;
+    }
+    list.scroll_to_row(
+        live.len().saturating_sub(29),
+        &live,
+        &frame_state,
+        &mut host,
+        None,
+    );
+    let _ = host.redraw_if_needed();
+
+    assert!(
+        list.allocated_slot_count() <= 110,
+        "row widget pool must stay bounded across 10k scroll, got {}",
+        list.allocated_slot_count()
+    );
+    assert!(
+        list.stats().slots_recycled > 1_000,
+        "expected heavy slot recycling across 10k scroll, got {}",
+        list.stats().slots_recycled
+    );
+
+    // Clicking a recycled row's checkbox must emit the NEW row's key!
+    let visible_bottom = list.visible_rows_in_viewport();
+    let (target_key, _) = visible_bottom[0];
+    let cb_id = list.row_focusables(&target_key).expect("focusables")[0];
+    let cb_rect = host.widget_window_rect(cb_id).expect("cb rect");
+    let _ = host.take_signals();
+    click_at(
+        &mut host,
+        (cb_rect.x0 + cb_rect.x1) * 0.5,
+        (cb_rect.y0 + cb_rect.y1) * 0.5,
+    );
+    let signals = host.take_signals();
+    let mut outbox = CommandOutbox::new();
+    list.dispatch_signals(&signals, &mut outbox);
+    let expected_next = !live.get(&target_key).unwrap().done;
+    assert_eq!(
+        outbox.take_all(),
+        vec![TaskCmd::Toggle(target_key, expected_next)]
+    );
+}
+
+#[test]
+fn keyed_list_pins_focused_row_across_5000_row_scroll_and_preserves_cursor() {
+    use frt_ui::{KeyedList, KeyedListConfig, RawWidget};
+    use masonry::widgets::TextArea;
+    use masonry_core::core::{Ime, TextEvent};
+
+    let initial_rows = make_task_rows(0..6_000);
+    let mut live = LiveTable::<Task>::new();
+    let snap = live
+        .apply_bundle(Bundle::snapshot(Version(1), make_batch(&initial_rows)))
+        .expect("6k snapshot");
+
+    let (width, height) = (800u32, 400u32);
+    let row_height = 40.0;
+    let (mut list, list_widget) = KeyedList::<Task, TaskCmd>::new(
+        TASKS_QUERY,
+        KeyedListConfig::new(row_height, f64::from(width), f64::from(height))
+            .with_overscan_screens(0.5),
+        |row| {
+            row.text_input(
+                ColumnMask::of(COL_TITLE),
+                |t| Arc::from(t.title),
+                None,
+                None,
+                None,
+            );
+        },
+    );
+
+    let root = UiColumn::<TaskCmd>::new()
+        .gap(0.0)
+        .child(RawWidget(list_widget));
+    let (widget_tree, _) = build_ui(root);
+    let mut host = MasonryHost::new(
+        widget_tree,
+        HostConfig::new(width, height, load_test_fonts()),
+    );
+    let frame_state = FrameStateStore::new();
+
+    list.sync_with_table(&live, Some(&snap), &frame_state, &mut host, None);
+    let _ = host.redraw_if_needed();
+
+    // Focus row 10's TextArea, edit text and place caret at byte 6.
+    let target_key = 10i64;
+    let orig_row_widget = list
+        .row_widget_id(&target_key)
+        .expect("row 10 materialized");
+    let area_id = list.row_focusables(&target_key).expect("row 10 focusables")[0];
+    assert!(host.focus_on(Some(area_id)));
+    host.edit_widget(area_id, |mut w| {
+        let mut area = w.downcast::<TextArea<true>>();
+        TextArea::reset_text(&mut area, "hello world");
+        TextArea::select_byte_range(&mut area, 6, 6);
+    });
+    let _ = host.redraw_if_needed();
+    assert_eq!(host.focused_widget(), Some(area_id));
+
+    // Scroll 5,000 rows away! Row 10 MUST stay pinned (not recycled) and keep focus.
+    list.scroll_to_row(5_000, &live, &frame_state, &mut host, None);
+    let _ = host.redraw_if_needed();
+
+    assert_eq!(
+        host.focused_widget(),
+        Some(area_id),
+        "focused row must retain focus when scrolled 5,000 rows away"
+    );
+    assert_eq!(
+        list.row_widget_id(&target_key),
+        Some(orig_row_widget),
+        "focused row widget must remain pinned to key 10"
+    );
+    assert!(
+        list.stats().pinned_focus_saves >= 1,
+        "expected pinned_focus_saves >= 1"
+    );
+    assert!(
+        !list
+            .visible_rows_in_viewport()
+            .iter()
+            .any(|(k, _)| *k == target_key),
+        "pinned off-screen row must not report as visible in viewport"
+    );
+
+    // Scroll all the way back to row 0: row 10 returns with the EXACT same WidgetId, focus,
+    // text, and caret at byte 6!
+    list.scroll_to_row(0, &live, &frame_state, &mut host, None);
+    let _ = host.redraw_if_needed();
+
+    assert_eq!(list.row_widget_id(&target_key), Some(orig_row_widget));
+    assert_eq!(host.focused_widget(), Some(area_id));
+
+    // Commit text via IME at the preserved caret position (byte 6 -> "hello !world").
+    host.handle_text_event(TextEvent::Ime(Ime::Commit("!".to_string())));
+    let text_after = host
+        .get_widget(area_id)
+        .expect("area exists")
+        .downcast::<TextArea<true>>()
+        .expect("TextArea")
+        .text()
+        .to_string();
+    assert_eq!(
+        text_after, "hello !world",
+        "preserved cursor must insert right at byte 6 after round-trip scroll"
+    );
+}

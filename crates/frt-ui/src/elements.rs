@@ -560,12 +560,11 @@ impl<C> Element<C> for External3D {
     }
 }
 
+type ChildBuilder<C> = Box<dyn FnOnce(&mut BuildCx<C>) -> NewWidget<dyn Widget>>;
+
 enum FlexChild<C> {
-    Fixed(Box<dyn FnOnce(&mut BuildCx<C>) -> NewWidget<dyn Widget>>),
-    Flex(
-        Box<dyn FnOnce(&mut BuildCx<C>) -> NewWidget<dyn Widget>>,
-        f64,
-    ),
+    Fixed(ChildBuilder<C>),
+    Flex(ChildBuilder<C>, f64),
 }
 
 /// Horizontal retained container (`Flex::row`).
