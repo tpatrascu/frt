@@ -1,0 +1,11 @@
+[package]
+name = "frt-app"
+description = "What an app works with: live tables over the rows of its queries"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+fdb-query.workspace = true

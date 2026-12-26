@@ -1,5 +1,7 @@
-//! Random runs that compare `frt-sync` and `frt-store` with simple versions of the same rules.
+//! Random runs that compare `frt-sync`, `frt-store` and `frt-app` with simple versions of the same rules.
 
+mod app_table;
+mod app_window;
 mod apps;
 mod bytes;
 mod crash_copy;
@@ -27,7 +29,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|ipc-decode|ipc-runs] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|ipc-decode|ipc-runs|app-table] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -53,10 +55,12 @@ enum Test {
     IpcDecode,
     /// Seeded random IPC protocol runs with reference model and shrinker.
     IpcRuns,
+    /// Bundles for the tables of an app, also with a second thread and with ranges of long lists.
+    AppTable,
 }
 
 impl Test {
-    const ALL: [Test; 11] = [
+    const ALL: [Test; 12] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -68,6 +72,7 @@ impl Test {
         Test::Twins,
         Test::IpcDecode,
         Test::IpcRuns,
+        Test::AppTable,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
 
@@ -84,6 +89,7 @@ impl Test {
             Test::Twins => "twins",
             Test::IpcDecode => "ipc-decode",
             Test::IpcRuns => "ipc-runs",
+            Test::AppTable => "app-table",
         }
     }
 }
@@ -172,6 +178,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut twins = twins::Counts::default();
     let mut ipc_decode = ipc::DecodeCounts::default();
     let mut ipc_runs = ipc_runs::RunCounts::default();
+    let mut app_table = app_table::Counts::default();
     // The small limit for rows would refuse most statements that change several.
     let wide = schema.clone().with_row_limit(1 << 20);
     let old_copies = test == Test::OldCopies;
@@ -191,6 +198,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::Twins => twins::run(&wide, seed, &mut twins),
             Test::IpcDecode => ipc::run_decode(seed, &mut ipc_decode),
             Test::IpcRuns => ipc_runs::run_protocol(seed, &mut ipc_runs),
+            Test::AppTable => app_table::run(seed, &mut app_table),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
         .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
@@ -209,6 +217,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Twins => (twins.calls, twins.all(), twins.too_rare()),
         Test::IpcDecode => (ipc_decode.inputs, ipc_decode.all(), ipc_decode.too_rare()),
         Test::IpcRuns => (ipc_runs.steps, ipc_runs.all(), ipc_runs.too_rare()),
+        Test::AppTable => (app_table.steps, app_table.all(), app_table.too_rare()),
     };
     println!("{total} steps in {:.1?}", start.elapsed());
     for (name, count) in counts {

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/frt-app",
     "crates/frt-app-schema",
     "crates/frt-sync",
     "crates/frt-store",
@@ -19,6 +20,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+frt-app = { path = "crates/frt-app" }
 frt-ipc = { path = "crates/frt-ipc" }
 frt-ipc-gen = { path = "crates/frt-ipc-gen" }
 frt-sandbox = { path = "crates/frt-sandbox" }

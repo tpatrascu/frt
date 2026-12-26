@@ -436,6 +436,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "frt-app"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "fdb-query",
+]
+
+[[package]]
 name = "frt-app-schema"
 version = "0.1.0"
 dependencies = [
@@ -506,6 +515,8 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "fdb",
+ "fdb-query",
+ "frt-app",
  "frt-ipc",
  "frt-ipc-gen",
  "frt-store",
