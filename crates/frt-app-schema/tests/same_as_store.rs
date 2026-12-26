@@ -15,8 +15,8 @@ use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
+use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo, UniqueIndex};
-use frt_sync::tx::DeviceId;
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
@@ -277,7 +277,7 @@ fn the_same_statements_are_refused_as_by_the_store() {
     let dir = TempDir(dir);
     std::fs::create_dir_all(&dir.0).unwrap();
     let me = Identity {
-        device: DeviceId(1),
+        device: DeviceKey::from_u64_id(1),
         person: Person(1),
     };
     // The refused ones are expected, so nothing is logged.
