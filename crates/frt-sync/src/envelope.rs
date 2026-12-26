@@ -540,33 +540,72 @@ impl HomeCheckpoint {
     }
 }
 
-/// One ordered item inside an [`OrderBatch`]: a signed, encrypted [`Envelope`].
+/// One ordered slice of an [`Envelope`] inside an [`OrderBatch`].
+///
+/// Usually `skip == 0` and `take == envelope.count`. When the home splits a multi-item envelope
+/// across database transactions (at `MAX_PORTION_ROW_BYTES`) or skips an already-ordered prefix,
+/// `skip` and `take` select the exact sub-slice while preserving the author's original signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderedItem {
     pub envelope: Envelope,
+    pub skip: u32,
+    pub take: u32,
 }
 
 impl OrderedItem {
+    pub fn full(envelope: Envelope) -> Self {
+        let take = envelope.count;
+        Self {
+            envelope,
+            skip: 0,
+            take,
+        }
+    }
+
+    pub fn slice(envelope: Envelope, skip: u32, take: u32) -> Result<Self, Malformed> {
+        if take == 0
+            || skip
+                .checked_add(take)
+                .is_none_or(|end| end > envelope.count)
+        {
+            return Err(Malformed::WrongCount(take as usize));
+        }
+        Ok(Self {
+            envelope,
+            skip,
+            take,
+        })
+    }
+
     pub fn encoded_len(&self) -> usize {
-        self.envelope.encoded_len()
+        4 + self.envelope.encoded_len() + 4 + 4
     }
 
     pub fn write_to(&self, out: &mut Writer) {
+        let content_len = self.envelope.encoded_len() + 4 + 4;
+        out.length(content_len);
         self.envelope.write_to(out);
+        out.bytes(&self.skip.to_le_bytes());
+        out.bytes(&self.take.to_le_bytes());
     }
 
     pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
-        Ok(Self {
-            envelope: Envelope::read_from(input)?,
-        })
+        let mut rec = input.record()?;
+        let envelope = Envelope::read_from(&mut rec)?;
+        let skip = u32::from_le_bytes(rec.array()?);
+        let take = u32::from_le_bytes(rec.array()?);
+        rec.end()?;
+        Self::slice(envelope, skip, take)
     }
 }
 
 /// Home-signed batch of ordered encrypted envelopes.
 ///
-/// The home signs `(space_tag, term, first_number, before_hash, after_hash, [envelope_hashes])`
+/// The home signs `(space_tag, term, first_number, before_hash, after_hash, [slice+envelope_hash])`
 /// without needing to decrypt the envelopes, enabling both blind mailbox homes (O2) and
-/// peer-to-peer relaying of authentic log slices.
+/// peer-to-peer relaying of authentic log slices. Each batch also carries the home's
+/// `HomeCheckpoint` signature at `last_number()` so any receiving peer immediately holds a
+/// verifiable checkpoint at the end of the batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrderBatch {
     pub space_tag: SpaceTag,
@@ -576,6 +615,7 @@ pub struct OrderBatch {
     pub after_hash: Hash,
     pub entries: Vec<OrderedItem>,
     pub home_sig: Signature,
+    pub checkpoint_sig: Signature,
 }
 
 impl OrderBatch {
@@ -587,7 +627,7 @@ impl OrderBatch {
         after_hash: Hash,
         entries: &[OrderedItem],
     ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + 8 + 8 + 32 + 32 + 4 + entries.len() * 32);
+        let mut out = Vec::with_capacity(32 + 8 + 8 + 32 + 32 + 4 + entries.len() * 40);
         out.extend_from_slice(&space_tag.0);
         out.extend_from_slice(&term.to_le_bytes());
         out.extend_from_slice(&first_number.to_le_bytes());
@@ -595,16 +635,18 @@ impl OrderBatch {
         out.extend_from_slice(&after_hash.0);
         out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
         for item in entries {
+            out.extend_from_slice(&item.skip.to_le_bytes());
+            out.extend_from_slice(&item.take.to_le_bytes());
             out.extend_from_slice(&item.envelope.content_hash().0);
         }
         out
     }
 
-    /// Total number of individual log entries carried across all envelopes in this batch.
+    /// Total number of individual log entries carried across all envelope slices in this batch.
     pub fn total_entries(&self) -> Option<u64> {
-        self.entries.iter().try_fold(0u64, |acc, item| {
-            acc.checked_add(u64::from(item.envelope.count))
-        })
+        self.entries
+            .iter()
+            .try_fold(0u64, |acc, item| acc.checked_add(u64::from(item.take)))
     }
 
     /// Log number of the last entry in this batch.
@@ -616,7 +658,18 @@ impl OrderBatch {
         self.first_number.checked_add(total - 1)
     }
 
-    /// Construct and sign an `OrderBatch` with the home device's secret key.
+    /// Extract the home-signed checkpoint at the end of this batch (`last_number()`, `after_hash`).
+    pub fn checkpoint(&self) -> Option<HomeCheckpoint> {
+        Some(HomeCheckpoint {
+            space_tag: self.space_tag,
+            term: self.term,
+            log_number: self.last_number()?,
+            log_hash: self.after_hash,
+            home_sig: self.checkpoint_sig,
+        })
+    }
+
+    /// Construct and sign an `OrderBatch` (and its trailing `HomeCheckpoint`) with the home key.
     pub fn sign(
         home: &DeviceSecret,
         space_tag: SpaceTag,
@@ -626,11 +679,19 @@ impl OrderBatch {
         after_hash: Hash,
         entries: Vec<OrderedItem>,
     ) -> Result<Self, CryptoError> {
+        for item in &entries {
+            if item.take == 0
+                || item
+                    .skip
+                    .checked_add(item.take)
+                    .is_none_or(|end| end > item.envelope.count)
+            {
+                return Err(CryptoError::InvalidSignature);
+            }
+        }
         let total = entries
             .iter()
-            .try_fold(0u64, |acc, item| {
-                acc.checked_add(u64::from(item.envelope.count))
-            })
+            .try_fold(0u64, |acc, item| acc.checked_add(u64::from(item.take)))
             .ok_or(CryptoError::InvalidSignature)?;
         if total == 0 || total > MESSAGE_LIMIT.count as u64 {
             return Err(CryptoError::InvalidSignature);
@@ -647,6 +708,8 @@ impl OrderBatch {
             &entries,
         );
         let home_sig = home.sign(DOMAIN_ORDER_BATCH, &body);
+        let last_number = first_number + total - 1;
+        let cp = HomeCheckpoint::sign(home, space_tag, term, last_number, after_hash);
         Ok(Self {
             space_tag,
             term,
@@ -655,11 +718,22 @@ impl OrderBatch {
             after_hash,
             entries,
             home_sig,
+            checkpoint_sig: cp.home_sig,
         })
     }
 
-    /// Strictly verify only the home's signature over this batch (one Ed25519 verify).
+    /// Strictly verify the home's signatures over this batch and its trailing checkpoint.
     pub fn verify_home(&self, home: DeviceKey) -> Result<(), CryptoError> {
+        for item in &self.entries {
+            if item.take == 0
+                || item
+                    .skip
+                    .checked_add(item.take)
+                    .is_none_or(|end| end > item.envelope.count)
+            {
+                return Err(CryptoError::InvalidSignature);
+            }
+        }
         let total = self.total_entries().ok_or(CryptoError::InvalidSignature)?;
         if total == 0 || total > MESSAGE_LIMIT.count as u64 {
             return Err(CryptoError::InvalidSignature);
@@ -675,7 +749,9 @@ impl OrderBatch {
             self.after_hash,
             &self.entries,
         );
-        home.verify(DOMAIN_ORDER_BATCH, &body, &self.home_sig)
+        home.verify(DOMAIN_ORDER_BATCH, &body, &self.home_sig)?;
+        let cp = self.checkpoint().ok_or(CryptoError::InvalidSignature)?;
+        cp.verify(home)
     }
 
     /// Strictly verify both the home's batch signature and every contained envelope's signature.
@@ -689,12 +765,12 @@ impl OrderBatch {
 
     pub fn encoded_len(&self) -> usize {
         let items_len: usize = self.entries.iter().map(OrderedItem::encoded_len).sum();
-        4 + 32 + 8 + 8 + 32 + 32 + 4 + items_len + 64
+        4 + 32 + 8 + 8 + 32 + 32 + 4 + items_len + 64 + 64
     }
 
     pub fn write_to(&self, out: &mut Writer) {
         let items_len: usize = self.entries.iter().map(OrderedItem::encoded_len).sum();
-        let content_len = 32 + 8 + 8 + 32 + 32 + 4 + items_len + 64;
+        let content_len = 32 + 8 + 8 + 32 + 32 + 4 + items_len + 64 + 64;
         out.length(content_len);
         out.bytes(&self.space_tag.0);
         out.long(self.term);
@@ -706,6 +782,7 @@ impl OrderBatch {
             item.write_to(out);
         }
         out.bytes(&self.home_sig.0);
+        out.bytes(&self.checkpoint_sig.0);
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -725,13 +802,11 @@ impl OrderBatch {
         if count == 0 || count > MESSAGE_LIMIT.count {
             return Err(Malformed::WrongCount(count));
         }
-        let min_env = 4 + ENVELOPE_HEADER_LEN + 4 + AEAD_TAG_LEN + 64;
-        let entries = rec.list(count, min_env, OrderedItem::read_from)?;
+        let min_item = 4 + 4 + ENVELOPE_HEADER_LEN + 4 + AEAD_TAG_LEN + 64 + 8;
+        let entries = rec.list(count, min_item, OrderedItem::read_from)?;
         let total = entries
             .iter()
-            .try_fold(0u64, |acc, item| {
-                acc.checked_add(u64::from(item.envelope.count))
-            })
+            .try_fold(0u64, |acc, item| acc.checked_add(u64::from(item.take)))
             .ok_or(Malformed::WrongCount(usize::MAX))?;
         if total == 0 || total > MESSAGE_LIMIT.count as u64 {
             return Err(Malformed::WrongCount(total as usize));
@@ -740,6 +815,7 @@ impl OrderBatch {
             return Err(Malformed::WrongNumber(first_number));
         }
         let home_sig = Signature(rec.array()?);
+        let checkpoint_sig = Signature(rec.array()?);
         rec.end()?;
         Ok(Self {
             space_tag,
@@ -749,6 +825,7 @@ impl OrderBatch {
             after_hash,
             entries,
             home_sig,
+            checkpoint_sig,
         })
     }
 
@@ -958,7 +1035,7 @@ mod tests {
             1,
             before,
             after,
-            vec![OrderedItem { envelope: env }],
+            vec![OrderedItem::full(env.clone())],
         )
         .unwrap();
         assert_eq!(batch.total_entries(), Some(2));
@@ -968,7 +1045,27 @@ mod tests {
         assert!(batch.verify_home(fake_home.public()).is_err());
         assert_strictly_canonical(&batch, OrderBatch::encode, OrderBatch::decode);
 
-        // Altering after_hash, term, first_number, or envelope invalidates home_sig.
+        // Slicing an envelope preserves author signature and updates total_entries/last_number.
+        let sliced = OrderBatch::sign(
+            &home,
+            tag,
+            1,
+            5,
+            before,
+            after,
+            vec![OrderedItem::slice(env, 1, 1).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(sliced.total_entries(), Some(1));
+        assert_eq!(sliced.last_number(), Some(5));
+        assert!(sliced.verify_all(home.public()).is_ok());
+        assert_strictly_canonical(&sliced, OrderBatch::encode, OrderBatch::decode);
+        assert_eq!(
+            sliced.checkpoint().unwrap(),
+            HomeCheckpoint::sign(&home, tag, 1, 5, after)
+        );
+
+        // Altering after_hash, term, first_number, checkpoint_sig, skip/take, or envelope fails.
         let mut bad_after = batch.clone();
         bad_after.after_hash.0[0] ^= 1;
         assert!(bad_after.verify_home(home.public()).is_err());
@@ -980,6 +1077,14 @@ mod tests {
         let mut bad_env = batch.clone();
         bad_env.entries[0].envelope.body[0] ^= 1;
         assert!(bad_env.verify_home(home.public()).is_err());
+
+        let mut bad_cp_sig = batch.clone();
+        bad_cp_sig.checkpoint_sig.0[0] ^= 1;
+        assert!(bad_cp_sig.verify_home(home.public()).is_err());
+
+        let mut bad_slice = batch.clone();
+        bad_slice.entries[0].take = 1;
+        assert!(bad_slice.verify_home(home.public()).is_err());
 
         let cp = HomeCheckpoint::sign(&home, tag, 1, 2, after);
         assert!(cp.verify(home.public()).is_ok());

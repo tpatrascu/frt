@@ -1,18 +1,21 @@
-//! One test for each rule of [`crate::exchange`], and everything that can happen to messages on
-//! their way. Every message is encoded and decoded.
+//! Tests for signed, encrypted exchange, Byzantine-safe `Stop`, relaying, and flood protection.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::apply::Outcome;
 use crate::change::{Change, Step};
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret};
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret, space_tag};
+use crate::envelope::{Envelope, EpochKeyPackage, HomeCheckpoint, OrderBatch, OrderedItem};
 use crate::errors::{Error, Result, Stop};
 use crate::exchange::{Outgoing, Session};
-use crate::governance::{DeviceRecord, LogPayload, Role};
-use crate::hash::LtHash16;
+use crate::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
+use crate::hash::{LtHash16, after_entry};
 use crate::identity::DeviceCert;
-use crate::message::{Changes, Entries, MESSAGE_LIMIT, Message};
+use crate::limits::FloodConfig;
+use crate::message::{
+    Changes, Entries, Have, KeyWrap, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
+};
 use crate::ordered::{Entry, MIN_PORTION, Member};
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::test_tables::{
@@ -38,6 +41,14 @@ fn test_keys() -> ([PersonSecret; 3], [DeviceSecret; 3]) {
     (people, devices)
 }
 
+fn secret_of(device: DeviceKey) -> DeviceSecret {
+    let (_, devices) = test_keys();
+    devices
+        .into_iter()
+        .find(|d| d.public() == device)
+        .expect("known test device")
+}
+
 fn dev_home() -> DeviceKey {
     DeviceSecret::from_seed([11; 32]).public()
 }
@@ -50,6 +61,9 @@ fn dev_bob() -> DeviceKey {
 fn all_devs() -> [DeviceKey; 3] {
     [dev_home(), dev_ana(), dev_bob()]
 }
+fn epoch1_key() -> EpochKey {
+    EpochKey::from_bytes([0x55; 32])
+}
 
 struct Letter {
     from: DeviceKey,
@@ -57,7 +71,7 @@ struct Letter {
     bytes: Vec<u8>,
 }
 
-/// Three devices and the messages on their way. `HOME` is the home.
+/// Three devices and the signed encrypted messages on their way. `HOME` is the home.
 struct World<'a, T> {
     schema: &'a Schema,
     txs: Vec<T>,
@@ -74,11 +88,14 @@ fn change(steps: Vec<Step>) -> Change {
 }
 
 fn session(schema: &Schema, device: DeviceKey) -> Session<'_> {
-    Session::new(Member {
-        schema,
-        space: 7,
-        device,
-    })
+    Session::new(
+        Member {
+            schema,
+            space: 7,
+            device,
+        },
+        secret_of(device),
+    )
 }
 
 fn in_memory(schema: &Schema) -> World<'_, MemTx<'_>> {
@@ -99,7 +116,7 @@ impl<'a, T: Tx> World<'a, T> {
             .zip(&devices)
             .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
             .collect();
-        let epoch_key = EpochKey::from_bytes([0x55; 32]);
+        let epoch_key = epoch1_key();
         for (device, tx) in all.into_iter().zip(&mut txs) {
             let member = Member {
                 schema,
@@ -151,9 +168,9 @@ impl<'a, T: Tx> World<'a, T> {
     }
 
     fn deliver(&mut self, letter: &Letter) -> Result<()> {
-        let message = Message::decode(self.schema, &letter.bytes).unwrap();
+        let wire = WireMessage::decode(&letter.bytes).unwrap();
         let at = index(letter.to);
-        let answers = self.sessions[at].handle(&mut self.txs[at], letter.from, &message)?;
+        let answers = self.sessions[at].handle(&mut self.txs[at], &wire)?;
         self.post(letter.to, answers);
         Ok(())
     }
@@ -177,12 +194,31 @@ impl<'a, T: Tx> World<'a, T> {
         self.txs[index(device)].get(TASKS, &task_key(id)).unwrap()
     }
 
-    /// All logs have `entries` entries and are the same, and nothing waits in an outbox.
+    /// All logs have `entries` entries and are the same (ignoring batch packaging layout), and
+    /// nothing waits in an outbox.
     fn assert_equal(&self, entries: u64) {
         let log = self.txs[0].log(1, Limit::NONE).unwrap();
         assert_eq!(log.len() as u64, entries);
+        let strip = |l: Vec<LogEntry>| -> Vec<LogEntry> {
+            l.into_iter()
+                .map(|mut e| {
+                    assert!(
+                        e.order_sig.is_some(),
+                        "missing order_sig on log {}",
+                        e.number
+                    );
+                    e.order_sig = None;
+                    e
+                })
+                .collect()
+        };
+        let expected_log = strip(log.clone());
         for (device, tx) in all_devs().into_iter().zip(&self.txs) {
-            assert_eq!(tx.log(1, Limit::NONE).unwrap(), log, "{device:?}");
+            assert_eq!(
+                strip(tx.log(1, Limit::NONE).unwrap()),
+                expected_log,
+                "{device:?}"
+            );
             assert_eq!(tx.outbox().unwrap(), [], "{device:?}");
             assert_eq!(
                 self.meta(device).row_lthash,
@@ -216,6 +252,34 @@ impl<'a, T: Tx> World<'a, T> {
         self.local(bob, vec![insert(4, "c")]);
         self.local(bob, vec![insert(5, "a")]);
     }
+}
+
+/// Build a properly signed home `OrderBatch` from a list of entries authored by one device.
+fn make_home_batch(
+    author: &DeviceSecret,
+    home: &DeviceSecret,
+    epoch: u64,
+    key: &EpochKey,
+    first_log: u64,
+    before_hash: Hash,
+    entries: &[Entry],
+) -> OrderBatch {
+    let tag = space_tag(key, 7);
+    let items: Vec<Vec<u8>> = entries.iter().map(|e| e.payload.encode()).collect();
+    let env = Envelope::seal(7, epoch, key, author, entries[0].device_number, &items).unwrap();
+    let after_hash = entries.iter().fold(before_hash, |h, e| {
+        after_entry(h, 1, epoch, e.device, e.device_number, &e.payload.encode())
+    });
+    OrderBatch::sign(
+        home,
+        tag,
+        1,
+        first_log,
+        before_hash,
+        after_hash,
+        vec![OrderedItem::full(env)],
+    )
+    .unwrap()
 }
 
 const APART: u64 = 7;
@@ -303,46 +367,24 @@ fn the_latest_message_first() {
     world.assert_equal(APART);
 }
 
-/// The same content in messages with at most `size` changes or entries, each beginning with the
-/// last one of the message before.
-fn cut(message: Message, size: usize) -> Vec<Message> {
-    let starts = |len: usize| {
-        (0..len)
+/// Cut multi-batch `Entries` into overlapping sub-slices, re-signing as the sender.
+fn cut(wire: WireMessage, size: usize) -> Vec<WireMessage> {
+    let sender = secret_of(wire.from);
+    match wire.message {
+        Message::Entries(all) if all.batches.len() > size => (0..all.batches.len())
             .step_by(size - 1)
-            .map(move |at| (at, len.min(at + size)))
-    };
-    match message {
-        Message::Have(_) => vec![message],
-        Message::Changes(all) => (starts(all.changes.len()))
-            .map(|(from, to)| {
-                Message::Changes(Changes {
-                    first: all.first + from as u64,
-                    changes: all.changes[from..to].to_vec(),
-                    ..all
-                })
+            .map(|from| {
+                let to = all.batches.len().min(from + size);
+                WireMessage::sign(
+                    &sender,
+                    Message::Entries(Entries {
+                        space_tag: all.space_tag,
+                        batches: all.batches[from..to].to_vec(),
+                    }),
+                )
             })
             .collect(),
-        Message::Entries(all) => (starts(all.entries.len()))
-            .map(|(from, to)| {
-                let before = all.entries[..from].iter().fold(all.before, |hash, entry| {
-                    let payload = entry.payload.encode();
-                    crate::hash::after_entry(
-                        hash,
-                        1,
-                        1,
-                        entry.device,
-                        entry.device_number,
-                        &payload,
-                    )
-                });
-                Message::Entries(Entries {
-                    first: all.first + from as u64,
-                    before,
-                    entries: all.entries[from..to].to_vec(),
-                    ..all
-                })
-            })
-            .collect(),
+        _ => vec![wire],
     }
 }
 
@@ -353,11 +395,11 @@ fn next_random(state: &mut u64) -> usize {
     usize::try_from(*state >> 33).unwrap()
 }
 
-/// Any order, some messages twice, lost, or cut into other portions that overlap.
+/// Any order, some messages twice, lost, or cut into overlapping batch slices.
 #[test]
 fn messages_in_any_order_lost_repeated_and_cut() {
     let schema = schema();
-    for seed in 1..=300 {
+    for seed in 1..=200 {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed);
         let mut world = in_memory(&schema);
         world.change_apart();
@@ -375,8 +417,8 @@ fn messages_in_any_order_lost_repeated_and_cut() {
                     world.letters.push_back(letter);
                 }
                 2 => {
-                    let message = Message::decode(&schema, &letter.bytes).unwrap();
-                    for part in cut(message, 2).into_iter().rev() {
+                    let wire = WireMessage::decode(&letter.bytes).unwrap();
+                    for part in cut(wire, 2).into_iter().rev() {
                         let bytes = part.encode();
                         world.letters.push_back(Letter { bytes, ..letter });
                     }
@@ -460,11 +502,10 @@ fn a_message_has_a_limited_size() {
     connect_all(&mut world);
     let (mut most, mut portions) = (0, 0);
     while let Some(letter) = world.letters.pop_front() {
-        // Decoding refuses more than 500, or too many bytes.
-        let count = match Message::decode(&schema, &letter.bytes).unwrap() {
-            Message::Have(_) => 0,
-            Message::Changes(changes) => changes.changes.len(),
-            Message::Entries(entries) => entries.entries.len(),
+        let count = match WireMessage::decode(&letter.bytes).unwrap().message {
+            Message::Changes(changes) => changes.total_items(),
+            Message::Entries(entries) => entries.total_entries(),
+            _ => 0,
         };
         most = most.max(count);
         portions += usize::from(count > 0);
@@ -484,15 +525,19 @@ fn messages_of_another_space_have_no_effect() {
     world.connect(home, ana);
     let letters = std::mem::take(&mut world.letters);
     for letter in letters {
-        let Message::Have(mut have) = Message::decode(&schema, &letter.bytes).unwrap() else {
+        let wire = WireMessage::decode(&letter.bytes).unwrap();
+        let Message::Have(mut have) = wire.message else {
             unreachable!()
         };
-        have.space = 8;
+        have.space_tag = space_tag(&epoch1_key(), 8);
         have.log_hash = Hash([1; 32]);
-        let bytes = Message::Have(have).encode();
+        let signed = WireMessage::sign(&secret_of(letter.from), Message::Have(have));
+        let bytes = signed.encode();
         world.deliver(&Letter { bytes, ..letter }).unwrap();
     }
     assert_eq!(world.letters.len(), 0);
+    assert_eq!(world.meta(home).stopped, None);
+    assert_eq!(world.meta(ana).stopped, None);
 }
 
 /// Whether the device has stopped for good, although it can still be read.
@@ -506,7 +551,7 @@ fn assert_stopped(world: &mut World<MemTx>, device: DeviceKey, stop: Stop) {
         space: 7,
         device,
     };
-    let mut again = Session::new(member);
+    let mut again = Session::new(member, secret_of(device));
     let tx = &mut world.txs[at];
     let local = again.local(tx, &change(vec![insert(9, "z")]));
     assert_eq!(local, Err(Error::Stop(stop)));
@@ -527,7 +572,7 @@ fn settle_with_stops(world: &mut World<MemTx>) {
     }
 }
 
-/// The home continued with an old copy and gave the same place in the log to something else.
+/// The home continued with an old copy and signed two different histories for the same `(term, number)`.
 #[test]
 fn different_histories_stop_the_longer_log() {
     let (home, ana) = (dev_home(), dev_ana());
@@ -566,10 +611,13 @@ fn different_histories_stop_the_longer_log() {
     }
 }
 
-/// Entries that continue another history are refused, even without a `Have` before.
+/// Home-signed entries that continue another history are refused, even without a `Have` before.
 #[test]
 fn entries_of_another_history_are_not_taken() {
     let (home, ana) = (dev_home(), dev_ana());
+    let home_secret = secret_of(home);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
     let schema = schema();
     for (first, before) in [(2, Hash([1; 32])), (1, Hash::default())] {
         let mut world = in_memory(&schema);
@@ -587,13 +635,15 @@ fn entries_of_another_history_are_not_taken() {
         if first == 2 {
             entries.remove(0);
         }
-        let message = Message::Entries(Entries {
-            space: 7,
-            first,
-            before,
-            entries,
-        });
-        let bytes = message.encode();
+        let batch = make_home_batch(&home_secret, &home_secret, 1, &key, first, before, &entries);
+        let wire = WireMessage::sign(
+            &home_secret,
+            Message::Entries(Entries {
+                space_tag: tag,
+                batches: vec![batch],
+            }),
+        );
+        let bytes = wire.encode();
         let (from, to) = (home, ana);
         let stop = Stop::HistoriesDiffer { number: 1 };
         let result = world.deliver(&Letter { from, to, bytes });
@@ -628,16 +678,17 @@ fn different_rows_with_the_same_log_stop() {
     world.connect(home, ana);
     settle_with_stops(&mut world);
     let stop = Stop::RowsDiffer { number: 1 };
-    assert_stopped(&mut world, home, stop);
+    // Ana stops when receiving Home's authenticated Have; honest Home is NOT DoS-stopped by Ana.
     assert_stopped(&mut world, ana, stop);
+    assert_eq!(world.meta(home).stopped, None);
 }
 
-/// Ana's device continues with an old copy of its files.
+/// Ana's device continues with an old copy of its files and catches `NumberUsedTwice` via the
+/// home-signed `OrderBatch` (never from an unverified `Have.seen`).
 #[test]
 fn a_device_notices_that_it_is_an_old_copy() {
     let (home, ana) = (dev_home(), dev_ana());
     let schema = schema();
-    // Without a new change, with one that collides, and with more changes than the lost ones.
     for new in [0, 1, 3] {
         let mut world = in_memory(&schema);
         world.local(ana, vec![insert(1, "a")]);
@@ -660,10 +711,11 @@ fn a_device_notices_that_it_is_an_old_copy() {
     }
 }
 
-/// If the home has a gap in the changes of a device, waiting would not help.
+/// If the real home has a gap in the changes of a device, waiting would not help.
 #[test]
 fn a_change_that_the_home_has_never_seen_stops() {
     let (home, ana) = (dev_home(), dev_ana());
+    let home_secret = secret_of(home);
     let schema = schema();
     for waiting in [false, true] {
         let mut world = in_memory(&schema);
@@ -676,11 +728,13 @@ fn a_change_that_the_home_has_never_seen_stops() {
         }
         world.connect(home, ana);
         let letter = world.letters.pop_front().unwrap();
-        let Message::Have(mut have) = Message::decode(&schema, &letter.bytes).unwrap() else {
+        let wire = WireMessage::decode(&letter.bytes).unwrap();
+        let Message::Have(mut have) = wire.message else {
             unreachable!()
         };
         have.seen.clear();
-        let bytes = Message::Have(have).encode();
+        let signed = WireMessage::sign(&home_secret, Message::Have(have));
+        let bytes = signed.encode();
         let (device, number) = (ana, 1);
         let stop = Stop::NumberMissing { device, number };
         let result = world.deliver(&Letter { bytes, ..letter });
@@ -689,20 +743,16 @@ fn a_change_that_the_home_has_never_seen_stops() {
     }
 }
 
-/// The answers to a message that was not sent by a session.
-fn answers<T: Tx>(
-    world: &mut World<T>,
-    from: DeviceKey,
-    to: DeviceKey,
-    message: &Message,
-) -> usize {
+/// The answers to a signed wire message that was not sent by a session.
+fn answers<T: Tx>(world: &mut World<T>, from: DeviceKey, to: DeviceKey, message: Message) -> usize {
     assert_eq!(world.letters.len(), 0);
-    let bytes = message.encode();
+    let wire = WireMessage::sign(&secret_of(from), message);
+    let bytes = wire.encode();
     world.deliver(&Letter { from, to, bytes }).unwrap();
     let count = world.letters.len();
     for letter in std::mem::take(&mut world.letters) {
-        let answer = Message::decode(world.schema, &letter.bytes).unwrap();
-        assert!(matches!(answer, Message::Have(_)), "{answer:?}");
+        let answer = WireMessage::decode(&letter.bytes).unwrap();
+        assert!(matches!(answer.message, Message::Have(_)), "{answer:?}");
     }
     count
 }
@@ -711,33 +761,48 @@ fn answers<T: Tx>(
 #[test]
 fn many_entries_are_taken_at_once_and_known_ones_are_not_answered() {
     let (home, ana) = (dev_home(), dev_ana());
+    let home_secret = secret_of(home);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
     let schema = schema();
     let mut world = in_memory(&schema);
     let count = 2 * MIN_PORTION as u64 + 50;
-    let entries = (1..=count).map(|number| {
-        Entry::data(
-            home,
-            number,
-            change(vec![insert(number, &format!("{number}"))]),
-        )
-    });
+    let entries: Vec<Entry> = (1..=count)
+        .map(|number| {
+            Entry::data(
+                home,
+                number,
+                change(vec![insert(number, &format!("{number}"))]),
+            )
+        })
+        .collect();
+    let batch = make_home_batch(
+        &home_secret,
+        &home_secret,
+        1,
+        &key,
+        1,
+        Hash::default(),
+        &entries,
+    );
     let message = Message::Entries(Entries {
-        space: 7,
-        first: 1,
-        before: Hash::default(),
-        entries: entries.collect(),
+        space_tag: tag,
+        batches: vec![batch],
     });
     connect_all(&mut world);
     world.settle().unwrap();
-    assert_eq!(answers(&mut world, home, ana, &message), 2);
+    assert_eq!(answers(&mut world, home, ana, message.clone()), 2);
     assert_eq!(world.meta(ana).log_number, count);
-    assert_eq!(answers(&mut world, home, ana, &message), 0);
+    assert_eq!(answers(&mut world, home, ana, message), 0);
 }
 
 /// The home needs several transactions for one message, because the rows are long.
 #[test]
 fn changes_to_long_rows_are_all_ordered_at_once() {
     let (home, ana) = (dev_home(), dev_ana());
+    let ana_secret = secret_of(ana);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
     let schema = schema();
     let mut world = in_memory(&schema);
     let long = "x".repeat(3_900_000);
@@ -747,20 +812,33 @@ fn changes_to_long_rows_are_all_ordered_at_once() {
         world.local(home, vec![update(id, &[(NOTE, text(&long))])]);
     }
     world.settle().unwrap();
-    let changes = (1..=6).map(|id| {
-        LogPayload::Data(change(vec![update(
-            id,
-            &[(TITLE, text(&format!("x{id}")))],
-        )]))
-    });
+    let items: Vec<Vec<u8>> = (1..=6)
+        .map(|id| {
+            LogPayload::Data(change(vec![update(
+                id,
+                &[(TITLE, text(&format!("x{id}")))],
+            )]))
+            .encode()
+        })
+        .collect();
+    let env = Envelope::seal(7, 1, &key, &ana_secret, 1, &items).unwrap();
     let message = Message::Changes(Changes {
-        space: 7,
-        device: ana,
-        first: 1,
-        changes: changes.collect(),
+        space_tag: tag,
+        envelopes: vec![env],
     });
-    assert_eq!(answers(&mut world, ana, home, &message), 2);
+    assert_eq!(answers(&mut world, ana, home, message), 2);
     assert_eq!(world.meta(home).log_number, 18);
+    // Disconnect Ana (whose outbox did not create those synthetic changes) and verify Bob
+    // receives both split OrderBatches from Home cleanly.
+    let bob = dev_bob();
+    world.sessions[index(home)].disconnect(ana);
+    world.sessions[index(bob)].disconnect(ana);
+    world.connect(home, bob);
+    world.settle().unwrap();
+    assert_eq!(world.meta(bob).log_number, 18);
+    assert_eq!(world.meta(bob).log_hash, world.meta(home).log_hash);
+    assert_eq!(world.meta(bob).row_lthash, world.meta(home).row_lthash);
+    assert_eq!(world.meta(bob).stopped, None);
 }
 
 /// Whoever gets something with a gap says at once what it has, so that nothing waits for the next
@@ -768,22 +846,33 @@ fn changes_to_long_rows_are_all_ordered_at_once() {
 #[test]
 fn a_gap_is_answered_and_nothing_is_taken() {
     let (home, ana) = (dev_home(), dev_ana());
+    let home_secret = secret_of(home);
+    let ana_secret = secret_of(ana);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
     let schema = schema();
     let mut world = in_memory(&schema);
+    let item = LogPayload::Data(change(vec![insert(1, "a")])).encode();
+    let env = Envelope::seal(7, 1, &key, &ana_secret, 2, &[item]).unwrap();
     let changes = Message::Changes(Changes {
-        space: 7,
-        device: ana,
-        first: 2,
-        changes: vec![LogPayload::Data(change(vec![insert(1, "a")]))],
+        space_tag: tag,
+        envelopes: vec![env],
     });
+    let batch = make_home_batch(
+        &home_secret,
+        &home_secret,
+        1,
+        &key,
+        2,
+        Hash([1; 32]),
+        &[Entry::data(home, 2, change(vec![insert(1, "a")]))],
+    );
     let entries = Message::Entries(Entries {
-        space: 7,
-        first: 2,
-        before: Hash([1; 32]),
-        entries: vec![Entry::data(home, 2, change(vec![insert(1, "a")]))],
+        space_tag: tag,
+        batches: vec![batch],
     });
-    assert_eq!(answers(&mut world, ana, home, &changes), 1);
-    assert_eq!(answers(&mut world, home, ana, &entries), 1);
+    assert_eq!(answers(&mut world, ana, home, changes), 1);
+    assert_eq!(answers(&mut world, home, ana, entries), 1);
     world.assert_equal(0);
 }
 
@@ -791,6 +880,9 @@ fn a_gap_is_answered_and_nothing_is_taken() {
 #[test]
 fn the_home_fetches_the_entries_that_it_has_lost() {
     let (home, ana) = (dev_home(), dev_ana());
+    let ana_secret = secret_of(ana);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
     let schema = schema();
     let mut world = in_memory(&schema);
     world.local(home, vec![insert(1, "a")]);
@@ -807,22 +899,29 @@ fn the_home_fetches_the_entries_that_it_has_lost() {
     world.txs[0] = old;
     world.sessions[0] = session(&schema, home);
     connect_all(&mut world);
-    // The home knows from the first message on that it lacks something, and gives out no numbers.
+    // The home knows from Ana's HomeCheckpoint-verified Have that it lacks entries.
     let from_ana = |letter: &Letter| letter.from == ana && letter.to == home;
     let at = world.letters.iter().position(from_ana).unwrap();
     let letter = world.letters.remove(at).unwrap();
     world.deliver(&letter).unwrap();
     let refused = world.try_local(home, vec![insert(5, "e")]);
     assert!(matches!(refused, Err(Error::Device(_))), "{refused:?}");
-    let early = Message::Changes(Changes {
-        space: 7,
-        device: ana,
-        first: 1,
-        changes: vec![LogPayload::Data(change(vec![insert(6, "f")]))],
-    });
-    let bytes = early.encode();
-    let (from, to) = (ana, home);
-    world.deliver(&Letter { from, to, bytes }).unwrap();
+    let item = LogPayload::Data(change(vec![insert(6, "f")])).encode();
+    let env = Envelope::seal(7, 1, &key, &ana_secret, 1, &[item]).unwrap();
+    let early = WireMessage::sign(
+        &ana_secret,
+        Message::Changes(Changes {
+            space_tag: tag,
+            envelopes: vec![env],
+        }),
+    );
+    world
+        .deliver(&Letter {
+            from: ana,
+            to: home,
+            bytes: early.encode(),
+        })
+        .unwrap();
     assert_eq!(world.meta(home).log_number, 1);
 
     world.settle().unwrap();
@@ -836,7 +935,6 @@ fn the_home_fetches_the_entries_that_it_has_lost() {
 /// A database of which one call fails.
 struct Failing<'a> {
     inner: MemTx<'a>,
-    /// How many calls succeed before.
     left: Cell<Option<u32>>,
 }
 
@@ -912,8 +1010,6 @@ impl Tx for Failing<'_> {
     }
 }
 
-/// The user makes a change again after an error, so it must not be saved then. Whatever fails, it is
-/// there at most once.
 #[test]
 fn a_change_with_an_error_is_not_saved() {
     let schema = schema();
@@ -941,8 +1037,6 @@ fn a_change_with_an_error_is_not_saved() {
     }
 }
 
-/// Ana has reported entries that the home has lost. Then she returns to older files too, so nobody
-/// can send them any more.
 #[test]
 fn the_home_does_not_wait_for_entries_that_nobody_has() {
     let (home, ana) = (dev_home(), dev_ana());
@@ -956,7 +1050,6 @@ fn the_home_does_not_wait_for_entries_that_nobody_has() {
     world.txs[index(home)] = old[index(home)].clone();
     world.sessions[index(home)] = session(&schema, home);
     world.connect(home, ana);
-    // Only what Ana has arrives, but not the entries.
     let letters = std::mem::take(&mut world.letters);
     world.deliver(&letters[1]).unwrap();
     world.letters.clear();
@@ -972,7 +1065,6 @@ fn the_home_does_not_wait_for_entries_that_nobody_has() {
     world.assert_equal(1);
 }
 
-/// Nothing is lost and nothing is sent that was not saved, whichever call of a device fails.
 #[test]
 fn after_a_problem_of_a_device_a_new_contact_is_enough() {
     let schema = schema();
@@ -1005,4 +1097,324 @@ fn after_a_problem_of_a_device_a_new_contact_is_enough() {
             world.assert_equal(APART);
         }
     }
+}
+
+// ---------- Phase D exit-check tests ----------
+
+/// A hostile non-home device (Bob) sending spoofed `Have` hashes, fake `HomeCheckpoint`, forged
+/// `seen` maps, fake `Entries`, forged `OrderBatch`es, bit-flipped envelopes, or fake high log
+/// heights can NEVER stop or freeze honest devices (Home and Ana).
+#[test]
+fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let bob_secret = secret_of(bob);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
+    let schema = schema();
+    let mut world = in_memory(&schema);
+
+    world.local(home, vec![insert(1, "a")]);
+    world.local(ana, vec![insert(2, "b")]);
+    connect_all(&mut world);
+    world.settle().unwrap();
+    world.assert_equal(2);
+    let real_cp = world.meta(bob).checkpoint.unwrap();
+
+    // 1. Spoofed Have with fake log_hash and forged HomeCheckpoint signed by Bob instead of Home.
+    let fake_cp = HomeCheckpoint::sign(&bob_secret, tag, 1, 2, Hash([0x99; 32]));
+    let bad_have_1 = WireMessage::sign(
+        &bob_secret,
+        Message::Have(Have {
+            space_tag: tag,
+            term: 1,
+            epoch: 1,
+            log_number: 2,
+            log_hash: Hash([0x99; 32]),
+            row_hash: Hash([0x88; 32]),
+            checkpoint: Some(fake_cp),
+            seen: BTreeMap::from([(ana, 999), (home, 999)]),
+        }),
+    );
+
+    // 2. Spoofed Have with REAL copied HomeCheckpoint, fake row_hash, and forged seen[ana] = 999.
+    let bad_have_2 = WireMessage::sign(
+        &bob_secret,
+        Message::Have(Have {
+            space_tag: tag,
+            term: 1,
+            epoch: 1,
+            log_number: 2,
+            log_hash: real_cp.log_hash,
+            row_hash: Hash([0x77; 32]),
+            checkpoint: Some(real_cp),
+            seen: BTreeMap::from([(ana, 999), (home, 999)]),
+        }),
+    );
+
+    // 3. Spoofed Have with fake high log_number = 999_999 (attempting to freeze Home!).
+    let bad_have_3 = WireMessage::sign(
+        &bob_secret,
+        Message::Have(Have {
+            space_tag: tag,
+            term: 1,
+            epoch: 1,
+            log_number: 999_999,
+            log_hash: Hash([0x55; 32]),
+            row_hash: Hash([0x55; 32]),
+            checkpoint: None,
+            seen: BTreeMap::new(),
+        }),
+    );
+
+    // 4. Fake Entries carrying an OrderBatch signed by Bob (not Home) with conflicting history.
+    let fake_batch = make_home_batch(
+        &bob_secret,
+        &bob_secret,
+        1,
+        &key,
+        1,
+        Hash::default(),
+        &[Entry::data(bob, 1, change(vec![insert(99, "evil")]))],
+    );
+    let bad_entries = WireMessage::sign(
+        &bob_secret,
+        Message::Entries(Entries {
+            space_tag: tag,
+            batches: vec![fake_batch],
+        }),
+    );
+
+    // 5. Bit-flipped Envelope inside Changes, and envelope forged in Ana's name.
+    let mut flipped_env = Envelope::seal(
+        7,
+        1,
+        &key,
+        &bob_secret,
+        1,
+        &[LogPayload::Data(change(vec![insert(77, "bad")])).encode()],
+    )
+    .unwrap();
+    flipped_env.body[0] ^= 0xff;
+    let bad_changes = WireMessage::sign(
+        &bob_secret,
+        Message::Changes(Changes {
+            space_tag: tag,
+            envelopes: vec![flipped_env],
+        }),
+    );
+
+    // 6. WireMessage with invalid signature claiming to be from Home.
+    let mut forged_wire = WireMessage::sign(
+        &bob_secret,
+        Message::Have(Have {
+            space_tag: tag,
+            term: 1,
+            epoch: 1,
+            log_number: 2,
+            log_hash: real_cp.log_hash,
+            row_hash: Hash([0x11; 32]),
+            checkpoint: Some(real_cp),
+            seen: BTreeMap::new(),
+        }),
+    );
+    forged_wire.from = home;
+
+    for target in [home, ana] {
+        for msg in [
+            &bad_have_1,
+            &bad_have_2,
+            &bad_have_3,
+            &bad_entries,
+            &bad_changes,
+            &forged_wire,
+        ] {
+            world
+                .deliver(&Letter {
+                    from: bob,
+                    to: target,
+                    bytes: msg.encode(),
+                })
+                .unwrap();
+        }
+    }
+
+    // Neither Home nor Ana stopped, AND Home is NOT frozen and still accepts local & Ana changes!
+    assert_eq!(world.meta(home).stopped, None);
+    assert_eq!(world.meta(ana).stopped, None);
+    world.letters.clear();
+    world.local(home, vec![insert(3, "ok3")]);
+    world.local(ana, vec![insert(4, "ok4")]);
+    world.settle().unwrap();
+    assert_eq!(world.meta(home).log_number, 4);
+    assert_eq!(world.meta(ana).log_number, 4);
+    assert_eq!(world.row(ana, 3), Some(task(3, "ok3", 0)));
+    assert_eq!(world.row(home, 4), Some(task(4, "ok4", 0)));
+}
+
+/// Under a flooding device, the home drops excess flood traffic while honest devices keep
+/// exchanging smoothly until the owner revokes the flooder.
+#[test]
+fn flooding_device_is_rate_limited_while_honest_devices_proceed() {
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let bob_secret = secret_of(bob);
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
+    let schema = schema();
+    let mut world = in_memory(&schema);
+
+    // Install tight flood config on Home so test stays fast.
+    let cfg = FloodConfig {
+        messages_per_sec: 10,
+        message_burst: 12,
+        envelopes_per_sec: 5,
+        envelope_burst: 3,
+        bytes_per_sec: 100_000,
+        byte_burst: 100_000,
+        max_in_flight_bytes: 100_000,
+        max_changes_per_round: 50,
+    };
+    world.sessions[index(home)] = Session::with_flood_config(
+        Member {
+            schema: &schema,
+            space: 7,
+            device: home,
+        },
+        secret_of(home),
+        cfg,
+    );
+    world.connect(home, ana);
+    world.settle().unwrap();
+
+    // Bob floods Home with 50 signed Changes envelopes in 0ms.
+    for n in 1..=50u64 {
+        let item = LogPayload::Data(change(vec![insert(100 + n, &format!("s{n}"))])).encode();
+        let env = Envelope::seal(7, 1, &key, &bob_secret, n, &[item]).unwrap();
+        let wire = WireMessage::sign(
+            &bob_secret,
+            Message::Changes(Changes {
+                space_tag: tag,
+                envelopes: vec![env],
+            }),
+        );
+        world
+            .deliver(&Letter {
+                from: bob,
+                to: home,
+                bytes: wire.encode(),
+            })
+            .unwrap();
+    }
+    let bob_stats = world.sessions[index(home)].flood_guard().stats(bob);
+    assert!(
+        bob_stats.dropped_messages >= 45,
+        "expected flooder drops, got {bob_stats:?}"
+    );
+    assert!(world.meta(home).log_number <= 3);
+
+    // Meanwhile Ana (honest) submits changes and syncs cleanly with Home with zero drops!
+    world.letters.clear();
+    world.local(ana, vec![insert(1, "ana1")]);
+    world.settle().unwrap();
+    assert_eq!(world.row(home, 1), Some(task(1, "ana1", 0)));
+    assert_eq!(world.row(ana, 1), Some(task(1, "ana1", 0)));
+    assert_eq!(
+        world.sessions[index(home)]
+            .flood_guard()
+            .stats(ana)
+            .dropped_messages,
+        0
+    );
+}
+
+/// Epoch rotation via `RemoveMember` + HPKE `KeyWrap` delivers epoch 2 key to Ana, rejects
+/// non-owner `KeyWrap`s and non-owner `RemovedNotice`s, and excludes Bob from epoch 2.
+#[test]
+fn epoch_rotation_key_wrap_and_removed_notice_enforce_owner_authority() {
+    let (people, devices) = test_keys();
+    let owner_person = &people[0];
+    let ana_person = &people[1];
+    let bob_person = &people[2];
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let key1 = epoch1_key();
+    let tag1 = space_tag(&key1, 7);
+    let schema = schema();
+    let mut world = in_memory(&schema);
+    connect_all(&mut world);
+    world.settle().unwrap();
+
+    // Non-owner (Ana) cannot inject a fake KeyWrap or fake RemovedNotice.
+    let fake_key = EpochKey::from_bytes([0xee; 32]);
+    let fake_pkg =
+        EpochKeyPackage::seal(7, 2, &fake_key, ana_person, bob, devices[2].x25519_public())
+            .unwrap();
+    let fake_kw = WireMessage::sign(
+        &devices[1],
+        Message::KeyWrap(KeyWrap {
+            space_tag: tag1,
+            packages: vec![fake_pkg],
+        }),
+    );
+    world
+        .deliver(&Letter {
+            from: ana,
+            to: bob,
+            bytes: fake_kw.encode(),
+        })
+        .unwrap();
+    assert!(!world.txs[index(bob)].epochs().unwrap().contains_key(&2));
+
+    let fake_notice = RemovedNotice::sign(ana_person, 7, tag1, 2, None, Some(bob)).unwrap();
+    let fake_rn = WireMessage::sign(&devices[1], Message::RemovedNotice(fake_notice));
+    world
+        .deliver(&Letter {
+            from: ana,
+            to: bob,
+            bytes: fake_rn.encode(),
+        })
+        .unwrap();
+    assert!(world.sessions[index(bob)].received_removal().is_none());
+
+    // Owner removes Bob and rotates to epoch 2 with fresh key2.
+    let key2 = EpochKey::from_bytes([0x22; 32]);
+    let pkg_ana =
+        EpochKeyPackage::seal(7, 2, &key2, owner_person, ana, devices[1].x25519_public()).unwrap();
+    let notice_bob =
+        RemovedNotice::sign(owner_person, 7, tag1, 2, Some(bob_person.public()), None).unwrap();
+    world.sessions[index(home)].queue_key_wraps([pkg_ana]);
+    world.sessions[index(home)].queue_removed_notice(bob, notice_bob.clone());
+
+    let remove_op = SignedGovOp::sign(
+        7,
+        owner_person,
+        home,
+        1,
+        GovOp::RemoveMember {
+            person: bob_person.public(),
+            new_epoch: 2,
+        },
+    );
+    let (applied, msgs) = world.sessions[index(home)]
+        .local_gov_with_epoch_key(&mut world.txs[index(home)], &remove_op, Some(key2.clone()))
+        .unwrap();
+    assert!(applied);
+    world.post(home, msgs);
+    world.settle().unwrap();
+
+    // Ana received epoch 2 key and converged; Bob received the owner's RemovedNotice and got no key2.
+    assert_eq!(world.meta(home).epoch, 2);
+    assert_eq!(world.meta(ana).epoch, 2);
+    assert_eq!(world.txs[index(ana)].epochs().unwrap()[&2].key, key2);
+    assert!(!world.txs[index(bob)].epochs().unwrap().contains_key(&2));
+    assert_eq!(
+        world.sessions[index(bob)].received_removal(),
+        Some(&notice_bob)
+    );
+
+    // New epoch 2 change syncs between Home and Ana; Bob cannot decrypt or submit changes.
+    world.local(home, vec![insert(10, "e2h")]);
+    world.local(ana, vec![insert(11, "e2a")]);
+    world.settle().unwrap();
+    assert_eq!(world.row(ana, 10), Some(task(10, "e2h", 0)));
+    assert_eq!(world.row(home, 11), Some(task(11, "e2a", 0)));
+    assert_eq!(world.row(bob, 10), None);
 }

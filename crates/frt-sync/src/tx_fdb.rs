@@ -15,7 +15,8 @@ use fdb::{
 };
 
 use crate::change::{decode_effect, encode_effect};
-use crate::crypto::{DeviceKey, EpochKey, PersonKey, Signature, SpaceTag, X25519Public};
+use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag, X25519Public};
+use crate::envelope::HomeCheckpoint;
 use crate::errors::{Error, Result, Stop, committed};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
@@ -859,7 +860,7 @@ impl<'a> FdbTx<'a> {
                 UInt64(meta.next_number),
                 UInt64(meta.log_number),
                 VarBytes(meta.log_hash.0.into()),
-                (meta.checkpoint_sig).map_or(Null, |sig| VarBytes(sig.0.into())),
+                (meta.checkpoint).map_or(Null, |cp| VarBytes(cp.encode())),
                 VarBytes(meta.row_lthash.to_bytes().into()),
                 (meta.stopped).map_or(Null, |stop| VarBytes(encode_stop(stop))),
             ];
@@ -995,9 +996,11 @@ impl Tx for FdbTx<'_> {
             next_number: *next_number,
             log_number: *log_number,
             log_hash: Hash(bytes32(log).ok_or_else(|| damaged("frt_space"))?),
-            checkpoint_sig: match checkpoint_sig {
+            checkpoint: match checkpoint_sig {
                 Null => None,
-                VarBytes(sig) => Some(Signature(bytes64(sig).ok_or_else(|| damaged("frt_space"))?)),
+                VarBytes(bytes) => {
+                    Some(HomeCheckpoint::decode(bytes).map_err(|_| damaged("frt_space"))?)
+                }
                 _ => return Err(damaged("frt_space")),
             },
             row_lthash: LtHash16::from_bytes(row_lthash).ok_or_else(|| damaged("frt_space"))?,
@@ -1217,10 +1220,6 @@ impl Drop for FdbTx<'_> {
 }
 
 fn bytes32(bytes: &[u8]) -> Option<[u8; 32]> {
-    bytes.try_into().ok()
-}
-
-fn bytes64(bytes: &[u8]) -> Option<[u8; 64]> {
     bytes.try_into().ok()
 }
 

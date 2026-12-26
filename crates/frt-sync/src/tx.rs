@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::crypto::{DeviceKey, EpochKey, PersonKey, Signature, SpaceTag};
+use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
+use crate::envelope::HomeCheckpoint;
 use crate::errors::{Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
@@ -54,8 +55,8 @@ pub struct Meta {
     pub log_number: u64,
     /// Hash over the log up to there.
     pub log_hash: Hash,
-    /// Home signature for the checkpoint at `(term, log_number, log_hash)`, when available.
-    pub checkpoint_sig: Option<Signature>,
+    /// Last home-signed checkpoint verified on this device (`checkpoint.log_number <= log_number`).
+    pub checkpoint: Option<HomeCheckpoint>,
     /// Tamper-resistant incremental hash of all confirmed rows.
     pub row_lthash: LtHash16,
     /// Why the space takes no more changes until it is repaired.

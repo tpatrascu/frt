@@ -179,7 +179,7 @@ impl<'a> Model<'a> {
                 next_number: self.next_number,
                 log_number: self.log.len() as u64,
                 log_hash: self.log_hash(),
-                checkpoint_sig: None,
+                checkpoint: None,
                 row_lthash: LtHash16::of(confirmed),
                 stopped: None,
             }),

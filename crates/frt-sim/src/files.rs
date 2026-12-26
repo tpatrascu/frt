@@ -11,7 +11,7 @@ use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey};
 use frt_sync::errors::Result;
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, Role};
-use frt_sync::message::Message;
+use frt_sync::message::WireMessage;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{IndexNo, Schema, TableNo};
 use frt_sync::tx::{
@@ -53,7 +53,7 @@ pub enum Trouble {
 pub enum Call<'m> {
     Connect(DeviceKey),
     Local(&'m Change),
-    Handle(DeviceKey, &'m Message),
+    Handle(&'m WireMessage),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +70,7 @@ fn perform<T: Tx>(session: &mut Session, tx: &mut T, call: &Call) -> Result<Done
             let (outcome, messages) = session.local(tx, change)?;
             (Some(outcome), messages)
         }
-        Call::Handle(from, message) => (None, session.handle(tx, *from, message)?),
+        Call::Handle(wire) => (None, session.handle(tx, wire)?),
     };
     Ok(Done { outcome, messages })
 }

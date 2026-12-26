@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::apply::{Outcome, Reason, apply_change};
 use crate::change::Change;
-use crate::crypto::{DeviceKey, EpochKey, PersonKey, Signature, X25519Public, space_tag};
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, X25519Public, space_tag};
+use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role, SignedGovOp, SpaceMembers};
 use crate::hash::{LtHash16, after_entry};
@@ -32,6 +33,50 @@ pub const MIN_PORTION: usize = 100;
 /// After so many bytes of rows, a transaction takes no further change of others. Together with the
 /// limit for a single change, this limits the memory. Devices may differ here.
 pub const MAX_PORTION_ROW_BYTES: usize = 32_000_000;
+
+/// Stored `order_sig` tag for a batch head (contains the serialized [`OrderBatch`]).
+const ORDER_SIG_BATCH: u8 = 1;
+/// Stored `order_sig` tag for a batch continuation entry (contains the batch head's log number).
+const ORDER_SIG_REF: u8 = 0;
+
+/// Decoded contents of a `LogEntry.order_sig` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderSigRecord {
+    /// Full home-signed [`OrderBatch`] stored on the first local entry of the batch.
+    Batch(Box<OrderBatch>),
+    /// Pointer to the log number holding the [`OrderSigRecord::Batch`] for this entry.
+    Ref(u64),
+}
+
+pub fn encode_batch_head(batch: &OrderBatch) -> Vec<u8> {
+    let body = batch.encode();
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(ORDER_SIG_BATCH);
+    out.extend_from_slice(&body);
+    out
+}
+
+pub fn encode_batch_ref(head_log_number: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9);
+    out.push(ORDER_SIG_REF);
+    out.extend_from_slice(&head_log_number.to_le_bytes());
+    out
+}
+
+pub fn decode_order_sig(bytes: &[u8]) -> Result<OrderSigRecord> {
+    match bytes.first().copied() {
+        Some(ORDER_SIG_BATCH) => {
+            let batch = OrderBatch::decode(&bytes[1..])
+                .map_err(|err| Error::Bug(format!("corrupt stored OrderBatch: {err:?}")))?;
+            Ok(OrderSigRecord::Batch(Box::new(batch)))
+        }
+        Some(ORDER_SIG_REF) if bytes.len() == 9 => {
+            let num = u64::from_le_bytes(bytes[1..9].try_into().expect("8 bytes"));
+            Ok(OrderSigRecord::Ref(num))
+        }
+        _ => Err(Error::Bug("corrupt stored order_sig".into())),
+    }
+}
 
 /// One device and one space.
 #[derive(Debug, Clone, Copy)]
@@ -142,7 +187,7 @@ impl Member<'_> {
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
-            checkpoint_sig: None,
+            checkpoint: None,
             row_lthash: LtHash16::new(),
             stopped: None,
         };
@@ -185,7 +230,7 @@ impl Member<'_> {
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
-            checkpoint_sig: None,
+            checkpoint: None,
             row_lthash: LtHash16::new(),
             stopped: None,
         };
@@ -236,6 +281,58 @@ impl Member<'_> {
         Ok((Outcome::Applied(computed.effect), computed.meta))
     }
 
+    /// Local data change with optional home signing (producing a signed `OrderBatch` and
+    /// `HomeCheckpoint` atomically when this device is the home).
+    pub(crate) fn local_signed<T: Tx>(
+        &self,
+        tx: &mut T,
+        home_secret: &DeviceSecret,
+        change: &Change,
+    ) -> Result<(Outcome, Meta)> {
+        let before_meta = self.meta(tx)?;
+        let computed = match self.compute(tx, change)? {
+            Ok(computed) => computed,
+            Err(reason) => return Ok((Outcome::DoesNotApply(reason), before_meta)),
+        };
+        let mut records = computed.records;
+        let mut meta = computed.meta;
+        if meta.home == self.device {
+            let entry = records
+                .log
+                .first_mut()
+                .ok_or_else(|| Error::Bug("home local compute produced no log entry".into()))?;
+            let epoch_rec = tx
+                .epochs()?
+                .remove(&entry.epoch)
+                .ok_or_else(|| Error::Bug(format!("missing epoch {} key on home", entry.epoch)))?;
+            let payload_bytes = entry.payload.encode();
+            let env = Envelope::seal(
+                self.space,
+                entry.epoch,
+                &epoch_rec.key,
+                home_secret,
+                entry.device_number,
+                &[payload_bytes],
+            )
+            .map_err(|err| Error::Device(format!("failed to seal local envelope: {err}")))?;
+            let batch = OrderBatch::sign(
+                home_secret,
+                epoch_rec.space_tag,
+                meta.term,
+                entry.number,
+                before_meta.log_hash,
+                entry.hash,
+                vec![OrderedItem::full(env)],
+            )
+            .map_err(|err| Error::Bug(format!("failed to sign home OrderBatch: {err}")))?;
+            entry.order_sig = Some(encode_batch_head(&batch));
+            meta.checkpoint = batch.checkpoint();
+            records.meta = Some(meta.clone());
+        }
+        tx.write(&computed.effect, &records)?;
+        Ok((Outcome::Applied(computed.effect), meta))
+    }
+
     /// Submit a signed governance operation on this device.
     ///
     /// Returns `Ok(true)` if authorized locally (immediately applied to log on the home, or placed
@@ -264,7 +361,18 @@ impl Member<'_> {
         op: &SignedGovOp,
         new_epoch_key: Option<EpochKey>,
     ) -> Result<(bool, Meta)> {
+        self.local_gov_signed(tx, None, op, new_epoch_key)
+    }
+
+    pub(crate) fn local_gov_signed<T: Tx>(
+        &self,
+        tx: &mut T,
+        home_secret: Option<&DeviceSecret>,
+        op: &SignedGovOp,
+        new_epoch_key: Option<EpochKey>,
+    ) -> Result<(bool, Meta)> {
         let mut meta = self.meta(tx)?;
+        let before_hash = meta.log_hash;
         let mut space_members = self.load_members(tx, &meta)?;
         let number = meta.next_number;
         let delta = match space_members.apply_gov(self.device, number, op) {
@@ -291,6 +399,33 @@ impl Member<'_> {
                 &[],
                 None,
             );
+            if let Some(secret) = home_secret {
+                let log_entry = records.log.first_mut().expect("appended above");
+                let epoch_rec = tx.epochs()?.remove(&entry_epoch).ok_or_else(|| {
+                    Error::Bug(format!("missing epoch {entry_epoch} key on home"))
+                })?;
+                let env = Envelope::seal(
+                    self.space,
+                    entry_epoch,
+                    &epoch_rec.key,
+                    secret,
+                    log_entry.device_number,
+                    &[log_entry.payload.encode()],
+                )
+                .map_err(|err| Error::Device(format!("failed to seal gov envelope: {err}")))?;
+                let batch = OrderBatch::sign(
+                    secret,
+                    epoch_rec.space_tag,
+                    meta.term,
+                    log_entry.number,
+                    before_hash,
+                    log_entry.hash,
+                    vec![OrderedItem::full(env)],
+                )
+                .map_err(|err| Error::Bug(format!("failed to sign gov OrderBatch: {err}")))?;
+                log_entry.order_sig = Some(encode_batch_head(&batch));
+                meta.checkpoint = batch.checkpoint();
+            }
         } else {
             let write = OutboxWrite::Add(payload, OutboxState::Applied(Vec::new()));
             records.outbox.insert(number, write);
@@ -379,6 +514,142 @@ impl Member<'_> {
         self.order_with_proof(tx, device, first, payloads, None, None)
     }
 
+    /// Only on the home: order one or more verified, decrypted envelopes from `device`, signing
+    /// an [`OrderBatch`] and trailing [`HomeCheckpoint`] atomically inside one transaction.
+    ///
+    /// Stops at `MAX_PORTION_ROW_BYTES` or immediately after an epoch-rotating governance entry
+    /// so each `OrderBatch` stays within one encryption epoch. Call repeatedly until reaching the
+    /// last payload number.
+    pub(crate) fn order_envelopes<T: Tx>(
+        &self,
+        tx: &mut T,
+        home_secret: &DeviceSecret,
+        device: DeviceKey,
+        envelopes: &[(Envelope, Vec<LogPayload>)],
+    ) -> Result<Taken> {
+        let mut meta = self.meta(tx)?;
+        if meta.home != self.device || device == self.device {
+            return Err(Error::Bug(
+                "only the home orders changes, and only those of others".into(),
+            ));
+        }
+        if envelopes.is_empty() {
+            return Ok(Taken::UpTo(tx.seen()?.get(&device).copied().unwrap_or(0)));
+        }
+        let first = envelopes[0].0.number;
+        let last_seen = tx.seen()?.get(&device).copied().unwrap_or(0);
+        if first > last_seen + 1 {
+            return Ok(Taken::Gap {
+                next: last_seen + 1,
+            });
+        }
+        let last_in_msg = envelopes
+            .last()
+            .map(|(e, _)| e.number + u64::from(e.count) - 1)
+            .unwrap_or(0);
+        if last_in_msg <= last_seen {
+            return Ok(Taken::UpTo(last_seen));
+        }
+
+        let batch_epoch = meta.epoch;
+        let batch_space_tag = tx
+            .epochs()?
+            .get(&batch_epoch)
+            .ok_or_else(|| Error::Bug(format!("missing epoch {batch_epoch} key on home")))?
+            .space_tag;
+        let before_hash = meta.log_hash;
+        let first_log_number = meta.log_number + 1;
+
+        let mut space_members = self.load_members(tx, &meta)?;
+        let mut rows = Rows::new(self.schema, &*tx);
+        let mut records = Records::default();
+        let mut ordered_items = Vec::new();
+        let mut number = last_seen;
+        let mut stop_batch = false;
+
+        for (env, payloads) in envelopes {
+            if env.epoch != batch_epoch {
+                break;
+            }
+            let env_end = env.number + u64::from(env.count) - 1;
+            if env_end <= number {
+                continue;
+            }
+            let start_idx = usize::try_from(number + 1 - env.number)
+                .map_err(|_| Error::Bug("envelope start index overflow".into()))?;
+            let mut taken_here = 0u32;
+            for payload in &payloads[start_idx..] {
+                if number > last_seen && rows.bytes() > MAX_PORTION_ROW_BYTES {
+                    stop_batch = true;
+                    break;
+                }
+                number += 1;
+                taken_here += 1;
+                let entry = Entry {
+                    device,
+                    device_number: number,
+                    payload: payload.clone(),
+                };
+                let entry_epoch = meta.epoch;
+                let (applied, effect) = self.apply_entry(
+                    &mut rows,
+                    &mut space_members,
+                    &mut meta,
+                    &mut records,
+                    &entry,
+                )?;
+                append(
+                    &mut meta,
+                    &mut records,
+                    entry_epoch,
+                    &entry,
+                    applied,
+                    &effect,
+                    None,
+                );
+                // Finish this OrderBatch immediately if a governance op rotated the epoch.
+                if meta.epoch != batch_epoch {
+                    stop_batch = true;
+                    break;
+                }
+            }
+            if taken_here > 0 {
+                let item = OrderedItem::slice(env.clone(), start_idx as u32, taken_here)
+                    .map_err(|err| Error::Bug(format!("invalid envelope slice: {err:?}")))?;
+                ordered_items.push(item);
+            }
+            if stop_batch {
+                break;
+            }
+        }
+
+        if ordered_items.is_empty() {
+            return Ok(Taken::UpTo(number));
+        }
+
+        let batch = OrderBatch::sign(
+            home_secret,
+            batch_space_tag,
+            meta.term,
+            first_log_number,
+            before_hash,
+            meta.log_hash,
+            ordered_items,
+        )
+        .map_err(|err| Error::Bug(format!("failed to sign OrderBatch: {err}")))?;
+        let head = encode_batch_head(&batch);
+        let ptr = encode_batch_ref(first_log_number);
+        for (idx, log_entry) in records.log.iter_mut().enumerate() {
+            log_entry.order_sig = Some(if idx == 0 { head.clone() } else { ptr.clone() });
+        }
+        meta.checkpoint = batch.checkpoint();
+
+        let difference = rows.difference();
+        records.meta = Some(meta);
+        tx.write(&difference, &records)?;
+        Ok(Taken::UpTo(number))
+    }
+
     pub(crate) fn order_with_proof<T: Tx>(
         &self,
         tx: &mut T,
@@ -386,7 +657,7 @@ impl Member<'_> {
         first: u64,
         payloads: &[LogPayload],
         order_sig: Option<Vec<u8>>,
-        checkpoint_sig: Option<Signature>,
+        checkpoint: Option<HomeCheckpoint>,
     ) -> Result<Taken> {
         let mut meta = self.meta(tx)?;
         if meta.home != self.device || device == self.device {
@@ -433,8 +704,8 @@ impl Member<'_> {
                 order_sig.clone(),
             );
         }
-        if let Some(sig) = checkpoint_sig {
-            meta.checkpoint_sig = Some(sig);
+        if let Some(cp) = checkpoint {
+            meta.checkpoint = Some(cp);
         }
         let difference = rows.difference();
         records.meta = Some(meta);
@@ -450,16 +721,27 @@ impl Member<'_> {
     /// Takes only a part of many entries, so that the user can make a change in between. Call it
     /// again until it has reached the last one.
     pub fn receive<T: Tx>(&self, tx: &mut T, first: u64, entries: &[Entry]) -> Result<Taken> {
-        self.receive_with_proof(tx, first, entries, None, None)
+        self.receive_inner(tx, first, entries, None)
     }
 
-    pub(crate) fn receive_with_proof<T: Tx>(
+    /// Receive entries extracted from a home-verified [`OrderBatch`], persisting the batch head
+    /// once per batch (with compact references on continuation entries) and updating the verified
+    /// [`HomeCheckpoint`] when the final entry of `batch` is committed.
+    pub(crate) fn receive_batch<T: Tx>(
+        &self,
+        tx: &mut T,
+        batch: &OrderBatch,
+        entries: &[Entry],
+    ) -> Result<Taken> {
+        self.receive_inner(tx, batch.first_number, entries, Some(batch))
+    }
+
+    fn receive_inner<T: Tx>(
         &self,
         tx: &mut T,
         first: u64,
         entries: &[Entry],
-        order_sig: Option<Vec<u8>>,
-        checkpoint_sig: Option<Signature>,
+        batch: Option<&OrderBatch>,
     ) -> Result<Taken> {
         let mut meta = self.meta(tx)?;
         let Some(new) = after(meta.log_number, first, entries) else {
@@ -469,6 +751,33 @@ impl Member<'_> {
         if new.is_empty() {
             return Ok(Taken::UpTo(meta.log_number));
         }
+
+        // If a prior portion of this same `OrderBatch` was already stored in `frt_log`, reuse its
+        // head log number so we store the full `OrderBatch` only once.
+        let first_new_log_number = meta.log_number + 1;
+        let existing_batch_head = if let Some(b) = batch
+            && first_new_log_number > b.first_number
+        {
+            match tx
+                .log(first_new_log_number - 1, crate::tx::Limit::count(1))?
+                .into_iter()
+                .next()
+                .and_then(|e| e.order_sig)
+                .and_then(|bytes| decode_order_sig(&bytes).ok())
+            {
+                Some(OrderSigRecord::Batch(prev))
+                    if prev.first_number == b.first_number
+                        && prev.last_number() == b.last_number() =>
+                {
+                    Some(first_new_log_number - 1)
+                }
+                Some(OrderSigRecord::Ref(head)) if head >= b.first_number => Some(head),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let mut seen = tx.seen()?;
         let mut outbox = VecDeque::from(tx.outbox()?);
         let mut space_members = self.load_members(tx, &meta)?;
@@ -502,6 +811,11 @@ impl Member<'_> {
                 &mut records,
                 entry,
             )?;
+            let order_sig = batch.map(|b| match existing_batch_head {
+                Some(head) => encode_batch_ref(head),
+                None if taken == 0 => encode_batch_head(b),
+                None => encode_batch_ref(first_new_log_number),
+            });
             append(
                 &mut meta,
                 &mut records,
@@ -509,14 +823,14 @@ impl Member<'_> {
                 entry,
                 applied,
                 &effect,
-                order_sig.clone(),
+                order_sig,
             );
             applied_count += 1;
         }
         if applied_count == total_new
-            && let Some(sig) = checkpoint_sig
+            && let Some(b) = batch
         {
-            meta.checkpoint_sig = Some(sig);
+            meta.checkpoint = b.checkpoint();
         }
         for own in outbox {
             let state = match &own.payload {

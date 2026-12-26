@@ -15,12 +15,15 @@ use std::time::{Duration, Instant};
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::{Change, Op, Step};
-use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
+use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, space_tag};
+use frt_sync::envelope::{Envelope, OrderBatch, OrderedItem};
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, LogPayload, Role};
+use frt_sync::hash::after_entry;
 use frt_sync::identity::DeviceCert;
-use frt_sync::message::{Entries, Have, Message};
-use frt_sync::ordered::{Entry, Member};
+use frt_sync::limits::FloodConfig;
+use frt_sync::message::{Changes, Entries, Have, Message, WireMessage};
+use frt_sync::ordered::Member;
 use frt_sync::schema::{ColumnNo, ColumnType, MAX_CHANGE_ROW_BYTES, Schema};
 use frt_sync::tx::{Limit, Tx};
 use frt_sync::tx_fdb::FdbStore;
@@ -46,8 +49,11 @@ const LIVE: u64 = 100_000;
 
 struct Keys {
     home: DeviceKey,
+    home_secret: DeviceSecret,
     device: DeviceKey,
+    device_secret: DeviceSecret,
     other: DeviceKey,
+    other_secret: DeviceSecret,
     members: BTreeMap<PersonKey, Role>,
     devices: Vec<DeviceRecord>,
     epoch_key: EpochKey,
@@ -76,15 +82,43 @@ fn keys() -> &'static Keys {
             .zip(&devs)
             .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
             .collect();
+        let [home_secret, device_secret, other_secret] = devs;
         Keys {
-            home: devs[0].public(),
-            device: devs[1].public(),
-            other: devs[2].public(),
+            home: home_secret.public(),
+            home_secret,
+            device: device_secret.public(),
+            device_secret,
+            other: other_secret.public(),
+            other_secret,
             members,
             devices,
             epoch_key: EpochKey::from_bytes([0x55; 32]),
         }
     })
+}
+
+fn secret_for(id: DeviceKey) -> DeviceSecret {
+    let k = keys();
+    if id == k.home {
+        k.home_secret.clone()
+    } else if id == k.device {
+        k.device_secret.clone()
+    } else {
+        k.other_secret.clone()
+    }
+}
+
+fn bench_flood_config() -> FloodConfig {
+    FloodConfig {
+        messages_per_sec: u32::MAX / 2,
+        message_burst: u32::MAX / 2,
+        envelopes_per_sec: u32::MAX / 2,
+        envelope_burst: u32::MAX / 2,
+        bytes_per_sec: u64::MAX / 2,
+        byte_burst: u64::MAX / 2,
+        max_in_flight_bytes: usize::MAX / 2,
+        max_changes_per_round: 500,
+    }
 }
 
 /// Messages as bytes, with the device that each is for.
@@ -163,35 +197,50 @@ impl<'a> Device<'a> {
         }
     }
 
-    /// From the bytes of a message to those of the answers.
-    fn handle(
-        &self,
-        session: &mut Session,
-        from: DeviceKey,
-        message: &[u8],
-    ) -> Result<(Duration, Encoded)> {
+    /// From the bytes of a signed wire message to those of the answers.
+    fn handle(&self, session: &mut Session, message: &[u8]) -> Result<(Duration, Encoded)> {
         let begin = Instant::now();
-        let message = Message::decode(&self.setup.schema, message)?;
-        let answers = session.handle(&mut self.store.space(SPACE), from, &message)?;
+        let wire = WireMessage::decode(message)?;
+        let answers = session.handle(&mut self.store.space(SPACE), &wire)?;
         let answers = encoded(answers);
         Ok((begin.elapsed(), answers))
     }
 
-    /// The message with entries that follow the log of this device, all of `keys().other`.
+    /// A home-signed `Entries` wire message carrying `changes` authored by `keys().other`.
     fn entries(&self, changes: Vec<Change>) -> Result<Vec<u8>> {
-        let other = keys().other;
+        let k = keys();
         let tx = self.store.space(SPACE);
         let meta = tx.meta()?.ok_or("no space")?;
-        let seen = tx.seen()?.get(&other).copied().unwrap_or(0);
-        let entries = (seen + 1..)
-            .zip(changes)
-            .map(|(number, change)| Entry::data(other, number, change));
-        Ok(Message::Entries(Entries {
-            space: SPACE,
-            first: meta.log_number + 1,
-            before: meta.log_hash,
-            entries: entries.collect(),
-        })
+        let seen = tx.seen()?.get(&k.other).copied().unwrap_or(0);
+        let first_dev = seen + 1;
+        let items: Vec<Vec<u8>> = changes
+            .iter()
+            .map(|c| LogPayload::Data(c.clone()).encode())
+            .collect();
+        let env = Envelope::seal(SPACE, 1, &k.epoch_key, &k.other_secret, first_dev, &items)?;
+        let after_hash = items
+            .iter()
+            .enumerate()
+            .fold(meta.log_hash, |h, (idx, bytes)| {
+                after_entry(h, 1, 1, k.other, first_dev + idx as u64, bytes)
+            });
+        let tag = space_tag(&k.epoch_key, SPACE);
+        let batch = OrderBatch::sign(
+            &k.home_secret,
+            tag,
+            1,
+            meta.log_number + 1,
+            meta.log_hash,
+            after_hash,
+            vec![OrderedItem::full(env)],
+        )?;
+        Ok(WireMessage::sign(
+            &k.home_secret,
+            Message::Entries(Entries {
+                space_tag: tag,
+                batches: vec![batch],
+            }),
+        )
         .encode())
     }
 
@@ -343,7 +392,11 @@ fn receive(setup: &Setup) -> Result<()> {
         let k = keys();
         let device = Device::open(setup, k.device, dir, cache_mib, true)?;
         println!("cache of {cache_mib} MiB");
-        let mut session = Session::new(device.member());
+        let mut session = Session::with_flood_config(
+            device.member(),
+            secret_for(device.id),
+            bench_flood_config(),
+        );
         session.connect(&device.store.space(SPACE), k.home)?;
         let mut own = 0;
         // The entries rename each row only once.
@@ -375,7 +428,7 @@ fn receive(setup: &Setup) -> Result<()> {
                         .map(|n| setup.rename(2_000 + first + n))
                         .collect::<Result<Vec<_>>>()?;
                     let message = device.entries(changes)?;
-                    time += device.handle(&mut session, k.home, &message)?.0;
+                    time += device.handle(&mut session, &message)?.0;
                 }
                 first += new;
                 times.push(time);
@@ -395,7 +448,9 @@ fn receive(setup: &Setup) -> Result<()> {
 /// Two devices talk until nobody has anything more to say.
 fn exchange(home: &Device, device: &Device) -> Result<()> {
     let k = keys();
-    let mut sessions = [home, device].map(|side| Session::new(side.member()));
+    let mut sessions = [home, device].map(|side| {
+        Session::with_flood_config(side.member(), secret_for(side.id), bench_flood_config())
+    });
     let mut messages = VecDeque::new();
     let mut times = [Duration::ZERO; 2];
     let mut longest = Duration::ZERO;
@@ -408,12 +463,8 @@ fn exchange(home: &Device, device: &Device) -> Result<()> {
     while let Some((to, message)) = messages.pop_front() {
         count += 1;
         bytes += message.len();
-        let (no, side, from) = if to == k.home {
-            (0, home, k.device)
-        } else {
-            (1, device, k.home)
-        };
-        let (time, answers) = side.handle(&mut sessions[no], from, &message)?;
+        let (no, side) = if to == k.home { (0, home) } else { (1, device) };
+        let (time, answers) = side.handle(&mut sessions[no], &message)?;
         times[no] += time;
         if to == k.device {
             longest = longest.max(time);
@@ -442,14 +493,31 @@ fn exchange(home: &Device, device: &Device) -> Result<()> {
 /// A device returns after 10,000 entries.
 fn absent(setup: &Setup) -> Result<()> {
     let k = keys();
+    let tag = space_tag(&k.epoch_key, SPACE);
     for own in [0, 100, 1_000] {
         let home = Device::new(setup, k.home, true)?;
+        let mut home_session =
+            Session::with_flood_config(home.member(), secret_for(home.id), bench_flood_config());
         for part in 0..20 {
-            let changes = (part * 500..(part + 1) * 500)
-                .map(|n| Ok(LogPayload::Data(setup.rename(2_000 + n)?)))
+            let items: Vec<Vec<u8>> = (part * 500..(part + 1) * 500)
+                .map(|n| Ok(LogPayload::Data(setup.rename(2_000 + n)?).encode()))
                 .collect::<Result<Vec<_>>>()?;
-            let mut tx = home.store.space(SPACE);
-            (home.member()).order(&mut tx, k.other, part * 500 + 1, &changes)?;
+            let env = Envelope::seal(
+                SPACE,
+                1,
+                &k.epoch_key,
+                &k.other_secret,
+                part * 500 + 1,
+                &items,
+            )?;
+            let wire = WireMessage::sign(
+                &k.other_secret,
+                Message::Changes(Changes {
+                    space_tag: tag,
+                    envelopes: vec![env],
+                }),
+            );
+            home_session.handle(&mut home.store.space(SPACE), &wire)?;
         }
         let device = Device::new(setup, k.device, true)?;
         for n in 0..own {
@@ -465,6 +533,7 @@ fn absent(setup: &Setup) -> Result<()> {
 /// A device returns with many own changes.
 fn offline(setup: &Setup) -> Result<()> {
     let k = keys();
+    let tag = space_tag(&k.epoch_key, SPACE);
     for own in [1_000, 10_000] {
         let home = Device::new(setup, k.home, true)?;
         let device = Device::new(setup, k.device, true)?;
@@ -472,18 +541,28 @@ fn offline(setup: &Setup) -> Result<()> {
             device.local(&setup.vote(n)?)?;
         }
         println!("offline: {own} own changes");
-        let have = Message::Have(Have {
-            space: SPACE,
-            log_number: 0,
-            log_hash: Default::default(),
-            row_hash: frt_sync::hash::LtHash16::new().digest(),
-            seen: Default::default(),
-        })
+        let have = WireMessage::sign(
+            &k.home_secret,
+            Message::Have(Have {
+                space_tag: tag,
+                term: 1,
+                epoch: 1,
+                log_number: 0,
+                log_hash: Default::default(),
+                row_hash: frt_sync::hash::LtHash16::new().digest(),
+                checkpoint: None,
+                seen: Default::default(),
+            }),
+        )
         .encode();
-        let mut session = Session::new(device.member());
+        let mut session = Session::with_flood_config(
+            device.member(),
+            secret_for(device.id),
+            bench_flood_config(),
+        );
         let mut times = Vec::new();
         for _ in 0..5 {
-            times.push(device.handle(&mut session, k.home, &have)?.0);
+            times.push(device.handle(&mut session, &have)?.0);
         }
         println!("  first message with own changes: {}", middle(times));
         exchange(&home, &device)?;
@@ -574,14 +653,18 @@ fn large(setup: &Setup) -> Result<()> {
         ("1,900 long texts", setup.change(notes.collect())?),
     ] {
         let device = Device::new(setup, k.device, true)?;
-        let mut session = Session::new(device.member());
+        let mut session = Session::with_flood_config(
+            device.member(),
+            secret_for(device.id),
+            bench_flood_config(),
+        );
         let message = device.entries(vec![change.clone()])?;
         let bytes = message.len();
-        let (time, _) = device.handle(&mut session, k.home, &message)?;
+        let (time, _) = device.handle(&mut session, &message)?;
         println!("large: {name}, {bytes} bytes: receive {time:.1?}");
         let time = device.local(&change)?;
         let message = device.entries(vec![setup.rename(50_000)?])?;
-        let (again, _) = device.handle(&mut session, k.home, &message)?;
+        let (again, _) = device.handle(&mut session, &message)?;
         println!("  own change {time:.1?}, an entry around it {again:.1?}");
         device.check_view()?;
     }
@@ -610,11 +693,15 @@ fn long_rows(setup: &Setup) -> Result<()> {
     let text = "x".repeat(TEXT);
     for count in [30, 400] {
         let device = Device::new(setup, k.device, false)?;
-        let mut session = Session::new(device.member());
+        let mut session = Session::with_flood_config(
+            device.member(),
+            secret_for(device.id),
+            bench_flood_config(),
+        );
         for from in (0..count).step_by(5) {
             let notes = (from..from + 5).map(|row| setup.note(row, &text)).collect();
             let message = device.entries(vec![setup.change(notes)?])?;
-            device.handle(&mut session, k.home, &message)?;
+            device.handle(&mut session, &message)?;
         }
         let votes = (0..count).map(|row| Step {
             add: vec![(VOTES, 1)],
@@ -623,7 +710,7 @@ fn long_rows(setup: &Setup) -> Result<()> {
         let message = device.entries(vec![setup.change(votes.collect())?])?;
         let bytes = message.len();
         let before = peak_memory_mb()?;
-        let (time, _) = device.handle(&mut session, k.home, &message)?;
+        let (time, _) = device.handle(&mut session, &message)?;
         let applied = device
             .store
             .space(SPACE)

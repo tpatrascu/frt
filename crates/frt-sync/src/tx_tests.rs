@@ -11,8 +11,9 @@ use fdb::{CancelToken, Database, DbConfig, SqlSession};
 use crate::apply::{Outcome, apply_change};
 use crate::change::Change;
 use crate::crypto::{
-    DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature, space_tag,
+    DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature, SpaceTag, space_tag,
 };
+use crate::envelope::HomeCheckpoint;
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
@@ -100,7 +101,13 @@ fn meta(next_number: u64) -> Meta {
         next_number,
         log_number: 2,
         log_hash: Hash([1; 32]),
-        checkpoint_sig: Some(Signature([7; 64])),
+        checkpoint: Some(HomeCheckpoint {
+            space_tag: SpaceTag([5; 32]),
+            term: 1,
+            log_number: 2,
+            log_hash: Hash([1; 32]),
+            home_sig: Signature([7; 64]),
+        }),
         row_lthash: LtHash16::of([(TASKS, &task(1, "a", 0))]),
         stopped: None,
     }

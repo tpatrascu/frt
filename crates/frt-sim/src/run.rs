@@ -168,7 +168,7 @@ impl Kept {
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
-            checkpoint_sig: None,
+            checkpoint: None,
             row_lthash: LtHash16::new(),
             stopped: None,
         });

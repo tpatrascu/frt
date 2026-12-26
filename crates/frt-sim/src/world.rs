@@ -17,8 +17,8 @@ use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, LogPayload, Role};
 use frt_sync::hash::{LtHash16, after_entry};
 use frt_sync::identity::DeviceCert;
-use frt_sync::message::Message;
-use frt_sync::ordered::Member;
+use frt_sync::message::{Message, WireMessage};
+use frt_sync::ordered::{Member, OrderSigRecord, decode_order_sig};
 use frt_sync::schema::Schema;
 use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
 use frt_sync::tx_mem::MemTx;
@@ -36,6 +36,7 @@ type Result<T = ()> = std::result::Result<T, String>;
 
 struct WorldRoster {
     devices: [DeviceKey; 5],
+    secrets: [DeviceSecret; 5],
     members: BTreeMap<PersonKey, Role>,
     records: Vec<DeviceRecord>,
     epoch_key: EpochKey,
@@ -47,15 +48,15 @@ fn roster() -> &'static WorldRoster {
         let people: Vec<PersonSecret> = (0..5u8)
             .map(|i| PersonSecret::from_seed([30 + i; 32]))
             .collect();
-        let secrets: Vec<DeviceSecret> = (0..5u8)
+        let secrets_vec: Vec<DeviceSecret> = (0..5u8)
             .map(|i| DeviceSecret::from_seed([40 + i; 32]))
             .collect();
         let devices = [
-            secrets[0].public(),
-            secrets[1].public(),
-            secrets[2].public(),
-            secrets[3].public(),
-            secrets[4].public(),
+            secrets_vec[0].public(),
+            secrets_vec[1].public(),
+            secrets_vec[2].public(),
+            secrets_vec[3].public(),
+            secrets_vec[4].public(),
         ];
         let members = people
             .iter()
@@ -64,11 +65,13 @@ fn roster() -> &'static WorldRoster {
             .collect();
         let records = people
             .iter()
-            .zip(&secrets)
+            .zip(&secrets_vec)
             .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
             .collect();
+        let secrets: [DeviceSecret; 5] = secrets_vec.try_into().expect("5 secrets");
         WorldRoster {
             devices,
+            secrets,
             members,
             records,
             epoch_key: EpochKey::from_bytes([0x66; 32]),
@@ -78,6 +81,10 @@ fn roster() -> &'static WorldRoster {
 
 fn dev(i: usize) -> DeviceKey {
     roster().devices[i]
+}
+
+fn secret(i: usize) -> DeviceSecret {
+    roster().secrets[i].clone()
 }
 /// Far more messages than any run needs in the end.
 const TOO_MANY_MESSAGES: usize = 5_000;
@@ -180,7 +187,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn new(schema: &'a Schema, script: &Script) -> Result<Self> {
         let r = roster();
         let home = r.devices[script.home];
-        let devices = r.devices[..script.devices].iter().map(|&device| {
+        let devices = (0..script.devices).map(|i| {
+            let device = r.devices[i];
             let member = member(schema, device);
             Ok(Device {
                 files: F::create(
@@ -191,7 +199,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     r.epoch_key.clone(),
                 )
                 .map_err(text)?,
-                session: Session::new(member),
+                session: Session::new(member, secret(i)),
                 kept: None,
                 made: Vec::new(),
                 blocked: BTreeSet::new(),
@@ -287,9 +295,9 @@ impl<'a, F: Files<'a>> World<'a, F> {
     }
 
     fn deliver(&mut self, letter: &Letter, trouble: Option<Trouble>) -> Result<bool> {
-        let message = Message::decode(self.schema, &letter.bytes)
+        let wire = WireMessage::decode(&letter.bytes)
             .map_err(|err| format!("the message cannot be read: {err:?}"))?;
-        let call = Call::Handle(dev(letter.from), &message);
+        let call = Call::Handle(&wire);
         self.call(letter.to, &call, trouble)
     }
 
@@ -300,17 +308,27 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn noticed(&mut self, at: usize, call: &Call, before: &Meta, after: &Meta) -> Result {
         let is_home = at == self.home;
         let device = &mut self.devices[at];
-        if let Call::Handle(from, Message::Have(have)) = call {
-            let own = have.seen.get(&dev(at)).copied().unwrap_or(0);
-            if !is_home && own >= before.next_number {
-                return Err(format!("device {at} did not notice that its files are old"));
-            }
+        if let Call::Handle(wire) = call
+            && let Message::Have(have) = &wire.message
+            && wire.verify().is_ok()
+        {
             let from =
-                (roster().devices.iter().position(|device| device == from)).expect("one of ours");
-            device.ends.insert(from, have.log_number);
+                (roster().devices.iter().position(|d| *d == wire.from)).expect("one of ours");
+            let verified_end = have
+                .checkpoint
+                .as_ref()
+                .filter(|cp| cp.verify(dev(self.home)).is_ok())
+                .map_or(0, |cp| cp.log_number);
+            device.ends.insert(from, verified_end);
         }
-        let ordered = matches!(call, Call::Local(_) | Call::Handle(_, Message::Changes(_)))
-            && after.log_number > before.log_number;
+        let ordered = matches!(
+            call,
+            Call::Local(_)
+                | Call::Handle(WireMessage {
+                    message: Message::Changes(_),
+                    ..
+                })
+        ) && after.log_number > before.log_number;
         let end = device.ends.values().max().copied().unwrap_or(0);
         if is_home && ordered && end > before.log_number {
             return Err("the home gave out a number although it lacks entries".into());
@@ -323,7 +341,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn reopen(&mut self, at: usize, copy: F::Copy) -> Result {
         let device = &mut self.devices[at];
         device.files = F::open(self.schema, copy).map_err(text)?;
-        device.session = Session::new(member(self.schema, dev(at)));
+        device.session = Session::new(member(self.schema, dev(at)), secret(at));
         device.ends.clear();
         self.contacts.retain(|&(a, b)| a != at && b != at);
         Ok(())
@@ -400,8 +418,9 @@ impl<'a, F: Files<'a>> World<'a, F> {
             let to = (roster().devices.iter().position(|device| *device == to))
                 .expect("one of our devices");
             let bytes = message.encode();
-            (from, to, &bytes).hash(&mut self.messages);
-            self.letters.push(Letter { from, to, bytes });
+            let letter = Letter { from, to, bytes };
+            letter_fingerprint(&letter).hash(&mut self.messages);
+            self.letters.push(letter);
         }
     }
 
@@ -521,7 +540,12 @@ impl<'a, F: Files<'a>> World<'a, F> {
 
             let content = &contents[at];
             let meta = content.meta.as_ref().expect("every device has the space");
-            expect("log", &content.log, log).map_err(wrong)?;
+            expect(
+                "log",
+                &strip_order_sigs(&content.log),
+                &strip_order_sigs(log),
+            )
+            .map_err(wrong)?;
             expect("hash of the rows", &meta.row_lthash, &row_lthash).map_err(wrong)?;
             if going_on.len() == contents.len() {
                 expect("number of waiting changes", &content.outbox.len(), &0).map_err(wrong)?;
@@ -586,7 +610,24 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 hash,
                 order_sig: None,
             };
-            expect("entry of the log", entry, &expected)?;
+            let mut stripped = entry.clone();
+            let raw_sig = stripped
+                .order_sig
+                .take()
+                .ok_or_else(|| format!("entry {number} missing order_sig"))?;
+            match decode_order_sig(&raw_sig).map_err(text)? {
+                OrderSigRecord::Batch(batch) => {
+                    batch
+                        .verify_all(dev(self.home))
+                        .map_err(|err| format!("invalid OrderBatch at {number}: {err}"))?;
+                }
+                OrderSigRecord::Ref(head) => {
+                    if head == 0 || head >= number {
+                        return Err(format!("invalid OrderBatch Ref({head}) at {number}"));
+                    }
+                }
+            }
+            expect("entry of the log", &stripped, &expected)?;
 
             let author = (roster()
                 .devices
@@ -748,23 +789,112 @@ pub fn replay(store: StoreKind, schema: &Schema, script: &Script) -> Result<Ende
         let wrong = |err: String| format!("event {number}: {err}");
         memory.happen(event).map_err(wrong)?;
         let other_files = fdb.happen(event).map_err(wrong)?;
-        expect("messages with fdb", &fdb.letters, &memory.letters).map_err(wrong)?;
+        let fdb_letters: Vec<_> = fdb.letters.iter().map(letter_fingerprint).collect();
+        let mem_letters: Vec<_> = memory.letters.iter().map(letter_fingerprint).collect();
+        expect("messages with fdb", &fdb_letters, &mem_letters).map_err(wrong)?;
         if other_files {
             for (fdb, memory) in fdb.devices.iter().zip(&memory.devices) {
-                let (fdb, memory) = (fdb.files.content(), memory.files.content());
-                expect("content with fdb", &fdb, &memory).map_err(wrong)?;
+                let fdb_c = fdb.files.content().map(canonical_content);
+                let mem_c = memory.files.content().map(canonical_content);
+                expect("content with fdb", &fdb_c, &mem_c).map_err(wrong)?;
             }
         }
     }
-    let contents = memory.finish(script)?;
-    expect(
-        "content with fdb in the end",
-        &fdb.finish(script)?,
-        &contents,
-    )?;
+    let contents: Vec<_> = memory
+        .finish(script)?
+        .into_iter()
+        .map(canonical_content)
+        .collect();
+    let fdb_contents: Vec<_> = fdb
+        .finish(script)?
+        .into_iter()
+        .map(canonical_content)
+        .collect();
+    expect("content with fdb in the end", &fdb_contents, &contents)?;
     let (ended, memory) = (Ended::new(&fdb), Ended::new(&memory));
     expect("messages with fdb", &ended.messages, &memory.messages)?;
     Ok(ended)
+}
+
+fn strip_order_sigs(log: &[LogEntry]) -> Vec<LogEntry> {
+    log.iter()
+        .map(|entry| LogEntry {
+            order_sig: None,
+            ..entry.clone()
+        })
+        .collect()
+}
+
+fn canonical_content(mut content: Content) -> Content {
+    content.log = strip_order_sigs(&content.log);
+    content
+}
+
+/// Deterministic semantic fingerprint of a signed encrypted wire letter.
+///
+/// Production `Envelope::seal` always draws fresh OS-random 24-byte nonces (D3), so raw ciphertext
+/// bytes differ across runs. This helper decrypts and verifies every envelope/batch so `memory`
+/// vs `fdb` and repeated runs of the same seed still compare exact protocol semantics.
+fn letter_fingerprint(letter: &Letter) -> Vec<u8> {
+    let key = &roster().epoch_key;
+    let wire = WireMessage::decode(&letter.bytes).expect("valid wire message");
+    wire.verify().expect("valid wire signature");
+    let mut out = Vec::new();
+    out.extend_from_slice(&(letter.from as u64).to_le_bytes());
+    out.extend_from_slice(&(letter.to as u64).to_le_bytes());
+    out.extend_from_slice(&wire.from.0);
+    match &wire.message {
+        Message::Have(have) => {
+            out.push(0);
+            out.extend_from_slice(&Message::Have(have.clone()).encode());
+        }
+        Message::Changes(changes) => {
+            out.push(1);
+            out.extend_from_slice(&changes.space_tag.0);
+            for env in &changes.envelopes {
+                out.extend_from_slice(&env.epoch.to_le_bytes());
+                out.extend_from_slice(&env.from.0);
+                out.extend_from_slice(&env.number.to_le_bytes());
+                out.extend_from_slice(&env.count.to_le_bytes());
+                for item in env.open(SPACE, key).expect("decryptable envelope") {
+                    out.extend_from_slice(&(item.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&item);
+                }
+            }
+        }
+        Message::Entries(entries) => {
+            out.push(2);
+            out.extend_from_slice(&entries.space_tag.0);
+            for batch in &entries.batches {
+                out.extend_from_slice(&batch.space_tag.0);
+                out.extend_from_slice(&batch.term.to_le_bytes());
+                out.extend_from_slice(&batch.first_number.to_le_bytes());
+                out.extend_from_slice(&batch.before_hash.0);
+                out.extend_from_slice(&batch.after_hash.0);
+                for item in &batch.entries {
+                    out.extend_from_slice(&item.skip.to_le_bytes());
+                    out.extend_from_slice(&item.take.to_le_bytes());
+                    out.extend_from_slice(&item.envelope.from.0);
+                    out.extend_from_slice(&item.envelope.number.to_le_bytes());
+                    let items = item
+                        .envelope
+                        .open(SPACE, key)
+                        .expect("decryptable batch env");
+                    let start = item.skip as usize;
+                    let end = start + item.take as usize;
+                    for raw in &items[start..end] {
+                        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                        out.extend_from_slice(raw);
+                    }
+                }
+            }
+        }
+        other => {
+            out.push(255);
+            out.extend_from_slice(&other.encode());
+        }
+    }
+    out
 }
 
 /// What a run without a failure leaves.
@@ -820,10 +950,11 @@ impl Counts {
             .collect()
     }
 
-    /// Everything that did not happen at least once in ten runs, or in fifty with older files. Those
-    /// only try in addition what happens after a return.
+    /// Everything that did not happen at least once in ten runs, or in a hundred with older files.
+    /// Those only try in addition what happens after a return (and with D5, `NumberUsedTwice` only
+    /// stops when a home-signed `OrderBatch` survives, not on transient `Have.seen`).
     pub fn too_rare(&self, old_copies: bool) -> Vec<&'static str> {
-        let least = self.runs / if old_copies { 50 } else { 10 };
+        let least = self.runs / if old_copies { 100 } else { 10 };
         (self.all().into_iter())
             // Losing a number needs two coincidences. A test in `frt-sync` covers it.
             .filter(|(name, _)| *name != "stopped: number missing")
@@ -1100,5 +1231,76 @@ mod tests {
             ],
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+    }
+
+    /// After the home returned to an old copy and re-batched an overlapping prefix with a new
+    /// entry, relaying stored `OrderBatch`es must keep each `Entries` message strictly contiguous.
+    #[test]
+    fn seed_8914_memory() {
+        let script = Script {
+            devices: 3,
+            home: 2,
+            star: false,
+            latest_first: false,
+            events: vec![
+                Event::Meet(2, 1),
+                Event::Change {
+                    device: 1,
+                    change: change(vec![Step {
+                        table: TableNo(1),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(1)]),
+                        op: Op::Insert,
+                        set: vec![
+                            (ColumnNo(4), Value::Bool(true)),
+                            (ColumnNo(5), Value::Int64(i64::MIN)),
+                        ],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Keep(2),
+                Event::Deliver {
+                    letter: 0,
+                    again: true,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Change {
+                    device: 1,
+                    change: change(vec![Step {
+                        table: TableNo(1),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(1)]),
+                        op: Op::Delete,
+                        set: vec![],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Return(2),
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
     }
 }
