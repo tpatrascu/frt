@@ -1696,3 +1696,321 @@ fn frame_driver_background_prepared_update_commits_atomically() {
     );
     assert_eq!(driver.stats().background_preparations, 1);
 }
+
+// ---- Phase E: LayerCommit tests ----
+
+fn rects_overlap(a: masonry_core::kurbo::Rect, b: masonry_core::kurbo::Rect) -> bool {
+    let ix0 = a.x0.max(b.x0);
+    let iy0 = a.y0.max(b.y0);
+    let ix1 = a.x1.min(b.x1);
+    let iy1 = a.y1.min(b.y1);
+    (ix1 - ix0) > 0.5 && (iy1 - iy0) > 0.5
+}
+
+#[test]
+fn layer_commit_header_10k_list_external3d_dirty_row_resize_and_a11y() {
+    use frt_ui::{
+        CoalescingFrameSource, FrameDriver, GroupBundlePart, KeyedList, KeyedListConfig,
+        LayerContent, LayerId, RawWidget,
+    };
+    use masonry_core::core::WindowEvent;
+
+    let (width, height) = (1920u32, 1080u32);
+    let row_height = 36.0;
+
+    let count_binding = Binding::query::<TaskCount, _>(
+        COUNT_QUERY,
+        ColumnMask::of(0),
+        Arc::<str>::from("Tasks: 0"),
+        |t| Arc::from(format!("Tasks: {}", t.at(0).unwrap_or(0))),
+    );
+
+    let (list, list_widget) = KeyedList::<Task, TaskCmd>::new(
+        TASKS_QUERY,
+        KeyedListConfig::new(row_height, 1200.0, 1044.0).with_overscan_screens(1.0),
+        |row| {
+            row.checkbox(
+                ColumnMask::of(COL_DONE),
+                |t| t.done,
+                Some(Box::new(|key, next| TaskCmd::Toggle(*key, next))),
+            );
+            row.label(ColumnMask::of(COL_TITLE), |t| Arc::from(t.title));
+        },
+    );
+
+    let body = UiRow::<TaskCmd>::new()
+        .gap(0.0)
+        .cross_axis_alignment(masonry::properties::types::CrossAxisAlignment::Stretch)
+        .flex_child(RawWidget(list_widget), 2.0)
+        .flex_child(External3D::new(77, 720.0, 1044.0), 1.0);
+
+    let root = UiColumn::<TaskCmd>::new()
+        .gap(0.0)
+        .cross_axis_alignment(masonry::properties::types::CrossAxisAlignment::Stretch)
+        .child(Label::new(count_binding))
+        .flex_child(body, 1.0);
+
+    let (widget_tree, bindings) = build_ui(root);
+    let host = MasonryHost::new(
+        widget_tree,
+        HostConfig::new(width, height, load_test_fonts()),
+    );
+    let mut driver = FrameDriver::new(
+        host,
+        bindings,
+        CpuLayerRenderer::new(Some(BACKGROUND_COLOR)),
+    );
+    driver.register_table::<TaskCount>(COUNT_QUERY);
+    driver.register_list::<Task>(list);
+
+    // Load 10,000 rows + companion count.
+    let rows = make_task_rows(0..10_000);
+    let mut source = CoalescingFrameSource::new();
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&rows)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(10_000)),
+            },
+        ],
+    );
+    driver.notify_changed();
+
+    // Frame 1: emits chrome header + 10k scrollable list layer + External3D Image layer.
+    let f1 = driver
+        .on_frame(1, 0, &mut source)
+        .expect("f1")
+        .expect("initial LayerCommit");
+    assert!(
+        f1.commit.a11y.is_none(),
+        "AccessKit must remain None when screen reader is inactive"
+    );
+    assert_eq!(driver.host().stats().accessibility_passes, 0);
+    assert_eq!(
+        f1.commit.changed.len(),
+        3,
+        "expected chrome + list + External3D layers, got {:?}",
+        f1.commit.changed
+    );
+
+    let chrome = f1
+        .commit
+        .changed
+        .iter()
+        .find(|l| l.id == LayerId::CHROME)
+        .expect("chrome layer");
+    let list_layer = f1
+        .commit
+        .changed
+        .iter()
+        .find(|l| l.scroll_range.is_some())
+        .expect("scrollable list layer");
+    let ext_layer = f1
+        .commit
+        .changed
+        .iter()
+        .find(|l| matches!(l.content, LayerContent::Image { external_id: 77 }))
+        .expect("External3D layer");
+
+    // Verify exact pairwise non-overlapping window coordinates!
+    assert!(!rects_overlap(chrome.position, list_layer.position));
+    assert!(!rects_overlap(chrome.position, ext_layer.position));
+    assert!(!rects_overlap(list_layer.position, ext_layer.position));
+
+    // Verify the list layer has a 3-screen scrollable buffer & non-empty scroll_range.
+    let list_layer_id = list_layer.id;
+    let LayerContent::Pixels {
+        size: (list_buf_w, list_buf_h),
+        ..
+    } = list_layer.content
+    else {
+        panic!("list layer must be Pixels");
+    };
+    assert!(list_buf_w >= 1200);
+    assert!(
+        f64::from(list_buf_h) > list_layer.position.height() * 2.0,
+        "list layer buffer should hold ~3 screens (got {list_buf_h} vs viewport {})",
+        list_layer.position.height()
+    );
+    let sr = list_layer.scroll_range.expect("scroll range");
+    assert!(sr.max_y > sr.min_y);
+
+    let ext_rect_1080p = ext_layer.position;
+
+    // Frame 2: toggle ONE visible checkbox (row 5). Must emit LayerCommit with ONLY the list
+    // layer and a single row-sized changed_area rect!
+    let r5_old = rows[5];
+    let r5_new = TaskRow {
+        done: !r5_old.done,
+        ..r5_old
+    };
+    source.push_commit(
+        Version(2),
+        vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: delta_many(2, &[(Some(r5_old), Some(r5_new))]),
+        }],
+    );
+    driver.notify_changed();
+
+    let h0 = driver.host().stats();
+    let f2 = driver
+        .on_frame(2, 16_000_000, &mut source)
+        .expect("f2")
+        .expect("single-row commit");
+    assert_eq!(driver.host().stats().delta_since(h0).layout_passes, 0);
+    assert!(f2.commit.a11y.is_none());
+    assert_eq!(
+        f2.commit.changed.len(),
+        1,
+        "toggling one visible checkbox must emit ONLY the list layer, got {:?}",
+        f2.commit.changed
+    );
+    assert_eq!(f2.commit.changed[0].id, list_layer_id);
+    let LayerContent::Pixels { changed_areas, .. } = &f2.commit.changed[0].content else {
+        panic!("expected Pixels list layer");
+    };
+    assert_eq!(
+        changed_areas.len(),
+        1,
+        "expected a single row-sized changed_area, got {changed_areas:?}"
+    );
+    assert!(
+        changed_areas[0].height() <= row_height + 4.0,
+        "changed_area height should be 1 row (~{row_height} px), got {:?}",
+        changed_areas[0]
+    );
+
+    // Frame 3: resize pane from 1920×1080 to 1280×720 -> External3D rect updates automatically!
+    driver.on_window_event(WindowEvent::Resize(PhysicalSize::new(1280, 720)));
+    let f3 = driver
+        .on_frame(3, 32_000_000, &mut source)
+        .expect("f3")
+        .expect("resize commit");
+    let ext_after_resize = f3
+        .commit
+        .changed
+        .iter()
+        .find(|l| matches!(l.content, LayerContent::Image { external_id: 77 }))
+        .expect("External3D layer must update on resize");
+    assert_ne!(ext_after_resize.position, ext_rect_1080p);
+    assert!(ext_after_resize.position.x1 <= 1280.5);
+    assert!(ext_after_resize.position.y1 <= 720.5);
+
+    // Frame 4: enable screen-reader mode -> `a11y` becomes Some(TreeUpdate) reflecting every
+    // visible row's label and checkbox state!
+    driver.host_mut().set_screen_reader_active(true);
+    let f4 = driver
+        .on_frame(4, 48_000_000, &mut source)
+        .expect("f4")
+        .expect("a11y commit");
+    let tree = f4
+        .commit
+        .a11y
+        .expect("AccessKit tree must be emitted when screen reader is active");
+    let visible_count = driver
+        .list::<Task>(TASKS_QUERY)
+        .unwrap()
+        .visible_rows_in_viewport()
+        .len();
+    let checkbox_nodes: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::CheckBox)
+        .collect();
+    let label_nodes: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == Role::Label)
+        .collect();
+    assert!(
+        checkbox_nodes.len() >= visible_count,
+        "expected >= {visible_count} checkbox a11y nodes, got {}",
+        checkbox_nodes.len()
+    );
+    assert!(
+        label_nodes.len() >= visible_count,
+        "expected >= {visible_count} label a11y nodes, got {}",
+        label_nodes.len()
+    );
+    assert!(
+        checkbox_nodes
+            .iter()
+            .all(|(_, n)| matches!(n.toggled(), Some(Toggled::True | Toggled::False)))
+    );
+
+    // Frame 5: disable screen-reader mode -> a11y goes back to None!
+    driver.host_mut().set_screen_reader_active(false);
+    let r6_old = rows[6];
+    let r6_new = TaskRow {
+        done: !r6_old.done,
+        ..r6_old
+    };
+    source.push_commit(
+        Version(3),
+        vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: delta_many(3, &[(Some(r6_old), Some(r6_new))]),
+        }],
+    );
+    driver.notify_changed();
+    let f5 = driver
+        .on_frame(5, 64_000_000, &mut source)
+        .expect("f5")
+        .expect("row 6 commit");
+    assert!(f5.commit.a11y.is_none());
+}
+
+#[test]
+fn layer_commit_overlay_subwindows_appear_in_order_and_report_removal() {
+    use frt_ui::{CoalescingFrameSource, LayerContent};
+    use masonry::widgets::Label as MasonryLabel;
+    use masonry_core::core::{NewWidget, SubwindowId};
+    use masonry_core::kurbo::Point;
+
+    let (mut driver, _) = build_task_and_count_driver(640, 400);
+    let mut source = CoalescingFrameSource::new();
+    let f1 = driver
+        .on_frame(1, 0, &mut source)
+        .expect("f1")
+        .expect("init");
+    assert!(f1.commit.removed.is_empty());
+
+    // Add a popup/tooltip overlay subwindow.
+    let sub_id = SubwindowId::next();
+    driver.host_mut().add_subwindow(
+        sub_id,
+        NewWidget::new(MasonryLabel::new("Tooltip overlay")),
+        Point::new(80.0, 60.0),
+    );
+    let f2 = driver
+        .on_frame(2, 16_000_000, &mut source)
+        .expect("f2")
+        .expect("overlay added");
+    let overlay = f2
+        .commit
+        .changed
+        .iter()
+        .find(|l| l.order >= 100)
+        .expect("overlay Pixels layer");
+    assert!(matches!(overlay.content, LayerContent::Pixels { .. }));
+    let overlay_layer_id = overlay.id;
+
+    // Remove the overlay subwindow -> its LayerId must appear in `removed`!
+    driver.host_mut().remove_subwindow(sub_id);
+    let f3 = driver
+        .on_frame(3, 32_000_000, &mut source)
+        .expect("f3")
+        .expect("overlay removed");
+    assert!(
+        f3.commit.removed.contains(&overlay_layer_id),
+        "removed overlay layer {:?} must appear in LayerCommit.removed ({:?})",
+        overlay_layer_id,
+        f3.commit.removed
+    );
+}

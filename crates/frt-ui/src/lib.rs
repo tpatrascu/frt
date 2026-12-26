@@ -4,6 +4,7 @@ pub mod binding;
 pub mod elements;
 pub mod frame;
 pub mod host;
+pub mod layer;
 pub mod list;
 pub mod render;
 
@@ -23,6 +24,10 @@ pub use frame::{
 };
 pub use frt_app::Version;
 pub use host::{HostConfig, HostSignal, HostStats, MasonryHost};
+pub use layer::{
+    Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, ListLayerDescriptor, RgbaBufferId,
+    ScrollRange,
+};
 pub use list::{
     KeyedList, KeyedListConfig, KeyedListStats, KeyedListWidget, RowKeyHandler, RowSlotBuilder,
     RowTextHandler, RowToggleHandler, ScrollAnchor,

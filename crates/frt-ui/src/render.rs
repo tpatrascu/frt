@@ -374,6 +374,11 @@ impl CpuLayerRenderer {
         self.clear_color = clear_color;
     }
 
+    /// Return the configured background clear color.
+    pub fn clear_color(&self) -> Option<Color> {
+        self.clear_color
+    }
+
     /// Render the entire `scene` into `buffer`, replacing every pixel.
     pub fn render_full(
         &mut self,

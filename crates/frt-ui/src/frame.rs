@@ -21,10 +21,9 @@ use crate::binding::{
     TableLookup, ToRowKeyId,
 };
 use crate::host::{HostSignal, MasonryHost};
+use crate::layer::{LayerCommit, LayerCompositor, ListLayerDescriptor, ScrollRange};
 use crate::list::KeyedList;
-use crate::render::{
-    CpuLayerRenderer, DirtyRectTracker, LayerBuffer, RasterResult, rasterize_root_layer,
-};
+use crate::render::{CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelRect, RasterResult};
 
 /// Default time budget for `FrameSource::take` at the start of a frame (spec 4.3, rule 3).
 pub const DEFAULT_BUNDLE_BUDGET: Duration = Duration::from_millis(2);
@@ -161,10 +160,12 @@ pub struct FrameOutput {
     pub version: Option<Version>,
     /// Masonry visual layer plan produced by `redraw()`.
     pub visual_plan: VisualLayerPlan,
-    /// Result of dirty-rect CPU rasterization on the primary layer buffer.
+    /// Result of dirty-rect CPU rasterization across all changed pixel layers.
     pub raster: RasterResult,
     /// Optional AccessKit update (always `None` when `access_tree_active == false`).
     pub a11y: Option<TreeUpdate>,
+    /// Incremental layer commit (`Pixels`, scrollable list layer, `External3D`, overlays, `a11y`).
+    pub commit: LayerCommit,
 }
 
 /// Recorded window-space row rectangle for one displayed frame.
@@ -256,8 +257,20 @@ trait ManagedTable<C> {
         bindings: &mut BindingTable<C>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
+        chrome_dirty: &mut DirtyRectTracker,
+        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
+        pane_size: (u32, u32),
     ) -> usize;
+
+    fn sync_viewport(
+        &mut self,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
+        pane_size: (u32, u32),
+    );
+
+    fn list_layer_descriptor(&self) -> Option<ListLayerDescriptor>;
 
     fn insert_into_lookup<'a>(&'a self, lookup: &mut TableLookup<'a>);
 
@@ -347,7 +360,9 @@ where
         bindings: &mut BindingTable<C>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        mut dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
+        chrome_dirty: &mut DirtyRectTracker,
+        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
+        (pane_w, pane_h): (u32, u32),
     ) -> usize {
         let Some(summary) = self.pending_summary.take() else {
             return 0;
@@ -358,12 +373,69 @@ where
             &summary,
             frame_state,
             host,
-            dirty.as_mut().map(|(t, w, h)| (&mut **t, *w, *h)),
+            Some((chrome_dirty, pane_w, pane_h)),
         );
         if let Some(list) = self.list.as_mut() {
-            touched += list.sync_with_table(&self.table, Some(&summary), frame_state, host, dirty);
+            let mut pane_list_dirty = DirtyRectTracker::new();
+            touched += list.sync_with_table(
+                &self.table,
+                Some(&summary),
+                frame_state,
+                host,
+                Some((&mut pane_list_dirty, pane_w, pane_h)),
+            );
+            route_list_dirty_rects(
+                list.widget_id(),
+                host,
+                &mut pane_list_dirty,
+                list_dirty,
+                pane_w,
+                pane_h,
+            );
         }
         touched
+    }
+
+    fn sync_viewport(
+        &mut self,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
+        (pane_w, pane_h): (u32, u32),
+    ) {
+        if let Some(list) = self.list.as_mut() {
+            let mut pane_list_dirty = DirtyRectTracker::new();
+            let _ = list.sync_with_table(
+                &self.table,
+                None,
+                frame_state,
+                host,
+                Some((&mut pane_list_dirty, pane_w, pane_h)),
+            );
+            route_list_dirty_rects(
+                list.widget_id(),
+                host,
+                &mut pane_list_dirty,
+                list_dirty,
+                pane_w,
+                pane_h,
+            );
+        }
+    }
+
+    fn list_layer_descriptor(&self) -> Option<ListLayerDescriptor> {
+        let list = self.list.as_ref()?;
+        let (min_y, max_y) = list.materialized_scroll_range();
+        Some(ListLayerDescriptor {
+            query_id: self.query_id,
+            widget_id: list.widget_id(),
+            overscan_screens: list.overscan_screens(),
+            scroll_range: ScrollRange {
+                min_y,
+                max_y,
+                current_y: list.scroll_y(),
+            },
+        })
     }
 
     fn insert_into_lookup<'a>(&'a self, lookup: &mut TableLookup<'a>) {
@@ -409,8 +481,9 @@ pub struct FrameDriver<C: 'static> {
     tables: Vec<Box<dyn ManagedTable<C>>>,
     table_indices: HashMap<LiveQueryId, usize>,
     dirty: DirtyRectTracker,
-    renderer: CpuLayerRenderer,
-    buffer: LayerBuffer,
+    list_dirty: HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
+    compositor: LayerCompositor,
+    viewport_resized: bool,
     worker: Option<Worker>,
     bundle_budget: Duration,
     pending_data: bool,
@@ -427,6 +500,7 @@ impl<C: 'static> FrameDriver<C> {
     /// Construct a new [`FrameDriver`] around `host`, `bindings`, and `renderer`.
     pub fn new(host: MasonryHost, bindings: BindingTable<C>, renderer: CpuLayerRenderer) -> Self {
         let size = host.size();
+        let clear_color = renderer.clear_color();
         let mut dirty = DirtyRectTracker::new();
         dirty.mark_full();
         Self {
@@ -436,8 +510,9 @@ impl<C: 'static> FrameDriver<C> {
             tables: Vec::new(),
             table_indices: HashMap::new(),
             dirty,
-            renderer,
-            buffer: LayerBuffer::new(size.width, size.height),
+            list_dirty: HashMap::new(),
+            compositor: LayerCompositor::new(size.width, size.height, clear_color),
+            viewport_resized: false,
             worker: None,
             bundle_budget: DEFAULT_BUNDLE_BUDGET,
             pending_data: false,
@@ -522,18 +597,28 @@ impl<C: 'static> FrameDriver<C> {
         let Some(&idx) = self.table_indices.get(&query_id) else {
             return;
         };
-        let (w, h) = (self.buffer.width(), self.buffer.height());
+        let size = self.host.size();
+        let (w, h) = (size.width, size.height);
         if let Some(reg) = self.tables[idx]
             .as_any_mut()
             .downcast_mut::<RegisteredTable<R, C>>()
             && let Some(list) = reg.list.as_mut()
         {
+            let mut pane_list_dirty = DirtyRectTracker::new();
             list.scroll_by(
                 delta_y,
                 &reg.table,
                 &self.frame_state,
                 &mut self.host,
-                Some((&mut self.dirty, w, h)),
+                Some((&mut pane_list_dirty, w, h)),
+            );
+            route_list_dirty_rects(
+                list.widget_id(),
+                &self.host,
+                &mut pane_list_dirty,
+                &mut self.list_dirty,
+                w,
+                h,
             );
         }
     }
@@ -547,18 +632,28 @@ impl<C: 'static> FrameDriver<C> {
         let Some(&idx) = self.table_indices.get(&query_id) else {
             return;
         };
-        let (w, h) = (self.buffer.width(), self.buffer.height());
+        let size = self.host.size();
+        let (w, h) = (size.width, size.height);
         if let Some(reg) = self.tables[idx]
             .as_any_mut()
             .downcast_mut::<RegisteredTable<R, C>>()
             && let Some(list) = reg.list.as_mut()
         {
+            let mut pane_list_dirty = DirtyRectTracker::new();
             list.scroll_to_row(
                 row_index,
                 &reg.table,
                 &self.frame_state,
                 &mut self.host,
-                Some((&mut self.dirty, w, h)),
+                Some((&mut pane_list_dirty, w, h)),
+            );
+            route_list_dirty_rects(
+                list.widget_id(),
+                &self.host,
+                &mut pane_list_dirty,
+                &mut self.list_dirty,
+                w,
+                h,
             );
         }
     }
@@ -578,6 +673,8 @@ impl<C: 'static> FrameDriver<C> {
             || !self.pending_frame_states.is_empty()
             || self.host.needs_redraw()
             || !self.dirty.is_empty()
+            || self.list_dirty.values().any(|t| !t.is_empty())
+            || self.viewport_resized
             || self.tables.iter().any(|t| t.has_preparation())
     }
 
@@ -607,7 +704,16 @@ impl<C: 'static> FrameDriver<C> {
     }
 
     pub fn buffer(&self) -> &LayerBuffer {
-        &self.buffer
+        self.compositor.chrome_buffer()
+    }
+
+    pub fn compositor(&self) -> &LayerCompositor {
+        &self.compositor
+    }
+
+    /// Total memory in bytes held by all persistent CPU RGBA8 layer buffers.
+    pub fn total_pixel_buffer_bytes(&self) -> usize {
+        self.compositor.total_pixel_buffer_bytes()
     }
 
     pub fn displayed_version(&self) -> Option<Version> {
@@ -632,12 +738,10 @@ impl<C: 'static> FrameDriver<C> {
 
     /// Handle a window event (resize, rescale, AccessKit toggle, animation frame).
     pub fn on_window_event(&mut self, event: WindowEvent) -> Handled {
-        if let WindowEvent::Resize(size) = event {
-            if self.buffer.resize(size.width, size.height) {
-                self.dirty.mark_full();
-            }
-        } else if matches!(event, WindowEvent::Rescale(_)) {
+        if matches!(event, WindowEvent::Resize(_) | WindowEvent::Rescale(_)) {
             self.dirty.mark_full();
+            self.compositor.on_resize();
+            self.viewport_resized = true;
         }
         self.host.handle_window_event(event)
     }
@@ -763,7 +867,8 @@ impl<C: 'static> FrameDriver<C> {
         display_time_ns: u64,
         source: &mut impl FrameSource,
     ) -> Result<Option<FrameOutput>, FrameError> {
-        let (w, h) = (self.buffer.width(), self.buffer.height());
+        let size = self.host.size();
+        let (w, h) = (size.width, size.height);
         let mut applied_any_data = false;
 
         // 1a. Check if a background preparation group is in progress; commit ONLY once EVERY
@@ -868,10 +973,22 @@ impl<C: 'static> FrameDriver<C> {
                     &mut self.bindings,
                     &self.frame_state,
                     &mut self.host,
-                    Some((&mut self.dirty, w, h)),
+                    &mut self.dirty,
+                    &mut self.list_dirty,
+                    (w, h),
+                );
+            }
+        } else if self.viewport_resized {
+            for table in &mut self.tables {
+                table.sync_viewport(
+                    &self.frame_state,
+                    &mut self.host,
+                    &mut self.list_dirty,
+                    (w, h),
                 );
             }
         }
+        self.viewport_resized = false;
 
         // 3. Apply any pending frame-state bindings without mutating LiveTables.
         if !self.pending_frame_states.is_empty() {
@@ -890,32 +1007,46 @@ impl<C: 'static> FrameDriver<C> {
         }
 
         // 4. Rule 6: No change, no frame (0 redraws, 0 pixels, 0 LayerCommits).
-        let needs_visual =
-            !self.buffer.is_initialized() || self.host.needs_redraw() || !self.dirty.is_empty();
+        let any_list_dirty = self.list_dirty.values().any(|t| !t.is_empty());
+        let needs_visual = !self.compositor.is_initialized()
+            || self.host.needs_redraw()
+            || !self.dirty.is_empty()
+            || any_list_dirty;
         if !needs_visual {
             self.stats.frames_skipped_clean += 1;
             return Ok(None);
         }
 
-        // 5. Redraw Masonry and rasterize ONLY dirty rectangles via vello_cpu.
-        let (visual_plan, a11y) = self.host.redraw();
-        let dirty_rects = if self.dirty.is_empty() && self.buffer.is_initialized() {
-            // Host requested redraw from direct Masonry interaction (e.g. hover/focus/caret)
-            // without an explicit binding dirty rect: fall back to full layer or focused rect.
-            self.dirty.mark_full();
-            self.dirty.take(w, h)
-        } else {
-            self.dirty.take(w, h)
-        };
+        // 5. Redraw Masonry and compose incremental `LayerCommit` (chrome + list layers + External3D
+        // + overlay subwindows + gated AccessKit).
+        let (visual_plan, a11y_raw) = self.host.redraw();
+        let list_descriptors: Vec<ListLayerDescriptor> = self
+            .tables
+            .iter()
+            .filter_map(|t| t.list_layer_descriptor())
+            .collect();
+        let external_3d = self.bindings.external_3d_widgets();
 
-        let raster = rasterize_root_layer(
-            &mut self.renderer,
-            &visual_plan,
-            self.host.scale_factor(),
-            &dirty_rects,
-            &mut self.buffer,
-        )
-        .map_err(FrameError::Render)?;
+        let (commit, raster) = self
+            .compositor
+            .compose_frame(
+                frame_no,
+                &self.host,
+                &visual_plan,
+                a11y_raw,
+                &mut self.dirty,
+                &mut self.list_dirty,
+                &list_descriptors,
+                external_3d,
+            )
+            .map_err(FrameError::Render)?;
+
+        let committed_anything =
+            !commit.changed.is_empty() || !commit.removed.is_empty() || commit.a11y.is_some();
+        if !committed_anything {
+            self.stats.frames_skipped_clean += 1;
+            return Ok(None);
+        }
 
         self.host.record_raster_stats(
             raster.rasterized_pixels,
@@ -939,13 +1070,15 @@ impl<C: 'static> FrameDriver<C> {
         self.last_frame_no = Some(frame_no);
         self.stats.frames_committed += 1;
 
+        let a11y_present = commit.a11y.clone();
         Ok(Some(FrameOutput {
             frame_no,
             display_time_ns,
             version: self.displayed_version,
             visual_plan,
             raster,
-            a11y,
+            a11y: a11y_present,
+            commit,
         }))
     }
 
@@ -959,11 +1092,77 @@ impl<C: 'static> FrameDriver<C> {
             && let Some(focused) = self.host.focused_widget()
             && let Some(rect) = self.host.widget_bounding_box(focused)
         {
-            self.dirty.mark_logical_rect(
-                rect,
-                self.host.scale_factor(),
-                self.buffer.width(),
-                self.buffer.height(),
+            let size = self.host.size();
+            let scale = self.host.scale_factor();
+            let mut routed = false;
+            for table in &self.tables {
+                if let Some(desc) = table.list_layer_descriptor()
+                    && let Some(list_rect) = self.host.widget_window_rect(desc.widget_id)
+                    && list_rect.contains(rect.center())
+                {
+                    let mut pane_tmp = DirtyRectTracker::new();
+                    pane_tmp.mark_logical_rect(rect, scale, size.width, size.height);
+                    route_list_dirty_rects(
+                        desc.widget_id,
+                        &self.host,
+                        &mut pane_tmp,
+                        &mut self.list_dirty,
+                        size.width,
+                        size.height,
+                    );
+                    routed = true;
+                    break;
+                }
+            }
+            if !routed {
+                self.dirty
+                    .mark_logical_rect(rect, scale, size.width, size.height);
+            }
+        }
+    }
+}
+
+fn route_list_dirty_rects(
+    list_widget_id: masonry_core::core::WidgetId,
+    host: &MasonryHost,
+    pane_dirty: &mut DirtyRectTracker,
+    list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
+    pane_w: u32,
+    pane_h: u32,
+) {
+    if pane_dirty.is_empty() {
+        return;
+    }
+    let scale = host.scale_factor();
+    let list_rect = host.widget_window_rect(list_widget_id).unwrap_or_else(|| {
+        Rect::new(
+            0.0,
+            0.0,
+            f64::from(pane_w) / scale,
+            f64::from(pane_h) / scale,
+        )
+    });
+    let lx0 = (list_rect.x0 * scale).floor().max(0.0) as u32;
+    let ly0 = (list_rect.y0 * scale).floor().max(0.0) as u32;
+    let lw = (list_rect.width() * scale).round().max(1.0) as u32;
+    let lh = (list_rect.height() * scale).round().max(1.0) as u32;
+
+    let tracker = list_dirty.entry(list_widget_id).or_default();
+    for px in pane_dirty.take(pane_w, pane_h) {
+        let ix0 = px.x0.max(lx0);
+        let iy0 = px.y0.max(ly0);
+        let ix1 = px.x1.min(lx0 + lw);
+        let iy1 = px.y1.min(ly0 + lh);
+        if ix1 > ix0 && iy1 > iy0 {
+            tracker.mark_exact_pixel_rect(
+                PixelRect {
+                    x0: ix0 - lx0,
+                    y0: iy0 - ly0,
+                    x1: ix1 - lx0,
+                    y1: iy1 - ly0,
+                },
+                lw,
+                lh,
             );
         }
     }
