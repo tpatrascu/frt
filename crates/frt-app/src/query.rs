@@ -60,6 +60,9 @@ pub struct QueryInfo {
     /// For a list, the conditions that the store takes out, so that it follows many lists at once.
     /// `None` for any other query, which gets a view for each set of values.
     pub conditions: Option<&'static [Condition]>,
+    /// How staged changes show in the rows. `None` if they cannot, as in a total or a join. Then only
+    /// a view over lists shows them.
+    pub staged: Option<StagedColumns>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +80,25 @@ pub enum QueryKind {
 pub struct Source {
     pub name: &'static str,
     pub columns: &'static [Column],
+}
+
+/// Where the values of a table are in the rows of a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagedColumns {
+    pub table: &'static str,
+    /// For each column of the query, the position of the column of the table that it contains
+    /// unchanged. `None` if it is computed.
+    pub columns: &'static [Option<usize>],
+    /// Where the values of the primary key of the table are, in its order.
+    pub key: &'static [KeyPart],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPart {
+    /// In this column of the query, which is a part of `key:`.
+    Column(usize),
+    /// In this parameter, because `WHERE` compares both. 0 stands for `$1`.
+    Param(usize),
 }
 
 /// A condition that compares a column with parameters of the same type.
@@ -107,11 +129,15 @@ impl QueryInfo {
     /// The query for a [`LocalView`](fdb_query::local::LocalView). The macro has checked it, except
     /// that `query!` can have an `ORDER BY` without `LIMIT`, which fails here.
     pub fn bind(&self) -> fdb_query::error::Result<LocalQuery> {
+        LocalQuery::new(&self.source_tables(), self.params, self.sql)
+    }
+
+    /// Everything that the query names.
+    pub(crate) fn source_tables(&self) -> Vec<LocalTable> {
         let sources = self.sources.iter();
-        let tables: Vec<_> = sources
+        sources
             .map(|source| table(source.name, source.columns))
-            .collect();
-        LocalQuery::new(&tables, self.params, self.sql)
+            .collect()
     }
 }
 

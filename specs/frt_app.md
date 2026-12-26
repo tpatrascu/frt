@@ -136,11 +136,12 @@ local_view! {
 }
 ```
 
-- **Input** is the bundle from the store. It contains rows added and removed, which is what DBSP expects. Staged changes by key enter the same way, so a total can include a form that is not committed yet.
-- **Result** is a `LiveTable` like any other. All views of a frame are computed from the same version.
-- **A new parameter,** such as the next letter in a search field, computes that view again from the rows in memory. Only changes of the data are incremental.
+- **Input** is the bundle from the store. It contains rows added and removed, which is what DBSP expects. Staged changes by key enter the same way, so a total can include a form that is not committed yet. A view cannot read a table directly, because the app does not have its rows.
+- **Staged changes show in lists:** queries over one table whose rows contain its key, as far as the parameters do not say it already. A changed row stays in its list until the commit, even if `WHERE` no longer applies, as [on the screen](frt_ui.md#46-edits-by-the-user). A new row is in the list only if `WHERE` applies. Totals, joins and queries with `LIMIT` from the store show only what is saved. A view over a list can compute the same with the staged changes.
+- **Result** is a `LiveTable` like any other. All views of a frame are computed from the same version. A `LocalViewSet` has the live queries and the views over them, and moves them to the next version together.
+- **A new parameter,** such as the next letter in a search field, computes that view again from the rows in memory. Only changes of the data are incremental. A slow view can be computed on a second thread. Until it is ready, the one with the old parameter follows all changes.
 - **Joins and sums keep state** in the app's memory and count toward its limit. Large ones belong in the store. Creating a view needs up to three times as much memory as keeping it, or more for sums.
-- **If a change fails,** for example because the memory is used up, the view stays as it was but now misses this change. The library must create it again before it shows new data.
+- **If a change fails,** for example because the memory is used up, the view stays as it was but now misses this change. It must be created again before it shows new data (`rebuild`). Views that read it wait until then and keep their rows too. If two rows have the same key, the view ends, because its `key:` is wrong.
 - **Rights do not change.** The app computes only with rows that it was given.
 
 The example is a design. In a [trial of fdb](../../fdb/specs/crates.md#appendix-a-the-trial) with 10,000 rows, a search was created in less than 2 ms and a join in 22 ms, and a change of one row took 4 to 62 µs. So a new letter in a search field fits into a frame, but a new parameter for a join may not. The library adds about 15 MB to a program.

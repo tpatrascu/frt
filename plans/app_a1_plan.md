@@ -5,7 +5,7 @@
 - **Results:** record them in `app_a1_results.md` in this directory
 - **Decided:** D1 to D6 ([section 4](#4-decisions)), accepted on 2026-12-25
 - **Waiting on you:** nothing
-- **Changed on 2026-12-26:** parameters of a `live_query!` are allowed everywhere, also inside a `JOIN`, after D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb). After D4 there, the store no longer checks keys, so `live_query!` does it ([phase C](#7-c--proc-macros-schema-queries-live_query-query-local_view)), and two rows with the same key in a snapshot end the query ([phase A](#5-a--countedbtree-and-livetable))
+- **Changed on 2026-12-26:** parameters of a `live_query!` are allowed everywhere, also inside a `JOIN`, after D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb). After D4 there, the store no longer checks keys, so `live_query!` does it ([phase C](#7-c--proc-macros-schema-queries-live_query-query-local_view)), and two rows with the same key in a snapshot end the query ([phase A](#5-a--countedbtree-and-livetable)). A `local_view!` can no longer name a table of `schema.sql`, because the app does not have its rows ([phase C](#7-c--proc-macros-schema-queries-live_query-query-local_view))
 
 ## 1. Goal
 
@@ -178,8 +178,9 @@ D1 to D6 were accepted on 2026-12-25.
      - Generates the params struct, zero-copy `Row<'a>` accessor (returning `&'a str` / `&'a [u8]` / primitives, wrapped in `Option<T>` iff `ColumnMeta::nullable`), `Key` and `OrderKey` types, and `Row` trait impl.
    - **`query!`:** validates one-off `SELECT`s (allowing `ORDER BY` without `LIMIT` by appending a synthetic `LIMIT 1` during `LocalQuery::new` type-checking) and generates params + `Row<'a>`.
    - **`local_view!`:**
-     - Inside `queries! { ... }`, automatically receives the output `LocalTable`s of all preceding `live_query` and `local_view` declarations in addition to `schema.sql` tables, checking `FROM OpenTasks` and views-over-views at compile time via `LocalQuery::new`.
-     - Standalone `local_view!` checks against `schema.sql` tables directly, or accepts an explicit `from OpenTasks(col: Type, ...)` clause and emits a `const` assertion comparing that signature against `OpenTasks::OUTPUT_SCHEMA` so any drift fails to compile.
+     - Inside `queries! { ... }`, automatically receives the output `LocalTable`s of all preceding `live_query` and `local_view` declarations, checking `FROM OpenTasks` and views-over-views at compile time via `LocalQuery::new`.
+     - Refuses a table of `schema.sql`, because the app does not have its rows. The error suggests a `live_query!`.
+     - Standalone `local_view!` needs an explicit `from OpenTasks(col: Type, ...)` clause and emits a `const` assertion comparing that signature against `OpenTasks::OUTPUT_SCHEMA` so any drift fails to compile.
 4. Error quality ([spec section 9.1](../specs/frt_app.md#91-developers-outside-the-team)): point every compile error directly at the offending SQL literal or identifier span, naming both the cause and how to fix it.
 
 **Exit check.** Example queries from [frt_app.md](../specs/frt_app.md) (`OpenTasks`, `AllEvents` with `window:`, `Found` local view over `OpenTasks`) compile cleanly and generate working `Row<'a>` types. `tests/compile_fail.rs` verifies compile errors (with helpful messages) for: wrong table name, wrong column name, wrong parameter type, `ORDER BY` without `LIMIT`, missing `key:`, a `key:` that is not unique (one table without `space`, and a total without one of its grouping columns), missing `window:` on a `large` table, parameter alone in `ORDER BY` in `live_query!`, and schema drift in standalone `local_view!`. A key with a fixed column, one from a `UNIQUE`, and one of a join compile.

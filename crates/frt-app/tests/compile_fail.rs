@@ -253,6 +253,15 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        name: "view_over_a_table",
+        code: r#"local_view! { Found() -> FoundRow { key: (space, id) } = "SELECT space, id FROM tasks" }"#,
+        at: "\"SELECT space, id FROM tasks",
+        message: &[
+            "'tasks' is a table of schema.sql, and the app does not have its rows",
+            "Write a live_query! over it",
+        ],
+    },
+    Case {
         name: "live_query_over_a_query",
         code: r#"queries! {
             live_query! { Open() -> Row { key: (space, id) } = "SELECT space, id FROM tasks" }

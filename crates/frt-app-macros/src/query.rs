@@ -6,8 +6,10 @@ use fdb_query::local::LocalTable;
 use fdb_query::types::{self, DataType};
 use frt_app_schema::query::{bind, in_window, is_only_sorted, reads, rows, with_limit};
 use frt_app_schema::split::split;
+use frt_app_schema::staged::staged;
 use frt_app_schema::{
-    AppSchema, Error, Extraction, Param, Rows, Source, Split, Test, Translated, Uniqueness, key,
+    AppSchema, Error, Extraction, KeyPart, Param, Rows, Source, Split, Staged, Test, Translated,
+    Uniqueness, key,
 };
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
@@ -97,6 +99,7 @@ struct Checked<'a> {
     order: Vec<usize>,
     window: Option<usize>,
     split: Option<Split>,
+    staged: Option<Staged>,
     sources: Vec<LocalTable>,
     /// What the compiler still has to compare.
     assertions: TokenStream,
@@ -141,6 +144,7 @@ impl Block<'_> {
             order: Vec::new(),
             window: None,
             split: None,
+            staged: None,
             sources: read.map(|source| source.table.clone()).collect(),
             assertions: compare_columns(declaration)?,
         };
@@ -231,7 +235,13 @@ impl Block<'_> {
                 let name = table.table.name();
                 sources.iter().all(|known| known.table.name() != name)
             });
-            sources.extend(tables);
+            if let [name, ..] = &reads(query, &tables).map_err(in_sql)?[..] {
+                let text = format!(
+                    "'{name}' is a table of schema.sql, and the app does not have its rows. Write a \
+                     live_query! over it, and read that one here"
+                );
+                return Err(syn::Error::new(sql.span(), text));
+            }
         }
         Ok(sources)
     }
@@ -479,6 +489,8 @@ impl Checked<'_> {
             );
             return Err(syn::Error::new(self.declaration.name.span(), text));
         }
+        let staged = staged(&self.query, sources, self.columns.len(), &self.key);
+        self.staged = staged.map_err(in_sql)?;
         Ok(())
     }
 
@@ -658,6 +670,30 @@ impl Checked<'_> {
             }
             _ => quote!(::core::option::Option::None),
         };
+        let staged = match &self.staged {
+            Some(Staged {
+                table,
+                columns,
+                key,
+            }) => {
+                let columns = columns.iter().map(|column| match column {
+                    Some(no) => quote!(::core::option::Option::Some(#no)),
+                    None => quote!(::core::option::Option::None),
+                });
+                let key = key.iter().map(|part| match part {
+                    KeyPart::Column(no) => quote!(::frt_app::KeyPart::Column(#no)),
+                    KeyPart::Param(no) => quote!(::frt_app::KeyPart::Param(#no)),
+                });
+                quote! {
+                    ::core::option::Option::Some(::frt_app::StagedColumns {
+                        table: #table,
+                        columns: &[#(#columns),*],
+                        key: &[#(#key),*],
+                    })
+                }
+            }
+            None => quote!(::core::option::Option::None),
+        };
         quote! {
             ::frt_app::QueryInfo {
                 name: #name,
@@ -670,6 +706,7 @@ impl Checked<'_> {
                 order: &[#(#order),*],
                 window: #window,
                 conditions: #conditions,
+                staged: #staged,
             }
         }
     }

@@ -103,6 +103,7 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
         | Fdb::CommittedWithDegradedCdc { .. }
         | Fdb::LateEvent { .. }
         | Fdb::ViewEvicted { .. }
+        | Fdb::ViewWithoutContents(_)
         | Fdb::ReplicatedTableReadOnly { .. } => Answer::Internal,
 
         // Nothing here uses slots, streams or subscriptions.

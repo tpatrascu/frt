@@ -130,7 +130,9 @@ pub use frt_app_macros::query;
 /// }
 /// ```
 ///
-/// Everything else is as in [`live_query!`](crate::live_query), but there is no `window:`.
+/// Everything else is as in [`live_query!`](crate::live_query), but there is no `window:`. It cannot
+/// read a table of `schema.sql`, because the app does not have the rows. A
+/// [`LocalViewSet`](crate::LocalViewSet) computes the view.
 pub use frt_app_macros::local_view;
 
 /// All queries of an app. A `local_view!` can read the results of all queries before it.

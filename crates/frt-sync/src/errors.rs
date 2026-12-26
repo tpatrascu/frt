@@ -145,6 +145,9 @@ fn class(err: &Fdb) -> Class {
         | Fdb::IndexAlreadyExists(_)
         | Fdb::ReplicatedTableReadOnly { .. } => Class::Bug,
 
+        // Nothing here reads a view.
+        Fdb::ViewWithoutContents(_) => Class::Bug,
+
         // The store works without a user.
         Fdb::UserNotFound(_)
         | Fdb::AccessDenied { .. }

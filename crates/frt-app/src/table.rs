@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use fdb_query::exec::batch::ExecBatch;
+use fdb_query::types::Value;
 
 use crate::btree::CountedBTree;
 use crate::bundle::{BatchId, Bundle, BundleError, Change, ChangeSummary, ChangedRow, Version};
@@ -185,6 +187,48 @@ impl<R: Row> LiveTable<R> {
     /// them with the next `Take`.
     pub fn take_released(&mut self) -> Vec<BatchId> {
         self.releases.take()
+    }
+
+    /// A copy of one row, which stays as it is after the next bundle.
+    pub(crate) fn copy_row(&self, key: &R::Key) -> Result<Option<RecordBatch>, BundleError> {
+        let Some(&at) = self.state.by_key.get(key) else {
+            return Ok(None);
+        };
+        let (batch, row) = self.state.place(at);
+        let copy = Chunk::copy(&self.schema, &[(batch, vec![row as u32])])?;
+        Ok(Some(copy.batch))
+    }
+
+    /// All rows but those to leave out, for a view that keeps them. Never memory that the store
+    /// shares, because the view does not say when it no longer reads it.
+    pub(crate) fn own_batches(
+        &self,
+        leave_out: impl Fn(&R::Key) -> bool,
+        leaves_any: bool,
+    ) -> Result<Vec<RecordBatch>, BundleError> {
+        let mut batches = Vec::new();
+        for chunk in self.state.chunks.iter().flatten() {
+            let mut rows = chunk.rows();
+            if leaves_any {
+                rows.retain(|&row| !leave_out(&R::key_at(&chunk.batch, row as usize)));
+            }
+            if rows.len() == chunk.batch.num_rows() && chunk.batch_id().is_none() {
+                batches.push(chunk.batch.clone());
+            } else if !rows.is_empty() {
+                batches.push(Chunk::copy(&self.schema, &[(&chunk.batch, rows)])?.batch);
+            }
+        }
+        Ok(batches)
+    }
+
+    /// All values of the row at a position, for tools and tests.
+    pub fn values_at(&self, position: usize) -> Option<Vec<Value>> {
+        let at = self.state.by_key.get(self.key_at(position)?)?;
+        let (batch, row) = self.state.place(*at);
+        let mut rows = Vec::new();
+        let one = ExecBatch::new(batch.slice(row, 1));
+        one.append_rows(&mut rows).ok()?;
+        rows.pop()
     }
 
     /// The memory of the rows, for tools and tests.

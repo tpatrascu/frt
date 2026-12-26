@@ -1,7 +1,7 @@
 # Results: the app library, first step
 
 - **Plan:** [app_a1_plan.md](app_a1_plan.md)
-- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C)
+- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D)
 
 ## A — `CountedBTree` and `LiveTable`
 
@@ -93,4 +93,39 @@ Done. `schema!`, `live_query!`, `query!`, `local_view!` and `queries!` check an 
 - **Arrays cannot be in a result yet**, for example from `array_agg`. The macro refuses them.
 - **`query!` refuses what a view cannot contain**, such as `random()`, although the store could run it. Without a view, `fdb-query` does not tell the types of the columns.
 - **The compiler can only point to a whole SQL text**, not to a word in it. The message shows the line and marks the place.
-- **A view may still name a table of `schema.sql`**, as planned. The app has no rows for it, so phase D must refuse this or find another answer.
+- **A view that names a table of `schema.sql`** was still accepted, although the app has no rows for it. Since phase D, it does not compile.
+
+## D — Views in the app
+
+Done. A `LocalViewSet` has the live queries of an app and the views over them, and moves all of them to the next version together. Staged changes lie on top of the saved rows, so a view shows a form before it is saved.
+
+| Point of the exit check | Shown by |
+| --- | --- |
+| Views equal the same SQL in fdb | 2,000 random runs with 34,615 steps and 398,233 comparisons, in `frt-sim --test app-views`. 14 views with a filter, `ILIKE`, `GROUP BY`, `LIMIT`, `DISTINCT`, `UNION ALL`, `NOT EXISTS`, inner and outer joins, and views over views. fdb runs their SQL over tables with the rows that the app should have |
+| Also with staged changes, commits, cancelling and new parameters | The same runs, with two areas on top of each other. They also compare the reported rows and columns with what is really different |
+| Too much memory or a division by zero keeps the rows, and `rebuild` helps | Tests, and the same runs for the division |
+| Cancelling a computation on the second thread | A test with a join of 36 million rows. It must end within a second |
+
+**Planted mistakes.** I tried 27, each in a copy of the code. 26 are found, and nothing was found in an unaltered copy. The other one changes nothing that anybody could see: rows of a refused bundle may go on to the views, but those wait for a snapshot by then and do not read them. Four were only found after tests were added or corrected: two where the second thread keeps memory that the store has taken back, one where results count for the memory of a view, and the version of a query for which nothing has arrived.
+
+**Checks.** The tests of `frt-sim`, `frt-store` and `frt-sync` ran in a release build, with checks for overflow. Without optimization, three simulations of `frt-sync` were not finished after 25 minutes, because they check many signatures.
+
+### Decided while building
+
+| Question | Decision |
+| --- | --- |
+| What about a view that names a table of `schema.sql`? | It does not compile. The error suggests a `live_query!`. The plan allowed it for views outside of `queries!`, but nobody could ever give it rows |
+| Which live queries show staged changes? | Lists over one table, if the key of the table is in `key:` or in the parameters. For a total or a join, the app does not know enough. A view over a list can compute the same |
+| What if a staged change means that `WHERE` no longer applies? | The row stays in its list until the commit, as the [UI document](../specs/frt_ui.md#46-edits-by-the-user) says. A new row is only in the list if `WHERE` applies to it |
+| What about computed columns of a staged row, such as `upper(title)`? | They stay as saved. In a new row, they are right, because the app runs the query over it |
+| What do views show whose live query waits for a snapshot? | Their last rows. They are computed again without being asked when the rows are there |
+| What about views that read a failed view? | They wait and keep their rows. Building the failed one again helps all of them |
+| When does a view end for good? | When two of its rows have the same key. The plan says so for building it, but it is the same mistake after a change |
+| What if rows change while the second thread computes new parameters? | The view follows them with its old parameters. The changes are kept and applied to the new one before it is shown. If all rows were replaced, it has to be computed again |
+
+### Open
+
+- **The visible part of a long list** (`WindowedLiveTable`) cannot be read by a view yet.
+- **A live query applies its bundle on the thread of the set.** The second thread from phase A is not connected to a `LocalViewSet`. Phase G shows from which size on that matters.
+- **Lists whose `key:` comes from a `UNIQUE`** do not show staged changes, because the app cannot find the row by its primary key.
+- **The queries in the random runs are fixed,** because the macros need them when the simulation is compiled. Their parameters, rows and changes are random.

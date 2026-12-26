@@ -33,6 +33,11 @@ impl Worker {
             .spawn(run)?;
         Ok(Self { jobs })
     }
+
+    /// If the thread is gone, the job is dropped.
+    pub(crate) fn run(&self, job: impl FnOnce() + Send + 'static) {
+        _ = self.jobs.send(Box::new(job));
+    }
 }
 
 impl fmt::Debug for Worker {
