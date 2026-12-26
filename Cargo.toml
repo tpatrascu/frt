@@ -7,6 +7,7 @@ members = [
     "crates/frt-ipc",
     "crates/frt-ipc-gen",
     "crates/frt-sandbox",
+    "crates/frt-launch",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ publish = false
 [workspace.dependencies]
 frt-ipc = { path = "crates/frt-ipc" }
 frt-ipc-gen = { path = "crates/frt-ipc-gen" }
+frt-sandbox = { path = "crates/frt-sandbox" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
 # Always the latest commit: run `cargo update fdb` before the checks.

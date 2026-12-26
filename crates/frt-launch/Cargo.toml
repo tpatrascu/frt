@@ -1,0 +1,20 @@
+[package]
+name = "frt-launch"
+description = "Minimal sandbox launcher: close_range, Landlock, PR_SET_MDWE, stacked seccomp, execve"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Enables `--no-landlock`, `--no-mdwe`, and `--no-seccomp` for standalone layer tests only.
+# Never enabled in production builds.
+test-layer-bypass = []
+
+[dependencies]
+frt-sandbox.workspace = true
+libc = "0.2"
+
+[[test]]
+name = "launch"
+harness = false

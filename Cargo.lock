@@ -307,6 +307,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "frt-launch"
+version = "0.1.0"
+dependencies = [
+ "frt-sandbox",
+ "libc",
+]
+
+[[package]]
 name = "frt-sandbox"
 version = "0.1.0"
 dependencies = [
