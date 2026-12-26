@@ -10,6 +10,7 @@ pub mod crypto;
 pub mod envelope;
 pub mod errors;
 pub mod exchange;
+pub mod governance;
 pub mod hash;
 pub mod identity;
 pub mod message;

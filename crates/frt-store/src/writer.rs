@@ -685,6 +685,7 @@ fn refused<T: Tx>(
         Reason::Step { step, problem } => (step, problem),
         Reason::RowsTooLarge { .. } => return Ok(Reject::TooLarge.into()),
         Reason::OtherSpace { step } => return Ok(Reject::OtherSpace { step }.into()),
+        Reason::NotAllowed => return Ok(Reject::Denied.into()),
         Reason::UniqueTaken(index) => {
             // Whether a value is taken can depend on columns that the app does not see. So it
             // learns this only if it could make the change otherwise.

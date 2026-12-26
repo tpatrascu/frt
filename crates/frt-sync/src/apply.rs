@@ -37,6 +37,8 @@ pub enum Reason {
     /// The step is about a row of another space. Comes before all other reasons, see
     /// [`ordered`](crate::ordered).
     OtherSpace { step: usize },
+    /// The author's device or person is not allowed to write to this space.
+    NotAllowed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,13 +291,15 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+    use crate::crypto::{DeviceKey, PersonKey};
     use crate::errors::Error;
+    use crate::governance::{DeviceRecord, Role};
     use crate::schema::Schema;
     use crate::test_tables::{
         LARGE, NOTE, SMALL, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text,
         update,
     };
-    use crate::tx::{DeviceId, Limit, LogEntry, Meta, OutboxEntry, Records};
+    use crate::tx::{EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records};
     use crate::tx_mem::MemTx;
 
     /// Two tasks, `1: a` and `2: b`.
@@ -576,7 +580,23 @@ mod tests {
             unreachable!()
         }
 
-        fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+        fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>> {
+            unreachable!()
+        }
+
+        fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+            unreachable!()
+        }
+
+        fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+            unreachable!()
+        }
+
+        fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+            unreachable!()
+        }
+
+        fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
             unreachable!()
         }
 

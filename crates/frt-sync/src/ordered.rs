@@ -1,7 +1,8 @@
-//! Changes in an order that all devices agree on.
+//! Changes and governance entries in an order that all devices agree on.
 //!
-//! One device of a space, its home, decides the order. Every device applies the log in that order.
-//! Its own changes that are not in the log yet wait in the outbox, and it shows them on top.
+//! One device of a space, its home, decides the order. Every device applies the log in that order,
+//! enforcing deterministic membership, role, device, and epoch checks at each log index. Its own
+//! changes that are not in the log yet wait in the outbox, and it shows them on top.
 //!
 //! Each function here is one transaction. If it fails, nothing has happened.
 
@@ -9,12 +10,16 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::apply::{Outcome, Reason, apply_change};
 use crate::change::Change;
+use crate::crypto::{DeviceKey, EpochKey, PersonKey, Signature, X25519Public, space_tag};
 use crate::errors::{Error, Result, Stop};
-use crate::hash::{RowSum, after_entry};
+use crate::governance::{DeviceRecord, LogPayload, Role, SignedGovOp, SpaceMembers};
+use crate::hash::{LtHash16, after_entry};
+use crate::identity::DeviceCert;
 use crate::rows::Rows;
 use crate::schema::Schema;
 use crate::tx::{
-    DeviceId, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
+    EpochRecord, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange,
+    Tx,
 };
 use crate::value::Value;
 
@@ -33,16 +38,34 @@ pub const MAX_PORTION_ROW_BYTES: usize = 32_000_000;
 pub struct Member<'a> {
     pub schema: &'a Schema,
     pub space: u64,
-    pub device: DeviceId,
+    pub device: DeviceKey,
 }
 
-/// A change with its author, as the home has put it into the order.
+/// A payload with its author, as the home has put it into the order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
-    pub device: DeviceId,
-    /// The number that the device gave the change.
+    pub device: DeviceKey,
+    /// The number that the device gave the payload.
     pub device_number: u64,
-    pub change: Change,
+    pub payload: LogPayload,
+}
+
+impl Entry {
+    pub fn data(device: DeviceKey, device_number: u64, change: Change) -> Self {
+        Self {
+            device,
+            device_number,
+            payload: LogPayload::Data(change),
+        }
+    }
+
+    pub fn governance(device: DeviceKey, device_number: u64, op: SignedGovOp) -> Self {
+        Self {
+            device,
+            device_number,
+            payload: LogPayload::Governance(Box::new(op)),
+        }
+    }
 }
 
 /// A change of this device that applies, but is not written yet.
@@ -66,29 +89,133 @@ pub enum Taken {
 }
 
 impl Member<'_> {
-    /// Begin a space, or join one that is empty so far.
-    pub fn create<T: Tx>(&self, tx: &mut T, home: DeviceId) -> Result<()> {
+    /// Begin a new governed space with its founding owner, certified device, epoch 1, and epoch key.
+    pub fn create<T: Tx>(
+        &self,
+        tx: &mut T,
+        home: DeviceKey,
+        owner_cert: DeviceCert,
+        epoch_key: EpochKey,
+    ) -> Result<()> {
+        owner_cert
+            .verify()
+            .map_err(|err| Error::Bug(format!("invalid founding DeviceCert: {err}")))?;
+        let members = BTreeMap::from([(owner_cert.person, Role::Owner)]);
+        let devices = vec![DeviceRecord::from_cert(owner_cert)];
+        self.create_with_roster(tx, home, members, devices, epoch_key)
+    }
+
+    /// Initialize a space with a pre-agreed roster of members, certified devices, and epoch 1 key.
+    pub fn create_with_roster<T: Tx>(
+        &self,
+        tx: &mut T,
+        home: DeviceKey,
+        members: BTreeMap<PersonKey, Role>,
+        devices: Vec<DeviceRecord>,
+        epoch_key: EpochKey,
+    ) -> Result<()> {
         if tx.meta()?.is_some() {
             return Err(Error::Bug(format!("space {} exists", self.space)));
         }
+        if !members.values().any(|role| role.is_owner()) {
+            return Err(Error::Bug("a space must have at least one owner".into()));
+        }
+        let mut device_map = BTreeMap::new();
+        for rec in devices {
+            if let Some(cert) = &rec.cert {
+                cert.verify()
+                    .map_err(|err| Error::Bug(format!("invalid DeviceCert in roster: {err}")))?;
+                if cert.device != rec.device
+                    || cert.person != rec.person
+                    || cert.x25519 != rec.x25519
+                {
+                    return Err(Error::Bug("DeviceRecord fields do not match cert".into()));
+                }
+            }
+            device_map.insert(rec.device, rec);
+        }
+        let tag = space_tag(&epoch_key, self.space);
         let meta = Meta {
             home,
+            term: 1,
+            epoch: 1,
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
-            row_hash: Hash::default(),
+            checkpoint_sig: None,
+            row_lthash: LtHash16::new(),
             stopped: None,
         };
         let records = Records {
             meta: Some(meta),
+            members: members.into_iter().map(|(p, r)| (p, Some(r))).collect(),
+            devices: device_map,
+            epochs: BTreeMap::from([(
+                1,
+                EpochRecord {
+                    epoch: 1,
+                    key: epoch_key,
+                    space_tag: tag,
+                },
+            )]),
             ..Records::default()
         };
         tx.write(&[], &records)
     }
 
-    /// Make a change on this device.
+    /// Initialize a space for `frt-store` S1/S2 before Store S3 wires device certificates.
     ///
-    /// One that does not apply is refused here. It gets no number, and nothing remains of it.
+    /// Registers `self.device` as an active device of `local_person` without adding `local_person`
+    /// to `frt_members` (so `frt-store`'s `set_role` controls whether local writes are permitted).
+    pub fn create_for_store<T: Tx>(
+        &self,
+        tx: &mut T,
+        home: DeviceKey,
+        local_person: PersonKey,
+    ) -> Result<()> {
+        if tx.meta()?.is_some() {
+            return Err(Error::Bug(format!("space {} exists", self.space)));
+        }
+        let epoch_key = EpochKey::from_bytes([0u8; 32]);
+        let tag = space_tag(&epoch_key, self.space);
+        let meta = Meta {
+            home,
+            term: 1,
+            epoch: 1,
+            next_number: 1,
+            log_number: 0,
+            log_hash: Hash::default(),
+            checkpoint_sig: None,
+            row_lthash: LtHash16::new(),
+            stopped: None,
+        };
+        let dev = DeviceRecord {
+            device: self.device,
+            person: local_person,
+            x25519: X25519Public::default(),
+            cert: None,
+            active: true,
+        };
+        let records = Records {
+            meta: Some(meta),
+            devices: BTreeMap::from([(self.device, dev)]),
+            epochs: BTreeMap::from([(
+                1,
+                EpochRecord {
+                    epoch: 1,
+                    key: epoch_key,
+                    space_tag: tag,
+                },
+            )]),
+            ..Records::default()
+        };
+        tx.write(&[], &records)
+    }
+
+    /// Make a data change on this device.
+    ///
+    /// One that does not apply (or whose author is not a Writer/Owner) is refused here. It gets no
+    /// number, and nothing remains of it.
     pub fn local<T: Tx>(&self, tx: &mut T, change: &Change) -> Result<Outcome> {
         let (outcome, _) = self.local_with_meta(tx, change)?;
         Ok(outcome)
@@ -109,6 +236,80 @@ impl Member<'_> {
         Ok((Outcome::Applied(computed.effect), computed.meta))
     }
 
+    /// Submit a signed governance operation on this device.
+    ///
+    /// Returns `Ok(true)` if authorized locally (immediately applied to log on the home, or placed
+    /// in the outbox on a non-home device). Returns `Ok(false)` and writes nothing if unauthorized
+    /// or invalid.
+    pub fn local_gov<T: Tx>(&self, tx: &mut T, op: &SignedGovOp) -> Result<bool> {
+        let (ok, _) = self.local_gov_with_meta(tx, op, None)?;
+        Ok(ok)
+    }
+
+    /// Submit a signed governance operation, optionally recording a fresh epoch key on the home
+    /// in the same transaction when `op` rotates the epoch (`RemoveMember` / `RemoveDevice`).
+    pub fn local_gov_with_epoch_key<T: Tx>(
+        &self,
+        tx: &mut T,
+        op: &SignedGovOp,
+        new_epoch_key: Option<EpochKey>,
+    ) -> Result<bool> {
+        let (ok, _) = self.local_gov_with_meta(tx, op, new_epoch_key)?;
+        Ok(ok)
+    }
+
+    pub(crate) fn local_gov_with_meta<T: Tx>(
+        &self,
+        tx: &mut T,
+        op: &SignedGovOp,
+        new_epoch_key: Option<EpochKey>,
+    ) -> Result<(bool, Meta)> {
+        let mut meta = self.meta(tx)?;
+        let mut space_members = self.load_members(tx, &meta)?;
+        let number = meta.next_number;
+        let delta = match space_members.apply_gov(self.device, number, op) {
+            Ok(delta) => delta,
+            Err(_) => return Ok((false, meta)),
+        };
+        let mut records = Records::default();
+        meta.next_number += 1;
+        let payload = LogPayload::Governance(Box::new(op.clone()));
+        if meta.home == self.device {
+            let entry = Entry {
+                device: self.device,
+                device_number: number,
+                payload,
+            };
+            let entry_epoch = meta.epoch;
+            apply_gov_delta(&mut meta, &mut records, delta, new_epoch_key, self.space);
+            append(
+                &mut meta,
+                &mut records,
+                entry_epoch,
+                &entry,
+                true,
+                &[],
+                None,
+            );
+        } else {
+            let write = OutboxWrite::Add(payload, OutboxState::Applied(Vec::new()));
+            records.outbox.insert(number, write);
+            if let (Some(new_epoch), Some(key)) = (delta.new_epoch, new_epoch_key) {
+                records.epochs.insert(
+                    new_epoch,
+                    EpochRecord {
+                        epoch: new_epoch,
+                        space_tag: space_tag(&key, self.space),
+                        key,
+                    },
+                );
+            }
+        }
+        records.meta = Some(meta.clone());
+        tx.write(&[], &records)?;
+        Ok((true, meta))
+    }
+
     /// The first part of [`Member::local`]: work out what the change does, and write nothing.
     ///
     /// The caller can look at the effect and refuse it. Otherwise it writes effect and records
@@ -119,6 +320,10 @@ impl Member<'_> {
         change: &Change,
     ) -> Result<std::result::Result<Computed, Reason>> {
         let mut meta = self.meta(tx)?;
+        let space_members = self.load_members(tx, &meta)?;
+        if !space_members.can_write(self.device) {
+            return Ok(Err(Reason::NotAllowed));
+        }
         let outcome = self.apply(&mut Rows::new(self.schema, tx), change)?;
         let effect = match &outcome {
             Outcome::Applied(effect) => effect.clone(),
@@ -127,16 +332,26 @@ impl Member<'_> {
         let mut records = Records::default();
         let number = meta.next_number;
         meta.next_number += 1;
+        let payload = LogPayload::Data(change.clone());
         if meta.home == self.device {
             let entry = Entry {
                 device: self.device,
                 device_number: number,
-                change: change.clone(),
+                payload,
             };
-            append(&mut meta, &mut records, &entry, &outcome);
+            let entry_epoch = meta.epoch;
+            append(
+                &mut meta,
+                &mut records,
+                entry_epoch,
+                &entry,
+                true,
+                &effect,
+                None,
+            );
         } else {
             let state = OutboxState::Applied(effect.clone());
-            let write = OutboxWrite::Add(change.clone(), state);
+            let write = OutboxWrite::Add(payload, state);
             records.outbox.insert(number, write);
         }
         records.meta = Some(meta.clone());
@@ -147,19 +362,31 @@ impl Member<'_> {
         }))
     }
 
-    /// Only on the home: put changes of another device at the end of the log. The first of them has
-    /// the number `first`, and the others follow.
+    /// Only on the home: put payloads of another device at the end of the log. The first of them
+    /// has the number `first`, and the others follow.
     ///
-    /// A change that does not apply gets its place too. Otherwise its author would wait for it
+    /// A payload that does not apply gets its place too. Otherwise its author would wait for it
     /// forever.
     ///
     /// Takes only a part if the rows are large. Call it again until it has reached the last one.
     pub fn order<T: Tx>(
         &self,
         tx: &mut T,
-        device: DeviceId,
+        device: DeviceKey,
         first: u64,
-        changes: &[Change],
+        payloads: &[LogPayload],
+    ) -> Result<Taken> {
+        self.order_with_proof(tx, device, first, payloads, None, None)
+    }
+
+    pub(crate) fn order_with_proof<T: Tx>(
+        &self,
+        tx: &mut T,
+        device: DeviceKey,
+        first: u64,
+        payloads: &[LogPayload],
+        order_sig: Option<Vec<u8>>,
+        checkpoint_sig: Option<Signature>,
     ) -> Result<Taken> {
         let mut meta = self.meta(tx)?;
         if meta.home != self.device || device == self.device {
@@ -168,27 +395,46 @@ impl Member<'_> {
             ));
         }
         let last = tx.seen()?.get(&device).copied().unwrap_or(0);
-        let Some(new) = after(last, first, changes) else {
+        let Some(new) = after(last, first, payloads) else {
             return Ok(Taken::Gap { next: last + 1 });
         };
         if new.is_empty() {
             return Ok(Taken::UpTo(last));
         }
+        let mut space_members = self.load_members(tx, &meta)?;
         let mut rows = Rows::new(self.schema, &*tx);
         let mut records = Records::default();
         let mut number = last;
-        for change in new {
+        for payload in new {
             if number > last && rows.bytes() > MAX_PORTION_ROW_BYTES {
                 break;
             }
             number += 1;
-            let outcome = self.apply(&mut rows, change)?;
             let entry = Entry {
                 device,
                 device_number: number,
-                change: change.clone(),
+                payload: payload.clone(),
             };
-            append(&mut meta, &mut records, &entry, &outcome);
+            let entry_epoch = meta.epoch;
+            let (applied, effect) = self.apply_entry(
+                &mut rows,
+                &mut space_members,
+                &mut meta,
+                &mut records,
+                &entry,
+            )?;
+            append(
+                &mut meta,
+                &mut records,
+                entry_epoch,
+                &entry,
+                applied,
+                &effect,
+                order_sig.clone(),
+            );
+        }
+        if let Some(sig) = checkpoint_sig {
+            meta.checkpoint_sig = Some(sig);
         }
         let difference = rows.difference();
         records.meta = Some(meta);
@@ -204,6 +450,17 @@ impl Member<'_> {
     /// Takes only a part of many entries, so that the user can make a change in between. Call it
     /// again until it has reached the last one.
     pub fn receive<T: Tx>(&self, tx: &mut T, first: u64, entries: &[Entry]) -> Result<Taken> {
+        self.receive_with_proof(tx, first, entries, None, None)
+    }
+
+    pub(crate) fn receive_with_proof<T: Tx>(
+        &self,
+        tx: &mut T,
+        first: u64,
+        entries: &[Entry],
+        order_sig: Option<Vec<u8>>,
+        checkpoint_sig: Option<Signature>,
+    ) -> Result<Taken> {
         let mut meta = self.meta(tx)?;
         let Some(new) = after(meta.log_number, first, entries) else {
             let next = meta.log_number + 1;
@@ -214,6 +471,8 @@ impl Member<'_> {
         }
         let mut seen = tx.seen()?;
         let mut outbox = VecDeque::from(tx.outbox()?);
+        let mut space_members = self.load_members(tx, &meta)?;
+        let total_new = new.len();
         let new = &new[..new.len().min(MIN_PORTION.max(outbox.len()))];
 
         let mut rows = Rows::new(self.schema, &*tx);
@@ -225,6 +484,7 @@ impl Member<'_> {
         // Only confirmed changes are left in `rows` now.
         let own_bytes = rows.bytes();
         let mut records = Records::default();
+        let mut applied_count = 0usize;
         for (taken, entry) in new.iter().enumerate() {
             if taken > 0 && rows.bytes() - own_bytes > MAX_PORTION_ROW_BYTES {
                 break;
@@ -234,14 +494,44 @@ impl Member<'_> {
                 (records.outbox).insert(entry.device_number, OutboxWrite::Remove);
             }
             seen.insert(entry.device, entry.device_number);
-            let outcome = self.apply(&mut rows, &entry.change)?;
-            append(&mut meta, &mut records, entry, &outcome);
+            let entry_epoch = meta.epoch;
+            let (applied, effect) = self.apply_entry(
+                &mut rows,
+                &mut space_members,
+                &mut meta,
+                &mut records,
+                entry,
+            )?;
+            append(
+                &mut meta,
+                &mut records,
+                entry_epoch,
+                entry,
+                applied,
+                &effect,
+                order_sig.clone(),
+            );
+            applied_count += 1;
+        }
+        if applied_count == total_new
+            && let Some(sig) = checkpoint_sig
+        {
+            meta.checkpoint_sig = Some(sig);
         }
         for own in outbox {
-            let state = match self.apply(&mut rows, &own.change)? {
-                Outcome::Applied(effect) => OutboxState::Applied(effect),
-                // Only the log decides, and the change may apply again by then. So it stays.
-                Outcome::DoesNotApply(_) => OutboxState::Blocked,
+            let state = match &own.payload {
+                LogPayload::Data(change) => {
+                    if !space_members.can_write(self.device) {
+                        OutboxState::Blocked
+                    } else {
+                        match self.apply(&mut rows, change)? {
+                            Outcome::Applied(effect) => OutboxState::Applied(effect),
+                            // Only the log decides, and the change may apply again by then. So it stays.
+                            Outcome::DoesNotApply(_) => OutboxState::Blocked,
+                        }
+                    }
+                }
+                LogPayload::Governance(_) => OutboxState::Applied(Vec::new()),
             };
             if state != own.state {
                 let write = OutboxWrite::SetState(state);
@@ -276,11 +566,51 @@ impl Member<'_> {
         tx.write(&[], &records)
     }
 
+    fn load_members<T: Tx>(&self, tx: &T, meta: &Meta) -> Result<SpaceMembers> {
+        Ok(SpaceMembers::new(
+            self.space,
+            meta.epoch,
+            tx.members()?,
+            tx.devices()?,
+        ))
+    }
+
+    /// Deterministically evaluate a log entry (Data or Governance) at its place in the log.
+    fn apply_entry<T: Tx>(
+        &self,
+        rows: &mut Rows<'_, T>,
+        space_members: &mut SpaceMembers,
+        meta: &mut Meta,
+        records: &mut Records,
+        entry: &Entry,
+    ) -> Result<(bool, Vec<RowChange>)> {
+        match &entry.payload {
+            LogPayload::Data(change) => {
+                if !space_members.can_write(entry.device) {
+                    return Ok((false, Vec::new()));
+                }
+                match self.apply(rows, change)? {
+                    Outcome::Applied(effect) => Ok((true, effect)),
+                    Outcome::DoesNotApply(_) => Ok((false, Vec::new())),
+                }
+            }
+            LogPayload::Governance(op) => {
+                match space_members.apply_gov(entry.device, entry.device_number, op) {
+                    Ok(delta) => {
+                        apply_gov_delta(meta, records, delta, None, self.space);
+                        Ok((true, Vec::new()))
+                    }
+                    Err(_) => Ok((false, Vec::new())),
+                }
+            }
+        }
+    }
+
     /// Check that an entry continues the changes of its author. An own one leaves `outbox`.
     fn check_number(
         &self,
         meta: &mut Meta,
-        seen: &BTreeMap<DeviceId, u64>,
+        seen: &BTreeMap<DeviceKey, u64>,
         outbox: &mut VecDeque<OutboxEntry>,
         entry: &Entry,
     ) -> Result<()> {
@@ -308,7 +638,7 @@ impl Member<'_> {
             return twice;
         }
         match outbox.pop_front() {
-            Some(own) if own.number == number && own.change == entry.change => Ok(()),
+            Some(own) if own.number == number && own.payload == entry.payload => Ok(()),
             Some(own) if own.number == number => twice,
             _ => Err(Error::Bug(format!(
                 "the own change {number} is neither in the outbox nor in the log"
@@ -330,6 +660,34 @@ impl Member<'_> {
     }
 }
 
+fn apply_gov_delta(
+    meta: &mut Meta,
+    records: &mut Records,
+    delta: crate::governance::GovDelta,
+    new_epoch_key: Option<EpochKey>,
+    space: u64,
+) {
+    for (person, role) in delta.members {
+        records.members.insert(person, role);
+    }
+    for (device, rec) in delta.devices {
+        records.devices.insert(device, rec);
+    }
+    if let Some(new_epoch) = delta.new_epoch {
+        meta.epoch = new_epoch;
+        if let Some(key) = new_epoch_key {
+            records.epochs.insert(
+                new_epoch,
+                EpochRecord {
+                    epoch: new_epoch,
+                    space_tag: space_tag(&key, space),
+                    key,
+                },
+            );
+        }
+    }
+}
+
 /// Whatever of `items` comes after the number `last`, or `None` if something is missing in between.
 /// The first of `items` has the number `first`.
 fn after<T>(last: u64, first: u64, items: &[T]) -> Option<&[T]> {
@@ -339,26 +697,37 @@ fn after<T>(last: u64, first: u64, items: &[T]) -> Option<&[T]> {
 }
 
 /// Add an entry to the end of the log.
-fn append(meta: &mut Meta, records: &mut Records, entry: &Entry, outcome: &Outcome) {
+fn append(
+    meta: &mut Meta,
+    records: &mut Records,
+    entry_epoch: u64,
+    entry: &Entry,
+    applied: bool,
+    effect: &[RowChange],
+    order_sig: Option<Vec<u8>>,
+) {
     meta.log_number += 1;
     meta.log_hash = after_entry(
         meta.log_hash,
+        meta.term,
+        entry_epoch,
         entry.device,
         entry.device_number,
-        &entry.change.encode(),
+        &entry.payload.encode(),
     );
-    if let Outcome::Applied(effect) = outcome {
-        let mut sum = RowSum(meta.row_hash);
-        sum.change(effect);
-        meta.row_hash = sum.0;
+    if applied && !effect.is_empty() {
+        meta.row_lthash.change(effect);
     }
     records.log.push(LogEntry {
         number: meta.log_number,
+        term: meta.term,
+        epoch: entry_epoch,
         device: entry.device,
         device_number: entry.device_number,
-        change: entry.change.clone(),
-        applied: matches!(outcome, Outcome::Applied(_)),
+        payload: entry.payload.clone(),
+        applied,
         hash: meta.log_hash,
+        order_sig,
     });
     records.seen.insert(entry.device, entry.device_number);
 }

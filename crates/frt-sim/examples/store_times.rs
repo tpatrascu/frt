@@ -26,9 +26,9 @@ use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::apply::Outcome;
 use frt_sync::change::{Change, Op, Step};
+use frt_sync::crypto::DeviceKey;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema};
-use frt_sync::tx::DeviceId;
 use frt_sync::tx_fdb::{Defaults, FdbStore, Point};
 use frt_sync::value::{Key, Value};
 
@@ -44,7 +44,7 @@ mod tables;
 use measure::{Result, TempDir, part, size, sync_disk};
 
 const ME: Identity = Identity {
-    device: DeviceId(1),
+    device: DeviceKey::from_u64_id(1),
     person: Person(1),
 };
 /// Half of the rows each. Changes to the first one are confirmed at once, because this device is
@@ -154,7 +154,7 @@ impl Setup {
         let store = open(dir, self.schema.clone(), ME, settings)?;
         for (space, home) in [(HOME, 1), (AWAY, 9), (SMALL, 1)] {
             if store.role(space, ME.person)?.is_none() {
-                store.create_space(space, DeviceId(home))?;
+                store.create_space(space, DeviceKey::from_u64_id(home))?;
                 store.set_role(space, ME.person, Some(Role::Writer))?;
             }
         }

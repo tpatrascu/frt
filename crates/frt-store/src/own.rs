@@ -11,10 +11,12 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use fdb::{
     CancelToken, DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind, VacuumStep,
 };
+use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
+use frt_sync::governance::Role as SyncRole;
 use frt_sync::ordered::{Computed, Member};
 use frt_sync::schema::TableNo;
-use frt_sync::tx::{DeviceId, RowChange, Tx};
+use frt_sync::tx::{RowChange, Tx};
 use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local};
 
 use crate::answer::is_outdated;
@@ -47,8 +49,8 @@ pub struct Person(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Identity {
     /// Chosen at random once for each database, and never used for a second one. Two devices with
-    /// the same number would destroy the history of their spaces.
-    pub device: DeviceId,
+    /// the same key would destroy the history of their spaces.
+    pub device: DeviceKey,
     /// Whose roles count for the changes of all apps.
     pub person: Person,
 }
@@ -171,8 +173,6 @@ impl Saved {
 
 /// The tables of this crate that are written together with changes.
 struct OwnTables {
-    /// `(space, person, role)`
-    members: LocalTable,
     /// `(app, session, last, before, used)`. `used` is the version when it was written.
     answers: LocalTable,
     /// `(app, bytes)`
@@ -237,12 +237,6 @@ impl Own {
     ) -> Result<Self> {
         let db = Arc::new(Database::open(path, config)?);
         // Before any app has rights, because all tables share one namespace.
-        let members = [
-            ("space", DataType::UInt64),
-            ("person", DataType::UInt64),
-            ("role", DataType::Int32),
-        ];
-        let members = open_local(&db, MEMBERS, &members, 2)?;
         // An empty grant means that there is none.
         let apps = [
             ("app", DataType::UInt64),
@@ -262,7 +256,6 @@ impl Own {
         ];
         let usage = [("app", DataType::UInt64), ("bytes", DataType::UInt64)];
         let tables = OwnTables {
-            members,
             answers: open_local(&db, ANSWERS, &answers, 2)?,
             usage: open_local(&db, USAGE, &usage, 1)?,
         };
@@ -565,12 +558,19 @@ impl Own {
 
     pub(crate) fn set_role(&self, space: u64, person: Person, role: Option<Role>) -> Result<()> {
         let mut host = lock(&self.host);
-        let key = [space, person.0].map(fdb::Value::UInt64);
+        let key = [
+            fdb::Value::UInt64(space),
+            fdb::Value::VarBytes(PersonKey::from_u64_id(person.0).0.into()),
+        ];
         // A change that was allowed by the old role is saved before this returns, or never.
         let _alone = self.rights.write().unwrap_or_else(|err| err.into_inner());
         written(match role {
             Some(role) => {
-                let row = [&key[..], &[fdb::Value::Int32(role.number())]].concat();
+                let row = [
+                    key[0].clone(),
+                    key[1].clone(),
+                    fdb::Value::Int32(role.number()),
+                ];
                 host.execute_params(
                     "INSERT INTO frt_members (space, person, role) VALUES ($1, $2, $3)
                      ON CONFLICT (space, person) DO UPDATE SET role = excluded.role",
@@ -586,7 +586,10 @@ impl Own {
 
     /// `None` for somebody who is not a member.
     pub(crate) fn role(&self, space: u64, person: Person) -> Result<Option<Role>> {
-        let key = [space, person.0].map(fdb::Value::UInt64);
+        let key = [
+            fdb::Value::UInt64(space),
+            fdb::Value::VarBytes(PersonKey::from_u64_id(person.0).0.into()),
+        ];
         let sql = "SELECT role FROM frt_members WHERE space = $1 AND person = $2";
         let rows = rows(lock(&self.host).execute_params(sql, &key)?);
         match rows.first().map(Vec::as_slice) {
@@ -804,8 +807,9 @@ impl Own {
         }
     }
 
-    pub(crate) fn create_space(&self, space: u64, home: DeviceId) -> Result<()> {
-        Ok((self.member(space)).create(&mut self.store.space(space), home)?)
+    pub(crate) fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
+        let person = PersonKey::from_u64_id(self.identity.person.0);
+        Ok((self.member(space)).create_for_store(&mut self.store.space(space), home, person)?)
     }
 
     pub(crate) fn begin(&self, space: u64) -> OwnTx<'_> {
@@ -867,14 +871,12 @@ impl OwnTx<'_> {
 
     /// What the person using this device may do in the space.
     pub(crate) fn role(&self) -> SyncResult<Option<Role>> {
-        let key = [self.member.space, self.own.identity.person.0];
-        let row = self.tx.local_row(self.own.tables.members, &key)?;
-        row.map(|row| match row[..] {
-            [_, _, fdb::Value::Int32(role)] => Role::from_number(role),
-            _ => None,
-        })
-        .map(|role| role.ok_or_else(|| unreadable(MEMBERS)))
-        .transpose()
+        let person = PersonKey::from_u64_id(self.own.identity.person.0);
+        Ok(self.tx.member_role(person)?.map(|role| match role {
+            SyncRole::Reader => Role::Reader,
+            SyncRole::Writer => Role::Writer,
+            SyncRole::Owner => Role::Owner,
+        }))
     }
 
     pub(crate) fn saved(&self, app: AppId, session: u64) -> SyncResult<Option<Saved>> {

@@ -8,9 +8,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fdb::{CdcEntry, CdcReader, Database, DbConfig, SqlSession};
+use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::{Error, Result};
+use frt_sync::governance::{DeviceRecord, Role};
 use frt_sync::schema::{IndexNo, Schema, TableNo};
-use frt_sync::tx::{DeviceId, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx};
+use frt_sync::tx::{
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
+};
 use frt_sync::tx_fdb::{FdbStore, FdbTx, Hook, Point, row_from_fdb};
 use frt_sync::tx_mem::MemTx;
 use frt_sync::value::{Key, Row, Value};
@@ -101,9 +105,29 @@ impl<T: Tx> Tx for Faulty<'_, T> {
         self.inner.log(from, limit)
     }
 
-    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+    fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         self.call()?;
         self.inner.seen()
+    }
+
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+        self.call()?;
+        self.inner.members()
+    }
+
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+        self.call()?;
+        self.inner.devices()
+    }
+
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+        self.call()?;
+        self.inner.epochs()
+    }
+
+    fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
+        self.call()?;
+        self.inner.invites()
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {

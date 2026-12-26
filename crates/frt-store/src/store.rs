@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fdb::DbConfig;
-use frt_sync::tx::DeviceId;
+use frt_sync::crypto::DeviceKey;
 
 use crate::app::{App, Package, Shared};
 use crate::batch::MAX_ROW_BYTES;
@@ -221,7 +221,7 @@ impl Store {
     }
 
     /// Begin a space, or join one that is empty so far. `home` decides the order of its changes.
-    pub fn create_space(&self, space: u64, home: DeviceId) -> Result<()> {
+    pub fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
         let created = (self.writer).run(Source::Sync, move |own| own.create_space(space, home));
         created.unwrap_or_else(|| {
             let text = "the store is closed, or must be opened again";

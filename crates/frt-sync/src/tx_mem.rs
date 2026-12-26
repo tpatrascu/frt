@@ -3,10 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::crypto::{DeviceKey, PersonKey};
 use crate::errors::{Error, Result};
+use crate::governance::{DeviceRecord, Role};
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::tx::{
-    DeviceId, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite, Records, RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite, Records,
+    RowChange, Tx,
 };
 use crate::value::{Key, Row, Value};
 
@@ -18,7 +21,11 @@ pub struct MemTx<'a> {
     meta: Option<Meta>,
     outbox: BTreeMap<u64, OutboxEntry>,
     log: BTreeMap<u64, LogEntry>,
-    seen: BTreeMap<DeviceId, u64>,
+    seen: BTreeMap<DeviceKey, u64>,
+    members: BTreeMap<PersonKey, Role>,
+    devices: BTreeMap<DeviceKey, DeviceRecord>,
+    epochs: BTreeMap<u64, EpochRecord>,
+    invites: BTreeMap<Hash, InviteRecord>,
 }
 
 impl<'a> MemTx<'a> {
@@ -37,6 +44,10 @@ impl<'a> MemTx<'a> {
             outbox: BTreeMap::new(),
             log: BTreeMap::new(),
             seen: BTreeMap::new(),
+            members: BTreeMap::new(),
+            devices: BTreeMap::new(),
+            epochs: BTreeMap::new(),
+            invites: BTreeMap::new(),
         }
     }
 
@@ -111,7 +122,7 @@ impl Tx for MemTx<'_> {
         let mut entries = Vec::new();
         let mut bytes = 0;
         for entry in self.log.range(from..).map(|(_, entry)| entry) {
-            let len = entry.change.encoded_len();
+            let len = entry.payload.encoded_len();
             if !limit.fits(entries.len(), bytes, len) {
                 break;
             }
@@ -121,8 +132,24 @@ impl Tx for MemTx<'_> {
         Ok(entries)
     }
 
-    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+    fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         Ok(self.seen.clone())
+    }
+
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+        Ok(self.members.clone())
+    }
+
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+        Ok(self.devices.clone())
+    }
+
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+        Ok(self.epochs.clone())
+    }
+
+    fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
+        Ok(self.invites.clone())
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
@@ -154,10 +181,10 @@ impl Tx for MemTx<'_> {
         }
         for (&number, write) in &records.outbox {
             match write {
-                OutboxWrite::Add(change, state) => {
+                OutboxWrite::Add(payload, state) => {
                     let entry = OutboxEntry {
                         number,
-                        change: change.clone(),
+                        payload: payload.clone(),
                         state: state.clone(),
                     };
                     self.outbox.insert(number, entry);
@@ -175,6 +202,25 @@ impl Tx for MemTx<'_> {
             self.log.insert(entry.number, entry.clone());
         }
         self.seen.extend(&records.seen);
+        for (&person, role) in &records.members {
+            match role {
+                Some(role) => {
+                    self.members.insert(person, *role);
+                }
+                None => {
+                    self.members.remove(&person);
+                }
+            }
+        }
+        for (&device, record) in &records.devices {
+            self.devices.insert(device, record.clone());
+        }
+        for (&epoch, record) in &records.epochs {
+            self.epochs.insert(epoch, record.clone());
+        }
+        for (&secret_hash, record) in &records.invites {
+            self.invites.insert(secret_hash, *record);
+        }
         Ok(())
     }
 }

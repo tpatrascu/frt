@@ -1,0 +1,872 @@
+//! Deterministic space membership, roles, and signed governance log entries.
+//!
+//! All membership, role, device, and epoch changes are recorded as signed [`SignedGovOp`] entries
+//! inside the ordered log (`LogPayload::Governance`). Every device applies them at the exact same
+//! log index through [`SpaceMembers`], so authorization decisions are 100% deterministic everywhere.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use crate::change::{Change, MAX_CHANGE_BYTES, Malformed, Reader, Writer};
+use crate::crypto::{
+    CryptoError, DOMAIN_GOV_OP, DeviceKey, PersonKey, PersonSecret, Signature, X25519Public,
+    validate_ed25519_public,
+};
+use crate::identity::DeviceCert;
+use crate::schema::Schema;
+
+/// Maximum encoded byte length of a single [`SignedGovOp`].
+pub const MAX_GOV_OP_BYTES: usize = 4096;
+
+/// Role of a person within a space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    Reader,
+    Writer,
+    Owner,
+}
+
+impl Role {
+    pub const fn as_u16(self) -> u16 {
+        match self {
+            Role::Reader => 0,
+            Role::Writer => 1,
+            Role::Owner => 2,
+        }
+    }
+
+    pub const fn from_u16(value: u16) -> Option<Self> {
+        match value {
+            0 => Some(Role::Reader),
+            1 => Some(Role::Writer),
+            2 => Some(Role::Owner),
+            _ => None,
+        }
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self.as_u16() as i32
+    }
+
+    pub const fn from_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Role::Reader),
+            1 => Some(Role::Writer),
+            2 => Some(Role::Owner),
+            _ => None,
+        }
+    }
+
+    pub const fn can_write(self) -> bool {
+        matches!(self, Role::Writer | Role::Owner)
+    }
+
+    pub const fn is_owner(self) -> bool {
+        matches!(self, Role::Owner)
+    }
+}
+
+/// Governance operations recorded in the ordered log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GovOp {
+    /// Owner adds a new person with `role`.
+    AddMember { person: PersonKey, role: Role },
+    /// Owner changes an active member's role (refused if it would leave zero owners).
+    SetRole { person: PersonKey, role: Role },
+    /// Owner removes a member, deactivating all their devices and advancing the epoch.
+    RemoveMember { person: PersonKey, new_epoch: u64 },
+    /// Certifies a new device for an active member (by the member themselves or an owner).
+    AddDevice { cert: DeviceCert },
+    /// Revokes an active device (by its owning person or an owner) and advances the epoch.
+    RemoveDevice {
+        person: PersonKey,
+        device: DeviceKey,
+        new_epoch: u64,
+    },
+}
+
+impl GovOp {
+    pub fn write_to(&self, out: &mut Writer) {
+        match self {
+            GovOp::AddMember { person, role } => {
+                out.number(0);
+                out.length(32 + 2);
+                out.bytes(&person.0);
+                out.number(role.as_u16());
+            }
+            GovOp::SetRole { person, role } => {
+                out.number(1);
+                out.length(32 + 2);
+                out.bytes(&person.0);
+                out.number(role.as_u16());
+            }
+            GovOp::RemoveMember { person, new_epoch } => {
+                out.number(2);
+                out.length(32 + 8);
+                out.bytes(&person.0);
+                out.long(*new_epoch);
+            }
+            GovOp::AddDevice { cert } => {
+                out.number(3);
+                out.length(DeviceCert::ENCODED_LEN);
+                cert.write_to(out);
+            }
+            GovOp::RemoveDevice {
+                person,
+                device,
+                new_epoch,
+            } => {
+                out.number(4);
+                out.length(32 + 32 + 8);
+                out.bytes(&person.0);
+                out.bytes(&device.0);
+                out.long(*new_epoch);
+            }
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer(Vec::with_capacity(256));
+        self.write_to(&mut out);
+        out.0
+    }
+
+    pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let case = input.number()?;
+        let mut rec = input.record()?;
+        let op = match case {
+            0 => {
+                let person = PersonKey(rec.array()?);
+                let role = Role::from_u16(rec.number()?).ok_or(Malformed::UnknownCase(case))?;
+                GovOp::AddMember { person, role }
+            }
+            1 => {
+                let person = PersonKey(rec.array()?);
+                let role = Role::from_u16(rec.number()?).ok_or(Malformed::UnknownCase(case))?;
+                GovOp::SetRole { person, role }
+            }
+            2 => {
+                let person = PersonKey(rec.array()?);
+                let new_epoch = rec.long()?;
+                GovOp::RemoveMember { person, new_epoch }
+            }
+            3 => {
+                let cert = DeviceCert::read_from(&mut rec)?;
+                GovOp::AddDevice { cert }
+            }
+            4 => {
+                let person = PersonKey(rec.array()?);
+                let device = DeviceKey(rec.array()?);
+                let new_epoch = rec.long()?;
+                GovOp::RemoveDevice {
+                    person,
+                    device,
+                    new_epoch,
+                }
+            }
+            other => return Err(Malformed::UnknownCase(other)),
+        };
+        rec.end()?;
+        Ok(op)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut input = Reader(bytes);
+        let op = Self::read_from(&mut input)?;
+        input.end()?;
+        Ok(op)
+    }
+}
+
+/// A [`GovOp`] signed by `author`'s person key and bound to `(space, device, device_number)`.
+///
+/// Binding to `(space, device, device_number)` prevents replaying an older signed governance
+/// entry at another log position or in another space without needing extra sequence tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedGovOp {
+    pub space: u64,
+    pub author: PersonKey,
+    /// The author's device submitting this governance log entry.
+    pub device: DeviceKey,
+    /// The `device_number` of the log entry carrying this governance operation.
+    pub device_number: u64,
+    pub op: GovOp,
+    pub sig_by_author: Signature,
+}
+
+impl SignedGovOp {
+    fn signable_bytes(
+        space: u64,
+        author: PersonKey,
+        device: DeviceKey,
+        device_number: u64,
+        op: &GovOp,
+    ) -> Vec<u8> {
+        let op_bytes = op.encode();
+        let mut out = Vec::with_capacity(8 + 32 + 32 + 8 + op_bytes.len());
+        out.extend_from_slice(&space.to_le_bytes());
+        out.extend_from_slice(&author.0);
+        out.extend_from_slice(&device.0);
+        out.extend_from_slice(&device_number.to_le_bytes());
+        out.extend_from_slice(&op_bytes);
+        out
+    }
+
+    pub fn sign(
+        space: u64,
+        author: &PersonSecret,
+        device: DeviceKey,
+        device_number: u64,
+        op: GovOp,
+    ) -> Self {
+        let author_pub = author.public();
+        let body = Self::signable_bytes(space, author_pub, device, device_number, &op);
+        let sig_by_author = author.sign(DOMAIN_GOV_OP, &body);
+        Self {
+            space,
+            author: author_pub,
+            device,
+            device_number,
+            op,
+            sig_by_author,
+        }
+    }
+
+    pub fn verify(&self) -> Result<(), CryptoError> {
+        if self.device_number == 0 || self.device_number == u64::MAX {
+            return Err(CryptoError::InvalidSignature);
+        }
+        let body = Self::signable_bytes(
+            self.space,
+            self.author,
+            self.device,
+            self.device_number,
+            &self.op,
+        );
+        self.author
+            .verify(DOMAIN_GOV_OP, &body, &self.sig_by_author)
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        self.encode().len()
+    }
+
+    pub fn write_to(&self, out: &mut Writer) {
+        let mut inner = Writer(Vec::with_capacity(256));
+        inner.long(self.space);
+        inner.bytes(&self.author.0);
+        inner.bytes(&self.device.0);
+        inner.long(self.device_number);
+        self.op.write_to(&mut inner);
+        inner.bytes(&self.sig_by_author.0);
+        out.blob(&inner.0);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer(Vec::with_capacity(256));
+        self.write_to(&mut out);
+        out.0
+    }
+
+    pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let mut rec = input.record()?;
+        if rec.0.len() > MAX_GOV_OP_BYTES {
+            return Err(Malformed::TooLarge);
+        }
+        let space = rec.long()?;
+        let author = PersonKey(rec.array()?);
+        let device = DeviceKey(rec.array()?);
+        let device_number = rec.long()?;
+        if device_number == 0 || device_number == u64::MAX {
+            return Err(Malformed::WrongNumber(device_number));
+        }
+        let op = GovOp::read_from(&mut rec)?;
+        let sig_by_author = Signature(rec.array()?);
+        rec.end()?;
+        Ok(Self {
+            space,
+            author,
+            device,
+            device_number,
+            op,
+            sig_by_author,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        if bytes.len() > MAX_GOV_OP_BYTES {
+            return Err(Malformed::TooLarge);
+        }
+        let mut input = Reader(bytes);
+        let op = Self::read_from(&mut input)?;
+        input.end()?;
+        Ok(op)
+    }
+}
+
+/// Payload carried by each log entry and outbox entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogPayload {
+    Data(Change),
+    Governance(Box<SignedGovOp>),
+}
+
+impl LogPayload {
+    pub fn as_change(&self) -> Option<&Change> {
+        match self {
+            LogPayload::Data(change) => Some(change),
+            LogPayload::Governance(_) => None,
+        }
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            LogPayload::Data(change) => 2 + 4 + change.encoded_len(),
+            LogPayload::Governance(op) => 2 + 4 + op.encoded_len(),
+        }
+    }
+
+    pub fn write_to(&self, out: &mut Writer) {
+        match self {
+            LogPayload::Data(change) => {
+                let bytes = change.encode();
+                out.number(0);
+                out.blob(&bytes);
+            }
+            LogPayload::Governance(op) => {
+                let bytes = op.encode();
+                out.number(1);
+                out.blob(&bytes);
+            }
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer(Vec::with_capacity(self.encoded_len()));
+        self.write_to(&mut out);
+        out.0
+    }
+
+    pub fn read_from(schema: &Schema, input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let case = input.number()?;
+        let mut rec = input.record()?;
+        let payload = match case {
+            0 => LogPayload::Data(Change::read(schema, &mut rec)?),
+            1 => LogPayload::Governance(Box::new(SignedGovOp::read_from(&mut rec)?)),
+            other => return Err(Malformed::UnknownCase(other)),
+        };
+        rec.end()?;
+        Ok(payload)
+    }
+
+    pub fn decode(schema: &Schema, bytes: &[u8]) -> Result<Self, Malformed> {
+        if bytes.len() > MAX_CHANGE_BYTES + 64 {
+            return Err(Malformed::TooLarge);
+        }
+        let mut input = Reader(bytes);
+        let payload = Self::read_from(schema, &mut input)?;
+        input.end()?;
+        Ok(payload)
+    }
+}
+
+/// Stored record for a device known to a space (`frt_devices`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub device: DeviceKey,
+    pub person: PersonKey,
+    pub x25519: X25519Public,
+    /// `Some(cert)` for every cryptographically certified device; `None` only for local-only
+    /// `frt-store` S1 spaces before S3 wires certificates.
+    pub cert: Option<DeviceCert>,
+    pub active: bool,
+}
+
+impl DeviceRecord {
+    pub fn from_cert(cert: DeviceCert) -> Self {
+        Self {
+            device: cert.device,
+            person: cert.person,
+            x25519: cert.x25519,
+            cert: Some(cert),
+            active: true,
+        }
+    }
+}
+
+/// Mutations produced by applying one valid [`SignedGovOp`] to [`SpaceMembers`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GovDelta {
+    /// `Some(role)` inserts/updates the member; `None` removes the member.
+    pub members: BTreeMap<PersonKey, Option<Role>>,
+    pub devices: BTreeMap<DeviceKey, DeviceRecord>,
+    pub new_epoch: Option<u64>,
+}
+
+/// Why a [`SignedGovOp`] did not apply (deterministic across all devices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GovRefusal {
+    WrongSpace,
+    BindingMismatch,
+    BadSignature,
+    InactiveSubmitter,
+    NotOwner,
+    NotAuthorized,
+    InvalidKey,
+    AlreadyMember,
+    UnknownMember,
+    LastOwner,
+    WrongEpoch,
+    BadCert,
+    DeviceAlreadyKnown,
+    UnknownOrInactiveDevice,
+}
+
+impl fmt::Display for GovRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "governance operation refused: {self:?}")
+    }
+}
+
+/// Pure deterministic state machine for space membership, certified devices, and epoch.
+///
+/// Used both in [`crate::ordered`] and in the `frt-sim` simple reference model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceMembers {
+    pub space: u64,
+    pub epoch: u64,
+    pub members: BTreeMap<PersonKey, Role>,
+    pub devices: BTreeMap<DeviceKey, DeviceRecord>,
+}
+
+impl SpaceMembers {
+    pub fn new(
+        space: u64,
+        epoch: u64,
+        members: BTreeMap<PersonKey, Role>,
+        devices: BTreeMap<DeviceKey, DeviceRecord>,
+    ) -> Self {
+        Self {
+            space,
+            epoch,
+            members,
+            devices,
+        }
+    }
+
+    /// Role of an active device's person, or `None` if the device is unknown, inactive, or its
+    /// person is no longer a member.
+    pub fn device_role(&self, device: DeviceKey) -> Option<Role> {
+        let dev = self.devices.get(&device)?;
+        if !dev.active {
+            return None;
+        }
+        self.members.get(&dev.person).copied()
+    }
+
+    pub fn is_active_device(&self, device: DeviceKey) -> bool {
+        self.device_role(device).is_some()
+    }
+
+    pub fn can_write(&self, device: DeviceKey) -> bool {
+        self.device_role(device).is_some_and(Role::can_write)
+    }
+
+    pub fn is_owner_person(&self, person: PersonKey) -> bool {
+        self.members.get(&person).copied() == Some(Role::Owner)
+    }
+
+    pub fn owner_count(&self) -> usize {
+        self.members.values().filter(|&&r| r == Role::Owner).count()
+    }
+
+    /// Active `(DeviceKey, X25519Public)` pairs of all current members (for HPKE epoch rotation).
+    pub fn active_devices(&self) -> Vec<(DeviceKey, X25519Public)> {
+        self.devices
+            .values()
+            .filter(|d| d.active && self.members.contains_key(&d.person))
+            .map(|d| (d.device, d.x25519))
+            .collect()
+    }
+
+    /// Deterministic evaluation of a governance entry submitted at `(entry_device, entry_device_number)`.
+    pub fn apply_gov(
+        &mut self,
+        entry_device: DeviceKey,
+        entry_device_number: u64,
+        signed: &SignedGovOp,
+    ) -> Result<GovDelta, GovRefusal> {
+        if signed.space != self.space {
+            return Err(GovRefusal::WrongSpace);
+        }
+        if signed.device != entry_device || signed.device_number != entry_device_number {
+            return Err(GovRefusal::BindingMismatch);
+        }
+        signed.verify().map_err(|_| GovRefusal::BadSignature)?;
+
+        let submitter_dev = self
+            .devices
+            .get(&entry_device)
+            .ok_or(GovRefusal::InactiveSubmitter)?;
+        if !submitter_dev.active || submitter_dev.person != signed.author {
+            return Err(GovRefusal::InactiveSubmitter);
+        }
+        let author_role = self
+            .members
+            .get(&signed.author)
+            .copied()
+            .ok_or(GovRefusal::InactiveSubmitter)?;
+
+        let mut delta = GovDelta::default();
+        match &signed.op {
+            GovOp::AddMember { person, role } => {
+                if !author_role.is_owner() {
+                    return Err(GovRefusal::NotOwner);
+                }
+                validate_ed25519_public(&person.0).map_err(|_| GovRefusal::InvalidKey)?;
+                if self.members.contains_key(person) {
+                    return Err(GovRefusal::AlreadyMember);
+                }
+                self.members.insert(*person, *role);
+                delta.members.insert(*person, Some(*role));
+            }
+            GovOp::SetRole { person, role } => {
+                if !author_role.is_owner() {
+                    return Err(GovRefusal::NotOwner);
+                }
+                let old_role = self
+                    .members
+                    .get(person)
+                    .copied()
+                    .ok_or(GovRefusal::UnknownMember)?;
+                if old_role.is_owner() && !role.is_owner() && self.owner_count() <= 1 {
+                    return Err(GovRefusal::LastOwner);
+                }
+                self.members.insert(*person, *role);
+                delta.members.insert(*person, Some(*role));
+            }
+            GovOp::RemoveMember { person, new_epoch } => {
+                if !author_role.is_owner() {
+                    return Err(GovRefusal::NotOwner);
+                }
+                let old_role = self
+                    .members
+                    .get(person)
+                    .copied()
+                    .ok_or(GovRefusal::UnknownMember)?;
+                let expected_epoch = self.epoch.checked_add(1).ok_or(GovRefusal::WrongEpoch)?;
+                if *new_epoch != expected_epoch {
+                    return Err(GovRefusal::WrongEpoch);
+                }
+                if old_role.is_owner() && self.owner_count() <= 1 {
+                    return Err(GovRefusal::LastOwner);
+                }
+                self.members.remove(person);
+                delta.members.insert(*person, None);
+                for dev in self.devices.values_mut() {
+                    if dev.person == *person && dev.active {
+                        dev.active = false;
+                        delta.devices.insert(dev.device, dev.clone());
+                    }
+                }
+                self.epoch = *new_epoch;
+                delta.new_epoch = Some(*new_epoch);
+            }
+            GovOp::AddDevice { cert } => {
+                cert.verify().map_err(|_| GovRefusal::BadCert)?;
+                if !self.members.contains_key(&cert.person) {
+                    return Err(GovRefusal::UnknownMember);
+                }
+                if signed.author != cert.person && !author_role.is_owner() {
+                    return Err(GovRefusal::NotAuthorized);
+                }
+                if self.devices.contains_key(&cert.device) {
+                    return Err(GovRefusal::DeviceAlreadyKnown);
+                }
+                let record = DeviceRecord::from_cert(cert.clone());
+                self.devices.insert(cert.device, record.clone());
+                delta.devices.insert(cert.device, record);
+            }
+            GovOp::RemoveDevice {
+                person,
+                device,
+                new_epoch,
+            } => {
+                if signed.author != *person && !author_role.is_owner() {
+                    return Err(GovRefusal::NotAuthorized);
+                }
+                let expected_epoch = self.epoch.checked_add(1).ok_or(GovRefusal::WrongEpoch)?;
+                if *new_epoch != expected_epoch {
+                    return Err(GovRefusal::WrongEpoch);
+                }
+                let dev = self
+                    .devices
+                    .get_mut(device)
+                    .ok_or(GovRefusal::UnknownOrInactiveDevice)?;
+                if dev.person != *person || !dev.active {
+                    return Err(GovRefusal::UnknownOrInactiveDevice);
+                }
+                dev.active = false;
+                delta.devices.insert(*device, dev.clone());
+                self.epoch = *new_epoch;
+                delta.new_epoch = Some(*new_epoch);
+            }
+        }
+        Ok(delta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::DeviceSecret;
+    use crate::test_tables::{insert, schema};
+
+    fn assert_strictly_canonical<T>(
+        value: &T,
+        encode: impl Fn(&T) -> Vec<u8>,
+        decode: impl Fn(&[u8]) -> Result<T, Malformed>,
+    ) where
+        T: PartialEq + std::fmt::Debug,
+    {
+        let bytes = encode(value);
+        assert_eq!(decode(&bytes).unwrap(), *value);
+        for len in 0..bytes.len() {
+            assert!(decode(&bytes[..len]).is_err(), "truncated at {len}");
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert_eq!(decode(&longer), Err(Malformed::BytesLeftOver));
+        for at in 0..bytes.len() {
+            for val in [0u8, 1, 127, 255] {
+                let mut mutated = bytes.clone();
+                mutated[at] = val;
+                if let Ok(other) = decode(&mutated) {
+                    assert_eq!(encode(&other), mutated, "non-canonical mutation at {at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signed_gov_ops_and_log_payload_are_strictly_canonical() {
+        let owner = PersonSecret::from_seed([1; 32]);
+        let dev = DeviceSecret::from_seed([2; 32]);
+        let bob = PersonSecret::from_seed([3; 32]);
+        let bob_dev = DeviceSecret::from_seed([4; 32]);
+        let cert = DeviceCert::for_device(&bob, &bob_dev);
+
+        let ops = [
+            GovOp::AddMember {
+                person: bob.public(),
+                role: Role::Writer,
+            },
+            GovOp::SetRole {
+                person: bob.public(),
+                role: Role::Reader,
+            },
+            GovOp::RemoveMember {
+                person: bob.public(),
+                new_epoch: 2,
+            },
+            GovOp::AddDevice { cert },
+            GovOp::RemoveDevice {
+                person: bob.public(),
+                device: bob_dev.public(),
+                new_epoch: 3,
+            },
+        ];
+
+        let schema = schema();
+        for (i, op) in ops.into_iter().enumerate() {
+            let signed = SignedGovOp::sign(7, &owner, dev.public(), i as u64 + 1, op);
+            assert!(signed.verify().is_ok());
+            assert_strictly_canonical(&signed, SignedGovOp::encode, SignedGovOp::decode);
+
+            let payload = LogPayload::Governance(Box::new(signed));
+            assert_strictly_canonical(&payload, LogPayload::encode, |b| {
+                LogPayload::decode(&schema, b)
+            });
+        }
+
+        let data = LogPayload::Data(Change::new(&schema, vec![insert(1, "hi")]).unwrap());
+        assert_strictly_canonical(&data, LogPayload::encode, |b| {
+            LogPayload::decode(&schema, b)
+        });
+    }
+
+    #[test]
+    fn governance_rules_enforce_roles_last_owner_and_self_device_management() {
+        let owner = PersonSecret::from_seed([1; 32]);
+        let owner_dev = DeviceSecret::from_seed([2; 32]);
+        let owner_cert = DeviceCert::for_device(&owner, &owner_dev);
+
+        let bob = PersonSecret::from_seed([3; 32]);
+        let bob_dev1 = DeviceSecret::from_seed([4; 32]);
+        let bob_dev2 = DeviceSecret::from_seed([5; 32]);
+        let carol = PersonSecret::from_seed([6; 32]);
+
+        let mut state = SpaceMembers::new(
+            7,
+            1,
+            BTreeMap::from([(owner.public(), Role::Owner)]),
+            BTreeMap::from([(owner_dev.public(), DeviceRecord::from_cert(owner_cert))]),
+        );
+
+        // Cannot demote or remove the last owner.
+        let demote_last = SignedGovOp::sign(
+            7,
+            &owner,
+            owner_dev.public(),
+            1,
+            GovOp::SetRole {
+                person: owner.public(),
+                role: Role::Writer,
+            },
+        );
+        assert_eq!(
+            state.apply_gov(owner_dev.public(), 1, &demote_last),
+            Err(GovRefusal::LastOwner)
+        );
+        let remove_last = SignedGovOp::sign(
+            7,
+            &owner,
+            owner_dev.public(),
+            1,
+            GovOp::RemoveMember {
+                person: owner.public(),
+                new_epoch: 2,
+            },
+        );
+        assert_eq!(
+            state.apply_gov(owner_dev.public(), 1, &remove_last),
+            Err(GovRefusal::LastOwner)
+        );
+
+        // Owner adds Bob as Writer and certifies Bob's first device.
+        let add_bob = SignedGovOp::sign(
+            7,
+            &owner,
+            owner_dev.public(),
+            1,
+            GovOp::AddMember {
+                person: bob.public(),
+                role: Role::Writer,
+            },
+        );
+        state.apply_gov(owner_dev.public(), 1, &add_bob).unwrap();
+
+        let add_bob_dev1 = SignedGovOp::sign(
+            7,
+            &owner,
+            owner_dev.public(),
+            2,
+            GovOp::AddDevice {
+                cert: DeviceCert::for_device(&bob, &bob_dev1),
+            },
+        );
+        state
+            .apply_gov(owner_dev.public(), 2, &add_bob_dev1)
+            .unwrap();
+        assert!(state.can_write(bob_dev1.public()));
+
+        // Writer (non-owner) cannot add Carol or change roles or remove members.
+        let bob_add_carol = SignedGovOp::sign(
+            7,
+            &bob,
+            bob_dev1.public(),
+            1,
+            GovOp::AddMember {
+                person: carol.public(),
+                role: Role::Reader,
+            },
+        );
+        assert_eq!(
+            state.apply_gov(bob_dev1.public(), 1, &bob_add_carol),
+            Err(GovRefusal::NotOwner)
+        );
+
+        // Bob (even as non-owner) CAN add and revoke his own second device without an owner!
+        let bob_add_dev2 = SignedGovOp::sign(
+            7,
+            &bob,
+            bob_dev1.public(),
+            1,
+            GovOp::AddDevice {
+                cert: DeviceCert::for_device(&bob, &bob_dev2),
+            },
+        );
+        state
+            .apply_gov(bob_dev1.public(), 1, &bob_add_dev2)
+            .unwrap();
+        assert!(state.can_write(bob_dev2.public()));
+
+        let bob_revoke_dev2 = SignedGovOp::sign(
+            7,
+            &bob,
+            bob_dev1.public(),
+            2,
+            GovOp::RemoveDevice {
+                person: bob.public(),
+                device: bob_dev2.public(),
+                new_epoch: 2,
+            },
+        );
+        state
+            .apply_gov(bob_dev1.public(), 2, &bob_revoke_dev2)
+            .unwrap();
+        assert_eq!(state.epoch, 2);
+        assert!(!state.is_active_device(bob_dev2.public()));
+
+        // Revoked device cannot be re-added.
+        let readd = SignedGovOp::sign(
+            7,
+            &bob,
+            bob_dev1.public(),
+            3,
+            GovOp::AddDevice {
+                cert: DeviceCert::for_device(&bob, &bob_dev2),
+            },
+        );
+        assert_eq!(
+            state.apply_gov(bob_dev1.public(), 3, &readd),
+            Err(GovRefusal::DeviceAlreadyKnown)
+        );
+
+        // Replaying an owner's signed op at a different device_number fails binding check.
+        assert_eq!(
+            state.apply_gov(owner_dev.public(), 99, &add_bob),
+            Err(GovRefusal::BindingMismatch)
+        );
+
+        // Owner demotes Bob to Reader -> Bob can no longer write, still active.
+        let demote_bob = SignedGovOp::sign(
+            7,
+            &owner,
+            owner_dev.public(),
+            3,
+            GovOp::SetRole {
+                person: bob.public(),
+                role: Role::Reader,
+            },
+        );
+        state.apply_gov(owner_dev.public(), 3, &demote_bob).unwrap();
+        assert_eq!(state.device_role(bob_dev1.public()), Some(Role::Reader));
+        assert!(!state.can_write(bob_dev1.public()));
+
+        // Owner removes Bob -> epoch advances to 3, bob_dev1 deactivated.
+        let remove_bob = SignedGovOp::sign(
+            7,
+            &owner,
+            owner_dev.public(),
+            4,
+            GovOp::RemoveMember {
+                person: bob.public(),
+                new_epoch: 3,
+            },
+        );
+        state.apply_gov(owner_dev.public(), 4, &remove_bob).unwrap();
+        assert_eq!(state.epoch, 3);
+        assert!(!state.is_active_device(bob_dev1.public()));
+    }
+}

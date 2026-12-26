@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::change::Change;
+use crate::crypto::{DeviceKey, EpochKey, PersonKey, Signature, SpaceTag};
 use crate::errors::{Result, Stop};
+use crate::governance::{DeviceRecord, LogPayload, Role};
+use crate::hash::LtHash16;
 use crate::schema::{IndexNo, TableNo};
 use crate::value::{Key, Row, Value};
 
@@ -17,18 +19,34 @@ pub struct RowChange {
     pub new: Option<Row>,
 }
 
-/// The random number of a device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DeviceId(pub u64);
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hash(pub [u8; 32]);
 
-/// The state of a space on this device.
+/// Stored key material for one epoch of a space (`frt_epochs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpochRecord {
+    pub epoch: u64,
+    pub key: EpochKey,
+    pub space_tag: SpaceTag,
+}
+
+/// Stored one-time invitation (`frt_invites`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InviteRecord {
+    pub secret_hash: Hash,
+    pub role: Role,
+    pub used: bool,
+}
+
+/// The state of a space on this device (`frt_space`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Meta {
     /// The device that decides the order.
-    pub home: DeviceId,
+    pub home: DeviceKey,
+    /// Home term (starts at 1; moving the home in Y4 increments it).
+    pub term: u64,
+    /// Current encryption epoch (starts at 1; incremented on member/device removal).
+    pub epoch: u64,
     /// The number of the next own change. It must never be derived from the outbox, which is empty
     /// once everything is confirmed.
     pub next_number: u64,
@@ -36,17 +54,26 @@ pub struct Meta {
     pub log_number: u64,
     /// Hash over the log up to there.
     pub log_hash: Hash,
-    /// Hash of all confirmed rows.
-    pub row_hash: Hash,
+    /// Home signature for the checkpoint at `(term, log_number, log_hash)`, when available.
+    pub checkpoint_sig: Option<Signature>,
+    /// Tamper-resistant incremental hash of all confirmed rows.
+    pub row_lthash: LtHash16,
     /// Why the space takes no more changes until it is repaired.
     pub stopped: Option<Stop>,
 }
 
-/// An own change without a place in the log.
+impl Meta {
+    /// Compact 32-byte digest of all confirmed rows (`LtHash16::digest()`).
+    pub fn row_hash(&self) -> Hash {
+        self.row_lthash.digest()
+    }
+}
+
+/// An own payload (data change or governance op) without a place in the log (`frt_outbox`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxEntry {
     pub number: u64,
-    pub change: Change,
+    pub payload: LogPayload,
     pub state: OutboxState,
 }
 
@@ -58,25 +85,29 @@ pub enum OutboxState {
     Blocked,
 }
 
-/// A change at its place in the common order.
+/// A payload at its place in the common order (`frt_log`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogEntry {
     pub number: u64,
-    pub device: DeviceId,
-    /// The number that the device gave the change.
+    pub term: u64,
+    pub epoch: u64,
+    pub device: DeviceKey,
+    /// The number that the device gave the payload.
     pub device_number: u64,
-    pub change: Change,
+    pub payload: LogPayload,
     /// Whether it applied. All devices agree on that.
     pub applied: bool,
     /// Hash over the log up to this entry.
     pub hash: Hash,
+    /// Optional home-signed batch/order proof bytes stored with the entry for peer relaying.
+    pub order_sig: Option<Vec<u8>>,
 }
 
 /// How much to read or send at once. The first element always counts as fitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limit {
     pub count: usize,
-    /// For all encoded changes together.
+    /// For all encoded payloads together.
     pub bytes: usize,
 }
 
@@ -88,7 +119,7 @@ impl Limit {
         Self { count, bytes }
     }
 
-    /// Whether another change of `len` bytes fits behind `count` others with `bytes`.
+    /// Whether another payload of `len` bytes fits behind `count` others with `bytes`.
     pub fn fits(self, count: usize, bytes: usize, len: usize) -> bool {
         count < self.count && (count == 0 || bytes.saturating_add(len) <= self.bytes)
     }
@@ -103,13 +134,21 @@ pub struct Records {
     /// New entries.
     pub log: Vec<LogEntry>,
     /// The number of the last change that was taken from a device.
-    pub seen: BTreeMap<DeviceId, u64>,
+    pub seen: BTreeMap<DeviceKey, u64>,
+    /// Membership updates (`Some(role)` upserts, `None` deletes).
+    pub members: BTreeMap<PersonKey, Option<Role>>,
+    /// Device updates (upserts).
+    pub devices: BTreeMap<DeviceKey, DeviceRecord>,
+    /// Epoch key updates (upserts).
+    pub epochs: BTreeMap<u64, EpochRecord>,
+    /// Invitation updates (upserts).
+    pub invites: BTreeMap<Hash, InviteRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboxWrite {
-    Add(Change, OutboxState),
-    /// The change itself never becomes another one.
+    Add(LogPayload, OutboxState),
+    /// The payload itself never becomes another one.
     SetState(OutboxState),
     Remove,
 }
@@ -127,14 +166,26 @@ pub trait Tx {
     /// `None` if this device does not have the space.
     fn meta(&self) -> Result<Option<Meta>>;
 
-    /// All own changes without a place in the log, by number.
+    /// All own payloads without a place in the log, by number.
     fn outbox(&self) -> Result<Vec<OutboxEntry>>;
 
     /// Entries of the log, beginning with the number `from`.
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>>;
 
     /// The number of the last change that was taken from each device.
-    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>>;
+    fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>>;
+
+    /// Active members and their roles (`frt_members`).
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>>;
+
+    /// Certified devices known to this space (`frt_devices`).
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>>;
+
+    /// Epoch keys retained by this space (`frt_epochs`).
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>>;
+
+    /// Owner's one-time invitations (`frt_invites`).
+    fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>>;
 
     /// Write and commit everything or nothing.
     ///

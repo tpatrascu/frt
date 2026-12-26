@@ -7,16 +7,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::OnceLock;
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
+use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
 use frt_sync::errors::{Error, Stop};
 use frt_sync::exchange::{Outgoing, Session};
-use frt_sync::hash::{RowSum, after_entry};
+use frt_sync::governance::{DeviceRecord, LogPayload, Role};
+use frt_sync::hash::{LtHash16, after_entry};
+use frt_sync::identity::DeviceCert;
 use frt_sync::message::Message;
 use frt_sync::ordered::Member;
 use frt_sync::schema::Schema;
-use frt_sync::tx::{DeviceId, Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
+use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
 use frt_sync::tx_mem::MemTx;
 
 use crate::device::{Content, apply, expect, other_space};
@@ -30,13 +34,51 @@ use crate::tables::{TASK_TITLE, TASKS};
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-const DEVICES: [DeviceId; 5] = [
-    DeviceId(u64::MAX),
-    DeviceId(0),
-    DeviceId(1),
-    DeviceId(2),
-    DeviceId(3),
-];
+struct WorldRoster {
+    devices: [DeviceKey; 5],
+    members: BTreeMap<PersonKey, Role>,
+    records: Vec<DeviceRecord>,
+    epoch_key: EpochKey,
+}
+
+fn roster() -> &'static WorldRoster {
+    static ROSTER: OnceLock<WorldRoster> = OnceLock::new();
+    ROSTER.get_or_init(|| {
+        let people: Vec<PersonSecret> = (0..5u8)
+            .map(|i| PersonSecret::from_seed([30 + i; 32]))
+            .collect();
+        let secrets: Vec<DeviceSecret> = (0..5u8)
+            .map(|i| DeviceSecret::from_seed([40 + i; 32]))
+            .collect();
+        let devices = [
+            secrets[0].public(),
+            secrets[1].public(),
+            secrets[2].public(),
+            secrets[3].public(),
+            secrets[4].public(),
+        ];
+        let members = people
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.public(), if i == 0 { Role::Owner } else { Role::Writer }))
+            .collect();
+        let records = people
+            .iter()
+            .zip(&secrets)
+            .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
+            .collect();
+        WorldRoster {
+            devices,
+            members,
+            records,
+            epoch_key: EpochKey::from_bytes([0x66; 32]),
+        }
+    })
+}
+
+fn dev(i: usize) -> DeviceKey {
+    roster().devices[i]
+}
 /// Far more messages than any run needs in the end.
 const TOO_MANY_MESSAGES: usize = 5_000;
 
@@ -136,10 +178,19 @@ fn pair(a: usize, b: usize) -> (usize, usize) {
 
 impl<'a, F: Files<'a>> World<'a, F> {
     fn new(schema: &'a Schema, script: &Script) -> Result<Self> {
-        let devices = DEVICES[..script.devices].iter().map(|&device| {
+        let r = roster();
+        let home = r.devices[script.home];
+        let devices = r.devices[..script.devices].iter().map(|&device| {
             let member = member(schema, device);
             Ok(Device {
-                files: F::create(member, DEVICES[script.home]).map_err(text)?,
+                files: F::create(
+                    member,
+                    home,
+                    r.members.clone(),
+                    r.records.clone(),
+                    r.epoch_key.clone(),
+                )
+                .map_err(text)?,
                 session: Session::new(member),
                 kept: None,
                 made: Vec::new(),
@@ -179,8 +230,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
             Event::Meet(a, b) => self.meet(*a, *b)?,
             Event::Separate(a, b) => {
                 self.contacts.remove(&pair(*a, *b));
-                self.devices[*a].session.disconnect(DEVICES[*b]);
-                self.devices[*b].session.disconnect(DEVICES[*a]);
+                self.devices[*a].session.disconnect(dev(*b));
+                self.devices[*b].session.disconnect(dev(*a));
                 self.letters
                     .retain(|letter| pair(letter.from, letter.to) != pair(*a, *b));
             }
@@ -230,7 +281,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn meet(&mut self, a: usize, b: usize) -> Result {
         self.contacts.insert(pair(a, b));
         for (at, partner) in [(a, b), (b, a)] {
-            self.call(at, &Call::Connect(DEVICES[partner]), None)?;
+            self.call(at, &Call::Connect(dev(partner)), None)?;
         }
         Ok(())
     }
@@ -238,7 +289,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn deliver(&mut self, letter: &Letter, trouble: Option<Trouble>) -> Result<bool> {
         let message = Message::decode(self.schema, &letter.bytes)
             .map_err(|err| format!("the message cannot be read: {err:?}"))?;
-        let call = Call::Handle(DEVICES[letter.from], &message);
+        let call = Call::Handle(dev(letter.from), &message);
         self.call(letter.to, &call, trouble)
     }
 
@@ -250,11 +301,12 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let is_home = at == self.home;
         let device = &mut self.devices[at];
         if let Call::Handle(from, Message::Have(have)) = call {
-            let own = have.seen.get(&DEVICES[at]).copied().unwrap_or(0);
+            let own = have.seen.get(&dev(at)).copied().unwrap_or(0);
             if !is_home && own >= before.next_number {
                 return Err(format!("device {at} did not notice that its files are old"));
             }
-            let from = (DEVICES.iter().position(|device| device == from)).expect("one of ours");
+            let from =
+                (roster().devices.iter().position(|device| device == from)).expect("one of ours");
             device.ends.insert(from, have.log_number);
         }
         let ordered = matches!(call, Call::Local(_) | Call::Handle(_, Message::Changes(_)))
@@ -271,7 +323,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn reopen(&mut self, at: usize, copy: F::Copy) -> Result {
         let device = &mut self.devices[at];
         device.files = F::open(self.schema, copy).map_err(text)?;
-        device.session = Session::new(member(self.schema, DEVICES[at]));
+        device.session = Session::new(member(self.schema, dev(at)));
         device.ends.clear();
         self.contacts.retain(|&(a, b)| a != at && b != at);
         Ok(())
@@ -345,7 +397,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
 
     fn post(&mut self, from: usize, messages: Vec<Outgoing>) {
         for Outgoing { to, message } in messages {
-            let to = (DEVICES.iter().position(|device| *device == to)).expect("one of our devices");
+            let to = (roster().devices.iter().position(|device| *device == to))
+                .expect("one of our devices");
             let bytes = message.encode();
             (from, to, &bytes).hash(&mut self.messages);
             self.letters.push(Letter { from, to, bytes });
@@ -449,15 +502,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let confirmed = self.replay(log)?;
         let rows = (confirmed.tables().iter())
             .flat_map(|(table, rows)| rows.values().map(|row| (*table, row)));
-        let row_hash = RowSum::of(rows).0;
+        let row_lthash = LtHash16::of(rows);
 
         for (at, device) in self.devices.iter().enumerate() {
             let wrong = |err: String| format!("device {at}: {err}");
-            let own = |entry: &&LogEntry| entry.device == DEVICES[at];
+            let own = |entry: &&LogEntry| entry.device == dev(at);
             for entry in log.iter().filter(own) {
-                let is_same = |made: &Made| {
-                    (made.number, &made.change) == (entry.device_number, &entry.change)
-                };
+                let change = entry.payload.as_change().expect("data payload");
+                let is_same =
+                    |made: &Made| (made.number, &made.change) == (entry.device_number, change);
                 if !device.made.iter().any(is_same) {
                     return Err(wrong(format!("it has never made this change: {entry:?}")));
                 }
@@ -469,13 +522,14 @@ impl<'a, F: Files<'a>> World<'a, F> {
             let content = &contents[at];
             let meta = content.meta.as_ref().expect("every device has the space");
             expect("log", &content.log, log).map_err(wrong)?;
-            expect("hash of the rows", &meta.row_hash, &row_hash).map_err(wrong)?;
+            expect("hash of the rows", &meta.row_lthash, &row_lthash).map_err(wrong)?;
             if going_on.len() == contents.len() {
                 expect("number of waiting changes", &content.outbox.len(), &0).map_err(wrong)?;
             }
             let mut rows = confirmed.clone();
             for own in &content.outbox {
-                let state = match apply(&mut rows, &own.change) {
+                let change = own.payload.as_change().expect("data payload");
+                let state = match apply(&mut rows, change) {
                     Outcome::Applied(effect) => OutboxState::Applied(effect),
                     Outcome::DoesNotApply(_) => OutboxState::Blocked,
                 };
@@ -484,9 +538,17 @@ impl<'a, F: Files<'a>> World<'a, F> {
             expect("rows", &content.rows, rows.tables()).map_err(wrong)?;
 
             // Everything that was reported as saved is there exactly once, in the same order.
-            let waiting = content.outbox.iter().map(|own| (own.number, &own.change));
+            let waiting = content
+                .outbox
+                .iter()
+                .map(|own| (own.number, own.payload.as_change().expect("data payload")));
             let there: Vec<_> = (log.iter().filter(own))
-                .map(|entry| (entry.device_number, &entry.change))
+                .map(|entry| {
+                    (
+                        entry.device_number,
+                        entry.payload.as_change().expect("data payload"),
+                    )
+                })
                 .chain(waiting)
                 .collect();
             let numbers: Vec<_> = there.iter().map(|(number, _)| *number).collect();
@@ -505,26 +567,33 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn replay(&mut self, log: &[LogEntry]) -> Result<Reference<'a>> {
         let mut rows = Reference::new(self.schema);
         let mut hash = Hash::default();
-        let mut numbers: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        let mut numbers: BTreeMap<DeviceKey, u64> = BTreeMap::new();
         for (number, entry) in (1..).zip(log) {
             let device_number = numbers.entry(entry.device).or_default();
             *device_number += 1;
-            let outcome = apply(&mut rows, &entry.change);
-            let change = entry.change.encode();
-            hash = after_entry(hash, entry.device, *device_number, &change);
+            let change = entry.payload.as_change().expect("data payload");
+            let outcome = apply(&mut rows, change);
+            let payload = LogPayload::Data(change.clone());
+            hash = after_entry(hash, 1, 1, entry.device, *device_number, &payload.encode());
             let expected = LogEntry {
                 number,
+                term: 1,
+                epoch: 1,
                 device: entry.device,
                 device_number: *device_number,
-                change: entry.change.clone(),
+                payload,
                 applied: matches!(outcome, Outcome::Applied(_)),
                 hash,
+                order_sig: None,
             };
             expect("entry of the log", entry, &expected)?;
 
-            let author = (DEVICES.iter().position(|device| *device == entry.device))
-                .and_then(|at| self.devices.get(at))
-                .ok_or("an entry of an unknown device")?;
+            let author = (roster()
+                .devices
+                .iter()
+                .position(|device| *device == entry.device))
+            .and_then(|at| self.devices.get(at))
+            .ok_or("an entry of an unknown device")?;
             let was_blocked = author.blocked.contains(&entry.device_number);
             match outcome {
                 Outcome::Applied(effect) => {
@@ -542,7 +611,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
     }
 }
 
-fn member(schema: &Schema, device: DeviceId) -> Member<'_> {
+fn member(schema: &Schema, device: DeviceKey) -> Member<'_> {
     Member {
         schema,
         space: SPACE,
@@ -628,8 +697,10 @@ fn random_world_change<'a>(
     match rng.below(100) {
         0..20 => {
             let outbox = other.files.outbox();
-            if !outbox.is_empty() {
-                return rng.pick(&outbox).change.clone();
+            if !outbox.is_empty()
+                && let Some(change) = rng.pick(&outbox).payload.as_change()
+            {
+                return change.clone();
             }
         }
         20..45 if !other.effect.is_empty() => return take_back(world.schema, &other.effect),

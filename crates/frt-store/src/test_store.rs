@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fdb::ExecBatch;
+use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
-use frt_sync::tx::{DeviceId, RowChange};
+use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{Defaults, row_from_fdb};
 use frt_sync::value::{Row, Value};
 
@@ -24,7 +25,7 @@ pub(crate) const TASKS: TableNo = TableNo(0);
 pub(crate) const LISTS: TableNo = TableNo(1);
 
 pub(crate) const ME: Identity = Identity {
-    device: DeviceId(100),
+    device: DeviceKey::from_u64_id(100),
     person: Person(1),
 };
 

@@ -3,16 +3,18 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 use frt_sync::apply::{Outcome, Reason};
 use frt_sync::change::Change;
+use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
 use frt_sync::errors::{Error, Result, Stop};
-use frt_sync::hash::{RowSum, after_entry};
+use frt_sync::governance::{DeviceRecord, LogPayload, Role};
+use frt_sync::hash::{LtHash16, after_entry};
+use frt_sync::identity::DeviceCert;
 use frt_sync::ordered::{Entry, Member, Taken};
 use frt_sync::schema::Schema;
-use frt_sync::tx::{
-    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, RowChange, Tx,
-};
+use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, RowChange, Tx};
 use frt_sync::tx_mem::MemTx;
 use frt_sync::value::Value;
 
@@ -23,17 +25,59 @@ use crate::script::{random_change, take_back};
 use crate::store::{self, CopyAt, Crashes, Faulty, Store, StoreKind, TempDir, Views};
 
 const SPACE: u64 = 1;
-const ME: DeviceId = DeviceId(u64::MAX);
-const OTHERS: [DeviceId; 3] = [DeviceId(0), DeviceId(1), DeviceId(2)];
+
+struct SimRoster {
+    me: DeviceKey,
+    others: [DeviceKey; 3],
+    members: BTreeMap<PersonKey, Role>,
+    devices: Vec<DeviceRecord>,
+    epoch_key: EpochKey,
+}
+
+fn roster() -> &'static SimRoster {
+    static ROSTER: OnceLock<SimRoster> = OnceLock::new();
+    ROSTER.get_or_init(|| {
+        let people = [
+            PersonSecret::from_seed([10; 32]),
+            PersonSecret::from_seed([11; 32]),
+            PersonSecret::from_seed([12; 32]),
+            PersonSecret::from_seed([13; 32]),
+        ];
+        let devs = [
+            DeviceSecret::from_seed([20; 32]),
+            DeviceSecret::from_seed([21; 32]),
+            DeviceSecret::from_seed([22; 32]),
+            DeviceSecret::from_seed([23; 32]),
+        ];
+        let members = BTreeMap::from([
+            (people[0].public(), Role::Owner),
+            (people[1].public(), Role::Owner),
+            (people[2].public(), Role::Writer),
+            (people[3].public(), Role::Writer),
+        ]);
+        let devices = people
+            .iter()
+            .zip(&devs)
+            .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
+            .collect();
+        SimRoster {
+            me: devs[0].public(),
+            others: [devs[1].public(), devs[2].public(), devs[3].public()],
+            members,
+            devices,
+            epoch_key: EpochKey::from_bytes([0x42; 32]),
+        }
+    })
+}
 
 /// One call of the library.
 #[derive(Debug, Clone)]
 enum Step {
     Local(Change),
     Order {
-        device: DeviceId,
+        device: DeviceKey,
         first: u64,
-        changes: Vec<Change>,
+        changes: Vec<LogPayload>,
     },
     Receive {
         first: u64,
@@ -67,7 +111,7 @@ pub struct Content {
     pub meta: Option<Meta>,
     pub outbox: Vec<OutboxEntry>,
     pub log: Vec<LogEntry>,
-    pub seen: BTreeMap<DeviceId, u64>,
+    pub seen: BTreeMap<DeviceKey, u64>,
 }
 
 pub fn content<T: Store>(tx: &T) -> Result<Content> {
@@ -84,7 +128,7 @@ pub fn content<T: Store>(tx: &T) -> Result<Content> {
 /// visible rows are always worked out again from both.
 #[derive(Debug, Clone)]
 struct Model<'a> {
-    home: DeviceId,
+    home: DeviceKey,
     /// The rows after the log, without own changes.
     confirmed: Reference<'a>,
     log: Vec<LogEntry>,
@@ -95,7 +139,7 @@ struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
-    fn new(schema: &'a Schema, home: DeviceId) -> Self {
+    fn new(schema: &'a Schema, home: DeviceKey) -> Self {
         Self {
             home,
             confirmed: Reference::new(schema),
@@ -112,7 +156,7 @@ impl<'a> Model<'a> {
         let outbox = (self.outbox.iter())
             .map(|(number, change)| OutboxEntry {
                 number: *number,
-                change: change.clone(),
+                payload: LogPayload::Data(change.clone()),
                 state: match apply(&mut rows, change) {
                     Outcome::Applied(effect) => OutboxState::Applied(effect),
                     Outcome::DoesNotApply(_) => OutboxState::Blocked,
@@ -130,10 +174,13 @@ impl<'a> Model<'a> {
             rows: rows.tables().clone(),
             meta: Some(Meta {
                 home: self.home,
+                term: 1,
+                epoch: 1,
                 next_number: self.next_number,
                 log_number: self.log.len() as u64,
                 log_hash: self.log_hash(),
-                row_hash: RowSum::of(confirmed).0,
+                checkpoint_sig: None,
+                row_lthash: LtHash16::of(confirmed),
                 stopped: None,
             }),
             outbox,
@@ -148,23 +195,35 @@ impl<'a> Model<'a> {
         self.log.last().map_or(Hash::default(), |entry| entry.hash)
     }
 
-    fn last_number(&self, device: DeviceId) -> u64 {
+    fn last_number(&self, device: DeviceKey) -> u64 {
         self.log
             .iter()
             .filter(|entry| entry.device == device)
             .count() as u64
     }
 
-    fn append(&mut self, device: DeviceId, change: &Change) -> Outcome {
+    fn append(&mut self, device: DeviceKey, change: &Change) -> Outcome {
         let device_number = self.last_number(device) + 1;
         let outcome = apply(&mut self.confirmed, change);
-        self.log.push(LogEntry {
-            number: self.log.len() as u64 + 1,
+        let payload = LogPayload::Data(change.clone());
+        let hash = after_entry(
+            self.log_hash(),
+            1,
+            1,
             device,
             device_number,
-            change: change.clone(),
+            &payload.encode(),
+        );
+        self.log.push(LogEntry {
+            number: self.log.len() as u64 + 1,
+            term: 1,
+            epoch: 1,
+            device,
+            device_number,
+            payload,
             applied: matches!(outcome, Outcome::Applied(_)),
-            hash: after_entry(self.log_hash(), device, device_number, &change.encode()),
+            hash,
+            order_sig: None,
         });
         self.last_effect = match &outcome {
             Outcome::Applied(effect) => effect.clone(),
@@ -175,12 +234,13 @@ impl<'a> Model<'a> {
 
     /// What a step must return. If that is an error, `self` is worthless afterwards.
     fn perform(&mut self, step: &Step) -> Result<Did> {
+        let me = roster().me;
         match step {
             Step::Local(change) => {
                 let outcome = apply(&mut self.visible().0, change);
                 if matches!(outcome, Outcome::Applied(_)) {
-                    if self.home == ME {
-                        self.append(ME, change);
+                    if self.home == me {
+                        self.append(me, change);
                     } else {
                         self.outbox.push((self.next_number, change.clone()));
                     }
@@ -197,9 +257,9 @@ impl<'a> Model<'a> {
                 if *first > next {
                     return Ok(Did::Taken(Taken::Gap { next }));
                 }
-                for (number, change) in (*first..).zip(changes) {
+                for (number, payload) in (*first..).zip(changes) {
                     if number > self.last_number(*device) {
-                        self.append(*device, change);
+                        self.append(*device, payload.as_change().expect("data payload"));
                     }
                 }
                 Ok(Did::Taken(Taken::UpTo(self.last_number(*device))))
@@ -220,6 +280,7 @@ impl<'a> Model<'a> {
     }
 
     fn receive(&mut self, entry: &Entry) -> Result<()> {
+        let me = roster().me;
         let device = entry.device;
         let next = self.last_number(device) + 1;
         if entry.device_number > next {
@@ -231,13 +292,14 @@ impl<'a> Model<'a> {
         if number < next {
             return twice;
         }
-        if device == ME {
-            if self.outbox.first() != Some(&(number, entry.change.clone())) {
+        let change = entry.payload.as_change().expect("data payload");
+        if device == me {
+            if self.outbox.first() != Some(&(number, change.clone())) {
                 return twice;
             }
             self.outbox.remove(0);
         }
-        self.append(device, &entry.change);
+        self.append(device, change);
         Ok(())
     }
 }
@@ -280,12 +342,17 @@ fn random_step(rng: &mut Rng, model: &Model) -> Step {
     }
     // Others often do the same as we do, which blocks our change, and then take it back, so that
     // ours applies again.
+    let r = roster();
     let blocked = outbox.iter().any(|own| own.state == OutboxState::Blocked);
     let change = |rng: &mut Rng| {
         if !model.last_effect.is_empty() && rng.percent(if blocked { 50 } else { 15 }) {
             take_back(schema, &model.last_effect)
         } else if !outbox.is_empty() && rng.percent(20) {
-            rng.pick(&outbox).change.clone()
+            rng.pick(&outbox)
+                .payload
+                .as_change()
+                .expect("data payload")
+                .clone()
         } else {
             change(rng)
         }
@@ -293,15 +360,15 @@ fn random_step(rng: &mut Rng, model: &Model) -> Step {
     let new = 1 + rng.below(4);
     let known = if rng.percent(30) { rng.below(5) } else { 0 };
     let gap = rng.percent(10);
-    if model.home == ME {
-        let device = *rng.pick(&OTHERS);
+    if model.home == r.me {
+        let device = *rng.pick(&r.others);
         let mut changes: Vec<_> = (model.log.iter())
             .filter(|entry| entry.device == device)
-            .map(|entry| entry.change.clone())
+            .map(|entry| entry.payload.clone())
             .collect();
         changes.drain(..changes.len().saturating_sub(known));
         let first = model.last_number(device) + 1 - changes.len() as u64;
-        changes.extend((0..new).map(|_| change(rng)));
+        changes.extend((0..new).map(|_| LogPayload::Data(change(rng))));
         return Step::Order {
             device,
             first: first + if gap { 10 } else { 0 },
@@ -314,30 +381,22 @@ fn random_step(rng: &mut Rng, model: &Model) -> Step {
         .map(|entry| Entry {
             device: entry.device,
             device_number: entry.device_number,
-            change: entry.change.clone(),
+            payload: entry.payload.clone(),
         })
         .collect();
     let mut waiting = model.outbox.iter();
-    let mut numbers: BTreeMap<DeviceId, u64> = BTreeMap::new();
+    let mut numbers: BTreeMap<DeviceKey, u64> = BTreeMap::new();
     for _ in 0..new {
         let own = rng.percent(35).then(|| waiting.next()).flatten();
         entries.push(match own {
-            Some((number, change)) => Entry {
-                device: ME,
-                device_number: *number,
-                change: change.clone(),
-            },
+            Some((number, change)) => Entry::data(r.me, *number, change.clone()),
             None => {
-                let device = *rng.pick(&OTHERS);
+                let device = *rng.pick(&r.others);
                 let number = numbers
                     .entry(device)
                     .or_insert_with(|| model.last_number(device));
                 *number += 1;
-                Entry {
-                    device,
-                    device_number: *number,
-                    change: change(rng),
-                }
+                Entry::data(device, *number, change(rng))
             }
         });
     }
@@ -346,13 +405,13 @@ fn random_step(rng: &mut Rng, model: &Model) -> Step {
         let position = known + rng.below(new);
         let entry = &mut entries[position];
         match rng.below(4) {
-            0 => entry.change = change(rng),
+            0 => entry.payload = LogPayload::Data(change(rng)),
             1 => entry.device_number += 1,
             2 => entry.device_number -= 1,
             // The device has never given out this number, or it has an own change for it.
             _ => {
-                entry.device = ME;
-                entry.device_number = model.last_number(ME) + 1;
+                entry.device = r.me;
+                entry.device_number = model.last_number(r.me) + 1;
             }
         }
     }
@@ -440,8 +499,9 @@ impl Counts {
                 let new = &after.log[before.log.len()..];
                 self.add("known ones repeated", given - new.len());
                 let was_blocked = blocked(before);
+                let me = roster().me;
                 for entry in new {
-                    let own = entry.device == ME;
+                    let own = entry.device == me;
                     self.add(
                         match (own, entry.applied) {
                             (true, true) => "own entries apply",
@@ -477,7 +537,7 @@ pub fn run(
     let member = Member {
         schema,
         space: SPACE,
-        device: ME,
+        device: roster().me,
     };
     match kind {
         StoreKind::Memory => {
@@ -525,8 +585,9 @@ struct Run<'a, 'c> {
 
 impl<'a, 'c> Run<'a, 'c> {
     fn new(member: Member<'a>, seed: u64, counts: &'c mut Counts) -> Self {
+        let r = roster();
         let mut rng = Rng::new(seed);
-        let home = if rng.percent(25) { ME } else { OTHERS[0] };
+        let home = if rng.percent(25) { r.me } else { r.others[0] };
         Self {
             member,
             rng,
@@ -541,7 +602,15 @@ impl<'a, 'c> Run<'a, 'c> {
         tx: &mut T,
         mut watch: Option<Watch>,
     ) -> std::result::Result<Model<'a>, String> {
-        (self.member.create(tx, self.model.home)).map_err(|err| err.to_string())?;
+        let r = roster();
+        (self.member.create_with_roster(
+            tx,
+            self.model.home,
+            r.members.clone(),
+            r.devices.clone(),
+            r.epoch_key.clone(),
+        ))
+        .map_err(|err| err.to_string())?;
         for _ in 0..8 + self.rng.below(18) {
             let step = random_step(&mut self.rng, &self.model);
             self.steps.push(step);

@@ -1069,7 +1069,11 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         let found = entries.iter().position(|entry| is_it(&entry.state));
         let found = found.ok_or("a change is not in the outbox")?;
         next[position] += found + 1;
-        other_device(rng, schema, &saved, &entries[found].change, counts)
+        let change = entries[found]
+            .payload
+            .as_change()
+            .expect("statement outbox entry is a data change");
+        other_device(rng, schema, &saved, change, counts)
             .map_err(|err| format!("{err}\n{}", saved.statement.sql))?;
     }
     Ok(())

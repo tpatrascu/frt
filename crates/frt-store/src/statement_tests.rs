@@ -264,7 +264,14 @@ fn saved(test: &mut Test, steps: Vec<BatchStep>) {
 fn last_steps(test: &Test) -> Vec<Step> {
     let tx = test.store.own().begin(7);
     let outbox = tx.all().outbox().unwrap();
-    outbox.last().unwrap().change.steps().to_vec()
+    outbox
+        .last()
+        .unwrap()
+        .payload
+        .as_change()
+        .unwrap()
+        .steps()
+        .to_vec()
 }
 
 const DONE: ColumnNo = ColumnNo(3);

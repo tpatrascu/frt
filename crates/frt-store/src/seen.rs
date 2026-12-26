@@ -4,9 +4,13 @@ use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 
 use fdb::CancelToken;
+use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::{Error, Result};
+use frt_sync::governance::{DeviceRecord, Role};
 use frt_sync::schema::{IndexNo, TableNo};
-use frt_sync::tx::{DeviceId, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx};
+use frt_sync::tx::{
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
+};
 use frt_sync::value::{Key, Row, Value};
 
 use crate::app::{Checker, Inner};
@@ -133,8 +137,24 @@ impl<T: Tx> Tx for Seen<'_, T> {
         self.all.log(from, limit)
     }
 
-    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
+    fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         self.all.seen()
+    }
+
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+        self.all.members()
+    }
+
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+        self.all.devices()
+    }
+
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+        self.all.epochs()
+    }
+
+    fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
+        self.all.invites()
     }
 
     fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {

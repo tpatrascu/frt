@@ -236,6 +236,21 @@ impl PersonKey {
     pub fn verify(&self, domain: &str, msg: &[u8], sig: &Signature) -> Result<(), CryptoError> {
         verify_domain(&self.0, domain, msg, sig)
     }
+
+    /// Deterministic bridge key from a `u64` (used by `frt-store` S1 before S3 wires certs).
+    pub const fn from_u64_id(id: u64) -> Self {
+        let mut bytes = [0u8; 32];
+        let le = id.to_le_bytes();
+        bytes[0] = le[0];
+        bytes[1] = le[1];
+        bytes[2] = le[2];
+        bytes[3] = le[3];
+        bytes[4] = le[4];
+        bytes[5] = le[5];
+        bytes[6] = le[6];
+        bytes[7] = le[7];
+        Self(bytes)
+    }
 }
 
 impl DeviceKey {

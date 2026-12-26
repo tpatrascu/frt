@@ -10,7 +10,13 @@ use fdb::{CancelToken, Database, DbConfig, SqlSession};
 
 use crate::apply::{Outcome, apply_change};
 use crate::change::Change;
+use crate::crypto::{
+    DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature, space_tag,
+};
 use crate::errors::{Error, Result};
+use crate::governance::{DeviceRecord, LogPayload, Role};
+use crate::hash::LtHash16;
+use crate::identity::DeviceCert;
 use crate::rows::Rows;
 use crate::schema::{
     Column, ColumnNo, ColumnType, IndexNo, MAX_INDEX_ENTRY_BYTES, Schema, Table, TableNo,
@@ -20,8 +26,8 @@ use crate::test_tables::{
     NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
 use crate::tx::{
-    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
-    RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite,
+    Records, RowChange, Tx,
 };
 use crate::tx_fdb::{FdbStore, FdbTx, Point};
 use crate::tx_mem::MemTx;
@@ -74,17 +80,28 @@ fn row(id: u64, old: Option<&str>, new: Option<&str>) -> RowChange {
     }
 }
 
+fn dev_key(id: u64) -> DeviceKey {
+    DeviceKey::from_u64_id(id)
+}
+
 fn change(id: u64) -> Change {
     Change::new(&schema(), vec![insert(id, "a")]).unwrap()
 }
 
+fn payload(id: u64) -> LogPayload {
+    LogPayload::Data(change(id))
+}
+
 fn meta(next_number: u64) -> Meta {
     Meta {
-        home: DeviceId(u64::MAX),
+        home: DeviceKey([255; 32]),
+        term: 1,
+        epoch: 1,
         next_number,
         log_number: 2,
         log_hash: Hash([1; 32]),
-        row_hash: Hash([2; 32]),
+        checkpoint_sig: Some(Signature([7; 64])),
+        row_lthash: LtHash16::of([(TASKS, &task(1, "a", 0))]),
         stopped: None,
     }
 }
@@ -92,26 +109,52 @@ fn meta(next_number: u64) -> Meta {
 fn entry(number: u64) -> LogEntry {
     LogEntry {
         number,
-        device: DeviceId(3),
+        term: 1,
+        epoch: 1,
+        device: dev_key(3),
         device_number: number + 10,
-        change: change(number),
+        payload: payload(number),
         applied: number.is_multiple_of(2),
         hash: Hash([number as u8; 32]),
+        order_sig: Some(vec![number as u8; 64]),
     }
 }
 
-/// Everything that a transaction can write: rows, two changes in the outbox, two in the log.
+/// Everything that a transaction can write: rows, two changes in the outbox, two in the log,
+/// plus members, devices, epochs and invites.
 fn start() -> (Vec<RowChange>, Records) {
     let rows = vec![row(1, None, Some("a")), row(2, None, Some("b"))];
     let applied = OutboxState::Applied(rows.clone());
+    let person = PersonSecret::from_seed([1; 32]);
+    let dev = DeviceSecret::from_seed([2; 32]);
+    let cert = DeviceCert::for_device(&person, &dev);
+    let epoch_key = EpochKey::from_bytes([0x33; 32]);
     let records = Records {
         meta: Some(meta(3)),
         outbox: BTreeMap::from([
-            (1, OutboxWrite::Add(change(1), applied)),
-            (2, OutboxWrite::Add(change(2), OutboxState::Blocked)),
+            (1, OutboxWrite::Add(payload(1), applied)),
+            (2, OutboxWrite::Add(payload(2), OutboxState::Blocked)),
         ]),
         log: vec![entry(1), entry(2)],
-        seen: BTreeMap::from([(DeviceId(3), 12), (DeviceId(4), 1)]),
+        seen: BTreeMap::from([(dev_key(3), 12), (dev_key(4), 1)]),
+        members: BTreeMap::from([(person.public(), Some(Role::Owner))]),
+        devices: BTreeMap::from([(dev.public(), DeviceRecord::from_cert(cert))]),
+        epochs: BTreeMap::from([(
+            1,
+            EpochRecord {
+                epoch: 1,
+                space_tag: space_tag(&epoch_key, SPACE),
+                key: epoch_key,
+            },
+        )]),
+        invites: BTreeMap::from([(
+            Hash([9; 32]),
+            InviteRecord {
+                secret_hash: Hash([9; 32]),
+                role: Role::Writer,
+                used: false,
+            },
+        )]),
     };
     (rows, records)
 }
@@ -123,7 +166,11 @@ type Content = (
     Option<Meta>,
     Vec<OutboxEntry>,
     Vec<LogEntry>,
-    BTreeMap<DeviceId, u64>,
+    BTreeMap<DeviceKey, u64>,
+    BTreeMap<PersonKey, Role>,
+    BTreeMap<DeviceKey, DeviceRecord>,
+    BTreeMap<u64, EpochRecord>,
+    BTreeMap<Hash, InviteRecord>,
 );
 
 fn content(tx: &dyn Tx) -> Result<Content> {
@@ -140,6 +187,10 @@ fn content(tx: &dyn Tx) -> Result<Content> {
         tx.outbox()?,
         tx.log(0, Limit::NONE)?,
         tx.seen()?,
+        tx.members()?,
+        tx.devices()?,
+        tx.epochs()?,
+        tx.invites()?,
     ))
 }
 
@@ -159,20 +210,25 @@ fn rows_and_records_are_written_together() {
         // Two rows exchange their unique value, and everything else changes as well.
         let swap = [row(1, Some("a"), Some("b")), row(2, Some("b"), Some("a"))];
         let applied = OutboxState::Applied(swap.to_vec());
+        let person = PersonSecret::from_seed([1; 32]);
+        let dev = DeviceSecret::from_seed([2; 32]);
+        let cert = DeviceCert::for_device(&person, &dev);
+        let epoch_key = EpochKey::from_bytes([0x33; 32]);
         let next = Records {
             meta: Some(meta(4)),
             outbox: BTreeMap::from([
                 (1, OutboxWrite::Remove),
                 (2, OutboxWrite::SetState(applied.clone())),
-                (3, OutboxWrite::Add(change(3), OutboxState::Blocked)),
+                (3, OutboxWrite::Add(payload(3), OutboxState::Blocked)),
             ]),
             log: vec![entry(3)],
-            seen: BTreeMap::from([(DeviceId(3), 13), (DeviceId(5), 0)]),
+            seen: BTreeMap::from([(dev_key(3), 13), (dev_key(5), 0)]),
+            ..Records::default()
         };
         tx.write(&swap, &next).unwrap();
         let outbox = |number, state| OutboxEntry {
             number,
-            change: change(number),
+            payload: payload(number),
             state,
         };
         let expected = (
@@ -181,7 +237,25 @@ fn rows_and_records_are_written_together() {
             Some(meta(4)),
             vec![outbox(2, applied), outbox(3, OutboxState::Blocked)],
             vec![entry(1), entry(2), entry(3)],
-            BTreeMap::from([(DeviceId(3), 13), (DeviceId(4), 1), (DeviceId(5), 0)]),
+            BTreeMap::from([(dev_key(3), 13), (dev_key(4), 1), (dev_key(5), 0)]),
+            BTreeMap::from([(person.public(), Role::Owner)]),
+            BTreeMap::from([(dev.public(), DeviceRecord::from_cert(cert))]),
+            BTreeMap::from([(
+                1,
+                EpochRecord {
+                    epoch: 1,
+                    space_tag: space_tag(&epoch_key, SPACE),
+                    key: epoch_key,
+                },
+            )]),
+            BTreeMap::from([(
+                Hash([9; 32]),
+                InviteRecord {
+                    secret_hash: Hash([9; 32]),
+                    role: Role::Writer,
+                    used: false,
+                },
+            )]),
         );
         assert_eq!(content(tx).unwrap(), expected);
         assert_eq!(tx.log(2, Limit::count(1)).unwrap(), [entry(2)]);
@@ -222,7 +296,7 @@ fn a_write_that_does_not_fit_is_a_mistake_and_changes_nothing() {
             ..records_for_next()
         };
         for records in [
-            outbox(1, OutboxWrite::Add(change(1), OutboxState::Blocked)),
+            outbox(1, OutboxWrite::Add(payload(1), OutboxState::Blocked)),
             outbox(3, OutboxWrite::Remove),
             outbox(3, OutboxWrite::SetState(OutboxState::Blocked)),
             log(&[2]),
@@ -293,11 +367,12 @@ fn cycle(tx: &mut FdbTx<'_>, schema: &Schema) -> Result<()> {
             (1, OutboxWrite::SetState(OutboxState::Blocked)),
             (
                 next_number,
-                OutboxWrite::Add(change, OutboxState::Applied(effect)),
+                OutboxWrite::Add(LogPayload::Data(change), OutboxState::Applied(effect)),
             ),
         ]),
         log: vec![entry(3)],
-        seen: BTreeMap::from([(DeviceId(3), 13), (DeviceId(9), 1)]),
+        seen: BTreeMap::from([(dev_key(3), 13), (dev_key(9), 1)]),
+        ..Records::default()
     };
     tx.write(&difference, &records)
 }

@@ -4,7 +4,7 @@ use std::fmt;
 
 use fdb::Error as Fdb;
 
-use crate::tx::DeviceId;
+use crate::crypto::DeviceKey;
 
 /// A failure that says nothing about the change.
 ///
@@ -35,9 +35,9 @@ pub enum Error {
 pub enum Stop {
     /// A device gave the same number to two changes. That happens if it returns to an older copy
     /// of its files.
-    NumberUsedTwice { device: DeviceId, number: u64 },
+    NumberUsedTwice { device: DeviceKey, number: u64 },
     /// The home has left out a change of a device.
-    NumberMissing { device: DeviceId, number: u64 },
+    NumberMissing { device: DeviceKey, number: u64 },
     /// The logs are different up to this entry.
     HistoriesDiffer { number: u64 },
     /// The logs are the same up to this entry, but the rows are not. So a device has made a

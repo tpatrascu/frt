@@ -3,21 +3,23 @@
 //! ```text
 //! Message = Have | Changes | Entries
 //! Have    = record { space: u64, log_number: u64, log_hash: hash, row_hash: hash,
-//!                    seen: [record { device: u64, number: u64 }] }
-//! Changes = record { space: u64, device: u64, first: u64, changes: [Change] }
+//!                    seen: [record { device: key32, number: u64 }] }
+//! Changes = record { space: u64, device: key32, first: u64, changes: [LogPayload] }
 //! Entries = record { space: u64, first: u64, before: hash,
-//!                    entries: [record { device: u64, device_number: u64, change: Change }] }
-//! hash      32 bytes
+//!                    entries: [record { device: key32, device_number: u64, payload: LogPayload }] }
+//! hash / key32   32 bytes
 //! ```
 //!
 //! The rest is as in [`change`](crate::change). Each message has exactly one encoding too.
 
 use std::collections::BTreeMap;
 
-use crate::change::{Change, MAX_CHANGE_BYTES, Malformed, Reader, Writer};
+use crate::change::{MAX_CHANGE_BYTES, Malformed, Reader, Writer};
+use crate::crypto::DeviceKey;
+use crate::governance::LogPayload;
 use crate::ordered::Entry;
 use crate::schema::Schema;
-use crate::tx::{DeviceId, Hash, Limit};
+use crate::tx::{Hash, Limit};
 
 /// The most changes or entries of one message. One change always fits, however large.
 pub const MESSAGE_LIMIT: Limit = Limit {
@@ -25,12 +27,13 @@ pub const MESSAGE_LIMIT: Limit = Limit {
     bytes: MAX_CHANGE_BYTES,
 };
 /// The most bytes of an encoded message, with room for everything around the changes.
-pub const MAX_MESSAGE_BYTES: usize = MAX_CHANGE_BYTES + 100_000;
+pub const MAX_MESSAGE_BYTES: usize = MAX_CHANGE_BYTES + 200_000;
 
 const LENGTH: usize = 4;
 const NUMBER: usize = 8;
-/// Its length and an empty list of steps.
-const MIN_CHANGE: usize = 2 * LENGTH;
+const KEY_LEN: usize = 32;
+/// Case (2) + len (4) + Change len (4) + empty steps (4).
+const MIN_PAYLOAD: usize = 2 + LENGTH + 2 * LENGTH;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -46,20 +49,20 @@ pub struct Have {
     /// The number of the last entry in the log.
     pub log_number: u64,
     pub log_hash: Hash,
-    /// Of the confirmed rows.
+    /// Of the confirmed rows (`LtHash16::digest()`).
     pub row_hash: Hash,
     /// The number of the last change of each device, for the sender including its outbox.
-    pub seen: BTreeMap<DeviceId, u64>,
+    pub seen: BTreeMap<DeviceKey, u64>,
 }
 
-/// Changes of one device for the home, without a place in the log.
+/// Payloads of one device for the home, without a place in the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub space: u64,
-    pub device: DeviceId,
+    pub device: DeviceKey,
     /// The number of the first one. The others follow.
     pub first: u64,
-    pub changes: Vec<Change>,
+    pub changes: Vec<LogPayload>,
 }
 
 /// A part of the log.
@@ -93,19 +96,19 @@ impl Message {
                 out.bytes(&have.row_hash.0);
                 out.length(have.seen.len());
                 for (device, number) in &have.seen {
-                    out.length(2 * NUMBER);
-                    out.long(device.0);
+                    out.length(KEY_LEN + NUMBER);
+                    out.bytes(&device.0);
                     out.long(*number);
                 }
                 0
             }
             Message::Changes(changes) => {
                 out.long(changes.space);
-                out.long(changes.device.0);
+                out.bytes(&changes.device.0);
                 out.long(changes.first);
                 out.length(changes.changes.len());
-                for change in &changes.changes {
-                    out.bytes(&change.encode());
+                for payload in &changes.changes {
+                    payload.write_to(out);
                 }
                 1
             }
@@ -115,10 +118,11 @@ impl Message {
                 out.bytes(&entries.before.0);
                 out.length(entries.entries.len());
                 for entry in &entries.entries {
-                    out.length(2 * NUMBER + entry.change.encoded_len());
-                    out.long(entry.device.0);
+                    let payload_bytes = entry.payload.encode();
+                    out.length(KEY_LEN + NUMBER + payload_bytes.len());
+                    out.bytes(&entry.device.0);
                     out.long(entry.device_number);
-                    out.bytes(&entry.change.encode());
+                    out.bytes(&payload_bytes);
                 }
                 2
             }
@@ -143,10 +147,13 @@ impl Message {
         let message = match case {
             0 => Message::Have(Have::decode(input)?),
             1 => {
-                let (space, device) = (input.long()?, DeviceId(input.long()?));
+                let space = input.long()?;
+                let device = DeviceKey(input.array()?);
                 let first = input.long()?;
                 let count = count(input, first)?;
-                let changes = input.list(count, MIN_CHANGE, |input| Change::read(schema, input))?;
+                let changes = input.list(count, MIN_PAYLOAD, |input| {
+                    LogPayload::read_from(schema, input)
+                })?;
                 Message::Changes(Changes {
                     space,
                     device,
@@ -158,13 +165,13 @@ impl Message {
                 let (space, first) = (input.long()?, input.long()?);
                 let before = Hash(input.array()?);
                 let count = count(input, first)?;
-                let min_len = LENGTH + 2 * NUMBER + MIN_CHANGE;
+                let min_len = LENGTH + KEY_LEN + NUMBER + MIN_PAYLOAD;
                 let entries = input.list(count, min_len, |input| {
                     let mut input = input.record()?;
                     let entry = Entry {
-                        device: DeviceId(input.long()?),
+                        device: DeviceKey(input.array()?),
                         device_number: input.long()?,
-                        change: Change::read(schema, &mut input)?,
+                        payload: LogPayload::read_from(schema, &mut input)?,
                     };
                     input.end()?;
                     Ok(entry)
@@ -191,9 +198,10 @@ impl Have {
         }
         let (log_hash, row_hash) = (Hash(input.array()?), Hash(input.array()?));
         let count = input.length()?;
-        let list = input.list(count, LENGTH + 2 * NUMBER, |input| {
+        let list = input.list(count, LENGTH + KEY_LEN + NUMBER, |input| {
             let mut input = input.record()?;
-            let (device, number) = (DeviceId(input.long()?), input.long()?);
+            let device = DeviceKey(input.array()?);
+            let number = input.long()?;
             input.end()?;
             Ok((device, number))
         })?;
@@ -233,7 +241,7 @@ fn count(input: &mut Reader, first: u64) -> Result<usize, Malformed> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::change::Step;
+    use crate::change::{Change, Step};
     use crate::test_tables::{NOTE, delete, insert, schema, text};
 
     fn change(steps: Vec<Step>) -> Change {
@@ -242,9 +250,9 @@ mod tests {
 
     fn messages() -> [Message; 3] {
         let entry = |device_number| Entry {
-            device: DeviceId(9),
+            device: DeviceKey::from_u64_id(9),
             device_number,
-            change: change(vec![delete(device_number)]),
+            payload: LogPayload::Data(change(vec![delete(device_number)])),
         };
         [
             Message::Have(Have {
@@ -252,13 +260,16 @@ mod tests {
                 log_number: 3,
                 log_hash: Hash([1; 32]),
                 row_hash: Hash([2; 32]),
-                seen: BTreeMap::from([(DeviceId(1), 2), (DeviceId(u64::MAX), 5)]),
+                seen: BTreeMap::from([(DeviceKey::from_u64_id(1), 2), (DeviceKey([255; 32]), 5)]),
             }),
             Message::Changes(Changes {
                 space: 7,
-                device: DeviceId(1),
+                device: DeviceKey::from_u64_id(1),
                 first: 4,
-                changes: vec![change(vec![insert(1, "a")]), change(vec![])],
+                changes: vec![
+                    LogPayload::Data(change(vec![insert(1, "a")])),
+                    LogPayload::Data(change(vec![])),
+                ],
             }),
             Message::Entries(Entries {
                 space: 7,
@@ -331,13 +342,15 @@ mod tests {
         let [Message::Have(mut have), _, _] = messages() else {
             unreachable!()
         };
-        have.seen = BTreeMap::from([(DeviceId(1), 5), (DeviceId(2), 5)]);
+        let d1 = DeviceKey([1u8; 32]);
+        let d2 = DeviceKey([2u8; 32]);
+        have.seen = BTreeMap::from([(d1, 5), (d2, 5)]);
         let bytes = Message::Have(have).encode();
-        let last = bytes.len() - 2 * NUMBER;
-        for device in [0, 1] {
+        let last_device_start = bytes.len() - (KEY_LEN + NUMBER);
+        for fill in [0u8, 1u8] {
             let mut altered = bytes.clone();
-            altered[last] = device;
-            let refused = Err(Malformed::DeviceOrder(DeviceId(device.into())));
+            altered[last_device_start..last_device_start + KEY_LEN].fill(fill);
+            let refused = Err(Malformed::DeviceOrder(DeviceKey([fill; 32])));
             assert_eq!(Message::decode(&schema, &altered), refused);
         }
     }
@@ -358,9 +371,9 @@ mod tests {
             first: 1,
             before: Hash::default(),
             entries: vec![Entry {
-                device: DeviceId(1),
+                device: DeviceKey::from_u64_id(1),
                 device_number: 1,
-                change: largest,
+                payload: LogPayload::Data(largest),
             }],
         });
         assert_eq!(Message::decode(&schema, &message.encode()), Ok(message));

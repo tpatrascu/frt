@@ -7,13 +7,16 @@ use std::cell::{Cell, RefCell};
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
+use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey};
 use frt_sync::errors::Result;
 use frt_sync::exchange::{Outgoing, Session};
+use frt_sync::governance::{DeviceRecord, Role};
 use frt_sync::message::Message;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{IndexNo, Schema, TableNo};
 use frt_sync::tx::{
-    DeviceId, Limit, LogEntry, Meta, OutboxEntry, OutboxState, Records, RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxState, Records,
+    RowChange, Tx,
 };
 use frt_sync::tx_fdb::{FdbStore, Point};
 use frt_sync::tx_mem::MemTx;
@@ -48,9 +51,9 @@ pub enum Trouble {
 /// One call of a session.
 #[derive(Debug, Clone)]
 pub enum Call<'m> {
-    Connect(DeviceId),
+    Connect(DeviceKey),
     Local(&'m Change),
-    Handle(DeviceId, &'m Message),
+    Handle(DeviceKey, &'m Message),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,8 +98,14 @@ pub trait Files<'a>: Sized {
     /// Files that nobody has opened yet.
     type Copy;
 
-    /// A device that has the space, without anything in it.
-    fn create(member: Member<'a>, home: DeviceId) -> Result<Self>;
+    /// A device that has the space with a roster of members and certified devices.
+    fn create(
+        member: Member<'a>,
+        home: DeviceKey,
+        members: std::collections::BTreeMap<PersonKey, Role>,
+        devices: Vec<DeviceRecord>,
+        epoch_key: EpochKey,
+    ) -> Result<Self>;
 
     fn open(schema: &'a Schema, copy: Self::Copy) -> Result<Self>;
 
@@ -144,9 +153,15 @@ impl MemFiles<'_> {
 impl<'a> Files<'a> for MemFiles<'a> {
     type Copy = MemTx<'a>;
 
-    fn create(member: Member<'a>, home: DeviceId) -> Result<Self> {
+    fn create(
+        member: Member<'a>,
+        home: DeviceKey,
+        members: std::collections::BTreeMap<PersonKey, Role>,
+        devices: Vec<DeviceRecord>,
+        epoch_key: EpochKey,
+    ) -> Result<Self> {
         let mut tx = MemTx::new(member.schema);
-        member.create(&mut tx, home)?;
+        member.create_with_roster(&mut tx, home, members, devices, epoch_key)?;
         Ok(Self(tx))
     }
 
@@ -223,8 +238,24 @@ impl Tx for Crashing<'_, '_> {
         self.tx.log(from, limit)
     }
 
-    fn seen(&self) -> Result<std::collections::BTreeMap<DeviceId, u64>> {
+    fn seen(&self) -> Result<std::collections::BTreeMap<DeviceKey, u64>> {
         self.tx.seen()
+    }
+
+    fn members(&self) -> Result<std::collections::BTreeMap<PersonKey, Role>> {
+        self.tx.members()
+    }
+
+    fn devices(&self) -> Result<std::collections::BTreeMap<DeviceKey, DeviceRecord>> {
+        self.tx.devices()
+    }
+
+    fn epochs(&self) -> Result<std::collections::BTreeMap<u64, EpochRecord>> {
+        self.tx.epochs()
+    }
+
+    fn invites(&self) -> Result<std::collections::BTreeMap<Hash, InviteRecord>> {
+        self.tx.invites()
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
@@ -252,9 +283,21 @@ pub const SPACE: u64 = 1;
 impl<'a> Files<'a> for FdbFiles {
     type Copy = TempDir;
 
-    fn create(member: Member<'a>, home: DeviceId) -> Result<Self> {
+    fn create(
+        member: Member<'a>,
+        home: DeviceKey,
+        members: std::collections::BTreeMap<PersonKey, Role>,
+        devices: Vec<DeviceRecord>,
+        epoch_key: EpochKey,
+    ) -> Result<Self> {
         let files = Self::open(member.schema, TempDir::new())?;
-        member.create(&mut files.store.space(SPACE), home)?;
+        member.create_with_roster(
+            &mut files.store.space(SPACE),
+            home,
+            members,
+            devices,
+            epoch_key,
+        )?;
         Ok(files)
     }
 

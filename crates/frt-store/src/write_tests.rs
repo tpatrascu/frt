@@ -5,9 +5,9 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use frt_sync::change::Op;
+use frt_sync::crypto::DeviceKey;
 use frt_sync::errors::Error as SyncError;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema, UniqueIndex};
-use frt_sync::tx::DeviceId;
 use frt_sync::tx_fdb::Point;
 use frt_sync::value::{Key, Row, Value};
 
@@ -30,7 +30,7 @@ use crate::turns::Source;
 
 pub(crate) const APP: AppId = AppId(17);
 pub(crate) const OTHER: AppId = AppId(18);
-pub(crate) const HOME: DeviceId = DeviceId(5);
+pub(crate) const HOME: DeviceKey = DeviceKey::from_u64_id(5);
 pub(crate) const SESSION: u64 = 99;
 
 pub(crate) fn text(text: &str) -> Value {
@@ -269,11 +269,15 @@ fn a_batch_is_saved_with_defaults_and_shown_to_queries() {
         Int64(5),
     ];
     assert_eq!(new, [expected]);
-    let sent = test.store.own().run("SELECT change FROM frt_outbox");
+    let sent = test.store.own().run("SELECT payload FROM frt_outbox");
     let fdb::Value::VarBytes(bytes) = &sent[0][0] else {
         panic!("{sent:?}");
     };
-    let change = frt_sync::change::Change::decode(schema().tables(), bytes).unwrap();
+    let frt_sync::governance::LogPayload::Data(change) =
+        frt_sync::governance::LogPayload::decode(schema().tables(), bytes).unwrap()
+    else {
+        panic!("expected data payload in outbox");
+    };
     let price = (ColumnNo(6), Value::Int64(5));
     assert_eq!(change.steps()[0].set.last(), Some(&price));
     assert_eq!(change.steps()[0].table, TASKS);

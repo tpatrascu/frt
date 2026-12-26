@@ -4,12 +4,14 @@ use std::collections::BTreeMap;
 
 use frt_sync::apply::{Outcome, Problem, Reason, apply_change};
 use frt_sync::change::Change;
+use frt_sync::crypto::DeviceKey;
 use frt_sync::errors::Stop;
+use frt_sync::governance::LogPayload;
+use frt_sync::hash::LtHash16;
 use frt_sync::rows::Rows;
 use frt_sync::schema::Schema;
 use frt_sync::tx::{
-    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
-    RowChange,
+    Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange,
 };
 use frt_sync::tx_mem::MemTx;
 
@@ -47,8 +49,9 @@ fn name(outcome: &Outcome) -> &'static str {
         Outcome::Applied(_) => "applied",
         Outcome::DoesNotApply(Reason::RowsTooLarge { .. }) => "rows too large",
         Outcome::DoesNotApply(Reason::UniqueTaken(_)) => "unique value taken",
-        // Only the rules for the log know about the space.
+        // Only the rules for the log know about the space and roles.
         Outcome::DoesNotApply(Reason::OtherSpace { .. }) => "other space",
+        Outcome::DoesNotApply(Reason::NotAllowed) => "not allowed",
         Outcome::DoesNotApply(Reason::Step { problem, .. }) => match problem {
             Problem::RowMissing => "row missing",
             Problem::RowExists => "row exists",
@@ -135,7 +138,7 @@ struct Kept {
     meta: Option<Meta>,
     outbox: BTreeMap<u64, OutboxEntry>,
     log: Vec<LogEntry>,
-    seen: BTreeMap<DeviceId, u64>,
+    seen: BTreeMap<DeviceKey, u64>,
 }
 
 impl Kept {
@@ -159,14 +162,17 @@ impl Kept {
             }
         }
         let mut meta = self.meta.clone().unwrap_or(Meta {
-            home: DeviceId(rng.next()),
+            home: DeviceKey::from_u64_id(rng.next()),
+            term: 1,
+            epoch: 1,
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
-            row_hash: Hash::default(),
+            checkpoint_sig: None,
+            row_lthash: LtHash16::new(),
             stopped: None,
         });
-        let (device, number) = (DeviceId(rng.next()), rng.next());
+        let (device, number) = (DeviceKey::from_u64_id(rng.next()), rng.next());
         meta.stopped = *rng.pick(&[
             None,
             Some(Stop::NumberUsedTwice { device, number }),
@@ -175,17 +181,18 @@ impl Kept {
             Some(Stop::RowsDiffer { number }),
         ]);
         for (change, state) in changes {
-            let device = DeviceId(rng.below(3) as u64);
+            let device = DeviceKey::from_u64_id(rng.below(3) as u64);
+            let payload = LogPayload::Data(change.clone());
             if rng.percent(60) {
                 let number = meta.next_number;
                 meta.next_number += 1;
                 let entry = OutboxEntry {
                     number,
-                    change: change.clone(),
+                    payload: payload.clone(),
                     state: state.clone(),
                 };
                 self.outbox.insert(number, entry);
-                let write = OutboxWrite::Add(change.clone(), state.clone());
+                let write = OutboxWrite::Add(payload, state.clone());
                 records.outbox.insert(number, write);
             } else {
                 meta.log_number += 1;
@@ -193,11 +200,14 @@ impl Kept {
                 let device_number = rng.next();
                 let entry = LogEntry {
                     number: meta.log_number,
+                    term: meta.term,
+                    epoch: meta.epoch,
                     device,
                     device_number,
-                    change: change.clone(),
+                    payload,
                     applied: matches!(state, OutboxState::Applied(_)),
                     hash: meta.log_hash,
+                    order_sig: None,
                 };
                 self.log.push(entry.clone());
                 records.log.push(entry);

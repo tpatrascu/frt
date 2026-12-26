@@ -21,8 +21,8 @@ use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
+use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
-use frt_sync::tx::DeviceId;
 use frt_sync::tx_fdb::{Defaults, row_from_fdb};
 use frt_sync::value::Value;
 
@@ -38,7 +38,7 @@ pub const SPACE_ID: u64 = 7;
 pub const HIDDEN_SPACE_ID: u64 = 8;
 pub const DEMO_APP_ID: AppId = AppId(1);
 pub const HOST_IDENTITY: Identity = Identity {
-    device: DeviceId(1),
+    device: DeviceKey::from_u64_id(1),
     person: Person(1),
 };
 

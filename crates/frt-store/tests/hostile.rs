@@ -19,13 +19,13 @@ use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
+use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
-use frt_sync::tx::DeviceId;
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
 const ME: Identity = Identity {
-    device: DeviceId(1),
+    device: DeviceKey::from_u64_id(1),
     person: Person(1),
 };
 const HOSTILE: AppId = AppId(1);
@@ -407,7 +407,9 @@ impl Test {
         };
         let store = Store::open_unsynced(&dir.0, schema(), ME, settings).unwrap();
         for space in [7, ITS_SPACE] {
-            store.create_space(space, DeviceId(2)).unwrap();
+            store
+                .create_space(space, DeviceKey::from_u64_id(2))
+                .unwrap();
             store
                 .set_role(space, ME.person, Some(Role::Writer))
                 .unwrap();

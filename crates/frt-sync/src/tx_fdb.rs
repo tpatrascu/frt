@@ -14,12 +14,16 @@ use fdb::{
     OwnedTransaction, RowId, TableId,
 };
 
-use crate::change::{Change, decode_effect, encode_effect};
+use crate::change::{decode_effect, encode_effect};
+use crate::crypto::{DeviceKey, EpochKey, PersonKey, Signature, SpaceTag, X25519Public};
 use crate::errors::{Error, Result, Stop, committed};
+use crate::governance::{DeviceRecord, LogPayload, Role};
+use crate::hash::LtHash16;
+use crate::identity::DeviceCert;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
-    DeviceId, Hash, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records,
-    RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite,
+    Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value, row_bytes};
 
@@ -43,17 +47,25 @@ struct Ids {
 
 /// The tables of the store itself. Their names begin with `frt_`, and apps cannot see them.
 struct OwnTables {
-    /// `(space, home, next_number, log_number, log_hash, row_hash, stopped)`
+    /// `(space, home, term, epoch, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)`
     space: Ids,
-    /// `(space, number, change, effect, state)`
+    /// `(space, number, payload, effect, state)`
     outbox: Ids,
-    /// `(space, number, device, device_number, change, applied, hash)`
+    /// `(space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)`
     log: Ids,
     /// `(space, device, number)`
     seen: Ids,
+    /// `(space, person, role)`
+    members: Ids,
+    /// `(space, device, person, x25519, cert, active)`
+    devices: Ids,
+    /// `(space, epoch, key, space_tag)`
+    epochs: Ids,
+    /// `(space, secret_hash, role, used)`
+    invites: Ids,
 }
 
-const LOG_CHANGE: usize = 4;
+const LOG_PAYLOAD: usize = 6;
 const OUTBOX_EFFECT: usize = 3;
 const OUTBOX_STATE: usize = 4;
 const STATE_APPLIED: i32 = 0;
@@ -119,11 +131,14 @@ impl FdbStore {
                 "frt_space",
                 &[
                     ("space", DataType::UInt64),
-                    ("home", DataType::UInt64),
+                    ("home", DataType::VarBytes),
+                    ("term", DataType::UInt64),
+                    ("epoch", DataType::UInt64),
                     ("next_number", DataType::UInt64),
                     ("log_number", DataType::UInt64),
                     ("log_hash", DataType::VarBytes),
-                    ("row_hash", DataType::VarBytes),
+                    ("checkpoint_sig", DataType::VarBytes),
+                    ("row_lthash", DataType::VarBytes),
                     ("stopped", DataType::VarBytes),
                 ],
                 1,
@@ -134,7 +149,7 @@ impl FdbStore {
                 &[
                     ("space", DataType::UInt64),
                     ("number", DataType::UInt64),
-                    ("change", DataType::VarBytes),
+                    ("payload", DataType::VarBytes),
                     ("effect", DataType::VarBytes),
                     ("state", DataType::Int32),
                 ],
@@ -146,11 +161,14 @@ impl FdbStore {
                 &[
                     ("space", DataType::UInt64),
                     ("number", DataType::UInt64),
-                    ("device", DataType::UInt64),
+                    ("term", DataType::UInt64),
+                    ("epoch", DataType::UInt64),
+                    ("device", DataType::VarBytes),
                     ("device_number", DataType::UInt64),
-                    ("change", DataType::VarBytes),
+                    ("payload", DataType::VarBytes),
                     ("applied", DataType::Bool),
                     ("hash", DataType::VarBytes),
+                    ("order_sig", DataType::VarBytes),
                 ],
                 2,
             )?,
@@ -159,8 +177,53 @@ impl FdbStore {
                 "frt_seen",
                 &[
                     ("space", DataType::UInt64),
-                    ("device", DataType::UInt64),
+                    ("device", DataType::VarBytes),
                     ("number", DataType::UInt64),
+                ],
+                2,
+            )?,
+            members: open_own(
+                &db,
+                "frt_members",
+                &[
+                    ("space", DataType::UInt64),
+                    ("person", DataType::VarBytes),
+                    ("role", DataType::Int32),
+                ],
+                2,
+            )?,
+            devices: open_own(
+                &db,
+                "frt_devices",
+                &[
+                    ("space", DataType::UInt64),
+                    ("device", DataType::VarBytes),
+                    ("person", DataType::VarBytes),
+                    ("x25519", DataType::VarBytes),
+                    ("cert", DataType::VarBytes),
+                    ("active", DataType::Bool),
+                ],
+                2,
+            )?,
+            epochs: open_own(
+                &db,
+                "frt_epochs",
+                &[
+                    ("space", DataType::UInt64),
+                    ("epoch", DataType::UInt64),
+                    ("key", DataType::VarBytes),
+                    ("space_tag", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            invites: open_own(
+                &db,
+                "frt_invites",
+                &[
+                    ("space", DataType::UInt64),
+                    ("secret_hash", DataType::VarBytes),
+                    ("role", DataType::Int32),
+                    ("used", DataType::Bool),
                 ],
                 2,
             )?,
@@ -274,7 +337,16 @@ pub struct LocalWrite {
 /// Open a table of the store. Its key are the first columns.
 fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize) -> Result<Ids> {
     let columns = (columns.iter())
-        .map(|&(column, ty)| ColumnDef::new(column, ty, matches!(column, "effect" | "stopped")))
+        .map(|&(column, ty)| {
+            ColumnDef::new(
+                column,
+                ty,
+                matches!(
+                    column,
+                    "effect" | "stopped" | "checkpoint_sig" | "order_sig" | "cert"
+                ),
+            )
+        })
         .collect();
     open_table(db, name, columns, vec![key_index(name, (0..key).collect())])
 }
@@ -473,10 +545,19 @@ impl<'a> FdbTx<'a> {
         row.map(|(_, row)| row_from_fdb(row)).transpose()
     }
 
+    /// The row of an own table matching an arbitrary key value tuple.
+    fn find_own_values(
+        &self,
+        ids: Ids,
+        values: &[fdb::Value],
+    ) -> Result<Option<(RowId, Vec<fdb::Value>)>> {
+        self.find(ids.table, ids.key, values, |row| row.starts_with(values))
+    }
+
     /// The row of an own table that has these numbers in its first columns.
     fn find_own(&self, ids: Ids, key: &[u64]) -> Result<Option<(RowId, Vec<fdb::Value>)>> {
         let values: Vec<_> = key.iter().copied().map(fdb::Value::UInt64).collect();
-        self.find(ids.table, ids.key, &values, |row| row.starts_with(&values))
+        self.find_own_values(ids, &values)
     }
 
     /// The row of a local table with this key, in the same version as everything else here.
@@ -489,7 +570,24 @@ impl<'a> FdbTx<'a> {
         self.rows_of(table.0, first, 0, |_| true)
     }
 
-    /// Visible rows of this space in an own table, by the second column of its key.
+    /// Role of `person` in this space, read in the same MVCC snapshot as everything else here.
+    pub fn member_role(&self, person: PersonKey) -> Result<Option<Role>> {
+        let key = [
+            fdb::Value::UInt64(self.space),
+            fdb::Value::VarBytes(person.0.into()),
+        ];
+        let Some((_, row)) = self.find_own_values(self.store.own.members, &key)? else {
+            return Ok(None);
+        };
+        match row[..] {
+            [_, _, fdb::Value::Int32(role)] => Role::from_i32(role)
+                .map(Some)
+                .ok_or_else(|| damaged("frt_members")),
+            _ => Err(damaged("frt_members")),
+        }
+    }
+
+    /// Visible rows of this space in an own table, by the second (`UInt64`) column of its key.
     ///
     /// `goes_on` sees each row and tells whether to take it and go on.
     fn own_rows(
@@ -499,6 +597,24 @@ impl<'a> FdbTx<'a> {
         goes_on: impl FnMut(&[fdb::Value]) -> bool,
     ) -> Result<Vec<Vec<fdb::Value>>> {
         self.rows_of(ids, self.space, from, goes_on)
+    }
+
+    /// All visible rows of this space in an own table whose primary key begins with `space: UInt64`.
+    fn own_space_rows(&self, ids: Ids) -> Result<Vec<Vec<fdb::Value>>> {
+        let mut rows = Vec::new();
+        let prefix = [fdb::Value::UInt64(self.space)];
+        let (lower, upper) =
+            encode_scan_bounds(&prefix, None, None).expect("space prefix is non-null");
+        self.at(Point::Read)?;
+        let txn = self.txn();
+        txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
+            let Some(row) = txn.get(ids.table, id)? else {
+                return Ok(true);
+            };
+            rows.push(row.values);
+            Ok(true)
+        })?;
+        Ok(rows)
     }
 
     fn rows_of(
@@ -667,17 +783,31 @@ impl<'a> FdbTx<'a> {
         Ok(delta)
     }
 
-    /// Insert a row into an own table, or replace all of it.
-    fn put(&mut self, ids: Ids, key: &[u64], others: Vec<fdb::Value>) -> Result<()> {
-        let old = self.find_own(ids, key)?;
+    /// Insert a row into an own table, or replace all of it (arbitrary key values).
+    fn put_values(&mut self, ids: Ids, key: &[fdb::Value], others: Vec<fdb::Value>) -> Result<()> {
+        let old = self.find_own_values(ids, key)?;
         self.at(Point::Write)?;
         if let Some((id, _)) = old {
             let others: Vec<_> = (key.len()..).zip(others).collect();
             self.txn_mut().update(ids.table, id, &others)?;
         } else {
-            let key = key.iter().copied().map(fdb::Value::UInt64);
-            let row = key.chain(others).collect();
+            let row = key.iter().cloned().chain(others).collect();
             self.txn_mut().insert(ids.table, row)?;
+        }
+        Ok(())
+    }
+
+    /// Insert a row into an own table, or replace all of it (`UInt64` key).
+    fn put(&mut self, ids: Ids, key: &[u64], others: Vec<fdb::Value>) -> Result<()> {
+        let values: Vec<_> = key.iter().copied().map(fdb::Value::UInt64).collect();
+        self.put_values(ids, &values, others)
+    }
+
+    /// Delete a row from an own table if present.
+    fn delete_values(&mut self, ids: Ids, key: &[fdb::Value]) -> Result<()> {
+        if let Some((id, _)) = self.find_own_values(ids, key)? {
+            self.at(Point::Write)?;
+            self.txn_mut().delete(ids.table, id)?;
         }
         Ok(())
     }
@@ -717,18 +847,21 @@ impl<'a> FdbTx<'a> {
     }
 
     fn write_records(&mut self, records: &Records) -> Result<()> {
-        use fdb::Value::{Bool, Int32, UInt64, VarBytes};
+        use fdb::Value::{Bool, Int32, Null, UInt64, VarBytes};
 
         let store: &'a FdbStore = self.store;
         let own = &store.own;
         if let Some(meta) = &records.meta {
             let others = vec![
-                UInt64(meta.home.0),
+                VarBytes(meta.home.0.into()),
+                UInt64(meta.term),
+                UInt64(meta.epoch),
                 UInt64(meta.next_number),
                 UInt64(meta.log_number),
                 VarBytes(meta.log_hash.0.into()),
-                VarBytes(meta.row_hash.0.into()),
-                (meta.stopped).map_or(fdb::Value::Null, |stop| VarBytes(encode_stop(stop))),
+                (meta.checkpoint_sig).map_or(Null, |sig| VarBytes(sig.0.into())),
+                VarBytes(meta.row_lthash.to_bytes().into()),
+                (meta.stopped).map_or(Null, |stop| VarBytes(encode_stop(stop))),
             ];
             self.put(own.space, &[self.space], others)?;
         }
@@ -737,12 +870,12 @@ impl<'a> FdbTx<'a> {
                 OutboxState::Applied(effect) => {
                     (VarBytes(encode_effect(effect)), Int32(STATE_APPLIED))
                 }
-                OutboxState::Blocked => (fdb::Value::Null, Int32(STATE_BLOCKED)),
+                OutboxState::Blocked => (Null, Int32(STATE_BLOCKED)),
             };
-            if let OutboxWrite::Add(change, new) = write {
+            if let OutboxWrite::Add(payload, new) = write {
                 let (effect, state) = state(new);
-                let change = VarBytes(change.encode());
-                let row = vec![UInt64(self.space), UInt64(number), change, effect, state];
+                let payload = VarBytes(payload.encode());
+                let row = vec![UInt64(self.space), UInt64(number), payload, effect, state];
                 self.at(Point::Write)?;
                 self.txn_mut().insert(own.outbox.table, row)?;
                 continue;
@@ -763,18 +896,55 @@ impl<'a> FdbTx<'a> {
             let row = vec![
                 UInt64(self.space),
                 UInt64(entry.number),
-                UInt64(entry.device.0),
+                UInt64(entry.term),
+                UInt64(entry.epoch),
+                VarBytes(entry.device.0.into()),
                 UInt64(entry.device_number),
-                VarBytes(entry.change.encode()),
+                VarBytes(entry.payload.encode()),
                 Bool(entry.applied),
                 VarBytes(entry.hash.0.into()),
+                entry
+                    .order_sig
+                    .as_ref()
+                    .map_or(Null, |sig| VarBytes(sig.clone())),
             ];
             self.at(Point::Write)?;
             self.txn_mut().insert(own.log.table, row)?;
         }
         for (device, &number) in &records.seen {
-            let key = [self.space, device.0];
-            self.put(own.seen, &key, vec![UInt64(number)])?;
+            let key = [UInt64(self.space), VarBytes(device.0.into())];
+            self.put_values(own.seen, &key, vec![UInt64(number)])?;
+        }
+        for (person, role) in &records.members {
+            let key = [UInt64(self.space), VarBytes(person.0.into())];
+            match role {
+                Some(role) => self.put_values(own.members, &key, vec![Int32(role.as_i32())])?,
+                None => self.delete_values(own.members, &key)?,
+            }
+        }
+        for (device, rec) in &records.devices {
+            let key = [UInt64(self.space), VarBytes(device.0.into())];
+            let others = vec![
+                VarBytes(rec.person.0.into()),
+                VarBytes(rec.x25519.0.into()),
+                rec.cert
+                    .as_ref()
+                    .map_or(Null, |cert| VarBytes(cert.encode())),
+                Bool(rec.active),
+            ];
+            self.put_values(own.devices, &key, others)?;
+        }
+        for (&epoch, rec) in &records.epochs {
+            let others = vec![
+                VarBytes(rec.key.as_bytes().to_vec()),
+                VarBytes(rec.space_tag.0.into()),
+            ];
+            self.put(own.epochs, &[self.space, epoch], others)?;
+        }
+        for (secret_hash, rec) in &records.invites {
+            let key = [UInt64(self.space), VarBytes(secret_hash.0.into())];
+            let others = vec![Int32(rec.role.as_i32()), Bool(rec.used)];
+            self.put_values(own.invites, &key, others)?;
         }
         Ok(())
     }
@@ -805,22 +975,32 @@ impl Tx for FdbTx<'_> {
         };
         let [
             _,
-            UInt64(home),
+            VarBytes(home),
+            UInt64(term),
+            UInt64(epoch),
             UInt64(next_number),
             UInt64(log_number),
             VarBytes(log),
-            VarBytes(rows),
+            checkpoint_sig,
+            VarBytes(row_lthash),
             stopped,
         ] = &row[..]
         else {
             return Err(damaged("frt_space"));
         };
         Ok(Some(Meta {
-            home: DeviceId(*home),
+            home: DeviceKey(bytes32(home).ok_or_else(|| damaged("frt_space"))?),
+            term: *term,
+            epoch: *epoch,
             next_number: *next_number,
             log_number: *log_number,
-            log_hash: hash(log).ok_or_else(|| damaged("frt_space"))?,
-            row_hash: hash(rows).ok_or_else(|| damaged("frt_space"))?,
+            log_hash: Hash(bytes32(log).ok_or_else(|| damaged("frt_space"))?),
+            checkpoint_sig: match checkpoint_sig {
+                Null => None,
+                VarBytes(sig) => Some(Signature(bytes64(sig).ok_or_else(|| damaged("frt_space"))?)),
+                _ => return Err(damaged("frt_space")),
+            },
+            row_lthash: LtHash16::from_bytes(row_lthash).ok_or_else(|| damaged("frt_space"))?,
             stopped: match stopped {
                 Null => None,
                 VarBytes(stop) => Some(decode_stop(stop).ok_or_else(|| damaged("frt_space"))?),
@@ -835,12 +1015,12 @@ impl Tx for FdbTx<'_> {
         let schema = &self.store.schema;
         let rows = self.own_rows(self.store.own.outbox, 0, |_| true)?;
         let entry = |row: Vec<fdb::Value>| {
-            let [_, UInt64(number), VarBytes(change), effect, Int32(state)] = &row[..] else {
+            let [_, UInt64(number), VarBytes(payload), effect, Int32(state)] = &row[..] else {
                 return None;
             };
             Some(OutboxEntry {
                 number: *number,
-                change: Change::decode(schema, change).ok()?,
+                payload: LogPayload::decode(schema, payload).ok()?,
                 state: match (effect, *state) {
                     (VarBytes(effect), STATE_APPLIED) => {
                         OutboxState::Applied(decode_effect(schema, effect).ok()?)
@@ -856,12 +1036,12 @@ impl Tx for FdbTx<'_> {
     }
 
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>> {
-        use fdb::Value::{Bool, UInt64, VarBytes};
+        use fdb::Value::{Bool, Null, UInt64, VarBytes};
 
         let (mut count, mut bytes) = (0, 0);
         let rows = self.own_rows(self.store.own.log, from, |row| {
-            let len = match &row[LOG_CHANGE] {
-                VarBytes(change) => change.len(),
+            let len = match &row[LOG_PAYLOAD] {
+                VarBytes(payload) => payload.len(),
                 _ => 0,
             };
             let fits = limit.fits(count, bytes, len);
@@ -873,22 +1053,33 @@ impl Tx for FdbTx<'_> {
             let [
                 _,
                 UInt64(number),
-                UInt64(device),
+                UInt64(term),
+                UInt64(epoch),
+                VarBytes(device),
                 UInt64(device_number),
-                VarBytes(change),
+                VarBytes(payload),
                 Bool(applied),
                 VarBytes(entry_hash),
+                order_sig,
             ] = &row[..]
             else {
                 return None;
             };
+            let order_sig = match order_sig {
+                Null => None,
+                VarBytes(bytes) => Some(bytes.clone()),
+                _ => return None,
+            };
             Some(LogEntry {
                 number: *number,
-                device: DeviceId(*device),
+                term: *term,
+                epoch: *epoch,
+                device: DeviceKey(bytes32(device)?),
                 device_number: *device_number,
-                change: Change::decode(&self.store.schema, change).ok()?,
+                payload: LogPayload::decode(&self.store.schema, payload).ok()?,
                 applied: *applied,
-                hash: hash(entry_hash)?,
+                hash: Hash(bytes32(entry_hash)?),
+                order_sig,
             })
         };
         (rows.into_iter())
@@ -896,14 +1087,116 @@ impl Tx for FdbTx<'_> {
             .collect()
     }
 
-    fn seen(&self) -> Result<BTreeMap<DeviceId, u64>> {
-        let rows = self.own_rows(self.store.own.seen, 0, |_| true)?;
+    fn seen(&self) -> Result<BTreeMap<DeviceKey, u64>> {
+        let rows = self.own_space_rows(self.store.own.seen)?;
         (rows.into_iter())
-            .map(|row| match row[..] {
-                [_, fdb::Value::UInt64(device), fdb::Value::UInt64(number)] => {
-                    Ok((DeviceId(device), number))
+            .map(|row| match &row[..] {
+                [_, fdb::Value::VarBytes(device), fdb::Value::UInt64(number)] => {
+                    let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_seen"))?);
+                    Ok((device, *number))
                 }
                 _ => Err(damaged("frt_seen")),
+            })
+            .collect()
+    }
+
+    fn members(&self) -> Result<BTreeMap<PersonKey, Role>> {
+        let rows = self.own_space_rows(self.store.own.members)?;
+        (rows.into_iter())
+            .map(|row| match &row[..] {
+                [_, fdb::Value::VarBytes(person), fdb::Value::Int32(role)] => {
+                    let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_members"))?);
+                    let role = Role::from_i32(*role).ok_or_else(|| damaged("frt_members"))?;
+                    Ok((person, role))
+                }
+                _ => Err(damaged("frt_members")),
+            })
+            .collect()
+    }
+
+    fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>> {
+        use fdb::Value::{Bool, Null, VarBytes};
+
+        let rows = self.own_space_rows(self.store.own.devices)?;
+        (rows.into_iter())
+            .map(|row| {
+                let [
+                    _,
+                    VarBytes(device),
+                    VarBytes(person),
+                    VarBytes(x25519),
+                    cert,
+                    Bool(active),
+                ] = &row[..]
+                else {
+                    return Err(damaged("frt_devices"));
+                };
+                let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_devices"))?);
+                let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_devices"))?);
+                let x25519 = X25519Public(bytes32(x25519).ok_or_else(|| damaged("frt_devices"))?);
+                let cert = match cert {
+                    Null => None,
+                    VarBytes(bytes) => {
+                        Some(DeviceCert::decode(bytes).map_err(|_| damaged("frt_devices"))?)
+                    }
+                    _ => return Err(damaged("frt_devices")),
+                };
+                Ok((
+                    device,
+                    DeviceRecord {
+                        device,
+                        person,
+                        x25519,
+                        cert,
+                        active: *active,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>> {
+        use fdb::Value::{UInt64, VarBytes};
+
+        let rows = self.own_rows(self.store.own.epochs, 0, |_| true)?;
+        (rows.into_iter())
+            .map(|row| {
+                let [_, UInt64(epoch), VarBytes(key), VarBytes(tag)] = &row[..] else {
+                    return Err(damaged("frt_epochs"));
+                };
+                let key = EpochKey::from_bytes(bytes32(key).ok_or_else(|| damaged("frt_epochs"))?);
+                let space_tag = SpaceTag(bytes32(tag).ok_or_else(|| damaged("frt_epochs"))?);
+                Ok((
+                    *epoch,
+                    EpochRecord {
+                        epoch: *epoch,
+                        key,
+                        space_tag,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
+        use fdb::Value::{Bool, Int32, VarBytes};
+
+        let rows = self.own_space_rows(self.store.own.invites)?;
+        (rows.into_iter())
+            .map(|row| {
+                let [_, VarBytes(secret_hash), Int32(role), Bool(used)] = &row[..] else {
+                    return Err(damaged("frt_invites"));
+                };
+                let secret_hash = Hash(bytes32(secret_hash).ok_or_else(|| damaged("frt_invites"))?);
+                let role = Role::from_i32(*role).ok_or_else(|| damaged("frt_invites"))?;
+                Ok((
+                    secret_hash,
+                    InviteRecord {
+                        secret_hash,
+                        role,
+                        used: *used,
+                    },
+                ))
             })
             .collect()
     }
@@ -923,27 +1216,36 @@ impl Drop for FdbTx<'_> {
     }
 }
 
-fn hash(bytes: &[u8]) -> Option<Hash> {
-    bytes.try_into().ok().map(Hash)
+fn bytes32(bytes: &[u8]) -> Option<[u8; 32]> {
+    bytes.try_into().ok()
 }
 
-/// Never leaves the device.
+fn bytes64(bytes: &[u8]) -> Option<[u8; 64]> {
+    bytes.try_into().ok()
+}
+
+/// Never leaves the device. Fixed 48-byte encoding: `case (8) || device (32) || number (8)`.
 fn encode_stop(stop: Stop) -> Vec<u8> {
     let (case, device, number) = match stop {
-        Stop::NumberUsedTwice { device, number } => (0, device.0, number),
-        Stop::NumberMissing { device, number } => (1, device.0, number),
-        Stop::HistoriesDiffer { number } => (2, 0, number),
-        Stop::RowsDiffer { number } => (3, 0, number),
+        Stop::NumberUsedTwice { device, number } => (0u64, device.0, number),
+        Stop::NumberMissing { device, number } => (1u64, device.0, number),
+        Stop::HistoriesDiffer { number } => (2u64, [0u8; 32], number),
+        Stop::RowsDiffer { number } => (3u64, [0u8; 32], number),
     };
-    [case, device, number].map(u64::to_le_bytes).concat()
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(&case.to_le_bytes());
+    out.extend_from_slice(&device);
+    out.extend_from_slice(&number.to_le_bytes());
+    out
 }
 
 fn decode_stop(bytes: &[u8]) -> Option<Stop> {
-    let (numbers, []) = bytes.as_chunks::<8>() else {
+    if bytes.len() != 48 {
         return None;
-    };
-    let [case, device, number] = <[_; 3]>::try_from(numbers).ok()?.map(u64::from_le_bytes);
-    let device = DeviceId(device);
+    }
+    let case = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let device = DeviceKey(bytes[8..40].try_into().ok()?);
+    let number = u64::from_le_bytes(bytes[40..48].try_into().ok()?);
     Some(match case {
         0 => Stop::NumberUsedTwice { device, number },
         1 => Stop::NumberMissing { device, number },

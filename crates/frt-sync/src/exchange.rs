@@ -14,16 +14,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::apply::Outcome;
 use crate::change::Change;
+use crate::crypto::DeviceKey;
 use crate::errors::{Error, Result, Stop};
-use crate::hash::after_entry;
+use crate::governance::SignedGovOp;
 use crate::message::{Changes, Entries, Have, MESSAGE_LIMIT, Message};
 use crate::ordered::{Entry, Member, Taken};
-use crate::tx::{DeviceId, Hash, Limit, Meta, Tx};
+use crate::tx::{Hash, Limit, Meta, Tx};
 
 /// A message and the device that it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outgoing {
-    pub to: DeviceId,
+    pub to: DeviceKey,
     pub message: Message,
 }
 
@@ -36,11 +37,11 @@ pub struct Outgoing {
 #[derive(Debug, Clone)]
 pub struct Session<'a> {
     member: Member<'a>,
-    partners: BTreeSet<DeviceId>,
+    partners: BTreeSet<DeviceKey>,
     /// Only on the home: the end of the log of each device, as it said last. If one is further than
     /// ours, we have lost entries. A lower number replaces a higher one, because the device may have
     /// lost the entries too, and then nobody can send them any more.
-    ends: BTreeMap<DeviceId, u64>,
+    ends: BTreeMap<DeviceKey, u64>,
 }
 
 impl<'a> Session<'a> {
@@ -54,7 +55,7 @@ impl<'a> Session<'a> {
 
     /// A device can be reached now. Also after the connection was interrupted for a moment, since
     /// messages may be lost.
-    pub fn connect<T: Tx>(&mut self, tx: &T, partner: DeviceId) -> Result<Vec<Outgoing>> {
+    pub fn connect<T: Tx>(&mut self, tx: &T, partner: DeviceKey) -> Result<Vec<Outgoing>> {
         let have = self.have(tx)?;
         self.partners.insert(partner);
         Ok(vec![Outgoing {
@@ -63,7 +64,7 @@ impl<'a> Session<'a> {
         }])
     }
 
-    pub fn disconnect(&mut self, partner: DeviceId) {
+    pub fn disconnect(&mut self, partner: DeviceKey) {
         self.partners.remove(&partner);
     }
 
@@ -105,11 +106,41 @@ impl<'a> Session<'a> {
         Ok((outcome, messages))
     }
 
+    /// Submit a signed governance operation on this device, see [`Member::local_gov`].
+    pub fn local_gov<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        op: &SignedGovOp,
+    ) -> Result<(bool, Vec<Outgoing>)> {
+        let meta = self.member.meta(tx)?;
+        if self.has_lost_entries(&meta) {
+            return Err(Error::Device(format!(
+                "the home first fetches the entries up to {}, which it has lost",
+                self.known_end()
+            )));
+        }
+        let seen = tx.seen()?;
+        let (applied, meta) = self.member.local_gov_with_meta(tx, op, None)?;
+        let is_home = meta.home == self.member.device;
+        let messages = if !applied {
+            vec![]
+        } else {
+            (self.partners.iter())
+                .filter(|&&partner| is_home || partner == meta.home)
+                .map(|&to| Outgoing {
+                    to,
+                    message: self.have_with(&meta, seen.clone()),
+                })
+                .collect()
+        };
+        Ok((applied, messages))
+    }
+
     /// Take a message of another device. Returns the answers and what others should know now.
     pub fn handle<T: Tx>(
         &mut self,
         tx: &mut T,
-        from: DeviceId,
+        from: DeviceKey,
         message: &Message,
     ) -> Result<Vec<Outgoing>> {
         let meta = self.member.meta(tx)?;
@@ -139,7 +170,7 @@ impl<'a> Session<'a> {
         &mut self,
         tx: &T,
         meta: &Meta,
-        from: DeviceId,
+        from: DeviceKey,
         have: &Have,
     ) -> Result<Vec<Outgoing>> {
         let me = self.member.device;
@@ -148,7 +179,7 @@ impl<'a> Session<'a> {
         if number <= meta.log_number && hash_at(tx, meta, number)? != Some(have.log_hash) {
             return Err(Error::Stop(Stop::HistoriesDiffer { number }));
         }
-        if number == meta.log_number && have.row_hash != meta.row_hash {
+        if number == meta.log_number && have.row_hash != meta.row_hash() {
             return Err(Error::Stop(Stop::RowsDiffer { number }));
         }
         let ours_there = have.seen.get(&me).copied().unwrap_or(0);
@@ -188,7 +219,7 @@ impl<'a> Session<'a> {
         &mut self,
         tx: &mut T,
         meta: &Meta,
-        from: DeviceId,
+        from: DeviceKey,
         changes: &Changes,
     ) -> Result<Vec<Outgoing>> {
         let me = self.member.device;
@@ -213,7 +244,7 @@ impl<'a> Session<'a> {
         &mut self,
         tx: &mut T,
         meta: &Meta,
-        from: DeviceId,
+        from: DeviceKey,
         entries: &Entries,
     ) -> Result<Vec<Outgoing>> {
         let first = entries.first;
@@ -221,15 +252,23 @@ impl<'a> Session<'a> {
             return self.tell(tx, from);
         }
         // The part that we have too must be the same, or the rest continues another history.
-        let known = usize::try_from(meta.log_number + 1 - first).unwrap_or(usize::MAX);
-        let known = &entries.entries[..known.min(entries.entries.len())];
-        let hash = known.iter().fold(entries.before, |hash, entry| {
-            let change = entry.change.encode();
-            after_entry(hash, entry.device, entry.device_number, &change)
-        });
+        let known_len = usize::try_from(meta.log_number + 1 - first).unwrap_or(usize::MAX);
+        let known = &entries.entries[..known_len.min(entries.entries.len())];
         let number = first - 1 + known.len() as u64;
-        if hash_at(tx, meta, number)? != Some(hash) {
+        if hash_at(tx, meta, first - 1)? != Some(entries.before) {
             return Err(Error::Stop(Stop::HistoriesDiffer { number }));
+        }
+        if !known.is_empty() {
+            let stored = tx.log(first, Limit::count(known.len()))?;
+            let same = stored.len() == known.len()
+                && stored.iter().zip(known).all(|(s, k)| {
+                    s.device == k.device
+                        && s.device_number == k.device_number
+                        && s.payload == k.payload
+                });
+            if !same {
+                return Err(Error::Stop(Stop::HistoriesDiffer { number }));
+            }
         }
         let last = first - 1 + entries.entries.len() as u64;
         let mut taken = self.member.receive(tx, first, &entries.entries)?;
@@ -246,7 +285,7 @@ impl<'a> Session<'a> {
         &self,
         tx: &T,
         meta: &Meta,
-        from: DeviceId,
+        from: DeviceKey,
         taken: Taken,
     ) -> Result<Vec<Outgoing>> {
         match taken {
@@ -257,7 +296,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn tell<T: Tx>(&self, tx: &T, to: DeviceId) -> Result<Vec<Outgoing>> {
+    fn tell<T: Tx>(&self, tx: &T, to: DeviceKey) -> Result<Vec<Outgoing>> {
         let message = self.have(tx)?;
         Ok(vec![Outgoing { to, message }])
     }
@@ -277,7 +316,7 @@ impl<'a> Session<'a> {
     }
 
     /// `seen` may be from before the last own change.
-    fn have_with(&self, meta: &Meta, mut seen: BTreeMap<DeviceId, u64>) -> Message {
+    fn have_with(&self, meta: &Meta, mut seen: BTreeMap<DeviceKey, u64>) -> Message {
         if meta.next_number > 1 {
             seen.insert(self.member.device, meta.next_number - 1);
         }
@@ -285,7 +324,7 @@ impl<'a> Session<'a> {
             space: self.member.space,
             log_number: meta.log_number,
             log_hash: meta.log_hash,
-            row_hash: meta.row_hash,
+            row_hash: meta.row_hash(),
             seen,
         })
     }
@@ -302,13 +341,13 @@ impl<'a> Session<'a> {
                 .map(|entry| Entry {
                     device: entry.device,
                     device_number: entry.device_number,
-                    change: entry.change,
+                    payload: entry.payload,
                 })
                 .collect(),
         }))
     }
 
-    /// The own changes after the number `last`, which the home has already.
+    /// The own payloads after the number `last`, which the home has already.
     fn changes<T: Tx>(&self, tx: &T, meta: &Meta, last: u64) -> Result<Option<Message>> {
         let device = self.member.device;
         let first = last + 1;
@@ -326,12 +365,12 @@ impl<'a> Session<'a> {
                 let number = first;
                 return Err(Error::Stop(Stop::NumberMissing { device, number }));
             }
-            let len = own.change.encoded_len();
+            let len = own.payload.encoded_len();
             if !MESSAGE_LIMIT.fits(changes.len(), bytes, len) {
                 break;
             }
             bytes += len;
-            changes.push(own.change);
+            changes.push(own.payload);
         }
         if changes.is_empty() {
             let number = first;

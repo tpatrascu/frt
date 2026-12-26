@@ -23,8 +23,9 @@
 
 use std::fmt;
 
+use crate::crypto::DeviceKey;
 use crate::schema::{ColumnNo, Schema, Table, TableNo};
-use crate::tx::{DeviceId, RowChange};
+use crate::tx::RowChange;
 use crate::value::{Key, Row, Value};
 
 /// Each step changes one row, so this is also the largest number of rows.
@@ -118,7 +119,7 @@ pub enum Malformed {
     /// Numbers of changes and entries begin with 1 and end before the largest number.
     WrongNumber(u64),
     /// A device appears twice or in the wrong order.
-    DeviceOrder(DeviceId),
+    DeviceOrder(DeviceKey),
     /// A payload or governance operation case that does not exist.
     UnknownCase(u16),
     /// A signature, key, or hash field had an unexpected length.

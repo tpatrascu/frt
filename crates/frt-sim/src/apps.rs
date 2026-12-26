@@ -27,10 +27,12 @@ use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::apply::{Outcome, Problem, Reason};
 use frt_sync::change::{Change, Op, Step};
+use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::Error;
+use frt_sync::governance::Role as SyncRole;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{ColumnNo, IndexNo, Schema, Table, TableNo};
-use frt_sync::tx::{DeviceId, RowChange};
+use frt_sync::tx::{Records, RowChange, Tx};
 use frt_sync::tx_fdb::{Defaults, FdbStore, Point, row_from_fdb};
 use frt_sync::tx_mem::MemTx;
 use frt_sync::value::{Key, Row, Value};
@@ -48,10 +50,10 @@ use crate::tables::{LISTS, SAMPLES, TASKS};
 type Result<T = ()> = std::result::Result<T, String>;
 
 pub const ME: Identity = Identity {
-    device: DeviceId(77),
+    device: DeviceKey::from_u64_id(77),
     person: Person(1),
 };
-pub const OTHER: DeviceId = DeviceId(3);
+pub const OTHER: DeviceKey = DeviceKey::from_u64_id(3);
 pub const SPACES: [u64; 2] = [1, 2];
 /// Sees all rows and never writes.
 pub const OBSERVER: AppId = AppId(1_000);
@@ -604,6 +606,7 @@ impl Model<'_> {
             }
             Err(Reason::RowsTooLarge { .. }) => return rejected(Reject::TooLarge),
             Err(Reason::OtherSpace { .. }) => unreachable!("checked above"),
+            Err(Reason::NotAllowed) => return rejected(Reject::Denied),
             Err(Reason::Step { step, problem }) => {
                 let table = self.schema.table(change.steps()[step].table).unwrap();
                 let name = |no: ColumnNo| table.columns[no.0 as usize].name.clone();
@@ -1232,8 +1235,24 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
         store
             .set_role(space, ME.person, model.roles[position])
             .map_err(text)?;
-        let created = member(schema, space).create(&mut model.spaces[position], home);
+        let person_key = PersonKey::from_u64_id(ME.person.0);
+        let created =
+            member(schema, space).create_for_store(&mut model.spaces[position], home, person_key);
         created.map_err(|err| err.to_string())?;
+        let sync_role = model.roles[position].map(|r| match r {
+            Role::Reader => SyncRole::Reader,
+            Role::Writer => SyncRole::Writer,
+            Role::Owner => SyncRole::Owner,
+        });
+        model.spaces[position]
+            .write(
+                &[],
+                &Records {
+                    members: BTreeMap::from([(person_key, sync_role)]),
+                    ..Records::default()
+                },
+            )
+            .map_err(|err| err.to_string())?;
     }
     let all = RIGHTS[0].grant(schema);
     let observer = store
@@ -1306,6 +1325,23 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
                     .set_role(SPACES[space], ME.person, role)
                     .map_err(text)?;
                 model.roles[space] = role;
+                let sync_role = role.map(|r| match r {
+                    Role::Reader => SyncRole::Reader,
+                    Role::Writer => SyncRole::Writer,
+                    Role::Owner => SyncRole::Owner,
+                });
+                model.spaces[space]
+                    .write(
+                        &[],
+                        &Records {
+                            members: BTreeMap::from([(
+                                PersonKey::from_u64_id(ME.person.0),
+                                sync_role,
+                            )]),
+                            ..Records::default()
+                        },
+                    )
+                    .map_err(|err| err.to_string())?;
                 continue;
             }
             8..14 => {

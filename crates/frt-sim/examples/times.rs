@@ -9,17 +9,20 @@
 //! The numbers say something only on an idle computer. The databases are in `TMPDIR`, so that must
 //! not be in memory.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::{Change, Op, Step};
+use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
 use frt_sync::exchange::{Outgoing, Session};
+use frt_sync::governance::{DeviceRecord, LogPayload, Role};
+use frt_sync::identity::DeviceCert;
 use frt_sync::message::{Entries, Have, Message};
 use frt_sync::ordered::{Entry, Member};
 use frt_sync::schema::{ColumnNo, ColumnType, MAX_CHANGE_ROW_BYTES, Schema};
-use frt_sync::tx::{DeviceId, Limit, Tx};
+use frt_sync::tx::{Limit, Tx};
 use frt_sync::tx_fdb::FdbStore;
 use frt_sync::value::{Key, Value};
 
@@ -36,17 +39,56 @@ use measure::{Result, TempDir, open, part, size, sync_disk};
 use tables::{TASK_TITLE, TASKS};
 
 const SPACE: u64 = 1;
-const HOME: DeviceId = DeviceId(1);
-const DEVICE: DeviceId = DeviceId(2);
-/// Its changes come from the home.
-const OTHER: DeviceId = DeviceId(3);
 const VOTES: ColumnNo = ColumnNo(5);
 const NOTE: ColumnNo = ColumnNo(6);
 /// So many rows are in the live view, spread evenly over the table. Only these are changed.
 const LIVE: u64 = 100_000;
 
+struct Keys {
+    home: DeviceKey,
+    device: DeviceKey,
+    other: DeviceKey,
+    members: BTreeMap<PersonKey, Role>,
+    devices: Vec<DeviceRecord>,
+    epoch_key: EpochKey,
+}
+
+fn keys() -> &'static Keys {
+    static KEYS: OnceLock<Keys> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let people = [
+            PersonSecret::from_seed([1; 32]),
+            PersonSecret::from_seed([2; 32]),
+            PersonSecret::from_seed([3; 32]),
+        ];
+        let devs = [
+            DeviceSecret::from_seed([11; 32]),
+            DeviceSecret::from_seed([12; 32]),
+            DeviceSecret::from_seed([13; 32]),
+        ];
+        let members = BTreeMap::from([
+            (people[0].public(), Role::Owner),
+            (people[1].public(), Role::Writer),
+            (people[2].public(), Role::Writer),
+        ]);
+        let devices = people
+            .iter()
+            .zip(&devs)
+            .map(|(p, d)| DeviceRecord::from_cert(DeviceCert::for_device(p, d)))
+            .collect();
+        Keys {
+            home: devs[0].public(),
+            device: devs[1].public(),
+            other: devs[2].public(),
+            members,
+            devices,
+            epoch_key: EpochKey::from_bytes([0x55; 32]),
+        }
+    })
+}
+
 /// Messages as bytes, with the device that each is for.
-type Encoded = Vec<(DeviceId, Vec<u8>)>;
+type Encoded = Vec<(DeviceKey, Vec<u8>)>;
 
 struct Setup {
     schema: Schema,
@@ -58,20 +100,21 @@ struct Setup {
 struct Device<'a> {
     store: FdbStore,
     setup: &'a Setup,
-    id: DeviceId,
+    id: DeviceKey,
     dir: TempDir,
 }
 
 impl<'a> Device<'a> {
     /// A device whose rows exist already, with one live view.
-    fn new(setup: &'a Setup, id: DeviceId, sync: bool) -> Result<Self> {
-        let dir = setup.load(&id.0.to_string())?;
+    fn new(setup: &'a Setup, id: DeviceKey, sync: bool) -> Result<Self> {
+        let name = format!("dev_{:02x}{:02x}", id.0[0], id.0[1]);
+        let dir = setup.load(&name)?;
         Self::open(setup, id, dir, setup.caches_mib[0], sync)
     }
 
     fn open(
         setup: &'a Setup,
-        id: DeviceId,
+        id: DeviceKey,
         dir: TempDir,
         cache_mib: usize,
         sync: bool,
@@ -91,9 +134,14 @@ impl<'a> Device<'a> {
             id,
             dir,
         };
-        device
-            .member()
-            .create(&mut device.store.space(SPACE), HOME)?;
+        let k = keys();
+        device.member().create_with_roster(
+            &mut device.store.space(SPACE),
+            k.home,
+            k.members.clone(),
+            k.devices.clone(),
+            k.epoch_key.clone(),
+        )?;
         Ok(device)
     }
 
@@ -119,7 +167,7 @@ impl<'a> Device<'a> {
     fn handle(
         &self,
         session: &mut Session,
-        from: DeviceId,
+        from: DeviceKey,
         message: &[u8],
     ) -> Result<(Duration, Encoded)> {
         let begin = Instant::now();
@@ -129,16 +177,15 @@ impl<'a> Device<'a> {
         Ok((begin.elapsed(), answers))
     }
 
-    /// The message with entries that follow the log of this device, all of [`OTHER`].
+    /// The message with entries that follow the log of this device, all of `keys().other`.
     fn entries(&self, changes: Vec<Change>) -> Result<Vec<u8>> {
+        let other = keys().other;
         let tx = self.store.space(SPACE);
         let meta = tx.meta()?.ok_or("no space")?;
-        let seen = tx.seen()?.get(&OTHER).copied().unwrap_or(0);
-        let entries = (seen + 1..).zip(changes).map(|(number, change)| Entry {
-            device: OTHER,
-            device_number: number,
-            change,
-        });
+        let seen = tx.seen()?.get(&other).copied().unwrap_or(0);
+        let entries = (seen + 1..)
+            .zip(changes)
+            .map(|(number, change)| Entry::data(other, number, change));
         Ok(Message::Entries(Entries {
             space: SPACE,
             first: meta.log_number + 1,
@@ -293,10 +340,11 @@ fn receive(setup: &Setup) -> Result<()> {
     for (cache_mib, same_row) in cases {
         let dir = TempDir::new("receive")?;
         crash_copy::crash_copy(&loaded.0, &dir.0);
-        let device = Device::open(setup, DEVICE, dir, cache_mib, true)?;
+        let k = keys();
+        let device = Device::open(setup, k.device, dir, cache_mib, true)?;
         println!("cache of {cache_mib} MiB");
         let mut session = Session::new(device.member());
-        session.connect(&device.store.space(SPACE), HOME)?;
+        session.connect(&device.store.space(SPACE), k.home)?;
         let mut own = 0;
         // The entries rename each row only once.
         let mut first = 0;
@@ -327,7 +375,7 @@ fn receive(setup: &Setup) -> Result<()> {
                         .map(|n| setup.rename(2_000 + first + n))
                         .collect::<Result<Vec<_>>>()?;
                     let message = device.entries(changes)?;
-                    time += device.handle(&mut session, HOME, &message)?.0;
+                    time += device.handle(&mut session, k.home, &message)?.0;
                 }
                 first += new;
                 times.push(time);
@@ -346,27 +394,28 @@ fn receive(setup: &Setup) -> Result<()> {
 
 /// Two devices talk until nobody has anything more to say.
 fn exchange(home: &Device, device: &Device) -> Result<()> {
+    let k = keys();
     let mut sessions = [home, device].map(|side| Session::new(side.member()));
     let mut messages = VecDeque::new();
     let mut times = [Duration::ZERO; 2];
     let mut longest = Duration::ZERO;
     let (mut count, mut bytes) = (0, 0);
     let begin = Instant::now();
-    for (side, partner, session) in [(home, DEVICE, 0), (device, HOME, 1)] {
+    for (side, partner, session) in [(home, k.device, 0), (device, k.home, 1)] {
         let sent = sessions[session].connect(&side.store.space(SPACE), partner)?;
         messages.extend(encoded(sent));
     }
     while let Some((to, message)) = messages.pop_front() {
         count += 1;
         bytes += message.len();
-        let (no, side, from) = if to == HOME {
-            (0, home, DEVICE)
+        let (no, side, from) = if to == k.home {
+            (0, home, k.device)
         } else {
-            (1, device, HOME)
+            (1, device, k.home)
         };
         let (time, answers) = side.handle(&mut sessions[no], from, &message)?;
         times[no] += time;
-        if to == DEVICE {
+        if to == k.device {
             longest = longest.max(time);
         }
         messages.extend(answers);
@@ -382,8 +431,8 @@ fn exchange(home: &Device, device: &Device) -> Result<()> {
     let [Ok(Some(home)), Ok(Some(device))] = metas else {
         return Err("no space".into());
     };
-    if (home.log_number, home.log_hash, home.row_hash)
-        != (device.log_number, device.log_hash, device.row_hash)
+    if (home.log_number, home.log_hash, home.row_lthash)
+        != (device.log_number, device.log_hash, device.row_lthash)
     {
         return Err("the devices are not equal".into());
     }
@@ -392,16 +441,17 @@ fn exchange(home: &Device, device: &Device) -> Result<()> {
 
 /// A device returns after 10,000 entries.
 fn absent(setup: &Setup) -> Result<()> {
+    let k = keys();
     for own in [0, 100, 1_000] {
-        let home = Device::new(setup, HOME, true)?;
+        let home = Device::new(setup, k.home, true)?;
         for part in 0..20 {
             let changes = (part * 500..(part + 1) * 500)
-                .map(|n| setup.rename(2_000 + n))
+                .map(|n| Ok(LogPayload::Data(setup.rename(2_000 + n)?)))
                 .collect::<Result<Vec<_>>>()?;
             let mut tx = home.store.space(SPACE);
-            (home.member()).order(&mut tx, OTHER, part * 500 + 1, &changes)?;
+            (home.member()).order(&mut tx, k.other, part * 500 + 1, &changes)?;
         }
-        let device = Device::new(setup, DEVICE, true)?;
+        let device = Device::new(setup, k.device, true)?;
         for n in 0..own {
             device.local(&setup.vote(n)?)?;
         }
@@ -414,9 +464,10 @@ fn absent(setup: &Setup) -> Result<()> {
 
 /// A device returns with many own changes.
 fn offline(setup: &Setup) -> Result<()> {
+    let k = keys();
     for own in [1_000, 10_000] {
-        let home = Device::new(setup, HOME, true)?;
-        let device = Device::new(setup, DEVICE, true)?;
+        let home = Device::new(setup, k.home, true)?;
+        let device = Device::new(setup, k.device, true)?;
         for n in 0..own {
             device.local(&setup.vote(n)?)?;
         }
@@ -425,14 +476,14 @@ fn offline(setup: &Setup) -> Result<()> {
             space: SPACE,
             log_number: 0,
             log_hash: Default::default(),
-            row_hash: Default::default(),
+            row_hash: frt_sync::hash::LtHash16::new().digest(),
             seen: Default::default(),
         })
         .encode();
         let mut session = Session::new(device.member());
         let mut times = Vec::new();
         for _ in 0..5 {
-            times.push(device.handle(&mut session, HOME, &have)?.0);
+            times.push(device.handle(&mut session, k.home, &have)?.0);
         }
         println!("  first message with own changes: {}", middle(times));
         exchange(&home, &device)?;
@@ -444,8 +495,9 @@ fn offline(setup: &Setup) -> Result<()> {
 /// 100,000 changes to the same five rows, and as many to different ones to compare. Without waiting
 /// for the disk, which takes equally long for all of them.
 fn five_rows(setup: &Setup) -> Result<()> {
+    let k = keys();
     for rows in [5, LIVE] {
-        let home = Device::new(setup, HOME, false)?;
+        let home = Device::new(setup, k.home, false)?;
         let before = home.files()?;
         for part in 1..=5 {
             let begin = Instant::now();
@@ -464,6 +516,7 @@ fn five_rows(setup: &Setup) -> Result<()> {
 
 /// Bytes per change in the messages, the outbox, the log and the files.
 fn bytes(setup: &Setup) -> Result<()> {
+    let k = keys();
     type Make = fn(&Setup, u64) -> Result<Change>;
     let kinds: [(&str, Make); 3] = [
         ("add to a counter", |setup, n| setup.vote(n)),
@@ -472,16 +525,19 @@ fn bytes(setup: &Setup) -> Result<()> {
     ];
     const COUNT: u64 = 10_000;
     for (name, make) in kinds {
-        for id in [HOME, DEVICE] {
+        for id in [k.home, k.device] {
             let device = Device::new(setup, id, false)?;
             let before = device.files()?;
             for n in 0..COUNT {
                 device.local(&make(setup, n)?)?;
             }
             let files = (device.files()? - before) / COUNT;
-            if id == HOME {
+            if id == k.home {
                 let entries = device.store.space(SPACE).log(1, Limit::NONE)?;
-                let sum: usize = entries.iter().map(|entry| entry.change.encoded_len()).sum();
+                let sum: usize = entries
+                    .iter()
+                    .map(|entry| entry.payload.encoded_len())
+                    .sum();
                 let change = sum as u64 / COUNT;
                 println!("bytes: {name}: change {change}, files with the log {files}");
             } else {
@@ -506,6 +562,7 @@ fn bytes(setup: &Setup) -> Result<()> {
 
 /// The largest changes that are allowed.
 fn large(setup: &Setup) -> Result<()> {
+    let k = keys();
     let text = "x".repeat(2_000);
     let steps = (0..10_000).map(|n| Step {
         add: vec![(VOTES, 1)],
@@ -516,15 +573,15 @@ fn large(setup: &Setup) -> Result<()> {
         ("10,000 steps", setup.change(steps.collect())?),
         ("1,900 long texts", setup.change(notes.collect())?),
     ] {
-        let device = Device::new(setup, DEVICE, true)?;
+        let device = Device::new(setup, k.device, true)?;
         let mut session = Session::new(device.member());
         let message = device.entries(vec![change.clone()])?;
         let bytes = message.len();
-        let (time, _) = device.handle(&mut session, HOME, &message)?;
+        let (time, _) = device.handle(&mut session, k.home, &message)?;
         println!("large: {name}, {bytes} bytes: receive {time:.1?}");
         let time = device.local(&change)?;
         let message = device.entries(vec![setup.rename(50_000)?])?;
-        let (again, _) = device.handle(&mut session, HOME, &message)?;
+        let (again, _) = device.handle(&mut session, k.home, &message)?;
         println!("  own change {time:.1?}, an entry around it {again:.1?}");
         device.check_view()?;
     }
@@ -533,6 +590,7 @@ fn large(setup: &Setup) -> Result<()> {
 
 /// One short change to rows with long texts. Its own size says nothing about the memory it takes.
 fn long_rows(setup: &Setup) -> Result<()> {
+    let k = keys();
     const TEXT: usize = 500_000;
     let mut tables: Vec<_> = setup
         .schema
@@ -551,12 +609,12 @@ fn long_rows(setup: &Setup) -> Result<()> {
     };
     let text = "x".repeat(TEXT);
     for count in [30, 400] {
-        let device = Device::new(setup, DEVICE, false)?;
+        let device = Device::new(setup, k.device, false)?;
         let mut session = Session::new(device.member());
         for from in (0..count).step_by(5) {
             let notes = (from..from + 5).map(|row| setup.note(row, &text)).collect();
             let message = device.entries(vec![setup.change(notes)?])?;
-            device.handle(&mut session, HOME, &message)?;
+            device.handle(&mut session, k.home, &message)?;
         }
         let votes = (0..count).map(|row| Step {
             add: vec![(VOTES, 1)],
@@ -565,7 +623,7 @@ fn long_rows(setup: &Setup) -> Result<()> {
         let message = device.entries(vec![setup.change(votes.collect())?])?;
         let bytes = message.len();
         let before = peak_memory_mb()?;
-        let (time, _) = device.handle(&mut session, HOME, &message)?;
+        let (time, _) = device.handle(&mut session, k.home, &message)?;
         let applied = device
             .store
             .space(SPACE)
