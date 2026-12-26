@@ -952,3 +952,747 @@ fn keyed_list_pins_focused_row_across_5000_row_scroll_and_preserves_cursor() {
         "preserved cursor must insert right at byte 6 after round-trip scroll"
     );
 }
+
+// ---- Phase D: FrameDriver tests ----
+
+#[derive(Debug)]
+enum TaskCount {}
+
+const COUNT_QUERY: LiveQueryId = LiveQueryId(2);
+
+impl Row for TaskCount {
+    type Key = ();
+    type OrderKey = ();
+    type Borrowed<'a> = i64;
+
+    const COLUMNS: &'static [Column] = &[Column {
+        name: "total",
+        data_type: DataType::Int64,
+        nullable: false,
+    }];
+
+    fn borrow(batch: &RecordBatch, row: usize) -> i64 {
+        batch.column(0).as_primitive::<Int64Type>().value(row)
+    }
+
+    fn key_at(_batch: &RecordBatch, _row: usize) {}
+
+    fn order_key_at(_batch: &RecordBatch, _row: usize) {}
+}
+
+fn count_batch(total: i64) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "total",
+        DataType::Int64.to_arrow_type(),
+        false,
+    )]));
+    RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![total]))]).expect("count")
+}
+
+fn count_delta(version: u64, old_total: i64, new_total: i64) -> Bundle {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "total",
+        DataType::Int64.to_arrow_type(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(vec![old_total, new_total]))],
+    )
+    .expect("count delta");
+    let exec = ExecBatch::with_weights(batch, Int64Array::from(vec![-1, 1])).expect("weighted");
+    Bundle::delta(Version(version), Batch::from(exec))
+}
+
+fn build_task_and_count_driver(
+    width: u32,
+    height: u32,
+) -> (frt_ui::FrameDriver<TaskCmd>, masonry_core::core::WidgetId) {
+    use frt_ui::{FrameDriver, KeyedList, KeyedListConfig, RawWidget};
+    use masonry::widgets::Label as MasonryLabel;
+
+    let count_binding = Binding::query::<TaskCount, _>(
+        COUNT_QUERY,
+        ColumnMask::of(0),
+        Arc::<str>::from("0"),
+        |table| Arc::from(table.at(0).unwrap_or(0).to_string()),
+    );
+
+    let row_height = 36.0;
+    let list_height = f64::from(height) - 36.0;
+    let (list, list_widget) = KeyedList::<Task, TaskCmd>::new(
+        TASKS_QUERY,
+        KeyedListConfig::new(row_height, f64::from(width), list_height).with_overscan_screens(1.0),
+        |row| {
+            row.checkbox(
+                ColumnMask::of(COL_DONE),
+                |t| t.done,
+                Some(Box::new(|key, next| TaskCmd::Toggle(*key, next))),
+            );
+            row.label(ColumnMask::of(COL_TITLE), |t| Arc::from(t.title));
+        },
+    );
+
+    let root = UiColumn::<TaskCmd>::new()
+        .gap(0.0)
+        .child(Label::new(count_binding))
+        .child(RawWidget(list_widget));
+    let (widget_tree, bindings) = build_ui(root);
+    let host = MasonryHost::new(
+        widget_tree,
+        HostConfig::new(width, height, load_test_fonts()),
+    );
+    let count_label_id = host
+        .get_widget(host.content_root_id())
+        .expect("root")
+        .children()[0]
+        .id();
+    assert!(
+        host.get_widget(count_label_id)
+            .unwrap()
+            .downcast::<MasonryLabel>()
+            .is_some()
+    );
+
+    let mut driver = FrameDriver::new(
+        host,
+        bindings,
+        CpuLayerRenderer::new(Some(BACKGROUND_COLOR)),
+    );
+    driver.register_table::<TaskCount>(COUNT_QUERY);
+    driver.register_list::<Task>(list);
+    (driver, count_label_id)
+}
+
+#[test]
+fn frame_driver_500_commit_burst_coalesces_to_one_take_and_one_frame() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart};
+
+    let (mut driver, count_label_id) = build_task_and_count_driver(800, 400);
+    let mut source = CoalescingFrameSource::new();
+
+    // Initial snapshot with 20 tasks.
+    let mut current: Vec<TaskRow<'static>> = make_task_rows(0..20);
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&current)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(current.len() as i64)),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let frame1 = driver
+        .on_frame(1, 16_000_000, &mut source)
+        .expect("frame 1")
+        .expect("initial commit");
+    assert_eq!(frame1.version, Some(Version(1)));
+
+    // Inject 500 commits between two on_frame calls!
+    let s0 = driver.stats();
+    let h0 = driver.host().stats();
+    for i in 0..500u64 {
+        let ver = 2 + i;
+        let old_count = current.len() as i64;
+        let new_row = TaskRow {
+            id: 20 + i as i64,
+            done: i % 2 == 0,
+            title: "Burst task",
+            due: 100,
+            note: "",
+        };
+        current.push(new_row);
+        let new_count = current.len() as i64;
+        source.push_commit(
+            Version(ver),
+            vec![
+                GroupBundlePart {
+                    query_id: TASKS_QUERY,
+                    bundle: delta_many(ver, &[(None, Some(new_row))]),
+                },
+                GroupBundlePart {
+                    query_id: COUNT_QUERY,
+                    bundle: count_delta(ver, old_count, new_count),
+                },
+            ],
+        );
+        // Even if store notified once (or many times), nothing runs until on_frame.
+        if i == 0 {
+            driver.notify_changed();
+        }
+    }
+
+    // Before on_frame: 0 takes, 0 layouts, 0 redraws.
+    assert_eq!(driver.stats().delta_since(s0).take_calls, 0);
+    assert_eq!(driver.host().stats().delta_since(h0).redraw_calls, 0);
+    assert_eq!(driver.displayed_version(), Some(Version(1)));
+
+    // Exactly ONE on_frame -> 1 Take, 1 bundle apply, 1 frame commit showing Version(501).
+    let frame2 = driver
+        .on_frame(2, 32_000_000, &mut source)
+        .expect("frame 2")
+        .expect("coalesced burst commit");
+    let sd = driver.stats().delta_since(s0);
+    assert_eq!(sd.take_calls, 1, "500 commits must coalesce into 1 Take");
+    assert_eq!(sd.bundles_applied, 1, "500 commits must apply as 1 bundle");
+    assert_eq!(sd.frames_committed, 1, "500 commits must commit <= 1 frame");
+    assert_eq!(frame2.version, Some(Version(501)));
+
+    // Verify list and count label agree on 520!
+    assert_eq!(driver.table::<Task>(TASKS_QUERY).unwrap().len(), 520);
+    let label_text = driver
+        .host()
+        .get_widget(count_label_id)
+        .unwrap()
+        .downcast::<masonry::widgets::Label>()
+        .unwrap()
+        .text()
+        .to_string();
+    assert_eq!(label_text, "520");
+}
+
+#[test]
+fn frame_driver_list_and_counter_agree_across_1000_random_mutations_and_reject_mismatched_version()
+{
+    use std::collections::BTreeMap;
+
+    use frt_ui::{CoalescingFrameSource, FrameError, GroupBundle, GroupBundlePart};
+
+    let (mut driver, count_label_id) = build_task_and_count_driver(800, 400);
+    let mut source = CoalescingFrameSource::new();
+    let mut model: BTreeMap<i64, TaskRow<'static>> = BTreeMap::new();
+    for r in make_task_rows(0..40) {
+        model.insert(r.id, r);
+    }
+
+    let snap_rows: Vec<_> = model.values().copied().collect();
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&snap_rows)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(model.len() as i64)),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let _ = driver.on_frame(1, 0, &mut source).expect("snap");
+
+    // Deterministic SplitMix64 PRNG.
+    let mut rng = 0xfeed_face_cafe_beefu64;
+    let mut next_rand = || {
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+
+    let mut next_id = 40i64;
+    let mut version = 1u64;
+    for frame in 2..=1_001u64 {
+        let mut ops = Vec::new();
+        let old_count = model.len() as i64;
+        let choice = next_rand() % 3;
+        match choice {
+            0 => {
+                // Insert
+                let row = TaskRow {
+                    id: next_id,
+                    done: next_rand() % 2 == 0,
+                    title: "Inserted",
+                    due: 100,
+                    note: "",
+                };
+                next_id += 1;
+                model.insert(row.id, row);
+                ops.push((None, Some(row)));
+            }
+            1 if !model.is_empty() => {
+                // Delete
+                let pick_idx = (next_rand() as usize) % model.len();
+                let key = *model.keys().nth(pick_idx).unwrap();
+                let old = model.remove(&key).unwrap();
+                ops.push((Some(old), None));
+            }
+            _ if !model.is_empty() => {
+                // Update
+                let pick_idx = (next_rand() as usize) % model.len();
+                let key = *model.keys().nth(pick_idx).unwrap();
+                let old = model[&key];
+                let new = TaskRow {
+                    done: !old.done,
+                    ..old
+                };
+                model.insert(key, new);
+                ops.push((Some(old), Some(new)));
+            }
+            _ => {}
+        }
+        if ops.is_empty() {
+            continue;
+        }
+        version += 1;
+        let new_count = model.len() as i64;
+        let mut parts = vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: delta_many(version, &ops),
+        }];
+        if new_count != old_count {
+            parts.push(GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: count_delta(version, old_count, new_count),
+            });
+        }
+        source.push_commit(Version(version), parts);
+        driver.notify_changed();
+        let _ = driver
+            .on_frame(frame, frame * 16_000_000, &mut source)
+            .expect("frame");
+
+        // On EVERY single frame, list length and displayed count label MUST agree!
+        let list_len = driver.table::<Task>(TASKS_QUERY).unwrap().len();
+        let count_val = driver
+            .table::<TaskCount>(COUNT_QUERY)
+            .unwrap()
+            .at(0)
+            .unwrap();
+        let label_text = driver
+            .host()
+            .get_widget(count_label_id)
+            .unwrap()
+            .downcast::<masonry::widgets::Label>()
+            .unwrap()
+            .text()
+            .to_string();
+        assert_eq!(list_len, model.len());
+        assert_eq!(count_val as usize, list_len);
+        assert_eq!(label_text, list_len.to_string());
+    }
+
+    // Mismatched versions inside one GroupBundle MUST be rejected (rule 1: 1 version/frame).
+    struct BadSource(Option<GroupBundle>);
+    impl frt_ui::FrameSource for BadSource {
+        fn take(
+            &mut self,
+            _released: &[frt_app::BatchId],
+            _deadline: std::time::Duration,
+        ) -> frt_ui::TakeOutcome {
+            match self.0.take() {
+                Some(b) => frt_ui::TakeOutcome::Ready(b),
+                None => frt_ui::TakeOutcome::NoChanges,
+            }
+        }
+    }
+    let old_count = model.len() as i64;
+    let mut bad = BadSource(Some(GroupBundle {
+        version: Version(version + 1),
+        parts: vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: delta_many(version + 1, &[]),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: count_delta(version + 2, old_count, old_count + 1),
+            },
+        ],
+    }));
+    driver.notify_changed();
+    let err = driver
+        .on_frame(2_000, 0, &mut bad)
+        .expect_err("mixed-version bundle must be refused");
+    assert!(matches!(err, FrameError::MismatchedVersion { .. }));
+}
+
+#[test]
+fn frame_driver_2ms_budget_lets_input_proceed_and_applies_bundle_next_frame() {
+    use std::time::Duration;
+
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart};
+
+    let (mut driver, _) = build_task_and_count_driver(800, 400);
+    let mut source = CoalescingFrameSource::new();
+
+    let rows = make_task_rows(0..10);
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&rows)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(10)),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let _ = driver.on_frame(1, 0, &mut source).expect("initial");
+
+    // Simulate a slow store (> 2 ms budget).
+    source.set_simulated_delay(Duration::from_millis(5));
+    let new_row = TaskRow {
+        id: 10,
+        done: false,
+        title: "Delayed task",
+        due: 100,
+        note: "",
+    };
+    source.push_commit(
+        Version(2),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: delta_many(2, &[(None, Some(new_row))]),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: count_delta(2, 10, 11),
+            },
+        ],
+    );
+    driver.notify_changed();
+
+    // User input (clicking row 0's checkbox) still runs immediately on frame 2 without waiting!
+    let cb_id = driver
+        .list::<Task>(TASKS_QUERY)
+        .unwrap()
+        .row_focusables(&0)
+        .unwrap()[0];
+    let cb_rect = driver.host().widget_window_rect(cb_id).unwrap();
+    let cx = (cb_rect.x0 + cb_rect.x1) * 0.5;
+    let cy = (cb_rect.y0 + cb_rect.y1) * 0.5;
+    let mut outbox = CommandOutbox::new();
+    let info = primary_pointer();
+    driver.on_pointer_event(
+        1,
+        PointerEvent::Move(PointerUpdate {
+            pointer: info,
+            current: pointer_state(cx, cy, false),
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+        }),
+        &mut outbox,
+    );
+    driver.on_pointer_event(
+        1,
+        PointerEvent::Down(PointerButtonEvent {
+            button: Some(PointerButton::Primary),
+            pointer: info,
+            state: pointer_state(cx, cy, true),
+        }),
+        &mut outbox,
+    );
+    driver.on_pointer_event(
+        1,
+        PointerEvent::Up(PointerButtonEvent {
+            button: Some(PointerButton::Primary),
+            pointer: info,
+            state: pointer_state(cx, cy, false),
+        }),
+        &mut outbox,
+    );
+    assert_eq!(outbox.take_all(), vec![TaskCmd::Toggle(0, false)]);
+
+    // Frame 2 hits the 2 ms budget: skips data, still keeps Version(1).
+    let _ = driver
+        .on_frame(2, 16_000_000, &mut source)
+        .expect("frame 2");
+    assert_eq!(driver.stats().bundle_timeouts, 1);
+    assert_eq!(driver.displayed_version(), Some(Version(1)));
+    assert!(source.has_pending());
+
+    // Store catches up before frame 3: bundle delivers cleanly on frame 3!
+    source.set_simulated_delay(Duration::ZERO);
+    let f3 = driver
+        .on_frame(3, 32_000_000, &mut source)
+        .expect("frame 3")
+        .expect("delivered on frame 3");
+    assert_eq!(f3.version, Some(Version(2)));
+    assert_eq!(driver.table::<Task>(TASKS_QUERY).unwrap().len(), 11);
+}
+
+#[test]
+fn frame_driver_click_tagged_with_displayed_frame_hits_original_row_after_shift() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart, RowKeyId};
+
+    let (mut driver, _) = build_task_and_count_driver(800, 400);
+    let mut source = CoalescingFrameSource::new();
+
+    // Frame 1 shows rows 10, 11, 12, ...
+    let initial = make_task_rows(10..25);
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&initial)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(initial.len() as i64)),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let _ = driver.on_frame(1, 0, &mut source).expect("frame 1");
+
+    // Capture the exact checkbox center of row key 10 as displayed on Frame 1!
+    let cb10_id = driver
+        .list::<Task>(TASKS_QUERY)
+        .unwrap()
+        .row_focusables(&10)
+        .unwrap()[0];
+    let cb10_rect_f1 = driver.host().widget_window_rect(cb10_id).unwrap();
+    let click_x = (cb10_rect_f1.x0 + cb10_rect_f1.x1) * 0.5;
+    let click_y = (cb10_rect_f1.y0 + cb10_rect_f1.y1) * 0.5;
+
+    // Frame 2 inserts 3 new rows (keys 1, 2, 3) at the top while scrolled at y=0, then scrolls to 0
+    // so row 1 now occupies row 10's old Frame-1 pixel position while row 10 moved down by 3 rows!
+    let inserted = make_task_rows(1..4);
+    let ops: Vec<_> = inserted.into_iter().map(|r| (None, Some(r))).collect();
+    source.push_commit(
+        Version(2),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: delta_many(2, &ops),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: count_delta(2, 15, 18),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let _ = driver
+        .on_frame(2, 16_000_000, &mut source)
+        .expect("frame 2");
+    // Explicitly scroll to row 0 so row 1 is now physically at row 10's Frame-1 coordinates.
+    driver.scroll_list_to_row::<Task>(TASKS_QUERY, 0);
+    let _ = driver
+        .on_frame(3, 32_000_000, &mut source)
+        .expect("frame 3");
+
+    // Sanity check: on Frame 3, (click_x, click_y) is physically over row key 1, NOT row 10!
+    let hit_f3 = driver
+        .resolve_row_hit(3, masonry_core::kurbo::Point::new(click_x, click_y))
+        .expect("row at f3");
+    assert_eq!(hit_f3.1, RowKeyId::I64(1));
+
+    // Now deliver a click tagged with `displayed_frame = 1` at (click_x, click_y):
+    // it MUST remap and toggle row key 10, NOT row key 1!
+    let mut outbox = CommandOutbox::new();
+    let info = primary_pointer();
+    let resolved = driver.on_pointer_event(
+        1,
+        PointerEvent::Down(PointerButtonEvent {
+            button: Some(PointerButton::Primary),
+            pointer: info,
+            state: pointer_state(click_x, click_y, true),
+        }),
+        &mut outbox,
+    );
+    assert_eq!(resolved, Some((TASKS_QUERY, RowKeyId::I64(10))));
+    driver.on_pointer_event(
+        1,
+        PointerEvent::Up(PointerButtonEvent {
+            button: Some(PointerButton::Primary),
+            pointer: info,
+            state: pointer_state(click_x, click_y, false),
+        }),
+        &mut outbox,
+    );
+
+    assert_eq!(driver.stats().clicks_remapped, 1);
+    let expected_next = !driver
+        .table::<Task>(TASKS_QUERY)
+        .unwrap()
+        .get(&10)
+        .unwrap()
+        .done;
+    assert_eq!(
+        outbox.take_all(),
+        vec![TaskCmd::Toggle(10, expected_next)],
+        "click tagged with Frame 1 must target row 10 even after row 1 moved into its coordinates"
+    );
+}
+
+#[test]
+fn frame_driver_cancelling_changes_and_offscreen_edits_emit_no_frame() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart};
+
+    let (mut driver, _) = build_task_and_count_driver(800, 400);
+    let mut source = CoalescingFrameSource::new();
+
+    let rows = make_task_rows(0..500);
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&rows)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(500)),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let _ = driver.on_frame(1, 0, &mut source).expect("frame 1");
+
+    // 1. Two opposite commits that cancel out (toggle done false -> true -> false on row 0).
+    let r0 = rows[0];
+    let r0_flip = TaskRow {
+        done: !r0.done,
+        ..r0
+    };
+    source.push_commit(
+        Version(2),
+        vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: delta_many(2, &[(Some(r0), Some(r0_flip))]),
+        }],
+    );
+    source.push_commit(
+        Version(3),
+        vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: delta_many(3, &[(Some(r0_flip), Some(r0))]),
+        }],
+    );
+    driver.notify_changed();
+
+    let h0 = driver.host().stats();
+    let out = driver
+        .on_frame(2, 16_000_000, &mut source)
+        .expect("frame 2");
+    assert!(out.is_none(), "cancelling changes must emit no frame");
+    let hd = driver.host().stats().delta_since(h0);
+    assert_eq!(hd.layout_passes, 0);
+    assert_eq!(hd.redraw_calls, 0);
+    assert_eq!(hd.rasterized_pixels, 0);
+
+    // 2. Off-screen row edit (row 400) emits no frame.
+    let r400 = rows[400];
+    let r400_new = TaskRow {
+        done: !r400.done,
+        ..r400
+    };
+    source.push_commit(
+        Version(4),
+        vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: delta_many(4, &[(Some(r400), Some(r400_new))]),
+        }],
+    );
+    driver.notify_changed();
+    let h0 = driver.host().stats();
+    let out = driver
+        .on_frame(3, 32_000_000, &mut source)
+        .expect("frame 3");
+    assert!(out.is_none(), "off-screen row change must emit no frame");
+    let hd = driver.host().stats().delta_since(h0);
+    assert_eq!(hd.layout_passes, 0);
+    assert_eq!(hd.redraw_calls, 0);
+    assert_eq!(hd.rasterized_pixels, 0);
+}
+
+#[test]
+fn frame_driver_background_prepared_update_commits_atomically() {
+    use frt_app::Worker;
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart};
+
+    let (driver, count_label_id) = build_task_and_count_driver(800, 400);
+    let mut driver = driver.with_worker(Worker::new().expect("worker"));
+    let mut source = CoalescingFrameSource::new();
+
+    // Initial snapshot (10 rows).
+    let initial = make_task_rows(0..10);
+    source.push_commit(
+        Version(1),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: Bundle::snapshot(Version(1), make_batch(&initial)),
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: Bundle::snapshot(Version(1), count_batch(10)),
+            },
+        ],
+    );
+    driver.notify_changed();
+    let _ = driver.on_frame(1, 0, &mut source).expect("v1");
+
+    // Large delta (> 1,000 rows -> is_large() == true -> offloaded to Worker!).
+    let large_rows = make_task_rows(10..1_210);
+    let ops: Vec<_> = large_rows.into_iter().map(|r| (None, Some(r))).collect();
+    let large_bundle = delta_many(2, &ops);
+    assert!(large_bundle.is_large());
+    source.push_commit(
+        Version(2),
+        vec![
+            GroupBundlePart {
+                query_id: TASKS_QUERY,
+                bundle: large_bundle,
+            },
+            GroupBundlePart {
+                query_id: COUNT_QUERY,
+                bundle: count_delta(2, 10, 1_210),
+            },
+        ],
+    );
+    driver.notify_changed();
+
+    // Poll frames until the background Worker finishes; on EVERY intermediate frame both tables
+    // must still agree on Version(1), and once finished both advance atomically to Version(2)!
+    let mut committed_v2 = false;
+    for frame in 2..=200u64 {
+        let out = driver
+            .on_frame(frame, frame * 16_000_000, &mut source)
+            .expect("frame");
+        let list_len = driver.table::<Task>(TASKS_QUERY).unwrap().len();
+        let count_val = driver
+            .table::<TaskCount>(COUNT_QUERY)
+            .unwrap()
+            .at(0)
+            .unwrap() as usize;
+        let label_text = driver
+            .host()
+            .get_widget(count_label_id)
+            .unwrap()
+            .downcast::<masonry::widgets::Label>()
+            .unwrap()
+            .text()
+            .to_string();
+        assert_eq!(
+            list_len, count_val,
+            "list and counter must agree during background prep"
+        );
+        assert_eq!(label_text, list_len.to_string());
+        if out.as_ref().and_then(|o| o.version) == Some(Version(2)) {
+            assert_eq!(list_len, 1_210);
+            committed_v2 = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(
+        committed_v2,
+        "background preparation should commit Version(2)"
+    );
+    assert_eq!(driver.stats().background_preparations, 1);
+}

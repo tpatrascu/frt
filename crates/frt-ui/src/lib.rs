@@ -2,6 +2,7 @@
 
 pub mod binding;
 pub mod elements;
+pub mod frame;
 pub mod host;
 pub mod list;
 pub mod render;
@@ -15,10 +16,16 @@ pub use elements::{
     Badge, BuildCx, Button, Checkbox, Column, Element, External3D, External3DWidget, Label,
     RawWidget, Row, TextInput, When, WhenSlot, build_ui,
 };
+pub use frame::{
+    CLICK_FRAME_HISTORY, CoalescingFrameSource, DEFAULT_BUNDLE_BUDGET, FrameDriver,
+    FrameDriverStats, FrameError, FrameHitRow, FrameOutput, FrameSource, GroupBundle,
+    GroupBundlePart, RegisteredTable, TakeOutcome,
+};
 pub use frt_app::Version;
 pub use host::{HostConfig, HostSignal, HostStats, MasonryHost};
 pub use list::{
-    KeyedList, KeyedListConfig, KeyedListStats, KeyedListWidget, RowSlotBuilder, ScrollAnchor,
+    KeyedList, KeyedListConfig, KeyedListStats, KeyedListWidget, RowKeyHandler, RowSlotBuilder,
+    RowTextHandler, RowToggleHandler, ScrollAnchor,
 };
 pub use parley::GenericFamily;
 pub use render::{
