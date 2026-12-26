@@ -1,0 +1,15 @@
+[package]
+name = "frt-app-schema"
+description = "Reads the schema.sql of an app and checks its SQL while the app is compiled"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+fdb-query.workspace = true
+sqlparser.workspace = true
+
+# Only to compare the checks with those of the store.
+[dev-dependencies]
+frt-store.workspace = true
+frt-sync.workspace = true

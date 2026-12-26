@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/frt-app-schema",
     "crates/frt-sync",
     "crates/frt-store",
     "crates/frt-sim",
@@ -25,6 +26,8 @@ frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
 # Always the latest commit: run `cargo update fdb` before the checks.
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
+# The SQL and the views of fdb without storage, for apps.
+fdb-query = { git = "file:///home/gigid/dev/fdb", branch = "main" }
 # The version that fdb uses, so that both read SQL in the same way. `visitor` finds the columns
 # that an expression uses.
 sqlparser = { version = "0.64", features = ["visitor"] }
