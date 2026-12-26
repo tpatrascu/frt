@@ -105,17 +105,23 @@ The existing test for a simulated `Device` error in [write_tests.rs](../crates/f
 
 **Problem.** If `fdatasync` fails, fdb calls it again for the next commit. Linux can report such a failure only once: it then treats the data as written, although it never reached the disk. The second call succeeds, and fdb takes everything before it as saved.
 
-**What a test showed,** with fdb `66196af` and simulated failures: one sync failed, and that commit correctly returned `Io`. The next eight commits succeeded. After a simulated power failure, in which the data of the failed sync was missing in the log, **all eight were gone, without any error on opening.** Without the power failure, nothing was lost.
+**What tests showed,** with fdb `66196af` and simulated failures ([bug report](../../fdb/review/66196af/BUG_REPORT.md)). After one failed sync and a later power failure:
+
+| The sync that failed | Lost |
+| --- | --- |
+| Of the log, during a commit | Up to all later commits, without any error on opening. A very small failed commit did no harm |
+| Of the data file, during a checkpoint that was then repeated | All changes since the checkpoint before, without any error, or the table could no longer be read |
+
+Without the power failure, nothing was lost.
 
 | Question | Answer |
 | --- | --- |
-| Does the store notice? | No. It gets an ordinary `Io` and goes on, as decided in [2](#2-open-the-database-again-after-a-failed-write) |
-| Does opening again help? | Not alone. The log keeps the damaged part until a checkpoint replaces it |
-| Is the data file affected too? | Probably. After a failed sync, the next checkpoint does not write the same pages again, but shortens the log. This is from reading the code and was not tried |
+| Does the store notice? | No. It gets an ordinary `Io` and goes on, as decided in [2](#2-open-the-database-again-after-a-failed-write). Housekeeping also repeats a failed checkpoint |
+| Does opening again help? | No. The files keep the damaged part |
 
-**Change in fdb, not yet specified there.** After a failed sync of the log or the data file, fdb accepts no more writes and returns `RecoveryRequired`. The next opening writes a new log before it accepts commits.
+**Change in fdb,** proposed in the bug report: after a failed sync of the log or the data file, fdb accepts no more writes. The commit returns `CommitOutcomeUnknown`, and later writes ask for opening again. Opening writes a new log and all pages that the log changes.
 
-**Change in the store: none expected,** because it already stops after `RecoveryRequired`. Stopping after every `Io` instead is not advised: a full disk would then also close the store, and opening again would not repair the log.
+**Change in the store: none expected,** because it already stops after `CommitOutcomeUnknown` and `RecoveryRequired`. If fdb adds a new error for this, the matches in [frt-sync](../crates/frt-sync/src/errors.rs) and [frt-store](../crates/frt-store/src/answer.rs) need it too. Stopping after every `Io` instead is not advised: a full disk would then also close the store, and opening again would not repair the files.
 
 **Done when** fdb has a test for this, and a store test lets a sync fail: the store stops, and after opening again and a simulated power failure every batch that was reported as saved is there exactly once.
 
