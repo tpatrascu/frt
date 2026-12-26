@@ -3,20 +3,24 @@
 //! Zero D-Bus dependencies in B1 (Decision D4): spawns transient scopes with `MemoryMax`,
 //! `TasksMax`, `CPUWeight`, and `CollectMode=inactive-or-failed`, preserves inherited
 //! `SOCK_SEQPACKET` file descriptors cleanly into `bwrap`, and stops units thoroughly on drop.
+//! A running scope is controlled through its cgroup ([`Scope`]). `systemctl` is only needed for one
+//! that has none yet, or whose process is unknown.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::Limits;
+use crate::scope::Scope;
 
 /// Slice holding every transient FRT app and service scope.
 pub const FRT_SLICE: &str = "frt.slice";
@@ -144,6 +148,46 @@ pub struct ScopedChild {
     child: Child,
     unit_name: String,
     reaped: bool,
+    pidfd: OwnedFd,
+    scope: Option<Arc<Scope>>,
+}
+
+/// How long to wait for the end of a killed process. Only a slow disk should need more than some
+/// milliseconds.
+pub const KILL_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+/// Wait until the process of this `pidfd` has ended.
+pub fn has_exited(pidfd: &OwnedFd, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut fd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Rounded up, so that the last round does not spin.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = left.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
+        match unsafe { libc::poll(&mut fd, 1, ms) } {
+            0 if left.is_zero() => return Ok(false),
+            0 => {}
+            n if n > 0 => return Ok(true),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
+    }
 }
 
 impl ScopedChild {
@@ -172,6 +216,39 @@ impl ScopedChild {
         scope_cgroup_dir(&self.unit_name, Some(self.child.id()))
     }
 
+    /// Becomes readable when the direct child process ends.
+    #[must_use]
+    pub fn pidfd(&self) -> &OwnedFd {
+        &self.pidfd
+    }
+
+    /// Wait until the direct child process has ended, without collecting its status.
+    pub fn has_exited(&self, timeout: Duration) -> io::Result<bool> {
+        has_exited(&self.pidfd, timeout)
+    }
+
+    /// The scope's cgroup. `None` until `systemd-run` has moved the process there.
+    pub fn scope(&mut self) -> Option<&Arc<Scope>> {
+        if self.scope.is_none() && !self.reaped {
+            self.scope = cgroup_of(&self.unit_name, self.child.id())
+                .and_then(|path| Scope::open(path).ok())
+                .map(Arc::new);
+        }
+        self.scope.as_ref()
+    }
+
+    /// `SIGKILL` for every process of the scope, without waiting.
+    pub fn kill(&mut self) -> io::Result<()> {
+        if let Some(scope) = self.scope() {
+            scope.kill()?;
+        }
+        if !self.reaped {
+            // Also if there is no scope yet.
+            self.child.kill()?;
+        }
+        Ok(())
+    }
+
     /// Non-blocking wait check on the direct child process.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         let res = self.child.try_wait()?;
@@ -185,22 +262,43 @@ impl ScopedChild {
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         let status = self.child.wait()?;
         self.reaped = true;
-        // Wait briefly for systemd to garbage-collect the transient scope (especially after
-        // SIGKILL / OOM / SIGSYS).
-        let _ = ensure_scope_gone(&self.unit_name, Duration::from_secs(2));
+        let _ = self.end_scope(Duration::from_secs(2));
         Ok(status)
     }
 
-    /// Terminate every process inside the scope via `systemctl --user stop`, reap the child, and
-    /// confirm the cgroup is gone.
+    /// Kill what is left in the scope after its first process has ended, and wait until it is gone.
+    fn end_scope(&mut self, timeout: Duration) -> io::Result<()> {
+        match &self.scope {
+            Some(scope) => {
+                scope.kill()?;
+                scope.wait_gone(timeout)
+            }
+            None => ensure_scope_gone(&self.unit_name, timeout),
+        }
+    }
+
+    /// Kill every process inside the scope, reap the child, and confirm the cgroup is gone.
     pub fn stop(&mut self) -> io::Result<()> {
-        let stop_res = stop_scope(&self.unit_name);
-        if !self.reaped {
+        if self.scope().is_none() && !self.reaped {
+            // Too early for a cgroup. Only systemd knows whether there will be one.
+            let stopped = stop_scope(&self.unit_name);
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.child.wait()?;
+            self.reaped = true;
+            return stopped;
+        }
+        self.kill()?;
+        if !self.reaped {
+            if !self.has_exited(KILL_TIMEOUT)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{} did not end after SIGKILL", self.unit_name),
+                ));
+            }
+            self.child.wait()?;
             self.reaped = true;
         }
-        stop_res
+        self.end_scope(KILL_TIMEOUT)
     }
 }
 
@@ -208,6 +306,9 @@ impl Drop for ScopedChild {
     fn drop(&mut self) {
         if !self.reaped {
             let _ = self.stop();
+        } else if let Some(scope) = &self.scope {
+            // Nothing survives this, and systemd removes the empty scope by itself.
+            let _ = scope.kill();
         } else {
             let _ = ensure_scope_gone(&self.unit_name, Duration::from_millis(500));
         }
@@ -326,27 +427,39 @@ pub fn spawn_in_scope(
         cmd.pre_exec(move || remap_keep_fds_in_pre_exec(&fds_copy));
     }
 
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
+    // Nobody has waited for the child yet, so its number cannot belong to another process.
+    let pidfd = match pidfd_open(child.id()) {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stop_scope(unit_name);
+            return Err(e);
+        }
+    };
     Ok(ScopedChild {
         child,
         unit_name: unit_name.to_owned(),
         reaped: false,
+        pidfd,
+        scope: None,
     })
+}
+
+/// The cgroup of `pid`, if it is already the one of this scope.
+fn cgroup_of(unit_name: &str, pid: u32) -> Option<PathBuf> {
+    let content = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let rel = content.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let path = PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    (path.file_name()?.to_str()? == format!("{unit_name}.scope")).then_some(path)
 }
 
 /// Resolve the `/sys/fs/cgroup/...` path for a scope unit.
 pub fn scope_cgroup_dir(unit_name: &str, pid: Option<u32>) -> io::Result<PathBuf> {
     let scope = format!("{unit_name}.scope");
-    if let Some(p) = pid
-        && let Ok(content) = fs::read_to_string(format!("/proc/{p}/cgroup"))
-    {
-        for line in content.lines() {
-            if let Some(rel) = line.strip_prefix("0::")
-                && rel.ends_with(&scope)
-            {
-                return Ok(PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/')));
-            }
-        }
+    if let Some(path) = pid.and_then(|p| cgroup_of(unit_name, p)) {
+        return Ok(path);
     }
 
     let out = Command::new("systemctl")

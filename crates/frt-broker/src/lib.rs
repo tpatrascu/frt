@@ -37,6 +37,7 @@ use frt_sandbox::listener::{
 use frt_sandbox::systemd::StdioMode;
 
 use crate::grants::{GrantTable, synthetic_fixed_db_id};
+pub use crate::process::{Exit, ExitReason, Times};
 use crate::process::{ProcessTable, spawn_app, spawn_store, wait_app_until};
 use crate::serve::{AppRefusedStats, BrokerLoop, InitialBrokerState, ListenerOwner};
 
@@ -276,14 +277,16 @@ impl Broker {
         self.event_loop.store_stats(name)
     }
 
+    /// `None` if the app is not running.
     #[must_use]
     pub fn app_pid(&self, app_id: u64) -> Option<u32> {
-        self.processes.lock().unwrap().app_pid(app_id)
+        self.processes.lock().unwrap().app(app_id)?.pid()
     }
 
+    /// `None` if the store is not running.
     #[must_use]
     pub fn store_pid(&self, name: &str) -> Option<u32> {
-        self.processes.lock().unwrap().store_pid(name)
+        self.processes.lock().unwrap().store(name)?.pid()
     }
 
     #[must_use]
@@ -293,24 +296,20 @@ impl Broker {
 
     /// Wait up to `timeout` for app `app_id` to exit.
     pub fn wait_app(&self, app_id: u64, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        Ok(self.wait_exit(app_id, timeout)?.map(|exit| exit.status))
+    }
+
+    /// The same with the reason. All that the app has sent before is handled by then.
+    pub fn wait_exit(&self, app_id: u64, timeout: Duration) -> io::Result<Option<Exit>> {
         wait_app_until(&self.processes, app_id, timeout)
     }
 
-    /// Read captured stdout and stderr of app `app_id` (only when `StdioMode::Piped` was used).
+    /// Read captured stdout and stderr of app `app_id` up to its end (only when
+    /// `StdioMode::Piped` was used).
     pub fn take_app_output(&self, app_id: u64) -> (String, String) {
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        if let Ok(mut tbl) = self.processes.lock()
-            && let Some(p) = tbl.app_mut(app_id)
-        {
-            if let Some(mut o) = p.scoped.child_mut().stdout.take() {
-                let _ = io::Read::read_to_string(&mut o, &mut stdout);
-            }
-            if let Some(mut e) = p.scoped.child_mut().stderr.take() {
-                let _ = io::Read::read_to_string(&mut e, &mut stderr);
-            }
-        }
-        (stdout, stderr)
+        // Not locked while reading, because the app may still be running.
+        let process = self.processes.lock().unwrap().app(app_id);
+        process.map(|p| p.take_output()).unwrap_or_default()
     }
 
     /// Shut down the broker event loop and stop every managed store and app scope.

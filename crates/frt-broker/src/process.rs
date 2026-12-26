@@ -1,95 +1,323 @@
-//! Process launching, tracking, and deterministic scope cleanup for `frt-broker`.
+//! Launching processes, watching them and ending them.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::ExitStatus;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::process::{ChildStderr, ChildStdout, ExitStatus};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use frt_ipc::{ChannelPair, Socket};
+use frt_ipc::{ChannelPair, DEFAULT_CALL_TIMEOUT, Socket};
 use frt_sandbox::bwrap::{BwrapSpec, MountLayout};
 use frt_sandbox::checks::spawn_sandboxed;
 use frt_sandbox::listener::SeccompListener;
-use frt_sandbox::systemd::{ScopedChild, StdioMode, stop_scope, unique_unit_name};
-use frt_sandbox::{Limits, Profile};
+use frt_sandbox::systemd::{KILL_TIMEOUT, ScopedChild, StdioMode, has_exited, unique_unit_name};
+use frt_sandbox::{Limits, Profile, Scope};
 
-/// One launched sandboxed store or app managed by the broker.
+/// How long the broker waits for others. Tests use shorter times.
+#[derive(Debug, Clone, Copy)]
+pub struct Times {
+    /// For the answer to a call of an app.
+    pub call: Duration,
+    /// For an app to end after its channel to the broker has closed.
+    pub app_end: Duration,
+    /// The same for a store, which may still be saving.
+    pub store_end: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Self {
+        Self {
+            call: DEFAULT_CALL_TIMEOUT,
+            app_end: Duration::from_secs(1),
+            store_end: Duration::from_secs(10),
+        }
+    }
+}
+
+/// One launched sandboxed store or app that nobody watches yet.
 pub struct ManagedProcess {
     pub unit_name: String,
     pub scoped: ScopedChild,
     pub pid: u32,
 }
 
-impl ManagedProcess {
-    /// Immediately send `SIGKILL` to the direct child process (non-blocking, < 1 µs) so flooder
-    /// termination never stalls the broker's single `epoll` thread.
-    pub fn kill_fast(&self) {
-        let _ = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
+/// Why a process has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// By itself and without an error, or because its channel to the broker was closed.
+    Closed,
+    Crashed,
+    /// The kernel ended it because it was over its memory limit.
+    OutOfMemory,
+    /// The broker ended it because of too many refused system calls.
+    Flooded,
+    /// The broker ended it because the app was removed.
+    Revoked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exit {
+    pub status: ExitStatus,
+    pub reason: ExitReason,
+}
+
+#[derive(Default)]
+struct Progress {
+    killed: Option<ExitReason>,
+    exit: Option<Exit>,
+    /// The loop reports the exit after it has read the last messages.
+    watched: bool,
+    reported: bool,
+}
+
+/// A process that the loop, the worker and waiting callers share.
+pub struct Process {
+    unit_name: String,
+    pid: u32,
+    scope_path: Option<PathBuf>,
+    /// `None` after the exit, so that an ended process holds no handles.
+    child: Mutex<Option<ScopedChild>>,
+    output: Mutex<(Option<ChildStdout>, Option<ChildStderr>)>,
+    progress: Mutex<Progress>,
+    reported: Condvar,
+}
+
+/// `oom_kill` of the slice at the last exit. The slice is the same for all brokers.
+static SLICE_OOM_KILLS: Mutex<Option<u64>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The scope knows best, but systemd may already have removed it. Then a higher number of the slice
+/// counts, which can also come from another process that ended at the same moment.
+fn was_out_of_memory(scope: &Scope) -> bool {
+    let mut last = lock(&SLICE_OOM_KILLS);
+    let own = scope.oom_kills().ok().flatten();
+    let slice = scope.slice_oom_kills();
+    let rose = matches!((slice, *last), (Some(now), Some(last)) if now > last);
+    *last = slice.or(*last);
+    own.map_or(rose, |n| n > 0)
+}
+
+impl Process {
+    #[must_use]
+    pub fn new(process: ManagedProcess) -> Arc<Self> {
+        let ManagedProcess {
+            unit_name,
+            mut scoped,
+            pid,
+        } = process;
+        let output = (
+            scoped.child_mut().stdout.take(),
+            scoped.child_mut().stderr.take(),
+        );
+        let scope = scoped.scope();
+        if let Some(scope) = scope {
+            let mut last = lock(&SLICE_OOM_KILLS);
+            *last = last.or_else(|| scope.slice_oom_kills());
+        }
+        Arc::new(Self {
+            unit_name,
+            pid,
+            scope_path: scope.map(|s| s.path().to_owned()),
+            child: Mutex::new(Some(scoped)),
+            output: Mutex::new(output),
+            progress: Mutex::default(),
+            reported: Condvar::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn unit_name(&self) -> &str {
+        &self.unit_name
+    }
+
+    /// `None` after the exit, because another process can get the same number.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.exit().is_none().then_some(self.pid)
+    }
+
+    #[must_use]
+    pub fn exit(&self) -> Option<Exit> {
+        lock(&self.progress).exit
+    }
+
+    fn pidfd(&self) -> io::Result<Option<OwnedFd>> {
+        lock(&self.child)
+            .as_ref()
+            .map(|c| c.pidfd().try_clone())
+            .transpose()
+    }
+
+    /// The loop calls this before anybody can wait. Afterwards it must call [`Process::report`].
+    /// `None` if the process has already been collected.
+    pub(crate) fn watch(&self) -> io::Result<Option<OwnedFd>> {
+        let fd = self.pidfd()?;
+        lock(&self.progress).watched = true;
+        Ok(fd)
+    }
+
+    /// Kill every process of the scope without waiting. The first reason counts.
+    pub fn kill(&self, reason: ExitReason) -> io::Result<()> {
+        let mut child = lock(&self.child);
+        let Some(child) = child.as_mut() else {
+            return Ok(());
+        };
+        lock(&self.progress).killed.get_or_insert(reason);
+        child.kill()
+    }
+
+    /// Note the status and the reason if the process has ended, and kill what is left of it.
+    fn collect(&self) -> io::Result<Option<Exit>> {
+        let mut slot = lock(&self.child);
+        if let Some(child) = slot.as_mut() {
+            let Some(status) = child.try_wait()? else {
+                return Ok(None);
+            };
+            let no_memory = child.scope().is_some_and(|s| was_out_of_memory(s));
+            let mut progress = lock(&self.progress);
+            let reason = match progress.killed {
+                Some(reason) => reason,
+                None if status.success() => ExitReason::Closed,
+                None if no_memory => ExitReason::OutOfMemory,
+                None => ExitReason::Crashed,
+            };
+            progress.exit = Some(Exit { status, reason });
+            *slot = None;
+        }
+        Ok(self.exit())
+    }
+
+    /// The loop has seen the end and read the last messages.
+    pub(crate) fn report(&self) {
+        if let Err(e) = self.collect() {
+            eprintln!("frt-broker: collecting {}: {e}", self.unit_name);
+        }
+        lock(&self.progress).reported = true;
+        self.reported.notify_all();
+    }
+
+    /// The loop has ended. From here on, waiting looks at the process itself.
+    pub(crate) fn unwatch(&self) {
+        lock(&self.progress).watched = false;
+        self.reported.notify_all();
+    }
+
+    /// Wait until the process has ended and the loop has handled it.
+    pub fn wait(&self, timeout: Duration) -> io::Result<Option<Exit>> {
+        let deadline = Instant::now() + timeout;
+        let mut progress = lock(&self.progress);
+        while progress.watched && !progress.reported {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            let woken = self.reported.wait_timeout(progress, left);
+            progress = woken.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(progress);
+        if let Some(fd) = self.pidfd()?
+            && !has_exited(&fd, deadline.saturating_duration_since(Instant::now()))?
+        {
+            return Ok(None);
+        }
+        self.collect()
+    }
+
+    /// Kill the process and wait until its scope is gone, also if it has already ended.
+    pub fn stop(&self, reason: ExitReason) -> io::Result<()> {
+        let unfinished = || {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{} did not end after SIGKILL", self.unit_name),
+            )
+        };
+        self.kill(reason)?;
+        if let Some(fd) = self.pidfd()?
+            && !has_exited(&fd, KILL_TIMEOUT)?
+        {
+            return Err(unfinished());
+        }
+        self.collect()?;
+        let deadline = Instant::now() + KILL_TIMEOUT;
+        while self.scope_path.as_ref().is_some_and(|p| p.exists()) {
+            if Instant::now() >= deadline {
+                return Err(unfinished());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// What the process has written to its pipes, up to its end. Empty the second time.
+    pub fn take_output(&self) -> (String, String) {
+        let (out, err) = std::mem::take(&mut *lock(&self.output));
+        let mut text = (String::new(), String::new());
+        if let Some(mut out) = out {
+            let _ = io::Read::read_to_string(&mut out, &mut text.0);
+        }
+        if let Some(mut err) = err {
+            let _ = io::Read::read_to_string(&mut err, &mut text.1);
+        }
+        text
     }
 }
 
-/// Thread-safe registry of all live store and app processes owned by a `Broker`.
+/// All store and app processes of a `Broker`. Apps stay after their end, for their exit and output.
 #[derive(Default)]
 pub struct ProcessTable {
-    stores: HashMap<String, ManagedProcess>,
-    apps: HashMap<u64, ManagedProcess>,
+    stores: HashMap<String, Arc<Process>>,
+    apps: HashMap<u64, Arc<Process>>,
 }
 
 impl ProcessTable {
-    pub fn insert_store(&mut self, name: String, proc: ManagedProcess) {
-        self.stores.insert(name, proc);
+    pub fn insert_store(&mut self, name: String, process: ManagedProcess) -> Arc<Process> {
+        let process = Process::new(process);
+        self.stores.insert(name, Arc::clone(&process));
+        process
     }
 
-    pub fn insert_app(&mut self, app_id: u64, proc: ManagedProcess) {
-        self.apps.insert(app_id, proc);
+    pub fn insert_app(&mut self, app_id: u64, process: ManagedProcess) -> Arc<Process> {
+        let process = Process::new(process);
+        self.apps.insert(app_id, Arc::clone(&process));
+        process
     }
 
-    pub(crate) fn take_store(&mut self, name: &str) -> Option<ManagedProcess> {
+    #[must_use]
+    pub fn store(&self, name: &str) -> Option<Arc<Process>> {
+        self.stores.get(name).cloned()
+    }
+
+    #[must_use]
+    pub fn app(&self, app_id: u64) -> Option<Arc<Process>> {
+        self.apps.get(&app_id).cloned()
+    }
+
+    pub(crate) fn take_store(&mut self, name: &str) -> Option<Arc<Process>> {
         self.stores.remove(name)
     }
 
-    pub(crate) fn take_app(&mut self, launch: u64) -> Option<ManagedProcess> {
+    pub(crate) fn take_app(&mut self, launch: u64) -> Option<Arc<Process>> {
         self.apps.remove(&launch)
     }
 
-    pub fn app_pid(&self, app_id: u64) -> Option<u32> {
-        self.apps.get(&app_id).map(|p| p.pid)
-    }
-
-    pub fn store_pid(&self, name: &str) -> Option<u32> {
-        self.stores.get(name).map(|p| p.pid)
-    }
-
-    pub fn try_wait_app(&mut self, app_id: u64) -> io::Result<Option<ExitStatus>> {
-        match self.apps.get_mut(&app_id) {
-            Some(p) => p.scoped.try_wait(),
-            None => Ok(None),
-        }
-    }
-
-    pub fn app_mut(&mut self, app_id: u64) -> Option<&mut ManagedProcess> {
-        self.apps.get_mut(&app_id)
-    }
-
-    /// Kill an offending app immediately without blocking and return its systemd unit name for
-    /// out-of-band scope cleanup.
-    pub fn kill_app_fast(&mut self, app_id: u64) -> Option<String> {
-        let proc = self.apps.get(&app_id)?;
-        proc.kill_fast();
-        Some(proc.unit_name.clone())
-    }
-
-    /// Stop every running app and store scope deterministically (apps first, then stores).
+    /// Kill everything at once, then wait until every scope is gone.
     pub fn stop_all(&mut self) {
-        for (_id, mut proc) in self.apps.drain() {
-            let _ = proc.scoped.stop();
+        let all: Vec<_> = (self.apps.drain().map(|(_, p)| p))
+            .chain(self.stores.drain().map(|(_, p)| p))
+            .collect();
+        for process in &all {
+            let _ = process.kill(ExitReason::Closed);
         }
-        for (_name, mut proc) in self.stores.drain() {
-            let _ = proc.scoped.stop();
+        for process in &all {
+            if let Err(e) = process.stop(ExitReason::Closed) {
+                eprintln!("frt-broker: {e}");
+            }
         }
     }
 }
@@ -266,40 +494,13 @@ pub fn spawn_app(
     ))
 }
 
-/// Stop an offending flooder scope asynchronously on a short-lived thread so the broker's single
-/// `epoll` loop never blocks on `systemctl --user stop`.
-pub fn stop_flooder_async(processes: Arc<Mutex<ProcessTable>>, app_id: u64) {
-    let _ = thread::Builder::new()
-        .name(format!("frt-stop-{app_id}"))
-        .spawn(move || {
-            let unit = processes.lock().unwrap().kill_app_fast(app_id);
-            let Some(unit_name) = unit else { return };
-            let _ = stop_scope(&unit_name);
-            if let Ok(mut tbl) = processes.lock()
-                && let Some(p) = tbl.app_mut(app_id)
-            {
-                let _ = p.scoped.try_wait();
-            }
-        });
-}
-
-/// Wait up to `timeout` for an app to exit, polling `try_wait` briefly.
+/// Wait up to `timeout` for an app to end. `None` also for an unknown app.
 pub fn wait_app_until(
-    processes: &Arc<Mutex<ProcessTable>>,
+    processes: &Mutex<ProcessTable>,
     app_id: u64,
     timeout: Duration,
-) -> io::Result<Option<ExitStatus>> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        {
-            let mut tbl = processes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(st) = tbl.try_wait_app(app_id)? {
-                return Ok(Some(st));
-            }
-        }
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+) -> io::Result<Option<Exit>> {
+    // Not locked while waiting.
+    let process = lock(processes).app(app_id);
+    process.map_or(Ok(None), |p| p.wait(timeout))
 }

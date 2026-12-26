@@ -9,7 +9,7 @@ mod common;
 
 use common::*;
 use frt_broker::{
-    Broker, Update,
+    Broker, Times, Update,
     grants::GrantId,
     proto::{AppGrant, GrantObject, GrantRecord, GrantUntil, InstalledApp},
     state::StateStore,
@@ -143,7 +143,13 @@ fn child() {
             }
         }
     };
-    let b = Broker::open_with_steps(&home.0, Home::paths(), Some(Arc::new(hook))).unwrap();
+    let b = Broker::open_with(
+        &home.0,
+        Home::paths(),
+        Times::default(),
+        Some(Arc::new(hook)),
+    )
+    .unwrap();
     if let Some(scenario) = scenario {
         (scenario.start)(&home, &b);
         counting.store(true, Ordering::Relaxed);
@@ -317,7 +323,13 @@ fn open_counting(home: &Home, counting: &Arc<AtomicBool>) -> (Broker, Arc<Atomic
     let hook = move |_: &'static str| {
         counted.fetch_add(counting.load(Ordering::Relaxed).into(), Ordering::Relaxed);
     };
-    let b = Broker::open_with_steps(&home.0, Home::paths(), Some(Arc::new(hook))).unwrap();
+    let b = Broker::open_with(
+        &home.0,
+        Home::paths(),
+        Times::default(),
+        Some(Arc::new(hook)),
+    )
+    .unwrap();
     (b, count)
 }
 

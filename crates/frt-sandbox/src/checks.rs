@@ -262,6 +262,8 @@ pub fn spawn_sandboxed(
         }
     };
     drop(parent_boot);
+    // The process now runs in its scope. Remember it while the process certainly still exists.
+    let _ = scoped.scope();
 
     Ok(SandboxedProcess { scoped, listener })
 }

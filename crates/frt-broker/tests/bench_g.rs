@@ -317,7 +317,7 @@ fn phase_g_startup_and_overhead_benchmarks() {
             .unwrap()
             .unwrap();
         let dt = t0.elapsed().as_micros() as u64;
-        assert!(st.success());
+        assert!(st.status.success());
         bloop.shutdown();
         procs.lock().unwrap().stop_all();
         store_query_us.push(dt);

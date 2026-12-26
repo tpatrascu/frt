@@ -12,7 +12,7 @@ mod common;
 
 use common::*;
 use frt_broker::{
-    Broker, Choices,
+    Broker, Choices, Times,
     grants::now_unix_secs,
     proto::GrantUntil,
     state::{StateStore, StepHook},
@@ -53,7 +53,7 @@ impl Steps {
         let steps = self.0.clone();
         let hook: StepHook =
             Arc::new(move |name| steps.lock().unwrap().push((name, Instant::now())));
-        Broker::open_with_steps(&home.0, Home::paths(), Some(hook)).unwrap()
+        Broker::open_with(&home.0, Home::paths(), Times::default(), Some(hook)).unwrap()
     }
     fn take(&self) -> Vec<(&'static str, Instant)> {
         std::mem::take(&mut self.0.lock().unwrap())

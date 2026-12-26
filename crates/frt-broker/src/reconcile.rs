@@ -6,14 +6,16 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use frt_ipc::{FileFd, Handle};
+use frt_ipc::{FileFd, Handle, Socket};
 use frt_package::{self as pkg, DatabaseDecl, Manifest, format_hex_32};
-use frt_sandbox::{Limits, systemd::StdioMode};
+use frt_sandbox::{Limits, SeccompListener, systemd::StdioMode};
 
 use crate::grants::DatabaseId;
 use crate::install::Manager;
-use crate::process::{spawn_checker, spawn_package_store};
+use crate::process::{ExitReason, Process, spawn_checker, spawn_package_store};
 use crate::proto::{
     store_control::{Call, Reply},
     *,
@@ -195,13 +197,29 @@ impl Manager {
             db_names: names(m),
             grant,
         };
-        let (mut child, socket, listener) = spawn_checker(&self.paths, StdioMode::Null)?;
+        let (child, socket, listener) = spawn_checker(&self.paths, StdioMode::Null)?;
+        let process = Process::new(child);
+        let checked = self.run_checker(call, &process, socket, listener);
+        // Also if it has ended by itself, so that no scope is left.
+        process.stop(ExitReason::Closed)?;
+        checked
+    }
+
+    fn run_checker(
+        &mut self,
+        call: Call,
+        process: &Arc<Process>,
+        socket: Socket,
+        listener: SeccompListener,
+    ) -> io::Result<()> {
         let index = self.next_id();
-        self.control.attach_store(index, None, socket, listener)?;
+        self.control
+            .attach_store(index, None, Arc::clone(process), socket, listener)?;
         self.step("checker started");
         let reply = self.control.rpc(index, call)?;
-        if !child.scoped.wait()?.success() {
-            return Err(io::Error::other("checker failed"));
+        let exit = process.wait(Duration::from_secs(5))?;
+        if !exit.is_some_and(|e| e.status.success()) {
+            return Err(io::Error::other(format!("checker failed: {exit:?}")));
         }
         status(reply)
     }
@@ -221,11 +239,17 @@ impl Manager {
             StdioMode::Null,
         )?;
         let index = self.next_id();
-        self.control
-            .attach_store(index, Some(db.id), socket, listener)?;
-        self.step("store started");
-        status(self.control.rpc(index, call)?)?;
-        self.processes.lock().unwrap().insert_store(name, child);
+        let process = self.processes.lock().unwrap().insert_store(name, child);
+        let opened = (self.control)
+            .attach_store(index, Some(db.id), process, socket, listener)
+            .and_then(|()| {
+                self.step("store started");
+                status(self.control.rpc(index, call)?)
+            });
+        if let Err(e) = opened {
+            let _ = self.stop_store(db.id);
+            return Err(e);
+        }
         self.stores.insert(db.id, index);
         self.step("store opened");
         Ok(())
@@ -233,15 +257,12 @@ impl Manager {
 
     pub fn stop_store(&mut self, id: DatabaseId) -> io::Result<()> {
         self.stores.remove(&id);
-        let child = self
+        let process = self
             .processes
             .lock()
             .unwrap()
             .take_store(&format_hex_32(&id));
-        if let Some(mut child) = child {
-            child.scoped.stop()?
-        }
-        Ok(())
+        process.map_or(Ok(()), |p| p.stop(ExitReason::Closed))
     }
 
     fn rpc(&self, id: DatabaseId, call: Call) -> io::Result<Reply> {

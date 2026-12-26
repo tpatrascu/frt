@@ -13,6 +13,7 @@ pub mod checks;
 pub mod landlock;
 pub mod listener;
 pub mod profiles;
+pub mod scope;
 pub mod systemd;
 
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub use profiles::{
     MAX_TESTED_SYSCALL_NR, Profile, SyscallEntry, SyscallGroup, SyscallRule, disallowed_syscalls,
     profile_entries, render_profile_markdown, syscall_name,
 };
+pub use scope::Scope;
 pub use systemd::{
     FRT_SLICE, ScopedChild, StdioMode, SystemdError, check_systemd, list_active_frt_scopes,
     scope_cgroup_dir, spawn_in_scope, stop_scope, unique_unit_name,

@@ -2,7 +2,7 @@
 //! service.
 //!
 //! Enforces every kernel restriction that `bubblewrap` does not set itself:
-//! 1. `close_range` to drop any stray inherited file descriptors
+//! 1. `close_range` to drop any stray inherited file descriptors, and no core dumps
 //! 2. `PR_SET_NO_NEW_PRIVS` + Landlock ABI 8 ruleset (`FS` + `NET` + `SCOPE`)
 //! 3. `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` (unless `--profile app-jit`)
 //! 4. Seccomp Filter 1 (`SECCOMP_FILTER_FLAG_NEW_LISTENER` when `--boot-fd` is set)
@@ -186,11 +186,32 @@ fn close_stray_fds(max_keep_fd: u32, boot_fd: Option<i32>) -> Result<(), String>
     Ok(())
 }
 
+/// Keep the memory of a crashed process inside the sandbox. If the system pipes core dumps to a
+/// program, a limit of 0 does not stop it, but 1 does (`core(5)`). It would also hold up the end of
+/// the process by about 0.1 s.
+fn disable_core_dumps() -> Result<(), String> {
+    let one = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &one) } == 0 {
+        return Ok(());
+    }
+    match std::io::Error::last_os_error() {
+        // The administrator has set a hard limit of 0, which cannot be raised.
+        e if e.raw_os_error() == Some(libc::EPERM) => Ok(()),
+        e => Err(format!("setrlimit(RLIMIT_CORE) failed: {e}")),
+    }
+}
+
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
         Err(msg) => die(&msg),
     };
+    if let Err(msg) = disable_core_dumps() {
+        die(&msg);
+    }
 
     // Pre-build all CStrings, argv pointers, and BPF programs BEFORE installing any filters so
     // the critical section between Filter 1 and `execve` performs zero heap allocations.

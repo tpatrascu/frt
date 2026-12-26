@@ -24,7 +24,7 @@ use frt_sandbox::{
 use crate::{
     Broker, BrokerPaths,
     grants::*,
-    process::{ProcessTable, spawn_app},
+    process::{ExitReason, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
     reconcile::{directory, schema_hash, store_grant},
     serve::{BrokerLoop, InitialBrokerState, Launch, LoopControl},
@@ -134,14 +134,15 @@ pub(crate) struct Manager {
 impl Broker {
     /// Start every persisted database and reconcile rights before returning.
     pub fn open(home: impl AsRef<Path>, paths: BrokerPaths) -> io::Result<Self> {
-        Self::open_with_steps(home, paths, None)
+        Self::open_with(home, paths, Times::default(), None)
     }
 
-    /// Like [`Broker::open`], with a hook for the crash tests.
+    /// Like [`Broker::open`], with shorter times and a hook for tests.
     #[doc(hidden)]
-    pub fn open_with_steps(
+    pub fn open_with(
         home: impl AsRef<Path>,
         paths: BrokerPaths,
+        times: Times,
         steps: Option<StepHook>,
     ) -> io::Result<Self> {
         let (mut disk, state) = StateStore::open(home).map_err(io::Error::other)?;
@@ -165,6 +166,7 @@ impl Broker {
                 db_name_map: HashMap::new(),
             },
             Some(tx.clone()),
+            times,
         )?;
         let mut manager = Manager {
             apps: disk.home_dir().join("apps"),
@@ -372,7 +374,7 @@ impl Manager {
         )?;
         let package_hash = installed.package_hash;
         let id = self.next_id();
-        self.processes.lock().unwrap().insert_app(id, child);
+        let process = self.processes.lock().unwrap().insert_app(id, child);
         if let Err(e) = self.control.attach_app(
             Launch {
                 id,
@@ -380,11 +382,12 @@ impl Manager {
                 names,
                 package_hash,
             },
+            Arc::clone(&process),
             socket,
             listener,
         ) {
-            let failed = self.processes.lock().unwrap().take_app(id);
-            drop(failed);
+            self.processes.lock().unwrap().take_app(id);
+            let _ = process.stop(ExitReason::Closed);
             return Err(e);
         }
         self.launches.insert(id, holder);
@@ -443,9 +446,9 @@ impl Manager {
             .collect();
         for id in launches {
             self.launches.remove(&id);
-            let proc = self.processes.lock().unwrap().take_app(id);
-            if let Some(mut child) = proc
-                && let Err(e) = child.scoped.stop()
+            let process = self.processes.lock().unwrap().app(id);
+            if let Some(process) = process
+                && let Err(e) = process.stop(ExitReason::Revoked)
             {
                 stopped = Err(e)
             }

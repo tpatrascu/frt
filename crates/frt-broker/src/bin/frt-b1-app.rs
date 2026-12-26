@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use frt_ipc::handle::Handle;
-use frt_ipc::{AppLoop, ChannelMode, Socket};
+use frt_ipc::{AppLoop, CallError, ChannelMode, Error as IpcError, Socket};
 
 use frt_broker::proto::broker::Client as BrokerClient;
 use frt_broker::proto::database::Client as DbClient;
@@ -412,6 +412,10 @@ fn script_query(
 /// - `time`: print the monotonic time
 /// - `closed`: every open database channel must end, and calls on it must fail
 /// - `hold`: wait until the broker closes its channel
+/// - `timeout NAME`: the request must get no answer in time
+/// - `exit CODE`, `segfault`, `eat-memory`: end in that way
+/// - `sleep MS`: do nothing for so long
+/// - `linger`: close the channel to the broker and go on
 fn run_script(commands: &[String]) {
     use frt_broker::proto::broker::Event;
     let fd = unsafe { OwnedFd::from_raw_fd(3) };
@@ -509,6 +513,27 @@ fn run_script(commands: &[String]) {
                     assert!(ch.recv_event().is_none());
                     assert!(DbClient::new(ch).query(0, vec![]).is_err());
                 }
+            }
+            ["timeout", name] => {
+                let reply = broker.request_database((*name).to_owned());
+                assert!(
+                    matches!(reply, Err(CallError::Service(IpcError::Timeout))),
+                    "{name}: {reply:?}"
+                );
+                println!("timeout {name}");
+            }
+            ["exit", code] => process::exit(code.parse().unwrap()),
+            ["segfault"] => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },
+            ["eat-memory"] => {
+                let mut all = Vec::new();
+                loop {
+                    all.push(std::hint::black_box(vec![1u8; 1 << 20]));
+                }
+            }
+            ["sleep", ms] => std::thread::sleep(Duration::from_millis(ms.parse().unwrap())),
+            ["linger"] => {
+                ch.close();
+                std::thread::sleep(Duration::from_secs(60));
             }
             ["hold"] => assert!(ch.recv_event().is_none(), "expected the end of the channel"),
             _ => panic!("unknown command {command:?}"),
