@@ -21,6 +21,10 @@ use frt_sandbox::{Limits, Profile, Scope};
 pub struct Times {
     /// For the answer to a call of an app.
     pub call: Duration,
+    /// For opening a store, and for the checker. Slow disks need long.
+    pub open: Duration,
+    /// For any other command to a store.
+    pub command: Duration,
     /// For an app to end after its channel to the broker has closed.
     pub app_end: Duration,
     /// The same for a store, which may still be saving.
@@ -31,6 +35,8 @@ impl Default for Times {
     fn default() -> Self {
         Self {
             call: DEFAULT_CALL_TIMEOUT,
+            open: Duration::from_secs(60),
+            command: Duration::from_secs(5),
             app_end: Duration::from_secs(1),
             store_end: Duration::from_secs(10),
         }

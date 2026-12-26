@@ -92,21 +92,32 @@ enum Endpoint {
     App(Launch),
 }
 
-/// Nonblocking commands into the loop. Only the management thread waits on a store.
+/// The loop itself answers at once. Only a broken one takes longer.
+const LOOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Nonblocking commands into the loop. The management thread waits for stores, an offer for its
+/// checker.
 pub(crate) struct LoopControl(Arc<SharedControl>);
 
 impl LoopControl {
     fn request<T>(&self, cmd: impl FnOnce(Response<T>) -> ControlCmd) -> io::Result<T> {
+        self.request_within(LOOP_TIMEOUT, cmd)
+    }
+
+    fn request_within<T>(
+        &self,
+        timeout: Duration,
+        cmd: impl FnOnce(Response<T>) -> ControlCmd,
+    ) -> io::Result<T> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.0.push(cmd(tx));
-        rx.recv_timeout(Duration::from_secs(5))
-            .map_err(|e| match e {
-                std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "store did not confirm within 5 seconds",
-                ),
-                _ => io::Error::other("broker or store channel closed"),
-            })?
+        rx.recv_timeout(timeout).map_err(|e| match e {
+            std::sync::mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no answer within {timeout:?}"),
+            ),
+            _ => io::Error::other("broker or store channel closed"),
+        })?
     }
 
     pub fn package_hash(&self, id: u64) -> io::Result<Option<[u8; 32]>> {
@@ -145,11 +156,17 @@ impl LoopControl {
         })
     }
 
-    pub fn rpc(&self, index: u64, call: StoreControlCall) -> io::Result<StoreControlReply> {
+    /// After a timeout, the store can still carry out the call.
+    pub fn rpc(
+        &self,
+        index: u64,
+        call: StoreControlCall,
+        timeout: Duration,
+    ) -> io::Result<StoreControlReply> {
         let (method, bytes, handles) = call
             .encode(1)
             .map_err(|e| io::Error::other(format!("store call: {e:?}")))?;
-        self.request(|reply| ControlCmd::Rpc {
+        self.request_within(timeout, |reply| ControlCmd::Rpc {
             index,
             method,
             bytes,

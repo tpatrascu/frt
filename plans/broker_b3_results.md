@@ -1,11 +1,12 @@
 # Results: broker, step B3
 
-Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same virtual machine as [B2](broker_b2_results.md), debug build.
+Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same virtual machine as [B2](broker_b2_results.md), debug build unless noted.
 
 | Phase | Status |
 | --- | --- |
 | [A](#a--notice-exits-and-stop-quickly) | Done |
-| B to H | Open |
+| [B](#b--offers-next-to-the-worker) | Done |
+| C to H | Open |
 
 ## A — Notice exits and stop quickly
 
@@ -31,3 +32,33 @@ Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same vir
 **Also not tested:** a store that goes on after its channel has closed. It uses the same code as an app, only with 10 s.
 
 **Checks:** formatting, clippy, and all tests of `frt-sandbox`, `frt-launch`, `frt-escape` and `frt-broker` pass, with 0 scopes left. The other crates did not change.
+
+## B — Offers next to the worker
+
+- **An offer runs on the thread of its caller,** one at a time. While one was held in the middle of unpacking, revoking, expiry, removing another app and starting an app all finished.
+- **Choices that the user changes** are checked on the thread of the caller too. Otherwise the worker could wait 60 s for the checker.
+- **`update` looks again once** if the state has changed. It does not unpack again. After a second change, it returns an error, and the old version stays.
+- **Time limits after D4:** 60 s for opening a store and for the checker, 5 s for other commands. After a slow command, the store goes on. If it was to remove rights, it is killed.
+
+**Different from the plan**
+
+- **The state is copied after unpacking,** not before. Unpacking takes longest and needs no state, so a grant that expires meanwhile does not make the offer stale.
+- **Stopping an offer has its own function,** `Broker::stop_offers`. Rust does not allow the broker to be dropped while another thread waits for an offer, so dropping cannot ask it to stop. Whoever shares a broker between threads calls the function first. The offer ends at its next read, not only between two files. A checker that already runs is not interrupted.
+
+**Revoking 20 ms after an offer of 100 MB began** (release build, 10 times per run):
+
+| | B2 | B3, quiet disk | B3, disk stalled |
+| --- | --- | --- | --- |
+| Last channel ended, median | 128 to 143 ms | 26 ms | 121 ms |
+| Longest | 7.6 s | 92 ms | 3.7 s |
+| Offer, median | | 133 ms | 957 ms |
+
+**Still open**
+
+- **A stalled disk also delays revoking.** The broker writes the state before the store removes the rights, on the same disk as the package. New requests are denied at once even then.
+- **Accepting a package still runs on the worker.** If it brings a new database, revoking can wait up to 60 s for that store to open, instead of 5 s before. Phase C opens stores on their own thread.
+- **A store that was killed** because it did not remove rights in time stays off until the broker restarts, as before. Phase C starts it again.
+
+**Planted mistakes:** all seven were caught: copying the state too early, not stopping an offer, looking only once in `update`, ignoring a changed state, the short limit for the checker and for opening, and keeping a store that did not remove rights.
+
+**Checks:** formatting, clippy, and all tests of `frt-sandbox` and `frt-broker` pass, including the crash tests of B2, with 0 scopes and temporary homes left. The other crates did not change.

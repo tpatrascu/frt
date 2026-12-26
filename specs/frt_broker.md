@@ -219,7 +219,7 @@ An app can ask the broker to give another app a narrower copy of its own grant. 
 
 For a database, this happens in a fixed order:
 
-1. The broker refuses new requests at once, also those that a store is still answering. The next steps wait until a running installation is finished ([measured](#appendix-a-tests)).
+1. The broker refuses new requests at once, also those that a store is still answering. The next steps can wait for a package that the user has just accepted, but not for one that is being unpacked or checked ([measured](#appendix-a-tests)).
 2. It writes the new state. From here on, the grant is gone even after a crash.
 3. The store removes the rights and closes the channels. If it does not confirm this within 5 seconds, the broker ends the store.
 4. The app gets `Revoked`.
@@ -401,7 +401,7 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 - **Crashes:** the broker was killed at every step of installing, updating, removing and revoking. Each operation had happened completely or not at all.
 - **Honest app:** at most 3.8 ms for an answer of the broker during installations of 100 MB.
 - **Idle:** 0 wakeups in 60 s with 5 installed apps and a grant that expires in one hour.
-- **Known weakness:** open channels of a revoked grant stay open until a package that is being unpacked is finished. New requests are denied at once.
+- **While a package of 100 MB is being unpacked** ([step B3](../plans/broker_b3_results.md#b--offers-next-to-the-worker)): the last channel of a revoked grant ended after 26 ms on a quiet disk, instead of about 140 ms in B2. New requests are denied at once.
 
 **Step B1.** Initial probe made on 2026-12-23; step B1 implemented and measured on 2026-12-26 ([full results](../plans/sandbox_broker_b1_results.md)) as a normal user on kernel `7.0.0-56-generic`, systemd `259.9`, bubblewrap `0.11.1`.
 

@@ -6,31 +6,29 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
 
-use frt_ipc::{FileFd, Handle, Socket};
+use frt_ipc::{FileFd, Handle};
 use frt_package::{self as pkg, DatabaseDecl, Manifest, format_hex_32};
-use frt_sandbox::{Limits, SeccompListener, systemd::StdioMode};
+use frt_sandbox::{Limits, systemd::StdioMode};
 
 use crate::grants::DatabaseId;
-use crate::install::Manager;
-use crate::process::{ExitReason, Process, spawn_checker, spawn_package_store};
+use crate::install::{Context, Manager};
+use crate::process::{ExitReason, spawn_package_store};
 use crate::proto::{
     store_control::{Call, Reply},
     *,
 };
 use crate::state::{find_app, stored_table_grant_from_package};
 
-fn file(dir: &Path, name: &str) -> io::Result<File> {
+pub(crate) fn file(dir: &Path, name: &str) -> io::Result<File> {
     pkg::open_package_file_nofollow(dir, name).map_err(io::Error::other)
 }
 
-fn fd(f: File) -> io::Result<FileFd> {
+pub(crate) fn fd(f: File) -> io::Result<FileFd> {
     FileFd::from_received(f.into()).map_err(|e| io::Error::other(format!("invalid file: {e:?}")))
 }
 
-fn queries(dir: &Path) -> io::Result<Option<FileFd>> {
+pub(crate) fn queries(dir: &Path) -> io::Result<Option<FileFd>> {
     match pkg::open_package_file_nofollow(dir, pkg::QUERIES_PATH) {
         Ok(f) => fd(f).map(Some),
         Err(pkg::PackageError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -60,7 +58,7 @@ pub(crate) fn schema_hash(dir: &Path) -> io::Result<[u8; 32]> {
     Ok(*h.finalize().as_bytes())
 }
 
-fn names(m: &Manifest) -> Vec<String> {
+pub(crate) fn names(m: &Manifest) -> Vec<String> {
     m.databases.iter().map(|d| d.name.clone()).collect()
 }
 
@@ -97,7 +95,7 @@ pub(crate) fn store_grant(
 }
 
 // Reply::decode checks the method against the issued call.
-fn status(reply: Reply) -> io::Result<()> {
+pub(crate) fn status(reply: Reply) -> io::Result<()> {
     match reply {
         Reply::Check(StoreControlCheckReply::Ok)
         | Reply::Open(StoreControlOpenReply::Ok)
@@ -111,7 +109,7 @@ fn status(reply: Reply) -> io::Result<()> {
     }
 }
 
-impl Manager {
+impl Context {
     pub fn package(&self, app: &InstalledApp) -> PathBuf {
         self.apps.join(format_hex_32(&app.package_hash))
     }
@@ -137,7 +135,9 @@ impl Manager {
         }
         Ok(m)
     }
+}
 
+impl Manager {
     // Only one defining database per package. Sync a temporary copy before the
     // reservation so a crash between write 1 and schema publication is repairable.
     pub fn stage_schema(&self, dir: &Path) -> io::Result<()> {
@@ -182,48 +182,6 @@ impl Manager {
         Ok(())
     }
 
-    pub fn check(
-        &mut self,
-        schema: &Path,
-        package: &Path,
-        m: &Manifest,
-        db: &DatabaseDecl,
-        grant: StoreGrant,
-    ) -> io::Result<()> {
-        let call = Call::Check {
-            schema: fd(file(schema, pkg::SCHEMA_PATH)?)?,
-            queries: queries(package)?,
-            db_name: db.name.clone(),
-            db_names: names(m),
-            grant,
-        };
-        let (child, socket, listener) = spawn_checker(&self.paths, StdioMode::Null)?;
-        let process = Process::new(child);
-        let checked = self.run_checker(call, &process, socket, listener);
-        // Also if it has ended by itself, so that no scope is left.
-        process.stop(ExitReason::Closed)?;
-        checked
-    }
-
-    fn run_checker(
-        &mut self,
-        call: Call,
-        process: &Arc<Process>,
-        socket: Socket,
-        listener: SeccompListener,
-    ) -> io::Result<()> {
-        let index = self.next_id();
-        self.control
-            .attach_store(index, None, Arc::clone(process), socket, listener)?;
-        self.step("checker started");
-        let reply = self.control.rpc(index, call)?;
-        let exit = process.wait(Duration::from_secs(5))?;
-        if !exit.is_some_and(|e| e.status.success()) {
-            return Err(io::Error::other(format!("checker failed: {exit:?}")));
-        }
-        status(reply)
-    }
-
     pub fn start_store(&mut self, db: &DatabaseRecord) -> io::Result<()> {
         let name = format_hex_32(&db.id);
         let dir = self.database(&db.id);
@@ -244,7 +202,7 @@ impl Manager {
             .attach_store(index, Some(db.id), process, socket, listener)
             .and_then(|()| {
                 self.step("store started");
-                status(self.control.rpc(index, call)?)
+                status(self.control.rpc(index, call, self.times.open)?)
             });
         if let Err(e) = opened {
             let _ = self.stop_store(db.id);
@@ -270,7 +228,7 @@ impl Manager {
             .stores
             .get(&id)
             .ok_or_else(|| io::Error::other("store not running"))?;
-        self.control.rpc(*index, call)
+        self.control.rpc(*index, call, self.times.command)
     }
     pub fn command(&self, id: DatabaseId, call: Call) -> io::Result<()> {
         status(self.rpc(id, call)?)
@@ -318,6 +276,8 @@ impl Manager {
         Ok(())
     }
 
+    /// An app must not keep rights that it has lost, so a store that does not confirm in time ends.
+    /// After any other command that takes too long, it goes on.
     pub fn remove_rights(&mut self, id: DatabaseId, app_id: u64) -> io::Result<()> {
         if let Err(e) = self.command(id, Call::Remove { app_id }) {
             let stop = self.stop_store(id);

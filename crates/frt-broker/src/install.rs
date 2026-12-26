@@ -1,19 +1,17 @@
-//! Package management. One worker owns the home lock and writes the state.
-//! Offers own their staging directories and cannot be replayed across brokers.
+//! Package management. One worker owns the home lock, writes the state and changes rights.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use frt_package::{
-    self as pkg, DatabaseNeed, DatabaseSource, Manifest, NeedsChange, NeedsDiff, Right,
-    StagedPackage, UnsupportedItem,
-};
+use frt_package::{self as pkg, DatabaseNeed};
 use frt_sandbox::{
     Limits,
     bwrap::MountLayout,
@@ -24,6 +22,7 @@ use frt_sandbox::{
 use crate::{
     Broker, BrokerPaths,
     grants::*,
+    offer::{Offer, Offers},
     process::{ExitReason, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
     reconcile::{directory, schema_hash, store_grant},
@@ -55,51 +54,6 @@ pub struct Choices {
     pub databases: BTreeMap<String, DatabaseChoice>,
 }
 
-/// A successful offer means every declared database passed the sandboxed checker.
-/// Dropping it or calling decline removes its staging tree.
-#[derive(Debug)]
-pub struct Offer {
-    stage: StagedPackage,
-    owner: Arc<()>,
-    generation: u64,
-    manifest: Manifest,
-    new_publisher: bool,
-    previous_version: Option<u64>,
-    diff: Option<NeedsDiff>,
-    unavailable: Vec<UnsupportedItem>,
-    choices: Choices,
-}
-
-impl Offer {
-    pub fn manifest(&self) -> &Manifest {
-        &self.manifest
-    }
-    pub fn new_publisher(&self) -> bool {
-        self.new_publisher
-    }
-    pub fn previous_version(&self) -> Option<u64> {
-        self.previous_version
-    }
-    pub fn needs_diff(&self) -> Option<&NeedsDiff> {
-        self.diff.as_ref()
-    }
-    pub fn unavailable(&self) -> &[UnsupportedItem] {
-        &self.unavailable
-    }
-    pub fn choices(&self) -> &Choices {
-        &self.choices
-    }
-    pub fn decline(self) -> io::Result<()> {
-        self.stage.decline().map_err(io::Error::other)
-    }
-}
-
-#[derive(Debug)]
-pub enum Update {
-    Installed(AppId),
-    Offer(Box<Offer>),
-}
-
 pub(crate) enum Work {
     Run(Box<dyn FnOnce(&mut Manager) + Send>),
     Expired(RevokeOutcome),
@@ -117,18 +71,49 @@ impl Worker {
     }
 }
 
-pub(crate) struct Manager {
-    disk: StateStore,
-    state: BrokerState,
+/// What the worker and offers share. Only the worker changes the folders outside staging.
+pub(crate) struct Context {
     pub apps: PathBuf,
     pub databases: PathBuf,
     pub paths: BrokerPaths,
     pub control: LoopControl,
+    pub times: Times,
+    /// Identifies this broker in its offers.
+    pub owner: Arc<()>,
+    steps: Option<StepHook>,
+    sequence: AtomicU64,
+}
+
+impl Context {
+    pub fn next_id(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn step(&self, name: &'static str) {
+        if let Some(hook) = &self.steps {
+            hook(name);
+        }
+    }
+
+    pub fn is_current(&self, offer: &Offer, state: &BrokerState) -> bool {
+        Arc::ptr_eq(&offer.owner, &self.owner) && offer.generation == state.generation
+    }
+}
+
+pub(crate) struct Manager {
+    disk: StateStore,
+    state: BrokerState,
+    context: Arc<Context>,
     pub processes: Arc<Mutex<ProcessTable>>,
     pub stores: HashMap<DatabaseId, u64>,
     launches: HashMap<u64, AppId>,
-    sequence: u64,
-    owner: Arc<()>,
+}
+
+impl Deref for Manager {
+    type Target = Context;
+    fn deref(&self) -> &Context {
+        &self.context
+    }
 }
 
 impl Broker {
@@ -146,7 +131,7 @@ impl Broker {
         steps: Option<StepHook>,
     ) -> io::Result<Self> {
         let (mut disk, state) = StateStore::open(home).map_err(io::Error::other)?;
-        disk.set_step_hook(steps);
+        disk.set_step_hook(steps.clone());
         let report = StartupChecks::run(&StartupCheckConfig {
             bwrap_path: paths.bwrap_path.clone(),
             launch_bin: Some(paths.launch_bin.clone()),
@@ -168,18 +153,23 @@ impl Broker {
             Some(tx.clone()),
             times,
         )?;
-        let mut manager = Manager {
+        let context = Arc::new(Context {
             apps: disk.home_dir().join("apps"),
             databases: disk.home_dir().join("databases"),
-            disk,
-            state,
             paths,
             control: event_loop.control(),
+            times,
+            owner: Arc::new(()),
+            steps,
+            sequence: AtomicU64::new(0),
+        });
+        let mut manager = Manager {
+            disk,
+            state,
+            context: context.clone(),
             processes: processes.clone(),
             stores: HashMap::new(),
             launches: HashMap::new(),
-            sequence: 0,
-            owner: Arc::new(()),
         };
         let thread = thread::Builder::new()
             .name("frt-management".into())
@@ -199,6 +189,7 @@ impl Broker {
             })?;
         let broker = Self {
             worker: Some(Worker { tx, thread }),
+            offers: Some(Offers::new(context)),
             report,
             event_loop,
             processes,
@@ -207,7 +198,7 @@ impl Broker {
         Ok(broker)
     }
 
-    fn manage<T: Send + 'static>(
+    pub(crate) fn manage<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Manager) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
@@ -237,32 +228,6 @@ impl Broker {
     pub fn set_role(&self, id: DatabaseId, space: u64, role: Option<u8>) -> io::Result<()> {
         self.manage(move |m| m.command(id, Call::SetRole { space, role }))
     }
-    pub fn offer(&self, path: impl AsRef<Path>) -> io::Result<Offer> {
-        let path = path.as_ref().to_owned();
-        self.manage(move |m| m.offer(&path))
-    }
-    pub fn accept(&self, offer: Offer, choices: Choices) -> io::Result<AppId> {
-        self.manage(move |m| m.accept(offer, choices, false))
-    }
-    /// Install a non-growing update immediately. New identities and grown needs
-    /// return an offer and leave the installed version untouched.
-    pub fn update(&self, path: impl AsRef<Path>) -> io::Result<Update> {
-        let path = path.as_ref().to_owned();
-        self.manage(move |m| {
-            let offer = m.offer(&path)?;
-            if offer
-                .diff
-                .as_ref()
-                .is_some_and(|d| d.change != NeedsChange::Grew)
-            {
-                let choices = offer.choices.clone();
-                m.accept(offer, choices, true).map(Update::Installed)
-            } else {
-                Ok(Update::Offer(Box::new(offer)))
-            }
-        })
-    }
-
     pub fn remove_app(&self, app: AppId) -> io::Result<()> {
         self.manage(move |m| m.remove_app(app))
     }
@@ -303,13 +268,8 @@ impl Broker {
 }
 
 impl Manager {
-    pub fn next_id(&mut self) -> u64 {
-        self.sequence += 1;
-        self.sequence
-    }
-
-    pub fn step(&self, name: &'static str) {
-        self.disk.step(name);
+    pub fn is_current(&self, offer: &Offer) -> bool {
+        self.context.is_current(offer, &self.state)
     }
 
     fn startup(&mut self) -> io::Result<()> {
@@ -457,132 +417,8 @@ impl Manager {
         self.revoke_stores(&outcome).and(stopped)
     }
 
-    fn offer(&mut self, path: &Path) -> io::Result<Offer> {
-        let stage = pkg::unpack_file(path, &self.apps).map_err(io::Error::other)?;
-        self.step("package unpacked");
-        let manifest = stage.header().parse_manifest().map_err(io::Error::other)?;
-        let support = manifest.check_runtime_support();
-        support.ensure_installable().map_err(io::Error::other)?;
-        let key = &manifest.app.publisher;
-        let old = find_app_by_identity(&self.state, key, &manifest.app.name)
-            .filter(|a| a.installed.is_some());
-        let installed = old.and_then(|a| a.installed.as_ref());
-        if installed.is_some_and(|i| i.version >= manifest.app.version) {
-            return Err(io::Error::other("update version must increase"));
-        }
-        let diff = old
-            .map(|a| self.manifest(a).map(|m| m.compare_needs(&manifest)))
-            .transpose()?;
-        let mut choices = Choices {
-            allow_jit: manifest.rights.needs.contains(&Right::Jit)
-                || (manifest.rights.optional.contains(&Right::Jit)
-                    && installed.is_some_and(|i| i.allow_jit)),
-            ..Choices::default()
-        };
-        let mut targets = HashSet::new();
-        for db in &manifest.databases {
-            let id = db.target.id();
-            if !targets.insert(id) {
-                return Err(io::Error::other("duplicate database target"));
-            }
-            let mut choice = DatabaseChoice::default();
-            if let Some(app) = old
-                && let Some(g) = self
-                    .state
-                    .grants
-                    .iter()
-                    .find(|g| g.holder == app.id && g.object == GrantObject::Database(id))
-            {
-                if matches!(g.from, GrantSource::PassedOnBy(_)) {
-                    return Err(io::Error::other("database already granted by another app"));
-                }
-                choice.spaces = g.choices.spaces.clone();
-                choice.until = g.until.clone();
-                let previous = g
-                    .choices
-                    .accepted_optional
-                    .iter()
-                    .map(|s| pkg::parse_database_need(s, 1))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(io::Error::other)?;
-                choice.accepted_optional = db.preserve_accepted_optional(&previous);
-            }
-            choices.databases.insert(db.name.clone(), choice);
-        }
-        let offer = Offer {
-            owner: self.owner.clone(),
-            generation: self.state.generation,
-            new_publisher: !is_known_publisher(&self.state, key),
-            previous_version: installed.map(|i| i.version),
-            diff,
-            manifest,
-            stage,
-            unavailable: support.unavailable_optional,
-            choices,
-        };
-        self.check_choices(&offer, &offer.choices)?;
-        Ok(offer)
-    }
-
-    fn check_choices(&mut self, offer: &Offer, choices: &Choices) -> io::Result<()> {
-        let m = &offer.manifest;
-        if choices.allow_jit
-            && !m.rights.needs.contains(&Right::Jit)
-            && !m.rights.optional.contains(&Right::Jit)
-        {
-            return Err(io::Error::other("jit not declared"));
-        }
-        if !choices.allow_jit && m.rights.needs.contains(&Right::Jit) {
-            return Err(io::Error::other("jit required"));
-        }
-        if choices
-            .databases
-            .keys()
-            .any(|name| m.database_by_name(name).is_none())
-        {
-            return Err(io::Error::other("unknown database choice"));
-        }
-        let dir = offer.stage.staging_dir();
-        for db in &m.databases {
-            let id = db.target.id();
-            let existing = find_database(&self.state, &id);
-            let schema = match db.source {
-                DatabaseSource::Defines { .. } => {
-                    if let Some(saved) = existing
-                        && (saved.schema_hash != schema_hash(dir)?
-                            || saved.schema_hash != schema_hash(&self.database(&id))?)
-                    {
-                        return Err(io::Error::other("schema changes are not supported"));
-                    }
-                    dir.to_owned()
-                }
-                DatabaseSource::Uses(_) => {
-                    if existing.is_none() {
-                        return Err(io::Error::other(format!("unknown database {}", db.target)));
-                    }
-                    self.database(&id)
-                }
-            };
-            let choice = &choices.databases[&db.name];
-            let grant = store_grant(Some(db), &choice.record())?;
-            self.check(&schema, dir, m, db, grant)?;
-        }
-        Ok(())
-    }
-
-    fn accept(&mut self, offer: Offer, mut choices: Choices, silent: bool) -> io::Result<AppId> {
-        if !Arc::ptr_eq(&offer.owner, &self.owner) || offer.generation != self.state.generation {
-            return Err(io::Error::other("stale offer"));
-        }
-        for (name, default) in &offer.choices.databases {
-            choices
-                .databases
-                .entry(name.clone())
-                .or_insert_with(|| default.clone());
-        }
-        if choices != offer.choices {
-            self.check_choices(&offer, &choices)?
-        }
+    /// The offer must be current, and the choices checked for it.
+    pub fn accept(&mut self, offer: Offer, choices: Choices, silent: bool) -> io::Result<AppId> {
         let manifest = &offer.manifest;
         let meta = &manifest.app;
         let before = self.state.clone();
@@ -766,7 +602,7 @@ impl Manager {
 }
 
 impl DatabaseChoice {
-    fn record(&self) -> GrantChoices {
+    pub(crate) fn record(&self) -> GrantChoices {
         GrantChoices {
             spaces: self.spaces.clone(),
             accepted_optional: self

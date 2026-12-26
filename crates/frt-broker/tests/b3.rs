@@ -3,12 +3,18 @@
 
 mod common;
 use common::*;
-use frt_broker::{AppEntry, Broker, ExitReason, FixedConfig, Times, proto::GrantUntil};
+use frt_broker::{
+    AppEntry, Broker, Choices, ExitReason, FixedConfig, Times, Update, grants::now_unix_secs,
+    proto::GrantUntil,
+};
 use frt_package::format_hex_32;
 use frt_sandbox::{Scope, systemd::StdioMode};
 use std::{
     fs,
-    path::PathBuf,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -201,4 +207,259 @@ fn grants_until_the_app_closes_end_with_its_last_process() {
         assert_eq!(b.has_active_grant(app, db), i == 0);
     }
     until(|| b.state().unwrap().grants.is_empty());
+}
+
+fn staging(home: &Home) -> usize {
+    let apps = fs::read_dir(home.0.join("apps")).unwrap();
+    apps.filter(|e| {
+        let name = e.as_ref().unwrap().file_name();
+        name.to_str().unwrap().starts_with(".staging-")
+    })
+    .count()
+}
+
+/// A package that arrives only as far as the test writes it.
+struct Slow {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Slow {
+    fn new(home: &Home, package: PathBuf) -> Self {
+        let path = home.0.join("pipe");
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let bytes = fs::read(package).unwrap();
+        Self { path, bytes }
+    }
+    /// Returns after a part of the package is unpacked. A pipe holds 64 KiB, less than the half.
+    fn half(&self, home: &Home) -> fs::File {
+        let mut writer = fs::File::options().write(true).open(&self.path).unwrap();
+        let half = self.bytes.len() / 2;
+        assert!(half > 200 << 10);
+        writer.write_all(&self.bytes[..half]).unwrap();
+        assert_eq!(staging(home), 1);
+        writer
+    }
+}
+
+#[test]
+fn nothing_waits_for_an_offer() {
+    let home = Home::new("b3-offer");
+    home.with_app();
+    let b = home.open();
+    let tasks = install(&b, home.pack("Tasks", 1, DEFINE, QUERY));
+    let reports = install(&b, home.pack("Reports", 1, "", ""));
+    let offer = b.offer(home.pack("Viewer", 1, &uses(), QUERY)).unwrap();
+    let mut choices = offer.choices().clone();
+    choices.databases.get_mut("local").unwrap().until = GrantUntil::Date(now_unix_secs() + 3);
+    let viewer = b.accept(offer, choices).unwrap();
+    let state = b.state().unwrap();
+    let db = state.databases[0].id;
+    let grant = state.grants.iter().find(|g| g.holder == tasks).unwrap().id;
+    let open = script(
+        &b,
+        tasks,
+        &["open tasks", "event", "denied tasks", "closed"],
+    );
+    let removed = script(&b, reports, &["hold"]);
+    until(|| b.open_channel_count() == 1);
+
+    let slow = Slow::new(&home, home.pack("Late", 1, "", ""));
+    thread::scope(|s| {
+        let late = s.spawn(|| b.offer(&slow.path));
+        let mut writer = slow.half(&home);
+        let start = Instant::now();
+        b.revoke(grant).unwrap();
+        success(&b, open);
+        b.remove_app(reports).unwrap();
+        assert!(b.app_pid(removed).is_none());
+        success(&b, script(&b, viewer, &["open local"]));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        until(|| b.state().unwrap().grants.is_empty());
+        assert!(b.store_apps(db).unwrap().is_empty());
+        assert!(!late.is_finished());
+
+        // All this happened before the offer looked at the state, so it is not stale.
+        writer
+            .write_all(&slow.bytes[slow.bytes.len() / 2..])
+            .unwrap();
+        drop(writer);
+        let app = b.accept(late.join().unwrap().unwrap(), Choices::default());
+        success(&b, script(&b, app.unwrap(), &["denied tasks"]));
+    });
+    assert_eq!(staging(&home), 0);
+}
+
+#[test]
+fn a_stopped_offer_leaves_nothing() {
+    let home = Home::new("b3-stop-offer");
+    home.with_app();
+    let b = home.open();
+    let package = home.pack("Late", 1, "", "");
+    let slow = Slow::new(&home, package.clone());
+    thread::scope(|s| {
+        let running = s.spawn(|| b.offer(&slow.path));
+        let mut writer = slow.half(&home);
+        let waiting = s.spawn(|| b.offer(&package));
+        b.stop_offers();
+        // The offer notices at its next read, so not everything fits into the pipe any more.
+        let rest = writer.write_all(&slow.bytes[slow.bytes.len() / 2..]);
+        assert_eq!(rest.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        for offer in [running, waiting] {
+            let e = offer.join().unwrap().unwrap_err().to_string();
+            assert!(e.contains("offers are stopped"), "{e}");
+        }
+    });
+    assert_eq!(staging(&home), 0);
+    assert!(b.update(&package).is_err());
+    assert!(b.state().unwrap().apps.is_empty());
+}
+
+#[test]
+fn an_update_looks_again_once_if_the_state_changes() {
+    let home = Home::new("b3-update");
+    let (tell, checking) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let hold = Mutex::new((tell, wait));
+    let holding = Arc::new(Mutex::new(false));
+    let hook = {
+        let holding = holding.clone();
+        move |step: &'static str| {
+            if step == "checker started" && *holding.lock().unwrap() {
+                let (tell, wait) = &*hold.lock().unwrap();
+                tell.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+        }
+    };
+    let steps = Some(Arc::new(hook) as _);
+    let b = Broker::open_with(&home.0, Home::paths(), Times::default(), steps).unwrap();
+    let tasks = install(&b, home.pack("Tasks", 1, DEFINE, QUERY));
+    let mut others: Vec<_> = ["A", "B", "C"]
+        .map(|name| install(&b, home.pack(name, 1, "", "")))
+        .into();
+    let version = |app| {
+        let apps = b.state().unwrap().apps;
+        let app = apps.into_iter().find(|a| a.id == app).unwrap();
+        app.installed.unwrap().version
+    };
+    *holding.lock().unwrap() = true;
+    for (to, changes) in [(2, 1), (3, 2)] {
+        let package = home.pack("Tasks", to, DEFINE, QUERY);
+        let update = thread::scope(|s| {
+            let update = s.spawn(|| b.update(package));
+            for look in 0..2 {
+                checking.recv_timeout(Duration::from_secs(8)).unwrap();
+                if look < changes {
+                    b.remove_app(others.pop().unwrap()).unwrap();
+                }
+                go_on.send(()).unwrap();
+            }
+            update.join().unwrap()
+        });
+        if changes == 1 {
+            assert!(matches!(update, Ok(Update::Installed(app)) if app == tasks));
+        } else {
+            assert_eq!(update.unwrap_err().to_string(), "stale offer");
+        }
+        assert_eq!(version(tasks), 2);
+        assert_eq!(staging(&home), 0);
+    }
+}
+
+/// The scope in which `host`, a path that only one test uses, runs with `mode`.
+fn scope_of(host: &Path, mode: &str) -> Option<Scope> {
+    let host = host.to_str().unwrap();
+    let pid = fs::read_dir("/proc").unwrap().find_map(|p| {
+        let pid = p.unwrap().file_name().to_str()?.parse::<u32>().ok()?;
+        let args = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let args: Vec<_> = args.split(|b| *b == 0).collect();
+        (args.contains(&host.as_bytes()) && args.contains(&mode.as_bytes())).then_some(pid)
+    })?;
+    Some(Scope::open(scope(pid)).unwrap())
+}
+
+#[test]
+fn a_slow_store_goes_on_unless_somebody_lost_rights() {
+    let home = Home::new("b3-slow");
+    let mut paths = Home::paths();
+    let host = home.0.join("host");
+    std::os::unix::fs::symlink(&paths.store_host_bin, &host).unwrap();
+    paths.store_host_bin = host.clone();
+    let times = Times {
+        command: Duration::from_millis(700),
+        open: Duration::from_secs(3),
+        ..Times::default()
+    };
+    const SLOW: Duration = Duration::from_millis(1500);
+    // The next process of that mode stands still for that long, before it gets its first command.
+    let pause: Arc<Mutex<Option<(&str, Duration)>>> = Arc::default();
+    let hook = {
+        let (pause, host) = (pause.clone(), host.clone());
+        move |step: &'static str| {
+            let mode = match step {
+                "checker started" => "--check",
+                "store started" => "--serve",
+                _ => return,
+            };
+            let taken = pause.lock().unwrap().take_if(|p| p.0 == mode);
+            if let Some((_, time)) = taken {
+                let scope = scope_of(&host, mode).expect("no process");
+                scope.freeze().unwrap();
+                until(|| scope.is_frozen().unwrap() == Some(true));
+                thread::spawn(move || {
+                    thread::sleep(time);
+                    let _ = scope.thaw();
+                });
+            }
+        }
+    };
+    let b = Broker::open_with(&home.0, paths, times, Some(Arc::new(hook))).unwrap();
+    let paused = |mode, time| *pause.lock().unwrap() = Some((mode, time));
+
+    // A checker that takes too long ends, and nothing is left of the offer.
+    let package = home.pack("Tasks", 1, DEFINE, QUERY);
+    paused("--check", times.open * 2);
+    let start = Instant::now();
+    let error = b.offer(&package).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    assert!(start.elapsed() >= times.open);
+    assert!(scope_of(&host, "--check").is_none());
+    assert_eq!(staging(&home), 0);
+
+    // Checking and opening may take longer than a command.
+    paused("--check", SLOW);
+    let start = Instant::now();
+    let offer = b.offer(&package).unwrap();
+    assert!(start.elapsed() >= SLOW);
+    paused("--serve", SLOW);
+    let start = Instant::now();
+    b.accept(offer, Choices::default()).unwrap();
+    assert!(start.elapsed() >= SLOW);
+
+    // A command that takes too long is an error only for its caller.
+    let state = b.state().unwrap();
+    let db = state.databases[0].id;
+    let name = format_hex_32(&db);
+    let pid = b.store_pid(&name).unwrap();
+    let store = Scope::open(scope(pid)).unwrap();
+    let freeze = || {
+        store.freeze().unwrap();
+        until(|| store.is_frozen().unwrap() == Some(true));
+    };
+    freeze();
+    let error = b.create_space(db, 7).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    store.thaw().unwrap();
+    b.create_space(db, 8).unwrap();
+    assert_eq!(b.store_pid(&name), Some(pid));
+
+    // But rights must go in time.
+    freeze();
+    let start = Instant::now();
+    b.revoke(state.grants[0].id).unwrap_err();
+    assert!(start.elapsed() >= times.command && start.elapsed() < times.open);
+    assert_eq!(b.store_pid(&name), None);
+    assert!(scope_of(&host, "--serve").is_none());
 }

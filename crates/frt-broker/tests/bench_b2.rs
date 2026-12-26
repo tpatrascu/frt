@@ -313,7 +313,7 @@ fn h3_revoking() {
     }
 }
 
-/// One worker unpacks packages and removes rights, so a revocation can have to wait for a package.
+/// Unpacking and removing rights share the disk, but no thread.
 #[test]
 #[ignore = "release measurement"]
 fn h3_revoking_while_unpacking() {

@@ -6,8 +6,10 @@
 
 pub mod grants;
 pub mod install;
+pub mod offer;
 mod reconcile;
-pub use install::{Choices, DatabaseChoice, Offer, Update};
+pub use install::{Choices, DatabaseChoice};
+pub use offer::{Offer, Update};
 pub mod process;
 mod queries_file;
 pub mod serve;
@@ -153,6 +155,7 @@ impl std::error::Error for BrokerError {}
 /// unit so zero child processes remain.
 pub struct Broker {
     worker: Option<install::Worker>,
+    offers: Option<offer::Offers>,
     report: StartupReport,
     event_loop: BrokerLoop,
     processes: Arc<Mutex<ProcessTable>>,
@@ -256,6 +259,7 @@ impl Broker {
 
         Ok(Self {
             worker: None,
+            offers: None,
             report,
             event_loop,
             processes,
