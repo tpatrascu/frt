@@ -1,7 +1,7 @@
 # Results: the app library, first step
 
 - **Plan:** [app_a1_plan.md](app_a1_plan.md)
-- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D to F)
+- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C), `9f8750c` (D to G)
 
 ## A — `CountedBTree` and `LiveTable`
 
@@ -31,7 +31,6 @@ Done. `frt-app` applies the bundles of a live query, and finds rows by key and b
 
 ### Open
 
-- **Times are not measured yet.** That is phase G, also for the limits of 1,000 changed rows and 10,000 rows of a snapshot, above which the second thread should do the work.
 - **Ending a query with a wrong key** is up to the code that feeds the table. That comes with the `Backend` in a later phase.
 
 ## B — `schema.sql` and the checks of SQL
@@ -184,3 +183,36 @@ Done. The random runs are longer than before and use new seeds. They found one m
 **What the runs found.** Seed 107,342 released a batch one change earlier than the reference. A row with weight 0 is no row. But if a bundle contained the same row several times, `LiveTable` could take the one with weight 0 as its place. The values on the screen were still right, because both rows are equal. Only the wrong batch counted as used, so the store could get it back too late, and the right one too early. Early only means that the rest was copied first, so nothing could read memory that the store writes over. `net` in `table.rs` now ignores such rows. A test shows it, and it fails without the correction.
 
 **One rule to know:** from 1,000 runs on, `frt-sim` also fails if something happens fewer than 50 times. For `app-views`, 1,000 runs are too few for this: an outdated update from the second thread happens about 40 times. With 2,000 it is 73 to 79 times.
+
+## G — Measure and decide
+
+Done. All numbers are in [appendix A of the specification](../specs/frt_app.md#appendix-a-measurements). They come from `crates/frt-sim/examples/app_times.rs`, which takes about 10 seconds.
+
+| Limit of the plan | Measured | |
+| --- | --- | --- |
+| 1,000 changed rows of 100,000: 4 ms | 1.5 ms, at most 1.9 ms in all seven runs | Kept |
+| 100 changed rows of 100,000: 0.5 ms | 0.2 ms, at most 0.3 ms in all seven runs | Kept |
+| Create a search over 10,000 rows: 5 ms | 1.9 ms if it finds 1,000 rows, **5.5 ms if it finds 8,000** | **Exceeded for searches that find most rows** |
+| One changed row in that search: 0.2 ms | 0.05 ms | Kept |
+| A view differs from fdb | Never in 4,000 random runs | Kept |
+| A program with a mistake compiles | None | Kept |
+
+**The exceeded limit.** The plan says that the design has to change in this case. In single measurements it was 6 to 8 ms, and 11 ms once. About 85 % of it is `LocalView::create` in `fdb-query`, which grows with the number of rows found. What `frt-app` adds is about 1 ms. There are two ways out:
+
+1. **Search fields use `prepare_params`,** which computes the view on the second thread. That exists and is tested. The list with the old text stays on the screen a few milliseconds longer, and no frame is late. The specification now says so.
+2. **Make `LocalView::create` faster** in `fdb`, for simple filters whose rows need no sorting.
+
+I recommend the first one, and no other change of the design. The decision is open.
+
+**The limits for the second thread stay as they are.** 1,000 changed rows take 0.7 to 3.2 ms, which fits into a frame, and 10,000 take 9 to 29 ms, which does not. A snapshot of 10,000 rows takes 0.9 ms, so this limit could be higher.
+
+### Compared with the first benchmark
+
+The first one had only the two indexes. With real rows, 1,000 changes take 2.6 times as long in a table of 2,000 rows, twice as long with 10,000, and about the same from 100,000 on. In small tables, reading and comparing the columns costs more than the indexes. The estimate of 15 MB for `fdb-query` was right (16 MB). Arrow and the rest of the library add another 5 MB.
+
+### Open
+
+- **The decision about searches that find most rows,** see above.
+- **Views with a join** take more than 20 ms to create. They belong on the second thread too, but only new parameters can be computed there. `add_view` has no such version yet.
+- **One time stands out:** in the first of seven runs, one search took 46 ms to create instead of 2 ms. It did not happen again, and I do not know the reason.
+- **Nothing here goes through another process.** Those times come with A2.

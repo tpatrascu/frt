@@ -1,8 +1,8 @@
 # FRT: app library, V1
 
-**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Status:** draft for discussion, 2026-12-23. Step A1 of the [order of work](#10-order-of-work) is implemented ([results](../plans/app_a1_results.md)), the rest is not.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 7 and 8. Everything visible is in the [UI document](frt_ui.md).
-**Based on:** a benchmark of the two indexes ([appendix A](#appendix-a-measurements)).
+**Based on:** measurements of the implemented parts ([appendix A](#appendix-a-measurements)).
 **Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
 
 ## 1. Summary
@@ -104,10 +104,10 @@ struct LiveTable<R: Row> {
 
 | Rows changed and moved at once | 10,000 rows in the list | 100,000 rows | 1,000,000 rows |
 | --- | --- | --- | --- |
-| 100 | 0.04 ms | 0.16 ms | 0.5 ms |
-| 1,000 | 0.4 ms | 1.5 ms | 4 ms |
-| 10,000 | 4 ms | 15 ms | 30 ms |
-| Build both indexes from a snapshot | 0.9 ms | 11 ms | 270 ms |
+| 100 | 0.09 ms | 0.2 ms | 0.3 ms |
+| 1,000 | 0.8 ms | 1.5 ms | 3.2 ms |
+| 10,000 | 9 ms | 14 ms | 29 ms |
+| Take over a snapshot | 0.9 ms | 12 ms | 170 ms |
 
 This answers the open question in the [UI document](frt_ui.md#45-large-changes): **up to about 1,000 changed rows, the UI thread does the work itself.** Above that, and for snapshots of more than about 10,000 rows, a second thread prepares the new version.
 
@@ -139,12 +139,12 @@ local_view! {
 - **Input** is the bundle from the store. It contains rows added and removed, which is what DBSP expects. Staged changes by key enter the same way, so a total can include a form that is not committed yet. A view cannot read a table directly, because the app does not have its rows.
 - **Staged changes show in lists:** queries over one table whose rows contain its key, as far as the parameters do not say it already. A changed row stays in its list until the commit, even if `WHERE` no longer applies, as [on the screen](frt_ui.md#46-edits-by-the-user). A new row is in the list only if `WHERE` applies. Totals, joins and queries with `LIMIT` from the store show only what is saved. A view over a list can compute the same with the staged changes.
 - **Result** is a `LiveTable` like any other. All views of a frame are computed from the same version. A `LocalViewSet` has the live queries and the views over them, and moves them to the next version together.
-- **A new parameter,** such as the next letter in a search field, computes that view again from the rows in memory. Only changes of the data are incremental. A slow view can be computed on a second thread. Until it is ready, the one with the old parameter follows all changes.
+- **A new parameter,** such as the next letter in a search field, computes that view again from the rows in memory. Only changes of the data are incremental. A slow view can be computed on a second thread (`prepare_params`). Until it is ready, the one with the old parameter follows all changes. **Search fields should do that:** over 10,000 rows, a search that finds 1,000 needs 2 ms, but one that finds 8,000 needs 5 to 8 ms, and the first letters of a search find the most.
 - **Joins and sums keep state** in the app's memory and count toward its limit. Large ones belong in the store. Creating a view needs up to three times as much memory as keeping it, or more for sums.
 - **If a change fails,** for example because the memory is used up, the view stays as it was but now misses this change. It must be created again before it shows new data (`rebuild`). Views that read it wait until then and keep their rows too. If two rows have the same key, the view ends, because its `key:` is wrong.
 - **Rights do not change.** The app computes only with rows that it was given.
 
-The example is a design. In a [trial of fdb](../../fdb/specs/crates.md#appendix-a-the-trial) with 10,000 rows, a search was created in less than 2 ms and a join in 22 ms, and a change of one row took 4 to 62 µs. So a new letter in a search field fits into a frame, but a new parameter for a join may not. The library adds about 15 MB to a program.
+With 10,000 rows, a search is created in 2 to 6 ms and a join in 20 to 24 ms. A change of one row takes less than 0.1 ms, together with the live query ([appendix A](#appendix-a-measurements)). So a new parameter for a join does not fit into a frame. Live tables and commands add about 5 MB to a program, and the first view in the app another 16 MB.
 
 ## 5. Commands
 
@@ -306,13 +306,43 @@ A1 belongs to step 1 of the [runtime design](frt_design_v1.md#13-order-of-work),
 
 ## Appendix A: measurements
 
-Made on 2026-12-23 on an i7-1165G7, one thread, release build. The program contains only the two indexes: Rust's `HashMap` with a key of two numbers, and a sorted list in blocks of up to 64 entries with counts. Rows get a new random sort value, so every one of them moves. Median of 60 rounds, or 15 for 10,000 rows. A compiler was running at the same time.
+Made on 2026-12-26 on an i7-1165G7 with `cargo run --locked --release -p frt-sim --example app_times`. The computer was 92 to 96 % idle. Each number is the median of 20 to 500 rounds, and the highest of three such runs. The slowest of 20 rounds was mostly 1.1 to 2.4 times as slow, and up to 7 times for a single row.
 
-| Rows | Build `by_key` | Build `order` | 1 row | 100 rows | 1,000 rows | 10,000 rows | Row at a position |
+**A `LiveTable`** with a key of two numbers, a text of 28 to 37 bytes, a `bool` and two numbers. All rows are in Arrow columns.
+
+| Rows | Snapshot | 1 row | 100 rows | 1,000 rows | 10,000 rows | Row at a position | Position of a key |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 2,000 | 0.06 ms | 0.07 ms | Below 1 µs | 0.03 ms | 0.27 ms | | 0.05 µs |
-| 10,000 | 0.35 ms | 0.51 ms | 1 µs | 0.04 ms | 0.41 ms | 4.2 ms | 0.07 µs |
-| 100,000 | 4.2 ms | 6.7 ms | 4 µs | 0.16 ms | 1.5 ms | 15 ms | 0.16 µs |
-| 1,000,000 | 184 ms | 90 ms | 7 µs | 0.49 ms | 4.0 ms | 30 ms | 0.25 µs |
+| 2,000 | 0.25 ms | 12 µs | 0.14 ms | 0.7 ms | | 0.07 µs | 0.09 µs |
+| 10,000 | 0.9 ms | 7 µs | 0.09 ms | 0.8 ms | 8.6 ms | 0.09 µs | 0.14 µs |
+| 100,000 | 12 ms | 8 µs | 0.20 ms | 1.5 ms | 14 ms | 0.13 µs | 0.25 µs |
+| 1,000,000 | 172 ms | 15 µs | 0.33 ms | 3.2 ms | 29 ms | 0.38 µs | 0.87 µs |
 
-**Not included:** reading keys and sort values out of Arrow columns, bindings and layout. **Not tested:** all macros, windows over long lists, and the tools.
+All rows move here. If they keep their place in the list, it takes about half as long. When a batch is mostly unused, copying its last 2,047 rows takes 0.3 ms.
+
+**Views over 10,000 rows.** The times for changes include the live query, which alone needs 9 µs for one row and 0.1 ms for 100.
+
+| View | Create | 1 row | 100 rows | 1 staged row | Memory |
+| --- | --- | --- | --- | --- | --- |
+| `ILIKE`, finds 1,000 rows | 1.9 ms | 0.02 ms | 0.2 ms | 0.05 ms | 0.2 MiB |
+| `ILIKE`, finds 8,000 rows | 5.5 ms | 0.05 ms | 0.3 ms | 0.02 ms | 1.6 MiB |
+| Filter, 7,500 rows | 6.9 ms | 0.07 ms | 0.4 ms | 0.08 ms | 1.5 MiB |
+| Sums of 50 groups | 6.1 ms | 0.09 ms | 0.35 ms | 0.03 ms | Below 0.1 MiB |
+| `LIMIT 50` | 8.1 ms | 0.04 ms | 0.5 ms | 0.06 ms | 2.3 MiB |
+| Join with 50 lists | 24 ms | 0.08 ms | 0.6 ms | 0.09 ms | 4.7 MiB |
+| Total of the first search | 0.5 ms | 0.02 ms | 0.3 ms | 0.06 ms | Below 0.1 MiB |
+
+**Commands** with 10,000 rows in a store in the same process, which does not wait for the disk:
+
+| Command | Time |
+| --- | --- |
+| Read a row | 0.09 ms |
+| Read, check and update by key | 0.53 ms |
+| Add to a column by key | 0.41 ms |
+| The same in SQL | 0.43 ms |
+| Read, check and update without a store, so only the library | 1 µs |
+
+**Size of a program,** release build without symbols: 0.35 MB if it does nothing, 5.3 MB with a live table and a command, and 21.2 MB with a live table and a view.
+
+**Compile time** of a small app after a change in `schema.sql`, or in its code: `cargo check` 0.2 s, a debug build 5.6 s. Nearly all of the latter is linking the 276 MB with debug information, on a network drive.
+
+**Not included:** bindings, layout, and the way between processes.

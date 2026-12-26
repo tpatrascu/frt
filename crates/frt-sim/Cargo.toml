@@ -19,6 +19,7 @@ masonry = "0.5.0"
 masonry_core = "0.5.0"
 
 [dev-dependencies]
+frt-app = { workspace = true, features = ["in-process-store"] }
 libc = "0.2"
 
 [build-dependencies]
