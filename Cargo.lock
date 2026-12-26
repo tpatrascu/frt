@@ -851,6 +851,9 @@ dependencies = [
 name = "frt-ui"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "fdb-query",
  "fontique",
  "frt-app",
  "imaging",

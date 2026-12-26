@@ -15,6 +15,11 @@ vello_cpu = "=0.4.0"
 fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
 parley = { version = "0.12", features = ["complex-scripts"] }
 
+[dev-dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+fdb-query.workspace = true
+
 [[test]]
 name = "sandbox"
 harness = false
