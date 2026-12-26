@@ -1,0 +1,9 @@
+[package]
+name = "frt-sandbox"
+description = "Linux sandbox profiles, seccomp-BPF compiler, Landlock, bubblewrap, systemd scopes, and syscall listener"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc = "0.2"

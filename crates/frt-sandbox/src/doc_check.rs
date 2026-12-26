@@ -1,0 +1,117 @@
+//! Verification tests ensuring `profiles.rs` stays clean, duplicate-free, well-documented, and
+//! synchronized with `specs/frt_sandbox.md#5`.
+
+use std::collections::HashSet;
+
+use crate::profiles::{
+    Profile, SyscallRule, profile_entries, render_profile_markdown, unconditional_allow_count,
+};
+
+#[test]
+fn all_profiles_have_unique_syscalls_and_non_empty_reasons() {
+    for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+        let entries = profile_entries(profile);
+        let mut seen_nrs = HashSet::new();
+        let mut seen_names = HashSet::new();
+        for e in &entries {
+            assert!(
+                !e.name.trim().is_empty(),
+                "empty syscall name in {profile:?}"
+            );
+            assert!(
+                !e.reason.trim().is_empty(),
+                "syscall `{}` in {profile:?} is missing a reason",
+                e.name
+            );
+            assert!(
+                seen_nrs.insert(e.nr),
+                "duplicate syscall number {} (`{}`) in {profile:?}",
+                e.nr,
+                e.name
+            );
+            assert!(
+                seen_names.insert(e.name),
+                "duplicate syscall name `{}` in {profile:?}",
+                e.name
+            );
+        }
+    }
+}
+
+#[test]
+fn app_profile_matches_exact_54_unconditional_syscalls() {
+    assert_eq!(unconditional_allow_count(Profile::App), 54);
+    assert_eq!(unconditional_allow_count(Profile::AppJit), 54);
+
+    // Dangerous syscalls that must NEVER appear as Allow in App, AppJit, or Store.
+    let never_allow_in_any = [
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept,
+        libc::SYS_ioctl,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_mount,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+        libc::SYS_io_uring_setup,
+        libc::SYS_fork,
+        libc::SYS_vfork,
+        libc::SYS_kill,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_keyctl,
+        libc::SYS_userfaultfd,
+        libc::SYS_seccomp,
+    ];
+    for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+        let entries = profile_entries(profile);
+        for nr in never_allow_in_any {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| e.nr == nr as u32 && e.rule == SyscallRule::Allow),
+                "forbidden syscall {nr} was allowed in {profile:?}"
+            );
+        }
+    }
+
+    // App and AppJit must additionally never allow sendmsg or memfd_create.
+    for profile in [Profile::App, Profile::AppJit] {
+        let entries = profile_entries(profile);
+        for nr in [libc::SYS_sendmsg, libc::SYS_memfd_create] {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| e.nr == nr as u32 && e.rule == SyscallRule::Allow),
+                "syscall {nr} must not be allowed in {profile:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn generated_profile_markdown_contains_every_entry() {
+    for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+        let md = render_profile_markdown(profile);
+        assert!(md.contains(&format!("Profile `{}`", profile.as_str())));
+        for e in profile_entries(profile) {
+            let needle = format!("| {} | `{}` |", e.nr, e.name);
+            assert!(
+                md.contains(&needle),
+                "rendered markdown for {profile:?} missing `{needle}`"
+            );
+            assert!(
+                md.contains(e.reason),
+                "rendered markdown for {profile:?} missing reason for `{}`",
+                e.name
+            );
+        }
+    }
+}

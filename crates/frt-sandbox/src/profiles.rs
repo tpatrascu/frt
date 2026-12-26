@@ -1,0 +1,818 @@
+//! Single source of truth for FRT system-call allowlists.
+//!
+//! The seccomp-BPF filter builder ([`crate::bpf`]), generated profile documentation
+//! ([`render_profile_markdown`]), and the hostile breakout test suite (`frt-escape`, via
+//! [`disallowed_syscalls`]) all read directly from the tables in this file so they can never
+//! drift apart.
+//!
+//! Every entry carries a concrete reason. Adding a new system call requires both a reason and a
+//! test showing why the workload needs it.
+
+use std::fmt::Write as _;
+
+/// Upper bound (inclusive) of x86_64 Linux syscall numbers tested by `frt-escape` and unit tests.
+pub const MAX_TESTED_SYSCALL_NR: u32 = 470;
+
+/// Sandbox profile applied to a launched process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// Standard untrusted application: 54-call allowlist + thread-only `clone`, `PR_SET_MDWE` on,
+    /// no `sendmsg`, read-only package mounts.
+    App,
+    /// Application explicitly granted the `jit` right: identical syscall, filesystem, namespace,
+    /// and handle restrictions as [`Profile::App`], but leaves out `PR_SET_MDWE` and the BPF
+    /// `PROT_EXEC` checks so runtime code generation works.
+    AppJit,
+    /// Database store service wrapping `frt-store`: no network, read-write access only on `/db`,
+    /// allows `sendmsg` and `memfd_create` for IPC shared-memory handles plus the minimal file I/O
+    /// calls needed by `fdb` and `frt-store`.
+    Store,
+}
+
+impl Profile {
+    /// Whether memory-deny-write-execute (`PR_SET_MDWE` + BPF `mmap`/`mprotect` `PROT_EXEC`
+    /// checks) is enforced for this profile.
+    #[must_use]
+    pub const fn mdwe(self) -> bool {
+        match self {
+            Self::App | Self::Store => true,
+            Self::AppJit => false,
+        }
+    }
+
+    /// Stable CLI / display name for this profile.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::AppJit => "app-jit",
+            Self::Store => "store",
+        }
+    }
+
+    /// Parse a CLI profile name (`app`, `app-jit`, `store`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "app" => Some(Self::App),
+            "app-jit" => Some(Self::AppJit),
+            "store" => Some(Self::Store),
+            _ => None,
+        }
+    }
+}
+
+/// Functional grouping matching `specs/frt_sandbox.md#5-system-calls-for-apps`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyscallGroup {
+    Handles,
+    Files,
+    Channels,
+    Waiting,
+    Memory,
+    Threads,
+    Signals,
+    Other,
+    Bootstrap,
+    StoreFiles,
+}
+
+impl SyscallGroup {
+    #[must_use]
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Handles => "Reading and writing open handles",
+            Self::Files => "Files (limited by Landlock)",
+            Self::Channels => "Channels",
+            Self::Waiting => "Waiting",
+            Self::Memory => "Memory",
+            Self::Threads => "Threads",
+            Self::Signals => "Signals",
+            Self::Other => "Other",
+            Self::Bootstrap => "Launcher bootstrap (blocked in Filter 2)",
+            Self::StoreFiles => "Store database I/O and handle creation",
+        }
+    }
+}
+
+/// How the seccomp filter stack handles a listed system call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SyscallRule {
+    /// Allowed unconditionally (subject to `mdwe` argument checks for `mmap`/`mprotect`).
+    Allow,
+    /// Allowed only for thread creation (`CLONE_THREAD` set, high 32 bits zero, no forbidden flags).
+    CloneThreadOnly,
+    /// Rejected in-kernel with a specific `errno` (e.g. `ENOSYS` for `clone3`).
+    ErrNo(i32),
+    /// Allowed temporarily in Filter 1 when handing off a `NEW_LISTENER` FD, then unconditionally
+    /// denied with `EPERM` in Filter 2 before `execve`. Effectively disallowed for the child.
+    DenyInFilter2,
+}
+
+/// One documented system call entry in a sandbox profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyscallEntry {
+    pub nr: u32,
+    pub name: &'static str,
+    pub group: SyscallGroup,
+    pub rule: SyscallRule,
+    pub reason: &'static str,
+}
+
+const fn entry(
+    nr: i64,
+    name: &'static str,
+    group: SyscallGroup,
+    rule: SyscallRule,
+    reason: &'static str,
+) -> SyscallEntry {
+    SyscallEntry {
+        nr: nr as u32,
+        name,
+        group,
+        rule,
+        reason,
+    }
+}
+
+/// Base table for [`Profile::App`] and [`Profile::AppJit`]: the exact 54 unconditional system
+/// calls from `specs/frt_sandbox.md#5`, plus thread-only `clone`, `clone3 -> ENOSYS`, and the two
+/// launcher bootstrap calls (`sendmsg`, `seccomp`) that Filter 2 blocks before `execve`.
+pub const APP_ENTRIES: &[SyscallEntry] = &[
+    // Reading and writing open handles (10)
+    entry(
+        libc::SYS_read,
+        "read",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Read from open package files, pipes, and eventfds",
+    ),
+    entry(
+        libc::SYS_write,
+        "write",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Write to stdout/stderr pipes and eventfds",
+    ),
+    entry(
+        libc::SYS_readv,
+        "readv",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Vectored reads used by libc and Rust standard I/O",
+    ),
+    entry(
+        libc::SYS_writev,
+        "writev",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Vectored writes used by libc and Rust standard I/O",
+    ),
+    entry(
+        libc::SYS_pread64,
+        "pread64",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Positional reads from shared libraries and read-only package assets",
+    ),
+    entry(
+        libc::SYS_lseek,
+        "lseek",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Seek within open read-only package files",
+    ),
+    entry(
+        libc::SYS_close,
+        "close",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Close open file descriptors",
+    ),
+    entry(
+        libc::SYS_fcntl,
+        "fcntl",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Inspect memfd seals (F_GET_SEALS) and manage O_NONBLOCK/FD_CLOEXEC",
+    ),
+    entry(
+        libc::SYS_fstat,
+        "fstat",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Query metadata of open handles (dynamic loader, handle validation, files)",
+    ),
+    entry(
+        libc::SYS_newfstatat,
+        "newfstatat",
+        SyscallGroup::Handles,
+        SyscallRule::Allow,
+        "Stat shared libraries and read-only package paths",
+    ),
+    // Files (limited by Landlock) (2)
+    entry(
+        libc::SYS_openat,
+        "openat",
+        SyscallGroup::Files,
+        SyscallRule::Allow,
+        "Open shared libraries and package files (confined by mounts and Landlock)",
+    ),
+    entry(
+        libc::SYS_access,
+        "access",
+        SyscallGroup::Files,
+        SyscallRule::Allow,
+        "Used by ld.so during dynamic loader startup to probe /etc/ld.so.preload",
+    ),
+    // Channels (3)
+    entry(
+        libc::SYS_recvmsg,
+        "recvmsg",
+        SyscallGroup::Channels,
+        SyscallRule::Allow,
+        "Receive IPC frames and service-provided handles over inherited channels",
+    ),
+    entry(
+        libc::SYS_recvfrom,
+        "recvfrom",
+        SyscallGroup::Channels,
+        SyscallRule::Allow,
+        "Receive plain IPC frames without ancillary data",
+    ),
+    entry(
+        libc::SYS_sendto,
+        "sendto",
+        SyscallGroup::Channels,
+        SyscallRule::Allow,
+        "Send plain IPC frames (cannot pass file descriptors; no socket syscall exists)",
+    ),
+    // Waiting (11)
+    entry(
+        libc::SYS_poll,
+        "poll",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Wait on open channels and pipes",
+    ),
+    entry(
+        libc::SYS_ppoll,
+        "ppoll",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Wait on open channels with nanosecond timeouts",
+    ),
+    entry(
+        libc::SYS_epoll_create1,
+        "epoll_create1",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Create epoll instance for the app IPC event loop",
+    ),
+    entry(
+        libc::SYS_epoll_ctl,
+        "epoll_ctl",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Register, update, and remove channel/timer/event FDs in epoll",
+    ),
+    entry(
+        libc::SYS_epoll_wait,
+        "epoll_wait",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Block with zero idle wakeups until an IPC channel or timer is ready",
+    ),
+    entry(
+        libc::SYS_eventfd2,
+        "eventfd2",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Cross-thread wakeups inside the app IPC loop",
+    ),
+    entry(
+        libc::SYS_timerfd_create,
+        "timerfd_create",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Create deadline timers for IPC call timeouts",
+    ),
+    entry(
+        libc::SYS_timerfd_settime,
+        "timerfd_settime",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Arm or disarm IPC deadline timers",
+    ),
+    entry(
+        libc::SYS_timerfd_gettime,
+        "timerfd_gettime",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Query remaining time on IPC deadline timers",
+    ),
+    entry(
+        libc::SYS_nanosleep,
+        "nanosleep",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Thread sleeping via Rust std::thread::sleep",
+    ),
+    entry(
+        libc::SYS_clock_nanosleep,
+        "clock_nanosleep",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Clock-specific sleeping used by glibc",
+    ),
+    // Memory (7)
+    entry(
+        libc::SYS_mmap,
+        "mmap",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Map heap, stacks, libraries, and IPC shared memory (W+X rejected unless JIT)",
+    ),
+    entry(
+        libc::SYS_munmap,
+        "munmap",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Release memory mappings and unmap sealed IPC buffers",
+    ),
+    entry(
+        libc::SYS_mremap,
+        "mremap",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Resize large heap allocations efficiently",
+    ),
+    entry(
+        libc::SYS_mprotect,
+        "mprotect",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Set RELRO read-only segments and thread guard pages (PROT_EXEC rejected unless JIT)",
+    ),
+    entry(
+        libc::SYS_madvise,
+        "madvise",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Set MADV_DONTFORK on IPC buffers and return unused heap pages",
+    ),
+    entry(
+        libc::SYS_brk,
+        "brk",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Program break heap growth used by glibc malloc",
+    ),
+    entry(
+        libc::SYS_membarrier,
+        "membarrier",
+        SyscallGroup::Memory,
+        SyscallRule::Allow,
+        "Process-wide memory barrier used by concurrency primitives",
+    ),
+    // Threads (10 unconditional + clone + clone3)
+    entry(
+        libc::SYS_clone,
+        "clone",
+        SyscallGroup::Threads,
+        SyscallRule::CloneThreadOnly,
+        "Spawn worker threads only (requires CLONE_THREAD; forbids namespaces, ptrace, fork)",
+    ),
+    entry(
+        libc::SYS_clone3,
+        "clone3",
+        SyscallGroup::Threads,
+        SyscallRule::ErrNo(libc::ENOSYS),
+        "Return ENOSYS so glibc falls back to clone whose flags seccomp can inspect",
+    ),
+    entry(
+        libc::SYS_futex,
+        "futex",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Mutexes, condition variables, and thread parking",
+    ),
+    entry(
+        libc::SYS_set_robust_list,
+        "set_robust_list",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Register robust futex list on thread startup",
+    ),
+    entry(
+        libc::SYS_rseq,
+        "rseq",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Register restartable sequence area during glibc thread startup",
+    ),
+    entry(
+        libc::SYS_sched_yield,
+        "sched_yield",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Yield processor time during lock contention",
+    ),
+    entry(
+        libc::SYS_sched_getaffinity,
+        "sched_getaffinity",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Query available CPUs for thread-pool sizing",
+    ),
+    entry(
+        libc::SYS_gettid,
+        "gettid",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Retrieve caller thread ID",
+    ),
+    entry(
+        libc::SYS_getpid,
+        "getpid",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Retrieve process ID (always 1 inside the PID namespace)",
+    ),
+    entry(
+        libc::SYS_exit,
+        "exit",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Exit a single worker thread",
+    ),
+    entry(
+        libc::SYS_exit_group,
+        "exit_group",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Terminate the process cleanly",
+    ),
+    entry(
+        libc::SYS_tgkill,
+        "tgkill",
+        SyscallGroup::Threads,
+        SyscallRule::Allow,
+        "Deliver abort/panic signal within the process thread group",
+    ),
+    // Signals (5)
+    entry(
+        libc::SYS_rt_sigaction,
+        "rt_sigaction",
+        SyscallGroup::Signals,
+        SyscallRule::Allow,
+        "Install Rust panic and stack-overflow signal handlers",
+    ),
+    entry(
+        libc::SYS_rt_sigprocmask,
+        "rt_sigprocmask",
+        SyscallGroup::Signals,
+        SyscallRule::Allow,
+        "Manage signal masks during thread startup and abort handling",
+    ),
+    entry(
+        libc::SYS_rt_sigreturn,
+        "rt_sigreturn",
+        SyscallGroup::Signals,
+        SyscallRule::Allow,
+        "Return from a signal handler frame",
+    ),
+    entry(
+        libc::SYS_sigaltstack,
+        "sigaltstack",
+        SyscallGroup::Signals,
+        SyscallRule::Allow,
+        "Install alternate stack for stack-overflow detection",
+    ),
+    entry(
+        libc::SYS_restart_syscall,
+        "restart_syscall",
+        SyscallGroup::Signals,
+        SyscallRule::Allow,
+        "Kernel-restarted interruptible sleeps and waits",
+    ),
+    // Other (6)
+    entry(
+        libc::SYS_clock_gettime,
+        "clock_gettime",
+        SyscallGroup::Other,
+        SyscallRule::Allow,
+        "Read monotonic and realtime clocks (fallback when not served by vDSO)",
+    ),
+    entry(
+        libc::SYS_getrandom,
+        "getrandom",
+        SyscallGroup::Other,
+        SyscallRule::Allow,
+        "Obtain random bytes for hash seeding and crypto without /dev/urandom",
+    ),
+    entry(
+        libc::SYS_prlimit64,
+        "prlimit64",
+        SyscallGroup::Other,
+        SyscallRule::Allow,
+        "Query stack size limit during Rust and glibc initialization",
+    ),
+    entry(
+        libc::SYS_arch_prctl,
+        "arch_prctl",
+        SyscallGroup::Other,
+        SyscallRule::Allow,
+        "Configure x86_64 FS base for thread-local storage in ld.so",
+    ),
+    entry(
+        libc::SYS_set_tid_address,
+        "set_tid_address",
+        SyscallGroup::Other,
+        SyscallRule::Allow,
+        "Register clear-tid address during thread and process startup",
+    ),
+    entry(
+        libc::SYS_execve,
+        "execve",
+        SyscallGroup::Other,
+        SyscallRule::Allow,
+        "Used by frt-launch to execute the target; Landlock restricts execution to self",
+    ),
+    // Launcher bootstrap calls (allowed temporarily in Filter 1 when listener handoff is active,
+    // unconditionally blocked with EPERM in Filter 2 before execve)
+    entry(
+        libc::SYS_sendmsg,
+        "sendmsg",
+        SyscallGroup::Bootstrap,
+        SyscallRule::DenyInFilter2,
+        "Temporarily used by frt-launch to pass the seccomp listener FD; blocked in Filter 2",
+    ),
+    entry(
+        libc::SYS_seccomp,
+        "seccomp",
+        SyscallGroup::Bootstrap,
+        SyscallRule::DenyInFilter2,
+        "Temporarily used by frt-launch to install Filter 2; blocked in Filter 2",
+    ),
+];
+
+/// Additional system calls permitted for [`Profile::Store`] beyond [`Profile::App`].
+///
+/// Phase E profiles a real `frt-store` + `fdb` workload under `strace -f -c` and locks this list
+/// down to the exact minimal set required for database I/O and IPC handle transfer.
+pub const STORE_EXTRA_ENTRIES: &[SyscallEntry] = &[
+    entry(
+        libc::SYS_sendmsg,
+        "sendmsg",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Pass sealed shared-memory region, buffer, and staging FDs to apps over IPC",
+    ),
+    entry(
+        libc::SYS_memfd_create,
+        "memfd_create",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Allocate anonymous shared-memory regions and buffers for zero-copy IPC",
+    ),
+    entry(
+        libc::SYS_pwrite64,
+        "pwrite64",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Positional writes to fdb database and WAL files inside /db",
+    ),
+    entry(
+        libc::SYS_ftruncate,
+        "ftruncate",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Size memfd shared-memory regions and truncate fdb database/WAL files",
+    ),
+    entry(
+        libc::SYS_fsync,
+        "fsync",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Sync database files and /db directory on durable commit",
+    ),
+    entry(
+        libc::SYS_fdatasync,
+        "fdatasync",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Flush database page and WAL data to disk on commit",
+    ),
+    entry(
+        libc::SYS_unlinkat,
+        "unlinkat",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Remove obsolete WAL, lock, or temporary files inside /db",
+    ),
+    entry(
+        libc::SYS_renameat,
+        "renameat",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Atomically replace database files during VACUUM/compaction inside /db",
+    ),
+    entry(
+        libc::SYS_renameat2,
+        "renameat2",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Atomically rename database files inside /db",
+    ),
+    entry(
+        libc::SYS_mkdirat,
+        "mkdirat",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Create subdirectories inside /db if needed during store initialization",
+    ),
+    entry(
+        libc::SYS_getdents64,
+        "getdents64",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Enumerate files inside /db during store startup and recovery",
+    ),
+    entry(
+        libc::SYS_flock,
+        "flock",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Acquire advisory file lock on the database inside /db",
+    ),
+    entry(
+        libc::SYS_statx,
+        "statx",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Query extended file metadata in Rust std::fs on /db files",
+    ),
+];
+
+/// Return the full ordered syscall table for `profile`.
+///
+/// For [`Profile::Store`], `sendmsg` is upgraded from [`SyscallRule::DenyInFilter2`] to
+/// [`SyscallRule::Allow`] so the store can send shared-memory FDs to apps, while `seccomp` stays
+/// [`SyscallRule::DenyInFilter2`] so the store cannot install additional filters.
+#[must_use]
+pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
+    match profile {
+        Profile::App | Profile::AppJit => APP_ENTRIES.to_vec(),
+        Profile::Store => {
+            let mut out = Vec::with_capacity(APP_ENTRIES.len() + STORE_EXTRA_ENTRIES.len());
+            for &e in APP_ENTRIES {
+                if e.nr == libc::SYS_sendmsg as u32 {
+                    // Replaced by the Store `Allow` entry in STORE_EXTRA_ENTRIES.
+                    continue;
+                }
+                out.push(e);
+            }
+            out.extend_from_slice(STORE_EXTRA_ENTRIES);
+            out
+        }
+    }
+}
+
+/// Iterate every x86_64 syscall number in `0..=MAX_TESTED_SYSCALL_NR` that is NOT permitted by
+/// `profile` (after both filters are installed).
+///
+/// Entries with [`SyscallRule::ErrNo`] (such as `clone3`) and [`SyscallRule::DenyInFilter2`]
+/// (such as `sendmsg` and `seccomp`) ARE included here so `frt-escape` verifies every one of them
+/// fails with `EPERM` or `ENOSYS`. Entries with [`SyscallRule::Allow`] and
+/// [`SyscallRule::CloneThreadOnly`] are excluded (`clone` is tested with disallowed flags
+/// separately).
+#[must_use]
+pub fn disallowed_syscalls(profile: Profile) -> Vec<u32> {
+    let entries = profile_entries(profile);
+    let mut allowed = [false; (MAX_TESTED_SYSCALL_NR as usize) + 1];
+    for e in entries {
+        if matches!(e.rule, SyscallRule::Allow | SyscallRule::CloneThreadOnly)
+            && (e.nr as usize) < allowed.len()
+        {
+            allowed[e.nr as usize] = true;
+        }
+    }
+    (0..=MAX_TESTED_SYSCALL_NR)
+        .filter(|&nr| !allowed[nr as usize])
+        .collect()
+}
+
+/// Count the unconditional [`SyscallRule::Allow`] entries in a profile.
+#[must_use]
+pub fn unconditional_allow_count(profile: Profile) -> usize {
+    profile_entries(profile)
+        .into_iter()
+        .filter(|e| e.rule == SyscallRule::Allow)
+        .count()
+}
+
+/// Best-effort human-readable name for a Linux x86_64 syscall number (for logs and diagnostics).
+#[must_use]
+pub fn syscall_name(nr: u32) -> &'static str {
+    for e in APP_ENTRIES {
+        if e.nr == nr {
+            return e.name;
+        }
+    }
+    for e in STORE_EXTRA_ENTRIES {
+        if e.nr == nr {
+            return e.name;
+        }
+    }
+    match i64::from(nr) {
+        libc::SYS_socket => "socket",
+        libc::SYS_connect => "connect",
+        libc::SYS_accept => "accept",
+        libc::SYS_bind => "bind",
+        libc::SYS_listen => "listen",
+        libc::SYS_socketpair => "socketpair",
+        libc::SYS_setsockopt => "setsockopt",
+        libc::SYS_getsockopt => "getsockopt",
+        libc::SYS_ioctl => "ioctl",
+        libc::SYS_fork => "fork",
+        libc::SYS_vfork => "vfork",
+        libc::SYS_kill => "kill",
+        libc::SYS_ptrace => "ptrace",
+        libc::SYS_mount => "mount",
+        libc::SYS_unshare => "unshare",
+        libc::SYS_setns => "setns",
+        libc::SYS_bpf => "bpf",
+        libc::SYS_perf_event_open => "perf_event_open",
+        libc::SYS_keyctl => "keyctl",
+        libc::SYS_userfaultfd => "userfaultfd",
+        libc::SYS_process_vm_readv => "process_vm_readv",
+        libc::SYS_process_vm_writev => "process_vm_writev",
+        libc::SYS_pidfd_open => "pidfd_open",
+        libc::SYS_pidfd_getfd => "pidfd_getfd",
+        libc::SYS_pidfd_send_signal => "pidfd_send_signal",
+        libc::SYS_io_uring_setup => "io_uring_setup",
+        libc::SYS_io_uring_enter => "io_uring_enter",
+        libc::SYS_io_uring_register => "io_uring_register",
+        libc::SYS_close_range => "close_range",
+        libc::SYS_landlock_create_ruleset => "landlock_create_ruleset",
+        libc::SYS_landlock_add_rule => "landlock_add_rule",
+        libc::SYS_landlock_restrict_self => "landlock_restrict_self",
+        libc::SYS_prctl => "prctl",
+        libc::SYS_execveat => "execveat",
+        libc::SYS_open => "open",
+        libc::SYS_stat => "stat",
+        libc::SYS_lstat => "lstat",
+        libc::SYS_readlink => "readlink",
+        libc::SYS_readlinkat => "readlinkat",
+        libc::SYS_getcwd => "getcwd",
+        libc::SYS_getuid => "getuid",
+        libc::SYS_geteuid => "geteuid",
+        libc::SYS_getgid => "getgid",
+        libc::SYS_getegid => "getegid",
+        libc::SYS_uname => "uname",
+        libc::SYS_dup => "dup",
+        libc::SYS_dup2 => "dup2",
+        libc::SYS_dup3 => "dup3",
+        libc::SYS_pipe => "pipe",
+        libc::SYS_pipe2 => "pipe2",
+        libc::SYS_fchmod => "fchmod",
+        libc::SYS_fchown => "fchown",
+        libc::SYS_fallocate => "fallocate",
+        libc::SYS_memfd_secret => "memfd_secret",
+        _ => "unknown",
+    }
+}
+
+/// Render a Markdown summary table for `profile` directly from [`profile_entries`].
+#[must_use]
+pub fn render_profile_markdown(profile: Profile) -> String {
+    let entries = profile_entries(profile);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "### Profile `{}` (MDWE: {})\n",
+        profile.as_str(),
+        if profile.mdwe() { "on" } else { "off" }
+    );
+    let _ = writeln!(out, "| # | Syscall | Group | Rule | Reason |");
+    let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+    for e in entries {
+        let rule_str = match e.rule {
+            SyscallRule::Allow => "Allow".to_owned(),
+            SyscallRule::CloneThreadOnly => "Allow (CLONE_THREAD only)".to_owned(),
+            SyscallRule::ErrNo(errno) => format!("ErrNo({errno})"),
+            SyscallRule::DenyInFilter2 => "Deny in Filter 2 (EPERM)".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "| {} | `{}` | {} | {} | {} |",
+            e.nr,
+            e.name,
+            e.group.title(),
+            rule_str,
+            e.reason
+        );
+    }
+    out
+}

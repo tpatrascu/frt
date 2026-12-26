@@ -6,6 +6,7 @@ members = [
     "crates/frt-sim",
     "crates/frt-ipc",
     "crates/frt-ipc-gen",
+    "crates/frt-sandbox",
 ]
 
 [workspace.package]
