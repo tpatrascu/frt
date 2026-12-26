@@ -346,8 +346,48 @@ fn run_bench_refused_1000() {
     println!("refused_1000_us={dt_us}");
 }
 
-// Exercise revocation of direct channels from inside an installed package.
-fn hold_database(name: &str, count: usize) {
+fn script_value(text: &str) -> DbValue {
+    if let Ok(flag) = text.parse() {
+        DbValue::Bool(flag)
+    } else if let Ok(number) = text.parse() {
+        DbValue::Int64(number)
+    } else {
+        DbValue::Text(text.replace('_', " "))
+    }
+}
+
+/// Repeat the query until `done` accepts the reply. Other processes change the database meanwhile.
+fn script_query(
+    db: &DbClient<frt_ipc::AppChannel>,
+    query: &str,
+    params: &[&str],
+    done: impl Fn(&QueryReply) -> bool,
+) -> QueryReply {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let params = params
+            .iter()
+            .map(|p| DbValue::UInt64(p.parse().unwrap()))
+            .collect();
+        let reply = db.query(query.parse().unwrap(), params).unwrap();
+        if done(&reply) {
+            return reply;
+        }
+        assert!(Instant::now() < deadline, "last reply {reply:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Run one command per argument, so that a test can say what an installed app does:
+/// - `open NAME`: request a database. The commands below use the one opened last
+/// - `denied NAME`: the request must be denied
+/// - `rows QUERY COUNT PARAM...`: repeat the query until it has that many rows, and print them
+/// - `cut QUERY PARAM...`: repeat the query until its rights are revoked
+/// - `insert TABLE SPACE ID COLUMN=VALUE...`: must be committed. `_` in a text means a space
+/// - `event`: wait for `Broker::Revoked` and print its grant
+/// - `closed`: every open database channel must end, and calls on it must fail
+/// - `hold`: wait until the broker closes its channel
+fn run_script(commands: &[String]) {
     use frt_broker::proto::broker::Event;
     let fd = unsafe { OwnedFd::from_raw_fd(3) };
     let driver = AppLoop::spawn(|| {}).unwrap();
@@ -358,37 +398,92 @@ fn hold_database(name: &str, count: usize) {
     );
     assert_eq!(ch.wait_handshake(), Ok(2));
     let broker = BrokerClient::new(ch.clone());
-    let mut channels = Vec::new();
-    for _ in 0..count {
-        let RequestDatabaseReply::Granted { channel } =
-            broker.request_database(name.to_owned()).unwrap()
-        else {
-            panic!("expected grant")
-        };
-        let sock = Socket::from_owned_fd(channel.into_owned_fd(), false).unwrap();
-        let db = driver.add_channel(sock, 1, ChannelMode::AppToService);
-        assert_eq!(db.wait_handshake(), Ok(1));
-        channels.push(db);
+    // The store recognizes a repeated batch by session and number, so each run needs its own.
+    let session = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
+    let mut dbs = Vec::new();
+    let mut seq = 0;
+    for command in commands {
+        let words: Vec<_> = command.split_whitespace().collect();
+        match words.as_slice() {
+            ["open", name] => {
+                let reply = broker.request_database((*name).to_owned()).unwrap();
+                let RequestDatabaseReply::Granted { channel } = reply else {
+                    panic!("expected a grant for {name}")
+                };
+                let sock = Socket::from_owned_fd(channel.into_owned_fd(), false).unwrap();
+                let db = driver.add_channel(sock, 1, ChannelMode::AppToService);
+                assert_eq!(db.wait_handshake(), Ok(1));
+                dbs.push(DbClient::new(db));
+            }
+            ["denied", name] => {
+                let reply = broker.request_database((*name).to_owned());
+                assert!(
+                    matches!(reply, Ok(RequestDatabaseReply::Denied)),
+                    "{name}: {reply:?}"
+                );
+            }
+            ["rows", query, count, params @ ..] => {
+                let count: usize = count.parse().unwrap();
+                let reply = script_query(
+                    dbs.last().unwrap(),
+                    query,
+                    params,
+                    |r| matches!(r, QueryReply::Rows(r) if r.rows.len() == count),
+                );
+                println!("{reply:?}");
+            }
+            ["cut", query, params @ ..] => {
+                script_query(dbs.last().unwrap(), query, params, |r| {
+                    matches!(r, QueryReply::Revoked)
+                });
+                println!("cut {query}");
+            }
+            ["insert", table, space, id, fields @ ..] => {
+                let key = [space, id].map(|k| DbValue::UInt64(k.parse().unwrap()));
+                let row = DbRowStep {
+                    table: (*table).to_owned(),
+                    op: 0,
+                    key: key.to_vec(),
+                    set: fields
+                        .iter()
+                        .map(|f| f.split_once('=').unwrap())
+                        .map(|(column, value)| DbField {
+                            column: column.to_owned(),
+                            value: script_value(value),
+                        })
+                        .collect(),
+                };
+                seq += 1;
+                let db = dbs.last().unwrap();
+                let reply = db
+                    .submit(session, seq, vec![DbBatchStep::Row(row)])
+                    .unwrap();
+                assert!(matches!(reply, SubmitReply::Committed { .. }), "{reply:?}");
+            }
+            ["event"] => {
+                let event = ch.recv_event().expect("expected a revocation");
+                let Event::Revoked { grant } =
+                    Event::decode(2, event.event_id, &event.payload, event.handles).unwrap();
+                println!("revoked {grant}");
+            }
+            ["closed"] => {
+                for db in dbs.drain(..) {
+                    let ch = db.into_inner();
+                    assert!(ch.recv_event().is_none());
+                    assert!(DbClient::new(ch).query(0, vec![]).is_err());
+                }
+            }
+            ["hold"] => assert!(ch.recv_event().is_none(), "expected the end of the channel"),
+            _ => panic!("unknown command {command:?}"),
+        }
     }
-    let event = ch.recv_event().expect("expected revocation");
-    let Event::Revoked { grant } =
-        Event::decode(2, event.event_id, &event.payload, event.handles).unwrap();
-    assert!(matches!(
-        broker.request_database(name.to_owned()),
-        Ok(RequestDatabaseReply::Denied)
-    ));
-    for db in channels {
-        assert!(db.recv_event().is_none());
-        assert!(DbClient::new(db).query(0, vec![]).is_err());
-    }
-    println!("revoked {grant}");
     driver.shutdown();
 }
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.as_slice() {
-        [flag, db, n] if flag == "--hold-database" => hold_database(db, n.parse().unwrap()),
+        [flag, commands @ ..] if flag == "--script" => run_script(commands),
         [flag, db] if flag == "--request-denied" => run_request_denied(db),
         [flag, db] if flag == "--db-roundtrip" => run_db_roundtrip(db, false),
         [flag, db] if flag == "--db-while-broker-idle" => run_db_roundtrip(db, true),

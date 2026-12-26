@@ -79,6 +79,10 @@ pub enum WriteFault {
     FailAfterRenameBeforeDirSync,
 }
 
+/// Called with a name between the durable steps of package management. Only the crash tests set
+/// one, to stop the process there without any cleanup.
+pub type StepHook = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
+
 /// Errors returned while locking, loading, validating, or saving `BrokerState`.
 #[derive(Debug)]
 pub enum StateError {
@@ -497,6 +501,7 @@ pub struct StateStore {
     broker_dir_fd: OwnedFd,
     lock_fd: OwnedFd,
     next_fault: Option<WriteFault>,
+    step_hook: Option<StepHook>,
 }
 
 impl Drop for StateStore {
@@ -557,6 +562,7 @@ impl StateStore {
             broker_dir_fd,
             lock_fd,
             next_fault: None,
+            step_hook: None,
         };
         Ok((store, state))
     }
@@ -596,6 +602,16 @@ impl StateStore {
         self.next_fault = fault;
     }
 
+    pub(crate) fn set_step_hook(&mut self, hook: Option<StepHook>) {
+        self.step_hook = hook;
+    }
+
+    pub(crate) fn step(&self, name: &'static str) {
+        if let Some(hook) = &self.step_hook {
+            hook(name);
+        }
+    }
+
     /// Atomically persist `state` as `state.new` (`0600`) -> `fdatasync` -> `rename` ->
     /// `fsync(broker/)`, incrementing `state.generation` on success.
     ///
@@ -628,6 +644,7 @@ impl StateStore {
             "create broker/state.new",
         )?;
         fchmod_fd(new_fd.as_raw_fd(), BROKER_FILE_MODE)?;
+        self.step("state.new created");
 
         if let Some(WriteFault::StopAfterBytes(limit)) = fault {
             let to_write = limit.min(bytes.len());
@@ -657,7 +674,9 @@ impl StateStore {
             return Err(StateError::InjectedFault(WriteFault::FailBeforeRename));
         }
 
+        self.step("state.new synced");
         renameat_fd(dir_fd, STATE_NEW_NAME, dir_fd, STATE_NAME)?;
+        self.step("state renamed");
 
         if matches!(fault, Some(WriteFault::FailAfterRenameBeforeDirSync)) {
             state.generation = next_gen;
@@ -667,6 +686,7 @@ impl StateStore {
         }
 
         fsync_fd(dir_fd, "fsync broker dir")?;
+        self.step("state directory synced");
         state.generation = next_gen;
         Ok(next_gen)
     }

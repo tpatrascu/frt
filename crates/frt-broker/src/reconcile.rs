@@ -148,7 +148,9 @@ impl Manager {
         io::copy(&mut file(dir, pkg::SCHEMA_PATH)?, &mut tmp)?;
         tmp.set_permissions(fs::Permissions::from_mode(0o444))?;
         tmp.sync_all()?;
-        File::open(&self.databases)?.sync_all()
+        File::open(&self.databases)?.sync_all()?;
+        self.step("schema staged");
+        Ok(())
     }
 
     pub fn finish_schema(&self, db: &DatabaseRecord) -> io::Result<()> {
@@ -166,7 +168,9 @@ impl Manager {
             if hash.finalize().as_bytes() != &db.schema_hash {
                 return Err(io::Error::other("missing database schema"));
             }
+            self.step("database directory created");
             fs::rename(tmp, path)?;
+            self.step("schema renamed");
             File::open(&dir)?.sync_all()?;
             File::open(&self.databases)?.sync_all()?;
         }
@@ -194,6 +198,7 @@ impl Manager {
         let (mut child, socket, listener) = spawn_checker(&self.paths, StdioMode::Null)?;
         let index = self.next_id();
         self.control.attach_store(index, None, socket, listener)?;
+        self.step("checker started");
         let reply = self.control.rpc(index, call)?;
         if !child.scoped.wait()?.success() {
             return Err(io::Error::other("checker failed"));
@@ -218,9 +223,11 @@ impl Manager {
         let index = self.next_id();
         self.control
             .attach_store(index, Some(db.id), socket, listener)?;
+        self.step("store started");
         status(self.control.rpc(index, call)?)?;
         self.processes.lock().unwrap().insert_store(name, child);
         self.stores.insert(db.id, index);
+        self.step("store opened");
         Ok(())
     }
 
@@ -298,6 +305,7 @@ impl Manager {
                 format_hex_32(&id)
             )));
         }
+        self.step("rights removed");
         Ok(())
     }
 
@@ -375,6 +383,7 @@ impl Manager {
                 )?,
                 _ => {}
             }
+            self.step("rights written");
             self.command(
                 id,
                 Call::OpenApp {
@@ -384,6 +393,7 @@ impl Manager {
                     queries: sql()?,
                 },
             )?;
+            self.step("queries opened");
         }
         Ok(())
     }

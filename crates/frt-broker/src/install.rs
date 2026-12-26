@@ -134,7 +134,18 @@ pub(crate) struct Manager {
 impl Broker {
     /// Start every persisted database and reconcile rights before returning.
     pub fn open(home: impl AsRef<Path>, paths: BrokerPaths) -> io::Result<Self> {
-        let (disk, state) = StateStore::open(home).map_err(io::Error::other)?;
+        Self::open_with_steps(home, paths, None)
+    }
+
+    /// Like [`Broker::open`], with a hook for the crash tests.
+    #[doc(hidden)]
+    pub fn open_with_steps(
+        home: impl AsRef<Path>,
+        paths: BrokerPaths,
+        steps: Option<StepHook>,
+    ) -> io::Result<Self> {
+        let (mut disk, state) = StateStore::open(home).map_err(io::Error::other)?;
+        disk.set_step_hook(steps);
         let report = StartupChecks::run(&StartupCheckConfig {
             bwrap_path: paths.bwrap_path.clone(),
             launch_bin: Some(paths.launch_bin.clone()),
@@ -295,6 +306,10 @@ impl Manager {
         self.sequence
     }
 
+    pub fn step(&self, name: &'static str) {
+        self.disk.step(name);
+    }
+
     fn startup(&mut self) -> io::Result<()> {
         let (grants, expired) =
             GrantTable::from_state(&self.state, now_unix_secs()).map_err(io::Error::other)?;
@@ -305,6 +320,7 @@ impl Manager {
         pkg::ensure_apps_dir(&self.apps).map_err(io::Error::other)?;
         pkg::cleanup_apps_dir(&self.apps, &referenced_package_hashes(&self.state))
             .map_err(io::Error::other)?;
+        self.step("packages cleaned");
         directory(&self.databases)?;
         let state = self.state.clone();
         for db in &state.databases {
@@ -394,6 +410,7 @@ impl Manager {
         if outcome.revoked_grants.is_empty() {
             return Ok(());
         }
+        self.step("revoked in memory");
         let mut state = self.state.clone();
         let revoked: HashSet<_> = outcome.revoked_grants.iter().map(|g| g.id).collect();
         state.grants.retain(|g| !revoked.contains(&g.id));
@@ -432,12 +449,14 @@ impl Manager {
             {
                 stopped = Err(e)
             }
+            self.step("app stopped");
         }
         self.revoke_stores(&outcome).and(stopped)
     }
 
     fn offer(&mut self, path: &Path) -> io::Result<Offer> {
         let stage = pkg::unpack_file(path, &self.apps).map_err(io::Error::other)?;
+        self.step("package unpacked");
         let manifest = stage.header().parse_manifest().map_err(io::Error::other)?;
         let support = manifest.check_runtime_support();
         support.ensure_installable().map_err(io::Error::other)?;
@@ -612,6 +631,7 @@ impl Manager {
                 self.finish_schema(db)?;
             }
             offer.stage.commit().map_err(io::Error::other)?;
+            self.step("package renamed");
             if let Some(db) = &new_db {
                 self.start_store(db)?;
             }
