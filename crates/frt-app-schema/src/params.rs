@@ -159,15 +159,6 @@ impl Translated {
         });
         Error { at, ..err }
     }
-
-    /// A part of [`Self::sql`] with the names of the developer.
-    pub(crate) fn with_names(&self, part: impl fmt::Display) -> String {
-        // From the last one, so that `$1` does not match the beginning of `$12`.
-        let numbered = self.params.iter().enumerate().rev();
-        numbered.fold(part.to_string(), |text, (no, param)| {
-            text.replace(&format!("${}", no + 1), &param.to_string())
-        })
-    }
 }
 
 fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>> {

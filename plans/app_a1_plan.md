@@ -5,6 +5,7 @@
 - **Results:** record them in `app_a1_results.md` in this directory
 - **Decided:** D1 to D6 ([section 4](#4-decisions)), accepted on 2026-12-25
 - **Waiting on you:** nothing
+- **Changed on 2026-12-26:** parameters of a `live_query!` are allowed everywhere, also inside a `JOIN`, after D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb)
 
 ## 1. Goal
 
@@ -142,11 +143,13 @@ D1 to D6 were accepted on 2026-12-25.
 3. Write `params.rs`:
    - Uses `sqlparser::tokenizer::Tokenizer` to find named parameters (`$name`, `$struct.field`) outside string literals and comments, replacing them deterministically with positional `$1`, `$2`, ... and verifying every declared parameter is valid and mapped to a `DataType`.
 4. Write `split.rs`:
-   - Inspects `WHERE` predicates in a `live_query!` to record which parameterized conditions the store can take out (`col = $i`, `col IN (...)`, `col BETWEEN $i AND $j`, or grouping by `col` in a total, as in [store section 4.2](../specs/frt_store.md#42-one-view-for-many-parameters)), refusing parameters in disallowed live-query positions (such as inside a `JOIN` condition) with a clear error and suggesting `query!`.
+   - Decides how the store follows a `live_query!`, as in [store section 4.2](../specs/frt_store.md#42-one-view-for-many-parameters). For a list (one table, only columns, expressions and `WHERE`), it records the conditions that the store takes out: `=`, `IN`, `BETWEEN`, `<`, `<=`, `>` and `>=` between a column and parameters of the same type, except floating-point numbers. All other queries get a view for each set of values.
+   - Parameters are allowed everywhere, also inside a `JOIN`. Only a parameter alone in `ORDER BY` or `DISTINCT ON` is refused, because its value would mean the position of a column.
+   - The store uses the same function in [phase C of S2](store_s2_plan.md#7-c--lists-without-a-view).
 5. Write `dml.rs`:
    - Parses `INSERT`, `UPDATE` and `DELETE` strings from `tx.sql(...)` against `AppSchema` using the exact refusal rules of `frt-store/src/statement.rs` (`MERGE`, `TRUNCATE`, `ON CONFLICT`, `UPDATE ... FROM`, `DELETE ... USING`, `WITH`, `RETURNING`, changing a key column, multiple statements), and validates all referenced tables, columns and parameter types through `LocalQuery::new` via the same `SELECT` rewrite.
 
-**Exit check.** Valid `schema.sql` files parse into `LocalTable`s that bind in `LocalQuery::new`. Named parameters inside string literals (`'cost is $10'`) are untouched, while `$list.space` translates cleanly. Disallowed live-query parameter positions, missing `space` in shared primary keys, unknown columns in `tx.sql(...)` and every refused DML kind produce clear, specific errors.
+**Exit check.** Valid `schema.sql` files parse into `LocalTable`s that bind in `LocalQuery::new`. Named parameters inside string literals (`'cost is $10'`) are untouched, while `$list.space` translates cleanly. A live-query parameter alone in `ORDER BY` or `DISTINCT ON`, missing `space` in shared primary keys, unknown columns in `tx.sql(...)` and every refused DML kind produce clear, specific errors.
 
 ## 7. C — Proc-macros (`schema!`, `queries!`, `live_query!`, `query!`, `local_view!`)
 
@@ -168,7 +171,7 @@ D1 to D6 were accepted on 2026-12-25.
      - Standalone `local_view!` checks against `schema.sql` tables directly, or accepts an explicit `from OpenTasks(col: Type, ...)` clause and emits a `const` assertion comparing that signature against `OpenTasks::OUTPUT_SCHEMA` so any drift fails to compile.
 4. Error quality ([spec section 9.1](../specs/frt_app.md#91-developers-outside-the-team)): point every compile error directly at the offending SQL literal or identifier span, naming both the cause and how to fix it.
 
-**Exit check.** Example queries from [frt_app.md](../specs/frt_app.md) (`OpenTasks`, `AllEvents` with `window:`, `Found` local view over `OpenTasks`) compile cleanly and generate working `Row<'a>` types. `tests/compile_fail.rs` verifies compile errors (with helpful messages) for: wrong table name, wrong column name, wrong parameter type, `ORDER BY` without `LIMIT`, missing `key:`, missing `window:` on a `large` table, parameter inside a `JOIN` in `live_query!`, and schema drift in standalone `local_view!`.
+**Exit check.** Example queries from [frt_app.md](../specs/frt_app.md) (`OpenTasks`, `AllEvents` with `window:`, `Found` local view over `OpenTasks`) compile cleanly and generate working `Row<'a>` types. `tests/compile_fail.rs` verifies compile errors (with helpful messages) for: wrong table name, wrong column name, wrong parameter type, `ORDER BY` without `LIMIT`, missing `key:`, missing `window:` on a `large` table, parameter alone in `ORDER BY` in `live_query!`, and schema drift in standalone `local_view!`.
 
 ## 8. D — Runtime `LocalViewTable` (DBSP in the app)
 

@@ -4,6 +4,7 @@
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
+**Changed on 2026-12-26:** [4.2](#42-one-view-for-many-parameters) follows the decisions D1 to D3 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -11,7 +12,7 @@
 The store is the only process that opens a database. It turns fdb, which is a library, into a small local server for apps.
 
 - **fdb decides what an app may read and change.** The store says which app is asking, and never decides that itself ([section 3](#3-sessions-and-rights)).
-- **Live queries** share views. Parameters are taken out of a query, so that a thousand lists need one view and not a thousand ([section 4](#4-registered-queries)).
+- **Live queries** are followed step by step. All open lists of an app that differ only in their parameters share one source, which keeps no rows. Totals and joins get a view for each set of values ([section 4](#4-registered-queries)).
 - **Changes wait in the store,** merged by key, until the app takes them ([section 5](#5-live-groups)).
 - **All writes go through one thread,** in one transaction each, together with the record for other devices ([section 6](#6-writing)). With a disk sync, this takes 2.5 ms until the app sees the change.
 - **Large content** such as 3D models of many GB lies next to the database, cut into parts that are read without a copy ([section 9](#9-large-objects)).
@@ -72,7 +73,7 @@ An app gets one session per database. The store sets the app as its user, and th
 
 **When the right to read a table changes,** also to a larger one, fdb drops the materialized views that the app has created on it. Their readers fail with `RightsChanged`, and nothing more is delivered once the change has returned. The store starts new regions and creates what is still allowed again. If the app has lost something, it is told `Revoked`.
 
-**The same holds for shared views,** if each app follows them with a [reader of its own](../../fdb/docs/RUST_API.md#follow-a-view-with-the-rights-of-a-user). fdb then ends the reader of an app that loses its rights, and those of the others go on. The store no longer has to end live queries before it changes rights. The view itself is still dropped together with the user that created it ([4.2](#42-one-view-for-many-parameters)).
+**Other apps are not affected,** because apps do not share views ([4.2](#42-one-view-for-many-parameters)). The store does not have to end live queries before it changes rights.
 
 The store itself works without a user, so it may do everything. Such code exists in only four places: the role check, the outbox, applying changes from other devices, and housekeeping. Live queries are no longer among them, because their changes come from readers with the rights of the app. They are in one file, `own.rs`, so that they can be reviewed together. A test searches the other files for such code.
 
@@ -83,35 +84,46 @@ The store itself works without a user, so it may do everything. Such code exists
 The store prepares each query of a package once, in a session of that app:
 
 1. **fdb checks the rights.** A forbidden table or column looks as if it did not exist, and ends the installation.
-2. **Take out the parameters** ([4.2](#42-one-view-for-many-parameters)).
+2. **Split it** into what fdb follows and what the store checks itself ([4.2](#42-one-view-for-many-parameters)).
 3. **Find the key.** Each live query needs columns that identify a row: the primary key of its table, or the grouping columns. Without them it is refused.
 4. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape, such as `ROW_NUMBER()` over a whole table, gives a warning to the developer.
 
 ### 4.2 One view for many parameters
 
-A materialized view cannot have parameters, and one view for each list would make every commit slower. So the store splits the query:
+A materialized view cannot have parameters. How the store follows a query with parameters depends on its form ([measurements](../plans/store_s2_plan.md), decisions D1 to D3 there):
+
+| Live query | What the store follows | Parameters |
+| --- | --- | --- |
+| **List:** columns, expressions and `WHERE` over one table | One source for all open lists of the app that differ only in the conditions taken out. It keeps no rows: snapshots come from the table, and fdb computes the changes from the changed rows | Conditions are taken out where possible. All other values are written into the text |
+| **Anything else:** totals, joins, subqueries, `DISTINCT`, `LIMIT`, `OVER` | A view for each set of values, in memory | All values are written into the text |
+
+**A list** is split like this:
 
 ```sql
 -- the app registers
 SELECT id, title FROM tasks WHERE space = $1 AND list = $2 AND NOT done
 
--- the store creates one view
+-- the store follows, once for all open lists of this app
 SELECT space, list, id, title FROM tasks WHERE NOT done
--- and filters its changes for each subscriber by (space, list)
+-- and compares each changed row with (space, list) of each open list
+
+-- the store reads each snapshot
+SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 ```
 
-| Condition with a parameter | What the store does |
-| --- | --- |
-| `column = $1`, `column IN ($1, $2)` | Adds the column to the view. Finds subscribers through a hash table, so a changed row costs one lookup, however many lists are open |
-| `column BETWEEN $1 AND $2` | The same with a sorted list of ranges. Used for [long lists](frt_design_v1.md#93-drawing-and-widgets), where scrolling changes only the range |
-| In a total: `SELECT COUNT(*) ... WHERE list = $1` | Groups the view by that column. The subscriber gets its group |
-| Anywhere else, for example within a join condition | Refused for live queries. Allowed as a one-off query |
+**What is taken out:** parts of `WHERE` that are connected by `AND` and compare a column with parameters: `=`, `IN`, `BETWEEN`, `<`, `<=`, `>` and `>=`. Column and parameter must have the same type, and not a floating-point one, because the store compares the values itself. `NULL` never matches. Anything else, such as `title ILIKE $3`, stays in the text with its value. That is just as correct, but only lists with the same value share a source.
 
-**Whose view is it?** The store creates the view in a session of the app that needs it first. fdb then builds the rights of this app into it, so it cannot contain more than the app may read. It lives in memory (`IN MEMORY REFRESH SYNC`) and is removed some minutes after the last use.
+**Where parameters are allowed:** everywhere, also within a join. The only exception is a parameter that stands alone in `ORDER BY` or `DISTINCT ON`. As a number in the text, it would mean the position of a column.
 
-**Sharing.** Two live queries use the same view if the rest of their text and the rights of their apps are equal. fdb checks the rights: each app follows the view with a [reader of its own](../../fdb/docs/RUST_API.md#follow-a-view-with-the-rights-of-a-user), which is refused if its rights differ from those of the creator. The store only compares the texts. If the app that created the view is removed or its rights change, the view is gone for all of them. The store creates it again as one of the other apps, which get a `Reset`. A technical user with the same rights as the apps, which stays, would avoid that.
+**What a view costs.** Creating one read the whole table in the measurements: 18 ms with 100,000 rows, and 0.5 to 0.6 s with a million. One that takes more than 2 s ends with `Timeout`. Each view also makes commits a little slower. So values that change often, such as the text of a search, belong in a [view in the app](frt_app.md#45-views-in-the-app).
 
-**A possible later saving:** a view that only filters one table keeps a second copy of these rows in memory. Such queries could read the change log of the table instead. The store would then have to apply the rights itself, so I would do it only if memory becomes a problem.
+**One implementation.** The compiler of the app and the store split queries with the same function, `split` in `frt-app-schema`. The store calls it itself, because it cannot trust what an app says about its queries.
+
+**Whose view is it?** The store creates sources and views in a session of the app. fdb then builds the rights of this app into them, so they cannot contain more than the app may read. They live in memory (`IN MEMORY REFRESH SYNC`).
+
+**Sharing.** Only live queries of the same app share a view, if their texts with all values are equal. Apps never share one. Memory and time are thus counted for whoever causes them, and no app can end the live queries of another or notice that it exists.
+
+**Needed in fdb for lists:** following a query without storing its result ([FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents)). Until then, a list also gets a view for each set of values.
 
 ### 4.3 Tables with ten million rows
 
@@ -307,7 +319,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 
 **One is left:** queries that overlap all the time make the log grow without end.
 
-**When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`, also those of other apps that share it. The store writes the reason to its log and tells the apps. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
+**When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`. The store writes the reason to its log and tells the app. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
 
 **Large imports** need more time in a view than an ordinary change. For them, the store can raise the time limit for one transaction (`set_view_step_limit`).
 

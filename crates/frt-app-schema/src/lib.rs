@@ -1,8 +1,8 @@
 //! Checks the SQL of an app while the app is compiled, against its `schema.sql`.
 //!
 //! [`AppSchema::parse`] reads the tables. [`Translated`] gives named parameters their numbers and
-//! [binds](Translated::bind) a query, [`split`](split::split) finds the conditions of a live query
-//! that the store can check itself, and [`dml::check`] refuses the same statements as the store.
+//! [binds](Translated::bind) a query, [`split`](split::split) finds out how the store follows a live
+//! query, and [`dml::check`] refuses the same statements as the store.
 //!
 //! This crate protects nothing. A hostile app can leave it out, so the store checks everything
 //! itself. Its tests compare both.

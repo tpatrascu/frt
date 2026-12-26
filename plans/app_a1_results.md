@@ -9,7 +9,7 @@ Done. `frt-app-schema` reads `schema.sql`, translates parameters, finds the cond
 
 **The same statements are refused as by the store.** A test gives 64 statements and three long ones to the compiler checks and to a real `frt-store`, and runs those that the store accepts. The only differences are three type errors, such as `WHERE title = 5`. The store accepts them at installation, and they fail whenever they run. The compiler refuses them.
 
-**Planted mistakes.** I tried 23, each in a copy of the code. All were found, and nothing was found in an unaltered copy. Two of them only the comparison with the store finds: refusing what a view cannot contain, and overlooking a part of a statement.
+**Planted mistakes.** I tried 23, each in a copy of the code. All were found, and nothing was found in an unaltered copy. Two of them only the comparison with the store finds: refusing what a view cannot contain, and overlooking a part of a statement. After `split.rs` was changed for D2 of the plan for live queries, I tried 18 in the new version. One was only found after a test was corrected: `NOT BETWEEN` read as `BETWEEN`.
 
 ### Decided while building
 
@@ -21,9 +21,10 @@ Done. `frt-app-schema` reads `schema.sql`, translates parameters, finds the cond
 | What does the `N` of `VARCHAR(N)` count? | Bytes, as in `frt-sync` |
 | `tx.sql` in the [spec](../specs/frt_app.md#5-commands) uses `?`, the plan only names | Both work, but not in the same statement |
 | May a statement contain what a view cannot, such as `random()`? | Yes, the store runs it only once. fdb checks names and types before it looks at that |
-| What about a live query with a parameter and `LIMIT`, `DISTINCT`, `OVER`, or a total over `IN` and `BETWEEN`? | Accepted, but marked `Extraction::Values`: taking the conditions out would change the result, so the store needs a view for each set of values |
+| Where can a live query have parameters? | Everywhere, also within a `JOIN`, after D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb). This plan first refused that. Only a parameter alone in `ORDER BY` or `DISTINCT ON` is refused, because fdb takes a number there for the position of a column. In `GROUP BY` it does not |
+| When does the store take a condition out? | Only for lists over one table, and only if column and parameter have the same type, which is not a floating-point one. The plan for live queries does not mention the same type. Without it, the store would have to convert values like fdb. Such a condition stays in the text and is just as correct |
 
 ### Open
 
-- **Parameters within a `JOIN` are refused,** as in this plan and in [section 4.2 of the store](../specs/frt_store.md#42-one-view-for-many-parameters). Decision D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb) is newer and allows them anywhere, because views get the values in their text. It also takes out `<`, `<=`, `>` and `>=`. `split.rs` should follow once that section is corrected.
+- **The [runtime design](../specs/frt_design_v1.md) still describes one view for all values** and views that apps share. The store specification is right.
 - **The limit for indexes is not checked.** All columns of a shared table that can be in an index may take 4,064 bytes together. Only `frt-sync` knows that so far, when the store is opened.

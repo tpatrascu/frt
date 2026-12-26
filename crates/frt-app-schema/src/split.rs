@@ -1,11 +1,13 @@
-//! Which conditions of a live query the store can take out, so that it can follow the rows for many
-//! values of the parameters at once ([store, section 4.2](../../../specs/frt_store.md)).
+//! How the store follows a live query, and which conditions of a list it checks itself, so that many
+//! lists need only one source ([store, section 4.2](../../../specs/frt_store.md)).
 
 use std::ops::ControlFlow;
 
+use fdb_query::local::LocalTable;
+use fdb_query::types::DataType;
 use sqlparser::ast::{
-    self, BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, Select, SetExpr, Statement,
-    ValueWithSpan, Visit, Visitor,
+    self, BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, OrderBy, OrderByKind, Select,
+    SetExpr, Statement, TableFactor, ValueWithSpan, Visit, Visitor,
 };
 use sqlparser::tokenizer::Span;
 
@@ -41,18 +43,18 @@ const TOTALS: [&str; 24] = [
     "mode",
 ];
 
-/// The conditions with parameters. All of them must hold.
+/// How the store follows a live query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Split {
-    pub conditions: Vec<Condition>,
     pub extraction: Extraction,
+    /// What the store takes out of `WHERE`. All of them must hold. Only a [list](Extraction::Filter)
+    /// has any. The values of all other parameters are written into the text.
+    pub conditions: Vec<Condition>,
 }
 
-/// A condition of `WHERE` that compares a column with parameters.
+/// A condition of `WHERE` that compares a column of the table with parameters of the same type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
-    /// The table or alias in front of the column.
-    pub table: Option<String>,
     pub column: String,
     pub test: Test,
 }
@@ -63,105 +65,98 @@ pub enum Test {
     Equals(usize),
     In(Vec<usize>),
     Between(usize, usize),
+    Less(usize),
+    LessOrEqual(usize),
+    Greater(usize),
+    GreaterOrEqual(usize),
 }
 
-/// What the store can do with the conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Extraction {
-    /// Follow the query without them, and check each changed row.
+    /// A list: columns, expressions and `WHERE` over one table. The store follows it without the
+    /// conditions, and checks each changed row.
     Filter,
-    /// The query is a total. Group it by their columns too, and choose the group. If there are no
-    /// rows for it, the group does not exist, but a total without `GROUP BY` still has one row.
-    Group,
-    /// Nothing. `LIMIT`, `DISTINCT`, `OVER` or a total over several values gives another result if
-    /// it comes before the conditions, so each set of values needs a view of its own.
+    /// Anything else, such as a total, a join, `DISTINCT` or `LIMIT`. Each set of values needs a
+    /// view of its own.
     Values,
 }
 
-/// Find the conditions of a live query. A parameter anywhere else is an error.
-pub fn split(query: &Translated) -> Result<Split> {
+/// Find out how the store follows a live query over these tables. The query must have been
+/// [bound](Translated::bind) before.
+///
+/// Parameters can be anywhere, except alone in `ORDER BY` or `DISTINCT ON`.
+pub fn split(query: &Translated, tables: &[LocalTable]) -> Result<Split> {
     with_deep_stack(|| {
         let Statement::Query(parsed) = parse_one(&query.sql)? else {
             return Err(Error::new("a live query must be a SELECT"));
         };
-        split_query(query, *parsed)
+        if let ControlFlow::Break((no, span, place)) = parsed.visit(&mut Positions) {
+            let name = &query.params[no];
+            return Err(Error::at(
+                span,
+                format!(
+                    "{name} stands alone in {place}. A live query contains its values as text, and \
+                     a number there means the position of a column. Use a column or an expression"
+                ),
+            ));
+        }
+        let Some((select, table)) = list(&parsed) else {
+            return Ok(Split {
+                extraction: Extraction::Values,
+                conditions: Vec::new(),
+            });
+        };
+        let table = tables
+            .iter()
+            .find(|known| known.name() == table)
+            .ok_or_else(|| Error::new(format!("there is no table '{table}'")))?;
+        let parts = select.selection.iter().flat_map(connected_by_and);
+        Ok(Split {
+            extraction: Extraction::Filter,
+            conditions: parts
+                .filter_map(condition)
+                .filter(|condition| is_comparable(condition, table, &query.types()))
+                .collect(),
+        })
     })
     .map_err(|err| query.original(err))
 }
 
-fn split_query(text: &Translated, mut query: ast::Query) -> Result<Split> {
-    let refuse = |(no, span): (usize, Span), place: &str| {
-        let name = &text.params[no];
-        Err(Error::at(
-            span,
-            format!(
-                "{name} is in {place}. In a live query, a parameter must be in WHERE as \
-                 `column = {name}`, `column IN ({name}, ...)` or `column BETWEEN {name} AND ...`, \
-                 connected by AND. With query!, it can be anywhere"
-            ),
-        ))
+/// The query and the name of its table, if it is a list.
+fn list(query: &ast::Query) -> Option<(&Select, String)> {
+    let SetExpr::Select(select) = &*query.body else {
+        return None;
     };
-    let limited = query.limit_clause.is_some() || query.fetch.is_some();
-    if let Some(found) = query.with.as_ref().and_then(parameter) {
-        return refuse(found, "a WITH query");
-    }
-    let select = match &mut *query.body {
-        SetExpr::Select(select) => select,
-        other => {
-            let place = match other {
-                SetExpr::SetOperation { op, .. } => format!("a part of {op}"),
-                _ => "a query without WHERE".into(),
-            };
-            return match parameter(&query) {
-                Some(found) => refuse(found, &place),
-                None => Ok(Split {
-                    conditions: Vec::new(),
-                    extraction: Extraction::Values,
-                }),
-            };
-        }
+    let is_plain = query.with.is_none()
+        && query.limit_clause.is_none()
+        && query.fetch.is_none()
+        && select.distinct.is_none()
+        && select.having.is_none()
+        && select.qualify.is_none()
+        && matches!(&select.group_by, GroupByExpr::Expressions(groups, _) if groups.is_empty());
+    let [from] = &select.from[..] else {
+        return None;
     };
-    let mut conditions = Vec::new();
-    if let Some(selection) = select.selection.take() {
-        for part in connected_by_and(&selection) {
-            match (condition(part), parameter(part)) {
-                (Some(condition), _) => conditions.push(condition),
-                (None, None) => {}
-                (None, Some(found)) => {
-                    return refuse(found, &format!("`{}`", text.with_names(part)));
-                }
-            }
-        }
+    let TableFactor::Table {
+        name,
+        alias,
+        args: None,
+        ..
+    } = &from.relation
+    else {
+        return None;
+    };
+    // `AS t(a, b)` gives the columns other names.
+    let is_renamed = alias
+        .as_ref()
+        .is_some_and(|alias| !alias.columns.is_empty());
+    if !is_plain || !from.joins.is_empty() || is_renamed {
+        return None;
     }
-    // All others are in a wrong place.
-    let joins = select.from.iter().flat_map(|from| &from.joins);
-    for join in joins {
-        if let Some(found) = parameter(&join.join_operator) {
-            return refuse(found, "the condition of a JOIN");
-        }
-    }
-    let places = [
-        (parameter(&select.from), "a subquery or function in FROM"),
-        (parameter(&select.projection), "the list of columns"),
-        (parameter(&select.group_by), "GROUP BY"),
-        (parameter(&select.having), "HAVING"),
-    ];
-    for (found, place) in places {
-        if let Some(found) = found {
-            return refuse(found, place);
-        }
-    }
-    let extraction = extraction(select, &conditions, limited);
-    if let Some(found) = parameter(&query.limit_clause) {
-        return refuse(found, "LIMIT or OFFSET");
-    }
-    match parameter(&query) {
-        Some(found) => refuse(found, "a place outside of WHERE"),
-        None => Ok(Split {
-            conditions,
-            extraction,
-        }),
-    }
+    let needs_more_rows = select.projection.visit(&mut MoreRows).is_break()
+        || select.selection.visit(&mut MoreRows).is_break();
+    let table = name.0.last()?.as_ident()?;
+    (!needs_more_rows).then(|| (&**select, name_of(table)))
 }
 
 /// The parts of a condition that must all be true.
@@ -184,13 +179,9 @@ fn connected_by_and(condition: &Expr) -> Vec<&Expr> {
 /// The condition if it has one of the forms that the store understands.
 fn condition(expr: &Expr) -> Option<Condition> {
     let (column, test) = match expr {
-        Expr::BinaryOp {
-            left,
-            op: BinaryOperator::Eq,
-            right,
-        } => match (number(left), number(right)) {
-            (None, Some(no)) => (left, Test::Equals(no)),
-            (Some(no), None) => (right, Test::Equals(no)),
+        Expr::BinaryOp { left, op, right } => match (number(left), number(right)) {
+            (None, Some(no)) => (left, comparison(op, no)?),
+            (Some(no), None) => (right, comparison(&mirrored(op)?, no)?),
             _ => return None,
         },
         Expr::In {
@@ -210,12 +201,59 @@ fn condition(expr: &Expr) -> Option<Condition> {
         } => (expr, Test::Between(number(low)?, number(high)?)),
         _ => return None,
     };
-    let (table, column) = column_of(column)?;
-    Some(Condition {
-        table,
-        column,
-        test,
+    let column = column_of(column)?;
+    Some(Condition { column, test })
+}
+
+/// `column op $no`
+fn comparison(op: &BinaryOperator, no: usize) -> Option<Test> {
+    Some(match op {
+        BinaryOperator::Eq => Test::Equals(no),
+        BinaryOperator::Lt => Test::Less(no),
+        BinaryOperator::LtEq => Test::LessOrEqual(no),
+        BinaryOperator::Gt => Test::Greater(no),
+        BinaryOperator::GtEq => Test::GreaterOrEqual(no),
+        _ => return None,
     })
+}
+
+/// The operator if both sides are exchanged.
+fn mirrored(op: &BinaryOperator) -> Option<BinaryOperator> {
+    Some(match op {
+        BinaryOperator::Eq => BinaryOperator::Eq,
+        BinaryOperator::Lt => BinaryOperator::Gt,
+        BinaryOperator::LtEq => BinaryOperator::GtEq,
+        BinaryOperator::Gt => BinaryOperator::Lt,
+        BinaryOperator::GtEq => BinaryOperator::LtEq,
+        _ => return None,
+    })
+}
+
+/// Whether the store can compare the values as fdb does. Values of two types would first have to
+/// become one, and floating-point numbers have `NaN` and two zeros.
+fn is_comparable(condition: &Condition, table: &LocalTable, types: &[DataType]) -> bool {
+    let mut columns = table.columns().iter();
+    let Some(column) = columns.find(|column| column.name == condition.column) else {
+        return false;
+    };
+    let is_float = matches!(column.data_type, DataType::Float32 | DataType::Float64);
+    let mut numbers = condition.test.params().into_iter();
+    !is_float && numbers.all(|no| types.get(no) == Some(&column.data_type))
+}
+
+impl Test {
+    /// The parameters it uses.
+    pub fn params(&self) -> Vec<usize> {
+        match self {
+            Self::In(list) => list.clone(),
+            Self::Between(low, high) => vec![*low, *high],
+            Self::Equals(no)
+            | Self::Less(no)
+            | Self::LessOrEqual(no)
+            | Self::Greater(no)
+            | Self::GreaterOrEqual(no) => vec![*no],
+        }
+    }
 }
 
 /// The position of a parameter that stands alone.
@@ -236,98 +274,67 @@ fn number_of(value: &ValueWithSpan) -> Option<usize> {
         .checked_sub(1)
 }
 
-/// The table, if it is named, and the column.
-fn column_of(expr: &Expr) -> Option<(Option<String>, String)> {
+/// The column, with or without the only table in front of it.
+fn column_of(expr: &Expr) -> Option<String> {
     match without_parentheses(expr) {
-        Expr::Identifier(name) => Some((None, name_of(name))),
+        Expr::Identifier(name) => Some(name_of(name)),
         Expr::CompoundIdentifier(parts) => match &parts[..] {
-            [table, name] => Some((Some(name_of(table)), name_of(name))),
+            [_, name] => Some(name_of(name)),
             _ => None,
         },
         _ => None,
     }
 }
 
-/// The first parameter in a part of the query.
-fn parameter(part: &impl Visit) -> Option<(usize, Span)> {
-    struct Find;
-    impl Visitor for Find {
-        type Break = (usize, Span);
+/// Finds a parameter in a place where fdb takes a number for the position of a column. In `GROUP BY`,
+/// and in parentheses, it does not.
+struct Positions;
 
-        fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<Self::Break> {
-            match number_of(value) {
-                Some(no) => ControlFlow::Break((no, value.span)),
-                None => ControlFlow::Continue(()),
-            }
+impl Visitor for Positions {
+    type Break = (usize, Span, &'static str);
+
+    fn pre_visit_order_by(&mut self, order_by: &OrderBy) -> ControlFlow<Self::Break> {
+        let OrderByKind::Expressions(columns) = &order_by.kind else {
+            return ControlFlow::Continue(());
+        };
+        stands_alone(columns.iter().map(|column| &column.expr), "ORDER BY")
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        match &select.distinct {
+            Some(Distinct::On(columns)) => stands_alone(columns, "DISTINCT ON"),
+            _ => ControlFlow::Continue(()),
         }
     }
-    part.visit(&mut Find).break_value()
 }
 
-fn extraction(select: &Select, conditions: &[Condition], limited: bool) -> Extraction {
-    let mut functions = Functions::default();
-    let _ = select.projection.visit(&mut functions);
-    let _ = select.having.visit(&mut functions);
-    let distinct = matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)));
-    if limited || distinct || functions.over || select.qualify.is_some() {
-        return Extraction::Values;
-    }
-    let groups = match &select.group_by {
-        GroupByExpr::Expressions(groups, modifiers) if modifiers.is_empty() => groups,
-        // fdb does not support these.
-        _ => return Extraction::Values,
-    };
-    if groups.is_empty() && !functions.total && select.having.is_none() {
-        return Extraction::Filter;
-    }
-    // With one value, there is one more column that is the same in the whole group. With several, the
-    // groups of the store would be parts of the group that the app wants, unless it wants them too.
-    let is_group = |condition: &Condition| {
-        groups.iter().filter_map(column_of).any(|(table, column)| {
-            let same_table = match (&table, &condition.table) {
-                (Some(one), Some(other)) => one == other,
-                _ => true,
-            };
-            same_table && column == condition.column
-        })
-    };
-    let fits =
-        |condition: &Condition| matches!(condition.test, Test::Equals(_)) || is_group(condition);
-    match conditions.iter().all(fits) {
-        true => Extraction::Group,
-        false => Extraction::Values,
-    }
+fn stands_alone<'a>(
+    columns: impl IntoIterator<Item = &'a Expr>,
+    place: &'static str,
+) -> ControlFlow<(usize, Span, &'static str)> {
+    let found = columns.into_iter().find_map(|expr| match expr {
+        Expr::Value(value) => Some((number_of(value)?, value.span, place)),
+        _ => None,
+    });
+    found.map_or(ControlFlow::Continue(()), ControlFlow::Break)
 }
 
-/// Functions of the query itself, not of its subqueries.
-#[derive(Default)]
-struct Functions {
-    depth: usize,
-    total: bool,
-    over: bool,
-}
+/// Finds what cannot be computed from one row: a total, `OVER` or a subquery.
+struct MoreRows;
 
-impl Visitor for Functions {
+impl Visitor for MoreRows {
     type Break = ();
 
     fn pre_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.depth += 1;
-        ControlFlow::Continue(())
-    }
-
-    fn post_visit_query(&mut self, _: &ast::Query) -> ControlFlow<()> {
-        self.depth -= 1;
-        ControlFlow::Continue(())
+        ControlFlow::Break(())
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if let Expr::Function(function) = expr
-            && self.depth == 0
-        {
+        if let Expr::Function(function) = expr {
             let name = function.name.to_string().to_ascii_lowercase();
-            let over = function.over.is_some();
-            self.over |= over;
-            self.total |= !over && TOTALS.contains(&name.trim_matches('"'));
+            if function.over.is_some() || TOTALS.contains(&name.trim_matches('"')) {
+                return ControlFlow::Break(());
+            }
         }
         ControlFlow::Continue(())
     }

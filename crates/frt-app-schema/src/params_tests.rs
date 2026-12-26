@@ -44,7 +44,6 @@ fn many_parameters_keep_their_numbers() {
     let names: Vec<_> = (0..12).map(|no| format!("$p{no}")).collect();
     let query = Translated::new(&names.join(" + "), &declared).unwrap();
     assert!(query.sql.ends_with("$10 + $11 + $12"), "{}", query.sql);
-    assert_eq!(query.with_names("$1 = $12"), "$p0 = $p11");
 }
 
 #[test]
@@ -146,7 +145,7 @@ fn positions_are_those_of_the_developer() {
     // The parser sees `$1`, which is shorter than the name.
     let sql = "SELECT id FROM tasks\nWHERE space = $list.space AND id = $list.id GROUP id";
     let query = Translated::new(sql, &[key("list")]).unwrap();
-    let err = crate::split::split(&query).unwrap_err();
+    let err = crate::split::split(&query, &[]).unwrap_err();
     let place = sql.lines().nth(1).unwrap().find("GROUP").unwrap() as u64 + 1;
     assert!(err.text.starts_with("Expected"), "{err}");
     assert_eq!(err.at, Some((2, place)), "{err}");

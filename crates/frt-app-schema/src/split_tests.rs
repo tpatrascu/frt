@@ -1,239 +1,194 @@
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use fdb_query::local::{LocalLimits, LocalQuery, LocalView};
-use fdb_query::types::Value;
+use fdb_query::types::{DataType, Value};
 
 use super::{Condition, Extraction, Split, Test, split};
 use crate::error::Error;
-use crate::params::Translated;
+use crate::params::{Param, Translated};
 use crate::test_schema::{ID, INT, TEXT, key, schema, value};
 
-/// Split a query with those of these parameters that it uses.
-fn split_of(sql: &str) -> Result<Split, Error> {
-    let mut declared = vec![
+/// The query with those of these parameters that it uses.
+fn translated(sql: &str) -> Translated {
+    let mut declared: Vec<Param> = vec![
         key("list"),
         value("a", ID),
         value("b", ID),
         value("text", TEXT),
+        value("n", INT),
+        value("m", INT),
+        value("float", DataType::Float64),
     ];
-    declared.push(value("n", INT));
     declared.retain(|param| sql.contains(&format!("${}", param.name)));
-    let query = Translated::new(sql, &declared).unwrap();
+    Translated::new(sql, &declared).unwrap()
+}
+
+fn split_of(sql: &str) -> Result<Split, Error> {
+    let (query, tables) = (translated(sql), schema().local_tables());
     // Only queries that are right in every other way are interesting here.
-    if let Err(err) = query.bind(&schema().local_tables()) {
+    if let Err(err) = query.bind(&tables) {
         panic!("{sql}: {err}");
     }
-    split(&query)
+    split(&query, &tables)
 }
 
-fn condition(table: Option<&str>, column: &str, test: Test) -> Condition {
-    Condition {
-        table: table.map(Into::into),
-        column: column.into(),
-        test,
-    }
+fn condition(column: &str, test: Test) -> Condition {
+    let column = column.into();
+    Condition { column, test }
 }
 
 #[test]
-fn conditions_are_found() {
+fn conditions_of_a_list_are_found() {
     let found = split_of(
         "SELECT space, id, title FROM tasks AS t WHERE (space = $list.space AND $list.id = t.List)
-         AND NOT done AND (id IN ($a, ($b)) AND title <> 'x') AND votes BETWEEN $n AND $n",
+         AND NOT done AND (id IN ($a, ($b)) AND title <> 'x') AND votes BETWEEN $n AND $m",
     );
     let conditions = vec![
-        condition(None, "space", Test::Equals(0)),
-        condition(Some("t"), "list", Test::Equals(1)),
-        condition(None, "id", Test::In(vec![2, 3])),
-        condition(None, "votes", Test::Between(4, 4)),
+        condition("space", Test::Equals(0)),
+        condition("list", Test::Equals(1)),
+        condition("id", Test::In(vec![2, 3])),
+        condition("votes", Test::Between(4, 5)),
     ];
     let extraction = Extraction::Filter;
-    assert_eq!(
-        found,
-        Ok(Split {
-            conditions,
-            extraction
-        })
-    );
-    // In a join, too, as long as they are in `WHERE`.
-    let found = split_of(
-        "SELECT t.id FROM tasks t LEFT JOIN lists l ON l.space = t.space AND l.id = t.list
-         WHERE t.space = $a AND l.name = $text",
-    );
-    assert_eq!(found.unwrap().conditions.len(), 2);
-}
+    let expected = Split {
+        extraction,
+        conditions,
+    };
+    assert_eq!(found, Ok(expected));
 
-#[test]
-fn some_queries_cannot_do_without_their_conditions() {
     let cases = [
-        ("SELECT id FROM tasks", Extraction::Filter),
-        ("SELECT id FROM tasks WHERE space = $a", Extraction::Filter),
-        (
-            "SELECT id, (SELECT count(*) FROM lists) AS n FROM tasks WHERE FALSE",
-            Extraction::Filter,
-        ),
-        (
-            "SELECT count(*) FROM tasks WHERE list = $a",
-            Extraction::Group,
-        ),
-        (
-            "SELECT 1 + SUM(votes) FROM tasks WHERE list = $a",
-            Extraction::Group,
-        ),
-        (
-            "SELECT list, count(*) FROM tasks WHERE space = $a GROUP BY list",
-            Extraction::Group,
-        ),
-        (
-            "SELECT list FROM tasks WHERE list IN ($a, $b) GROUP BY tasks.list",
-            Extraction::Group,
-        ),
-        (
-            "SELECT list FROM tasks WHERE space = $a GROUP BY list HAVING count(*) > 1",
-            Extraction::Group,
-        ),
-        // The app wants one number for both lists.
-        (
-            "SELECT count(*) FROM tasks WHERE list IN ($a, $b)",
-            Extraction::Values,
-        ),
-        (
-            "SELECT max(votes) FROM tasks WHERE votes BETWEEN $n AND $n",
-            Extraction::Values,
-        ),
-        (
-            "SELECT list FROM tasks WHERE id IN ($a, $b) GROUP BY list",
-            Extraction::Values,
-        ),
-        (
-            "SELECT id FROM tasks WHERE space = $a ORDER BY pos LIMIT 5",
-            Extraction::Values,
-        ),
-        (
-            "SELECT DISTINCT title FROM tasks WHERE space = $a",
-            Extraction::Values,
-        ),
-        (
-            "SELECT id, row_number() OVER (ORDER BY pos) FROM tasks WHERE space = $a",
-            Extraction::Values,
-        ),
-        (
-            "SELECT id FROM tasks UNION ALL SELECT id FROM lists",
-            Extraction::Values,
-        ),
+        ("votes < $n", Test::Less(0)),
+        ("votes <= $n", Test::LessOrEqual(0)),
+        ("votes > $n", Test::Greater(0)),
+        ("votes >= $n", Test::GreaterOrEqual(0)),
+        ("$n < votes", Test::Greater(0)),
+        ("$n <= votes", Test::GreaterOrEqual(0)),
+        ("$n > votes", Test::Less(0)),
+        ("$n >= (tasks.votes)", Test::LessOrEqual(0)),
     ];
-    for (sql, extraction) in cases {
-        // Views do not support this one, but the function has to leave the subquery alone.
-        let found = if sql.contains("(SELECT count") {
-            split(&Translated::new(sql, &[]).unwrap())
-        } else {
-            split_of(sql)
-        };
-        assert_eq!(found.unwrap().extraction, extraction, "{sql}");
+    for (text, test) in cases {
+        let found = split_of(&format!("SELECT id FROM public.tasks WHERE {text}"));
+        assert_eq!(found.unwrap().conditions, [condition("votes", test)]);
     }
 }
 
 #[test]
-fn parameters_in_other_places_are_refused() {
+fn other_parameters_of_a_list_stay_in_the_text() {
     let cases = [
-        (
-            "SELECT t.id FROM tasks t JOIN lists l ON l.id = t.list AND l.space = $a",
-            "$a is in the condition of a JOIN",
-        ),
-        (
-            "SELECT id FROM tasks WHERE space = $a OR id = $b",
-            "`space = $a OR id = $b`",
-        ),
-        (
-            "SELECT id FROM tasks WHERE title ILIKE '%' || $text",
-            "$text is in `title ILIKE '%' || $text`",
-        ),
-        (
-            "SELECT id FROM tasks WHERE id = $list.id + 1",
-            "$list.id is in `id = $list.id + 1`",
-        ),
-        (
-            "SELECT id FROM tasks WHERE NOT (space = $a)",
-            "`NOT (space = $a)`",
-        ),
-        (
-            "SELECT id FROM tasks WHERE id NOT IN ($a, $b)",
-            "`id NOT IN ($a, $b)`",
-        ),
-        (
-            "SELECT id FROM tasks WHERE id IN ($a, 5)",
-            "`id IN ($a, 5)`",
-        ),
-        (
-            "SELECT id FROM tasks WHERE votes NOT BETWEEN $n AND 5",
-            "NOT BETWEEN",
-        ),
-        (
-            "SELECT id FROM tasks WHERE votes BETWEEN 1 AND $n",
-            "`votes BETWEEN 1 AND $n`",
-        ),
-        ("SELECT id FROM tasks WHERE votes > $n", "`votes > $n`"),
-        ("SELECT id FROM tasks WHERE id <> $a", "`id <> $a`"),
-        ("SELECT id FROM tasks WHERE id + 1 = $a", "`id + 1 = $a`"),
-        (
-            "SELECT id FROM tasks WHERE list IN (SELECT id FROM lists WHERE space = $a)",
-            "$a is in `list IN",
-        ),
-        (
-            "SELECT id, $text AS t FROM tasks",
-            "$text is in the list of columns",
-        ),
-        (
-            "SELECT count(*) FROM tasks GROUP BY list + $a",
-            "$a is in GROUP BY",
-        ),
-        (
-            "SELECT list FROM tasks GROUP BY list HAVING count(*) > $n",
-            "$n is in HAVING",
-        ),
-        (
-            "SELECT id FROM tasks ORDER BY id LIMIT $n",
-            "$n is in LIMIT",
-        ),
-        (
-            "SELECT id FROM (SELECT id FROM tasks WHERE space = $a) t",
-            "$a is in a subquery or function in FROM",
-        ),
-        (
-            "WITH t AS (SELECT id FROM tasks WHERE space = $a) SELECT id FROM t",
-            "$a is in a WITH query",
-        ),
-        (
-            "SELECT id FROM tasks WHERE space = $a UNION ALL SELECT id FROM lists",
-            "$a is in a part of UNION",
-        ),
-        (
-            "SELECT id FROM tasks ORDER BY id + $a LIMIT 5",
-            "$a is in a place outside of WHERE",
-        ),
+        "(space = $a OR id = $b)",
+        "title ILIKE '%' || $text",
+        "id = $list.id + 1",
+        "NOT (space = $a)",
+        "id NOT IN ($a, $b)",
+        "id IN ($a, 5)",
+        "votes NOT BETWEEN $n AND $n",
+        "votes BETWEEN 1 AND $n",
+        "id <> $a",
+        "id + 1 = $a",
+        "$a = $b",
+        // The store cannot compare these like fdb.
+        "pos = $float",
+        "pos < $float",
+        "votes < $float",
+        "votes IN ($n, $a)",
+        "votes BETWEEN $n AND $a",
     ];
-    for (sql, reason) in cases {
+    for text in cases {
+        let sql = format!("SELECT id, title || $text FROM tasks WHERE done AND {text}");
+        let found = split_of(&sql).unwrap();
+        assert_eq!(found.extraction, Extraction::Filter, "{sql}");
+        assert_eq!(found.conditions, [], "{sql}");
+        // The others are still taken out.
+        let found = split_of(&format!("{sql} AND votes = $m")).unwrap();
+        assert_eq!(found.conditions.len(), 1, "{sql}");
+    }
+}
+
+#[test]
+fn all_other_queries_get_a_view_for_their_values() {
+    let cases = [
+        "SELECT count(*) FROM tasks WHERE list = $a",
+        "SELECT 1 + SUM(votes) FROM tasks WHERE list = $a",
+        "SELECT \"max\"(votes) FROM tasks WHERE votes BETWEEN $n AND $n",
+        "SELECT list FROM tasks WHERE space = $a GROUP BY list",
+        "SELECT list, count(*) FROM tasks GROUP BY list, $n",
+        "SELECT count(*) FROM tasks GROUP BY list + $a",
+        "SELECT list FROM tasks GROUP BY list HAVING count(*) > $n",
+        "SELECT t.id FROM tasks t JOIN lists l ON l.id = t.list AND l.space = $a",
+        "SELECT t.id FROM tasks t LEFT JOIN lists l ON l.space = t.space AND l.id = t.list
+         WHERE t.space = $a AND l.name = $text",
+        "SELECT t.id FROM tasks t, lists l WHERE t.space = $a",
+        "SELECT id FROM tasks WHERE space = $a ORDER BY pos LIMIT 5",
+        "SELECT id FROM tasks ORDER BY id LIMIT $n",
+        "SELECT id FROM tasks ORDER BY id + $a LIMIT 5",
+        "SELECT DISTINCT title FROM tasks WHERE space = $a",
+        "SELECT DISTINCT ON (list + $a) title FROM tasks",
+        "SELECT id, row_number() OVER (ORDER BY $n) FROM tasks WHERE space = $a",
+        "SELECT id FROM tasks WHERE list IN (SELECT id FROM lists WHERE space = $a)",
+        "SELECT id FROM (SELECT id FROM tasks WHERE space = $a) t",
+        "WITH t AS (SELECT id FROM tasks WHERE space = $a) SELECT id FROM t",
+        "SELECT id FROM tasks WHERE space = $a UNION ALL SELECT id FROM lists",
+        // Here, `b` is the ID.
+        "SELECT a FROM tasks AS t(a, b, c, d, e, f, g, h) WHERE b = $a",
+    ];
+    for sql in cases {
+        let expected = Split {
+            extraction: Extraction::Values,
+            conditions: Vec::new(),
+        };
+        assert_eq!(split_of(sql), Ok(expected), "{sql}");
+    }
+}
+
+#[test]
+fn a_parameter_cannot_become_a_position() {
+    let cases = [
+        ("SELECT id FROM tasks ORDER BY $n LIMIT 5", "ORDER BY"),
+        (
+            "SELECT id FROM tasks ORDER BY id, $a DESC LIMIT 5",
+            "ORDER BY",
+        ),
+        (
+            "SELECT id FROM (SELECT id FROM tasks ORDER BY $n LIMIT 5) t",
+            "ORDER BY",
+        ),
+        ("SELECT DISTINCT ON ($n) id FROM tasks", "DISTINCT ON"),
+    ];
+    for (sql, place) in cases {
         let err = split_of(sql).unwrap_err();
-        assert!(err.text.contains(reason), "{sql}: {err}");
         assert!(
-            err.text.contains("With query!, it can be anywhere"),
+            err.text.contains(&format!("stands alone in {place}")),
             "{err}"
         );
         let (_, column) = err.at.unwrap();
-        let place = &sql[column as usize - 1..];
-        assert!(place.starts_with('$'), "{sql}: {err}");
+        assert!(sql[column as usize - 1..].starts_with('$'), "{sql}: {err}");
     }
+    // That is how fdb reads a number.
+    let is_right = |sql: &str| LocalQuery::new(&schema().local_tables(), &[], sql).is_ok();
+    assert!(is_right("SELECT id FROM tasks ORDER BY 1 LIMIT 5"));
+    assert!(!is_right("SELECT id FROM tasks ORDER BY 7 LIMIT 5"));
+    assert!(is_right("SELECT id FROM tasks ORDER BY (7) LIMIT 5"));
+    assert!(is_right("SELECT DISTINCT ON (1) id FROM tasks"));
+    assert!(!is_right("SELECT DISTINCT ON (7) id FROM tasks"));
+    assert!(is_right("SELECT id FROM tasks GROUP BY id, 7"));
+    assert!(!is_right("SELECT id FROM tasks GROUP BY 1"));
+}
+
+#[test]
+fn only_queries_over_known_tables_are_split() {
     let statement = Translated::new("DELETE FROM tasks", &[]).unwrap();
-    let err = split(&statement).unwrap_err();
+    let err = split(&statement, &[]).unwrap_err();
     assert_eq!(err.to_string(), "a live query must be a SELECT");
+    let err = split(&translated("SELECT id FROM tasks"), &[]).unwrap_err();
+    assert_eq!(err.to_string(), "there is no table 'tasks'");
 }
 
 type Rows = BTreeMap<String, i64>;
 
 /// All rows of a query over a few tasks, without the columns in front.
-fn rows(sql: &str, params: &[Value], choose: impl Fn(&[Value]) -> Option<usize>) -> Rows {
+fn rows(query: &LocalQuery, params: &[Value], choose: impl Fn(&[Value]) -> Option<usize>) -> Rows {
     let table = schema().table("tasks").unwrap().local_table();
-    let types = vec![ID; params.len()];
-    let query = LocalQuery::new(std::slice::from_ref(&table), &types, sql).unwrap();
     let list = |id: u64| {
         if id.is_multiple_of(5) {
             Value::Null
@@ -255,7 +210,7 @@ fn rows(sql: &str, params: &[Value], choose: impl Fn(&[Value]) -> Option<usize>)
     });
     let batch = table.batch(tasks).unwrap();
     let limits = LocalLimits::memory(4 << 20);
-    let view = LocalView::create(&query, params, limits, |_, add| add(batch.clone())).unwrap();
+    let view = LocalView::create(query, params, limits, |_, add| add(batch.clone())).unwrap();
     let mut found = Rows::new();
     for (row, weight) in view.rows().to_vec().unwrap() {
         if let Some(extra) = choose(&row) {
@@ -265,37 +220,67 @@ fn rows(sql: &str, params: &[Value], choose: impl Fn(&[Value]) -> Option<usize>)
     found
 }
 
-/// What the store does with one view for all parameters gives the rows that the app wants.
+/// The check of the store. `NULL` never matches.
+fn holds(test: &Test, value: &Value, params: &[Value]) -> bool {
+    let order = |no: usize| match (value, &params[no]) {
+        (Value::UInt64(one), Value::UInt64(other)) => Some(one.cmp(other)),
+        (Value::Int64(one), Value::Int64(other)) => Some(one.cmp(other)),
+        (Value::Null, _) => None,
+        other => panic!("two types: {other:?}"),
+    };
+    let is = |no, wanted: &[Ordering]| order(no).is_some_and(|found| wanted.contains(&found));
+    use Ordering::{Equal, Greater, Less};
+    match test {
+        Test::Equals(no) => is(*no, &[Equal]),
+        Test::In(list) => list.iter().any(|no| is(*no, &[Equal])),
+        Test::Between(low, high) => is(*low, &[Greater, Equal]) && is(*high, &[Less, Equal]),
+        Test::Less(no) => is(*no, &[Less]),
+        Test::LessOrEqual(no) => is(*no, &[Less, Equal]),
+        Test::Greater(no) => is(*no, &[Greater]),
+        Test::GreaterOrEqual(no) => is(*no, &[Greater, Equal]),
+    }
+}
+
+/// One source for all values, whose rows are checked afterwards, gives the rows that the app wants.
 #[test]
 fn conditions_can_be_checked_after_the_query() {
     let cases = [
-        (
-            "SELECT id, title FROM tasks WHERE space = $a AND list = $b AND NOT done",
-            "SELECT space, list, id, title FROM tasks WHERE NOT done",
-            Extraction::Filter,
-        ),
-        (
-            "SELECT count(*), sum(votes) FROM tasks WHERE space = $a AND list = $b",
-            "SELECT space, list, count(*), sum(votes) FROM tasks GROUP BY space, list",
-            Extraction::Group,
-        ),
-        (
-            "SELECT title, count(*) FROM tasks WHERE space = $a AND list = $b GROUP BY title
-             HAVING count(*) > 1",
-            "SELECT space, list, title, count(*) FROM tasks GROUP BY title, space, list
-             HAVING count(*) > 1",
-            Extraction::Group,
-        ),
+        "space = $a AND list = $b",
+        "list IN ($a, $b)",
+        "votes BETWEEN $n AND $m",
+        "list < $b",
+        "$b <= list",
+        "votes > $n AND $m >= votes",
     ];
-    let [a, b] = [Value::UInt64(1), Value::UInt64(2)];
-    for (sql, view, extraction) in cases {
-        assert_eq!(split_of(sql).unwrap().extraction, extraction);
-        let asked = Translated::new(sql, &[value("a", ID), value("b", ID)]).unwrap();
-        let wanted = rows(&asked.sql, &[a.clone(), b.clone()], |_| Some(0));
-        assert!(!wanted.is_empty(), "{sql}");
-        let chosen = rows(view, &[], |row| {
-            (row[..2] == [a.clone(), b.clone()]).then_some(2)
+    let tables = schema().local_tables();
+    for text in cases {
+        let asked = translated(&format!(
+            "SELECT id, title FROM tasks WHERE NOT done AND {text}"
+        ));
+        let values = asked.params.iter().map(|param| match &param.param[..] {
+            "a" => Value::UInt64(1),
+            "b" => Value::UInt64(2),
+            "n" => Value::Int64(1),
+            _ => Value::Int64(3),
         });
-        assert_eq!(chosen, wanted, "{sql}");
+        let values: Vec<_> = values.collect();
+        let wanted = rows(&asked.bind(&tables).unwrap(), &values, |_| Some(0));
+        assert!(!wanted.is_empty(), "{text}");
+
+        let Split { conditions, .. } = split(&asked, &tables).unwrap();
+        let columns: Vec<_> = conditions.iter().map(|one| &one.column[..]).collect();
+        assert!(!columns.is_empty(), "{text}");
+        let source = format!(
+            "SELECT {}, id, title FROM tasks WHERE NOT done",
+            columns.join(", ")
+        );
+        let source = LocalQuery::new(&tables, &[], &source).unwrap();
+        let chosen = rows(&source, &[], |row| {
+            let mut checks = conditions.iter().zip(row);
+            checks
+                .all(|(condition, value)| holds(&condition.test, value, &values))
+                .then_some(conditions.len())
+        });
+        assert_eq!(chosen, wanted, "{text}");
     }
 }
