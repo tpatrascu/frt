@@ -230,18 +230,6 @@ fn count(input: &mut Reader, first: u64) -> Result<usize, Malformed> {
     Ok(count)
 }
 
-impl Writer {
-    fn long(&mut self, number: u64) {
-        self.bytes(&number.to_le_bytes());
-    }
-}
-
-impl Reader<'_> {
-    fn long(&mut self) -> Result<u64, Malformed> {
-        Ok(u64::from_le_bytes(self.array()?))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

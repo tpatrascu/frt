@@ -119,6 +119,10 @@ pub enum Malformed {
     WrongNumber(u64),
     /// A device appears twice or in the wrong order.
     DeviceOrder(DeviceId),
+    /// A payload or governance operation case that does not exist.
+    UnknownCase(u16),
+    /// A signature, key, or hash field had an unexpected length.
+    WrongLength,
 }
 
 impl fmt::Display for Malformed {
@@ -471,14 +475,31 @@ impl Writer {
         self.0.extend_from_slice(bytes);
     }
 
+    pub fn byte(&mut self, value: u8) {
+        self.0.push(value);
+    }
+
     pub fn number(&mut self, number: u16) {
+        self.bytes(&number.to_le_bytes());
+    }
+
+    pub fn long(&mut self, number: u64) {
         self.bytes(&number.to_le_bytes());
     }
 
     /// A length in bytes or a number of elements.
     pub fn length(&mut self, length: usize) {
-        let length = u32::try_from(length).expect("a change has at most MAX_CHANGE_BYTES");
+        let length = u32::try_from(length).expect("encoded length fits in u32");
         self.bytes(&length.to_le_bytes());
+    }
+
+    pub fn blob(&mut self, bytes: &[u8]) {
+        self.length(bytes.len());
+        self.bytes(bytes);
+    }
+
+    pub fn text(&mut self, text: &str) {
+        self.blob(text.as_bytes());
     }
 
     fn columns(&mut self, columns: &[(ColumnNo, Value)]) {
@@ -501,13 +522,30 @@ impl<'a> Reader<'a> {
         Ok(*array)
     }
 
+    pub fn byte(&mut self) -> Result<u8, Malformed> {
+        let [b] = self.array()?;
+        Ok(b)
+    }
+
     pub fn number(&mut self) -> Result<u16, Malformed> {
         Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    pub fn long(&mut self) -> Result<u64, Malformed> {
+        Ok(u64::from_le_bytes(self.array()?))
     }
 
     pub fn length(&mut self) -> Result<usize, Malformed> {
         let length = u32::from_le_bytes(self.array()?);
         usize::try_from(length).map_err(|_| Malformed::Truncated)
+    }
+
+    pub fn blob(&mut self) -> Result<&'a [u8], Malformed> {
+        Ok(self.record()?.0)
+    }
+
+    pub fn text(&mut self) -> Result<&'a str, Malformed> {
+        str::from_utf8(self.blob()?).map_err(|_| Malformed::InvalidText)
     }
 
     /// Read a length and return that many bytes behind it.

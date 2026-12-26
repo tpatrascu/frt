@@ -6,9 +6,11 @@
 
 pub mod apply;
 pub mod change;
+pub mod crypto;
 pub mod errors;
 pub mod exchange;
 pub mod hash;
+pub mod identity;
 pub mod message;
 pub mod ordered;
 pub mod rows;
