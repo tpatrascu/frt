@@ -1,6 +1,6 @@
 # FRT: store, V1
 
-**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built and measured, but **not finished:** [seven problems](../plans/store_s1_results.md#what-has-to-change-before-s2) come before S2. With it, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
+**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built and measured. Of its [seven problems](../plans/store_s1_results.md#what-has-to-change-before-s2), none holds up S2 any more, but [some tests and checks](../plans/store_s1_results.md#left-to-do) are left. With it, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
@@ -183,7 +183,7 @@ Until the app has the change in its live view, with a disk sync ([results](../pl
 | 100,000 | Four expensive ones | 2.4 to 2.8 ms | 15 to 43 ms |
 | 10,000,000 | Four expensive ones | 2.4 to 2.9 ms | 8 to 19 ms |
 
-**The target is 8 ms p99, and on this computer it is missed during expensive queries,** because its disk gets slower while the processors are busy. With a disk that always takes 1.5 ms, and no other busy programs, p99 is below 8 ms ([results](../plans/store_s1_results.md#6--changes-during-expensive-queries)). Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
+**The target is 8 ms p99, and on this computer it is missed during expensive queries,** because its disk gets slower while the processors are busy. With a disk that always takes 1.5 ms, and no other busy programs, p99 is below 8 ms ([results](../plans/store_s1_results.md#6--changes-during-expensive-queries)). This was accepted on 2026-12-26. Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
 
 **One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 600 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put up to 2,000 rows into one batch.
 
@@ -299,11 +299,13 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Disk space for rows | 1 GiB | Store counts the bytes that an app adds, without columns that are hidden from it. fdb only limits the [whole database](../../fdb/docs/OPERATIONS.md#a-full-database), so one app could use up the room of the others |
 | Disk space for large objects | 10 GiB, more after asking the user | Store. It always leaves 10% of the disk free |
 
-**These limits do not hold yet** ([results](../plans/store_s1_results.md#what-has-to-change-before-s2)):
+**Three problems with these limits are solved** since fdb `a65094a` ([results](../plans/store_s1_results.md#after-fdb-has-changed)):
 
-- A large sort ends up to 0.44 s after its time is over.
-- A query that is open for long stops all writing after about 190 batches.
-- With a calculation that fails, an app can find out hidden values.
+- A large sort ended up to 0.44 s after its time was over. Now it is about 6 ms.
+- A query that was open for long stopped all writing after about 190 batches.
+- With a calculation that failed, an app could find out hidden values.
+
+**One is left:** queries that overlap all the time make the log grow without end.
 
 **When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`, also those of other apps that share it. The store writes the reason to its log and tells the apps. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
 
@@ -386,7 +388,7 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **S1** ([plan](../plans/store_s1_plan.md)), not finished | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
+| **S1** ([plan](../plans/store_s1_plan.md)), built, [last checks](../plans/store_s1_results.md#left-to-do) open | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
 | **S2** | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
 | **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |

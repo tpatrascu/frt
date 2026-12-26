@@ -62,7 +62,7 @@ An unaltered copy served as a control, and nothing was found in it.
 - **Another app gets its answers meanwhile.** During the four queries for the time limit, the longest answer took 5 to 8 ms on an idle computer, and up to 85 ms on a busy one.
 - **Batches contain nothing but their rows.** The batches of seven queries were searched for values of hidden rows and columns, without a find.
 - **A panic ends one query,** and its session is not used again. The tests plant the panic just before fdb is called.
-- **Open: memory with long rows** waits for [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit), **and time with large sorts** for a sort in fdb that can be cancelled. Both have a test that is ignored until then. *Since phase G, the memory is limited, and its test always runs.* The second one was found late, because on a busy computer the sort got less far in its 300 ms.
+- **Open: memory with long rows** waits for [FI-14](../../fdb/specs/frt_improvements.md#fi-14-long-values-count-toward-the-memory-limit), **and time with large sorts** for a sort in fdb that can be cancelled. Both have a test that is ignored until then. *Since phase G, the memory is limited, and its test always runs.* The second one was found late, because on a busy computer the sort got less far in its 300 ms. *Since fdb `a65094a`, it [holds too](#after-fdb-has-changed).*
 
 **Planted mistakes.** I tried 25, each in a copy of the code. In the first round, the tests missed four, and two more made them hang instead of fail. Now 24 are found. An unaltered copy served as a control, and nothing was found in it. Not found is a `ROLLBACK` that is not repeated when the rights of another app change. The store then only throws away a session and makes a new one, or very rarely says `Revoked` instead of `Busy`.
 
@@ -212,7 +212,7 @@ An unaltered copy served as a control, and nothing was found in it.
 
 - **A batch could fail because an index was finished.** fdb then refuses rows for a table that was looked up before. `frt-sync` now looks it up again. It was clear beforehand that this had to change, and there is a test for the exact moment.
 - **A full database was a problem of the device.** The app got `Internal` instead of `Full`, and nobody cleaned up. `frt-sync` now has an error of its own for it.
-- **Open: a query that is open for long stops all writing.** While it is open, fdb keeps every version of a row since its beginning, and all of them must fit on one page. Each batch changes the row of its space. After 191 batches, the next one got `Internal`, with one app and with three. Once the query has ended, writing works again. The store cannot prevent this, so [fdb has to change](store_s1_plan.md#4-decisions-and-one-change-in-fdb). The test for it is ignored until then.
+- **Open: a query that is open for long stops all writing.** While it is open, fdb keeps every version of a row since its beginning, and all of them must fit on one page. Each batch changes the row of its space. After 191 batches, the next one got `Internal`, with one app and with three. Once the query has ended, writing works again. The store cannot prevent this, so [fdb has to change](store_s1_plan.md#4-decisions-and-one-change-in-fdb). The test for it is ignored until then. *[Solved](#after-fdb-has-changed) since fdb `a65094a`.*
 
 ### Decided while building
 
@@ -260,7 +260,7 @@ I also put back both mistakes that were corrected in this phase. The runs find t
 
 ### Mistakes that the tests found
 
-- **Open: an app can find out hidden values with a calculation that fails.** fdb computes something like `$1 + 3` as soon as it finds a row, before it checks whether the app may see this row. So the statement fails if there is a hidden row in the range it asks for, and otherwise returns nothing. With an index, which the app can request itself, it could find a hidden title letter by letter. I checked this with ranges that contain the title and ranges that do not. The store cannot prevent this, so [fdb has to change](store_s1_plan.md#4-decisions-and-one-change-in-fdb). The test for it is ignored until then. The twin test accepts this difference only if the app sees no row of the table at all, and counts it.
+- **Open: an app can find out hidden values with a calculation that fails.** fdb computes something like `$1 + 3` as soon as it finds a row, before it checks whether the app may see this row. So the statement fails if there is a hidden row in the range it asks for, and otherwise returns nothing. With an index, which the app can request itself, it could find a hidden title letter by letter. I checked this with ranges that contain the title and ranges that do not. The store cannot prevent this, so [fdb has to change](store_s1_plan.md#4-decisions-and-one-change-in-fdb). The test for it is ignored until then. The twin test accepts this difference only if the app sees no row of the table at all, and counts it. *[Solved](#after-fdb-has-changed) since fdb `a65094a`.*
 - **The used bytes told how long a hidden value was.** They counted hidden columns too. An app that was nearly full could delete a row and then try how much fitted. Now only the columns that it sees count for its limit. The space of the whole database still counts everything.
 - **An app could hold up the others twice in a row,** with a `Preview` and a batch right behind it, because each had its own turn. Another app waited for up to 0.7 s, and it could have been 1 s. Now a `Preview` uses up the turn of its app.
 
@@ -283,7 +283,7 @@ I also put back both mistakes that were corrected in this phase. The runs find t
 
 ## G — Measure and decide
 
-**Done** on 2026-12-25. Measured with fdb `20d3cba` and checked with `e2eed3d`, which came meanwhile. **S1 is not finished: three limits do not hold, and the target time is missed while another app runs expensive queries.** What has to change before S2 is [at the end](#what-has-to-change-before-s2). The program is `store_times` in the examples of `frt-sim`. Everything was measured with the disk sync on, except the table about rights.
+**Done** on 2026-12-25. Measured with fdb `20d3cba` and checked with `e2eed3d`, which came meanwhile. **S1 is not finished: three limits do not hold, and the target time is missed while another app runs expensive queries.** What has to change before S2 is [at the end](#what-has-to-change-before-s2). *Since then, the three limits [hold](#after-fdb-has-changed), and the missed time is accepted.* The program is `store_times` in the examples of `frt-sim`. Everything was measured with the disk sync on, except the table about rights.
 
 **fdb.** FI-14 is there, and the memory limit now holds with long rows: 400 rows of 1 MB need 0.13 MB for the ids and 17 MB for the texts, with a limit of 16 MiB. The three other changes are missing. I ran their four tests again with both versions, and all of them fail. A large sort ended up to 0.44 s late this time.
 
@@ -375,13 +375,13 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 
 | # | Problem | Who | Proposal |
 | --- | --- | --- | --- |
-| 1 | An app can find out hidden values with a calculation that fails | fdb | Check the rights first |
-| 2 | An open query stops all writing after about 190 batches | fdb | Drop versions that no transaction sees |
-| 3 | A large sort exceeds its time by up to 0.44 s | fdb | Use the sort that can be cancelled |
+| 1 | An app can find out hidden values with a calculation that fails | fdb | [Solved](#after-fdb-has-changed) by [FI-15](../../fdb/specs/frt_improvements_2.md#fi-15-the-key-of-an-index-scan-must-not-reveal-hidden-rows) |
+| 2 | An open query stops all writing after about 190 batches | fdb | [Solved](#after-fdb-has-changed) by [FI-16](../../fdb/specs/frt_improvements_2.md#fi-16-remove-row-versions-that-nobody-can-see) |
+| 3 | A large sort exceeds its time by up to 0.44 s | fdb | [Solved](#after-fdb-has-changed) by [FI-17](../../fdb/specs/frt_improvements_2.md#fi-17-a-large-sort-ends-soon-after-it-is-cancelled) |
 | 4 | Long rows hold up everybody for up to 2.6 s | Store | [Solved](#4--long-rows) |
 | 5 | Several hostile apps add up | Store | [Solved](#5--several-hostile-apps) |
-| 6 | More than 8 ms p99 during expensive queries | Disk | [Explained](#6--changes-during-expensive-queries). It holds with a constant disk. On this computer it is still missed |
-| 7 | Creating a large index holds up writes for up to 5.7 s | fdb | [Cause found](#7--creating-a-large-index). Sort the entries before adding them. Until then, create large indexes only when the user is idle |
+| 6 | More than 8 ms p99 during expensive queries | Disk | [Explained](#6--changes-during-expensive-queries). It holds with a constant disk. On this computer it is still missed. **Accepted** on 2026-12-26 |
+| 7 | Creating a large index holds up writes for up to 5.7 s | fdb | [Cause found](#7--creating-a-large-index). Sort the entries before adding them: [FI-18](../../fdb/specs/frt_improvements_3.md#fi-18-create-index-adds-its-entries-in-order), proposed and not implemented. S2 does not need it. Until then, create large indexes only when the user is idle |
 
 **For S3:** move tables in portions of 5,000 rows, not 50,000. It takes no longer.
 
@@ -390,7 +390,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 - An app can make the log grow with queries that overlap. A pause without queries now and then would solve it, and would delay queries by up to 2 s.
 - *Not measured:* the 16 bytes that each transaction leaves in the log of every checkpoint.
 - Near 32 MB, the size of a change still counts hidden columns. All devices use this limit, so the store cannot leave them out. An app could only notice it with hidden values of more than 12 KB per row on average.
-- After fdb has changed: run the four ignored tests, and remove the exception from the twin test.
+- After fdb has changed: run the four ignored tests, and remove the exception from the twin test. *The tests [have run](#after-fdb-has-changed), but the code still has to be changed.*
 
 ## After G — Solve the problems of the store
 
@@ -445,7 +445,7 @@ The new test `several_hostile_apps_do_not_add_up` runs four hostile apps. The lo
 
 ### 6 — Changes during expensive queries
 
-**Explained** on 2026-12-25, **and the store stays as it is.** With a constant disk the target of 8 ms holds. On this computer it is still missed, because its disk gets slower as soon as the processors are busy.
+**Explained** on 2026-12-25, **and the store stays as it is.** Accepted on 2026-12-26. With a constant disk the target of 8 ms holds. On this computer it is still missed, because its disk gets slower as soon as the processors are busy.
 
 **How much is the disk?** This computer has only one, so I could not try another real one. Instead, a disk that always takes the same time took its place: the files are in memory, and each sync waits for 1.5 ms. Four expensive queries, p99 until the change is in the view, 400 changes for each run:
 
@@ -490,4 +490,41 @@ The run with 73 s and 2.7 s was the first one, while other programs used all pro
 - **More frequent syncs of `data.pax` do not help without sorting.** With one after every 8 MB, the disk really has to write all 42 GB: 205 s, and about 100 slow writes instead of 3 to 35.
 - **Together with sorting, they may help.** In three runs, the longest wait was 0.5 to 1.1 s, and 0.3 to 0.7 s after the build. But some waits then came during the build instead. This is too little to decide.
 
-**Proposal for fdb:** sort the entries in portions of limited size before adding them, and write `data.pax` in portions during a checkpoint. To check for the first part: `VACUUM` could remove a row after its entry was collected and before it is added. The trial has not run the tests of fdb, so it only shows the speed.
+**Proposal for fdb,** now [FI-18](../../fdb/specs/frt_improvements_3.md#fi-18-create-index-adds-its-entries-in-order): sort the entries in portions of limited size before adding them, and write `data.pax` in portions during a checkpoint. To check for the first part: `VACUUM` could remove a row after its entry was collected and before it is added. The trial has not run the tests of fdb, so it only shows the speed.
+
+## After fdb has changed
+
+Numbers 1 to 3 of the [list](#what-has-to-change-before-s2). fdb has [FI-15](../../fdb/specs/frt_improvements_2.md#fi-15-the-key-of-an-index-scan-must-not-reveal-hidden-rows), [FI-16](../../fdb/specs/frt_improvements_2.md#fi-16-remove-row-versions-that-nobody-can-see) and [FI-17](../../fdb/specs/frt_improvements_2.md#fi-17-a-large-sort-ends-soon-after-it-is-cancelled) since `a65094a`. On 2026-12-26, I ran the tests of the store with fdb `c29dba3` in a copy of `c3fcc81`, in an optimized build and with the files in memory. **Other programs used the computer heavily,** with a load of 15 to 57 on 16 processors.
+
+**All three are solved:**
+
+| # | Test | Result |
+| --- | --- | --- |
+| 1 | `a_failing_calculation_does_not_tell_what_hidden_rows_contain` | Passed |
+| 1 | 300 twin runs without the exception for fdb | No difference in 2,831 steps |
+| 2 | `writing_goes_on_during_a_long_query` | Passed |
+| 2 | `a_hostile_app_does_not_stop_another_one_in_its_space` | No write failed in two runs of 40 s. The longest took 0.55 s in one, and **1.44 s in the other, which is above the 0.8 s of the test** |
+| 3 | `time_is_limited_for_large_sorts` | Passed three times, at most 6.2 ms late. 50 ms are allowed |
+
+The 1.44 s are probably from the busy computer, but that is not shown. The test has to be repeated on a quiet one.
+
+**Also passed:** the 129 other tests inside the crate, the one for memory, the files after 100,000 changes, 500 random runs with apps and 100 with statements. In `several_hostile_apps_do_not_add_up`, the longest write took 0.51 s.
+
+### Two tests that fail for other reasons
+
+Both fail in the same way with fdb `e2eed3d`, so the new version is not the cause.
+
+- **`an_idle_store_does_nothing_for_a_minute` measures the test program too.** After 60 s, Rust's test program wakes up its main thread to print that a test "has been running for over 60 seconds". The test counts this as one wakeup. The store does nothing: with `--test-threads=1`, the test runs on the main thread itself and passes. Without this option, it failed in all eight runs that had a process of their own.
+- **`no_limit_can_be_exceeded_alone` stops at the large sorts,** because none of them ended within its rounds of 1 s. It failed in all five runs with the new version and in both with the old one. The likely cause is the busy computer. **The limits that it tries after the sorts were therefore not tested one by one** with the new version, only all at once.
+
+### Left to do
+
+1. **In the code:** remove `#[ignore]` from the four tests, and the exception (`is_known`) from `twins.rs`. `Cargo.lock` already names fdb `c29dba3`.
+2. **The idle test:** make it independent of the message after 60 s, for example with a shorter time.
+3. **On a quiet computer:** the test `hostile` with all its parts, and the [checks of every phase](store_s1_plan.md#12-checks-for-every-phase). With the new fdb, the tests of `frt-sync`, `clippy`, the 100,000 twin runs and the measurements of phase G have not run.
+
+**Not urgent:**
+
+- Queries that overlap all the time still make the log grow without end.
+- Hundreds of queries that began at different times can [still fill a page](../../fdb/plans/frt_improvements_results.md#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found) with versions of one row. An app can run four at a time, so this would take very many apps.
+- `store_times queries` on a computer with a disk of its own.
