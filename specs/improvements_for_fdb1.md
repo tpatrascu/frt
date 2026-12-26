@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done. `66196af` needs no change in the code |
 | [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phases B and C done](../plans/improvements_for_fdb1_results.md). Automatic restart belongs to [broker B3](frt_broker.md) |
-| [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | Ready with FI-25 |
+| [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | [Phase E done](../plans/improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
 | [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | Test index changes and byte limits first. FI-24 is available |
 | [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **New. Waits for a fix in fdb** |
 | [6](#6-live-queries-that-fdb-can-skip) | Measure that fdb skips live queries that a commit does not concern | New, for store S2. FI-26 is available |
@@ -77,9 +77,9 @@ The existing test for a simulated `Device` error in [write_tests.rs](../crates/f
 
 ## 3. Ask the session for its version
 
-**Today,** `start_reading` in [own.rs](../crates/frt-store/src/own.rs) calls `latest_commit_ts()` before and after `BEGIN` and starts again if something was committed in between.
+**Done** in [phase E](../plans/improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) with fdb `66196af`.
 
-**Change.** With [FI-25](../../fdb/specs/frt_improvements_5.md#fi-25-a-session-tells-its-version), it is `BEGIN` and `session.read_ts()`, without a loop.
+`start_reading` in [own.rs](../crates/frt-store/src/own.rs) runs `BEGIN` and reads `session.read_ts()` directly without a loop, returning an internal error and cleaning up the session if `None`.
 
 **Keep `latest_commit_ts()` for following changes** in [store S2](../plans/store_s2_plan.md). It waits until the readers of views have all changes up to the commit that it returns. `read_ts()` does not wait, so it does not tell that a reader is complete up to that version.
 

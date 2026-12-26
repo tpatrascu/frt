@@ -349,18 +349,21 @@ impl Own {
     /// Begin a transaction in a session of an app, so that all rows come from one version.
     /// Returns this version.
     pub(crate) fn start_reading(&self, session: &mut SqlSession) -> fdb::Result<u64> {
-        let db = self.store.db();
-        loop {
-            // fdb does not tell the version of a session. It lies between these two, so it is
-            // known if nothing was committed in between. Beginning takes far less time than a
-            // commit, so this hardly ever repeats.
-            let before = db.latest_commit_ts();
-            transaction(session, "BEGIN", &[StatementKind::Query])?;
-            if db.latest_commit_ts() == before {
-                return Ok(before);
-            }
-            self.end_reading(session)?;
+        transaction(session, "BEGIN", &[StatementKind::Query])?;
+        let version = session.read_ts();
+        self.started_reading(session, version)
+    }
+
+    pub(crate) fn started_reading(
+        &self,
+        session: &mut SqlSession,
+        version: Option<u64>,
+    ) -> fdb::Result<u64> {
+        if let Some(version) = version {
+            return Ok(version);
         }
+        let _ = self.end_reading(session);
+        Err(fdb::Error::TxnNotActive(fdb::TxnId::NONE))
     }
 
     /// Give the version free. Works also if there is no transaction.
@@ -1193,6 +1196,17 @@ impl Own {
 
     pub(crate) fn try_run(&self, sql: &str) -> fdb::Result<Vec<Vec<fdb::Value>>> {
         lock(&self.host).execute(sql).map(rows)
+    }
+
+    /// Insert rows in an independent transaction and return its commit timestamp.
+    pub(crate) fn insert_rows(&self, table: &str, rows: Vec<Vec<fdb::Value>>) -> fdb::Result<u64> {
+        let db = self.store.db();
+        let table_id = db.table_id(table)?;
+        let mut txn = db.begin_txn();
+        for row in rows {
+            txn.insert(table_id, row)?;
+        }
+        txn.commit()
     }
 
     pub(crate) fn stop_space(&self, space: u64) -> SyncResult<()> {

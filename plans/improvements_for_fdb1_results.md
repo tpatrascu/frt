@@ -84,6 +84,32 @@ Cargo used the local dependency cache with `--offline`.
 
 The [hostile-app test](../crates/frt-store/tests/hostile.rs) `a_hostile_app_does_not_stop_another_one` exceeded its 800 ms write limit when run alongside other load tests. Its longest write took 867 ms in an earlier run with three test threads and 1,115 ms with two. With one test thread it took 510 ms and passed. The timing limit is unchanged. The concurrent runs remain a performance concern.
 
+## E — Read the transaction version directly
+
+**Implemented** on 2026-12-26 against FRT `d9603ef` and fdb `66196af`. All tests used fresh temporary databases.
+
+[Own::start_reading](../crates/frt-store/src/own.rs) runs one `BEGIN` through the existing `transaction` helper and reads `session.read_ts()` directly instead of looping around `latest_commit_ts()`. If `read_ts()` returns `None`, `started_reading` rolls back any open transaction via `end_reading` and returns `fdb::Error::TxnNotActive(fdb::TxnId::NONE)`, which maps to `Answer::Internal` without triggering an outdated-statement retry. `end_reading` remains on retries and completion in [reader.rs](../crates/frt-store/src/reader.rs), and `Own::version` still uses `latest_commit_ts()` where a database-wide commit position is needed.
+
+### What the tests showed
+
+[a_query_knows_its_version](../crates/frt-store/src/query_tests.rs) now runs four independent concurrent writer threads using direct fdb transactions (`Own::insert_rows`), recording each insert's returned commit timestamp alongside its key rather than sampling `Own::version()`. Readers run concurrently and compare every snapshot against the exact keys committed through its reported version after joining the writers:
+
+- empty table scans, empty counts, empty point lookups and concurrent empty-result queries report a valid snapshot version with zero matching keys;
+- single-batch scans, counts and point lookups across 600 concurrent commits match the exact committed key set for each reported version;
+- paused multi-batch scans (after seeding 5,000 rows in one commit, with `bytes = 1` and pauses while four concurrent writers commit 600 more rows, plus a deterministic pause across 20 concurrent inserts) keep their initial snapshot version and return the exact keys committed through it;
+- [missing_read_version_is_internal_and_cleans_up_session](../crates/frt-store/src/query_tests.rs) verifies that a `None` read version maps to `Answer::Internal`, is not treated as outdated, ends the open transaction and leaves the session usable for queries.
+
+### Verification
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo check --locked --workspace --all-targets` | Passed |
+| `cargo clippy --locked -p frt-store -p frt-sync --all-targets` | No warnings |
+| `cargo test --locked -p frt-sync -p frt-store` | `frt-store`: 142 unit tests and 5 integration tests passed (6 ignored). `frt-sync`: 116 passed |
+| `cargo test --locked -p frt-app --features in-process-store --test in_process` | 16 passed |
+| `cargo test --locked -p frt-store --test idle -- --ignored --test-threads=1` | The one-minute idle test passed |
+
 ### Remaining work
 
-Phase D connects the signal to the host and broker for automatic process replacement. The B3 sandbox checks belong to that phase. An embedded host must still close and reopen its store.
+Phase D connects the reopen signal to the host and broker for automatic process replacement. Phase F tests whether one-batch lookahead in [reader.rs](../crates/frt-store/src/reader.rs) can be removed.

@@ -1,12 +1,13 @@
 //! Queries of apps, and each of their limits.
 
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use frt_sync::schema::ColumnType;
 use frt_sync::value::{Row, Value};
 
-use crate::answer::Answer;
+use crate::answer::{Answer, answer, is_outdated};
 use crate::app::{App, Query};
 use crate::errors::Error;
 use crate::grant::{AppId, Grant, Limits, TableGrant};
@@ -137,56 +138,356 @@ fn parameters_must_fit() {
     }
 }
 
-/// Every commit adds one row, so the number of rows tells which version a query shows.
+/// Independent concurrent writers commit rows with distinct keys. Every snapshot's rows,
+/// whether empty, single-batch, or paused across multiple batches, must match the exact keys
+/// committed through its reported version.
 #[test]
 fn a_query_knows_its_version() {
     let dir = TempDir::new();
     let store = open_quiet(&dir, Settings::default());
-    let one = "SELECT title FROM tasks WHERE space = 7 AND id = 1";
-    let sql = ["SELECT count(*) FROM tasks", "SELECT id FROM tasks", one];
-    let app = store.install(GREEDY, &tasks(), &queries(&sql)).unwrap();
-    let done = AtomicBool::new(false);
-    let insert = |id: usize| {
-        let sql = format!("INSERT INTO tasks (space, id, title) VALUES (7, {id}, 'x')");
-        store.own().run(&sql);
-        store.own().version()
+    let mut sql = queries(&[
+        "SELECT count(*) FROM tasks",
+        "SELECT id FROM tasks",
+        "SELECT id FROM tasks WHERE id = 0",
+    ]);
+    sql.push(Query::new(
+        "SELECT id FROM tasks WHERE space = 7 AND id = $1",
+        &[ColumnType::UInt64],
+    ));
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+
+    let task_row = |id: u64| {
+        vec![
+            fdb::Value::UInt64(7),
+            fdb::Value::UInt64(id),
+            fdb::Value::VarChar(format!("t{id}")),
+            fdb::Value::Bool(false),
+            fdb::Value::Null,
+            fdb::Value::Bool(false),
+            fdb::Value::Int64(5),
+        ]
     };
-    let base = insert(1);
-    let seen = std::thread::scope(|scope| {
-        let readers: Vec<_> = [0, 0, 1, 1, 2]
-            .into_iter()
-            .map(|number| {
-                let (app, done) = (&app, &done);
+    let extract_ids = |all: &[Row]| -> Vec<u64> {
+        let mut ids: Vec<u64> = all
+            .iter()
+            .map(|row| match row[0] {
+                Value::UInt64(id) => id,
+                ref other => panic!("expected id, got {other:?}"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+    let expected_keys = |committed: &[(u64, u64)], version: u64| -> Vec<u64> {
+        let end = committed.partition_point(|&(ts, _)| ts <= version);
+        let mut keys: Vec<u64> = committed[..end].iter().map(|&(_, id)| id).collect();
+        keys.sort_unstable();
+        keys
+    };
+
+    let mut committed: Vec<(u64, u64)> = Vec::new();
+
+    // Empty table before any inserts.
+    let mut found = app.query(1, &[], u64::MAX).unwrap();
+    let (all, error) = rest(&mut found);
+    assert_eq!(error, None);
+    assert!(all.is_empty());
+    let empty_version = found.version().unwrap();
+    assert_eq!(expected_keys(&committed, empty_version), [] as [u64; 0]);
+
+    let mut found = app.query(0, &[], u64::MAX).unwrap();
+    let (all, error) = rest(&mut found);
+    assert_eq!(error, None);
+    assert_eq!(all, vec![vec![Value::Int64(0)]]);
+    assert_eq!(found.version(), Some(empty_version));
+
+    let mut found = app.query(3, &[Value::UInt64(1)], u64::MAX).unwrap();
+    let (all, error) = rest(&mut found);
+    assert_eq!(error, None);
+    assert!(all.is_empty());
+    assert_eq!(found.version(), Some(empty_version));
+
+    // Round 1: independent concurrent writers with empty and single-batch readers.
+    let writers_count = 4_u64;
+    let per_writer = 150_u64;
+    let done = AtomicBool::new(false);
+    let start = Barrier::new(writers_count as usize + 5);
+    let (store_ref, app_ref, done_ref, start_ref) = (&store, &app, &done, &start);
+    let (round1_commits, count_seen, scan_seen, point_seen, empty_seen) =
+        std::thread::scope(|scope| {
+            let count_reader = scope.spawn(move || {
+                let mut seen = Vec::new();
+                start_ref.wait();
+                while !done_ref.load(Ordering::Acquire) {
+                    let mut found = app_ref.query(0, &[], u64::MAX).unwrap();
+                    let (all, error) = rest(&mut found);
+                    assert_eq!(error, None);
+                    let Value::Int64(count) = all[0][0] else {
+                        panic!("expected count");
+                    };
+                    seen.push((found.version().unwrap(), usize::try_from(count).unwrap()));
+                }
+                seen
+            });
+            let scan_readers: Vec<_> = (0..2)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut seen = Vec::new();
+                        start_ref.wait();
+                        while !done_ref.load(Ordering::Acquire) {
+                            let mut found = app_ref.query(1, &[], u64::MAX).unwrap();
+                            let mut batches = 0_usize;
+                            let mut all = Vec::new();
+                            while let Some(batch) = found.next_batch() {
+                                batches += 1;
+                                all.extend(rows(&[batch.unwrap()]));
+                            }
+                            assert!(
+                                batches <= 1,
+                                "expected empty or single batch, got {batches}"
+                            );
+                            seen.push((found.version().unwrap(), extract_ids(&all)));
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            let point_reader = scope.spawn(move || {
+                let mut seen = Vec::new();
+                let mut step = 0_u64;
+                start_ref.wait();
+                while !done_ref.load(Ordering::Acquire) {
+                    let writer = step % writers_count;
+                    let key = writer * 1_000 + (step / writers_count) % per_writer + 1;
+                    step += 1;
+                    let mut found = app_ref.query(3, &[Value::UInt64(key)], u64::MAX).unwrap();
+                    let (all, error) = rest(&mut found);
+                    assert_eq!(error, None);
+                    seen.push((found.version().unwrap(), key, extract_ids(&all)));
+                }
+                seen
+            });
+            let empty_reader = scope.spawn(move || {
+                let mut seen = Vec::new();
+                start_ref.wait();
+                while !done_ref.load(Ordering::Acquire) {
+                    let mut found = app_ref.query(2, &[], u64::MAX).unwrap();
+                    let (all, error) = rest(&mut found);
+                    assert_eq!(error, None);
+                    assert!(all.is_empty());
+                    seen.push(found.version().unwrap());
+                }
+                seen
+            });
+
+            let writers: Vec<_> = (0..writers_count)
+                .map(|writer| {
+                    scope.spawn(move || {
+                        let mut written = Vec::with_capacity(per_writer as usize);
+                        start_ref.wait();
+                        for i in 1..=per_writer {
+                            let id = writer * 1_000 + i;
+                            let ts = store_ref
+                                .own()
+                                .insert_rows("tasks", vec![task_row(id)])
+                                .unwrap();
+                            written.push((ts, id));
+                        }
+                        written
+                    })
+                })
+                .collect();
+
+            let mut all_written = Vec::new();
+            for writer in writers {
+                all_written.extend(writer.join().unwrap());
+            }
+            done_ref.store(true, Ordering::Release);
+
+            let count_seen = count_reader.join().unwrap();
+            let mut scan_seen = Vec::new();
+            for reader in scan_readers {
+                scan_seen.extend(reader.join().unwrap());
+            }
+            let point_seen = point_reader.join().unwrap();
+            let empty_seen = empty_reader.join().unwrap();
+            (all_written, count_seen, scan_seen, point_seen, empty_seen)
+        });
+
+    assert_eq!(round1_commits.len(), (writers_count * per_writer) as usize);
+    committed.extend(round1_commits);
+    committed.sort_unstable();
+    assert!(
+        committed
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0 && pair[0].0 > empty_version),
+        "each independent insert should have a distinct commit timestamp"
+    );
+
+    assert!(!count_seen.is_empty());
+    for (version, count) in count_seen {
+        assert_eq!(count, expected_keys(&committed, version).len());
+    }
+    assert!(!scan_seen.is_empty());
+    for (version, ids) in scan_seen {
+        assert_eq!(ids, expected_keys(&committed, version));
+    }
+    assert!(!point_seen.is_empty());
+    for (version, key, ids) in point_seen {
+        let expected = expected_keys(&committed, version);
+        let wanted = if expected.binary_search(&key).is_ok() {
+            vec![key]
+        } else {
+            vec![]
+        };
+        assert_eq!(ids, wanted);
+    }
+    assert!(!empty_seen.is_empty());
+    for version in empty_seen {
+        assert!(version >= empty_version);
+    }
+
+    // Seed enough rows in one commit so a full scan spans multiple batches.
+    let seed_ids: Vec<u64> = (10_000..15_000).collect();
+    let seed_rows: Vec<_> = seed_ids.iter().map(|&id| task_row(id)).collect();
+    let seed_ts = store.own().insert_rows("tasks", seed_rows).unwrap();
+    committed.extend(seed_ids.into_iter().map(|id| (seed_ts, id)));
+    committed.sort_unstable();
+
+    // Round 2: independent concurrent writers with paused multi-batch readers.
+    let done = AtomicBool::new(false);
+    let start = Barrier::new(writers_count as usize + 2);
+    let (done_ref, start_ref) = (&done, &start);
+    let (round2_commits, paused_seen) = std::thread::scope(|scope| {
+        let paused_readers: Vec<_> = (0..2)
+            .map(|_| {
                 scope.spawn(move || {
                     let mut seen = Vec::new();
-                    while !done.load(Ordering::Relaxed) {
-                        let mut found = app.query(number, &[], u64::MAX).unwrap();
-                        let (all, error) = rest(&mut found);
-                        assert_eq!(error, None);
-                        let count = match (number, &all[0][0]) {
-                            (0, Value::Int64(count)) => usize::try_from(*count).unwrap(),
-                            (1, _) => all.len(),
-                            // This one is read without a stream inside fdb.
-                            _ => continue,
-                        };
-                        seen.push((found.version().unwrap(), count));
+                    start_ref.wait();
+                    while !done_ref.load(Ordering::Acquire) {
+                        let mut found = app_ref.query(1, &[], 1).unwrap();
+                        let batch = found.next_batch().unwrap().unwrap();
+                        let version = found.version().unwrap();
+                        let mut batches = 1_usize;
+                        let mut all = rows(&[batch]);
+                        // Hold the snapshot while concurrent writers commit newer rows.
+                        std::thread::sleep(Duration::from_millis(2));
+                        found.allow(u64::MAX);
+                        while let Some(batch) = found.next_batch() {
+                            batches += 1;
+                            all.extend(rows(&[batch.unwrap()]));
+                        }
+                        assert!(batches >= 2, "expected multi-batch result, got {batches}");
+                        assert_eq!(found.version(), Some(version));
+                        seen.push((version, extract_ids(&all)));
                     }
                     seen
                 })
             })
             .collect();
-        let versions: Vec<_> = (2..=500).map(insert).collect();
-        done.store(true, Ordering::Relaxed);
-        let versions: Vec<_> = [base].into_iter().chain(versions).collect();
-        for reader in readers {
-            let seen = reader.join().unwrap();
-            for (version, count) in seen {
-                assert_eq!(version, versions[count - 1]);
-            }
+
+        let writers: Vec<_> = (0..writers_count)
+            .map(|writer| {
+                scope.spawn(move || {
+                    let mut written = Vec::with_capacity(per_writer as usize);
+                    start_ref.wait();
+                    for i in 1..=per_writer {
+                        let id = 20_000 + writer * 1_000 + i;
+                        let ts = store_ref
+                            .own()
+                            .insert_rows("tasks", vec![task_row(id)])
+                            .unwrap();
+                        written.push((ts, id));
+                    }
+                    written
+                })
+            })
+            .collect();
+
+        let mut all_written = Vec::new();
+        for writer in writers {
+            all_written.extend(writer.join().unwrap());
         }
-        versions
+        done_ref.store(true, Ordering::Release);
+
+        let mut paused_seen = Vec::new();
+        for reader in paused_readers {
+            paused_seen.extend(reader.join().unwrap());
+        }
+        (all_written, paused_seen)
     });
-    assert_eq!(seen.len(), 500);
+
+    assert_eq!(round2_commits.len(), (writers_count * per_writer) as usize);
+    committed.extend(round2_commits);
+    committed.sort_unstable();
+
+    assert!(!paused_seen.is_empty());
+    for (version, ids) in paused_seen {
+        assert_eq!(ids, expected_keys(&committed, version));
+    }
+
+    // Deterministic check: a query paused after batch 1 excludes rows committed while paused.
+    let mut paused = app.query(1, &[], 1).unwrap();
+    let batch = paused.next_batch().unwrap().unwrap();
+    let version = paused.version().unwrap();
+    let mut batches = 1_usize;
+    let mut all = rows(&[batch]);
+    let while_paused = std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..2_u64)
+            .map(|writer| {
+                scope.spawn(move || {
+                    (1..=10_u64)
+                        .map(|i| {
+                            let id = 40_000 + writer * 100 + i;
+                            let ts = store_ref
+                                .own()
+                                .insert_rows("tasks", vec![task_row(id)])
+                                .unwrap();
+                            (ts, id)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert!(while_paused.iter().all(|&(ts, _)| ts > version));
+    committed.extend(while_paused);
+    committed.sort_unstable();
+
+    paused.allow(u64::MAX);
+    while let Some(batch) = paused.next_batch() {
+        batches += 1;
+        all.extend(rows(&[batch.unwrap()]));
+    }
+    assert!(batches >= 2, "expected multi-batch result, got {batches}");
+    assert_eq!(paused.version(), Some(version));
+    assert_eq!(extract_ids(&all), expected_keys(&committed, version));
+}
+
+#[test]
+fn missing_read_version_is_internal_and_cleans_up_session() {
+    let dir = TempDir::new();
+    let store = open_quiet(&dir, Settings::default());
+    store.install(GREEDY, &tasks(), &[]).unwrap();
+    let mut session = store
+        .own()
+        .session(GREEDY, &[fdb::StatementKind::Query])
+        .unwrap();
+    let version = store.own().start_reading(&mut session).unwrap();
+    assert_eq!(session.read_ts(), Some(version));
+    assert!(session.in_transaction());
+
+    let err = store.own().started_reading(&mut session, None).unwrap_err();
+    assert_eq!(answer(&err), Answer::Internal);
+    assert!(!is_outdated(&err));
+    assert!(!session.in_transaction());
+    assert_eq!(session.read_ts(), None);
+    // Query access is restored and the session can still run a read query.
+    assert!(session.execute("SELECT 1").is_ok());
 }
 
 /// With one thread, a query without room for more must let go of it.

@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1. Build | `ViewWithoutContents` was handled in `5f7bdd7`. FI-21 added `Panicked` | A is included with this plan |
 | 2. Reopen | FI-20 fixed the failed log append. The store now stops writes, retains the first reason and signals once | [B and C done](improvements_for_fdb1_results.md). D with [broker B3](../specs/frt_broker.md) |
-| 3. Snapshot version | FI-25 is available. The loop around `BEGIN` remains | E can start after A |
+| 3. Snapshot version | FI-25 is available. `start_reading` now reads `session.read_ts()` directly | [E done](improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
 | 4. One batch ahead | FI-24 removes unrelated grant interruptions. Index changes and end-of-stream handling still need tests | F can start after A. Keep the current reader if the tests fail |
 
 The embedded store now signals when its owner must reopen it. Ship the host exit and broker restart together in D. E and F need no broker work.
@@ -63,6 +63,8 @@ Extend the [write hooks](../crates/frt-store/src/write_tests.rs) with test-only 
 4. Extend [B1 tests](../crates/frt-broker/tests/b1.rs) with a long-lived app. On channel loss it requests a new database channel and resubmits the same numbered batch. Verify a new store PID, unchanged app PID, exactly one effect, a successful subsequent write and no leaked scopes. Check idle wakeups and ordinary shutdown separately.
 
 ## 6. E — Read the transaction version directly
+
+**Done** with fdb `66196af`. See [results](improvements_for_fdb1_results.md#e--read-the-transaction-version-directly).
 
 In `Own::start_reading`, use the existing transaction helper for one successful `BEGIN`, then `session.read_ts()`. Treat `None` as an internal error and clean up the session. Keep `end_reading` on retries and completion. Retain `latest_commit_ts()` in `Own::version` where a database-wide commit position is needed.
 
