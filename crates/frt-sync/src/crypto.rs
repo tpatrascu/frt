@@ -28,6 +28,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub const DOMAIN_DEVICE_CERT: &str = "frt v1 device cert";
 pub const DOMAIN_CONNECTION_CERT: &str = "frt v1 connection cert";
 pub const DOMAIN_ENVELOPE: &str = "frt v1 envelope";
+pub const DOMAIN_ENVELOPE_HASH: &str = "frt v1 envelope hash";
 pub const DOMAIN_ORDER_BATCH: &str = "frt v1 order batch";
 pub const DOMAIN_HOME_CHECKPOINT: &str = "frt v1 home checkpoint";
 pub const DOMAIN_KEY_WRAP: &str = "frt v1 key wrap";

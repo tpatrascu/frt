@@ -7,6 +7,7 @@
 pub mod apply;
 pub mod change;
 pub mod crypto;
+pub mod envelope;
 pub mod errors;
 pub mod exchange;
 pub mod hash;
