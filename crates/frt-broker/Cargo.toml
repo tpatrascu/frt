@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 blake3 = "1.8.9"
 fdb.workspace = true
+frt-app-schema = { workspace = true, features = ["store"] }
+sqlparser.workspace = true
 frt-ipc.workspace = true
 frt-package.workspace = true
 frt-sandbox.workspace = true

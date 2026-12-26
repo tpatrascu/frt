@@ -99,13 +99,76 @@ pub fn spawn_store(
     seed_demo: bool,
     stdio: StdioMode,
 ) -> io::Result<(ManagedProcess, Socket, SeccompListener)> {
+    launch_store(
+        bwrap_path,
+        launch_bin,
+        store_bin,
+        name,
+        db_dir,
+        limits,
+        Some(seed_demo),
+        stdio,
+    )
+}
+
+/// Start a store that waits for Open before touching the database.
+pub fn spawn_package_store(
+    paths: &crate::BrokerPaths,
+    name: &str,
+    db_dir: &Path,
+    limits: Limits,
+    stdio: StdioMode,
+) -> io::Result<(ManagedProcess, Socket, SeccompListener)> {
+    launch_store(
+        &paths.bwrap_path,
+        &paths.launch_bin,
+        &paths.store_host_bin,
+        name,
+        db_dir,
+        limits,
+        None,
+        stdio,
+    )
+}
+
+/// The checker gets only the executable mount and FD 3, with no database access.
+pub fn spawn_checker(
+    paths: &crate::BrokerPaths,
+    stdio: StdioMode,
+) -> io::Result<(ManagedProcess, Socket, SeccompListener)> {
+    spawn_app(
+        &paths.bwrap_path,
+        &paths.launch_bin,
+        0,
+        MountLayout::AppBinary {
+            host_binary: paths.store_host_bin.clone(),
+        },
+        false,
+        Limits::APP_DEFAULT,
+        &[OsString::from("--check")],
+        &[],
+        stdio,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_store(
+    bwrap_path: &Path,
+    launch_bin: &Path,
+    store_bin: &Path,
+    name: &str,
+    db_dir: &Path,
+    limits: Limits,
+    demo: Option<bool>,
+    stdio: StdioMode,
+) -> io::Result<(ManagedProcess, Socket, SeccompListener)> {
     // `service_to_app()` sets `SO_PASSRIGHTS = 0` on `broker_sock`, allowing broker -> store
     // handle transfer (`AddApp`) while blocking store -> broker handle transfer.
     let (broker_sock, store_sock) = ChannelPair::service_to_app()?;
 
     let mut target_args = vec![OsString::from("--serve"), OsString::from("/db")];
-    if seed_demo {
-        target_args.push(OsString::from("--seed-demo"));
+    if let Some(seed) = demo {
+        target_args.push(OsString::from(if seed { "--seed-demo" } else { "--demo" }));
     }
 
     let spec = BwrapSpec {

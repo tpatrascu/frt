@@ -751,6 +751,7 @@ name = "frt-app-schema"
 version = "0.1.0"
 dependencies = [
  "fdb-query",
+ "frt-app-schema",
  "frt-store",
  "frt-sync",
  "sqlparser",
@@ -762,6 +763,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "fdb",
+ "frt-app-schema",
  "frt-ipc",
  "frt-ipc-gen",
  "frt-package",
@@ -769,6 +771,7 @@ dependencies = [
  "frt-store",
  "frt-sync",
  "libc",
+ "sqlparser",
 ]
 
 [[package]]

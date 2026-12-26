@@ -6,6 +6,7 @@
 
 pub mod grants;
 pub mod process;
+mod queries_file;
 pub mod serve;
 pub mod state;
 pub mod store_host;

@@ -236,6 +236,11 @@ impl Store {
         self.housekeeping.update_indexes()
     }
 
+    /// All persisted apps in app number order, even before any app has been opened.
+    pub fn installed_apps(&self) -> Result<Vec<(AppId, Grant)>> {
+        self.own.installed_apps()
+    }
+
     /// The grant that an app has now.
     pub fn grant_of(&self, app: AppId) -> Result<Option<Grant>> {
         self.own.grant_of(app)

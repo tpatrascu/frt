@@ -304,10 +304,47 @@ pub struct ServiceContext<'a> {
     poller: &'a Poller,
     channels: &'a mut HashMap<ChannelId, ServiceChannelEntry>,
     closed_queue: &'a mut Vec<ChannelId>,
-    open_channels: &'a AtomicUsize,
+    shared: &'a ServiceShared,
+    config: ServiceConfig,
 }
 
 impl<'a> ServiceContext<'a> {
+    /// Register immediately, so even the next frame of this drain can close the socket.
+    /// As with ServiceHandle, registration failures are reported through on_closed.
+    pub fn add_channel(&mut self, socket: Socket, mode: ChannelMode) -> ChannelId {
+        let id = ChannelId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
+        self.shared.open_channels.fetch_add(1, Ordering::Relaxed);
+        self.register(id, socket, mode);
+        id
+    }
+
+    fn register(&mut self, id: ChannelId, socket: Socket, mode: ChannelMode) {
+        let mut state = ChannelState::new(mode, self.config.interface_version)
+            .with_call_timeout(self.config.call_timeout);
+        let flush_ok = state.flush_to_socket(&socket).is_ok() && !state.is_closed();
+        if !flush_ok {
+            state.close(CloseReason::PeerClosed);
+            self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
+            self.closed_queue.push(id);
+            return;
+        }
+        let want_out = state.has_pending_outbound();
+        if self.poller.add(socket.as_raw_fd(), id.0, want_out).is_err() {
+            state.close(CloseReason::IoError);
+            self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
+            self.closed_queue.push(id);
+            return;
+        }
+        self.channels.insert(
+            id,
+            ServiceChannelEntry {
+                socket,
+                state,
+                epoll_out_armed: want_out,
+            },
+        );
+    }
+
     pub fn negotiated_version(&self, channel: ChannelId) -> Option<u16> {
         self.channels
             .get(&channel)
@@ -410,7 +447,7 @@ impl<'a> ServiceContext<'a> {
         if let Some(mut entry) = self.channels.remove(&channel) {
             self.poller.remove(entry.socket.as_raw_fd());
             entry.state.close(CloseReason::LocalClose);
-            self.open_channels.fetch_sub(1, Ordering::Relaxed);
+            self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
             self.closed_queue.push(channel);
         }
     }
@@ -440,7 +477,7 @@ impl<'a> ServiceContext<'a> {
         if should_close && let Some(mut entry) = self.channels.remove(&channel) {
             self.poller.remove(entry.socket.as_raw_fd());
             entry.state.close(CloseReason::OutboundOverflow);
-            self.open_channels.fetch_sub(1, Ordering::Relaxed);
+            self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
             self.closed_queue.push(channel);
         }
     }
@@ -603,6 +640,18 @@ fn run_service_loop<H: ServiceHandler>(
     let recv_array: &mut [u8; MAX_MESSAGE_BYTES] = recv_buf.as_mut_slice().try_into().unwrap();
     let mut running = true;
 
+    macro_rules! context {
+        () => {
+            ServiceContext {
+                poller: &poller,
+                channels: &mut channels,
+                closed_queue: &mut closed_queue,
+                shared: &shared,
+                config,
+            }
+        };
+    }
+
     while running {
         let nearest = channels
             .values()
@@ -626,12 +675,7 @@ fn run_service_loop<H: ServiceHandler>(
 
             // 1. Handle writability first if armed.
             if (flags & libc::EPOLLOUT) != 0 {
-                let mut ctx = ServiceContext {
-                    poller: &poller,
-                    channels: &mut channels,
-                    closed_queue: &mut closed_queue,
-                    open_channels: &shared.open_channels,
-                };
+                let mut ctx = context!();
                 ctx.flush_or_mark_closed(cid);
             }
 
@@ -655,12 +699,7 @@ fn run_service_loop<H: ServiceHandler>(
                             };
                             match proto_res {
                                 Ok(proto_ev) => {
-                                    let mut ctx = ServiceContext {
-                                        poller: &poller,
-                                        channels: &mut channels,
-                                        closed_queue: &mut closed_queue,
-                                        open_channels: &shared.open_channels,
-                                    };
+                                    let mut ctx = context!();
                                     match proto_ev {
                                         ProtocolEvent::HandshakeComplete { negotiated_version } => {
                                             handler.on_connected(cid, negotiated_version, &mut ctx);
@@ -762,30 +801,7 @@ fn run_service_loop<H: ServiceHandler>(
             for cmd in pending {
                 match cmd {
                     ServiceCmd::AddChannel { id, socket, mode } => {
-                        let mut state = ChannelState::new(mode, config.interface_version)
-                            .with_call_timeout(config.call_timeout);
-                        let flush_ok = state.flush_to_socket(&socket).is_ok() && !state.is_closed();
-                        if !flush_ok {
-                            state.close(CloseReason::PeerClosed);
-                            shared.open_channels.fetch_sub(1, Ordering::Relaxed);
-                            closed_queue.push(id);
-                            continue;
-                        }
-                        let want_out = state.has_pending_outbound();
-                        if poller.add(socket.as_raw_fd(), id.0, want_out).is_err() {
-                            state.close(CloseReason::IoError);
-                            shared.open_channels.fetch_sub(1, Ordering::Relaxed);
-                            closed_queue.push(id);
-                            continue;
-                        }
-                        channels.insert(
-                            id,
-                            ServiceChannelEntry {
-                                socket,
-                                state,
-                                epoll_out_armed: want_out,
-                            },
-                        );
+                        context!().register(id, socket, mode);
                     }
                     ServiceCmd::ReplyFinal {
                         channel,
@@ -793,12 +809,7 @@ fn run_service_loop<H: ServiceHandler>(
                         payload,
                         handles,
                     } => {
-                        let mut ctx = ServiceContext {
-                            poller: &poller,
-                            channels: &mut channels,
-                            closed_queue: &mut closed_queue,
-                            open_channels: &shared.open_channels,
-                        };
+                        let mut ctx = context!();
                         let _ = ctx.reply_final(channel, call_id, &payload, handles);
                     }
                     ServiceCmd::ReplyError {
@@ -806,21 +817,11 @@ fn run_service_loop<H: ServiceHandler>(
                         call_id,
                         error,
                     } => {
-                        let mut ctx = ServiceContext {
-                            poller: &poller,
-                            channels: &mut channels,
-                            closed_queue: &mut closed_queue,
-                            open_channels: &shared.open_channels,
-                        };
+                        let mut ctx = context!();
                         let _ = ctx.reply_error(channel, call_id, error);
                     }
                     ServiceCmd::ReplyCancelled { channel, call_id } => {
-                        let mut ctx = ServiceContext {
-                            poller: &poller,
-                            channels: &mut channels,
-                            closed_queue: &mut closed_queue,
-                            open_channels: &shared.open_channels,
-                        };
+                        let mut ctx = context!();
                         let _ = ctx.reply_cancelled(channel, call_id);
                     }
                     ServiceCmd::StreamItem {
@@ -829,12 +830,7 @@ fn run_service_loop<H: ServiceHandler>(
                         payload,
                         handles,
                     } => {
-                        let mut ctx = ServiceContext {
-                            poller: &poller,
-                            channels: &mut channels,
-                            closed_queue: &mut closed_queue,
-                            open_channels: &shared.open_channels,
-                        };
+                        let mut ctx = context!();
                         let _ = ctx.send_stream_item(channel, call_id, &payload, handles);
                     }
                     ServiceCmd::SendEvent {
@@ -844,12 +840,7 @@ fn run_service_loop<H: ServiceHandler>(
                         handles,
                         coalesce,
                     } => {
-                        let mut ctx = ServiceContext {
-                            poller: &poller,
-                            channels: &mut channels,
-                            closed_queue: &mut closed_queue,
-                            open_channels: &shared.open_channels,
-                        };
+                        let mut ctx = context!();
                         let _ = ctx.send_event(channel, event_id, &payload, handles, coalesce);
                     }
                     ServiceCmd::RearmCoalesced { channel, event_id } => {
@@ -858,12 +849,7 @@ fn run_service_loop<H: ServiceHandler>(
                         }
                     }
                     ServiceCmd::CloseChannel(channel) => {
-                        let mut ctx = ServiceContext {
-                            poller: &poller,
-                            channels: &mut channels,
-                            closed_queue: &mut closed_queue,
-                            open_channels: &shared.open_channels,
-                        };
+                        let mut ctx = context!();
                         ctx.close_channel(channel);
                     }
                     ServiceCmd::Shutdown => {
@@ -884,12 +870,7 @@ fn run_service_loop<H: ServiceHandler>(
             })
             .collect();
         for (cid, ids) in expired_channels {
-            let mut ctx = ServiceContext {
-                poller: &poller,
-                channels: &mut channels,
-                closed_queue: &mut closed_queue,
-                open_channels: &shared.open_channels,
-            };
+            let mut ctx = context!();
             ctx.flush_or_mark_closed(cid);
             for call_id in ids {
                 handler.on_timeout(cid, call_id, &mut ctx);
@@ -898,12 +879,7 @@ fn run_service_loop<H: ServiceHandler>(
 
         // 6. Deliver close notifications to the handler so it frees per-channel state.
         while let Some(cid) = closed_queue.pop() {
-            let mut ctx = ServiceContext {
-                poller: &poller,
-                channels: &mut channels,
-                closed_queue: &mut closed_queue,
-                open_channels: &shared.open_channels,
-            };
+            let mut ctx = context!();
             handler.on_closed(cid, &mut ctx);
         }
     }
@@ -915,12 +891,7 @@ fn run_service_loop<H: ServiceHandler>(
             poller.remove(entry.socket.as_raw_fd());
             entry.state.close(CloseReason::LocalClose);
             shared.open_channels.fetch_sub(1, Ordering::Relaxed);
-            let mut ctx = ServiceContext {
-                poller: &poller,
-                channels: &mut channels,
-                closed_queue: &mut closed_queue,
-                open_channels: &shared.open_channels,
-            };
+            let mut ctx = context!();
             handler.on_closed(cid, &mut ctx);
         }
     }
@@ -1912,6 +1883,42 @@ mod tests {
         app.shutdown();
         service.shutdown();
         assert_eq!(closed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn handler_can_add_and_close_a_socket_before_returning() {
+        struct Attach(Option<Socket>);
+        impl ServiceHandler for Attach {
+            fn on_call(
+                &mut self,
+                channel: ChannelId,
+                call: IncomingCall,
+                ctx: &mut ServiceContext<'_>,
+            ) {
+                let added = ctx.add_channel(self.0.take().unwrap(), ChannelMode::ServiceToApp);
+                assert_ne!(added, channel);
+                assert!(ctx.channels.contains_key(&added));
+                ctx.close_channel(added);
+                ctx.reply_final(channel, call.call_id, &[], HandleSet::new())
+                    .unwrap();
+            }
+        }
+        let (socket, peer) = ChannelPair::service_to_app().unwrap();
+        let service = ServiceLoop::spawn(ServiceConfig::new(1), Attach(Some(socket))).unwrap();
+        let (host, client) = ChannelPair::service_to_service().unwrap();
+        service.add_channel(host, ChannelMode::ServiceToService);
+        let app = AppLoop::spawn(|| {}).unwrap();
+        let ctrl = app.add_channel(client, 1, ChannelMode::ServiceToService);
+        ctrl.call_unary(0, vec![], HandleSet::new()).unwrap();
+        assert_eq!(service.handle().open_channel_count(), 1);
+        assert!(matches!(
+            peer.recv_frame().unwrap(),
+            crate::RecvOutcome::Frame(_)
+        ));
+        assert!(matches!(
+            peer.recv_frame().unwrap(),
+            crate::RecvOutcome::Closed
+        ));
     }
 
     #[test]

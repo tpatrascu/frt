@@ -247,6 +247,47 @@ fn unreadable(table: &str) -> SyncError {
     SyncError::Device(format!("a row of '{table}' is damaged"))
 }
 
+pub(crate) fn validate_grant(
+    schema: &StoreSchema,
+    app: AppId,
+    grant: &Grant,
+    memory_limit: usize,
+) -> Result<()> {
+    let statements = grant.statements(schema, &app.user());
+    statements.map_err(Error::Grant)?;
+    let limit = u64::try_from(memory_limit).unwrap_or(u64::MAX);
+    if grant.limits.query_memory_bytes == 0 || grant.limits.query_memory_bytes > limit {
+        return Err(Error::Grant(format!(
+            "a query can have between 1 and {limit} bytes of memory"
+        )));
+    }
+    if grant.limits.query_ms == 0 || grant.limits.query_ms > MAX_QUERY_MS {
+        return Err(Error::Grant(format!(
+            "a query can have between 1 and {MAX_QUERY_MS} ms"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_indexes(
+    schema: &StoreSchema,
+    grant: &Grant,
+    indexes: &[Index],
+) -> Result<BTreeSet<String>> {
+    let rights = grant.rights(schema).map_err(Error::Grant)?;
+    let mut wanted = BTreeSet::new();
+    for (number, index) in indexes.iter().enumerate() {
+        let parts = index.parts(schema.tables(), &rights);
+        let parts = parts.map_err(|reason| Error::Index { number, reason })?;
+        wanted.insert(parts.name());
+        if wanted.len() > grant.limits.indexes as usize {
+            let reason = format!("there can be only {}", grant.limits.indexes);
+            return Err(Error::Index { number, reason });
+        }
+    }
+    Ok(wanted)
+}
+
 impl Own {
     pub(crate) fn open(
         path: &Path,
@@ -562,17 +603,26 @@ impl Own {
         }
     }
 
-    /// After a crash.
-    fn finish_all(&self) -> Result<()> {
+    /// Read persisted grants, including apps that have no open handles.
+    pub(crate) fn installed_apps(&self) -> Result<Vec<(AppId, Grant)>> {
         let mut host = lock(&self.host);
         let sql = "SELECT app, state, grant_now, grant_next FROM frt_apps ORDER BY app";
+        let mut apps = Vec::new();
         for row in rows(host.execute(sql)?) {
             let (app, installed) = decode_app(&row)?;
             if let (Some(grant), _) = self.finish(&mut host, app, installed)? {
-                let rights = grant.rights(&self.schema).map_err(Error::Grant)?;
-                let mut all = self.rights.write().unwrap_or_else(|err| err.into_inner());
-                all.insert(app, Arc::new(rights));
+                apps.push((app, grant));
             }
+        }
+        Ok(apps)
+    }
+
+    /// After a crash.
+    fn finish_all(&self) -> Result<()> {
+        for (app, grant) in self.installed_apps()? {
+            let rights = grant.rights(&self.schema).map_err(Error::Grant)?;
+            let mut all = self.rights.write().unwrap_or_else(|err| err.into_inner());
+            all.insert(app, Arc::new(rights));
         }
         Ok(())
     }
@@ -601,20 +651,7 @@ impl Own {
     /// Refuse what cannot work before anything is written. What fdb says about a condition is only
     /// known when the rights change.
     fn check_grant(&self, app: AppId, grant: &Grant) -> Result<()> {
-        let statements = grant.statements(&self.schema, &app.user());
-        statements.map_err(Error::Grant)?;
-        let limit = u64::try_from(self.max_query_memory()).unwrap_or(u64::MAX);
-        if grant.limits.query_memory_bytes == 0 || grant.limits.query_memory_bytes > limit {
-            return Err(Error::Grant(format!(
-                "a query can have between 1 and {limit} bytes of memory"
-            )));
-        }
-        if grant.limits.query_ms == 0 || grant.limits.query_ms > MAX_QUERY_MS {
-            return Err(Error::Grant(format!(
-                "a query can have between 1 and {MAX_QUERY_MS} ms"
-            )));
-        }
-        Ok(())
+        validate_grant(&self.schema, app, grant, self.max_query_memory())
     }
 
     pub(crate) fn install(&self, app: AppId, grant: &Grant) -> Result<()> {
@@ -701,17 +738,7 @@ impl Own {
         // Until the end, the rights cannot change.
         let grant = self.current(&mut host, app)?;
         let grant = grant.ok_or(Error::NotInstalled(app))?;
-        let rights = grant.rights(&self.schema).map_err(Error::Grant)?;
-        let mut wanted = BTreeSet::new();
-        for (number, index) in indexes.iter().enumerate() {
-            let parts = index.parts(self.schema.tables(), &rights);
-            let parts = parts.map_err(|reason| Error::Index { number, reason })?;
-            wanted.insert(parts.name());
-            if wanted.len() > grant.limits.indexes as usize {
-                let reason = format!("there can be only {}", grant.limits.indexes);
-                return Err(Error::Index { number, reason });
-            }
-        }
+        let wanted = validate_indexes(&self.schema, &grant, indexes)?;
         let before = self.indexes_of(&mut host, app)?;
         // If only a part of this is written, it is written when the app is opened again.
         for name in wanted.difference(&before) {

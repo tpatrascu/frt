@@ -100,6 +100,11 @@ union DbValue {
     Int64(i64),
     UInt64(u64),
     Text(text),
+    Int32(i32),
+    Float32(f32),
+    Float64(f64),
+    Timestamp(i64),
+    Bytes(bytes),
 }
 
 record DbRow {
@@ -134,11 +139,38 @@ interface Broker @2 {
     event Revoked(grant: u64) @since 2
 }
 
+record StoreGrant {
+    spaces: [u64]?,
+    tables: [StoredTableGrant],
+    query_ms: u64,
+    query_memory_bytes: u64,
+    indexes: u32,
+}
+
+record AppGrant {
+    app_id: u64,
+    grant: StoreGrant,
+}
+
+// db_names lists the local database names declared in the manifest.
+// An unscoped queries.sql is valid only for a single declared database.
 interface StoreControl @1 {
-    AddApp(app_id: u64, channel: handle<channel>) -> Ok | Denied
+    AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>) -> Ok | Denied
+    Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
+    Open(schema: handle<file>, device_key: bytes32) -> Ok | Refused(reason: text)
+    CreateSpace(space: u64) -> Ok | Refused(reason: text)
+    // Local role numbers match the store. Reader = 0, Writer = 1, Owner = 2, absent removes.
+    SetRole(space: u64, role: u8?) -> Ok | Refused(reason: text)
+    Apps() -> Installed(apps: [AppGrant]) | Refused(reason: text)
+    Install(app_id: u64, grant: StoreGrant, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
+    ChangeGrant(app_id: u64, grant: StoreGrant) -> Ok | Refused(reason: text)
+    OpenApp(app_id: u64, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
+    Remove(app_id: u64) -> Removed(channels: u32) | Refused(reason: text)
+
+    event ChannelClosed(number: u64)
 }
 
 interface Database @1 {
-    Query(query_id: u32, params: [DbValue]) -> Rows(DbQueryReply) | Denied | Failed(reason: text)
-    Submit(session: u64, seq: u64, steps: [DbBatchStep]) -> Committed(version: u64) | Conflict | Rejected(reason: text) | Denied
+    Query(query_id: u32, params: [DbValue]) -> Rows(DbQueryReply) | Denied | Failed(reason: text) | Revoked
+    Submit(session: u64, seq: u64, steps: [DbBatchStep]) -> Committed(version: u64) | Conflict | Rejected(reason: text) | Denied | Revoked
 }

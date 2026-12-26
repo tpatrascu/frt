@@ -5,7 +5,11 @@ use frt_sync::schema::{ColumnNo, Schema, TableNo};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
+use crate::app::Package;
 use crate::errors::{Error, Result};
+use crate::grant::{AppId, Grant};
+use crate::own::{validate_grant, validate_indexes};
+use crate::statement::Statement;
 
 /// Names of the store and of fdb itself.
 const RESERVED: [&str; 2] = ["frt_", "fdb_"];
@@ -38,6 +42,35 @@ impl StoreSchema {
             }
         }
         Ok(Self { schema, defaults })
+    }
+
+    /// Run the same grant, parameter, DML and index checks as installation without opening
+    /// a database. The caller binds the resulting SELECTs against the readable columns.
+    pub fn check_package(
+        &self,
+        grant: &Grant,
+        package: Package<'_>,
+        memory_limit: usize,
+        mut bind: impl FnMut(&str, &[frt_sync::schema::ColumnType]) -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        validate_grant(self, AppId(1), grant, memory_limit)?;
+        let rights = grant.rights(self).map_err(Error::Grant)?;
+        for (number, query) in package.queries.iter().enumerate() {
+            query
+                .check()
+                .and_then(|()| bind(&query.sql, &query.params))
+                .map_err(|reason| Error::Query { number, reason })?;
+        }
+        for (number, from) in package.statements.iter().enumerate() {
+            let error = |reason| Error::Statement { number, reason };
+            let statement = Statement::new(from, self, &rights).map_err(error)?;
+            bind(&statement.query, &from.params).map_err(error)?;
+            if let Some(count) = statement.counts_columns {
+                bind(&count, &from.params).map_err(error)?;
+            }
+        }
+        validate_indexes(self, grant, package.indexes)?;
+        Ok(())
     }
 
     pub fn tables(&self) -> &Schema {

@@ -9,7 +9,12 @@ publish.workspace = true
 fdb-query.workspace = true
 sqlparser.workspace = true
 
-# Only to compare the checks with those of the store.
+frt-store = { workspace = true, optional = true }
+frt-sync = { workspace = true, optional = true }
+
+[features]
+store = ["dep:frt-store", "dep:frt-sync"]
+
 [dev-dependencies]
-frt-store.workspace = true
-frt-sync.workspace = true
+# Exercise the optional bridge in the store comparison tests.
+frt-app-schema = { workspace = true, features = ["store"] }

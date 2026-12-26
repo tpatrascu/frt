@@ -1,17 +1,19 @@
-//! Sandboxed `frt-store` host logic (Phase E self-test workload + Phase F B1 IPC store server).
+//! Sandboxed package checker and multi-app store host.
 
 use std::collections::HashMap;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use frt_ipc::handle::Handle;
 use frt_ipc::{
-    ChannelId, ChannelMode, Error as IpcError, IncomingCall, ServiceConfig, ServiceContext,
-    ServiceHandle, ServiceHandler, ServiceLoop, Socket,
+    ChannelId, ChannelMode, ChannelState, Error as IpcError, FileFd, IncomingCall, ProtocolEvent,
+    RecvOutcome, ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, Socket,
 };
+use frt_store::answer::Answer;
 use frt_store::app::{App, Package, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits as StoreLimits, TableGrant};
@@ -27,11 +29,11 @@ use frt_sync::tx_fdb::{Defaults, row_from_fdb};
 use frt_sync::value::Value;
 
 use crate::proto::database::{Call as DbCall, Reply as DbReply};
-use crate::proto::store_control::{Call as StoreControlCall, Reply as StoreControlReply};
-use crate::proto::{
-    DatabaseQueryReply, DatabaseSubmitReply, DbBatchStep, DbQueryReply, DbRow, DbValue,
-    StoreControlAddAppReply,
-};
+use crate::proto::store_control::{self, Call, Event, Reply};
+use crate::proto::*;
+use crate::queries_file::{self, Queries};
+use frt_app_schema::AppSchema;
+use frt_app_schema::store::{check_package, store_schema};
 
 pub const TASKS_TABLE: TableNo = TableNo(0);
 pub const SPACE_ID: u64 = 7;
@@ -205,7 +207,7 @@ fn seed_demo_rows(store: &Store) -> Result<(), String> {
 }
 
 // ============================================================================
-// Phase F: Live IPC Store Server (`--serve /db`)
+// Live IPC store and checker
 // ============================================================================
 
 fn from_db_value(v: &DbValue) -> Value {
@@ -215,6 +217,11 @@ fn from_db_value(v: &DbValue) -> Value {
         DbValue::Int64(n) => Value::Int64(*n),
         DbValue::UInt64(n) => Value::UInt64(*n),
         DbValue::Text(s) => Value::Text(s.clone()),
+        DbValue::Int32(n) => Value::Int32(*n),
+        DbValue::Float32(n) => Value::Float32(*n),
+        DbValue::Float64(n) => Value::Float64(*n),
+        DbValue::Timestamp(n) => Value::Timestamp(*n),
+        DbValue::Bytes(b) => Value::Bytes(b.clone()),
     }
 }
 
@@ -222,71 +229,444 @@ fn to_db_value(v: &Value) -> DbValue {
     match v {
         Value::Null => DbValue::Null,
         Value::Bool(b) => DbValue::Bool(*b),
-        Value::Int32(n) => DbValue::Int64(i64::from(*n)),
+        Value::Int32(n) => DbValue::Int32(*n),
         Value::Int64(n) => DbValue::Int64(*n),
         Value::UInt64(n) => DbValue::UInt64(*n),
         Value::Text(s) => DbValue::Text(s.clone()),
-        Value::Float32(f) => DbValue::Text(f.to_string()),
-        Value::Float64(f) => DbValue::Text(f.to_string()),
-        Value::Timestamp(t) => DbValue::Int64(*t),
-        Value::Bytes(b) => DbValue::Text(format!("bytes({})", b.len())),
+        Value::Float32(f) => DbValue::Float32(*f),
+        Value::Float64(f) => DbValue::Float64(*f),
+        Value::Timestamp(t) => DbValue::Timestamp(*t),
+        Value::Bytes(b) => DbValue::Bytes(b.clone()),
     }
 }
 
+impl From<&Grant> for StoreGrant {
+    fn from(g: &Grant) -> Self {
+        Self {
+            spaces: g.spaces.clone(),
+            tables: g
+                .tables
+                .iter()
+                .map(crate::state::stored_table_grant_from_store)
+                .collect(),
+            query_ms: g.limits.query_ms,
+            query_memory_bytes: g.limits.query_memory_bytes,
+            indexes: g.limits.indexes,
+        }
+    }
+}
+
+impl From<StoreGrant> for Grant {
+    fn from(g: StoreGrant) -> Self {
+        Self {
+            spaces: g.spaces,
+            tables: g
+                .tables
+                .iter()
+                .map(crate::state::stored_table_grant_to_store)
+                .collect(),
+            limits: StoreLimits {
+                query_ms: g.query_ms,
+                query_memory_bytes: g.query_memory_bytes,
+                indexes: g.indexes,
+            },
+        }
+    }
+}
+
+fn read_sql(fd: FileFd) -> Result<String, String> {
+    const LIMIT: u64 = 1 << 20;
+    let size = fd.size();
+    if size > LIMIT {
+        return Err("SQL file exceeds 1 MiB".into());
+    }
+    let file = std::fs::File::from(fd.into_owned_fd());
+    let mut text = String::new();
+    file.take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 != size {
+        return Err("SQL file size changed or incomplete read".into());
+    }
+    Ok(text)
+}
+
+fn queries(fd: Option<FileFd>, db_name: &str, db_names: &[String]) -> Result<Queries, String> {
+    let Some(fd) = fd else {
+        return Ok(Queries::default());
+    };
+    let text = read_sql(fd)?;
+    // Parsing and dropping a long, left-associative expression can need a deep stack.
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, || queries_file::parse(&text, db_name, db_names))
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "queries.sql parser failed")?
+    })
+}
+
+fn schema(fd: FileFd) -> Result<AppSchema, String> {
+    AppSchema::parse(&read_sql(fd)?).map_err(|e| e.to_string())
+}
+
+fn control_socket() -> Result<Socket, String> {
+    // The launcher gives us ownership of FD 3. Only the broker can send handles.
+    let fd = unsafe { OwnedFd::from_raw_fd(3) };
+    Socket::from_owned_fd(fd, false).map_err(|e| e.to_string())
+}
+
+fn check(call: Call) -> Result<(), String> {
+    let Call::Check {
+        schema: file,
+        queries: sql,
+        db_name,
+        db_names,
+        grant,
+    } = call
+    else {
+        return Err("expected Check".into());
+    };
+    let schema = schema(file)?;
+    let items = queries(sql, &db_name, &db_names)?;
+    check_package(&schema, &grant.into(), items.package()).map_err(|e| e.to_string())
+}
+
+/// One synchronous call. The checker has no /db mount and creates no service loop.
+pub fn run_check() -> Result<(), String> {
+    let socket = control_socket()?;
+    let mut state = ChannelState::new(ChannelMode::ServiceToService, 1);
+    let mut replied = false;
+    loop {
+        state
+            .flush_to_socket(&socket)
+            .map_err(|e| format!("{e:?}"))?;
+        if replied && !state.has_pending_outbound() {
+            return Ok(());
+        }
+        let mut poll = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: if state.has_pending_outbound() {
+                libc::POLLOUT
+            } else {
+                libc::POLLIN
+            },
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e.to_string());
+        }
+        if state.has_pending_outbound() {
+            continue;
+        }
+        let frame = match socket.recv_frame().map_err(|e| format!("{e:?}"))? {
+            RecvOutcome::Frame(frame) => frame,
+            RecvOutcome::WouldBlock => continue,
+            RecvOutcome::Closed => return Err("checker channel closed".into()),
+        };
+        let event = state
+            .on_frame(frame.header, frame.payload, frame.handles, Instant::now())
+            .map_err(|e| format!("{e:?}"))?;
+        match event {
+            ProtocolEvent::HandshakeComplete { .. } => continue,
+            ProtocolEvent::IncomingCall {
+                call_id,
+                method,
+                payload,
+                handles,
+                ..
+            } if method == store_control::METHOD_CHECK => {
+                let result = Call::decode(1, method, &payload, handles)
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(check);
+                let reply = match result {
+                    Ok(()) => StoreControlCheckReply::Ok,
+                    Err(reason) => StoreControlCheckReply::Refused {
+                        reason: bounded(reason),
+                    },
+                };
+                let (_, bytes, handles) = Reply::Check(reply)
+                    .encode(1)
+                    .map_err(|e| format!("{e:?}"))?;
+                state
+                    .send_reply_final(call_id, &bytes, handles)
+                    .map_err(|e| format!("{e:?}"))?;
+                replied = true;
+            }
+            _ => return Err("expected Check".into()),
+        }
+    }
+}
+
+fn bounded(mut reason: String) -> String {
+    reason.truncate(reason.floor_char_boundary(4096));
+    reason
+}
+
+struct OpenStore {
+    store: Store,
+    identity: Identity,
+}
+
+struct AppChannel {
+    app: Arc<App>,
+    number: u64,
+}
+
 struct StoreService {
-    ctrl_channel: Arc<OnceLock<ChannelId>>,
-    svc_handle: Arc<OnceLock<ServiceHandle>>,
-    installed_apps: HashMap<u64, Arc<App>>,
-    app_channels: HashMap<ChannelId, u64>,
+    dir: PathBuf,
+    db: Option<OpenStore>,
+    ctrl: Option<ChannelId>,
+    current: HashMap<AppId, Arc<App>>,
+    channels: HashMap<ChannelId, AppChannel>,
     ctrl_closed: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl StoreService {
-    fn handle_control(
-        &mut self,
-        channel: ChannelId,
-        call: IncomingCall,
-        ctx: &mut ServiceContext<'_>,
-    ) {
-        let decoded = match StoreControlCall::decode(1, call.method, &call.payload, call.handles) {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = ctx.reply_error(channel, call.call_id, IpcError::Invalid);
-                return;
-            }
+    fn db(&self) -> Result<&OpenStore, String> {
+        self.db
+            .as_ref()
+            .ok_or_else(|| "Open must come first".into())
+    }
+
+    fn open(&mut self, file: FileFd, device_key: [u8; 32]) -> Result<(), String> {
+        if self.db.is_some() {
+            return Err("already open".into());
+        }
+        let identity = Identity {
+            device: DeviceKey(device_key),
+            person: Person(1),
         };
-        match decoded {
-            StoreControlCall::AddApp {
-                app_id,
-                channel: ch_fd,
-            } => {
-                let reply = if self.installed_apps.contains_key(&app_id) {
-                    match Socket::from_owned_fd(ch_fd.into_owned_fd(), true) {
-                        Ok(sock) => {
-                            if let Some(handle) = self.svc_handle.get() {
-                                let ch_id = handle.add_channel(sock, ChannelMode::ServiceToApp);
-                                self.app_channels.insert(ch_id, app_id);
-                                StoreControlAddAppReply::Ok
-                            } else {
-                                StoreControlAddAppReply::Denied
-                            }
-                        }
-                        Err(_) => StoreControlAddAppReply::Denied,
-                    }
-                } else {
-                    StoreControlAddAppReply::Denied
-                };
-                if let Ok((_method, bytes, handles)) = StoreControlReply::AddApp(reply).encode(1) {
-                    let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
-                }
-            }
+        let schema = store_schema(&schema(file)?).map_err(|e| e.to_string())?;
+        let store = Store::open(&self.dir, schema, identity, serve_settings())
+            .map_err(|e| e.to_string())?;
+        self.db = Some(OpenStore { store, identity });
+        Ok(())
+    }
+
+    fn open_app(
+        &mut self,
+        app: AppId,
+        grant: Option<StoreGrant>,
+        sql: Option<FileFd>,
+        db_name: &str,
+        db_names: &[String],
+    ) -> Result<(), String> {
+        let store = &self.db()?.store;
+        let items = queries(sql, db_name, db_names)?;
+        let handle = match grant {
+            Some(grant) => store.install(app, &grant.into(), items.package()),
+            None => store.open_app(app, items.package()),
+        }
+        .map_err(|e| e.to_string())?;
+        // Existing channels keep their old query numbers and share live rights through Store.
+        self.current.insert(app, Arc::new(handle));
+        Ok(())
+    }
+
+    fn set_role(&self, space: u64, role: Option<u8>) -> Result<(), String> {
+        let db = self.db()?;
+        let role = match role {
+            None => None,
+            Some(0) => Some(Role::Reader),
+            Some(1) => Some(Role::Writer),
+            Some(2) => Some(Role::Owner),
+            Some(_) => return Err("unknown role".into()),
+        };
+        db.store
+            .set_role(space, db.identity.person, role)
+            .map_err(|e| e.to_string())
+    }
+
+    fn apps(&self) -> Result<Vec<AppGrant>, String> {
+        let apps = self
+            .db()?
+            .store
+            .installed_apps()
+            .map_err(|e| e.to_string())?;
+        Ok(apps
+            .into_iter()
+            .map(|(app, grant)| AppGrant {
+                app_id: app.0,
+                grant: (&grant).into(),
+            })
+            .collect())
+    }
+
+    fn closed(&mut self, channel: ChannelId, ctx: &mut ServiceContext<'_>) {
+        if let Some(AppChannel { number, .. }) = self.channels.remove(&channel)
+            && let Some(ctrl) = self.ctrl
+            && let Ok((id, bytes, handles)) = (Event::ChannelClosed { number }).encode(1)
+        {
+            let _ = ctx.send_event(ctrl, id, &bytes, handles, false);
         }
     }
 
+    fn remove(&mut self, app: AppId, ctx: &mut ServiceContext<'_>) -> Result<u32, String> {
+        // Dispatch is serialized on this thread. Close even on a storage error, and drop
+        // every version before replying, without waiting for deferred on_closed callbacks.
+        let result = self.db()?.store.remove(app);
+        self.current.remove(&app);
+        let ids: Vec<_> = self
+            .channels
+            .iter()
+            .filter(|(_, c)| c.app.id() == app)
+            .map(|(&id, _)| id)
+            .collect();
+        for &id in &ids {
+            ctx.close_channel(id);
+            self.closed(id, ctx);
+        }
+        result.map(|()| ids.len() as u32).map_err(|e| e.to_string())
+    }
+
+    fn control(&mut self, call: Call, ctx: &mut ServiceContext<'_>) -> Reply {
+        macro_rules! status {
+            ($kind:ident, $op:expr) => {
+                match $op {
+                    Ok(()) => $kind::Ok,
+                    Err(reason) => $kind::Refused {
+                        reason: bounded(reason),
+                    },
+                }
+            };
+        }
+        match call {
+            Call::Check { .. } => Reply::Check(StoreControlCheckReply::Refused {
+                reason: "use --check".into(),
+            }),
+            Call::Open { schema, device_key } => Reply::Open(status!(
+                StoreControlOpenReply,
+                self.open(schema, device_key)
+            )),
+            Call::CreateSpace { space } => Reply::CreateSpace(status!(
+                StoreControlCreateSpaceReply,
+                self.db().and_then(|db| db
+                    .store
+                    .create_space(space, db.identity.device)
+                    .map_err(|e| e.to_string()))
+            )),
+            Call::SetRole { space, role } => Reply::SetRole(status!(
+                StoreControlSetRoleReply,
+                self.set_role(space, role)
+            )),
+            Call::Apps => Reply::Apps(match self.apps() {
+                Ok(apps) => StoreControlAppsReply::Installed { apps },
+                Err(reason) => StoreControlAppsReply::Refused {
+                    reason: bounded(reason),
+                },
+            }),
+            Call::Install {
+                app_id,
+                grant,
+                queries,
+                db_name,
+                db_names,
+            } => Reply::Install(status!(
+                StoreControlInstallReply,
+                self.open_app(AppId(app_id), Some(grant), queries, &db_name, &db_names)
+            )),
+            Call::ChangeGrant { app_id, grant } => Reply::ChangeGrant(status!(
+                StoreControlChangeGrantReply,
+                self.db().and_then(|db| db
+                    .store
+                    .change_grant(AppId(app_id), &grant.into())
+                    .map_err(|e| e.to_string()))
+            )),
+            Call::OpenApp {
+                app_id,
+                queries,
+                db_name,
+                db_names,
+            } => Reply::OpenApp(status!(
+                StoreControlOpenAppReply,
+                self.open_app(AppId(app_id), None, queries, &db_name, &db_names)
+            )),
+            Call::AddApp {
+                app_id,
+                number,
+                channel,
+                ..
+            } => {
+                // In B2 there is exactly one grant per app in this database.
+                let Some(app) = self.current.get(&AppId(app_id)) else {
+                    return Reply::AddApp(StoreControlAddAppReply::Denied);
+                };
+                let Ok(socket) = Socket::from_channel_fd(channel, false) else {
+                    return Reply::AddApp(StoreControlAddAppReply::Denied);
+                };
+                let id = ctx.add_channel(socket, ChannelMode::ServiceToApp);
+                self.channels.insert(
+                    id,
+                    AppChannel {
+                        app: Arc::clone(app),
+                        number,
+                    },
+                );
+                Reply::AddApp(StoreControlAddAppReply::Ok)
+            }
+            Call::Remove { app_id } => Reply::Remove(match self.remove(AppId(app_id), ctx) {
+                Ok(channels) => StoreControlRemoveReply::Removed { channels },
+                Err(reason) => StoreControlRemoveReply::Refused {
+                    reason: bounded(reason),
+                },
+            }),
+        }
+    }
+
+    fn query(app: &App, number: u32, params: &[DbValue]) -> DatabaseQueryReply {
+        let failed = |answer| match answer {
+            Answer::Revoked => DatabaseQueryReply::Revoked,
+            Answer::Denied => DatabaseQueryReply::Denied,
+            other => DatabaseQueryReply::Failed {
+                reason: format!("{other:?}"),
+            },
+        };
+        let values: Vec<_> = params.iter().map(from_db_value).collect();
+        let mut query = match app.query(number as usize, &values, u64::MAX) {
+            Ok(query) => query,
+            Err(answer) => return failed(answer),
+        };
+        // Database @1 has a single-frame reply. Stop the query as soon as the rows
+        // alone exceed it, instead of accumulating an unbounded result on the host.
+        let mut budget = frt_ipc::Encoder::new();
+        let mut rows = Vec::new();
+        while let Some(result) = query.next_batch() {
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(answer) => return failed(answer),
+            };
+            let mut raw = Vec::new();
+            if batch.append_rows(&mut raw).is_err() {
+                return failed(Answer::Invalid);
+            }
+            for values in raw {
+                let Ok(values) = row_from_fdb(values) else {
+                    return failed(Answer::Invalid);
+                };
+                let row = DbRow {
+                    values: values.iter().map(to_db_value).collect(),
+                };
+                if row.encode_for(1, &mut budget).is_err() {
+                    return failed(Answer::TooLarge);
+                }
+                rows.push(row);
+            }
+        }
+        DatabaseQueryReply::Rows(DbQueryReply {
+            version: query.version().unwrap_or(0),
+            rows,
+        })
+    }
+
     fn handle_database(
-        &mut self,
         channel: ChannelId,
-        app_id: u64,
+        app: &App,
         call: IncomingCall,
         ctx: &mut ServiceContext<'_>,
     ) {
@@ -297,60 +677,13 @@ impl StoreService {
                 return;
             }
         };
-        let Some(app) = self.installed_apps.get(&app_id) else {
-            let _ = ctx.reply_error(channel, call.call_id, IpcError::Denied);
-            return;
-        };
-
         match decoded {
             DbCall::Query { query_id, params } => {
-                let values: Vec<Value> = params.iter().map(from_db_value).collect();
-                let reply = match app.query(query_id as usize, &values, u64::MAX) {
-                    Ok(mut qr) => {
-                        let mut out_rows = Vec::new();
-                        let mut err_msg: Option<String> = None;
-                        while let Some(res) = qr.next_batch() {
-                            match res {
-                                Ok(batch) => {
-                                    let mut raw_rows = Vec::new();
-                                    if let Err(e) = batch.append_rows(&mut raw_rows) {
-                                        err_msg = Some(format!("append_rows failed: {e}"));
-                                        break;
-                                    }
-                                    for raw in raw_rows {
-                                        match row_from_fdb(raw) {
-                                            Ok(row) => out_rows.push(DbRow {
-                                                values: row.iter().map(to_db_value).collect(),
-                                            }),
-                                            Err(e) => {
-                                                err_msg = Some(format!("row_from_fdb failed: {e}"));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(ans) => {
-                                    err_msg = Some(format!("{ans:?}"));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some(reason) = err_msg {
-                            DatabaseQueryReply::Failed { reason }
-                        } else {
-                            DatabaseQueryReply::Rows(DbQueryReply {
-                                version: qr.version().unwrap_or(0),
-                                rows: out_rows,
-                            })
-                        }
-                    }
-                    Err(frt_store::answer::Answer::Revoked) => DatabaseQueryReply::Denied,
-                    Err(other) => DatabaseQueryReply::Failed {
-                        reason: format!("{other:?}"),
-                    },
-                };
+                let reply = Self::query(app, query_id, &params);
                 if let Ok((_method, bytes, handles)) = DbReply::Query(reply).encode(1) {
                     let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
+                } else {
+                    let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
                 }
             }
             DbCall::Submit {
@@ -407,12 +740,12 @@ impl StoreService {
                             Ok(Submitted::Rejected(rej)) => DatabaseSubmitReply::Rejected {
                                 reason: format!("{rej:?}"),
                             },
-                            Err(frt_store::answer::Answer::Revoked) => DatabaseSubmitReply::Denied,
+                            Err(Answer::Revoked) => DatabaseSubmitReply::Revoked,
                             Err(ans) => DatabaseSubmitReply::Rejected {
                                 reason: format!("{ans:?}"),
                             },
                         },
-                        Err(frt_store::answer::Answer::Revoked) => DatabaseSubmitReply::Denied,
+                        Err(Answer::Revoked) => DatabaseSubmitReply::Revoked,
                         Err(ans) => DatabaseSubmitReply::Rejected {
                             reason: format!("{ans:?}"),
                         },
@@ -420,6 +753,8 @@ impl StoreService {
                 };
                 if let Ok((_method, bytes, handles)) = DbReply::Submit(reply).encode(1) {
                     let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
+                } else {
+                    let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
                 }
             }
         }
@@ -427,19 +762,35 @@ impl StoreService {
 }
 
 impl ServiceHandler for StoreService {
+    fn on_connected(&mut self, channel: ChannelId, _: u16, _: &mut ServiceContext<'_>) {
+        // Only the inherited channel exists until the first AddApp.
+        self.ctrl.get_or_insert(channel);
+    }
+
     fn on_call(&mut self, channel: ChannelId, call: IncomingCall, ctx: &mut ServiceContext<'_>) {
-        if self.ctrl_channel.get() == Some(&channel) {
-            self.handle_control(channel, call, ctx);
-        } else if let Some(&app_id) = self.app_channels.get(&channel) {
-            self.handle_database(channel, app_id, call, ctx);
+        if self.ctrl == Some(channel) {
+            let Ok(decoded) = Call::decode(1, call.method, &call.payload, call.handles) else {
+                let _ = ctx.reply_error(channel, call.call_id, IpcError::Invalid);
+                return;
+            };
+            match self.control(decoded, ctx).encode(1) {
+                Ok((_, bytes, handles)) => {
+                    let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
+                }
+                Err(_) => {
+                    let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
+                }
+            }
+        } else if let Some(entry) = self.channels.get(&channel) {
+            Self::handle_database(channel, &entry.app, call, ctx);
         } else {
             let _ = ctx.reply_error(channel, call.call_id, IpcError::Denied);
         }
     }
 
-    fn on_closed(&mut self, channel: ChannelId, _ctx: &mut ServiceContext<'_>) {
-        self.app_channels.remove(&channel);
-        if self.ctrl_channel.get() == Some(&channel) {
+    fn on_closed(&mut self, channel: ChannelId, ctx: &mut ServiceContext<'_>) {
+        self.closed(channel, ctx);
+        if self.ctrl.is_none() || self.ctrl == Some(channel) {
             let (lock, cv) = &*self.ctrl_closed;
             *lock.lock().unwrap() = true;
             cv.notify_all();
@@ -447,9 +798,7 @@ impl ServiceHandler for StoreService {
     }
 }
 
-/// Run the live sandboxed B1 store service on `db_dir`, serving `StoreControl` on inherited FD 3
-/// and accepting direct app `Database` channels passed by the broker.
-pub fn run_serve(db_dir: &Path, seed_demo: bool) -> Result<(), String> {
+fn open_demo(db_dir: &Path, seed_demo: bool) -> Result<(Store, App), String> {
     let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, serve_settings())
         .map_err(|e| format!("Store::open failed: {e}"))?;
     let role_exists = store
@@ -489,30 +838,32 @@ pub fn run_serve(db_dir: &Path, seed_demo: bool) -> Result<(), String> {
         Err(e) => return Err(format!("grant_of failed: {e}")),
     };
 
-    let mut installed_apps = HashMap::new();
-    installed_apps.insert(DEMO_APP_ID.0, Arc::new(app));
+    Ok((store, app))
+}
 
-    let ctrl_channel = Arc::new(OnceLock::new());
-    let svc_handle = Arc::new(OnceLock::new());
+/// Only the B1 fixed configuration opts into the demo fixture.
+pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<(), String> {
+    let socket = control_socket()?;
     let ctrl_closed = Arc::new((Mutex::new(false), Condvar::new()));
-
-    let handler = StoreService {
-        ctrl_channel: Arc::clone(&ctrl_channel),
-        svc_handle: Arc::clone(&svc_handle),
-        installed_apps,
-        app_channels: HashMap::new(),
+    let mut handler = StoreService {
+        dir: db_dir.to_owned(),
+        db: None,
+        ctrl: None,
+        current: HashMap::new(),
+        channels: HashMap::new(),
         ctrl_closed: Arc::clone(&ctrl_closed),
     };
-
+    if let Some(seed) = demo {
+        let (store, app) = open_demo(db_dir, seed)?;
+        handler.db = Some(OpenStore {
+            store,
+            identity: HOST_IDENTITY,
+        });
+        handler.current.insert(DEMO_APP_ID, Arc::new(app));
+    }
     let service = ServiceLoop::spawn(ServiceConfig::new(1), handler)
         .map_err(|e| format!("ServiceLoop::spawn failed: {e}"))?;
-    let _ = svc_handle.set(service.handle());
-
-    let ctrl_fd = unsafe { OwnedFd::from_raw_fd(3) };
-    let ctrl_sock = Socket::from_owned_fd(ctrl_fd, true)
-        .map_err(|e| format!("wrap control FD 3 failed: {e}"))?;
-    let ctrl_id = service.add_channel(ctrl_sock, ChannelMode::ServiceToService);
-    let _ = ctrl_channel.set(ctrl_id);
+    service.add_channel(socket, ChannelMode::ServiceToService);
 
     // Park main thread on condvar with zero wakeups until the broker closes FD 3.
     let (lock, cv) = &*ctrl_closed;
@@ -521,8 +872,8 @@ pub fn run_serve(db_dir: &Path, seed_demo: bool) -> Result<(), String> {
         done = cv.wait(done).unwrap();
     }
 
+    drop(done);
     service.shutdown();
-    drop(store);
     Ok(())
 }
 

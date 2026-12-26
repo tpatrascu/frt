@@ -228,6 +228,17 @@ impl TableGrant {
             actions.push("DELETE".into());
         }
 
+        let mut sql = format!("GRANT {} ON {} TO {user}", actions.join(", "), quoted(name));
+        if let Some(condition) = self.row_condition(spaces)? {
+            sql += &format!(" WHERE {condition}");
+        }
+        Ok(sql)
+    }
+
+    /// The complete predicate for fdb, including any space restriction. The package
+    /// checker binds this same text before the store has a database to grant rights on.
+    pub fn row_condition(&self, spaces: Option<&[u64]>) -> Result<Option<String>, String> {
+        let name = &self.table;
         let mut conditions = Vec::new();
         if let Some(spaces) = spaces {
             let spaces: Vec<_> = spaces.iter().map(u64::to_string).collect();
@@ -238,11 +249,7 @@ impl TableGrant {
                 .map_err(|err| format!("the condition for '{name}': {err}"))?;
             conditions.push(format!("({condition})"));
         }
-        let mut sql = format!("GRANT {} ON {} TO {user}", actions.join(", "), quoted(name));
-        if !conditions.is_empty() {
-            sql += &format!(" WHERE {}", conditions.join(" AND "));
-        }
-        Ok(sql)
+        Ok((!conditions.is_empty()).then(|| conditions.join(" AND ")))
     }
 }
 

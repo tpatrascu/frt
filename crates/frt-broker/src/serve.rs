@@ -240,6 +240,8 @@ impl Drop for BrokerLoop {
 }
 
 struct AppChEntry {
+    // An app can already have received our Hello while its own is still in the epoll batch.
+    pending_revocations: Vec<GrantId>,
     socket: Socket,
     state: ChannelState,
     epoll_out_armed: bool,
@@ -323,6 +325,15 @@ fn flush_app_channel(epfd: RawFd, app_id: u64, entry: &mut AppChEntry) -> bool {
     if entry.state.is_closed() {
         return false;
     }
+    if let Some(ver) = entry.state.negotiated_version() {
+        for grant in entry.pending_revocations.drain(..) {
+            if ver >= 2
+                && let Ok((id, payload, handles)) = (BrokerEvent::Revoked { grant }).encode(ver)
+            {
+                let _ = entry.state.send_event(id, &payload, handles, false);
+            }
+        }
+    }
     if entry.state.flush_to_socket(&entry.socket).is_err() || entry.state.is_closed() {
         return false;
     }
@@ -364,19 +375,8 @@ fn notify_revoked_apps(epfd: RawFd, outcome: &RevokeOutcome, apps: &mut HashMap<
         let Some(app_entry) = apps.get_mut(&revoked.holder) else {
             continue;
         };
-        let Some(ver) = app_entry.state.negotiated_version() else {
-            continue;
-        };
-        if ver < 2 {
-            continue;
-        }
-        let ev = BrokerEvent::Revoked { grant: revoked.id };
-        if let Ok((event_id, payload, handles)) = ev.encode(ver) {
-            let _ = app_entry
-                .state
-                .send_event(event_id, &payload, handles, false);
-            let _ = flush_app_channel(epfd, revoked.holder, app_entry);
-        }
+        app_entry.pending_revocations.push(revoked.id);
+        let _ = flush_app_channel(epfd, revoked.holder, app_entry);
     }
 }
 
@@ -429,6 +429,7 @@ fn run_broker_loop(
         let state = ChannelState::new(ChannelMode::ServiceToApp, BROKER_VERSION);
         let fd = socket.as_raw_fd();
         let mut entry = AppChEntry {
+            pending_revocations: Vec::new(),
             socket,
             state,
             epoll_out_armed: false,
@@ -734,6 +735,19 @@ fn run_broker_loop(
                                                     &mut timer,
                                                 );
                                             }
+                                            Ok(ProtocolEvent::Event {
+                                                event_id,
+                                                payload,
+                                                handles,
+                                            }) => {
+                                                use crate::proto::store_control::Event;
+                                                if let Ok(Event::ChannelClosed { number }) =
+                                                    Event::decode(1, event_id, &payload, handles)
+                                                {
+                                                    grants
+                                                        .remove_channel(stores[&id].db_id, number);
+                                                }
+                                            }
                                             Ok(_) => {}
                                             Err(_) => {
                                                 remove_store = true;
@@ -972,7 +986,10 @@ fn handle_broker_call(
                 }
             };
 
+            let channel_number = grants.next_channel_number();
             let add_app_call = StoreControlCall::AddApp {
+                grant_id,
+                number: channel_number,
                 app_id,
                 channel: store_fd,
             };
@@ -990,7 +1007,6 @@ fn handle_broker_call(
                 return;
             };
 
-            let channel_number = grants.next_channel_number();
             match store_entry
                 .state
                 .start_call(ctrl_method, false, 0, &ctrl_payload, ctrl_handles)
@@ -1048,7 +1064,12 @@ fn handle_store_control_reply(
     let ok = match result {
         Ok((payload, handles)) => {
             matches!(
-                StoreControlReply::decode(1, 0, &payload, handles),
+                StoreControlReply::decode(
+                    1,
+                    crate::proto::store_control::METHOD_ADD_APP,
+                    &payload,
+                    handles
+                ),
                 Ok(StoreControlReply::AddApp(StoreControlAddAppReply::Ok))
             )
         }

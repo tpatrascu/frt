@@ -1,9 +1,9 @@
-//! The checks of the compiler refuse the same statements as a real store, which gives the app all
-//! rights. Otherwise an app would compile and could not be installed, or the other way around.
+//! Compare compile-time and package checks with a real store under full and narrowed grants.
 
 use std::path::PathBuf;
 
-use fdb_query::types::{DataType, Value as FdbValue};
+use fdb_query::types::DataType;
+use frt_app_schema::store::{check_package, column_type, store_schema};
 use frt_app_schema::{AppSchema, TableDef, Translated, dml};
 use frt_store::answer::Answer;
 use frt_store::app::{Package, Query};
@@ -12,12 +12,10 @@ use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::limits::Rate;
 use frt_store::own::{Identity, Person, Role};
-use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
 use frt_sync::crypto::DeviceKey;
-use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo, UniqueIndex};
-use frt_sync::tx_fdb::Defaults;
+use frt_sync::schema::TableNo;
 use frt_sync::value::Value;
 
 struct TempDir(PathBuf);
@@ -28,77 +26,12 @@ impl Drop for TempDir {
     }
 }
 
-fn column_type(ty: DataType, max_bytes: Option<u32>) -> ColumnType {
-    let max_bytes = max_bytes.unwrap_or(1_000);
-    match ty {
-        DataType::Bool => ColumnType::Bool,
-        DataType::Int32 => ColumnType::Int32,
-        DataType::Int64 => ColumnType::Int64,
-        DataType::UInt64 => ColumnType::UInt64,
-        DataType::Float32 => ColumnType::Float32,
-        DataType::Float64 => ColumnType::Float64,
-        DataType::Timestamp => ColumnType::Timestamp,
-        DataType::VarChar => ColumnType::Text { max_bytes },
-        DataType::VarBytes => ColumnType::Bytes { max_bytes },
-        DataType::List { .. } => panic!("no column is an array"),
-    }
-}
-
-fn value(value: &FdbValue) -> Value {
-    match value {
-        FdbValue::Bool(value) => Value::Bool(*value),
-        FdbValue::Int64(value) => Value::Int64(*value),
-        FdbValue::Float64(value) => Value::Float64(*value),
-        FdbValue::VarChar(value) => Value::Text(value.clone()),
-        other => panic!("no default is {other:?}"),
-    }
-}
-
-fn numbers(columns: &[usize]) -> Vec<ColumnNo> {
-    let numbers = columns
-        .iter()
-        .map(|&no| ColumnNo(u16::try_from(no).unwrap()));
-    numbers.collect()
-}
-
 fn shared(schema: &AppSchema) -> impl Iterator<Item = (TableNo, &TableDef)> {
     let shared = schema
         .tables()
         .iter()
         .filter(|table| table.sync.is_shared());
     (0..).map(TableNo).zip(shared)
-}
-
-/// The same tables for the store.
-fn store_schema(schema: &AppSchema) -> StoreSchema {
-    let mut defaults = Defaults::new();
-    let (mut tables, mut unique) = (Vec::new(), Vec::new());
-    for (no, table) in shared(schema) {
-        let columns = table.columns.iter().map(|column| Column {
-            name: column.name.clone(),
-            ty: column_type(column.data_type, column.max_bytes),
-            nullable: column.nullable,
-            indexable: !column.data_type.is_varlen() || column.max_bytes.is_some(),
-        });
-        tables.push(Table {
-            name: table.name.clone(),
-            columns: columns.collect(),
-            key: numbers(&table.key),
-        });
-        for (position, column) in table.columns.iter().enumerate() {
-            if let Some(default) = &column.default {
-                defaults.insert((no, numbers(&[position])[0]), value(default));
-            }
-        }
-        for (position, columns) in table.unique.iter().enumerate() {
-            unique.push(UniqueIndex {
-                name: format!("{}_{position}", table.name),
-                table: no,
-                columns: numbers(columns),
-            });
-        }
-    }
-    StoreSchema::new(Schema::new(tables, unique).unwrap(), defaults).unwrap()
 }
 
 fn all_rights(schema: &AppSchema) -> Grant {
@@ -289,7 +222,7 @@ fn the_same_statements_are_refused_as_by_the_store() {
         },
         ..Settings::default()
     };
-    let store = Store::open_unsynced(&dir.0, store_schema(&schema), me, settings).unwrap();
+    let store = Store::open_unsynced(&dir.0, store_schema(&schema).unwrap(), me, settings).unwrap();
     let app = AppId(1);
     let nothing: [Query; 0] = [];
     let installed = store.install(app, &all_rights(&schema), &nothing).unwrap();
@@ -331,12 +264,17 @@ fn the_same_statements_are_refused_as_by_the_store() {
         let late = FAIL_LATER.contains(&sql);
         let statement = Translated::from_question_marks(sql, types).unwrap();
         let ours = dml::check(&schema, &statement);
-        let params: Vec<_> = types.iter().map(|ty| column_type(*ty, None)).collect();
+        let params: Vec<_> = types
+            .iter()
+            .map(|ty| column_type(*ty, None).unwrap())
+            .collect();
         let statements = [Query::new(&statement.sql, &params)];
         let package = Package {
             statements: &statements,
             ..Package::default()
         };
+        let checked = check_package(&schema, &all_rights(&schema), package);
+        assert_eq!(checked.is_ok(), right && !late, "{sql}: {checked:?}");
         let theirs = match store.open_app(app, package) {
             Ok(app) => Ok(app),
             Err(Error::Statement { reason, .. }) => Err(reason),
@@ -362,4 +300,216 @@ fn the_same_statements_are_refused_as_by_the_store() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn narrowed_grants_match_installation() {
+    use frt_store::index::Index;
+    use frt_sync::schema::ColumnType;
+
+    let schema = AppSchema::parse(include_str!("schema.sql")).unwrap();
+    let dir = TempDir(std::env::temp_dir().join(format!("frt_narrow_{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let me = Identity {
+        device: DeviceKey::from_u64_id(2),
+        person: Person(2),
+    };
+    let store = Store::open_unsynced(
+        &dir.0,
+        store_schema(&schema).unwrap(),
+        me,
+        Settings::default(),
+    )
+    .unwrap();
+    let names = |s: &str| s.split_whitespace().map(str::to_owned).collect();
+    let grant = Grant {
+        spaces: Some(vec![7]),
+        tables: vec![
+            TableGrant {
+                table: "tasks".into(),
+                read: names("space id title done"),
+                insert: names("space id title"),
+                update: names("done"),
+                condition: Some("votes > 0".into()),
+                ..Default::default()
+            },
+            TableGrant {
+                table: "lists".into(),
+                read: names("space id notes"),
+                delete: true,
+                ..Default::default()
+            },
+        ],
+        limits: Limits {
+            indexes: 1,
+            ..Default::default()
+        },
+    };
+    let app = AppId(8);
+    let compare = |grant: &Grant, package: Package<'_>, expected: bool| {
+        let checked = check_package(&schema, grant, package);
+        let installed = store.install(app, grant, package);
+        let actual = (checked.is_ok(), installed.is_ok());
+        if installed.is_ok() {
+            store.remove(app).unwrap();
+        }
+        assert_eq!(
+            actual,
+            (expected, expected),
+            "{grant:?} {:?} {:?} {:?}: check {checked:?}, install {:?}",
+            package.queries,
+            package.statements,
+            package.indexes,
+            installed.err()
+        );
+        assert!(store.installed_apps().unwrap().is_empty());
+    };
+    compare(&grant, Package::default(), true);
+    for condition in [
+        "nothing",
+        "votes",
+        "title = 1",
+        "done; SELECT 1",
+        "done AND $1",
+        "1 / votes = 1",
+        "EXISTS (SELECT 1)",
+        "random() > 0",
+    ] {
+        let mut bad = grant.clone();
+        bad.tables[0].condition = Some(condition.into());
+        compare(&bad, Package::default(), false);
+    }
+    // With a space restriction, the complete predicate is Boolean even when
+    // the supplied expression is NULL. NULL alone has no Boolean type.
+    let mut null = grant.clone();
+    null.tables[0].condition = Some("NULL".into());
+    compare(&null, Package::default(), true);
+    null.spaces = None;
+    compare(&null, Package::default(), false);
+
+    let changes: [fn(&mut TableGrant); 7] = [
+        |g| g.table = "missing".into(),
+        |g| g.read.push("nothing".into()),
+        |g| g.read.retain(|n| n != "space"),
+        |g| g.update.push("id".into()),
+        |g| g.update.push("votes".into()),
+        |g| g.insert.push("votes".into()),
+        |g| g.insert.retain(|n| n != "title"),
+    ];
+    for change in changes {
+        let mut bad = grant.clone();
+        change(&mut bad.tables[0]);
+        compare(&bad, Package::default(), false);
+    }
+
+    let u = ColumnType::UInt64;
+    for (sql, params, ok) in [
+        (
+            "SELECT title FROM tasks WHERE space = $1 ORDER BY id",
+            &[u][..],
+            true,
+        ),
+        (
+            "SELECT * FROM tasks WHERE id = $2 OR space = $1",
+            &[u, u],
+            true,
+        ),
+        ("SELECT votes FROM tasks ORDER BY id", &[], false),
+        ("SELECT title FROM tasks WHERE votes > 0", &[], false),
+        ("SELECT * FROM events", &[], false),
+        ("SELECT id FROM tasks WHERE space = $2", &[u, u], false),
+        ("SELECT id FROM tasks WHERE space = $1", &[], false),
+        ("SELECT id FROM tasks WHERE space = $1", &[u, u], false),
+    ] {
+        compare(
+            &grant,
+            Package {
+                queries: &[Query::new(sql, params)],
+                ..Default::default()
+            },
+            ok,
+        );
+    }
+    for (sql, ok) in [
+        ("UPDATE tasks SET done = NOT done", true),
+        ("UPDATE tasks SET title = 'x'", false),
+        ("UPDATE tasks SET done = votes > 0", false),
+        ("DELETE FROM tasks", false),
+        ("DELETE FROM lists WHERE id IN (SELECT id FROM tasks)", true),
+        ("INSERT INTO tasks VALUES (7,1,'t',false)", false),
+        ("INSERT INTO tasks (id,space,title) VALUES (1,7,'t')", true),
+        (
+            "INSERT INTO tasks (id,space,title,done) VALUES (1,7,'t',false)",
+            false,
+        ),
+        ("INSERT INTO lists (id,space) VALUES (1,7)", false),
+    ] {
+        compare(
+            &grant,
+            Package {
+                statements: &[Query::new(sql, &[])],
+                ..Default::default()
+            },
+            ok,
+        );
+    }
+    let title = Index::new("tasks", &["title"]);
+    for (indexes, ok) in [
+        (vec![title.clone(), title.clone()], true),
+        (vec![title, Index::new("tasks", &["done"])], false),
+        (vec![Index::new("tasks", &["votes"])], false),
+        (vec![Index::new("lists", &["notes"])], false),
+    ] {
+        compare(
+            &grant,
+            Package {
+                indexes: &indexes,
+                ..Default::default()
+            },
+            ok,
+        );
+    }
+}
+
+#[test]
+fn shared_defaults_and_unbounded_values_survive_conversion() {
+    use frt_sync::schema::{ColumnNo, ColumnType};
+    let schema = AppSchema::parse(
+        "
+        CREATE TABLE samples (
+            space BIGINT UNSIGNED, id BIGINT UNSIGNED,
+            b BOOLEAN DEFAULT TRUE, i INT DEFAULT 3, n BIGINT DEFAULT 4,
+            u BIGINT UNSIGNED DEFAULT 5, f REAL DEFAULT 6, d DOUBLE PRECISION DEFAULT 7,
+            t TIMESTAMP DEFAULT TIMESTAMP '2026-01-01', s VARCHAR DEFAULT 'hello',
+            blob_value BYTEA DEFAULT X'0102', empty INT DEFAULT NULL,
+            PRIMARY KEY (space, id)
+        );",
+    )
+    .unwrap();
+    let converted = store_schema(&schema).unwrap();
+    let table = converted.tables().table(TableNo(0)).unwrap();
+    assert_eq!(
+        table.columns[9].ty,
+        ColumnType::Text {
+            max_bytes: u32::MAX
+        }
+    );
+    assert_eq!(
+        table.columns[10].ty,
+        ColumnType::Bytes {
+            max_bytes: u32::MAX
+        }
+    );
+    assert!(!table.columns[9].indexable && !table.columns[10].indexable);
+    let default = |i| converted.default_of(TableNo(0), ColumnNo(i)).unwrap();
+    assert_eq!(default(2), Value::Bool(true));
+    assert_eq!(default(3), Value::Int32(3));
+    assert_eq!(default(4), Value::Int64(4));
+    assert_eq!(default(5), Value::UInt64(5));
+    assert_eq!(default(6), Value::Float32(6.0));
+    assert_eq!(default(7), Value::Float64(7.0));
+    assert!(matches!(default(8), Value::Timestamp(_)));
+    assert_eq!(default(9), Value::Text("hello".into()));
+    assert_eq!(default(10), Value::Bytes(vec![1, 2]));
+    assert_eq!(default(11), Value::Null);
 }
