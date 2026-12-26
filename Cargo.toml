@@ -28,6 +28,7 @@ frt-app-macros = { path = "crates/frt-app-macros" }
 frt-app-schema = { path = "crates/frt-app-schema" }
 frt-ipc = { path = "crates/frt-ipc" }
 frt-ipc-gen = { path = "crates/frt-ipc-gen" }
+frt-package = { path = "crates/frt-package" }
 frt-sandbox = { path = "crates/frt-sandbox" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }

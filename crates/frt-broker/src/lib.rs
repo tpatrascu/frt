@@ -1,19 +1,21 @@
-//! FRT broker B1: fixed configuration, startup checks, sandboxed store & app launching, direct
-//! channel brokering (`RequestDatabase -> Granted | Denied`), and single-`epoll` refused-syscall
-//! monitoring with flood protection.
+//! FRT broker: persistent state, grant tree & capability table, startup checks, sandboxed store &
+//! app launching, direct channel brokering (`RequestDatabase -> Granted | Denied`), single-`epoll`
+//! refused-syscall monitoring, and `CLOCK_REALTIME` `timerfd` grant expiry.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+pub mod grants;
 pub mod process;
 pub mod serve;
+pub mod state;
 pub mod store_host;
 
 #[allow(clippy::all, dead_code)]
 pub mod proto {
-    include!(concat!(env!("OUT_DIR"), "/ipc_b1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/ipc_broker.rs"));
 }
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -30,6 +32,7 @@ use frt_sandbox::listener::{
 };
 use frt_sandbox::systemd::StdioMode;
 
+use crate::grants::{GrantTable, synthetic_fixed_db_id};
 use crate::process::{ProcessTable, spawn_app, spawn_store, wait_app_until};
 use crate::serve::{AppRefusedStats, BrokerLoop, InitialBrokerState, ListenerOwner};
 
@@ -105,7 +108,8 @@ impl AppEntry {
     }
 }
 
-/// Complete fixed configuration for Broker B1.
+/// Complete fixed configuration for Broker B1 sandbox tests (D9: populates an in-memory
+/// [`GrantTable`] and is never written to disk).
 #[derive(Debug, Clone)]
 pub struct FixedConfig {
     pub paths: BrokerPaths,
@@ -140,7 +144,7 @@ impl fmt::Display for BrokerError {
 
 impl std::error::Error for BrokerError {}
 
-/// Live B1 broker daemon handle. Dropping it stops the event loop and every transient `.scope`
+/// Live broker daemon handle. Dropping it stops the event loop and every transient `.scope`
 /// unit so zero child processes remain.
 pub struct Broker {
     report: StartupReport,
@@ -164,6 +168,8 @@ impl Broker {
         let mut store_channels = Vec::with_capacity(cfg.stores.len());
         let mut app_channels = Vec::with_capacity(cfg.apps.len());
         let mut listeners = Vec::with_capacity(cfg.stores.len() + cfg.apps.len());
+        let mut db_name_map = HashMap::with_capacity(cfg.stores.len());
+        let mut fixed_grants = Vec::with_capacity(cfg.apps.len());
 
         // Launch stores first so apps can connect immediately.
         for store in &cfg.stores {
@@ -188,6 +194,7 @@ impl Broker {
                 .lock()
                 .unwrap()
                 .insert_store(store.name.clone(), proc);
+            db_name_map.insert(store.name.clone(), synthetic_fixed_db_id(&store.name));
             store_channels.push((store.name.clone(), ctrl_sock));
             listeners.push((
                 ListenerOwner::Store(store.name.clone()),
@@ -217,8 +224,8 @@ impl Broker {
                 }
             })?;
             processes.lock().unwrap().insert_app(app.app_id, proc);
-            let grants: HashSet<String> = app.granted_databases.iter().cloned().collect();
-            app_channels.push((app.app_id, broker_sock, grants));
+            fixed_grants.push((app.app_id, app.granted_databases.clone()));
+            app_channels.push((app.app_id, broker_sock));
             listeners.push((
                 ListenerOwner::App(app.app_id),
                 lfd,
@@ -226,11 +233,15 @@ impl Broker {
             ));
         }
 
+        let grants = GrantTable::populate_fixed(&fixed_grants);
+
         let event_loop = BrokerLoop::spawn(InitialBrokerState {
             app_channels,
             store_channels,
             listeners,
             processes: Arc::clone(&processes),
+            grants,
+            db_name_map,
         })
         .map_err(|e| {
             processes.lock().unwrap().stop_all();

@@ -291,10 +291,9 @@ fn phase_g_startup_and_overhead_benchmarks() {
             .insert_store("tasks".into(), store_proc);
         procs.lock().unwrap().insert_app(1, app_proc);
 
-        let mut grants = std::collections::HashSet::new();
-        grants.insert("tasks".to_owned());
+        let grants = frt_broker::grants::GrantTable::populate_fixed(&[(1, vec!["tasks".into()])]);
         let mut bloop = BrokerLoop::spawn(InitialBrokerState {
-            app_channels: vec![(1, app_broker_sock, grants)],
+            app_channels: vec![(1, app_broker_sock)],
             store_channels: vec![("tasks".into(), store_ctrl_sock)],
             listeners: vec![
                 (
@@ -309,6 +308,8 @@ fn phase_g_startup_and_overhead_benchmarks() {
                 ),
             ],
             processes: std::sync::Arc::clone(&procs),
+            grants,
+            db_name_map: std::collections::HashMap::new(),
         })
         .unwrap();
 
@@ -336,10 +337,12 @@ fn phase_g_startup_and_overhead_benchmarks() {
             frt_broker::process::ProcessTable::default(),
         ));
         let mut bloop = BrokerLoop::spawn(InitialBrokerState {
-            app_channels: vec![(1, broker_sock, std::collections::HashSet::new())],
+            app_channels: vec![(1, broker_sock)],
             store_channels: Vec::new(),
             listeners: Vec::new(),
             processes: procs,
+            grants: frt_broker::grants::GrantTable::new(),
+            db_name_map: std::collections::HashMap::new(),
         })
         .unwrap();
         let app_raw = app_sock.as_raw_fd();

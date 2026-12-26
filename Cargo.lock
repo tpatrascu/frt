@@ -760,9 +760,11 @@ dependencies = [
 name = "frt-broker"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fdb",
  "frt-ipc",
  "frt-ipc-gen",
+ "frt-package",
  "frt-sandbox",
  "frt-store",
  "frt-sync",
