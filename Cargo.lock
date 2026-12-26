@@ -804,6 +804,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "frt-package"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ed25519-dalek",
+ "frt-ipc",
+ "frt-ipc-gen",
+ "getrandom",
+ "libc",
+]
+
+[[package]]
 name = "frt-sandbox"
 version = "0.1.0"
 dependencies = [
