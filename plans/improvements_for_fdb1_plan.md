@@ -11,7 +11,7 @@
 | 1. Build | `ViewWithoutContents` was handled in `5f7bdd7`. FI-21 added `Panicked` | A is included with this plan |
 | 2. Reopen | FI-20 fixed the failed log append. The store now stops writes, retains the first reason and signals once | [B and C done](improvements_for_fdb1_results.md). D with [broker B3](../specs/frt_broker.md) |
 | 3. Snapshot version | FI-25 is available. `start_reading` now reads `session.read_ts()` directly | [E done](improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
-| 4. One batch ahead | FI-24 removes unrelated grant interruptions. Index changes and end-of-stream handling still need tests | F can start after A. Keep the current reader if the tests fail |
+| 4. One batch ahead | FI-24 and index changes no longer interrupt running queries, but end-of-stream detection without extra byte credit still needs lookahead | [F done](improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works): current reader retained with reproducer tests |
 
 The embedded store now signals when its owner must reopen it. Ship the host exit and broker restart together in D. E and F need no broker work.
 
@@ -71,6 +71,8 @@ In `Own::start_reading`, use the existing transaction helper for one successful 
 Extend `a_query_knows_its_version` with independent concurrent writers. Record each insert's **returned commit timestamp** with its key. Compare each snapshot to the keys committed through its reported version after joining the writers. Sampling the global version after an insert can pick up another writer's commit. Include empty, single-batch and paused multi-batch results.
 
 ## 7. F — Remove lookahead only if the reader still works
+
+**Done** with fdb `66196af`: one-batch lookahead retained. See [results and reproducer](improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works).
 
 First reproduce the [S1 race](store_s1_results.md#mistakes-that-the-tests-found) with one small result, repeated unrelated grant changes and index creation and removal. Verify actual index activity between queries. An open transaction can postpone a drop. Include a prepared statement using a dropped index.
 

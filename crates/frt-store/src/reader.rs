@@ -621,9 +621,13 @@ fn next_batch(call: &Call, stream: &mut SqlBatchStream<'_>) -> fdb::Result<Optio
 
 /// Compute the first batch. Until then, everything can be repeated.
 ///
-/// The query always is one batch ahead of the receiver. A result that fits into one batch is thus
-/// complete at once, and a change of rights cannot come in between. Of the others, no batch is
-/// handed out if the rights have changed since it was computed.
+/// The query stays one batch ahead of the receiver because `SqlBatchStream` only reports
+/// end-of-stream on the following `next_batch` call. A result whose final batch exhausts or
+/// exceeds the receiver's byte credit (`allowed <= 0`) therefore still finishes immediately
+/// without extra credit, closes its read transaction, and frees its open slot once the batch is
+/// popped. On multi-batch queries, fetching the next lookahead batch after resumption checks
+/// rights before delivering the previously computed batch, so no extra rows arrive after
+/// revocation.
 fn begin<'a>(
     call: &Call,
     session: &'a mut UserSession,

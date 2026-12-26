@@ -1,16 +1,17 @@
 //! Queries of apps, and each of their limits.
 
 use std::sync::Barrier;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use frt_sync::schema::ColumnType;
 use frt_sync::value::{Row, Value};
 
 use crate::answer::{Answer, answer, is_outdated};
-use crate::app::{App, Query};
+use crate::app::{App, Package, Query};
 use crate::errors::Error;
 use crate::grant::{AppId, Grant, Limits, TableGrant};
+use crate::index::Index;
 use crate::reader::QueryRows;
 use crate::store::{Settings, Store};
 use crate::test_store::{
@@ -969,4 +970,414 @@ fn dropping_a_query_ends_it() {
     soon(|| store.reader().is_empty());
     assert!(app.idle_sessions() <= 4);
     assert_eq!(logged.take(), [] as [String; 0]);
+}
+
+/// Reproduces the S1 race: small results alongside repeated unrelated grant changes, actual index
+/// creation and removal between queries, and a prepared statement whose index was dropped.
+#[test]
+fn small_queries_survive_unrelated_grants_and_index_changes() {
+    const INDEXER: AppId = AppId(3);
+    let dir = TempDir::new();
+    let logged = Logged::default();
+    let settings = Settings {
+        housekeeping_pause: Duration::from_millis(10),
+        ..Settings::default()
+    };
+    let store = open_with(dir.path(), &logged, settings);
+    many_tasks(&store, 5_000);
+
+    let title_param = [ColumnType::Text { max_bytes: 100 }];
+    let sql = [
+        Query::new("SELECT id FROM tasks WHERE title = $1", &title_param),
+        Query::new("SELECT id FROM tasks WHERE id <= 5", &[]),
+        Query::new("SELECT id FROM tasks", &[]),
+    ];
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+    store.install(MODEST, &tasks(), &[]).unwrap();
+    let title_index = [Index::new("tasks", &["title"])];
+    let due_index = [Index::new("tasks", &["due"])];
+    let both_indexes = [
+        Index::new("tasks", &["title"]),
+        Index::new("tasks", &["due"]),
+    ];
+    fn package(indexes: &[Index]) -> Package<'_> {
+        Package {
+            indexes,
+            ..Package::default()
+        }
+    }
+    store
+        .install(INDEXER, &tasks(), package(&title_index))
+        .unwrap();
+
+    let target_title_str = format!("{}{}", 1_000_000_000 + 7 * 7919 % 5_000, "x".repeat(90));
+    let target_title = Value::Text(target_title_str.clone());
+    let target_expected = vec![vec![Value::UInt64(7)]];
+    let explain_uses_title_index = || {
+        let plan = store.own().run(&format!(
+            "EXPLAIN SELECT id FROM tasks WHERE title = '{target_title_str}'"
+        ));
+        format!("{plan:?}").contains("frt_index_2_on_tasks")
+    };
+
+    // Wait for the title index to be built and verify the query actually plans with it.
+    soon(|| store.own().app_indexes().contains("frt_index_2_on_tasks"));
+    assert!(explain_uses_title_index());
+    assert_eq!(
+        ask(&app, 0, std::slice::from_ref(&target_title)),
+        Ok(target_expected.clone())
+    );
+
+    // A paused multi-batch query survives concurrent index creation and unrelated grant changes.
+    let mut paused = app.query(2, &[], 1).unwrap();
+    let first_rows = first(&mut paused);
+    assert!(!first_rows.is_empty() && first_rows.len() < 5_000);
+    store.open_app(INDEXER, package(&both_indexes)).unwrap();
+    soon(|| store.own().app_indexes().contains("frt_index_4_on_tasks"));
+    let mut nothing = tasks();
+    nothing.tables.clear();
+    for round in 0..20 {
+        let grant = if round % 2 == 0 {
+            reports()
+        } else {
+            nothing.clone()
+        };
+        store.change_grant(MODEST, &grant).unwrap();
+    }
+    paused.allow(u64::MAX);
+    let (more_rows, err) = rest(&mut paused);
+    assert_eq!(err, None);
+    assert_eq!(first_rows.len() + more_rows.len(), 5_000);
+
+    // Drop the title index (now that no query holds a transaction) while `app` still holds
+    // a cached PreparedStatement planned with that index.
+    let dropped_before = store.housekeeping().indexes_dropped;
+    store.open_app(INDEXER, package(&[])).unwrap();
+    soon(|| {
+        store.own().app_indexes().is_empty()
+            && store.housekeeping().indexes_dropped >= dropped_before + 2
+    });
+    assert!(!explain_uses_title_index());
+    // Re-running query 0 exercises StatementInvalidated -> forget -> re-prepare cleanly.
+    assert_eq!(
+        ask(&app, 0, std::slice::from_ref(&target_title)),
+        Ok(target_expected.clone())
+    );
+
+    // S1 race: repeated small queries with continuous unrelated grant churn and verified
+    // index creation and removal between query bursts (so drops are not postponed forever).
+    let done = AtomicBool::new(false);
+    let pause_readers = AtomicBool::new(false);
+    let active_readers = AtomicUsize::new(0);
+    let grant_changes = AtomicUsize::new(0);
+    let created_before = store.housekeeping().indexes_created;
+    let dropped_before = store.housekeeping().indexes_dropped;
+
+    let (store_ref, app_ref) = (&store, &app);
+    let (done_ref, pause_ref, active_ref, grants_ref) =
+        (&done, &pause_readers, &active_readers, &grant_changes);
+    let target_ref = &target_title;
+    let target_expected_ref = &target_expected;
+    let nothing_ref = &nothing;
+
+    let query_count = std::thread::scope(|scope| {
+        let grant_churn = scope.spawn(move || {
+            let mut round = 0_usize;
+            while !done_ref.load(Ordering::Acquire) {
+                let grant = match round % 3 {
+                    0 => reports(),
+                    1 => nothing_ref.clone(),
+                    _ => tasks(),
+                };
+                store_ref.change_grant(MODEST, &grant).unwrap();
+                grants_ref.fetch_add(1, Ordering::Relaxed);
+                round += 1;
+            }
+        });
+
+        let readers: Vec<_> = (0..3_usize)
+            .map(|id| {
+                scope.spawn(move || {
+                    let mut calls = 0_usize;
+                    while !done_ref.load(Ordering::Acquire) {
+                        if pause_ref.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        active_ref.fetch_add(1, Ordering::AcqRel);
+                        if !pause_ref.load(Ordering::Acquire) {
+                            if (calls + id).is_multiple_of(2) {
+                                assert_eq!(
+                                    ask(app_ref, 0, std::slice::from_ref(target_ref)),
+                                    Ok(target_expected_ref.clone())
+                                );
+                            } else {
+                                assert_eq!(ask(app_ref, 1, &[]).map(|r| r.len()), Ok(5));
+                            }
+                            calls += 1;
+                        }
+                        active_ref.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    calls
+                })
+            })
+            .collect();
+
+        for round in 0..4 {
+            // Create title index while small queries and unrelated grant churn run concurrently.
+            let target_created = store_ref.housekeeping().indexes_created + 1;
+            store_ref.open_app(INDEXER, package(&title_index)).unwrap();
+            soon(|| {
+                store_ref
+                    .own()
+                    .app_indexes()
+                    .contains("frt_index_2_on_tasks")
+                    && store_ref.housekeeping().indexes_created >= target_created
+            });
+            // Let readers execute with the new index, plus kick off a second index build.
+            if round % 2 == 0 {
+                store_ref.open_app(INDEXER, package(&both_indexes)).unwrap();
+                soon(|| {
+                    store_ref
+                        .own()
+                        .app_indexes()
+                        .contains("frt_index_4_on_tasks")
+                });
+            }
+            std::thread::sleep(Duration::from_millis(25));
+
+            // Briefly pause query launches so no open transaction postpones the index drop.
+            let target_dropped = store_ref.housekeeping().indexes_dropped
+                + store_ref.own().app_indexes().len() as u64;
+            pause_ref.store(true, Ordering::Release);
+            soon(|| active_ref.load(Ordering::Acquire) == 0 && store_ref.reader().is_empty());
+            store_ref.open_app(INDEXER, package(&[])).unwrap();
+            soon(|| {
+                store_ref.own().app_indexes().is_empty()
+                    && store_ref.housekeeping().indexes_dropped >= target_dropped
+            });
+            // Resume readers immediately while cached prepared statements still reference the dropped index.
+            pause_ref.store(false, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        // Also test a prepared statement using a dropped index while `due` index is created.
+        store_ref.open_app(INDEXER, package(&due_index)).unwrap();
+        soon(|| {
+            store_ref
+                .own()
+                .app_indexes()
+                .contains("frt_index_4_on_tasks")
+        });
+
+        done_ref.store(true, Ordering::Release);
+        grant_churn.join().unwrap();
+        readers
+            .into_iter()
+            .map(|r| r.join().unwrap())
+            .sum::<usize>()
+    });
+
+    let kept = store.housekeeping();
+    assert!(query_count > 50, "too few queries ran: {query_count}");
+    assert!(
+        grant_changes.load(Ordering::Relaxed) >= 50,
+        "too few grant changes: {}",
+        grant_changes.load(Ordering::Relaxed)
+    );
+    assert!(
+        kept.indexes_created >= created_before + 4,
+        "expected index creations during race: {kept:?}"
+    );
+    assert!(
+        kept.indexes_dropped >= dropped_before + 4,
+        "expected index drops during race: {kept:?}"
+    );
+    assert_eq!(kept.last_error, None);
+    assert_eq!(logged.take(), [] as [String; 0]);
+}
+
+/// Phase F decision test: zero-row queries complete immediately without extra byte credit.
+#[test]
+fn zero_row_query_completes_without_extra_credit() {
+    let dir = TempDir::new();
+    let settings = Settings {
+        query_open_time: Duration::from_millis(500),
+        ..Settings::default()
+    };
+    let store = open_quiet(&dir, settings);
+    many_tasks(&store, 100);
+    let sql = queries(&["SELECT id FROM tasks WHERE id = 0"]);
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+
+    for bytes in [0_u64, 1] {
+        let mut found = app.query(0, &[], bytes).unwrap();
+        let next = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+        assert_eq!(next, None, "bytes={bytes}");
+        assert!(found.version().is_some());
+    }
+    assert_eq!(store.reader().states(GREEDY), (0, 0));
+}
+
+/// Phase F decision test: a single-batch query whose batch exceeds or exactly exhausts its
+/// initial byte credit must reach end-of-stream and release its open slot without extra `allow`.
+#[test]
+fn single_batch_exact_and_oversized_credit_complete_without_allow() {
+    let dir = TempDir::new();
+    let settings = Settings {
+        query_open_time: Duration::from_millis(500),
+        ..Settings::default()
+    };
+    let store = open_quiet(&dir, settings);
+    many_tasks(&store, 100);
+    let sql = queries(&["SELECT id FROM tasks WHERE id <= 5"]);
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+
+    // Oversized final batch (bytes = 1 < batch size).
+    let mut found = app.query(0, &[], 1).unwrap();
+    let batch = found.next_batch().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 5);
+    let small_bytes = u64::try_from(batch.batch.get_array_memory_size()).unwrap();
+    assert!(small_bytes > 1);
+    let oversized_end = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+
+    // Exact byte credit (allowed reaches 0 after the only batch).
+    let mut found = app.query(0, &[], small_bytes).unwrap();
+    let batch = found.next_batch().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 5);
+    assert_eq!(
+        u64::try_from(batch.batch.get_array_memory_size()).unwrap(),
+        small_bytes
+    );
+    let exact_end = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+
+    assert_eq!(
+        (oversized_end, exact_end),
+        (None, None),
+        "single-batch queries must end without extra credit"
+    );
+
+    // MAX_OPEN slot release without a second next_batch() or allow():
+    // popping the only batch of small[0] must free a slot so small[4] can begin immediately.
+    let mut small: Vec<_> = (0..5).map(|_| app.query(0, &[], 1).unwrap()).collect();
+    soon(|| store.reader().states(GREEDY) == (4, 1));
+    assert_eq!(first(&mut small[0]).len(), 5);
+    assert_eq!(first(&mut small[4]).len(), 5);
+    let slot_end = small[0].next_batch().map(|res| res.map(|b| b.num_rows()));
+    assert_eq!(slot_end, None);
+    drop(small);
+    soon(|| store.reader().states(GREEDY) == (0, 0));
+}
+
+/// Phase F decision test: a multi-batch query whose final batch exhausts or exceeds its byte
+/// credit must reach end-of-stream without extra `allow`, while still pausing when credit is 0
+/// before the final batch.
+#[test]
+fn multi_batch_exact_and_oversized_final_batch_complete_without_allow() {
+    let dir = TempDir::new();
+    let settings = Settings {
+        query_open_time: Duration::from_millis(500),
+        ..Settings::default()
+    };
+    let store = open_quiet(&dir, settings);
+    many_tasks(&store, 5_000);
+    let sql = queries(&["SELECT id FROM tasks"]);
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+
+    let mut measure = app.query(0, &[], u64::MAX).unwrap();
+    let mut sizes = Vec::new();
+    while let Some(batch) = measure.next_batch() {
+        let batch = batch.unwrap();
+        sizes.push(u64::try_from(batch.batch.get_array_memory_size()).unwrap());
+    }
+    assert_eq!(
+        sizes.len(),
+        2,
+        "expected 2 batches for 5,000 rows: {sizes:?}"
+    );
+    let (s1, s2) = (sizes[0], sizes[1]);
+
+    // Exact total byte credit (s1 + s2).
+    let mut found = app.query(0, &[], s1 + s2).unwrap();
+    let b1 = found.next_batch().unwrap().unwrap();
+    let b2 = found.next_batch().unwrap().unwrap();
+    assert_eq!(b1.num_rows() + b2.num_rows(), 5_000);
+    let exact_total_end = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+
+    // Oversized final batch (s1 + 1).
+    let mut found = app.query(0, &[], s1 + 1).unwrap();
+    let b1 = found.next_batch().unwrap().unwrap();
+    let b2 = found.next_batch().unwrap().unwrap();
+    assert_eq!(b1.num_rows() + b2.num_rows(), 5_000);
+    let oversized_final_end = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+
+    // Paused after batch 1 with exact credit s1 (allowed == 0), then resumed with 1 byte.
+    let mut found = app.query(0, &[], s1).unwrap();
+    let b1 = found.next_batch().unwrap().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    assert_eq!(store.reader().unread_bytes(), 0);
+    found.allow(1);
+    let b2 = found.next_batch().unwrap().unwrap();
+    assert_eq!(b1.num_rows() + b2.num_rows(), 5_000);
+    let resumed_oversized_end = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+
+    assert_eq!(
+        (exact_total_end, oversized_final_end, resumed_oversized_end),
+        (None, None, None),
+        "multi-batch final batches must end without extra credit"
+    );
+}
+
+/// Phase F decision test: paused large queries survive unrelated grant changes and index builds,
+/// and deliver zero extra rows after own revocation or grant change.
+#[test]
+fn paused_large_query_respects_revocation_and_unrelated_changes() {
+    const INDEXER: AppId = AppId(3);
+    let dir = TempDir::new();
+    let settings = Settings {
+        housekeeping_pause: Duration::from_millis(10),
+        ..Settings::default()
+    };
+    let store = open_quiet(&dir, settings);
+    many_tasks(&store, 10_000);
+    let sql = queries(&["SELECT id FROM tasks"]);
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+    store.install(MODEST, &tasks(), &[]).unwrap();
+    store.install(INDEXER, &tasks(), &[]).unwrap();
+
+    // Paused across unrelated grant changes and concurrent index creation.
+    let mut paused = app.query(0, &[], 1).unwrap();
+    let count = first(&mut paused).len();
+    assert!(count > 0 && count < 10_000);
+    store.change_grant(MODEST, &reports()).unwrap();
+    let due = [Index::new("tasks", &["due"])];
+    let pkg = Package {
+        indexes: &due,
+        ..Package::default()
+    };
+    store.open_app(INDEXER, pkg).unwrap();
+    soon(|| store.own().app_indexes().contains("frt_index_4_on_tasks"));
+    paused.allow(u64::MAX);
+    let (more, err) = rest(&mut paused);
+    assert_eq!(err, None);
+    assert_eq!(count + more.len(), 10_000);
+
+    // Revoking the querying app while paused yields Revoked with zero extra rows.
+    let mut paused = app.query(0, &[], 1).unwrap();
+    let count = first(&mut paused).len();
+    assert!(count > 0 && count < 10_000);
+    let mut nothing = tasks();
+    nothing.tables.clear();
+    store.change_grant(GREEDY, &nothing).unwrap();
+    paused.allow(u64::MAX);
+    assert_eq!(rest(&mut paused), (vec![], Some(Answer::Revoked)));
+
+    // Changing the querying app's own grant while still allowed yields Busy with zero extra rows.
+    store.change_grant(GREEDY, &tasks()).unwrap();
+    let mut paused = app.query(0, &[], 1).unwrap();
+    let count = first(&mut paused).len();
+    assert!(count > 0 && count < 10_000);
+    store.change_grant(GREEDY, &reports()).unwrap();
+    paused.allow(u64::MAX);
+    assert_eq!(rest(&mut paused), (vec![], Some(Answer::Busy)));
 }

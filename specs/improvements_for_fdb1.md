@@ -12,7 +12,7 @@
 | [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done. `66196af` needs no change in the code |
 | [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phases B and C done](../plans/improvements_for_fdb1_results.md). Automatic restart belongs to [broker B3](frt_broker.md) |
 | [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | [Phase E done](../plans/improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
-| [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | Test index changes and byte limits first. FI-24 is available |
+| [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | [Phase F done](../plans/improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works): second batch stays for end detection without extra credit |
 | [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **New. Waits for a fix in fdb** |
 | [6](#6-live-queries-that-fdb-can-skip) | Measure that fdb skips live queries that a commit does not concern | New, for store S2. FI-26 is available |
 
@@ -87,9 +87,11 @@ The existing test for a simulated `Device` error in [write_tests.rs](../crates/f
 
 ## 4. Queries no longer one batch ahead
 
-**Today,** `read` and `begin` in [reader.rs](../crates/frt-store/src/reader.rs) always compute one batch more than the app gets. The reason was a small query that a change of rights for *another* app had interrupted [between its only batch and its end](../plans/store_s1_results.md#mistakes-that-the-tests-found).
+**Evaluated** in [phase F](../plans/improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works) with fdb `66196af`: **the second batch stays.**
 
-**Change.** With [FI-24](../../fdb/specs/frt_improvements_5.md#fi-24-a-version-of-the-rights-for-each-user), changes to unrelated users' rights leave the query running. A change to the app's own rights or those of a view creator it depends on can still interrupt it. Try removing the second batch to save memory and return the first batch sooner.
+FI-24 removes unrelated grant interruptions and index creation/removal does not interrupt running queries, as verified without lookahead. However, `SqlBatchStream` only reports exhaustion on the next `next_batch()` call, so removing lookahead causes queries whose final batch exhausts or exceeds byte credit (`allowed <= 0`) to pause until `query_open_time` timeout instead of ending cleanly, and keeps `MAX_OPEN` slots occupied.
+
+**Today,** `read` and `begin` in [reader.rs](../crates/frt-store/src/reader.rs) stay one batch ahead so final batches still complete without extra credit, release their transactions immediately, and re-check rights before delivering buffered batches on multi-batch streams.
 
 **What stays:**
 

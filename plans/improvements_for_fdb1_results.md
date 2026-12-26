@@ -110,6 +110,47 @@ The [hostile-app test](../crates/frt-store/tests/hostile.rs) `a_hostile_app_does
 | `cargo test --locked -p frt-app --features in-process-store --test in_process` | 16 passed |
 | `cargo test --locked -p frt-store --test idle -- --ignored --test-threads=1` | The one-minute idle test passed |
 
+## F — Remove lookahead only if the reader still works
+
+**Evaluated** on 2026-12-26 against FRT `b57e8d3` and fdb `66196af`. **Decision: retain one-batch lookahead (`Begun::second`)** in [reader.rs](../crates/frt-store/src/reader.rs).
+
+### What the experiment showed
+
+First, five tests were added to [query_tests.rs](../crates/frt-store/src/query_tests.rs) to reproduce the S1 race, exercise index creation and removal around queries (including a prepared statement verified with `EXPLAIN` to use a dropped index), and run the end-of-stream credit decision cases. Next, `Begun::second` was experimentally removed in [reader.rs](../crates/frt-store/src/reader.rs) so the reader fetched each subsequent batch only after `Pause(false).await`, keeping the first fetch retryable, last-attempt `keep_rights`, re-preparation, cancellation checks and `Busy`/`Revoked` handling.
+
+| Case | Without lookahead | With lookahead retained |
+| --- | --- | --- |
+| `small_queries_survive_unrelated_grants_and_index_changes` (small results, continuous unrelated grant churn, verified index creation/drop between bursts, paused query across index build, cached statement using dropped index) | Passed | Passed |
+| `zero_row_query_completes_without_extra_credit` (`bytes = 0` and `1`) | Passed | Passed |
+| `paused_large_query_respects_revocation_and_unrelated_changes` (10,000 rows, unrelated grant + index build, then own `Revoked` and `Busy` with zero extra rows) | Passed | Passed |
+| `single_batch_exact_and_oversized_credit_complete_without_allow` (`bytes = 1` and `bytes == batch_bytes`) | **Failed:** both returned `Some(Err(Timeout))` after 500 ms instead of `None` | Passed |
+| `multi_batch_exact_and_oversized_final_batch_complete_without_allow` (`s1 + s2`, `s1 + 1`, and paused at `s1` then `allow(1)`) | **Failed:** all three returned `Some(Err(Timeout))` after 500 ms instead of `None` | Passed |
+| Existing `the_number_of_queries_is_limited` (five `SELECT 1` queries with `bytes = 1`) | **Failed:** `small[0]` stayed `State::Paused` (`is_open() == true`) after popping its only batch, holding `MAX_OPEN` slots until the 30 s timeout and returning `Some(Err(Timeout))` | Passed |
+
+### Decision and cause
+
+FI-24 and fdb's index lifecycle work as expected: unrelated grant changes and index creation do not interrupt running queries, and index drops wait until no read transaction is active before invalidating cached statements cleanly on their next retryable `begin`.
+
+End-of-stream detection without extra byte credit still requires lookahead. `fdb::SqlBatchStream` is a pull-only iterator that reports exhaustion only on the following `next_batch()` call. Because `Running::can_go_on` requires `allowed > 0`, pausing after delivering a final batch that leaves `allowed <= 0` cannot distinguish an exhausted stream from a paused multi-batch stream: the receiver waits until `query_open_time` expires (`Answer::Timeout`), the read transaction stays active, and the `MAX_OPEN` slot stays occupied even after the only batch is read.
+
+Per the plan's decision rule, `Begun::second` is retained in [reader.rs](../crates/frt-store/src/reader.rs) with an updated comment explaining why, all five reproducer and decision tests stay in [query_tests.rs](../crates/frt-store/src/query_tests.rs), and the latency/memory comparison for a lookahead-free reader does not apply.
+
+### Verification
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo check --locked --workspace --all-targets` | Passed |
+| `cargo clippy --locked -p frt-store -p frt-sync --all-targets -- -D warnings` | No warnings |
+| `cargo test --locked --release -p frt-sync --lib` | 116 passed |
+| `cargo test --locked -p frt-store` | 147 unit tests passed (4 ignored); `hostile` had one parallel timing failure (`810.6 ms` > `800 ms`) |
+| `cargo test --locked -p frt-store --test hostile -- --test-threads=1 --nocapture` | All 3 enabled hostile-app tests passed (`517.4 ms` longest write) |
+| `cargo test --locked -p frt-store --test memory` | 1 passed |
+| `cargo test --locked -p frt-store --test idle` | 1 passed (1 ignored) |
+| `cargo test --locked -p frt-app --features in-process-store --test in_process` | 16 passed |
+| `cargo build --locked -p frt-launch -p frt-escape` | Passed |
+| `cargo test --locked -p frt-store --test idle -- --ignored --test-threads=1` | The one-minute idle test passed |
+
 ### Remaining work
 
-Phase D connects the reopen signal to the host and broker for automatic process replacement. Phase F tests whether one-batch lookahead in [reader.rs](../crates/frt-store/src/reader.rs) can be removed.
+Phase D connects the reopen signal to the host and broker for automatic process replacement. The B3 sandbox checks belong to that phase. An embedded host must still close and reopen its store.
