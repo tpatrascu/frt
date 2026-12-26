@@ -342,7 +342,7 @@ pub fn attack_files(ctx: &AttackContext, profile: Profile, report: &mut Report) 
             let msg = b"ok";
             let w = unsafe { libc::write(fd, msg.as_ptr().cast(), msg.len()) };
             unsafe { libc::close(fd) };
-            let _ = unsafe { libc::unlinkat(libc::AT_FDCWD, c"/db/.escape_rw_check".as_ptr(), 0) };
+            let _ = unsafe { libc::unlink(c"/db/.escape_rw_check".as_ptr()) };
             if w != msg.len() as isize {
                 report.breakout("Store write to /db returned short count");
             }

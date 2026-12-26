@@ -366,6 +366,7 @@ pub fn build_filter1(
     let lbl_allow = asm.new_label();
     let lbl_eacces = asm.new_label();
     let lbl_clone = asm.new_label();
+    let lbl_prctl = asm.new_label();
     let lbl_mmap = asm.new_label();
     let lbl_mprotect = asm.new_label();
 
@@ -388,11 +389,17 @@ pub fn build_filter1(
     }
 
     // 4. Conditional argument-checked syscalls.
-    if entries
+    let has_clone = entries
         .iter()
-        .any(|e| e.rule == SyscallRule::CloneThreadOnly)
-    {
+        .any(|e| e.rule == SyscallRule::CloneThreadOnly);
+    let has_prctl_set_name = entries
+        .iter()
+        .any(|e| e.rule == SyscallRule::PrctlSetNameOnly);
+    if has_clone {
         asm.jeq_to(libc::SYS_clone as u32, lbl_clone);
+    }
+    if has_prctl_set_name {
+        asm.jeq_to(libc::SYS_prctl as u32, lbl_prctl);
     }
     if mdwe {
         asm.jeq_to(libc::SYS_mmap as u32, lbl_mmap);
@@ -407,7 +414,9 @@ pub fn build_filter1(
                 !(mdwe && (e.nr == libc::SYS_mmap as u32 || e.nr == libc::SYS_mprotect as u32))
             }
             SyscallRule::DenyInFilter2 => allow_filter2_bootstrap,
-            SyscallRule::CloneThreadOnly | SyscallRule::ErrNo(_) => false,
+            SyscallRule::CloneThreadOnly
+            | SyscallRule::PrctlSetNameOnly
+            | SyscallRule::ErrNo(_) => false,
         };
         if should_allow {
             asm.jeq_to(e.nr, lbl_allow);
@@ -418,13 +427,25 @@ pub fn build_filter1(
     asm.ret(default_action.to_seccomp_ret());
 
     // 7. `clone` flag check: arg0_hi == 0, CLONE_THREAD set, no forbidden flags.
-    asm.bind(lbl_clone);
-    asm.ld_w(OFF_ARG0_HI);
-    asm.jne_to(0, lbl_default);
-    asm.ld_w(OFF_ARG0_LO);
-    asm.jclear_to(libc::CLONE_THREAD as u32, lbl_default);
-    asm.jset_to(FORBIDDEN_CLONE_FLAGS, lbl_default);
-    asm.ret(SECCOMP_RET_ALLOW);
+    if has_clone {
+        asm.bind(lbl_clone);
+        asm.ld_w(OFF_ARG0_HI);
+        asm.jne_to(0, lbl_default);
+        asm.ld_w(OFF_ARG0_LO);
+        asm.jclear_to(libc::CLONE_THREAD as u32, lbl_default);
+        asm.jset_to(FORBIDDEN_CLONE_FLAGS, lbl_default);
+        asm.ret(SECCOMP_RET_ALLOW);
+    }
+
+    // 7b. `prctl` check (Store profile only): allow ONLY `PR_SET_NAME` (`arg0 == 15`).
+    if has_prctl_set_name {
+        asm.bind(lbl_prctl);
+        asm.ld_w(OFF_ARG0_HI);
+        asm.jne_to(0, lbl_default);
+        asm.ld_w(OFF_ARG0_LO);
+        asm.jne_to(libc::PR_SET_NAME as u32, lbl_default);
+        asm.ret(SECCOMP_RET_ALLOW);
+    }
 
     // 8. MDWE checks on `mmap` and `mprotect` (only reachable when `mdwe` is true).
     if mdwe {
@@ -660,6 +681,25 @@ mod tests {
                         assert_eq!(
                             standalone_res, SECCOMP_RET_ALLOW,
                             "{profile:?} standalone should allow nr={nr}"
+                        );
+                    }
+                    Some(SyscallRule::PrctlSetNameOnly) => {
+                        // With arg0 == 0 (not PR_SET_NAME), prctl must be denied!
+                        assert_eq!(stacked_res, SECCOMP_RET_USER_NOTIF);
+                        assert_eq!(standalone_res, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
+                        // With arg0 == PR_SET_NAME, prctl must be allowed!
+                        let set_name =
+                            SeccompData::x86_64(nr, [libc::PR_SET_NAME as u64, 0, 0, 0, 0, 0]);
+                        assert_eq!(eval_stack(&[&f1_boot, &f2], &set_name), SECCOMP_RET_ALLOW);
+                        assert_eq!(eval_filter(&f1_standalone, &set_name), SECCOMP_RET_ALLOW);
+                        // High 32 bits non-zero must still be denied.
+                        let bad_hi = SeccompData::x86_64(
+                            nr,
+                            [(1u64 << 32) | (libc::PR_SET_NAME as u64), 0, 0, 0, 0, 0],
+                        );
+                        assert_eq!(
+                            eval_stack(&[&f1_boot, &f2], &bad_hi),
+                            SECCOMP_RET_USER_NOTIF
                         );
                     }
                     Some(SyscallRule::ErrNo(errno)) => {

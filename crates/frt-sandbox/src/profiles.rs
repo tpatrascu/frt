@@ -102,6 +102,9 @@ pub enum SyscallRule {
     Allow,
     /// Allowed only for thread creation (`CLONE_THREAD` set, high 32 bits zero, no forbidden flags).
     CloneThreadOnly,
+    /// Allowed only for `prctl(PR_SET_NAME, ...)` (`arg0 == 15`); all other `prctl` operations
+    /// are rejected. Used by `Profile::Store` for `fdb`/`frt-store` worker thread names.
+    PrctlSetNameOnly,
     /// Rejected in-kernel with a specific `errno` (e.g. `ENOSYS` for `clone3`).
     ErrNo(i32),
     /// Allowed temporarily in Filter 1 when handing off a `NEW_LISTENER` FD, then unconditionally
@@ -559,8 +562,10 @@ pub const APP_ENTRIES: &[SyscallEntry] = &[
 
 /// Additional system calls permitted for [`Profile::Store`] beyond [`Profile::App`].
 ///
-/// Phase E profiles a real `frt-store` + `fdb` workload under `strace -f -c` and locks this list
-/// down to the exact minimal set required for database I/O and IPC handle transfer.
+/// Empirically verified under `strace -f -c` against a real `frt-store` + `fdb` workload
+/// (open with `sync_on_commit=true`, install, key & SQL change batches, queries, background index
+/// build, `VACUUM`, WAL checkpoint, close, and reopen) plus `frt-ipc` shared-memory handle
+/// transfer. Zero network, socket, `ioctl`, `io_uring`, or `ptrace` calls are permitted.
 pub const STORE_EXTRA_ENTRIES: &[SyscallEntry] = &[
     entry(
         libc::SYS_sendmsg,
@@ -577,81 +582,88 @@ pub const STORE_EXTRA_ENTRIES: &[SyscallEntry] = &[
         "Allocate anonymous shared-memory regions and buffers for zero-copy IPC",
     ),
     entry(
-        libc::SYS_pwrite64,
-        "pwrite64",
-        SyscallGroup::StoreFiles,
-        SyscallRule::Allow,
-        "Positional writes to fdb database and WAL files inside /db",
-    ),
-    entry(
         libc::SYS_ftruncate,
         "ftruncate",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Size memfd shared-memory regions and truncate fdb database/WAL files",
+        "Size memfd shared-memory regions and truncate fdb database/WAL files inside /db",
+    ),
+    entry(
+        libc::SYS_pwrite64,
+        "pwrite64",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Positional writes to fdb database and WAL files inside /db (strace verified)",
     ),
     entry(
         libc::SYS_fsync,
         "fsync",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Sync database files and /db directory on durable commit",
+        "Sync database files and /db directory on durable commit and checkpoint (strace verified)",
     ),
     entry(
         libc::SYS_fdatasync,
         "fdatasync",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Flush database page and WAL data to disk on commit",
+        "Flush database page and WAL data on durable commit (strace verified)",
     ),
     entry(
-        libc::SYS_unlinkat,
-        "unlinkat",
+        libc::SYS_rename,
+        "rename",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Remove obsolete WAL, lock, or temporary files inside /db",
+        "Atomically swap fdb manifest and checkpointed WAL files inside /db (strace verified)",
     ),
     entry(
-        libc::SYS_renameat,
-        "renameat",
+        libc::SYS_mkdir,
+        "mkdir",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Atomically replace database files during VACUUM/compaction inside /db",
+        "Create /db/cdc subdirectory during fdb initialization (strace verified)",
     ),
     entry(
-        libc::SYS_renameat2,
-        "renameat2",
+        libc::SYS_unlink,
+        "unlink",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Atomically rename database files inside /db",
-    ),
-    entry(
-        libc::SYS_mkdirat,
-        "mkdirat",
-        SyscallGroup::StoreFiles,
-        SyscallRule::Allow,
-        "Create subdirectories inside /db if needed during store initialization",
+        "Remove obsolete WAL or temporary files inside /db via std::fs::remove_file",
     ),
     entry(
         libc::SYS_getdents64,
         "getdents64",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Enumerate files inside /db during store startup and recovery",
+        "Enumerate files inside /db during store startup, recovery, and checkpointing (strace verified)",
     ),
     entry(
         libc::SYS_flock,
         "flock",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Acquire advisory file lock on the database inside /db",
+        "Acquire exclusive advisory lock on /db lock file (strace verified)",
     ),
     entry(
         libc::SYS_statx,
         "statx",
         SyscallGroup::StoreFiles,
         SyscallRule::Allow,
-        "Query extended file metadata in Rust std::fs on /db files",
+        "Query extended file metadata via Rust std::fs on /db files (strace verified)",
+    ),
+    entry(
+        libc::SYS_readlink,
+        "readlink",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Used by std::fs::canonicalize(/db) during fdb open (strace verified)",
+    ),
+    entry(
+        libc::SYS_prctl,
+        "prctl",
+        SyscallGroup::StoreFiles,
+        SyscallRule::PrctlSetNameOnly,
+        "Allow ONLY prctl(PR_SET_NAME) for fdb/frt-store worker thread names (strace verified)",
     ),
 ];
 
@@ -803,6 +815,7 @@ pub fn render_profile_markdown(profile: Profile) -> String {
         let rule_str = match e.rule {
             SyscallRule::Allow => "Allow".to_owned(),
             SyscallRule::CloneThreadOnly => "Allow (CLONE_THREAD only)".to_owned(),
+            SyscallRule::PrctlSetNameOnly => "Allow (PR_SET_NAME only)".to_owned(),
             SyscallRule::ErrNo(errno) => format!("ErrNo({errno})"),
             SyscallRule::DenyInFilter2 => "Deny in Filter 2 (EPERM)".to_owned(),
         };
