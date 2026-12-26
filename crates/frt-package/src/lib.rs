@@ -12,6 +12,7 @@
 //! ```
 
 pub mod index;
+pub mod manifest;
 pub mod pack;
 pub mod path;
 pub mod verify;
@@ -26,6 +27,15 @@ pub use index::{
     MAX_QUERIES_BYTES, MAX_SCHEMA_BYTES, PACKAGE_FORMAT, PackageIndex, PackageLimits,
     SIGNATURE_LEN, SIGNING_DOMAIN, decode_index, encode_index, index_hash, sign_index,
     validate_index, verify_index_signature,
+};
+pub use manifest::{
+    AppMeta, DATABASE_ID_DOMAIN, DatabaseDecl, DatabaseNeed, DatabaseRef, DatabaseSource,
+    InterfaceDecl, MAX_APP_NAME_CHARS, MAX_CONDITION_BYTES, MAX_DB_NAME_LEN,
+    MAX_INTERFACE_NAME_LEN, MAX_SERVER_URL_LEN, MAX_SQL_IDENT_LEN, Manifest, ManifestError,
+    ManifestErrorKind, NeedDelta, NeedVerb, NeedsChange, NeedsDiff, OutsideDecl, OutsideServer,
+    Right, RightsDecl, RuntimeSupport, SUPPORTED_RUNTIME_VERSION, TableGrant, UnsupportedItem,
+    compare_needs, parse_database_need, parse_database_ref, parse_manifest, parse_manifest_bytes,
+    validate_app_name, validate_db_name,
 };
 pub use pack::{
     PackedPackage, generate_signing_key, pack_dir, pack_dir_to_file, pack_dir_with_limits,

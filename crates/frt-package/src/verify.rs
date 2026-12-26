@@ -8,6 +8,7 @@ use crate::index::{
     Entry, MAGIC, PackageIndex, PackageLimits, SIGNATURE_LEN, decode_index, index_hash,
     verify_index_signature,
 };
+use crate::manifest::{Manifest, ManifestError, parse_manifest_bytes};
 use crate::path::MANIFEST_PATH;
 use crate::{PackageError, format_hex_32, parse_publisher_key};
 
@@ -70,6 +71,14 @@ impl VerifiedHeader {
     /// `manifest.toml` contents as UTF-8 text.
     pub fn manifest_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.manifest_bytes)
+    }
+
+    /// Parse and strictly validate `manifest.toml`, also checking that `[app].publisher` matches
+    /// the package signing key and that `schema.sql` exists when a database `defines` it.
+    pub fn parse_manifest(&self) -> Result<Manifest, ManifestError> {
+        let manifest = parse_manifest_bytes(&self.manifest_bytes)?;
+        manifest.validate_against_header(self)?;
+        Ok(manifest)
     }
 
     /// Look up an entry by path.
