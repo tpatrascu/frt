@@ -19,7 +19,7 @@ pub use elements::{
 };
 pub use frame::{
     CLICK_FRAME_HISTORY, CoalescingFrameSource, DEFAULT_BUNDLE_BUDGET, FrameDriver,
-    FrameDriverStats, FrameError, FrameHitRow, FrameOutput, FrameSource, GroupBundle,
+    FrameDriverStats, FrameError, FrameHitRow, FrameOutput, FrameSource, FrameTimings, GroupBundle,
     GroupBundlePart, RegisteredTable, TakeOutcome,
 };
 pub use frt_app::Version;

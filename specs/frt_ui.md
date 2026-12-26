@@ -1,8 +1,8 @@
 # FRT: user interface, V1
 
-**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Status:** U1 (headless retained toolkit on Masonry Core + Vello CPU) is implemented and verified ([results](../plans/ui_u1_results.md)); U2–U5 remain draft.
 **Belongs to:** the [runtime design](frt_design_v1.md). This document replaces its former section on drawing and widgets.
-**Based on:** fdb, read at commit `dc7b1a1` and compared with `7017bb2`, and measurements on this machine ([appendix A](#appendix-a-measurements-and-tests)).
+**Based on:** fdb, read at commit `dc7b1a1` and compared with `7017bb2`, initial measurements on 2026-12-23, and U1 headless implementation measurements on 2026-12-26 ([appendix A](#appendix-a-measurements-and-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
@@ -131,7 +131,13 @@ A binding can read three sources: columns of a live query, **frame state** such 
 | GPUI 0.3 (Apache-2.0) | Fast, proven in the Zed editor | Expects the GPU inside the app |
 | Everything new | Full control | Text input, accessibility and layout alone take years |
 
-**Decided: Masonry Core, plus our own bindings, lists and staging on top.** These three are what is new here, and they stay ours if the base has to be replaced. Drawing uses [Vello CPU](https://docs.rs/vello_cpu/latest/vello_cpu/), a renderer in Rust from the same project. I have read Masonry's documentation but not built anything with it.
+**Decided: Masonry Core, plus our own bindings, lists and staging on top.** These three are what is new here, and they stay ours if the base has to be replaced. Drawing uses [Vello CPU](https://docs.rs/vello_cpu/latest/vello_cpu/), a renderer in Rust from the same project.
+
+**Verified in U1 (`masonry_core 0.5.0`, `masonry 0.5.0`, `imaging 0.0.2`, `vello_cpu 0.4.0`):** Masonry Core runs headlessly inside a minimal `bwrap` sandbox with `use_system_fonts: false` and in-memory font blobs, with no dependency on `wgpu`, Wayland, X11, `winit`, `tokio`, or `fdb`. U1 uncovered and cleanly wrapped several Masonry 0.5 quirks inside `frt-ui`:
+- `TextArea` had two IME bugs (`Ime::Commit` dropping leading bytes while composing, and `Ime::Preedit` emitting `TextAction::Changed`), both worked around in `MasonryHost::handle_text_event`.
+- `VisualLayerPlan` outputs full scenes without dirty rects and `run_paint_pass` does not yet clip-cull off-screen children; `frt-ui` tracks dirty rects externally (`DirtyRectTracker`) and culls/clips `vello_cpu` via `RasterizerSettings::offset`, achieving pixel-for-pixel equality with full redraws.
+- Stashing a widget clears Masonry focus, so `KeyedList` pins focused off-screen rows unstashed outside its viewport `clip_path` while stashing free-list recycled slots.
+- `masonry 0.5.0` pins `imaging 0.0.2` (`vello_cpu 0.4.0`), where `GlyphRunBuilder::atlas_cache(true)` is opt-in and allocates a 4096 × 4096 (64 MiB) atlas page per `Resources`; `LayerCompositor` shares one `Resources` across all layers. Upgrading to `vello_cpu 0.5` waits on Masonry adopting `imaging 0.0.3`.
 
 This changes my earlier advice to start with Slint. The reasons are the layers and the placeholder for 3D.
 
@@ -248,7 +254,7 @@ If a [server holds the whole database](frt_design_v1.md#119-server-with-the-whol
 
 ### 4.7 Time and energy
 
-From click to finished drawing, the measured parts add up to **about 2 ms**, or about 7 ms in slow cases: saving 1.5 ms (slow: 5.5 ms), messages about 0.15 ms, drawing one row 0.07 ms. Not included are the wait for the next frame to begin, and what I have not measured yet: applying the change, layout and the desktop's own work. A frame lasts 16.7 ms at 60 Hz and 8.3 ms at 120 Hz.
+From click to finished drawing, the measured parts add up to **about 2.2–2.5 ms**, or about 7 ms in slow cases: saving 1.5 ms (slow: 5.5 ms), messages about 0.15 ms, and the full client-side frame measured in U1 (`Take` + `LiveTable` apply + bindings + Masonry layout/paint + dirty-rect CPU draw + `LayerCommit`) taking **0.53–0.62 ms median (1.06–1.26 ms p99)** for a checkbox toggle or **0.67–0.95 ms median (1.25–1.74 ms p99)** for a title edit at 1080p on an AMD Ryzen 7 1700X VM (`vello_cpu 0.4.0`; isolated 1-row CPU draw was 0.07 ms on i7-1165G7 with `vello_cpu 0.5` and 0.23 ms on Ryzen 7 1700X with `vello_cpu 0.4.0`). Not included are the wait for the next frame to begin and the desktop compositor's own work. A frame lasts 16.7 ms at 60 Hz and 8.3 ms at 120 Hz.
 
 | Situation | What wakes up |
 | --- | --- |
@@ -459,7 +465,7 @@ U1 to U4 are step 3 of the [runtime design](frt_design_v1.md#13-order-of-work), 
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **U1** | Bindings, lists and bundles on Masonry Core, tested without a window. A short test of text input with an input method | A commit that concerns no visible row causes no layout and no drawing. A list and its counter always agree. 500 commits in a burst cause at most one update per frame |
+| **U1** | Bindings, lists and bundles on Masonry Core, tested without a window. A short test of text input with an input method | **Done** ([results](../plans/ui_u1_results.md)). Off-screen commits cause 0 layout and 0 drawing; list and counter always agree across 2,000 random runs; 500-commit bursts cause 1 update; 1-row 1080p edits complete in <= 1.74 ms p99; 16/16 planted mistakes caught and minimal `bwrap` sandbox verified |
 | **U2** | UI service with several windows, tabs, split views, layers, scrolling, popups and status | 10,000 rows scroll at the display's full rate while the app is busy. An unchanged window wakes nobody. Power use is measured |
 | **U3** | Staged edits, held rows, drafts | Two users edit the same form, and neither loses an input or clicks a wrong row |
 | **U4** | GPU process per app, locked, with limits. Loading in parts. Capturing the pointer | Sample scenes run. A model larger than the video memory can be viewed without stopping. A test program with random commands ends at most its own GPU process. A shader that never ends does not stop the desktop for more than a few seconds |
@@ -517,7 +523,19 @@ An earlier version of this document gave 196 MiB per process as a fixed cost. Th
 
 **fdb.** Read in the code and documentation at `dc7b1a1`: view changes carry their commit number, and synchronous views are published in commit order. The changes up to `7017bb2` leave this as it is. They only add that a view ends when its creator loses a right. Since `867cf71`, fdb also [gives up a view](frt_store.md#8-limits-per-app) that fails or needs too much time or memory. I read that in its documentation only. I did not test bundles over several views. The times for saving and messages come from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
 
-**Not measured:** power use, the extra cost of sending WebGPU commands to another process, layout, applying bundles, the work of the desktop, AMD and Intel graphics, a sandboxed GPU process with a complete filter, and what a shader that never ends does to the desktop.
+**U1 headless toolkit measurements (`frt-sim --example ui_times`, 2026-12-26).** Measured on an AMD Ryzen 7 1700X (16-vCPU VM, kernel 7.0.0-56-generic) with `masonry_core 0.5.0` and `vello_cpu 0.4.0` (single-threaded, `.atlas_cache(true)`), release build, 1920 × 1080 pane with 36 px header + 29 visible rows out of 10,000 rows (each row: checkbox, three labels, conditional badge; ranges cover three idle runs):
+
+| Case | Size | Median | p99 | Notes |
+| --- | --- | --- | --- | --- |
+| End-to-end 1-row checkbox toggle (`PaintOnly`, 0 layouts) | 1920 × 1080 (dirty 1920 × 38) | 0.53–0.62 ms | 1.06–1.26 ms | `apply` 23–28 µs, `bindings` 10–12 µs, Masonry redraw 195–261 µs, Vello dirty-rect draw + `LayerCommit` 291–315 µs |
+| End-to-end 1-row title edit (`Layout`) | 1920 × 1080 (dirty 1920 × 38) | 0.67–0.95 ms | 1.25–1.74 ms | `apply` 29–44 µs, `bindings` 87–134 µs, Masonry redraw 236–379 µs, Vello dirty-rect draw + `LayerCommit` 314–367 µs |
+| End-to-end 1-row badge toggle (`Structure`) | 1920 × 1080 (dirty 1920 × 38) | 0.62–0.97 ms | 1.11–1.70 ms | Mounts/unmounts `WhenSlot` badge |
+| 1 off-screen row / 1,000 off-screen rows | 10,000-row list | 11–17 µs / 1.06–1.22 ms | 0.18–0.29 ms / 1.20–1.53 ms | 0 layout, 0 paint, 0 draw, 0 `LayerCommit` |
+| Isolated `vello_cpu 0.4.0` full pane / 1 row | 1920 × 1080 / 1920 × 36 | 5.35–5.44 ms / 0.23 ms | 6.23–7.55 ms / 0.28–0.54 ms | ~2.2× slower single-core Zen 1 vs Tiger Lake i7-1165G7; 1-row is 23× faster than full pane |
+| Isolated `vello_cpu 0.4.0` full pane / 1 row (4K) | 3840 × 2160 / 3840 × 72 | 15.07–15.58 ms / 0.65–0.75 ms | 17.61–18.28 ms / 1.31–1.39 ms | Full 4K `on_frame` checkbox toggle: 1.28–1.41 ms median |
+| Memory (10,000 rows, 1080p) | 3-screen list + chrome | 23.20 MiB pixel buffers | 145.5–146.1 MiB `VmRSS` | 88 recycled widget slots after scrolling all 10,000 rows; `VmRSS` includes `vello_cpu 0.4.0`'s hardcoded 64 MiB `4096 × 4096` glyph atlas page (92.81 MiB pixel buffers at 4K) |
+
+**Not measured:** power use, the extra cost of sending WebGPU commands to another process, the work of the desktop compositor, AMD and Intel graphics, a sandboxed GPU process with a complete filter, and what a shader that never ends does to the desktop.
 
 ## Appendix B: sources
 

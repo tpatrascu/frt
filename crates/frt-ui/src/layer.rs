@@ -105,7 +105,6 @@ struct ScrollableListBuffer {
     layer_id: LayerId,
     buffer_id: RgbaBufferId,
     buffer: LayerBuffer,
-    renderer: CpuLayerRenderer,
     last_position: Option<Rect>,
     last_scroll_range: Option<ScrollRange>,
 }
@@ -114,15 +113,17 @@ struct OverlayBuffer {
     layer_id: LayerId,
     buffer_id: RgbaBufferId,
     buffer: LayerBuffer,
-    renderer: CpuLayerRenderer,
 }
 
 /// Manages persistent RGBA8 buffers for the base chrome layer, scrollable `KeyedList` layers,
 /// and overlay subwindows, diffing layer metadata and emitting minimal [`LayerCommit`]s.
+///
+/// Shares a single [`CpuLayerRenderer`] (and its persistent `vello_cpu` glyph atlas cache) across
+/// all layers so glyph memory is never duplicated per layer.
 pub struct LayerCompositor {
     chrome_buffer_id: RgbaBufferId,
     chrome_buffer: LayerBuffer,
-    chrome_renderer: CpuLayerRenderer,
+    renderer: CpuLayerRenderer,
     chrome_position: Rect,
     chrome_last_position: Option<Rect>,
     clear_color: Option<Color>,
@@ -141,7 +142,7 @@ impl LayerCompositor {
         Self {
             chrome_buffer_id: RgbaBufferId(1),
             chrome_buffer: LayerBuffer::new(width, height),
-            chrome_renderer: CpuLayerRenderer::new(clear_color),
+            renderer: CpuLayerRenderer::new(clear_color),
             chrome_position: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
             chrome_last_position: None,
             clear_color,
@@ -322,7 +323,8 @@ impl LayerCompositor {
                         -(chrome_rect.y0 * scale).round(),
                     )) * Affine::scale(scale)
                         * layer_tf;
-                    let res = self.chrome_renderer.render_dirty(
+                    self.renderer.set_clear_color(self.clear_color);
+                    let res = self.renderer.render_dirty(
                         scene,
                         scene_tf,
                         &raw_chrome_rects,
@@ -363,7 +365,6 @@ impl LayerCompositor {
                     layer_id,
                     buffer_id,
                     buffer: LayerBuffer::new(1, 1),
-                    renderer: CpuLayerRenderer::new(self.clear_color),
                     last_position: None,
                     last_scroll_range: None,
                 }
@@ -383,8 +384,12 @@ impl LayerCompositor {
             let scroll_changed = entry.last_scroll_range != Some(desc.scroll_range);
 
             let tracker = list_dirty.entry(desc.widget_id).or_default();
-            let list_rects = if resized || !entry.buffer.is_initialized() || pos_changed {
+            let init_visible = resized || !entry.buffer.is_initialized() || pos_changed;
+            let list_rects = if init_visible {
                 tracker.clear();
+                // Mark the 3-screen buffer initialized and rasterize only the visible viewport
+                // (`0..lh_visible`) instead of rasterizing empty off-viewport screens.
+                entry.buffer.mark_initialized();
                 vec![PixelRect {
                     x0: 0,
                     y0: 0,
@@ -405,12 +410,16 @@ impl LayerCompositor {
                         -(list_rect.y0 * scale).round(),
                     )) * Affine::scale(scale)
                         * layer_tf;
-                    let res = entry.renderer.render_dirty(
+                    self.renderer.set_clear_color(self.clear_color);
+                    let mut res = self.renderer.render_dirty(
                         scene,
                         scene_tf,
                         &list_rects,
                         &mut entry.buffer,
                     )?;
+                    if init_visible {
+                        res.full_redraw = true;
+                    }
                     total_raster_pixels += res.rasterized_pixels;
                     any_full |= res.full_redraw;
                     layer_changed_areas = res.changed_areas;
@@ -497,13 +506,13 @@ impl LayerCompositor {
                         layer_id,
                         buffer_id,
                         buffer: LayerBuffer::new(ow, oh),
-                        renderer: CpuLayerRenderer::new(None),
                     }
                 });
             next_active.insert(entry.layer_id);
             entry.buffer.resize(ow, oh);
 
-            let res = entry
+            self.renderer.set_clear_color(None);
+            let res = self
                 .renderer
                 .render_full(scene, Affine::scale(scale), &mut entry.buffer)?;
             total_raster_pixels += res.rasterized_pixels;

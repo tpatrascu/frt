@@ -266,6 +266,10 @@ impl LayerBuffer {
         self.initialized
     }
 
+    pub(crate) fn mark_initialized(&mut self) {
+        self.initialized = true;
+    }
+
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }
@@ -470,10 +474,20 @@ impl CpuLayerRenderer {
             return self.render_full(scene, scene_transform, buffer);
         }
 
-        let w16 = u16::try_from(w).map_err(|_| RenderError::Internal("layer width exceeds u16"))?;
-        let h16 =
-            u16::try_from(h).map_err(|_| RenderError::Internal("layer height exceeds u16"))?;
-        self.ensure_context(w16, h16);
+        // Size the persistent RenderContext to cover the dirty bounds without inflating it to
+        // a 3-screen scrollable buffer's full allocated height when only the visible viewport is
+        // drawn. Grow monotonically so we never reallocate the context across frames.
+        let mut req_w = 1u32;
+        let mut req_h = 1u32;
+        for &px in dirty_rects {
+            req_w = req_w.max(px.x1.min(w));
+            req_h = req_h.max(px.y1.min(h));
+        }
+        let w16 = u16::try_from(req_w)
+            .map_err(|_| RenderError::Internal("dirty rect width exceeds u16"))?;
+        let h16 = u16::try_from(req_h)
+            .map_err(|_| RenderError::Internal("dirty rect height exceeds u16"))?;
+        self.ensure_context_at_least(w16, h16);
 
         let target_init = TargetInit::Clear(self.clear_color.unwrap_or(Color::TRANSPARENT));
         let mut changed_areas = Vec::with_capacity(dirty_rects.len());
@@ -537,6 +551,15 @@ impl CpuLayerRenderer {
                 RenderSettings::default(),
             ));
             self.ctx_size = (width, height);
+        }
+    }
+
+    fn ensure_context_at_least(&mut self, min_width: u16, min_height: u16) {
+        if self.ctx.is_none() || self.ctx_size.0 < min_width || self.ctx_size.1 < min_height {
+            let w = self.ctx_size.0.max(min_width);
+            let h = self.ctx_size.1.max(min_height);
+            self.ctx = Some(RenderContext::new_with(w, h, RenderSettings::default()));
+            self.ctx_size = (w, h);
         }
     }
 
@@ -872,6 +895,7 @@ impl PaintSink for VelloSink<'_> {
                 let builder = self
                     .ctx
                     .glyph_run(self.resources, glyph_run.font)
+                    .atlas_cache(true)
                     .font_size(glyph_run.font_size)
                     .hint(glyph_run.hint)
                     .normalized_coords(glyph_run.normalized_coords);
@@ -887,6 +911,7 @@ impl PaintSink for VelloSink<'_> {
                 let builder = self
                     .ctx
                     .glyph_run(self.resources, glyph_run.font)
+                    .atlas_cache(true)
                     .font_size(glyph_run.font_size)
                     .hint(glyph_run.hint)
                     .normalized_coords(glyph_run.normalized_coords);
@@ -986,11 +1011,16 @@ fn unpremultiply_channel(channel: u8, alpha: u8) -> u8 {
 }
 
 /// Thin `PaintSink` wrapper that drops draw commands whose conservative transformed bounding box
-/// cannot intersect the active dirty rect (when outside isolated filter/mask groups).
+/// cannot intersect the active dirty rect (when outside isolated filter/mask groups), and skips
+/// redundant axis-aligned clip rects that completely contain the dirty rect.
 struct CullingSink<'a, S: PaintSink> {
     inner: &'a mut S,
     cull_bounds: Rect,
     group_depth: u32,
+    /// Tracks for each pushed clip whether it was actually forwarded to `inner`.
+    clip_forwarded: Vec<bool>,
+    /// Depth inside a clip whose bounds do not intersect `cull_bounds` at all.
+    disjoint_clip_depth: u32,
     glyph_scratch: &'a mut Vec<Glyph>,
 }
 
@@ -1000,6 +1030,8 @@ impl<'a, S: PaintSink> CullingSink<'a, S> {
             inner,
             cull_bounds: dirty_rect.inflate(2.0, 2.0),
             group_depth: 0,
+            clip_forwarded: Vec::with_capacity(8),
+            disjoint_clip_depth: 0,
             glyph_scratch,
         }
     }
@@ -1010,6 +1042,14 @@ impl<'a, S: PaintSink> CullingSink<'a, S> {
             && r.x1 >= self.cull_bounds.x0
             && r.y0 <= self.cull_bounds.y1
             && r.y1 >= self.cull_bounds.y0
+    }
+
+    fn contains_cull_bounds(&self, rect: Rect) -> bool {
+        let r = rect.abs();
+        r.x0 <= self.cull_bounds.x0
+            && r.x1 >= self.cull_bounds.x1
+            && r.y0 <= self.cull_bounds.y0
+            && r.y1 >= self.cull_bounds.y1
     }
 
     fn geometry_bounds(shape: &GeometryRef<'_>) -> Rect {
@@ -1032,11 +1072,46 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
     }
 
     fn push_clip(&mut self, clip: ClipRef<'_>) {
+        if self.disjoint_clip_depth > 0 {
+            self.disjoint_clip_depth += 1;
+            self.clip_forwarded.push(false);
+            return;
+        }
+        if self.group_depth == 0
+            && let ClipRef::Fill {
+                transform,
+                shape: GeometryRef::Rect(r),
+                fill_rule: Fill::NonZero,
+            } = clip
+        {
+            let c = transform.as_coeffs();
+            let axis_aligned = c[1].abs() < 1e-9 && c[2].abs() < 1e-9;
+            if axis_aligned {
+                let bbox = transform.transform_rect_bbox(r.abs());
+                if !self.intersects(bbox) {
+                    self.disjoint_clip_depth = 1;
+                    self.clip_forwarded.push(false);
+                    return;
+                }
+                if self.contains_cull_bounds(bbox) {
+                    self.clip_forwarded.push(false);
+                    return;
+                }
+            }
+        }
+        self.clip_forwarded.push(true);
         self.inner.push_clip(clip);
     }
 
     fn pop_clip(&mut self) {
-        self.inner.pop_clip();
+        if self.disjoint_clip_depth > 0 {
+            self.disjoint_clip_depth -= 1;
+            let _ = self.clip_forwarded.pop();
+            return;
+        }
+        if self.clip_forwarded.pop().unwrap_or(true) {
+            self.inner.pop_clip();
+        }
     }
 
     fn push_group(&mut self, group: GroupRef<'_>) {
@@ -1050,6 +1125,9 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
     }
 
     fn fill(&mut self, draw: FillRef<'_>) {
+        if self.disjoint_clip_depth > 0 {
+            return;
+        }
         if self.group_depth == 0 {
             let bbox = draw
                 .transform
@@ -1062,6 +1140,9 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
     }
 
     fn stroke(&mut self, draw: StrokeRef<'_>) {
+        if self.disjoint_clip_depth > 0 {
+            return;
+        }
         if self.group_depth == 0 {
             let local = Self::geometry_bounds(&draw.shape);
             let pad = draw.stroke.width.max(1.0) * draw.stroke.miter_limit.max(1.0);
@@ -1074,6 +1155,9 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
     }
 
     fn glyph_run(&mut self, draw: GlyphRunRef<'_>, glyphs: &mut dyn Iterator<Item = Glyph>) {
+        if self.disjoint_clip_depth > 0 {
+            return;
+        }
         if self.group_depth > 0 {
             self.inner.glyph_run(draw, glyphs);
             return;
@@ -1095,13 +1179,16 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
             max_x = max_x.max(x);
             max_y = max_y.max(y);
         }
-        let margin = f64::from(draw.font_size).max(16.0) * 2.5
-            + draw.font_embolden.x.abs().max(draw.font_embolden.y.abs());
+        // Glyph y coordinates are baseline positions: ascenders rise ~1.15× font_size above
+        // baseline and descenders extend ~0.45× font_size below baseline.
+        let fs = f64::from(draw.font_size).max(8.0);
+        let emb_x = draw.font_embolden.x.abs();
+        let emb_y = draw.font_embolden.y.abs();
         let local = Rect::new(
-            min_x - margin,
-            min_y - margin,
-            max_x + margin,
-            max_y + margin,
+            min_x - fs * 0.5 - emb_x,
+            min_y - fs * 1.2 - emb_y,
+            max_x + fs * 1.25 + emb_x,
+            max_y + fs * 0.55 + emb_y,
         );
         let transform = match draw.glyph_transform {
             Some(gt) => draw.transform * gt,
@@ -1116,6 +1203,9 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
     }
 
     fn blurred_rounded_rect(&mut self, draw: BlurredRoundedRect) {
+        if self.disjoint_clip_depth > 0 {
+            return;
+        }
         if self.group_depth == 0 {
             let pad = (draw.std_dev * 3.5).max(2.0);
             let bbox = draw

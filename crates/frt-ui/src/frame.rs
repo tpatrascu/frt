@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use frt_app::{
     BatchId, Bundle, BundleError, ChangeSummary, LiveTable, Preparation, Row, Version, Worker,
@@ -149,6 +149,21 @@ impl FrameDriverStats {
     }
 }
 
+/// Per-stage wall-clock timing breakdown recorded by [`FrameDriver::on_frame`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTimings {
+    /// `FrameSource::take` + `LiveTable::apply_bundle` (or prepared commit).
+    pub data_apply: Duration,
+    /// `BindingTable` + `KeyedList` row sync and frame-state binding application.
+    pub bindings_sync: Duration,
+    /// `MasonryHost::redraw()` (layout, compose, paint -> `VisualLayerPlan`, optional AccessKit).
+    pub masonry_redraw: Duration,
+    /// `LayerCompositor::compose_frame` (`vello_cpu` dirty-rect rasterization + `LayerCommit`).
+    pub raster_and_commit: Duration,
+    /// Total `FrameDriver::on_frame` wall-clock duration.
+    pub total: Duration,
+}
+
 /// Output produced by [`FrameDriver::on_frame`] whenever visible UI changed.
 #[derive(Debug)]
 pub struct FrameOutput {
@@ -166,6 +181,8 @@ pub struct FrameOutput {
     pub a11y: Option<TreeUpdate>,
     /// Incremental layer commit (`Pixels`, scrollable list layer, `External3D`, overlays, `a11y`).
     pub commit: LayerCommit,
+    /// Per-stage timing breakdown for this frame.
+    pub timings: FrameTimings,
 }
 
 /// Recorded window-space row rectangle for one displayed frame.
@@ -897,6 +914,7 @@ impl<C: 'static> FrameDriver<C> {
         display_time_ns: u64,
         source: &mut impl FrameSource,
     ) -> Result<Option<FrameOutput>, FrameError> {
+        let t_start = Instant::now();
         let size = self.host.size();
         let (w, h) = (size.width, size.height);
         let mut applied_any_data = false;
@@ -996,6 +1014,8 @@ impl<C: 'static> FrameDriver<C> {
             }
         }
 
+        let t_after_data = Instant::now();
+
         // 2. Sync all tables' bindings & virtualized lists now that EVERY table is at the same Version.
         if applied_any_data {
             for table in &mut self.tables {
@@ -1035,6 +1055,7 @@ impl<C: 'static> FrameDriver<C> {
                 Some((&mut self.dirty, w, h)),
             );
         }
+        let t_after_bindings = Instant::now();
 
         // 4. Rule 6: No change, no frame (0 redraws, 0 pixels, 0 LayerCommits).
         let any_list_dirty = self.list_dirty.values().any(|t| !t.is_empty());
@@ -1050,6 +1071,7 @@ impl<C: 'static> FrameDriver<C> {
         // 5. Redraw Masonry and compose incremental `LayerCommit` (chrome + list layers + External3D
         // + overlay subwindows + gated AccessKit).
         let (visual_plan, a11y_raw) = self.host.redraw();
+        let t_after_redraw = Instant::now();
         let list_descriptors: Vec<ListLayerDescriptor> = self
             .tables
             .iter()
@@ -1070,6 +1092,7 @@ impl<C: 'static> FrameDriver<C> {
                 external_3d,
             )
             .map_err(FrameError::Render)?;
+        let t_after_raster = Instant::now();
 
         let committed_anything =
             !commit.changed.is_empty() || !commit.removed.is_empty() || commit.a11y.is_some();
@@ -1100,6 +1123,15 @@ impl<C: 'static> FrameDriver<C> {
         self.last_frame_no = Some(frame_no);
         self.stats.frames_committed += 1;
 
+        let t_end = Instant::now();
+        let timings = FrameTimings {
+            data_apply: t_after_data.saturating_duration_since(t_start),
+            bindings_sync: t_after_bindings.saturating_duration_since(t_after_data),
+            masonry_redraw: t_after_redraw.saturating_duration_since(t_after_bindings),
+            raster_and_commit: t_after_raster.saturating_duration_since(t_after_redraw),
+            total: t_end.saturating_duration_since(t_start),
+        };
+
         let a11y_present = commit.a11y.clone();
         Ok(Some(FrameOutput {
             frame_no,
@@ -1109,6 +1141,7 @@ impl<C: 'static> FrameDriver<C> {
             raster,
             a11y: a11y_present,
             commit,
+            timings,
         }))
     }
 
