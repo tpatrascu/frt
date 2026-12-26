@@ -9,3 +9,4 @@ publish.workspace = true
 arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 fdb-query.workspace = true
+frt-app-macros.workspace = true

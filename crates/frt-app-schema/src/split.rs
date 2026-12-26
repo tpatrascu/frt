@@ -16,7 +16,7 @@ use crate::params::Translated;
 use crate::sql::{name_of, parse_one, with_deep_stack, without_parentheses};
 
 /// The functions of fdb that compute one value from several rows.
-const TOTALS: [&str; 24] = [
+pub(crate) const TOTALS: [&str; 24] = [
     "count",
     "sum",
     "avg",
@@ -123,7 +123,7 @@ pub fn split(query: &Translated, tables: &[LocalTable]) -> Result<Split> {
 }
 
 /// The query and the name of its table, if it is a list.
-fn list(query: &ast::Query) -> Option<(&Select, String)> {
+pub(crate) fn list(query: &ast::Query) -> Option<(&Select, String)> {
     let SetExpr::Select(select) = &*query.body else {
         return None;
     };
@@ -160,7 +160,7 @@ fn list(query: &ast::Query) -> Option<(&Select, String)> {
 }
 
 /// The parts of a condition that must all be true.
-fn connected_by_and(condition: &Expr) -> Vec<&Expr> {
+pub(crate) fn connected_by_and(condition: &Expr) -> Vec<&Expr> {
     let mut parts = Vec::new();
     let mut open = vec![condition];
     while let Some(expr) = open.pop() {

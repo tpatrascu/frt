@@ -520,14 +520,14 @@ live_query! {
 
 #[command]                                    // done once saved, the default
 fn complete_task(tx: &mut Tx, id: TaskId) -> Result<()> {
-    tx.tasks().update(id, |t| t.done = true)
+    tx.tasks().update(id, |t| t.done(true))
 }
 
 #[command(done_when = Confirmed)]             // must not happen twice
 fn claim_task(tx: &mut Tx, id: TaskId, me: UserId) -> Result<()> {
     let task = tx.tasks().get(id)?;           // values read become preconditions
     ensure!(task.owner().is_none(), "already taken");
-    tx.tasks().update(id, |t| t.owner = Some(me))
+    tx.tasks().update(id, |t| t.owner(Some(me)))
 }
 
 fn task_list(cx: &Cx, list: ListId) -> impl View {

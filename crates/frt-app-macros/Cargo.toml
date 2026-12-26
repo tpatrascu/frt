@@ -1,0 +1,16 @@
+[package]
+name = "frt-app-macros"
+description = "Macros that check the queries of an app against its schema.sql and write their types"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+fdb-query.workspace = true
+frt-app-schema.workspace = true
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = "2.0.119"

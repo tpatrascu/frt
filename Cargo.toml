@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/frt-app",
+    "crates/frt-app-macros",
     "crates/frt-app-schema",
     "crates/frt-sync",
     "crates/frt-store",
@@ -21,6 +22,8 @@ publish = false
 
 [workspace.dependencies]
 frt-app = { path = "crates/frt-app" }
+frt-app-macros = { path = "crates/frt-app-macros" }
+frt-app-schema = { path = "crates/frt-app-schema" }
 frt-ipc = { path = "crates/frt-ipc" }
 frt-ipc-gen = { path = "crates/frt-ipc-gen" }
 frt-sandbox = { path = "crates/frt-sandbox" }

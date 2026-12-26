@@ -1,7 +1,7 @@
 # Results: the app library, first step
 
 - **Plan:** [app_a1_plan.md](app_a1_plan.md)
-- **Checked with:** fdb `c29dba3`
+- **Checked with:** fdb `c29dba3` (A and B), `40fd52c` (C)
 
 ## A — `CountedBTree` and `LiveTable`
 
@@ -58,3 +58,39 @@ Done. `frt-app-schema` reads `schema.sql`, translates parameters, finds the cond
 ### Open
 
 - **The limit for indexes is not checked.** All columns of a shared table that can be in an index may take 4,064 bytes together. Only `frt-sync` knows that so far, when the store is opened.
+
+## C — The macros
+
+Done. `schema!`, `live_query!`, `query!`, `local_view!` and `queries!` check an app against its `schema.sql` while it is compiled, and write its types. `frt-app-macros` depends on `frt-app-schema` and `fdb-query`, not on `fdb`, and no new crate from outside was needed.
+
+| Point of the exit check | Shown by |
+| --- | --- |
+| The example queries of the spec compile, and their rows work | Tests that fill a `LiveTable` with the result of a `LocalView`, for each kind of query, all column types and `NULL` |
+| Mistakes do not compile, with a helpful message | 33 programs, each with one mistake, and one without. `cargo check` must report exactly one error for each mistake, at the right place and with the expected text. More cases are tested without the compiler |
+| Keys with a fixed column, from a `UNIQUE` and of a join compile | The correct program |
+| A key is accepted exactly if it is unique | 35 queries with a proven key never have two rows with the same key in 100 random databases each. Of 24 queries with a refused key, each has such rows in at least one |
+
+**Planted mistakes.** I tried 38, each in a copy of the code. All are found, and nothing was found in an unaltered copy. Four of them only after tests were added: a condition in `ON` of an outer join taken for all rows, `JOIN ... USING` read as two columns, another type in `from OpenTasks(...)`, and adding to a column of the key.
+
+### Decided while building
+
+| Question | Decision |
+| --- | --- |
+| `tx.tasks().update(id, \|t\| t.done = true)` in the specs | Now `t.done(true)`. With a field, nobody could see that a column was set to the value that it already has, and `t.votes = t.votes + 1` would read a value without noting it. The specs are changed |
+| How do the macros for queries know `ListId`, which `schema!` creates? | By its name: they read the same `schema.sql` and use the same rule. `lists` gives `ListId`, `categories` gives `CategoryId`. If something else has this name in the app, the compiler reports other types |
+| Where is `schema.sql`? | Next to `Cargo.toml`. For another place, a macro for queries begins with `#![schema = "path"]` |
+| `Stage` only comes in phase E, but its functions for tables belong to C | They need only the trait `Staging`, which `Stage` will implement. Until then, a test does |
+| What if a query has the name of its table, such as `Tasks`? | A view then reads the query |
+| Which columns are fixed? | More than the plan says, but only what is certain: also columns that `WHERE` or an inner join sets equal to a fixed one, and all columns of a table whose primary key is fixed or in the key. Otherwise `GROUP BY l.space, l.id, l.name` would need the name in its key, and renaming a list would replace its row. |
+| Must a total over a `large` table have a `window:`? | No, also not a query with `LIMIT`. The plan demands it for every query, but then the total number for the scroll bar would not compile |
+| How does the range of a `window:` get into the query? | The macro adds `column BETWEEN` two more parameters. In a list it becomes a part of `WHERE`, so the store can take it out. `order:` must begin with this column |
+| What is the key of a total? | It can be empty: `key: ()` |
+| A view outside of `queries!` does not know the keys of what it reads | The compiler compares them, like the columns. This works for a view over one query, without `GROUP BY` |
+
+### Open
+
+- **Not all wrong keys are found:** those of a query with a join, `UNION`, `WITH`, a subquery in `FROM` or `JOIN ... USING`, as planned. With `GROUP BY`, a join is checked too.
+- **Arrays cannot be in a result yet**, for example from `array_agg`. The macro refuses them.
+- **`query!` refuses what a view cannot contain**, such as `random()`, although the store could run it. Without a view, `fdb-query` does not tell the types of the columns.
+- **The compiler can only point to a whole SQL text**, not to a word in it. The message shows the line and marks the place.
+- **A view may still name a table of `schema.sql`**, as planned. The app has no rows for it, so phase D must refuse this or find another answer.

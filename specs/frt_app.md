@@ -57,12 +57,23 @@ live_query! {
 The macro asks fdb's parser at compile time, using `schema.sql`. Wrong names and types are errors of the compiler. It creates:
 
 - the type `TaskRow<'a>` with a function for each column. `title()` returns a `&str` into shared memory. A column that can be `NULL` returns an `Option`,
-- the type of the key, and the parameters,
+- the type `OpenTasks` with the parameters, and `OpenTasksKey` with the columns of the key. `LiveTable<OpenTasks>` has the rows,
 - the entry in `queries.sql`, with the conditions the store may [take out](frt_store.md#42-one-view-for-many-parameters).
 
 `query!` is the same without following changes, for a search or an export. Its result arrives as a stream.
 
-**Rules that the macro enforces:** a live query needs a key, and `ORDER BY` without `LIMIT` is refused, with a hint to use `order:` instead. The reason is in the [runtime design](frt_design_v1.md#93-drawing-and-widgets).
+**Rules that the macro enforces:** a live query needs a key that is unique, as far as `schema.sql` shows it, and `ORDER BY` without `LIMIT` is refused, with a hint to use `order:` instead. The reason is in the [runtime design](frt_design_v1.md#93-drawing-and-widgets). A total has only one row, so its key can be empty: `key: ()`.
+
+**Tables.** `schema!("schema.sql")` creates the types for keys, such as `ListId` for the table `lists`, and the functions of [commands](#5-commands). The macros for queries know these names too, because they read the same file. A macro cannot see what another one has created, so all queries that a [view in the app](#45-views-in-the-app) reads belong into one `queries! { ... }`, or the view lists their columns:
+
+```rust
+local_view! {
+    Found(text: String) from OpenTasks(space: u64, id: u64, title: String, pos: f64) -> FoundRow { ... }
+    = "..."
+}
+```
+
+If the list does not fit `OpenTasks` anymore, the view does not compile.
 
 ## 4. `LiveTable`
 
@@ -112,7 +123,7 @@ Up to some 10,000 rows, the app takes everything. Above that, `window:` in the q
 AllEvents() -> EventRow { key: (space, id), order: at, window: at }
 ```
 
-The library then asks only for the range around the visible part, and moves it while scrolling. The scroll bar needs the total number, which comes from a second query with `COUNT(*)`.
+The library then asks only for the range around the visible part, and moves it while scrolling. The macro adds the condition for the range to the SQL. `order:` must begin with the same column, which cannot be `NULL`. A total and a query with `LIMIT` need no `window:`, also over a `large` table. The scroll bar needs the total number, which comes from a second query with `COUNT(*)`.
 
 ### 4.5 Views in the app
 
@@ -143,7 +154,7 @@ A command is one user action. It collects changes in a **staging area**, and the
 fn claim_task(tx: &mut Stage, id: TaskId, me: UserId) -> Result<()> {
     let task = tx.tasks().get(id)?;
     ensure!(task.owner().is_none(), "already taken");
-    tx.tasks().update(id, |t| t.owner = Some(me))?;                          // by key
+    tx.tasks().update(id, |t| t.owner(Some(me)))?;                           // by key
     tx.sql("INSERT INTO history (task, who) VALUES (?, ?)", (id, me))        // or SQL
 }
 ```
@@ -157,13 +168,13 @@ fn claim_task(tx: &mut Stage, id: TaskId, me: UserId) -> Result<()> {
 
 The store then checks them again within its transaction. So it does not matter if something changed in between: the answer is a conflict, never a wrong write.
 
-**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`, or in SQL as `SET votes = votes + 1`. That never conflicts, while `t.votes = 6` means exactly 6.
+**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`, or in SQL as `SET votes = votes + 1`. That never conflicts, while `t.votes(6)` means exactly 6. It is a function and not a field, so that setting a column to the value that it already has also counts as a change.
 
 **Staging over a longer time.** A form or an editor keeps its area open over many inputs and commits when the user confirms:
 
 ```rust
 let stage = cx.stage::<TaskForm>(key);     // survives until commit or drop, also as a draft
-stage.tasks().update(id, |t| t.title = text);
+stage.tasks().update(id, |t| t.title(text))?;
 stage.commit()?;                           // everything, as one transaction
 ```
 

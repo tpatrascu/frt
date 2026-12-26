@@ -147,6 +147,20 @@ impl Translated {
         LocalQuery::new(tables, &self.types(), &self.sql)
     }
 
+    /// Another text with the same parameters and some more. Positions in it say nothing about the text
+    /// of the developer.
+    pub(crate) fn rewritten(
+        &self,
+        sql: String,
+        more: impl IntoIterator<Item = Positional>,
+    ) -> Self {
+        Self {
+            sql,
+            params: self.params.iter().cloned().chain(more).collect(),
+            replaced: Vec::new(),
+        }
+    }
+
     /// An error with a position in [`Self::sql`] gets the one in the text of the developer.
     pub(crate) fn original(&self, err: Error) -> Error {
         let at = err.at.map(|(line, column)| {
@@ -161,7 +175,7 @@ impl Translated {
     }
 }
 
-fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>> {
+pub(crate) fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>> {
     Ok(Tokenizer::new(&DIALECT, sql).tokenize_with_location()?)
 }
 

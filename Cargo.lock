@@ -442,6 +442,18 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "fdb-query",
+ "frt-app-macros",
+]
+
+[[package]]
+name = "frt-app-macros"
+version = "0.1.0"
+dependencies = [
+ "fdb-query",
+ "frt-app-schema",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
