@@ -23,7 +23,7 @@ use std::ptr;
 use frt_sandbox::bpf::{DefaultAction, build_filter1, build_filter2};
 use frt_sandbox::landlock::{self, LandlockConfig};
 use frt_sandbox::listener::send_listener_fd;
-use frt_sandbox::{Profile, close_fd_range, enable_mdwe, set_no_new_privs};
+use frt_sandbox::{Profile, apply_mdwe_for_profile, close_fd_range, set_no_new_privs};
 
 struct LaunchArgs {
     profile: Profile,
@@ -249,10 +249,10 @@ fn main() {
 
     // 4. Enable PR_SET_MDWE unless profile allows JIT (or test bypass).
     #[cfg(feature = "test-layer-bypass")]
-    let apply_mdwe = args.profile.mdwe() && !args.no_mdwe;
+    let run_mdwe = !args.no_mdwe;
     #[cfg(not(feature = "test-layer-bypass"))]
-    let apply_mdwe = args.profile.mdwe();
-    if apply_mdwe && let Err(e) = enable_mdwe() {
+    let run_mdwe = true;
+    if run_mdwe && let Err(e) = apply_mdwe_for_profile(args.profile) {
         die(&format!("PR_SET_MDWE failed: {e}"));
     }
 

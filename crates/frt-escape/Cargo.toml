@@ -1,0 +1,10 @@
+[package]
+name = "frt-escape"
+description = "Hostile sandbox breakout verification binary and broker startup self-check"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+frt-sandbox.workspace = true
+libc = "0.2"

@@ -246,6 +246,65 @@ pub struct BwrapSpec {
     pub target_args: Vec<OsString>,
 }
 
+/// Append FRT's mandatory namespace, capability, lifetime, environment, and session isolation
+/// flags for `bubblewrap`.
+///
+/// Exposed publicly so single-layer namespace tests invoke the exact same flags used in
+/// production (avoiding drift and ensuring any missing flag breaks layer tests immediately).
+pub fn append_namespace_args(args: &mut Vec<OsString>) {
+    for flag in [
+        "--unshare-all",
+        "--unshare-user",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--clearenv",
+        "--new-session",
+    ] {
+        args.push(OsString::from(flag));
+    }
+}
+
+/// Append FRT's minimal read-only root base mounts (`/usr/lib`, conditional `/usr/lib64`,
+/// `/lib`/`/lib64` symlinks, `/etc/ld.so.cache`, empty `/tmp`, minimal `/dev/null`).
+///
+/// Exposed publicly so single-layer mount tests invoke the exact same mount layout used in
+/// production.
+pub fn append_minimal_base_mounts(args: &mut Vec<OsString>) {
+    let push_s = |v: &mut Vec<OsString>, s: &str| v.push(OsString::from(s));
+
+    push_s(args, "--ro-bind");
+    push_s(args, "/usr/lib");
+    push_s(args, "/usr/lib");
+    push_s(args, "--symlink");
+    push_s(args, "usr/lib");
+    push_s(args, "/lib");
+
+    if Path::new("/usr/lib64").exists() {
+        push_s(args, "--ro-bind");
+        push_s(args, "/usr/lib64");
+        push_s(args, "/usr/lib64");
+        push_s(args, "--symlink");
+        push_s(args, "usr/lib64");
+        push_s(args, "/lib64");
+    }
+
+    if Path::new("/etc/ld.so.cache").exists() {
+        push_s(args, "--ro-bind");
+        push_s(args, "/etc/ld.so.cache");
+        push_s(args, "/etc/ld.so.cache");
+    }
+
+    push_s(args, "--dir");
+    push_s(args, "/tmp");
+    push_s(args, "--dir");
+    push_s(args, "/dev");
+    push_s(args, "--dev-bind");
+    push_s(args, "/dev/null");
+    push_s(args, "/dev/null");
+}
+
 impl BwrapSpec {
     /// Build the exact `bwrap` argument list (excluding argv[0] = `bwrap_path`).
     pub fn build_args(&self) -> io::Result<Vec<OsString>> {
@@ -292,51 +351,11 @@ impl BwrapSpec {
         let push_p = |v: &mut Vec<OsString>, p: &Path| v.push(p.as_os_str().to_os_string());
 
         // Namespace, capability, lifetime, environment, and session isolation.
-        for flag in [
-            "--unshare-all",
-            "--unshare-user",
-            "--disable-userns",
-            "--cap-drop",
-            "ALL",
-            "--die-with-parent",
-            "--clearenv",
-            "--new-session",
-        ] {
-            push_s(&mut args, flag);
-        }
+        append_namespace_args(&mut args);
 
         // Fresh empty root with minimal shared libraries only — never `/usr/bin`, `/proc`,
         // `/home`, or full `/dev`.
-        push_s(&mut args, "--ro-bind");
-        push_s(&mut args, "/usr/lib");
-        push_s(&mut args, "/usr/lib");
-        push_s(&mut args, "--symlink");
-        push_s(&mut args, "usr/lib");
-        push_s(&mut args, "/lib");
-
-        if Path::new("/usr/lib64").exists() {
-            push_s(&mut args, "--ro-bind");
-            push_s(&mut args, "/usr/lib64");
-            push_s(&mut args, "/usr/lib64");
-            push_s(&mut args, "--symlink");
-            push_s(&mut args, "usr/lib64");
-            push_s(&mut args, "/lib64");
-        }
-
-        if Path::new("/etc/ld.so.cache").exists() {
-            push_s(&mut args, "--ro-bind");
-            push_s(&mut args, "/etc/ld.so.cache");
-            push_s(&mut args, "/etc/ld.so.cache");
-        }
-
-        // Empty `/tmp` (made read-only by `--remount-ro /` below) and minimal `/dev/null` only.
-        push_s(&mut args, "--dir");
-        push_s(&mut args, "/tmp");
-        push_s(&mut args, "--dir");
-        push_s(&mut args, "/dev");
-        push_s(&mut args, "--dev-bind");
-        push_s(&mut args, "/dev/null");
-        push_s(&mut args, "/dev/null");
+        append_minimal_base_mounts(&mut args);
 
         // Launcher binary mounted read-only at `/frt-launch` (never granted execute in Landlock so
         // the target binary cannot re-exec it).

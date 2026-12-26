@@ -8,6 +8,7 @@ members = [
     "crates/frt-ipc-gen",
     "crates/frt-sandbox",
     "crates/frt-launch",
+    "crates/frt-escape",
 ]
 
 [workspace.package]

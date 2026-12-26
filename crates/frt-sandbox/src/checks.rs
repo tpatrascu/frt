@@ -367,7 +367,7 @@ fn run_quick_escape(
                         "frt-escape --quick timed out".to_owned(),
                     ));
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
             Err(e) => {
                 let _ = proc.scoped.stop();
@@ -387,11 +387,10 @@ fn run_quick_escape(
     if let Some(mut err) = proc.scoped.child_mut().stderr.take() {
         let _ = io::Read::read_to_string(&mut err, &mut stderr_str);
     }
-    let _ = proc.scoped.stop();
     drop(parent_ch);
     let _ = listener_handle.join();
 
-    if !status.success() {
+    if !status.success() || !stdout_str.contains("0 breakouts") {
         return Err(StartupCheckError::QuickEscapeFailed(format!(
             "exited with {status}; stdout={stdout_str:?}; stderr={stderr_str:?}"
         )));

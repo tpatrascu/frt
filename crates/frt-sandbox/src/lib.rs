@@ -100,6 +100,17 @@ pub fn enable_mdwe() -> io::Result<()> {
     }
 }
 
+/// Apply `PR_SET_MDWE` when required by `profile` (`App` and `Store`, skipped for `AppJit`).
+///
+/// Called by both `frt-launch` and single-layer MDWE tests so any regression disabling MDWE for
+/// `Profile::App` is caught independently of seccomp.
+pub fn apply_mdwe_for_profile(profile: Profile) -> io::Result<()> {
+    if profile.mdwe() {
+        enable_mdwe()?;
+    }
+    Ok(())
+}
+
 /// Close every file descriptor in the inclusive range `[first, last]` using Linux `close_range(2)`.
 pub fn close_fd_range(first: u32, last: u32) -> io::Result<()> {
     if first > last {

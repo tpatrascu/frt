@@ -780,6 +780,8 @@ pub fn syscall_name(nr: u32) -> &'static str {
         libc::SYS_fchown => "fchown",
         libc::SYS_fallocate => "fallocate",
         libc::SYS_memfd_secret => "memfd_secret",
+        335 => "uretprobe",
+        336 => "uprobe",
         _ => "unknown",
     }
 }
