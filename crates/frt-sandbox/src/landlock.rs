@@ -280,10 +280,18 @@ pub fn apply(cfg: &LandlockConfig) -> io::Result<u32> {
             add_path_rule(rfd, Path::new("/usr/lib64"), LIB_DIR_RIGHTS & handled_fs)?;
         }
         if Path::new("/etc/ld.so.cache").exists() {
-            add_path_rule(rfd, Path::new("/etc/ld.so.cache"), FS_READ_FILE)?;
+            add_path_rule(
+                rfd,
+                Path::new("/etc/ld.so.cache"),
+                FS_READ_FILE & handled_fs,
+            )?;
         }
         if Path::new("/dev/null").exists() {
-            add_path_rule(rfd, Path::new("/dev/null"), FS_READ_FILE | FS_WRITE_FILE)?;
+            add_path_rule(
+                rfd,
+                Path::new("/dev/null"),
+                (FS_READ_FILE | FS_WRITE_FILE) & handled_fs,
+            )?;
         }
     }
 

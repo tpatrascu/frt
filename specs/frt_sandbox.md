@@ -1,8 +1,8 @@
 # FRT: sandbox, V1
 
-**Status:** draft for discussion, 2026-12-23. A test version of the app sandbox works. Nothing else is implemented.
+**Status:** App, App+JIT, and Store profiles, `frt-launch`, and `frt-escape` implemented and verified in step B1 ([results](../plans/sandbox_broker_b1_results.md)), 2026-12-26. GPU, sync service, UI service, and connector profiles follow with those services.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 3.3 to 3.5.
-**Based on:** tests on this machine ([appendix A](#appendix-a-tests)).
+**Based on:** B1 implementation and measurements on this machine ([appendix A](#appendix-a-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
@@ -32,7 +32,7 @@ Every process of the runtime is locked in, each with its own profile. An app get
 | Layer | Rule for apps | If it had a hole |
 | --- | --- | --- |
 | **Namespaces** | Own user, process, mount, network, IPC and host name. No further user namespaces inside | Landlock and the filter still apply |
-| **Files** | Only the own package and the system libraries, read-only. `/tmp` exists but is not writable. No `/proc`, no `/home`, almost empty `/dev` | Landlock allows reading only these folders |
+| **Files** | Only the own package and the system libraries, read-only. `/tmp` exists but is not writable (`--remount-ro /`). No `/usr/bin`, no `/proc`, no `/home`, only `/dev/null` in `/dev` | Landlock allows reading only these folders |
 | **Landlock** | Reading the package and libraries, executing the program and the loader. No TCP, no abstract Unix sockets, no signals to the outside | Namespaces and the filter still apply |
 | **System-call filter** | Allowlist ([section 5](#5-system-calls-for-apps)). Everything else returns an error | Namespaces and Landlock still apply |
 | **Privileges** | No capabilities, `no_new_privs`, no writable and executable memory | |
@@ -41,7 +41,8 @@ Every process of the runtime is locked in, each with its own profile. An app get
 Two consequences for developers:
 
 - **No JIT compilers** inside an app by default, so no fast JavaScript engine. WebAssembly has to be compiled when the package is built.
-- **An app that needs one** lists the right `jit` in its manifest. The installation page says: "This app may create program code while it runs. If it has a bug, it is easier to take over." For this app, the launcher leaves out `PR_SET_MDWE` and the check for executable memory. Everything else stays: no files, no network, no other programs, the same list of system calls. `frt-escape` runs in this profile too. Not tested yet.
+- **An app that needs one** lists the right `jit` in its manifest. The installation page says: "This app may create program code while it runs. If it has a bug, it is easier to take over." For this app, the launcher leaves out `PR_SET_MDWE` and the check for executable memory. Everything else stays: no files, no network, no other programs, the same list of system calls. Verified with `frt-escape --jit` (runtime code creation succeeds; all 467 other breakout attempts fail).
+- **Dynamic linking caveat (B1):** dynamically linked binaries need `mmap(PROT_READ | PROT_EXEC, MAP_PRIVATE, fd)` in `ld.so`, so neither `PR_SET_MDWE` nor Landlock stops an app from executing code written into a writable `memfd` received from a service (verified in `frt-escape`). Static linking closes this path and removes `/usr/lib`, and remains a clean follow-up option.
 - **No child processes.** Threads are allowed.
 
 ## 4. Profiles
@@ -83,9 +84,13 @@ Details that are easy to get wrong:
 - **Calls for another processor mode** (32 bit) end the process. Otherwise they would bypass the numbers in the filter.
 - **`ioctl` is not in the list.** It is the entrance to device drivers.
 
-**Refused calls return an error** instead of ending the app, because many libraries try something and then use another way. The broker counts them. An app that tries many different refused calls is reported to the user.
+**Refused calls return an error** instead of ending the app, because many libraries try something and then use another way (for example, Rust's `std::fs::read_to_string` probes `statx` and falls back cleanly to `fstat`). The broker counts them via `SECCOMP_RET_USER_NOTIF` using two stacked seccomp filters (Filter 1 passes the listener FD to the broker; Filter 2 then blocks `sendmsg` and `seccomp` in kernel with `EPERM`, and blocks `seccomp` for stores). An app that tries many different refused calls (> 8 distinct) triggers a warning, and a flooder (> 1,000/s) is stopped promptly.
 
-A new call gets into this list only with a reason and a test. The list is one file, from which filter, documentation and the [test program](#7-the-program-that-tries-to-break-out) are generated.
+**Store profile delta (verified empirically under `strace` with real `frt-store` + `fdb`):** adds `sendmsg`, `memfd_create`, `ftruncate`, `pwrite64`, `fsync`, `fdatasync`, `rename`, `mkdir`, `unlink`, `getdents64`, `flock`, `statx`, `readlink`, and `prctl(PR_SET_NAME)` only (all other `prctl` operations rejected). No network, socket, `ioctl`, `io_uring`, or `ptrace` calls are allowed, and Landlock restricts writes strictly to `/db`.
+
+**Linux 6.15+/7.0 note:** the kernel exempts `uretprobe` (335) and `uprobe` (336) from seccomp so host uprobes still work; direct user calls outside the kernel's uprobe trampoline are terminated with `SIGILL` (`uretprobe`) or rejected with `EPROTO` (`uprobe`), verified by `frt-escape`.
+
+A new call gets into this list only with a reason and a test. The list is one file (`crates/frt-sandbox/src/profiles.rs`), from which filter, documentation and the [test program](#7-the-program-that-tries-to-break-out) are generated.
 
 ## 6. How it is built
 
@@ -150,27 +155,18 @@ The next stage would be a **small virtual machine per app**. It protects against
 
 ## Appendix A: tests
 
-Made on 2026-12-23 as a normal user on Ubuntu 26.04, kernel 7.0.0-48, Landlock ABI 8, bubblewrap 0.11.1-1ubuntu0.3. The setting `kernel.apparmor_restrict_unprivileged_userns` is `1`.
+Initial probe made on 2026-12-23; full B1 implementation and verification completed on 2026-12-26 ([full results](../plans/sandbox_broker_b1_results.md)) as a normal user on Ubuntu 26.04, kernel `7.0.0-56-generic`, Landlock ABI 8, systemd `259.9`, bubblewrap `0.11.1-1ubuntu0.3` (`kernel.apparmor_restrict_unprivileged_userns = 1`).
 
-**Setup:** `bwrap --unshare-all --disable-userns --cap-drop ALL`, a new root with the system libraries and the test folder, read-only. Then a launcher in C with Landlock, `PR_SET_MDWE` and an allowlist of 54 calls plus `clone` for threads, then the program.
+**Setup:** `bwrap --unshare-all --unshare-user --disable-userns --cap-drop ALL --die-with-parent --clearenv --new-session` (`bwrap 0.11.1` requires explicit `--unshare-user` alongside `--disable-userns`), a fresh empty root with `/usr/lib` (`/usr/lib64`), `/etc/ld.so.cache`, `/dev/null`, `/app` read-only, and `--remount-ro /`. Then `frt-launch` (Rust, `libc` + `frt-sandbox` only) with `close_range`, Landlock ABI 8 (`FS` + `NET` + `SCOPE`), `PR_SET_MDWE` (omitted for `app-jit`), stacked seccomp filters (54 calls + thread-only `clone` + `clone3 -> ENOSYS`), and `execve` with an empty environment.
 
-| Attempt | Result |
-| --- | --- |
-| Start a thread, read the own package | Allowed |
-| List `/`, write to `/tmp`, read `/dev/urandom` | Refused by Landlock |
-| `fork`, `clone` for a process, new namespace | Refused |
-| Sockets for IPv4 and Unix, `socketpair`, `sendmsg`, `connect`, `io_uring` | Refused |
-| `ptrace`, `process_vm_readv`, `pidfd_getfd`, `kill` | Refused |
-| `bpf`, `perf_event_open`, `keyctl`, `userfaultfd`, `mount`, `ioctl`, `memfd_create` | Refused |
-| Memory that is writable and executable, or becomes executable | Refused |
-| Execute `/usr/bin/true` | Refused |
-| Execute itself again | Allowed, as intended |
-
-An ordinary Rust program, the benchmark of the [app library](frt_app.md#appendix-a-measurements), ran unchanged in this sandbox.
+- `frt-escape --full` (`App`): 470 attempts blocked, 0 breakouts; `--x32` and `--int80` die with `SIGSYS`; `--uretprobe` dies with `SIGILL`.
+- `frt-escape --jit` (`AppJit`): `mmap(RWX)` and `mprotect(RW -> RX)` succeed; 467 other attempts blocked, 0 breakouts.
+- `frt-escape --store` (`Store`): 447 attempts blocked, 0 breakouts; real `frt-store` + `fdb` (`sync_on_commit = true`, batches, SQL, index build, `VACUUM`, checkpoint, reopen) succeeded with **0 refused syscalls**.
+- All 6 layers (namespaces, mounts, Landlock, `PR_SET_MDWE`, seccomp, cgroups) verified individually in `tests/layers.rs`, and all 16 planted-mistake checks (18 mutations) caught with 0 findings in the control copy.
 
 `bubblewrap` leaves a loopback interface in the new network namespace. It leads nowhere, since no other process is in this namespace, and an app cannot create a socket for it.
 
-**Not tested:** the profiles of the services, whether the UI toolkit and `wgpu` manage with these calls, other distributions, and attacks on the kernel.
+**Not tested yet:** GPU, sync service, UI service and connector profiles, and Fedora/Debian/Arch distributions.
 
 ## Appendix B: sources
 

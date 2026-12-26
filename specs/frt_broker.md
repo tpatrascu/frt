@@ -1,8 +1,8 @@
 # FRT: broker, V1
 
-**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Status:** step B1 implemented and verified ([results](../plans/sandbox_broker_b1_results.md)), 2026-12-26. Steps B2 to B6 (packages, grants file, freezing, prompts, app-to-app, connectors) are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 2, 3 and 5.4.
-**Based on:** tests on this machine ([appendix A](#appendix-a-tests)).
+**Based on:** B1 implementation and measurements on this machine ([appendix A](#appendix-a-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
@@ -249,10 +249,12 @@ stateDiagram-v2
 
 ### 6.1 Starting
 
-| Step | Time here |
+| Step | Time here (release, 40 runs) |
 | --- | --- |
-| Build the sandbox (namespaces, mounts, Landlock, filter) | 5 ms |
-| Store: start, open and query a small database | 27 ms |
+| Build the sandbox (`bwrap` + `frt-launch`, no scope) | 8.4 ms median (24.7 ms max) |
+| Full app launch (`systemd-run --user --scope` + `bwrap` + `frt-launch` + listener handoff) | 48.8 ms median (74.7 ms max) |
+| `frt-escape --quick` startup self-check | 49.3 ms median (70.9 ms max) |
+| Sandboxed store + app start, open `/db`, direct channel grant, and first query | 72.0 ms median (96.0 ms max) |
 | App: load, first live queries, first picture | Not measured |
 
 This is fast enough to start stores and apps on demand. Prepared processes in reserve are worth it only for the [GPU process](frt_ui.md#64-one-gpu-process-for-all-apps).
@@ -320,15 +322,13 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 
 ## Appendix A: tests
 
-Made on 2026-12-23 as a normal user, kernel 7.0, systemd 259, bubblewrap 0.11.1.
+Initial probe made on 2026-12-23; step B1 implemented and measured on 2026-12-26 ([full results](../plans/sandbox_broker_b1_results.md)) as a normal user on kernel `7.0.0-56-generic`, systemd `259.9`, bubblewrap `0.11.1`.
 
-- **Everything together:** a systemd user unit with limits, in it `bubblewrap`, the launcher with Landlock and filter, and the test program. All 26 attempts to break out failed there too ([sandbox](frt_sandbox.md#appendix-a-tests)).
-- **Start** of `bubblewrap`, the launcher and a small program, without the unit: median 5.0 ms, at most 8.1 ms, 40 runs.
-- **Limits** through `systemd-run --user`: a program in the sandbox with an endless loop and a quota of 50% used 500 ms per second. A program that wanted 200 MiB with a limit of 64 MiB was ended.
-- **Freezing** by writing to `cgroup.freeze` of the unit, 20 times: frozen after 0.21 ms (median) and 27 ms (longest), no processor time while frozen, running again after 0.12 ms and 3.9 ms. Stopping the unit ended all processes in it.
-- **Available to a normal user** are the controllers `cpu`, `memory` and `pids`. `io` is missing.
-- Start of a store: from the [runtime design](frt_design_v1.md#appendix-a-measurements-and-tests).
-
+- **B1 end-to-end:** `frt-broker` runs `StartupChecks` (including `frt-escape --quick`), launches a sandboxed `frt-store` and sandboxed apps inside `frt.slice` scopes, serves `Broker::RequestDatabase` over `frt-ipc` in one `epoll` thread alongside all `SECCOMP_RET_USER_NOTIF` listener FDs, and cleans up every scope on drop (0 leftover scopes).
+- **Startup (release, 40 runs):** `bwrap` + `frt-launch` (no scope) median 8.36 ms; full `systemd-run --user --scope` + `bwrap` + `frt-launch` + listener handoff median 48.84 ms (max 74.74 ms); `frt-escape --quick` median 49.29 ms (max 70.91 ms); sandboxed `frt-store` + app start, open, direct grant, and first query median 72.04 ms (max 96.04 ms).
+- **Idle wakeups (60 s):** broker + 1 idle app + 1 idle store (15 total threads) recorded **0 wakeups and 0 ns CPU**.
+- **Refused-syscall flooder:** flooder stopped automatically at 1,001 refused calls while honest app kept 34 µs median / 58 µs p95 / 3.75 ms max broker reply latency.
+- **Limits & freezing:** `MemoryMax`, `TasksMax`, `CPUWeight`, and writable `cgroup.freeze` verified without root; `io` controller is unavailable to normal users.
 - **Limiting addresses:** `IPAddressDeny=any` on a user unit had no effect. A request to a server on the same computer still succeeded.
 
-**Not tested:** everything about packages, grants and prompts, and the file descriptor store.
+**Not tested yet:** packages, signatures, persistent grants, revoking, crash-loop restarts, prompts, data-flow graph, app-to-app channels, connectors, and the systemd file descriptor store.

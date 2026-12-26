@@ -452,12 +452,18 @@ impl ServiceHandler for StoreService {
 pub fn run_serve(db_dir: &Path, seed_demo: bool) -> Result<(), String> {
     let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, serve_settings())
         .map_err(|e| format!("Store::open failed: {e}"))?;
-    store
-        .create_space(SPACE_ID, HOST_IDENTITY.device)
-        .map_err(|e| format!("create_space failed: {e}"))?;
-    store
-        .set_role(SPACE_ID, HOST_IDENTITY.person, Some(Role::Owner))
-        .map_err(|e| format!("set_role failed: {e}"))?;
+    let role_exists = store
+        .role(SPACE_ID, HOST_IDENTITY.person)
+        .map_err(|e| format!("role check failed: {e}"))?
+        .is_some();
+    if !role_exists {
+        store
+            .create_space(SPACE_ID, HOST_IDENTITY.device)
+            .map_err(|e| format!("create_space failed: {e}"))?;
+        store
+            .set_role(SPACE_ID, HOST_IDENTITY.person, Some(Role::Owner))
+            .map_err(|e| format!("set_role failed: {e}"))?;
+    }
 
     if seed_demo {
         seed_demo_rows(&store)?;
@@ -482,13 +488,6 @@ pub fn run_serve(db_dir: &Path, seed_demo: bool) -> Result<(), String> {
             .map_err(|e| format!("install failed: {e}"))?,
         Err(e) => return Err(format!("grant_of failed: {e}")),
     };
-
-    // Wait briefly for initial housekeeping (index build from install) to finish before entering
-    // quiet idle state so idle wakeup tests measure pure quiescent behavior.
-    let settle_deadline = Instant::now() + Duration::from_secs(5);
-    while !store.is_quiet() && Instant::now() < settle_deadline {
-        thread::sleep(Duration::from_millis(5));
-    }
 
     let mut installed_apps = HashMap::new();
     installed_apps.insert(DEMO_APP_ID.0, Arc::new(app));
