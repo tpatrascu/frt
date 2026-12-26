@@ -481,7 +481,7 @@ pub fn purge_removed_space(store: &FdbStore, space: u64) -> Result<u64> {
 pub fn cleanup_partial_join(store: &FdbStore, space: u64) -> Result<u64> {
     let sub_name = join_subscription_name(space);
     if store.db().subscription(&sub_name).is_some() {
-        let _ = store.db().drop_subscription(&sub_name, OnDrop::Drop)?;
+        let _ = drop_subscription_with_retry(store.db(), &sub_name)?;
     }
     // Only delete shared rows if the space has NOT finished installing `frt_space`.
     if store.space(space).meta()?.is_some() {
@@ -600,11 +600,10 @@ pub fn join_from_donor(
 
     match import_result {
         Ok((rows_imported, portions_committed)) => {
-            if let Some(abandoned) = joiner_store
-                .db()
-                .drop_subscription(&sub_name, OnDrop::Drop)?
+            if let Some((slot_name, generation)) =
+                drop_subscription_with_retry(joiner_store.db(), &sub_name)?
             {
-                drop_slot_if_present(donor_store.db(), &abandoned.slot_name, abandoned.generation);
+                drop_slot_if_present(donor_store.db(), &slot_name, generation);
             }
             Ok(JoinStats {
                 frames_sent,
@@ -620,6 +619,24 @@ pub fn join_from_donor(
             Err(err)
         }
     }
+}
+
+/// Drop a temporary join subscription, retrying briefly if another space on the same database has
+/// an active transaction (`fdb` refuses `DROP TABLE` while any transaction is open).
+fn drop_subscription_with_retry(db: &Database, sub_name: &str) -> Result<Option<(String, u64)>> {
+    for attempt in 0..500 {
+        match db.drop_subscription(sub_name, OnDrop::Drop) {
+            Ok(abandoned) => return Ok(abandoned.map(|a| (a.slot_name, a.generation))),
+            Err(err)
+                if attempt + 1 < 500
+                    && err.to_string().contains("while transactions are active") =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => return Err(Error::from(err)),
+        }
+    }
+    unreachable!()
 }
 
 /// Complete an in-memory join (for `frt-sim` in-memory runs) using the exact same authorization,
@@ -2401,5 +2418,133 @@ mod tests {
         );
         assert!(!home_tx.devices().unwrap()[&ana_d1.public()].active);
         assert!(home_tx.devices().unwrap()[&ana_d2.public()].active);
+    }
+
+    #[test]
+    fn join_succeeds_under_concurrent_writes_on_another_space() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let schema = schema();
+        let owner_p = PersonSecret::from_seed([21; 32]);
+        let joiner_p = PersonSecret::from_seed([22; 32]);
+        let donor_d = DeviceSecret::from_seed([31; 32]);
+        let joiner_d = DeviceSecret::from_seed([32; 32]);
+
+        let d_donor = TempDir::new();
+        let d_joiner = TempDir::new();
+        let donor_store = open(&d_donor);
+        let joiner_store = open(&d_joiner);
+
+        let donor_m = Member {
+            schema: &schema,
+            space: 7,
+            device: donor_d.public(),
+        };
+        donor_m
+            .create_with_roster(
+                &mut donor_store.space(7),
+                donor_d.public(),
+                BTreeMap::from([(owner_p.public(), Role::Owner)]),
+                vec![DeviceRecord::from_cert(DeviceCert::for_device(
+                    &owner_p, &donor_d,
+                ))],
+                EpochKey::from_bytes([0x61; 32]),
+            )
+            .unwrap();
+        let mut donor_sess = Session::new(donor_m, donor_d.clone());
+        let steps: Vec<_> = (1..=200).map(|id| insert(id, &format!("t{id}"))).collect();
+        donor_sess
+            .local(&mut donor_store.space(7), &make_change(steps))
+            .unwrap();
+
+        let inv = create_invitation(
+            &mut donor_store.space(7),
+            7,
+            "Concurrent".into(),
+            owner_p.public(),
+            donor_d.public(),
+            Role::Writer,
+        )
+        .unwrap();
+        let req = JoinRequest::create(
+            &inv,
+            &joiner_d,
+            DeviceCert::for_device(&joiner_p, &joiner_d),
+        )
+        .unwrap();
+        let admission =
+            redeem_invitation(&mut donor_sess, &mut donor_store.space(7), &owner_p, &req).unwrap();
+        assert!(admission.response.accepted);
+
+        // Create space 99 on joiner and hammer it with concurrent writes while space 7 joins.
+        let other_m = Member {
+            schema: &schema,
+            space: 99,
+            device: joiner_d.public(),
+        };
+        other_m
+            .create_with_roster(
+                &mut joiner_store.space(99),
+                joiner_d.public(),
+                BTreeMap::from([(joiner_p.public(), Role::Owner)]),
+                vec![DeviceRecord::from_cert(DeviceCert::for_device(
+                    &joiner_p, &joiner_d,
+                ))],
+                EpochKey::from_bytes([0x62; 32]),
+            )
+            .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let writer_db = Arc::clone(joiner_store.db());
+        let writer_dev = joiner_d.public();
+        let writer = std::thread::spawn(move || -> u64 {
+            let s = crate::test_tables::schema();
+            let store = FdbStore::open_unsynced(writer_db, s.clone()).unwrap();
+            let m = Member {
+                schema: &s,
+                space: 99,
+                device: writer_dev,
+            };
+            let mut n = 0u64;
+            while !stop_flag.load(Ordering::Relaxed) {
+                n += 1;
+                let step = crate::change::Step {
+                    table: TASKS,
+                    key: crate::value::Key(vec![
+                        crate::value::Value::UInt64(99),
+                        crate::value::Value::UInt64(n),
+                    ]),
+                    op: crate::change::Op::Insert,
+                    set: vec![(TITLE, text(&format!("other-{n}")))],
+                    add: vec![],
+                    expect: vec![],
+                };
+                let ch = Change::new(&s, vec![step]).unwrap();
+                let _ = m.local(&mut store.space(99), &ch);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            n
+        });
+
+        let stats = join_from_donor(
+            &donor_store,
+            &joiner_store,
+            &joiner_d,
+            &admission.response,
+            JoinHooks::default(),
+        )
+        .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let other_writes = writer.join().unwrap();
+
+        assert!(other_writes > 0);
+        assert_eq!(stats.rows_imported, 200);
+        assert!(donor_store.db().list_cdc_slots().is_empty());
+        assert!(joiner_store.db().subscription("frt_join_7").is_none());
+        assert_eq!(
+            joiner_store.space(7).meta().unwrap().unwrap().row_lthash,
+            donor_store.space(7).meta().unwrap().unwrap().row_lthash
+        );
     }
 }

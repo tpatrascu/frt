@@ -1,8 +1,8 @@
 # FRT: synchronization, V1
 
-**Status:** draft for discussion, 2026-12-23. The central algorithm was tested against fdb. Nothing else is implemented.
+**Status:** draft for discussion, 2026-12-23. Steps Y1 and Y2 are built and verified; network transport (Y3) and later steps are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), section 11.
-**Based on:** measurements with fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)). The facts that ordered changes rely on were checked again at `7017bb2` ([plan](../plans/sync_two_stores_plan.md#2-what-was-checked-beforehand)). Step Y1 is built and measured with fdb `8366dba` ([results](../plans/sync_two_stores_results.md)).
+**Based on:** measurements with fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)). The facts that ordered changes rely on were checked again at `7017bb2` ([plan](../plans/sync_two_stores_plan.md#2-what-was-checked-beforehand)). Step Y1 is built and measured with fdb `8366dba` ([results](../plans/sync_two_stores_results.md)). Step Y2 is built and measured with fdb `c29dba3b` and verified at `40fd52cf` ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)).
 **Waiting on you:** nothing. Your decisions are in [section 14](#14-decided).
 
 ## 1. Summary
@@ -52,9 +52,9 @@ Envelope {
 }
 ```
 
-- **One signature covers a whole envelope,** which can contain many changes. Checking a signature took 0.25 ms here, so signing each change would slow down catching up.
+- **One signature covers a whole envelope,** which can contain up to 500 changes. With pure-Rust `ed25519-dalek` strict verification (`verify_strict`), checking a signature takes 0.081 ms (and signing 0.055 ms); batching 500 changes per envelope still doubles 10,000-entry catch-up speed (6,373 vs 3,119 entries/s) and halves wire bytes compared to 1 change per envelope ([Y2 results](../plans/sync_y2_results.md#3-catch-up-after-10000-entries-batched-500envelope-vs-unbatched-1envelope)).
 - **The number counts per device and space.** Otherwise Bob could not tell a lost message from one for a space that he does not know.
-- **The hidden name** changes with the epoch. Servers cannot connect it with a project name.
+- **The hidden name** (`space_tag = BLAKE3_derive("frt v1 space tag", epoch_key || space)`) changes with the epoch. Servers cannot connect it with a project name.
 
 | | Shared key per epoch | Messaging Layer Security ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420.html), library OpenMLS) |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ Envelope {
 | Needs an order of changes of members | Yes, exists | Yes |
 | Complexity | Small | Considerable, with state that must not get lost |
 
-**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. It also works for hundreds of people: a new key for 1,000 devices is about 100 KB of messages in total and, at 0.03 ms per key agreement measured here, about 0.1 s of computing. **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
+**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. It also works for hundreds of people: measured in Y2, rotating an epoch key for 1,000 devices (RFC 9180 HPKE + owner Ed25519 signature per device) takes **278 ms** and **232 KB** of wire bytes in total (232 bytes per device). **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
 
 ## 5. The exchange
 
@@ -84,7 +84,7 @@ Need  { object hash, range }
 
 **Nothing is sent before it is safely on disk.** Otherwise a power failure could take back a change that others already have, and its number would be given out again.
 
-**Old copies are detected.** `hash` is a running hash: each log entry includes that of the entry before it, so two devices with the same hash have the same history. The device with the longer log compares it at the number of the other. A device also compares each of its own entries that comes back in the log with what it sent. In both cases, a difference stops the synchronization of this space with an error, and nothing is overwritten. If the home learns that somebody has more entries of its term than itself, it first fetches these before it gives out new numbers.
+**Old copies are detected — safely against hostile members.** `hash` is a running hash: each log entry includes that of the entry before it, so two devices with the same hash have the same history. Every `Have` carries the home's signed `HomeCheckpoint` for `log_number`, and `Entries` carries home-signed `OrderBatch`es. `HistoriesDiffer` and `NumberUsedTwice` trigger **only** from a valid home-signed `HomeCheckpoint` or `OrderBatch` that contradicts our own log or outbox; a hostile non-home device can never stop the space on honest devices or freeze the home with a spoofed `log_number`. When a valid home-signed proof does contradict our history, synchronization of this space stops with an error and nothing is overwritten. If the home learns from a home-verified checkpoint that somebody has more entries of its term than itself, it first fetches these before it gives out new numbers.
 
 In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
@@ -140,11 +140,15 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, epoch, key, schema_version, next_number, log_number, log_hash, row_hash)
-frt_outbox  (space, number, change, effect, state)                  -- own changes without a place in the log
-frt_log     (space, number, term, device, device_number, change, applied, hash)  -- the common order
+frt_space   (space, home, term, epoch, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
+frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
+frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
-frt_receipt (space, device, log_number, seen)                       -- what other devices have saved
+frt_members (space, person_key, role)                               -- active members & roles
+frt_devices (space, device_key, person_key, x25519_key, cert, active) -- certified devices
+frt_epochs  (space, epoch, key, space_tag)                          -- retained epoch keys (decryption of older entries)
+frt_invites (space, secret_hash, role, used)                        -- one-time invitations
+frt_receipt (space, device, log_number, seen)                       -- what other devices have saved (Y4)
 ```
 
 ### 6.2 The home
@@ -188,7 +192,7 @@ on new log entries E, in one transaction:
 | 100 | 1,000 | 90 ms | |
 | 1,000 | 1,000 | 166 ms | |
 
-These are the times of the [real code](../plans/sync_two_stores_results.md#g--measurements-and-decision), from the bytes of a message to the bytes of the answer, with a live view and with every commit safely on disk. About 1.3 ms of each transaction is that commit. An own change costs about 0.02 ms, or less with a larger cache. With ten million rows instead of 100,000, 100 own changes and one new entry take 3.3 ms, but 1,000 entries for scattered rows take 0.6 s. **All steps happen in memory, and only the difference is written.** Writing every step to fdb took about ten times as long. It also means that only our code decides whether a change applies, and never fdb. The store applies entries without the rights of any app, since these differ between devices. A disk or database that is full, or a view that makes the commit fail, is a problem of this device and is never recorded as "no longer applies". Live queries of apps cannot cause this anymore: fdb gives up a [view in memory](frt_store.md#8-limits-per-app) that fails, and the commit goes on.
+These are the Y1 times of the [real code](../plans/sync_two_stores_results.md#g--measurements-and-decision), from the bytes of a message to the bytes of the answer, with a live view and with every commit safely on disk (about 1.3 ms per commit on that NVMe). With full Y2 cryptography (`verify_strict`, XChaCha20-Poly1305, `LtHash16`, and signed `WireMessage` / `OrderBatch`), measured on real local disk with a 3.35 ms `fsync` baseline, receiving 1 entry with 100 own changes takes **8.0 ms** median (8.3 ms on 10M tasks) and 10,000-entry catch-up in 500-change envelopes runs at **6,373 entries/s** ([Y2 results](../plans/sync_y2_results.md#g--measurements-on-real-local-disk)). **All steps happen in memory, and only the difference is written.** Writing every step to fdb took about ten times as long. It also means that only our code decides whether a change applies, and never fdb. The store applies entries without the rights of any app, since these differ between devices. A disk or database that is full, or a view that makes the commit fail, is a problem of this device and is never recorded as "no longer applies". Live queries of apps cannot cause this anymore: fdb gives up a [view in memory](frt_store.md#8-limits-per-app) that fails, and the commit goes on.
 
 Three rules follow:
 
@@ -279,16 +283,17 @@ Until then, a move between spaces is done in [two steps](frt_design_v1.md#117-ag
 
 ## 9. Joining, leaving, long absence
 
-**Joining** follows the [runtime design](frt_design_v1.md#111-one-database-seen-in-parts). Measured with one index and one view, both databases in one process:
+**Joining** follows the [runtime design](frt_design_v1.md#111-one-database-seen-in-parts). Measured in Y2 over AEAD-encrypted `fdb::Frame` snapshots with 5,000-row import portions (smallest tables first), `LtHash16` verification, `sync_on_commit = true`, and continuous concurrent writes on another space of the joiner ([Y2 results](../plans/sync_y2_results.md#4-joining-via-encrypted-fdb-snapshots-5000-row-portions)):
 
-| Rows | Load the copy | Insert into the real table | Remove the temporary tables |
-| --- | --- | --- | --- |
-| 10,000 | 0.08 s | 0.12 s | 0.01 s |
-| 100,000 | 0.6 s | 1.0 s | 0.02 s |
+| Rows | Encrypted snapshot | Portioned import + `LtHash16` | Total | Concurrent writes on another space (median / longest pause) | Leftover donor CDC slots |
+| --- | --- | --- | --- | --- | --- |
+| 10,000 | 0.20 s (0.85 MB) | 0.18 s (3 portions) | 0.43 s | 5.6 ms / 35.5 ms | 0 |
+| 100,000 | 0.83 s (8.52 MB) | 1.81 s (21 portions) | 2.72 s | 6.9 ms / 54.5 ms | 0 |
+| 1,000,000 | 7.58 s (86.17 MB) | 17.81 s (201 portions) | 25.58 s | 6.8 ms / 159.9 ms | 0 |
 
-The insert is one transaction, during which other changes wait. For more than some 10,000 rows, the store inserts in portions. Small tables come first. After that, the space can be **read**, and large tables are marked as incomplete. It can be **changed** as soon as everything is there, because only then can the store apply the log. For ten million rows, I estimate about three minutes plus the transfer. The snapshot is always from one commit, so the portions fit together, and an interrupted copy continues. The slot at the source must be removed explicitly ([10](frt_store.md#10-derived-databases)).
+Importing in **5,000-row portions** (small tables first) keeps concurrent writes on other spaces responsive (~7 ms median even during a 1,000,000-row join). After small tables finish, the space can be **read**, while writing stays locked until all portions and metadata (`frt_space`, `frt_members`, `frt_devices`, `frt_epochs`, `frt_seen`) are installed. The donor verifies joiner membership before opening the CDC slot and before every frame chunk (aborting immediately and dropping the slot if removed mid-copy). An interrupted join recovers cleanly without touching other spaces, and the donor's CDC slot is always dropped immediately after the snapshot ([10](frt_store.md#10-derived-databases)).
 
-**Leaving.** An owner removes a person with a log entry. It creates a new epoch. The device of the removed person deletes the rows when it learns about it. It could refuse, so this is tidiness and not protection.
+**Leaving.** An owner removes a person or device with a signed governance log entry, rotates to a fresh epoch key (wrapped via HPKE only for remaining active devices), and emits an owner-signed `RemovedNotice`. The removed device deletes the space's rows in 5,000-row portions (leaving other spaces intact) when it learns about it. It could refuse, so local deletion is tidiness while epoch rotation and membership checks enforce protection.
 
 **In large spaces, *Received by everyone* is rarely reached,** because somebody is always on holiday. The user therefore sees "received by 312 of 340", and a command can name the people it waits for instead of everyone.
 
@@ -311,7 +316,7 @@ A row contains a hash, not the content ([store](frt_store.md#9-large-objects)). 
 
 ## 11. Do the copies agree?
 
-For each space, the store keeps the sum of the hashes of all its rows and updates it with each change. `Have` contains this sum for a certain log number. If two devices have the same number and different sums, something is wrong: a bug, a damaged disk or a manipulated device.
+For each space, the store keeps a homomorphic multiset hash (`LtHash16`: 1,024 x `u16` lanes = 2 KiB state, expanded per row with BLAKE3 XOF, summarized into a 32-byte digest) of all confirmed rows and updates it incrementally with each change (2.35 µs per row; 23.5 ms for 10,000 inserts). Unlike plain XOR, `LtHash16` resists linearization and Wagner-style subset collisions. `Have` contains this 32-byte digest for a certain log number. If the authenticated home presents the same verified `HomeCheckpoint` and a different digest, something is wrong: a bug or a damaged disk.
 
 The user then sees "Your copy of Project X differs from Bob's". Two devices find the rows in question by comparing sums of ever smaller ranges of keys. The copy can then be loaded again.
 
@@ -338,7 +343,7 @@ Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of
 | Step | Content | Done when |
 | --- | --- | --- |
 | **Y1**, done ([plan](../plans/sync_two_stores_plan.md), [results](../plans/sync_two_stores_results.md)) | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
-| **Y2** | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test |
+| **Y2**, done ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)) | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test (10/10 pass), 10,000 `fdb` + 200,000 memory Y2 runs pass, 16/16 planted mistakes caught |
 | **Y3** | Sync service with iroh: local network, known addresses | Two laptops synchronize without any other computer. A recording of the network shows no connection to a third party |
 | **Y4** | Receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
 | **Y5** | Merging, algorithms in an app, large objects | Counters, sets, fields and the order of lists are equal after every order of messages |
