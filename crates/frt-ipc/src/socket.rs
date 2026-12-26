@@ -330,11 +330,17 @@ impl Socket {
         }
 
         let total = HEADER_LEN + payload.len();
-        let mut packet = [0u8; MAX_MESSAGE_BYTES];
-        packet[..HEADER_LEN].copy_from_slice(&header_bytes);
-        packet[HEADER_LEN..total].copy_from_slice(payload);
-
-        self.send_raw(&packet[..total], handles)
+        if total <= 1024 {
+            let mut packet = [0u8; 1024];
+            packet[..HEADER_LEN].copy_from_slice(&header_bytes);
+            packet[HEADER_LEN..total].copy_from_slice(payload);
+            self.send_raw(&packet[..total], handles)
+        } else {
+            let mut packet = Vec::with_capacity(total);
+            packet.extend_from_slice(&header_bytes);
+            packet.extend_from_slice(payload);
+            self.send_raw(&packet, handles)
+        }
     }
 
     /// Send a pre-encoded packet (`header + payload`) with optional `SCM_RIGHTS` handles.

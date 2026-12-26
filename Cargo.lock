@@ -310,11 +310,14 @@ dependencies = [
 name = "frt-sim"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "fdb",
  "frt-ipc",
  "frt-ipc-gen",
  "frt-store",
  "frt-sync",
+ "libc",
 ]
 
 [[package]]

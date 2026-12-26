@@ -7,9 +7,14 @@ publish.workspace = true
 
 [dependencies]
 fdb.workspace = true
-frt-ipc.workspace = true
+frt-ipc = { workspace = true, features = ["arrow"] }
 frt-store.workspace = true
 frt-sync.workspace = true
+
+[dev-dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+libc = "0.2"
 
 [build-dependencies]
 frt-ipc-gen.workspace = true

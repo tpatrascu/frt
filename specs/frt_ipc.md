@@ -1,6 +1,6 @@
 # FRT: IPC and shared memory, V1
 
-**Status:** draft for discussion, 2026-12-23. Nothing is implemented.
+**Status:** implemented and verified, 2026-12-26 (crates `frt-ipc` and `frt-ipc-gen`; measurements and test results in [ipc_results.md](../plans/ipc_results.md)).
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 5 and 6.
 **Based on:** tests on this machine ([appendix A](#appendix-a-measurements-and-tests)).
 **Waiting on you:** nothing. Your decision is in [section 10](#10-decided).
@@ -22,17 +22,19 @@ A channel is a pair of connected sockets of the type `SOCK_SEQPACKET`. It keeps 
 
 - **One channel is one object with one interface.** Holding the endpoint is the permission. There are no object numbers inside a channel that an app could guess.
 - **The broker creates all channels** and gives each side its end. Services can create further ones for their apps.
-- **Services can send handles, apps cannot.** The [sandbox](frt_sandbox.md#5-system-calls-for-apps) refuses the call that would do it.
+- **Services can send handles, apps cannot.** The [sandbox](frt_sandbox.md#5-system-calls-for-apps) refuses the call that would do it, and the kernel enforces it independently via `SO_PASSRIGHTS = 0` on the service end of `service_to_app` channels and both ends of `app_to_app` channels.
 
 ```text
 Header (16 bytes)
-  version  u8        kind    u8     Call | Reply | Event | Cancel | Credit
+  version  u8        kind    u8     Hello | Call | Reply | Event | Cancel | Credit
   method   u16       call    u32    connects a reply with its call
-  handles  u8        flags   u8     reserved u16
+  handles  u8        flags   u8     END (0x01) | ERROR (0x02) | CANCELLED (0x04)   reserved u16
   credit   u32                      see section 5
 ```
 
-A message has at most **64 KiB**. Larger contents belong in shared memory.
+`version` is the fixed wire-format version (`1`). Both sides open every channel by sending `Hello` (kind `0`) carrying their highest supported `interface_version: u16` before any other frame; `interface_version == 0`, any non-`Hello` before the peer's `Hello`, any second `Hello`, non-zero `reserved` bits, or unknown `flags` bits close the channel immediately.
+
+A message has at most **64 KiB** (65,536 bytes inclusive of the 16-byte header, i.e. 65,520 payload bytes) and at most **16 OS handles**. Larger contents belong in shared memory.
 
 **Errors** are a fixed list: `Denied`, `NotFound`, `Invalid`, `Busy`, `Conflict`, `TooLarge`, `Timeout`, `Revoked`, `Closed`, `Internal`. They contain no free text about other apps or hidden data. A detailed reason goes to the log of the service.
 
@@ -53,13 +55,13 @@ interface Database @3 {                              // 3 = newest version
 
 | Type | On the wire |
 | --- | --- |
-| `bool`, `u8` to `u64`, `i32`, `i64`, `f32`, `f64` | Fixed size, little-endian |
+| `bool`, `u8` to `u64`, `i32`, `i64`, `f32`, `f64`, `bytes32` | Fixed size, little-endian |
 | `text`, `bytes` | Length as `u32`, then content. Text is checked for UTF-8 |
 | `[T]` | Number as `u32`, then the elements |
 | `T?` | One byte, then the value |
 | Record | Length as `u32`, then the fields in order |
 | `A \| B` | Number of the case as `u16`, then a record |
-| `handle<kind>` | Position in the list of handles that came with the message |
+| `handle<kind>` | `u8` position (`0..k-1`, strictly ascending and single-use) in the list of handles that came with the message; `kind` is `region`, `buffer`, `staging`, `channel`, or `file` |
 
 A generator writes the Rust code for both sides. The broker compares interfaces between two apps by the hash of their definition.
 
@@ -71,7 +73,7 @@ A generator writes the Rust code for both sides. The broker compares interfaces 
 | FlatBuffers, Cap'n Proto | Their advantage, reading without copying, does not apply to messages we copy on purpose. Cap'n Proto's references to objects would be a second permission system |
 | Rust types with `serde` and `postcard` | Little work. But the format gives no rules for old and new versions together, and other languages could not follow |
 | Mojo | Only inside Chromium ([5.3](frt_design_v1.md#53-the-transport)) |
-| **Own format** | **Decided.** One set of rules for contents, handles and streams. Decoder and generator are small, perhaps 1,500 lines, and can be tested completely |
+| **Own format** | **Decided.** One set of rules for contents, handles and streams. The wire encoder/decoder (`wire.rs`, ~588 lines) and generator (`frt-ipc-gen`, ~4,622 lines including parser, strict `@since`/cycle/default checker, canonical BLAKE3 hasher, and Rust emitter) are self-contained and tested exhaustively |
 
 ### 3.3 Versions
 
@@ -95,7 +97,7 @@ The receiver treats every message as hostile. The generated code does the follow
 
 The code of the service then checks the *meaning*: whether the query exists, or whether a row may be changed.
 
-**Handles from services** are also checked by apps, although less depends on it: kind, size, seals and read-only mode.
+**Handles from services** are also checked by apps using only `fstat` and `fcntl(F_GET_SEALS)` (never `getsockopt`, which is outside the app sandbox allowlist): file type, bounded size, and required seals (`F_SEAL_FUTURE_WRITE` enforces read-only mapping in the kernel without checking `O_RDONLY`).
 
 If a message is malformed, the channel is closed at once. A correct app never sends one, because it uses the same generated code.
 
@@ -106,7 +108,7 @@ If a message is malformed, the channel is closed at once. A correct app never se
 | Direction | Rule |
 | --- | --- |
 | App calls a service | At most 32 open calls per channel. The next one gets `Busy` |
-| Service replies | The number of open calls limits what can pile up. Above 1 MiB of unread replies, the channel is closed |
+| Service replies | The number of open calls limits what can pile up. Above 1 MiB of unread replies or 64 queued handles, the channel is closed and all queued handles are dropped |
 | Service sends events | Only events that need no queue. `Changed` is sent once and repeated only after the app has reacted |
 | Streams | The receiver grants **credit** in bytes. Without credit, the sender pauses the query |
 | App to app | Both are limited by the socket buffer of 256 KiB. A full buffer gives `Busy` to the sender |
@@ -162,7 +164,7 @@ The kernel provides the pages of new memory only on first access. That is more e
 | App reads again | 0.10 ms |
 | App maps all pages in advance (`MAP_POPULATE`) | 0.10 ms |
 
-So regions are **reused, not recreated**, and the app maps them with all pages at once. The store keeps one prepared region in reserve.
+So regions are **reused, not recreated**, and the store keeps one prepared reserve region prefaulted off the critical path (`ensure_reserve`). Mapping with `MAP_POPULATE` is fast when the store has already prefaulted the region; on an un-prefaulted 4 MiB region whose first batch is small (64 KiB), `MAP_POPULATE` faults all 4 MiB up front (2.5–3.8 ms vs 0.16–0.25 ms lazy), so lazy mapping is preferred unless the region is already prefaulted.
 
 ### 6.4 Limits
 
@@ -184,13 +186,13 @@ sequenceDiagram
     S->>S: Check and use in place
 ```
 
-After sealing, the kernel guarantees that nobody can change the content. This is the only situation in which a service reads data of an app without copying it first. I tested that the seal is refused as long as the app still has the buffer mapped, and accepted afterwards.
+After sealing, the kernel guarantees that nobody can change the content. This is the only situation in which a service reads data of an app without copying it first. The service must not map the buffer even `PROT_READ, MAP_SHARED` before `F_SEAL_WRITE`, because the kernel sets `VM_MAYWRITE` on `O_RDWR` `memfd` mappings and returns `EBUSY` (the same rule rejects a hostile app that keeps any `MAP_SHARED` mapping — writable or read-only — during `Use`).
 
 - **Between two apps,** the broker is the service. It seals the buffer and gives the receiver a read-only handle.
 - **Pictures** for the UI service are the exception. They are never sealed, since the app draws into them again. The UI service does not look at their content, so nothing can go wrong there ([5.1](frt_ui.md#51-what-an-app-hands-over)).
 - **Commands for the GPU** are copied before they are checked ([6.3](frt_ui.md#63-the-gpu-process)).
 
-- **Staging areas** ([runtime design](frt_design_v1.md#10-writes-from-the-ui)) stay writable, because the app keeps editing them. At a commit, the store therefore copies the content first and checks only the copy. Small areas are sent inside the message instead.
+- **Staging areas** ([runtime design](frt_design_v1.md#10-writes-from-the-ui)) stay writable, because the app keeps editing them. At a commit, the store copies the requested slice into an owned buffer via word-wise relaxed atomic loads (`AtomicU64` + leading/trailing `AtomicU8`), never forming a `&[u8]` slice over memory the app can still mutate, and checks only the copy. Small areas are sent inside the message instead.
 
 Buffers count toward the memory limit of the app.
 

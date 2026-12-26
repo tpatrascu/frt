@@ -362,11 +362,6 @@ impl RegionPool {
                 self.pick_or_create_standard_region(needed)?
             };
 
-        // Try to maintain one prepared reserve region for standard pools.
-        if needed <= self.dedicated_threshold_bytes {
-            let _ = self.ensure_reserve();
-        }
-
         let start = {
             let r = self.regions.get(&region_id).unwrap();
             align_up(r.cursor, REGION_ALIGN)
@@ -570,6 +565,57 @@ impl<'a> BatchWriter<'a> {
         };
         let buf = unsafe { std::slice::from_raw_parts_mut(region.ptr.as_ptr().add(aligned), len) };
         (slice, buf)
+    }
+
+    /// Reserve two consecutive 64-byte-aligned slices inside the batch (zeroing inter-buffer
+    /// padding), allowing a single-pass writer to fill both simultaneously (e.g. `Utf8View` views
+    /// + variadic bytes).
+    pub fn alloc_pair_aligned(
+        &mut self,
+        len1: usize,
+        len2: usize,
+    ) -> (BufferSlice, &mut [u8], BufferSlice, &mut [u8]) {
+        let aligned1 = align_up(self.pos, REGION_ALIGN);
+        let end1 = aligned1
+            .checked_add(len1)
+            .expect("batch writer offset overflow");
+        let aligned2 = align_up(end1, REGION_ALIGN);
+        let end2 = aligned2
+            .checked_add(len2)
+            .expect("batch writer offset overflow");
+        assert!(
+            end2 <= self.limit,
+            "BatchWriter capacity exceeded: need {end2}, limit {}",
+            self.limit
+        );
+        let region = self.pool.regions.get_mut(&self.region_id).unwrap();
+        let base = region.ptr.as_ptr();
+        if aligned1 > self.pos {
+            unsafe {
+                ptr::write_bytes(base.add(self.pos), 0, aligned1 - self.pos);
+            }
+        }
+        if aligned2 > end1 {
+            unsafe {
+                ptr::write_bytes(base.add(end1), 0, aligned2 - end1);
+            }
+        }
+        self.pos = end2;
+        let s1 = BufferSlice {
+            region: self.region_id,
+            offset: aligned1 as u32,
+            length: len1 as u32,
+        };
+        let s2 = BufferSlice {
+            region: self.region_id,
+            offset: aligned2 as u32,
+            length: len2 as u32,
+        };
+        // SAFETY: `[aligned1..end1)` and `[aligned2..end2)` are disjoint because `aligned2 >= end1`,
+        // and both lie within `self.limit <= region.size`.
+        let b1 = unsafe { std::slice::from_raw_parts_mut(base.add(aligned1), len1) };
+        let b2 = unsafe { std::slice::from_raw_parts_mut(base.add(aligned2), len2) };
+        (s1, b1, s2, b2)
     }
 
     /// Copy `data` into a 64-byte-aligned slot, zeroing any inter-buffer padding.

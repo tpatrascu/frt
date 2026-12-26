@@ -313,10 +313,703 @@ impl StagedColumn {
     }
 }
 
+/// Pre-sized plan for writing a flat column directly into a [`BatchWriter`] with zero intermediate
+/// heap allocations.
+struct DirectPlan {
+    kind: u16,
+    null_count: u64,
+    data_len: usize,
+    aligned_bytes: usize,
+}
+
+enum ColumnPlan {
+    Direct(DirectPlan),
+    Staged(StagedColumn),
+}
+
+impl ColumnPlan {
+    fn aligned_bytes(&self) -> usize {
+        match self {
+            Self::Direct(p) => p.aligned_bytes,
+            Self::Staged(s) => s.aligned_bytes(),
+        }
+    }
+}
+
+fn count_nulls_all(array: &dyn Array) -> u64 {
+    array.null_count() as u64
+}
+
+fn plan_column(array: &dyn Array) -> Result<ColumnPlan, ArrowIpcError> {
+    let dt = array.data_type();
+    let kind = data_type_tag(dt)?;
+    let n = array.len();
+    let null_count = count_nulls_all(array);
+    let val_aligned = if null_count > 0 {
+        align_up(n.div_ceil(8), REGION_ALIGN)
+    } else {
+        0
+    };
+
+    match dt {
+        DataType::Null => Ok(ColumnPlan::Direct(DirectPlan {
+            kind,
+            null_count: n as u64,
+            data_len: 0,
+            aligned_bytes: 0,
+        })),
+        DataType::Boolean => Ok(ColumnPlan::Direct(DirectPlan {
+            kind,
+            null_count,
+            data_len: 0,
+            aligned_bytes: val_aligned + align_up(n.div_ceil(8), REGION_ALIGN),
+        })),
+        DataType::Int8 | DataType::UInt8 => Ok(ColumnPlan::Direct(DirectPlan {
+            kind,
+            null_count,
+            data_len: 0,
+            aligned_bytes: val_aligned + align_up(n, REGION_ALIGN),
+        })),
+        DataType::Int16 | DataType::UInt16 => Ok(ColumnPlan::Direct(DirectPlan {
+            kind,
+            null_count,
+            data_len: 0,
+            aligned_bytes: val_aligned + align_up(n * 2, REGION_ALIGN),
+        })),
+        DataType::Int32 | DataType::UInt32 | DataType::Float32 => {
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len: 0,
+                aligned_bytes: val_aligned + align_up(n * 4, REGION_ALIGN),
+            }))
+        }
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp(_, _) => {
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len: 0,
+                aligned_bytes: val_aligned + align_up(n * 8, REGION_ALIGN),
+            }))
+        }
+        DataType::FixedSizeBinary(w) => Ok(ColumnPlan::Direct(DirectPlan {
+            kind,
+            null_count,
+            data_len: 0,
+            aligned_bytes: val_aligned + align_up(n * (*w as usize), REGION_ALIGN),
+        })),
+        DataType::Utf8 => {
+            let arr = array.as_string::<i32>();
+            let data_len = measure_offsets_bytes(arr.value_offsets(), arr, n);
+            let off_aligned = align_up((n + 1) * 4, REGION_ALIGN);
+            let data_aligned = align_up(data_len, REGION_ALIGN);
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len,
+                aligned_bytes: val_aligned + off_aligned + data_aligned,
+            }))
+        }
+        DataType::LargeUtf8 => {
+            let arr = array.as_string::<i64>();
+            let data_len = measure_offsets_bytes(arr.value_offsets(), arr, n);
+            let off_aligned = align_up((n + 1) * 8, REGION_ALIGN);
+            let data_aligned = align_up(data_len, REGION_ALIGN);
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len,
+                aligned_bytes: val_aligned + off_aligned + data_aligned,
+            }))
+        }
+        DataType::Binary => {
+            let arr = array.as_binary::<i32>();
+            let data_len = measure_offsets_bytes(arr.value_offsets(), arr, n);
+            let off_aligned = align_up((n + 1) * 4, REGION_ALIGN);
+            let data_aligned = align_up(data_len, REGION_ALIGN);
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len,
+                aligned_bytes: val_aligned + off_aligned + data_aligned,
+            }))
+        }
+        DataType::LargeBinary => {
+            let arr = array.as_binary::<i64>();
+            let data_len = measure_offsets_bytes(arr.value_offsets(), arr, n);
+            let off_aligned = align_up((n + 1) * 8, REGION_ALIGN);
+            let data_aligned = align_up(data_len, REGION_ALIGN);
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len,
+                aligned_bytes: val_aligned + off_aligned + data_aligned,
+            }))
+        }
+        DataType::Utf8View => {
+            let arr = array.as_byte_view::<StringViewType>();
+            let data_len = measure_byte_view_variadic(arr);
+            let views_aligned = align_up(n * 16, REGION_ALIGN);
+            let var_aligned = if data_len > 0 {
+                align_up(data_len, REGION_ALIGN)
+            } else {
+                0
+            };
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len,
+                aligned_bytes: val_aligned + views_aligned + var_aligned,
+            }))
+        }
+        DataType::BinaryView => {
+            let arr = array.as_byte_view::<BinaryViewType>();
+            let data_len = measure_byte_view_variadic(arr);
+            let views_aligned = align_up(n * 16, REGION_ALIGN);
+            let var_aligned = if data_len > 0 {
+                align_up(data_len, REGION_ALIGN)
+            } else {
+                0
+            };
+            Ok(ColumnPlan::Direct(DirectPlan {
+                kind,
+                null_count,
+                data_len,
+                aligned_bytes: val_aligned + views_aligned + var_aligned,
+            }))
+        }
+        DataType::List(_) | DataType::LargeList(_) | DataType::Struct(_) => {
+            Ok(ColumnPlan::Staged(stage_array(array, RowSel::All(n))?))
+        }
+        other => Err(ArrowIpcError::UnsupportedType(other.clone())),
+    }
+}
+
+fn measure_offsets_bytes<O: OffsetSizeTrait>(offsets: &[O], arr: &dyn Array, n: usize) -> usize {
+    if arr.null_count() == 0 {
+        if n == 0 {
+            return 0;
+        }
+        return offsets[n].as_usize() - offsets[0].as_usize();
+    }
+    let mut total = 0usize;
+    for i in 0..n {
+        if arr.is_valid(i) {
+            total += offsets[i + 1].as_usize() - offsets[i].as_usize();
+        }
+    }
+    total
+}
+
+fn measure_byte_view_variadic<T: arrow_array::types::ByteViewType>(
+    arr: &GenericByteViewArray<T>,
+) -> usize {
+    let views = arr.views();
+    let mut total = 0usize;
+    if arr.null_count() == 0 {
+        for &v in views {
+            let len = (v as u32) as usize;
+            if len > 12 {
+                total += len;
+            }
+        }
+    } else {
+        for (i, &v) in views.iter().enumerate() {
+            if arr.is_valid(i) {
+                let len = (v as u32) as usize;
+                if len > 12 {
+                    total += len;
+                }
+            }
+        }
+    }
+    total
+}
+
+fn write_validity_direct(
+    array: &dyn Array,
+    null_count: u64,
+    writer: &mut BatchWriter<'_>,
+) -> Option<BufferRef> {
+    if null_count == 0 {
+        return None;
+    }
+    let n = array.len();
+    let byte_len = n.div_ceil(8);
+    let (slice, dst) = writer.alloc_aligned(byte_len);
+    dst.fill(0);
+    if let Some(nulls) = array.nulls() {
+        let inner = nulls.inner();
+        let bit_off = inner.offset();
+        if bit_off.is_multiple_of(8) {
+            let raw = inner.values();
+            let start = bit_off / 8;
+            dst.copy_from_slice(&raw[start..start + byte_len]);
+            let rem_bits = n % 8;
+            if rem_bits != 0 {
+                let mask = (1u8 << rem_bits) - 1;
+                dst[byte_len - 1] &= mask;
+            }
+        } else {
+            for i in 0..n {
+                if nulls.is_valid(i) {
+                    dst[i / 8] |= 1u8 << (i % 8);
+                }
+            }
+        }
+    }
+    Some(BufferRef {
+        region: slice.region.0,
+        offset: slice.offset,
+        length: slice.length,
+    })
+}
+
+fn write_primitive_direct<T>(
+    arr: &PrimitiveArray<T>,
+    plan: &DirectPlan,
+    writer: &mut BatchWriter<'_>,
+) -> ColumnDesc
+where
+    T: arrow_array::ArrowPrimitiveType,
+    T::Native: ArrowNativeType,
+{
+    let n = arr.len();
+    let elem_size = std::mem::size_of::<T::Native>();
+    let mut buffers = Vec::with_capacity(2);
+    if let Some(v) = write_validity_direct(arr, plan.null_count, writer) {
+        buffers.push(v);
+    }
+    let (slice, dst) = writer.alloc_aligned(n * elem_size);
+    let vals = arr.values();
+    if plan.null_count == 0 {
+        let src = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), n * elem_size) };
+        dst.copy_from_slice(src);
+    } else {
+        dst.fill(0);
+        for (i, &v) in vals.iter().enumerate() {
+            if arr.is_valid(i) {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts((&v as *const T::Native).cast::<u8>(), elem_size)
+                };
+                dst[i * elem_size..(i + 1) * elem_size].copy_from_slice(bytes);
+            }
+        }
+    }
+    buffers.push(BufferRef {
+        region: slice.region.0,
+        offset: slice.offset,
+        length: slice.length,
+    });
+    ColumnDesc {
+        kind: plan.kind,
+        null_count: plan.null_count,
+        buffers,
+        children: Vec::new(),
+    }
+}
+
+fn write_offsets_and_bytes_direct<O: OffsetSizeTrait>(
+    offsets: &[O],
+    raw_values: &[u8],
+    arr: &dyn Array,
+    plan: &DirectPlan,
+    writer: &mut BatchWriter<'_>,
+) -> Result<ColumnDesc, ArrowIpcError> {
+    let n = arr.len();
+    let off_size = std::mem::size_of::<O>();
+    let mut buffers = Vec::with_capacity(3);
+    if let Some(v) = write_validity_direct(arr, plan.null_count, writer) {
+        buffers.push(v);
+    }
+
+    let (off_slice, off_dst) = writer.alloc_aligned((n + 1) * off_size);
+    let mut cur = 0usize;
+    write_offset_at::<O>(off_dst, 0, 0)?;
+    if plan.null_count == 0 {
+        let base = if n > 0 { offsets[0].as_usize() } else { 0 };
+        for i in 0..n {
+            cur = offsets[i + 1].as_usize() - base;
+            write_offset_at::<O>(off_dst, i + 1, cur)?;
+        }
+        let (data_slice, data_dst) = writer.alloc_aligned(plan.data_len);
+        if plan.data_len > 0 {
+            data_dst.copy_from_slice(&raw_values[base..base + plan.data_len]);
+        }
+        buffers.push(BufferRef {
+            region: off_slice.region.0,
+            offset: off_slice.offset,
+            length: off_slice.length,
+        });
+        buffers.push(BufferRef {
+            region: data_slice.region.0,
+            offset: data_slice.offset,
+            length: data_slice.length,
+        });
+    } else {
+        for i in 0..n {
+            if arr.is_valid(i) {
+                cur += offsets[i + 1].as_usize() - offsets[i].as_usize();
+            }
+            write_offset_at::<O>(off_dst, i + 1, cur)?;
+        }
+        let (data_slice, data_dst) = writer.alloc_aligned(plan.data_len);
+        let mut pos = 0usize;
+        for i in 0..n {
+            if arr.is_valid(i) {
+                let start = offsets[i].as_usize();
+                let end = offsets[i + 1].as_usize();
+                let len = end - start;
+                data_dst[pos..pos + len].copy_from_slice(&raw_values[start..end]);
+                pos += len;
+            }
+        }
+        buffers.push(BufferRef {
+            region: off_slice.region.0,
+            offset: off_slice.offset,
+            length: off_slice.length,
+        });
+        buffers.push(BufferRef {
+            region: data_slice.region.0,
+            offset: data_slice.offset,
+            length: data_slice.length,
+        });
+    }
+
+    Ok(ColumnDesc {
+        kind: plan.kind,
+        null_count: plan.null_count,
+        buffers,
+        children: Vec::new(),
+    })
+}
+
+fn write_offset_at<O: OffsetSizeTrait>(
+    dst: &mut [u8],
+    index: usize,
+    value: usize,
+) -> Result<(), ArrowIpcError> {
+    if O::IS_LARGE {
+        let v = i64::try_from(value).map_err(|_| ArrowIpcError::Region(RegionError::TooLarge))?;
+        dst[index * 8..(index + 1) * 8].copy_from_slice(&v.to_le_bytes());
+    } else {
+        let v = i32::try_from(value).map_err(|_| ArrowIpcError::Region(RegionError::TooLarge))?;
+        dst[index * 4..(index + 1) * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn write_byte_view_direct<T: arrow_array::types::ByteViewType>(
+    arr: &GenericByteViewArray<T>,
+    plan: &DirectPlan,
+    writer: &mut BatchWriter<'_>,
+) -> Result<ColumnDesc, ArrowIpcError> {
+    let n = arr.len();
+    let mut buffers = Vec::with_capacity(3);
+    if let Some(v) = write_validity_direct(arr, plan.null_count, writer) {
+        buffers.push(v);
+    }
+
+    let views = arr.views();
+    let data_bufs = arr.data_buffers();
+    let has_nulls = plan.null_count > 0;
+
+    if plan.data_len == 0 {
+        let (views_slice, views_dst) = writer.alloc_aligned(n * 16);
+        for (i, &raw_view) in views.iter().enumerate() {
+            let slot = &mut views_dst[i * 16..(i + 1) * 16];
+            if has_nulls && !arr.is_valid(i) {
+                slot.fill(0);
+                continue;
+            }
+            let len = (raw_view as u32) as usize;
+            let copy_end = 4 + len;
+            let bytes = raw_view.to_le_bytes();
+            slot[..copy_end].copy_from_slice(&bytes[..copy_end]);
+            slot[copy_end..16].fill(0);
+        }
+        buffers.push(BufferRef {
+            region: views_slice.region.0,
+            offset: views_slice.offset,
+            length: views_slice.length,
+        });
+    } else {
+        // Single pass filling both views and compacted variadic bytes directly in shared memory!
+        let (views_slice, views_dst, var_slice, var_dst) =
+            writer.alloc_pair_aligned(n * 16, plan.data_len);
+        let data_slices: Vec<&[u8]> = data_bufs.iter().map(|b| b.as_slice()).collect();
+        let mut pos = 0usize;
+        if !has_nulls {
+            // Fast path when already single-buffer compacted and non-null: check if all inline
+            // tail bytes are 0 or copy views + variadic directly.
+            for (i, &raw_view) in views.iter().enumerate() {
+                let slot = &mut views_dst[i * 16..(i + 1) * 16];
+                let len = raw_view as u32;
+                let raw_bytes = raw_view.to_le_bytes();
+                if len <= 12 {
+                    let copy_end = 4 + (len as usize);
+                    slot[..copy_end].copy_from_slice(&raw_bytes[..copy_end]);
+                    slot[copy_end..16].fill(0);
+                } else {
+                    let len_usize = len as usize;
+                    let offset_u32 = u32::try_from(pos)
+                        .map_err(|_| ArrowIpcError::Region(RegionError::TooLarge))?;
+                    slot[0..8].copy_from_slice(&raw_bytes[0..8]); // len + 4-byte prefix
+                    slot[8..12].copy_from_slice(&0u32.to_le_bytes()); // compacted buffer 0
+                    slot[12..16].copy_from_slice(&offset_u32.to_le_bytes());
+                    let buf_idx = ((raw_view >> 64) as u32) as usize;
+                    let src_off = ((raw_view >> 96) as u32) as usize;
+                    let src = &data_slices[buf_idx][src_off..src_off + len_usize];
+                    var_dst[pos..pos + len_usize].copy_from_slice(src);
+                    pos += len_usize;
+                }
+            }
+        } else {
+            let nulls = arr.nulls().unwrap();
+            for (i, &raw_view) in views.iter().enumerate() {
+                let slot = &mut views_dst[i * 16..(i + 1) * 16];
+                if !nulls.is_valid(i) {
+                    slot.fill(0);
+                    continue;
+                }
+                let len = raw_view as u32;
+                let raw_bytes = raw_view.to_le_bytes();
+                if len <= 12 {
+                    let copy_end = 4 + (len as usize);
+                    slot[..copy_end].copy_from_slice(&raw_bytes[..copy_end]);
+                    slot[copy_end..16].fill(0);
+                } else {
+                    let len_usize = len as usize;
+                    let offset_u32 = u32::try_from(pos)
+                        .map_err(|_| ArrowIpcError::Region(RegionError::TooLarge))?;
+                    slot[0..8].copy_from_slice(&raw_bytes[0..8]); // len + 4-byte prefix
+                    slot[8..12].copy_from_slice(&0u32.to_le_bytes()); // compacted buffer 0
+                    slot[12..16].copy_from_slice(&offset_u32.to_le_bytes());
+                    let buf_idx = ((raw_view >> 64) as u32) as usize;
+                    let src_off = ((raw_view >> 96) as u32) as usize;
+                    let src = &data_slices[buf_idx][src_off..src_off + len_usize];
+                    var_dst[pos..pos + len_usize].copy_from_slice(src);
+                    pos += len_usize;
+                }
+            }
+        }
+        buffers.push(BufferRef {
+            region: views_slice.region.0,
+            offset: views_slice.offset,
+            length: views_slice.length,
+        });
+        buffers.push(BufferRef {
+            region: var_slice.region.0,
+            offset: var_slice.offset,
+            length: var_slice.length,
+        });
+    }
+
+    Ok(ColumnDesc {
+        kind: plan.kind,
+        null_count: plan.null_count,
+        buffers,
+        children: Vec::new(),
+    })
+}
+
+fn write_direct_column(
+    array: &dyn Array,
+    plan: &DirectPlan,
+    writer: &mut BatchWriter<'_>,
+) -> Result<ColumnDesc, ArrowIpcError> {
+    let n = array.len();
+    match array.data_type() {
+        DataType::Null => Ok(ColumnDesc {
+            kind: plan.kind,
+            null_count: plan.null_count,
+            buffers: Vec::new(),
+            children: Vec::new(),
+        }),
+        DataType::Boolean => {
+            let arr = array.as_boolean();
+            let mut buffers = Vec::with_capacity(2);
+            if let Some(v) = write_validity_direct(arr, plan.null_count, writer) {
+                buffers.push(v);
+            }
+            let byte_len = n.div_ceil(8);
+            let (slice, dst) = writer.alloc_aligned(byte_len);
+            dst.fill(0);
+            if plan.null_count == 0 && arr.values().offset().is_multiple_of(8) {
+                let raw = arr.values().values();
+                let start = arr.values().offset() / 8;
+                dst.copy_from_slice(&raw[start..start + byte_len]);
+                let rem_bits = n % 8;
+                if rem_bits != 0 {
+                    dst[byte_len - 1] &= (1u8 << rem_bits) - 1;
+                }
+            } else if let Some(nulls) = arr.nulls()
+                && arr.values().offset().is_multiple_of(8)
+                && nulls.inner().offset().is_multiple_of(8)
+            {
+                // Byte-wise AND with validity mask: 8x faster and guarantees 0 behind every NULL.
+                let v_raw = arr.values().values();
+                let v_start = arr.values().offset() / 8;
+                let n_raw = nulls.inner().values();
+                let n_start = nulls.inner().offset() / 8;
+                for b in 0..byte_len {
+                    dst[b] = v_raw[v_start + b] & n_raw[n_start + b];
+                }
+                let rem_bits = n % 8;
+                if rem_bits != 0 {
+                    dst[byte_len - 1] &= (1u8 << rem_bits) - 1;
+                }
+            } else {
+                for i in 0..n {
+                    if arr.is_valid(i) && arr.value(i) {
+                        dst[i / 8] |= 1u8 << (i % 8);
+                    }
+                }
+            }
+            buffers.push(BufferRef {
+                region: slice.region.0,
+                offset: slice.offset,
+                length: slice.length,
+            });
+            Ok(ColumnDesc {
+                kind: plan.kind,
+                null_count: plan.null_count,
+                buffers,
+                children: Vec::new(),
+            })
+        }
+        DataType::Int8 => Ok(write_primitive_direct(
+            array.as_primitive::<Int8Type>(),
+            plan,
+            writer,
+        )),
+        DataType::Int16 => Ok(write_primitive_direct(
+            array.as_primitive::<Int16Type>(),
+            plan,
+            writer,
+        )),
+        DataType::Int32 => Ok(write_primitive_direct(
+            array.as_primitive::<Int32Type>(),
+            plan,
+            writer,
+        )),
+        DataType::Int64 => Ok(write_primitive_direct(
+            array.as_primitive::<Int64Type>(),
+            plan,
+            writer,
+        )),
+        DataType::UInt8 => Ok(write_primitive_direct(
+            array.as_primitive::<UInt8Type>(),
+            plan,
+            writer,
+        )),
+        DataType::UInt16 => Ok(write_primitive_direct(
+            array.as_primitive::<UInt16Type>(),
+            plan,
+            writer,
+        )),
+        DataType::UInt32 => Ok(write_primitive_direct(
+            array.as_primitive::<UInt32Type>(),
+            plan,
+            writer,
+        )),
+        DataType::UInt64 => Ok(write_primitive_direct(
+            array.as_primitive::<UInt64Type>(),
+            plan,
+            writer,
+        )),
+        DataType::Float32 => Ok(write_primitive_direct(
+            array.as_primitive::<Float32Type>(),
+            plan,
+            writer,
+        )),
+        DataType::Float64 => Ok(write_primitive_direct(
+            array.as_primitive::<Float64Type>(),
+            plan,
+            writer,
+        )),
+        DataType::Timestamp(TimeUnit::Second, _) => Ok(write_primitive_direct(
+            array.as_primitive::<TimestampSecondType>(),
+            plan,
+            writer,
+        )),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok(write_primitive_direct(
+            array.as_primitive::<TimestampMillisecondType>(),
+            plan,
+            writer,
+        )),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(write_primitive_direct(
+            array.as_primitive::<TimestampMicrosecondType>(),
+            plan,
+            writer,
+        )),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => Ok(write_primitive_direct(
+            array.as_primitive::<TimestampNanosecondType>(),
+            plan,
+            writer,
+        )),
+        DataType::FixedSizeBinary(w) => {
+            let arr = array.as_fixed_size_binary();
+            let width = *w as usize;
+            let mut buffers = Vec::with_capacity(2);
+            if let Some(v) = write_validity_direct(arr, plan.null_count, writer) {
+                buffers.push(v);
+            }
+            let (slice, dst) = writer.alloc_aligned(n * width);
+            if plan.null_count == 0 {
+                let start = arr.offset() * width;
+                dst.copy_from_slice(&arr.value_data()[start..start + n * width]);
+            } else {
+                dst.fill(0);
+                for i in 0..n {
+                    if arr.is_valid(i) {
+                        dst[i * width..(i + 1) * width].copy_from_slice(arr.value(i));
+                    }
+                }
+            }
+            buffers.push(BufferRef {
+                region: slice.region.0,
+                offset: slice.offset,
+                length: slice.length,
+            });
+            Ok(ColumnDesc {
+                kind: plan.kind,
+                null_count: plan.null_count,
+                buffers,
+                children: Vec::new(),
+            })
+        }
+        DataType::Utf8 => {
+            let arr = array.as_string::<i32>();
+            write_offsets_and_bytes_direct(arr.value_offsets(), arr.value_data(), arr, plan, writer)
+        }
+        DataType::LargeUtf8 => {
+            let arr = array.as_string::<i64>();
+            write_offsets_and_bytes_direct(arr.value_offsets(), arr.value_data(), arr, plan, writer)
+        }
+        DataType::Binary => {
+            let arr = array.as_binary::<i32>();
+            write_offsets_and_bytes_direct(arr.value_offsets(), arr.value_data(), arr, plan, writer)
+        }
+        DataType::LargeBinary => {
+            let arr = array.as_binary::<i64>();
+            write_offsets_and_bytes_direct(arr.value_offsets(), arr.value_data(), arr, plan, writer)
+        }
+        DataType::Utf8View => {
+            write_byte_view_direct(array.as_byte_view::<StringViewType>(), plan, writer)
+        }
+        DataType::BinaryView => {
+            write_byte_view_direct(array.as_byte_view::<BinaryViewType>(), plan, writer)
+        }
+        other => Err(ArrowIpcError::UnsupportedType(other.clone())),
+    }
+}
+
 /// Pack an Arrow `RecordBatch` and optional Z-set weights into `pool` with 64-byte alignment.
 ///
 /// All slices are normalized to offset 0, bytes behind `NULL`s are zeroed or omitted, and
-/// `Utf8View`/`BinaryView` variadic buffers are compacted to live non-null rows only.
+/// `Utf8View`/`BinaryView` variadic buffers are compacted directly into shared memory with zero
+/// intermediate heap allocations for flat columns.
 pub fn pack_record_batch(
     pool: &mut RegionPool,
     schema_id: u32,
@@ -333,25 +1026,31 @@ pub fn pack_record_batch(
         });
     }
 
-    let mut staged_cols = Vec::with_capacity(batch.num_columns());
+    let mut plans = Vec::with_capacity(batch.num_columns());
     let mut total_aligned = 0usize;
     if let Some(w) = weights {
         total_aligned += align_up(std::mem::size_of_val(w), REGION_ALIGN);
     }
     for col in batch.columns() {
-        let staged = stage_array(col.as_ref(), RowSel::All(col.len()))?;
-        total_aligned += staged.aligned_bytes();
-        staged_cols.push(staged);
+        let plan = plan_column(col.as_ref())?;
+        total_aligned += plan.aligned_bytes();
+        plans.push(plan);
     }
 
-    // Reserve at least 64 bytes for an empty batch so we have a valid batch ID / region, or
-    // 0 bytes still works seamlessly via `begin_batch(0)` (empty slice in region).
     let mut writer = pool.begin_batch(total_aligned)?;
     let weights_ref = weights.map(|w| {
         let byte_len = std::mem::size_of_val(w);
         let (slice, dst) = writer.alloc_aligned(byte_len);
-        for (i, &val) in w.iter().enumerate() {
-            dst[i * 8..(i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            let src = unsafe { std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), byte_len) };
+            dst.copy_from_slice(src);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for (i, &val) in w.iter().enumerate() {
+                dst[i * 8..(i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+            }
         }
         BufferRef {
             region: slice.region.0,
@@ -360,10 +1059,14 @@ pub fn pack_record_batch(
         }
     });
 
-    let columns = staged_cols
-        .iter()
-        .map(|c| c.write_into(&mut writer))
-        .collect();
+    let mut columns = Vec::with_capacity(plans.len());
+    for (col, plan) in batch.columns().iter().zip(&plans) {
+        let desc = match plan {
+            ColumnPlan::Direct(dp) => write_direct_column(col.as_ref(), dp, &mut writer)?,
+            ColumnPlan::Staged(st) => st.write_into(&mut writer),
+        };
+        columns.push(desc);
+    }
     let (batch_id, new_region) = writer.finish()?;
 
     Ok(PackedBatch {

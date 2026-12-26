@@ -1081,7 +1081,7 @@ impl HandshakeSlot {
 }
 
 struct AppChannelEntry {
-    socket: Socket,
+    socket: Option<Socket>,
     state: ChannelState,
     epoll_out_armed: bool,
     handshake: Arc<HandshakeSlot>,
@@ -1089,43 +1089,14 @@ struct AppChannelEntry {
     waiters: HashMap<u32, PendingCallWaiter>,
 }
 
+type SharedAppEntry = Arc<Mutex<AppChannelEntry>>;
+
 enum AppCmd {
     AddChannel {
         id: ChannelId,
-        socket: Socket,
-        local_version: u16,
-        mode: ChannelMode,
-        enforce_local_limit: bool,
-        handshake: Arc<HandshakeSlot>,
-        events: Arc<EventInbox>,
+        entry: SharedAppEntry,
     },
-    CallUnary {
-        channel: ChannelId,
-        method: u16,
-        payload: Vec<u8>,
-        handles: HandleSet,
-        waiter: Arc<Waiter<UnaryResult>>,
-    },
-    CallStream {
-        channel: ChannelId,
-        method: u16,
-        initial_credit: u32,
-        payload: Vec<u8>,
-        handles: HandleSet,
-        inbox: Arc<StreamInbox>,
-        started: Arc<Waiter<Result<u32, CallError>>>,
-    },
-    GrantCredit {
-        channel: ChannelId,
-        call_id: u32,
-        delta: u32,
-        done: Arc<Waiter<Result<(), CallError>>>,
-    },
-    Cancel {
-        channel: ChannelId,
-        call_id: u32,
-        done: Arc<Waiter<Result<(), CallError>>>,
-    },
+    SyncChannel(ChannelId),
     CloseChannel(ChannelId),
     Shutdown,
 }
@@ -1187,18 +1158,24 @@ impl AppLoop {
         let id = ChannelId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
         let handshake = HandshakeSlot::new();
         let events = EventInbox::new();
-        self.shared.push(AppCmd::AddChannel {
-            id,
-            socket,
-            local_version,
-            mode,
-            enforce_local_limit,
+        let state =
+            ChannelState::new(mode, local_version).with_local_call_limit(enforce_local_limit);
+        let entry = Arc::new(Mutex::new(AppChannelEntry {
+            socket: Some(socket),
+            state,
+            epoll_out_armed: false,
             handshake: Arc::clone(&handshake),
             events: Arc::clone(&events),
+            waiters: HashMap::new(),
+        }));
+        self.shared.push(AppCmd::AddChannel {
+            id,
+            entry: Arc::clone(&entry),
         });
         AppChannel {
             id,
             shared: Arc::clone(&self.shared),
+            entry,
             handshake,
             events,
         }
@@ -1227,6 +1204,7 @@ impl Drop for AppLoop {
 pub struct AppChannel {
     id: ChannelId,
     shared: Arc<AppShared>,
+    entry: SharedAppEntry,
     handshake: Arc<HandshakeSlot>,
     events: Arc<EventInbox>,
 }
@@ -1274,13 +1252,47 @@ impl ClientTransport for AppChannel {
             return Err(CallError::Service(Error::Closed));
         }
         let waiter = Waiter::new();
-        self.shared.push(AppCmd::CallUnary {
-            channel: self.id,
-            method,
-            payload,
-            handles,
-            waiter: Arc::clone(&waiter),
-        });
+        let need_sync = {
+            let mut g = self.entry.lock().unwrap();
+            let AppChannelEntry {
+                socket,
+                state,
+                waiters,
+                ..
+            } = &mut *g;
+            let Some(sock) = socket.as_ref() else {
+                return Err(CallError::Service(Error::Closed));
+            };
+            let res = if !state.mode().has_outbound_queue() {
+                state.send_call_direct(sock, method, false, 0, &payload, handles)
+            } else {
+                state.start_call(method, false, 0, &payload, handles)
+            };
+            let call_id = match res {
+                Ok(cid) => cid,
+                Err(err) => {
+                    let closed = err == Error::Closed || state.is_closed();
+                    drop(g);
+                    if closed {
+                        self.shared.push(AppCmd::SyncChannel(self.id));
+                    }
+                    return Err(CallError::Service(err));
+                }
+            };
+            waiters.insert(call_id, PendingCallWaiter::Unary(Arc::clone(&waiter)));
+            if state.mode().has_outbound_queue()
+                && (state.flush_to_socket(sock).is_err() || state.is_closed())
+            {
+                waiters.remove(&call_id);
+                drop(g);
+                self.shared.push(AppCmd::SyncChannel(self.id));
+                return Err(CallError::Service(Error::Closed));
+            }
+            state.has_pending_outbound() || state.is_closed()
+        };
+        if need_sync {
+            self.shared.push(AppCmd::SyncChannel(self.id));
+        }
         waiter.wait()
     }
 
@@ -1296,22 +1308,53 @@ impl ClientTransport for AppChannel {
             .wait()
             .map_err(|_| CallError::Service(Error::Closed))?;
         let inbox = StreamInbox::new();
-        let started = Waiter::new();
-        self.shared.push(AppCmd::CallStream {
-            channel: self.id,
-            method,
-            initial_credit,
-            payload,
-            handles,
-            inbox: Arc::clone(&inbox),
-            started: Arc::clone(&started),
-        });
-        let call_id = started.wait()?;
+        let (call_id, need_sync) = {
+            let mut g = self.entry.lock().unwrap();
+            let AppChannelEntry {
+                socket,
+                state,
+                waiters,
+                ..
+            } = &mut *g;
+            let Some(sock) = socket.as_ref() else {
+                return Err(CallError::Service(Error::Closed));
+            };
+            let res = if !state.mode().has_outbound_queue() {
+                state.send_call_direct(sock, method, true, initial_credit, &payload, handles)
+            } else {
+                state.start_call(method, true, initial_credit, &payload, handles)
+            };
+            let call_id = match res {
+                Ok(cid) => cid,
+                Err(err) => {
+                    let closed = err == Error::Closed || state.is_closed();
+                    drop(g);
+                    if closed {
+                        self.shared.push(AppCmd::SyncChannel(self.id));
+                    }
+                    return Err(CallError::Service(err));
+                }
+            };
+            waiters.insert(call_id, PendingCallWaiter::Stream(Arc::clone(&inbox)));
+            if state.mode().has_outbound_queue()
+                && (state.flush_to_socket(sock).is_err() || state.is_closed())
+            {
+                waiters.remove(&call_id);
+                drop(g);
+                self.shared.push(AppCmd::SyncChannel(self.id));
+                return Err(CallError::Service(Error::Closed));
+            }
+            (call_id, state.has_pending_outbound() || state.is_closed())
+        };
+        if need_sync {
+            self.shared.push(AppCmd::SyncChannel(self.id));
+        }
         Ok(AppStream {
             channel: self.id,
             call_id,
             negotiated,
             shared: Arc::clone(&self.shared),
+            entry: Arc::clone(&self.entry),
             inbox,
             finished: false,
         })
@@ -1324,6 +1367,7 @@ pub struct AppStream {
     call_id: u32,
     negotiated: u16,
     shared: Arc<AppShared>,
+    entry: SharedAppEntry,
     inbox: Arc<StreamInbox>,
     finished: bool,
 }
@@ -1354,38 +1398,69 @@ impl ClientStream for AppStream {
         if self.finished {
             return Ok(());
         }
-        let done = Waiter::new();
-        self.shared.push(AppCmd::GrantCredit {
-            channel: self.channel,
-            call_id: self.call_id,
-            delta: bytes,
-            done: Arc::clone(&done),
-        });
-        done.wait()
+        let (res, need_sync) = {
+            let mut g = self.entry.lock().unwrap();
+            let AppChannelEntry { socket, state, .. } = &mut *g;
+            let Some(sock) = socket.as_ref() else {
+                return Err(CallError::Service(Error::Closed));
+            };
+            let res = state
+                .send_credit(self.call_id, bytes)
+                .map(|_| ())
+                .map_err(CallError::Service);
+            if res.is_ok() && (state.flush_to_socket(sock).is_err() || state.is_closed()) {
+                drop(g);
+                self.shared.push(AppCmd::SyncChannel(self.channel));
+                return Err(CallError::Service(Error::Closed));
+            }
+            (res, state.has_pending_outbound() || state.is_closed())
+        };
+        if need_sync {
+            self.shared.push(AppCmd::SyncChannel(self.channel));
+        }
+        res
     }
 
     fn cancel(&mut self) -> Result<(), CallError> {
         if self.finished {
             return Ok(());
         }
-        let done = Waiter::new();
-        self.shared.push(AppCmd::Cancel {
-            channel: self.channel,
-            call_id: self.call_id,
-            done: Arc::clone(&done),
-        });
-        done.wait()
+        let (res, need_sync) = {
+            let mut g = self.entry.lock().unwrap();
+            let AppChannelEntry { socket, state, .. } = &mut *g;
+            let Some(sock) = socket.as_ref() else {
+                return Err(CallError::Service(Error::Closed));
+            };
+            let res = state
+                .send_cancel(self.call_id)
+                .map(|_| ())
+                .map_err(CallError::Service);
+            if res.is_ok() && (state.flush_to_socket(sock).is_err() || state.is_closed()) {
+                drop(g);
+                self.shared.push(AppCmd::SyncChannel(self.channel));
+                return Err(CallError::Service(Error::Closed));
+            }
+            (res, state.has_pending_outbound() || state.is_closed())
+        };
+        if need_sync {
+            self.shared.push(AppCmd::SyncChannel(self.channel));
+        }
+        res
     }
 }
 
 fn close_app_channel(
     poller: &Poller,
-    channels: &mut HashMap<ChannelId, AppChannelEntry>,
+    channels: &mut HashMap<ChannelId, SharedAppEntry>,
     cid: ChannelId,
     reason: CloseReason,
 ) {
-    if let Some(mut entry) = channels.remove(&cid) {
-        poller.remove(entry.socket.as_raw_fd());
+    if let Some(arc) = channels.remove(&cid) {
+        let mut entry = arc.lock().unwrap();
+        if let Some(sock) = entry.socket.take() {
+            poller.remove(sock.as_raw_fd());
+            drop(sock);
+        }
         entry.state.close(reason);
         entry.handshake.set(Err(Error::Closed));
         entry.events.mark_closed();
@@ -1402,20 +1477,27 @@ fn close_app_channel(
 
 fn flush_app_channel(
     poller: &Poller,
-    channels: &mut HashMap<ChannelId, AppChannelEntry>,
+    channels: &mut HashMap<ChannelId, SharedAppEntry>,
     cid: ChannelId,
 ) {
-    let closed = if let Some(entry) = channels.get_mut(&cid) {
-        if entry.state.is_closed()
-            || entry.state.flush_to_socket(&entry.socket).is_err()
-            || entry.state.is_closed()
-        {
+    let closed = if let Some(arc) = channels.get(&cid) {
+        let mut g = arc.lock().unwrap();
+        let AppChannelEntry {
+            socket,
+            state,
+            epoll_out_armed,
+            ..
+        } = &mut *g;
+        let Some(sock) = socket.as_ref() else {
+            return;
+        };
+        if state.is_closed() || state.flush_to_socket(sock).is_err() || state.is_closed() {
             true
         } else {
-            let want_out = entry.state.has_pending_outbound();
-            if want_out != entry.epoll_out_armed {
-                let _ = poller.modify(entry.socket.as_raw_fd(), cid.0, want_out);
-                entry.epoll_out_armed = want_out;
+            let want_out = state.has_pending_outbound();
+            if want_out != *epoll_out_armed {
+                let _ = poller.modify(sock.as_raw_fd(), cid.0, want_out);
+                *epoll_out_armed = want_out;
             }
             false
         }
@@ -1428,7 +1510,7 @@ fn flush_app_channel(
 }
 
 fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + Send>) {
-    let mut channels: HashMap<ChannelId, AppChannelEntry> = HashMap::new();
+    let mut channels: HashMap<ChannelId, SharedAppEntry> = HashMap::new();
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     let mut recv_buf = vec![0u8; MAX_MESSAGE_BYTES];
     let recv_array: &mut [u8; MAX_MESSAGE_BYTES] = recv_buf.as_mut_slice().try_into().unwrap();
@@ -1456,36 +1538,41 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
 
             // Drain all readable frames BEFORE acting on EPOLLHUP / EPOLLRDHUP.
             let mut peer_closed = false;
-            if (flags & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0 {
-                while let Some(entry) = channels.get(&cid) {
-                    let recv = entry.socket.recv_into(recv_array);
-                    match recv {
+            let mut close_reason = None;
+            let mut wake_ui_count = 0usize;
+            if (flags & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0
+                && let Some(arc) = channels.get(&cid).cloned()
+            {
+                let mut g = arc.lock().unwrap();
+                loop {
+                    let AppChannelEntry {
+                        socket,
+                        state,
+                        handshake,
+                        events: ev_inbox,
+                        waiters,
+                        ..
+                    } = &mut *g;
+                    let Some(sock) = socket.as_ref() else {
+                        break;
+                    };
+                    match sock.recv_into(recv_array) {
                         Ok(RecvBorrow::Frame {
                             header,
                             payload,
                             handles,
                         }) => {
                             let payload_owned = payload.to_vec();
-                            let proto = match channels.get_mut(&cid) {
-                                Some(entry) => {
-                                    entry.state.on_frame(header, payload_owned, handles, now)
-                                }
-                                None => break,
-                            };
-                            match proto {
+                            match state.on_frame(header, payload_owned, handles, now) {
                                 Ok(ProtocolEvent::HandshakeComplete { negotiated_version }) => {
-                                    if let Some(entry) = channels.get(&cid) {
-                                        entry.handshake.set(Ok(negotiated_version));
-                                    }
+                                    handshake.set(Ok(negotiated_version));
                                 }
                                 Ok(ProtocolEvent::ReplyFinal {
                                     call_id,
                                     payload,
                                     handles,
                                 }) => {
-                                    if let Some(entry) = channels.get_mut(&cid)
-                                        && let Some(waiter) = entry.waiters.remove(&call_id)
-                                    {
+                                    if let Some(waiter) = waiters.remove(&call_id) {
                                         match waiter {
                                             PendingCallWaiter::Unary(w) => {
                                                 w.complete(Ok((payload, handles)))
@@ -1501,17 +1588,14 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                     payload,
                                     handles,
                                 }) => {
-                                    if let Some(entry) = channels.get(&cid)
-                                        && let Some(PendingCallWaiter::Stream(inbox)) =
-                                            entry.waiters.get(&call_id)
+                                    if let Some(PendingCallWaiter::Stream(inbox)) =
+                                        waiters.get(&call_id)
                                     {
                                         inbox.push(StreamMsg::Item(payload, handles));
                                     }
                                 }
                                 Ok(ProtocolEvent::ReplyError { call_id, error }) => {
-                                    if let Some(entry) = channels.get_mut(&cid)
-                                        && let Some(waiter) = entry.waiters.remove(&call_id)
-                                    {
+                                    if let Some(waiter) = waiters.remove(&call_id) {
                                         match waiter {
                                             PendingCallWaiter::Unary(w) => {
                                                 w.complete(Err(CallError::Service(error)))
@@ -1522,9 +1606,7 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                     }
                                 }
                                 Ok(ProtocolEvent::ReplyCancelled { call_id }) => {
-                                    if let Some(entry) = channels.get_mut(&cid)
-                                        && let Some(waiter) = entry.waiters.remove(&call_id)
-                                    {
+                                    if let Some(waiter) = waiters.remove(&call_id) {
                                         match waiter {
                                             PendingCallWaiter::Unary(w) => {
                                                 w.complete(Err(CallError::Cancelled))
@@ -1540,18 +1622,16 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                     payload,
                                     handles,
                                 }) => {
-                                    if let Some(entry) = channels.get(&cid) {
-                                        entry.events.push(IncomingEvent {
-                                            event_id,
-                                            payload,
-                                            handles,
-                                        });
-                                        on_wake();
-                                    }
+                                    ev_inbox.push(IncomingEvent {
+                                        event_id,
+                                        payload,
+                                        handles,
+                                    });
+                                    wake_ui_count += 1;
                                 }
                                 Ok(_) => {}
                                 Err(reason) => {
-                                    close_app_channel(&poller, &mut channels, cid, reason);
+                                    close_reason = Some(reason);
                                     break;
                                 }
                             }
@@ -1562,14 +1642,22 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                             break;
                         }
                         Err(_) => {
-                            close_app_channel(&poller, &mut channels, cid, CloseReason::IoError);
+                            close_reason = Some(CloseReason::IoError);
                             break;
                         }
                     }
                 }
             }
 
-            if peer_closed || (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0 {
+            for _ in 0..wake_ui_count {
+                on_wake();
+            }
+
+            if let Some(reason) = close_reason {
+                close_app_channel(&poller, &mut channels, cid, reason);
+            } else if peer_closed
+                || (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0
+            {
                 close_app_channel(&poller, &mut channels, cid, CloseReason::PeerClosed);
             }
         }
@@ -1582,172 +1670,45 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
             };
             for cmd in pending {
                 match cmd {
-                    AppCmd::AddChannel {
-                        id,
-                        socket,
-                        local_version,
-                        mode,
-                        enforce_local_limit,
-                        handshake,
-                        events: ev_inbox,
-                    } => {
-                        let mut state = ChannelState::new(mode, local_version)
-                            .with_local_call_limit(enforce_local_limit);
-                        let flush_ok = state.flush_to_socket(&socket).is_ok() && !state.is_closed();
-                        if !flush_ok {
-                            handshake.set(Err(Error::Closed));
-                            ev_inbox.mark_closed();
-                            continue;
-                        }
-                        let want_out = state.has_pending_outbound();
-                        if poller.add(socket.as_raw_fd(), id.0, want_out).is_err() {
-                            handshake.set(Err(Error::Closed));
-                            ev_inbox.mark_closed();
-                            continue;
-                        }
-                        channels.insert(
-                            id,
-                            AppChannelEntry {
+                    AppCmd::AddChannel { id, entry } => {
+                        let ok = {
+                            let mut g = entry.lock().unwrap();
+                            let AppChannelEntry {
                                 socket,
                                 state,
-                                epoll_out_armed: want_out,
+                                epoll_out_armed,
                                 handshake,
                                 events: ev_inbox,
-                                waiters: HashMap::new(),
-                            },
-                        );
-                    }
-                    AppCmd::CallUnary {
-                        channel,
-                        method,
-                        payload,
-                        handles,
-                        waiter,
-                    } => {
-                        let Some(entry) = channels.get_mut(&channel) else {
-                            waiter.complete(Err(CallError::Service(Error::Closed)));
-                            continue;
-                        };
-                        let res = if !entry.state.mode().has_outbound_queue() {
-                            entry.state.send_call_direct(
-                                &entry.socket,
-                                method,
-                                false,
-                                0,
-                                &payload,
-                                handles,
-                            )
-                        } else {
-                            entry.state.start_call(method, false, 0, &payload, handles)
-                        };
-                        match res {
-                            Ok(call_id) => {
-                                entry
-                                    .waiters
-                                    .insert(call_id, PendingCallWaiter::Unary(waiter));
-                                if entry.state.mode().has_outbound_queue() {
-                                    flush_app_channel(&poller, &mut channels, channel);
+                                ..
+                            } = &mut *g;
+                            if let Some(sock) = socket.as_ref() {
+                                let flush_ok =
+                                    state.flush_to_socket(sock).is_ok() && !state.is_closed();
+                                if !flush_ok {
+                                    handshake.set(Err(Error::Closed));
+                                    ev_inbox.mark_closed();
+                                    false
+                                } else {
+                                    let want_out = state.has_pending_outbound();
+                                    if poller.add(sock.as_raw_fd(), id.0, want_out).is_err() {
+                                        handshake.set(Err(Error::Closed));
+                                        ev_inbox.mark_closed();
+                                        false
+                                    } else {
+                                        *epoll_out_armed = want_out;
+                                        true
+                                    }
                                 }
+                            } else {
+                                false
                             }
-                            Err(err) => {
-                                waiter.complete(Err(CallError::Service(err)));
-                                if err == Error::Closed {
-                                    close_app_channel(
-                                        &poller,
-                                        &mut channels,
-                                        channel,
-                                        CloseReason::PeerClosed,
-                                    );
-                                }
-                            }
+                        };
+                        if ok {
+                            channels.insert(id, entry);
                         }
                     }
-                    AppCmd::CallStream {
-                        channel,
-                        method,
-                        initial_credit,
-                        payload,
-                        handles,
-                        inbox,
-                        started,
-                    } => {
-                        let Some(entry) = channels.get_mut(&channel) else {
-                            started.complete(Err(CallError::Service(Error::Closed)));
-                            continue;
-                        };
-                        let res = if !entry.state.mode().has_outbound_queue() {
-                            entry.state.send_call_direct(
-                                &entry.socket,
-                                method,
-                                true,
-                                initial_credit,
-                                &payload,
-                                handles,
-                            )
-                        } else {
-                            entry
-                                .state
-                                .start_call(method, true, initial_credit, &payload, handles)
-                        };
-                        match res {
-                            Ok(call_id) => {
-                                entry
-                                    .waiters
-                                    .insert(call_id, PendingCallWaiter::Stream(inbox));
-                                started.complete(Ok(call_id));
-                                if entry.state.mode().has_outbound_queue() {
-                                    flush_app_channel(&poller, &mut channels, channel);
-                                }
-                            }
-                            Err(err) => {
-                                started.complete(Err(CallError::Service(err)));
-                                if err == Error::Closed {
-                                    close_app_channel(
-                                        &poller,
-                                        &mut channels,
-                                        channel,
-                                        CloseReason::PeerClosed,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    AppCmd::GrantCredit {
-                        channel,
-                        call_id,
-                        delta,
-                        done,
-                    } => {
-                        let res = match channels.get_mut(&channel) {
-                            Some(entry) => entry
-                                .state
-                                .send_credit(call_id, delta)
-                                .map(|_| ())
-                                .map_err(CallError::Service),
-                            None => Err(CallError::Service(Error::Closed)),
-                        };
-                        if res.is_ok() {
-                            flush_app_channel(&poller, &mut channels, channel);
-                        }
-                        done.complete(res);
-                    }
-                    AppCmd::Cancel {
-                        channel,
-                        call_id,
-                        done,
-                    } => {
-                        let res = match channels.get_mut(&channel) {
-                            Some(entry) => entry
-                                .state
-                                .send_cancel(call_id)
-                                .map(|_| ())
-                                .map_err(CallError::Service),
-                            None => Err(CallError::Service(Error::Closed)),
-                        };
-                        if res.is_ok() {
-                            flush_app_channel(&poller, &mut channels, channel);
-                        }
-                        done.complete(res);
+                    AppCmd::SyncChannel(cid) => {
+                        flush_app_channel(&poller, &mut channels, cid);
                     }
                     AppCmd::CloseChannel(cid) => {
                         close_app_channel(&poller, &mut channels, cid, CloseReason::LocalClose);
