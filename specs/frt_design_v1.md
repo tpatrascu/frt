@@ -6,6 +6,7 @@
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
 **Also builds on:** fdb's [users and permissions](../../fdb/specs/users_permissions.md), which are complete at commit `7017bb2` ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
 **New in this revision:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 at commit `867cf71`. The split of fdb (FI-13) is built and checked since 2026-12-25, so step 1 can begin with views in the app ([12.3](#123-improvements-for-frt)). Nothing was measured again for this document.
+**Changed on 2026-12-26:** how the store follows live queries ([9.4](#94-where-dbsp-runs)), after the decisions D1 to D3 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb).
 **Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
 ## 1. Summary
@@ -53,7 +54,7 @@ Think of the data as **one large database that everybody shares**. No device hol
 | App edits its state in shared memory and fdb picks up the changes. *Decided* | The app edits a staging area in shared memory and commits it explicitly. Query results are read-only | fdb cannot see where an edit ends, and must copy the bytes into its WAL and pages anyway ([7.1](#71-why-the-app-should-not-write-its-state-in-shared-memory)) |
 | Write Z-sets into fdb. *Decided* | Yes, inside the store. Apps write SQL or changes by key, and the store turns them into Z-sets | A Z-set conflicts when any visible column changed, and does not carry what the user intended ([10](#10-writes-from-the-ui)) |
 | 2PC between peers. *Decided* | 2PC only for joint approval. Changes across two spaces come later | Under 2PC nothing is saved until everyone agrees, so "saved but not synced" cannot exist |
-| DBSP in the SQL client. *Decided* | As you wanted, from the start. It runs in both places: next to fdb for saved data, in the app for filters, search and staged changes | Views next to fdb are shared, saved and see all rows. Views in the app cost no message and no commit ([9.4](#94-where-dbsp-runs)) |
+| DBSP in the SQL client. *Decided* | As you wanted, from the start. It runs in both places: next to fdb for saved data, in the app for filters, search and staged changes | Views next to fdb work on the saved tables, with all rows that the app may read. Views in the app cost no message and no commit ([9.4](#94-where-dbsp-runs)) |
 
 ### 1.3 Building blocks
 
@@ -280,11 +281,11 @@ GRANT SELECT (space, id, name) ON lists TO reports
 GRANT CREATE VIEW ON DATABASE TO reports;     -- every app with live queries needs this
 ```
 
-The last line is there because a live query is a view, and a view shows what its creator may read. So the store creates it as the app ([store](frt_store.md#42-one-view-for-many-parameters)). The app itself never sends `CREATE VIEW`.
+The last line is there because the store follows a live query with a view, and a view shows what its creator may read. So the store creates it as the app ([store](frt_store.md#42-one-view-for-many-parameters)). The app itself never sends `CREATE VIEW`.
 
 When the app is removed, `DROP USER` deletes its rights and views. Its tables stay. If another app has a view on one of its views, fdb refuses, so the store removes that one first.
 
-**Queries are registered.** An app's package contains its queries. The store prepares each one at installation in a session of that app, and fdb refuses it if a table or column is not allowed. At run time the app sends only a query number and typed parameters. This is no longer needed to protect the data, but it still has three advantages: a hostile app cannot attack fdb's parser and optimizer, the cost of each query is known, and apps can share views.
+**Queries are registered.** An app's package contains its queries. The store prepares each one at installation in a session of that app, and fdb refuses it if a table or column is not allowed. At run time the app sends only a query number and typed parameters. This is no longer needed to protect the data, but it still has two advantages: a hostile app cannot attack fdb's parser and optimizer, and the form of each query is known before it runs.
 
 **Own queries** are a separate right, off by default. With it, an app can send any single `SELECT`. fdb checks it like every other query, and the limits of the session apply. `EXPLAIN`, `SHOW`, `SET` and DDL are never available to apps. **The store makes sure of that** by allowing only the kind `Query` in fdb ([store](frt_store.md#3-sessions-and-rights)). Without this setting, fdb accepts more from an app: also `SHOW TABLES`, `COMMIT`, `CREATE VIEW` and writes within its rights. Writes sent this way would avoid the role check and the outbox.
 
@@ -606,7 +607,7 @@ The [UI document](frt_ui.md) describes this part in detail. In short:
 
 With `ROW_NUMBER()`, inserting at the top changes the number of every later row. The `order` index in `LiveTable` does the same job in O(log n). For lists the user can reorder, store a sort value between the two neighbours. **`LIMIT` views have become cheap.** With 20,000 rows, fdb now measured 0.03 ms if the changed row is outside the limit. Inside, it is 0.1 ms for `LIMIT 10`, 0.3 ms for `LIMIT 100` and up to 1 ms for `LIMIT 1000` ([results](../../fdb/plans/frt_improvements_results.md#7-f3--limit-views-and-merging)).
 
-**Large lists.** Up to some 10,000 rows, subscribe to everything. Above that, subscribe to a key range around the visible part. Scrolling must only change the range, never create a view.
+**Large lists.** Up to some 10,000 rows, subscribe to everything. Above that, subscribe to a key range around the visible part. Scrolling must only change the range, never create a view. For this, the store needs [FI-19](#123-improvements-for-frt).
 
 ### 9.4 Where DBSP runs
 
@@ -616,12 +617,12 @@ In both places, from the first version on:
 | --- | --- | --- |
 | Input | Tables | Results of live queries, and the staged changes of the app |
 | Good for | Joins, sums and filters over saved data | Search while typing, temporary filters, totals that include changes not committed yet |
-| Saved | Yes | No. Built again when the app starts |
-| Shared by several apps | Yes, if they have the same rights | No |
-| Costs | A little time in every commit | Memory in the app |
+| Saved | No, only its tables are. Built again when the query is opened | No. Built again when the app starts |
+| Shared by several apps | No. Only equal queries of the same app share a view | No |
+| Costs | A little time in every commit. Totals and joins also memory in the store, and time to open them | Memory in the app |
 
-- **In the store:** fdb views accept no parameters (`$1`), and one view per list or per user would make every commit slower. So create one view per query shape, and let the store filter its delta for each subscriber. This part is new code. A view contains only what its creator may read, so apps share one only if they have the same rights.
-- **In the app:** a bundle from the store already is a Z-set, so it can go straight into the app's circuit ([app library](frt_app.md#45-views-in-the-app)). The app can compute only with rows it was given, so this needs no new rights. Typing in a search field no longer creates views in the database.
+- **In the store:** fdb views accept no parameters (`$1`). For **lists** over one table, the store follows one source for all open lists of an app that differ only in their conditions, and compares each changed row with them. The source keeps no rows, because one view with the rows of all lists would not fit into memory for large tables. **Totals, joins and everything else** get a view for each set of values, with the values in its text. Parameters are therefore allowed almost everywhere, also in a join. Apps never share a view, so no app can end the live queries of another or notice that it exists ([store](frt_store.md#42-one-view-for-many-parameters)).
+- **In the app:** a bundle from the store already is a Z-set, so it can go straight into the app's circuit ([app library](frt_app.md#45-views-in-the-app)). The app can compute only with rows it was given, so this needs no new rights. Typing in a search field no longer creates views in the database. Values that change often belong here, because in the store each new one can mean a new view.
 
 **What it takes in fdb.** DBSP, SQL and execution must work without storage. fdb has a crate for this, `fdb-query` ([specification](../../fdb/specs/crates.md)), with a type `LocalView` that runs a view without a database ([how to use it](../../fdb/docs/RUST_API.md#views-without-a-database-localrs)). **It is built and checked** ([results](../../fdb/plans/crates_results.md#14-q10--release-checks)). The numbers here are from the trial before:
 
@@ -912,7 +913,7 @@ fdb needs **nothing for people**: no memberships, no roles and no conditions tha
 | Task | Why |
 | --- | --- |
 | Tell fdb which kinds of statements it allows, with `set_allowed` | An app could otherwise end the transaction of the store with `COMMIT` |
-| Follow a view with a reader in the session of each app | Only then does fdb check the rights of an app that shares a view of another one, and end its reader when it loses them ([sharing](frt_store.md#42-one-view-for-many-parameters)) |
+| Create and follow the views of an app in a session of this app | Only then does fdb build its rights into them, and end them when it loses these rights ([store](frt_store.md#42-one-view-for-many-parameters)) |
 | Switch on the limits for live queries and for the size of the database | All of them are off by default ([settings](frt_store.md#2-structure)) |
 | Prepare all queries again after a change of rights | It ends the prepared statements of **all** apps |
 | Create its own tables first | All tables and views share one namespace |
@@ -926,7 +927,7 @@ fdb has these since commit `867cf71` ([specification](../../fdb/specs/frt_improv
 | --- | --- | --- |
 | FI-1, FI-2 | A view in memory that fails or takes too long is given up, and the commit goes on | A live query of one app no longer blocks writes or synchronization. Views saved on disk still can, so apps may not create them |
 | FI-3 | Every kind of statement can be cancelled | The time limit also covers writes and creating views |
-| FI-4 | Changes of a view can be read with the rights of an app | Sharing views is checked by fdb |
+| FI-4 | Changes of a view can be read with the rights of an app | The store follows live queries with the rights of the app, not with its own |
 | FI-5 | The host chooses the kinds of statements | An app cannot end the transaction of the store |
 | FI-6 | The live queries of an app share one pool of memory | An app that uses too much loses only its own views |
 | FI-7 | Limit for the size of a database | An app cannot fill the disk. The limit is for all apps together, so the [store](frt_store.md#8-limits-per-app) still counts what each one adds |
@@ -940,11 +941,12 @@ fdb has these since commit `867cf71` ([specification](../../fdb/specs/frt_improv
 | Change | For | When |
 | --- | --- | --- |
 | FI-13: a [crate](../../fdb/specs/crates.md) for SQL, execution and DBSP without storage. Built and checked since 2026-12-25 | DBSP in the app ([9.4](#94-where-dbsp-runs)) | Done, step 1 can use it |
+| [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents): follow a query without storing its result. Specified, not built | Lists in large tables ([9.4](#94-where-dbsp-runs)). Until then, each list needs a view of its own | Before phase C of [step S2](../plans/store_s2_plan.md#7-c--lists-without-a-view) of the store |
 | Write results directly into a region | Removes the last copy | Later, if a profile shows the need |
 
 No longer needed: `PREPARE`, a durability option per transaction and CPU limits per session. The design solves these outside fdb.
 
-New code in the store, not in fdb ([details](frt_store.md)): the algorithms, checking the roles of people, turning grants into rights in fdb, creating and removing the indexes that apps need, time limits, filtering view deltas per subscriber, merging them until the app takes them, the outbox, the log, and a `ReplicationSource` over a channel.
+New code in the store, not in fdb ([details](frt_store.md)): the algorithms, checking the roles of people, turning grants into rights in fdb, creating and removing the indexes that apps need, time limits, comparing changed rows with the open lists, merging the changes until the app takes them, the outbox, the log, and a `ReplicationSource` over a channel.
 
 ## 13. Order of work
 

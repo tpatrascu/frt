@@ -26,5 +26,4 @@ Done. `frt-app-schema` reads `schema.sql`, translates parameters, finds the cond
 
 ### Open
 
-- **The [runtime design](../specs/frt_design_v1.md) still describes one view for all values** and views that apps share. The store specification is right.
 - **The limit for indexes is not checked.** All columns of a shared table that can be in an index may take 4,064 bytes together. Only `frt-sync` knows that so far, when the store is opened.
