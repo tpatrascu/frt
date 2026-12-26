@@ -6,7 +6,7 @@
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
 **Also builds on:** fdb's [users and permissions](../../fdb/specs/users_permissions.md), which are complete at commit `7017bb2` ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
 **New in this revision:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 at commit `867cf71`. The split of fdb (FI-13) is built and checked since 2026-12-25, so step 1 can begin with views in the app ([12.3](#123-improvements-for-frt)). Nothing was measured again for this document.
-**Changed on 2026-12-26:** how the store follows live queries ([9.4](#94-where-dbsp-runs)), after the decisions D1 to D3 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb).
+**Changed on 2026-12-26:** how the store follows live queries ([9.4](#94-where-dbsp-runs)), and who needs a key ([7.3](#73-the-data-structure-apps-use)), after the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb).
 **Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
 ## 1. Summary
@@ -497,7 +497,7 @@ struct LiveTable<R: Row> {
 
 Two consequences for schemas:
 
-- **Every subscription needs a key.** fdb's view changes contain no row ID. An update arrives as `-1 old row, +1 new row`, and only a key shows that they belong together. Without a key the UI would destroy and recreate the widget, losing focus and cursor. Registering a query without a unique key should be an error.
+- **Every subscription needs a key.** fdb's view changes contain no row ID. An update arrives as `-1 old row, +1 new row`, and only a key shows that they belong together. Without a key the UI would destroy and recreate the widget, losing focus and cursor. So `live_query!` demands a key when the app is compiled, and refuses one that is not unique, as far as `schema.sql` shows it ([rules](../plans/app_a1_plan.md#7-c--proc-macros-schema-queries-live_query-query-local_view)). The store needs no key: it merges changes by the whole row ([store](frt_store.md#51-what-waits)).
 - **IDs must be unique across devices without coordination.** Use two `UINT64` columns: a random device number and a counter. A `BLOB` of 16 bytes is [almost as fast](../../fdb/specs/frt_improvements.md#5-checked-no-change-needed). fdb needs no new type for this.
 
 ## 8. How application code is organized

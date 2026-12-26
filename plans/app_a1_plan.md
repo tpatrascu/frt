@@ -5,7 +5,7 @@
 - **Results:** record them in `app_a1_results.md` in this directory
 - **Decided:** D1 to D6 ([section 4](#4-decisions)), accepted on 2026-12-25
 - **Waiting on you:** nothing
-- **Changed on 2026-12-26:** parameters of a `live_query!` are allowed everywhere, also inside a `JOIN`, after D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb)
+- **Changed on 2026-12-26:** parameters of a `live_query!` are allowed everywhere, also inside a `JOIN`, after D2 of the [plan for live queries](store_s2_plan.md#4-decisions-and-one-change-in-fdb). After D4 there, the store no longer checks keys, so `live_query!` does it ([phase C](#7-c--proc-macros-schema-queries-live_query-query-local_view)), and two rows with the same key in a snapshot end the query ([phase A](#5-a--countedbtree-and-livetable))
 
 ## 1. Goal
 
@@ -15,7 +15,7 @@ Three crates — `frt-app-schema`, `frt-app-macros` and `frt-app` — that give 
 
 - for random snapshots, deltas, resets and compactions, a `LiveTable` always equals the query's rows, order, positions and changed-column masks,
 - for random queries, parameters, deltas and staged edits, a `local_view!` in the app always equals the same SQL query run on real `fdb`,
-- wrong table names, wrong column names, mismatched types, `ORDER BY` without `LIMIT` in a live query, missing `key:`, missing `window:` on a `large` table, and refused SQL statements in `#[command]` all fail to compile with clear errors,
+- wrong table names, wrong column names, mismatched types, `ORDER BY` without `LIMIT` in a live query, missing `key:` or one that is not unique, missing `window:` on a `large` table, and refused SQL statements in `#[command]` all fail to compile with clear errors,
 - every planted mistake of [phase F](#10-f--prove-that-it-holds) is found, and performance on real Arrow columns is measured against the targets of [section 4 of the spec](../specs/frt_app.md#42-applying-a-bundle).
 
 | Part of this step | Not part of it | Comes in |
@@ -127,10 +127,11 @@ D1 to D6 were accepted on 2026-12-25.
      - `Snapshot` / `Reset`: replaces all chunks, rebuilds `by_key` and `order`, marks all prior chunk `BatchId`s released.
      - `Delta(ExecBatch)`: groups `-1` and `+1` rows by `R::Key` regardless of row order within the batch so `-1 old, +1 new` always produces a single `ChangedRow::Updated { key, columns: ColumnMask }` (or no event if identical), `+1` alone produces `Inserted`, and `-1` alone produces `Removed`.
      - Borrowing `get(&self, &key) -> Option<R::Borrowed<'_>>` and `at(&self, pos) -> Option<R::Borrowed<'_>>` binds the row lifetime to `&self`, so Rust statically forbids keeping a row across `apply_bundle(&mut self, ...)`.
+     - **Two rows with the same key (`DuplicateKey`):** in a `Delta`, the table needs a snapshot, as after every error. In a `Snapshot`, the declared key is wrong, so whoever feeds the table ends the query and reports the query, its key and the value that occurs twice. It never asks for another snapshot, because that would fail again and again. The rows on the screen stay.
 4. Write `background.rs`: for bundles with `> 1,000` changed rows or snapshots with `> 10,000` rows, `prepare_update` builds the next `by_key` / `order` on a worker thread while the old `LiveTable` remains readable, returning a `PreparedUpdate` swapped in O(1) via `commit_prepared`.
 5. Write `window.rs`: `WindowedLiveTable<R>` for `window:` queries on `large` tables — tracks the active range `[low, high]` around the requested visible viewport + prefetch margin, emits range changes on scroll, and pairs with the companion total-count value.
 
-**Exit check.** `CountedBTree` matches a sorted `Vec` across 100,000 random insert/remove/position operations and passes its structural invariant check at every step. `LiveTable` matches a reference `BTreeMap` across random `Snapshot`, `Delta` (including unordered `-1`/`+1`, cancelling edits, `NULL`s, `-0.0`, `NaN`) and `Reset` sequences; batches `< 64 KiB` release their `BatchId` immediately; chunks below 25% live compact and release; background swap produces identical state to synchronous apply; a `compile_fail` doctest confirms a `Row<'a>` cannot outlive `apply_bundle`.
+**Exit check.** `CountedBTree` matches a sorted `Vec` across 100,000 random insert/remove/position operations and passes its structural invariant check at every step. `LiveTable` matches a reference `BTreeMap` across random `Snapshot`, `Delta` (including unordered `-1`/`+1`, cancelling edits, `NULL`s, `-0.0`, `NaN`) and `Reset` sequences; batches `< 64 KiB` release their `BatchId` immediately; chunks below 25% live compact and release; background swap produces identical state to synchronous apply; a snapshot with a key that occurs twice is reported as such and leaves the rows as they were; a `compile_fail` doctest confirms a `Row<'a>` cannot outlive `apply_bundle`.
 
 ## 6. B — `schema.sql` parser and query analyzer
 
@@ -162,6 +163,16 @@ D1 to D6 were accepted on 2026-12-25.
      - Translates named parameters, runs `LocalQuery::new` against `schema.sql` tables.
      - If SQL contains top-level `ORDER BY` without `LIMIT`, emits a tailored compile error: `"ORDER BY without LIMIT is not allowed in live_query!; use `order: <column>` instead"`.
      - Requires `key: (...)`; verifies every `key:`, `order:` and `window:` column exists in `LocalQuery::columns()`.
+     - Refuses a `key:` that `schema.sql` does not prove to be unique, and names the columns that are missing. **Fixed** columns are those that `WHERE` compares with one parameter or constant by `=`, in parts connected by `AND`:
+
+       | Query | The key is unique if |
+       | --- | --- |
+       | One table, without `GROUP BY` | together with the fixed columns, it contains the primary key, or a `UNIQUE` whose columns cannot be `NULL`. So `key: (id)` is right with `WHERE space = $list.space` |
+       | With `GROUP BY` | it contains all grouping columns that are not fixed |
+       | A total without `GROUP BY` | always, because there is only one row |
+       | Joins, `UNION` and everything else | often not provable, so it is accepted. If it is wrong, the query ends as described in [phase A](#5-a--countedbtree-and-livetable) |
+
+       A column counts only if the result contains it unchanged, also under another name. In a `local_view!`, the `key:` of a query that it reads counts as the primary key.
      - If any input table (`LocalQuery::inputs()`) is marked `large` in `schema.sql`, requires `window: <col>` (compile error otherwise).
      - Runs `split.rs` to verify parameter positions and emit static query registration metadata (`SQL`, parameter types, split predicates, key/order columns, `LocalTable` output schema).
      - Generates the params struct, zero-copy `Row<'a>` accessor (returning `&'a str` / `&'a [u8]` / primitives, wrapped in `Option<T>` iff `ColumnMeta::nullable`), `Key` and `OrderKey` types, and `Row` trait impl.
@@ -171,7 +182,7 @@ D1 to D6 were accepted on 2026-12-25.
      - Standalone `local_view!` checks against `schema.sql` tables directly, or accepts an explicit `from OpenTasks(col: Type, ...)` clause and emits a `const` assertion comparing that signature against `OpenTasks::OUTPUT_SCHEMA` so any drift fails to compile.
 4. Error quality ([spec section 9.1](../specs/frt_app.md#91-developers-outside-the-team)): point every compile error directly at the offending SQL literal or identifier span, naming both the cause and how to fix it.
 
-**Exit check.** Example queries from [frt_app.md](../specs/frt_app.md) (`OpenTasks`, `AllEvents` with `window:`, `Found` local view over `OpenTasks`) compile cleanly and generate working `Row<'a>` types. `tests/compile_fail.rs` verifies compile errors (with helpful messages) for: wrong table name, wrong column name, wrong parameter type, `ORDER BY` without `LIMIT`, missing `key:`, missing `window:` on a `large` table, parameter alone in `ORDER BY` in `live_query!`, and schema drift in standalone `local_view!`.
+**Exit check.** Example queries from [frt_app.md](../specs/frt_app.md) (`OpenTasks`, `AllEvents` with `window:`, `Found` local view over `OpenTasks`) compile cleanly and generate working `Row<'a>` types. `tests/compile_fail.rs` verifies compile errors (with helpful messages) for: wrong table name, wrong column name, wrong parameter type, `ORDER BY` without `LIMIT`, missing `key:`, a `key:` that is not unique (one table without `space`, and a total without one of its grouping columns), missing `window:` on a `large` table, parameter alone in `ORDER BY` in `live_query!`, and schema drift in standalone `local_view!`. A key with a fixed column, one from a `UNIQUE`, and one of a join compile.
 
 ## 8. D — Runtime `LocalViewTable` (DBSP in the app)
 
@@ -182,7 +193,7 @@ D1 to D6 were accepted on 2026-12-25.
      - Accepts base deltas from source `LiveTable`s and/or staged key-edit changes from open `Stage`s.
      - Computes exact net Z-set deltas (`-1` only for rows currently present in the effective input, `+1` for new/updated rows; cancelling base-commit + stage-drop emits nothing!).
      - Calls `LocalView::apply`, drains `LocalChanges` immediately into the output `LiveTable<R>`, drops `LocalChanges`, and returns the output `ExecBatch` delta so downstream `LocalViewTable`s (views over views) can consume it at the same `Version`!
-   - **Error handling and rebuild:** if `LocalView::apply` fails (e.g. `MemoryLimitExceeded`, division by zero), leaves the output `LiveTable<R>` at its previous version, marks `stale = true`, reports the error, and refuses to apply further deltas until `rebuild()` creates a fresh `LocalView` from the current source snapshots.
+   - **Error handling and rebuild:** if `LocalView::apply` fails (e.g. `MemoryLimitExceeded`, division by zero), leaves the output `LiveTable<R>` at its previous version, marks `stale = true`, reports the error, and refuses to apply further deltas until `rebuild()` creates a fresh `LocalView` from the current source snapshots. If `create` or `rebuild()` fails with `DuplicateKey`, the view ends and is not built again.
    - **Parameter updates (`set_params`):** builds a new `LocalView` with the new parameter values (supporting an `Arc<AtomicBool>` cancel token so typing a new search letter cancels an in-flight background rebuild for a slow join).
    - **Multiple views in one frame:** `LocalViewSet` updates all views in topological order for one `Version` so a list and its local sum/filter always show the same version.
 

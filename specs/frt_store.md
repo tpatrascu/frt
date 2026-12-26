@@ -4,7 +4,7 @@
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
-**Changed on 2026-12-26:** [4.2](#42-one-view-for-many-parameters) follows the decisions D1 to D3 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
+**Changed on 2026-12-26:** [4.1](#41-at-installation), [4.2](#42-one-view-for-many-parameters) and [5.1](#51-what-waits) follow the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -13,7 +13,7 @@ The store is the only process that opens a database. It turns fdb, which is a li
 
 - **fdb decides what an app may read and change.** The store says which app is asking, and never decides that itself ([section 3](#3-sessions-and-rights)).
 - **Live queries** are followed step by step. All open lists of an app that differ only in their parameters share one source, which keeps no rows. Totals and joins get a view for each set of values ([section 4](#4-registered-queries)).
-- **Changes wait in the store,** merged by key, until the app takes them ([section 5](#5-live-groups)).
+- **Changes wait in the store,** merged, until the app takes them ([section 5](#5-live-groups)).
 - **All writes go through one thread,** in one transaction each, together with the record for other devices ([section 6](#6-writing)). With a disk sync, this takes 2.5 ms until the app sees the change.
 - **Large content** such as 3D models of many GB lies next to the database, cut into parts that are read without a copy ([section 9](#9-large-objects)).
 
@@ -85,8 +85,9 @@ The store prepares each query of a package once, in a session of that app:
 
 1. **fdb checks the rights.** A forbidden table or column looks as if it did not exist, and ends the installation.
 2. **Split it** into what fdb follows and what the store checks itself ([4.2](#42-one-view-for-many-parameters)).
-3. **Find the key.** Each live query needs columns that identify a row: the primary key of its table, or the grouping columns. Without them it is refused.
-4. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape, such as `ROW_NUMBER()` over a whole table, gives a warning to the developer.
+3. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape, such as `ROW_NUMBER()` over a whole table, gives a warning to the developer.
+
+**The store does not ask for a key.** Only the app needs one, to see that an old and a new row belong together, so [`live_query!`](frt_app.md#3-queries) demands it. A wrong key harms only the app that declares it.
 
 ### 4.2 One view for many parameters
 
@@ -146,13 +147,15 @@ All live queries of an app on one database form a group and always show the same
 
 ### 5.1 What waits
 
-For each live query, the store keeps a table of what has changed since the last `Take`:
+For each live query, the store keeps what has changed since the last `Take`:
 
 ```text
-key  ->  (row at the last Take, or nothing;  row now, or nothing)
+row  ->  how often it was added, minus how often it was removed
 ```
 
-A new change replaces only the second part. If both parts are equal, the entry disappears. Ticking a box and unticking it again therefore leaves nothing to deliver.
+A changed row is two entries: the old one with `-1` and the new one with `+1`. An entry that reaches zero disappears. Ticking a box and unticking it again therefore leaves nothing to deliver.
+
+**Changes are merged by the whole row, not by a key.** That is also correct for rows that occur twice, for example in a join. Values are compared bit by bit, so that `-0.0` and `NaN` neither get lost nor stay for ever.
 
 If more than 4 MiB wait, or more rows than a new snapshot would have, the table is dropped and the query is marked for `Reset`. **A hidden app therefore costs a fixed amount of memory,** however long it is hidden.
 
