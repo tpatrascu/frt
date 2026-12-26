@@ -76,7 +76,7 @@ pub(crate) fn done(id: u64) -> RowStep {
     update(id, &[("done", Value::Bool(true))])
 }
 
-fn batch(steps: Vec<RowStep>) -> ChangeBatch {
+pub(crate) fn batch(steps: Vec<RowStep>) -> ChangeBatch {
     let steps = steps.into_iter().map(BatchStep::Row).collect();
     ChangeBatch { steps }
 }
@@ -837,7 +837,7 @@ fn an_app_that_is_too_fast_gets_busy() {
 }
 
 /// Holds up the writer until the result is dropped.
-fn hold(store: &Store) -> impl Drop + use<> {
+pub(crate) fn hold(store: &Store) -> impl Drop + use<> {
     struct Held(Arc<Barrier>);
     impl Drop for Held {
         fn drop(&mut self) {
@@ -1144,7 +1144,7 @@ fn hook(store: &Store, hook: impl Fn(Point) -> Result<(), SyncError> + Send + Sy
     store.set_write_hook(Some(Arc::new(hook)));
 }
 
-fn with_signal(grant: &Grant) -> (Test, Receiver<()>) {
+pub(crate) fn with_signal(grant: &Grant) -> (Test, Receiver<()>) {
     let (signal, received) = mpsc::channel();
     let settings = Settings {
         on_reopen: Some(Arc::new(move || signal.send(()).unwrap())),
@@ -1153,7 +1153,7 @@ fn with_signal(grant: &Grant) -> (Test, Receiver<()>) {
     (Test::with(grant, settings), received)
 }
 
-fn signalled(received: &Receiver<()>) {
+pub(crate) fn signalled(received: &Receiver<()>) {
     received.recv_timeout(Duration::from_secs(10)).unwrap();
 }
 
@@ -1389,11 +1389,24 @@ fn after_an_unknown_commit_the_store_must_be_opened_again() {
         drop((test.app, test.store));
         let store = open(test.dir.path());
         let app = store.open_app(APP, &[]).unwrap();
-        for number in [1, 2, 1] {
+        let price = "SELECT price FROM tasks WHERE space = 7 AND id = 1";
+        for _ in 0..2 {
+            let sent = app.submit(SESSION, 1, more()).unwrap().wait();
+            assert!(matches!(sent, Ok(Submitted::Committed { .. })));
+            assert_eq!(number(&store, price), 51, "{at:?}");
+            assert_eq!(outbox(&store), 1);
+            let answers = store
+                .own()
+                .run("SELECT app, session, last, before FROM frt_answers");
+            assert_eq!(
+                answers,
+                vec![[APP.0, SESSION, 1, 1].map(fdb::Value::UInt64)]
+            );
+        }
+        for number in [2, 1] {
             let sent = app.submit(SESSION, number, more()).unwrap().wait();
             assert!(matches!(sent, Ok(Submitted::Committed { .. })));
         }
-        let price = "SELECT price FROM tasks WHERE space = 7 AND id = 1";
         assert_eq!(number(&store, price), 52, "{at:?}");
     }
 }

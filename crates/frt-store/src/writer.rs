@@ -202,7 +202,9 @@ impl Writer {
         let (sender, receiver) = channel();
         let own = Arc::clone(&self.own);
         let job = Box::new(move || {
-            let _ = sender.send(job(&own));
+            if !own.must_reopen() {
+                let _ = sender.send(job(&own));
+            }
         });
         self.add(source, usize::MAX, job)?;
         Ok(receiver)
@@ -286,6 +288,9 @@ impl Writer {
         app: &Inner,
         work: impl FnOnce(&mut Call<'_>) -> Result<T, Refusal>,
     ) -> Result<T, Answer> {
+        if self.own.must_reopen() {
+            return Err(Answer::Closed);
+        }
         // Until the batch is saved, neither rights nor roles can change.
         let all_rights = self.own.keep_rights();
         let rights = all_rights.get(&app.id).filter(|_| !app.shared.is_removed());
@@ -323,6 +328,7 @@ impl Writer {
             Ok(done) => Ok(done),
             Err(Refusal::Conflict(conflict)) => Ok(T::conflict(conflict)),
             Err(Refusal::Rejected(reject)) => Ok(T::rejected(reject)),
+            Err(Refusal::Closed) => Err(Answer::Closed),
             Err(Refusal::App(err)) => match answer(&err) {
                 Answer::Denied => {
                     app.write_log(&checker.session, &err);
@@ -447,6 +453,10 @@ impl Writer {
                     };
                     let (app, token) = (call.app, call.token);
                     let found = (call.checker).compute(app, *statement, params, &before, token);
+                    // A fatal apply or rollback takes precedence over a simultaneous timeout.
+                    if self.own.must_reopen() {
+                        return Err(Refusal::Closed);
+                    }
                     if token.is_cancelled() {
                         return Err(Reject::Timeout.into());
                     }
@@ -623,6 +633,7 @@ impl Outcome for Previewed {
 
 /// Why a batch is not saved.
 enum Refusal {
+    Closed,
     Conflict(Conflict),
     Rejected(Reject),
     /// The app no longer has the rights for a statement. The text says which, for the log.

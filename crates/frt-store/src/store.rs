@@ -46,6 +46,8 @@ pub struct Settings {
     /// After so many bytes in the log, the store does not wait for a pause to begin a new one.
     pub max_log_bytes: u64,
     pub log: Log,
+    #[cfg(test)]
+    pub(crate) mutation_hook: Option<crate::own::MutationHook>,
     /// Called once on the writer thread when this database needs reopening, after the
     /// current job has finished and waiting jobs have been released. Only signal the host.
     /// Do not wait, call the store or drop it here. See [`Store::reopen_reason`].
@@ -70,6 +72,8 @@ impl Default for Settings {
             max_log_bytes: 64 << 20,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
             on_reopen: None,
+            #[cfg(test)]
+            mutation_hook: None,
         }
     }
 }
@@ -122,7 +126,14 @@ impl Store {
         config.exec.in_memory_view_user_budget_bytes = 64 << 20;
         // A durable view of an app could make the commits of everybody fail.
         config.exec.user_views_in_memory_only = true;
-        let own = Arc::new(Own::open(path, config, schema, identity)?);
+        let own = Arc::new(Own::open(
+            path,
+            config,
+            schema,
+            identity,
+            #[cfg(test)]
+            settings.mutation_hook,
+        )?);
         let times = Times {
             pause: settings.housekeeping_pause,
             query_open_time: settings.query_open_time,
@@ -274,7 +285,8 @@ impl Store {
     }
 
     /// Do something with the database that the store cannot do yet, while nobody else writes. `None`
-    /// if the store can write nothing anymore. Only for measurements.
+    /// if the store can write nothing anymore. Only for measurements and demo setup. The caller
+    /// must propagate failures since the store cannot inspect the result of an arbitrary job.
     pub fn run_unlimited<T: Send + 'static>(&self, job: UnlimitedJob<T>) -> Option<T> {
         (self.writer).run(Source::Sync, move |own| own.run_unlimited(job))
     }

@@ -114,6 +114,28 @@ pub(crate) enum Moment {
 #[cfg(test)]
 type Hook = Box<dyn FnMut(Moment) + Send>;
 
+/// Calls at which tests can substitute a database failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    App,
+    Rights,
+    Delete(&'static str),
+    Role,
+    RequestIndex,
+    ForgetIndex,
+    Space,
+    Begin,
+    Apply,
+    Rollback,
+    CreateIndex,
+    DropIndex,
+    Checkpoint,
+    Vacuum,
+}
+
+#[cfg(test)]
+pub(crate) type MutationHook = Arc<dyn Fn(Mutation) -> fdb::Result<()> + Send + Sync>;
+
 /// Called at every [`Point`] of a transaction that saves a change. Only for tests, which can let
 /// it fail or copy the files as they are then.
 pub type WriteHook = Arc<dyn Fn(Point) -> SyncResult<()> + Send + Sync>;
@@ -209,6 +231,8 @@ pub(crate) struct Own {
     write_hook: Mutex<Option<WriteHook>>,
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<Hook>>,
+    #[cfg(test)]
+    pub(crate) mutation_hook: Mutex<Option<MutationHook>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -229,6 +253,7 @@ impl Own {
         config: DbConfig,
         schema: StoreSchema,
         identity: Identity,
+        #[cfg(test)] mutation_hook: Option<MutationHook>,
     ) -> Result<Self> {
         let db = Arc::new(Database::open(path, config)?);
         // Before any app has rights, because all tables share one namespace.
@@ -274,6 +299,8 @@ impl Own {
             write_hook: Mutex::new(None),
             #[cfg(test)]
             hook: Mutex::new(None),
+            #[cfg(test)]
+            mutation_hook: Mutex::new(mutation_hook),
         };
         own.check_cdc();
         own.writable()?;
@@ -348,11 +375,62 @@ impl Own {
     ///
     /// Until [`Own::end_trying`], nobody else can write the rows that are changed in it.
     pub(crate) fn start_trying(&self, session: &mut SqlSession) -> fdb::Result<()> {
-        transaction(session, "BEGIN", &TRYING)
+        self.trying(session, Mutation::Begin, |session| {
+            transaction(session, "BEGIN", &TRYING)
+        })
+    }
+
+    pub(crate) fn apply(
+        &self,
+        session: &mut SqlSession,
+        delta: &[fdb::IngestDelta],
+    ) -> fdb::Result<()> {
+        self.trying(session, Mutation::Apply, |session| {
+            session.apply_zset(delta).map(|_| ())
+        })
     }
 
     pub(crate) fn end_trying(&self, session: &mut SqlSession) -> fdb::Result<()> {
-        transaction(session, "ROLLBACK", &TRYING)
+        self.trying(session, Mutation::Rollback, |session| {
+            transaction(session, "ROLLBACK", &TRYING)
+        })
+    }
+
+    fn trying(
+        &self,
+        session: &mut SqlSession,
+        point: Mutation,
+        call: impl FnOnce(&mut SqlSession) -> fdb::Result<()>,
+    ) -> fdb::Result<()> {
+        // Even a failed apply that stopped the writer still needs its rollback.
+        if point != Mutation::Rollback && self.must_reopen() {
+            return Err(fdb::Error::Cancelled);
+        }
+        #[cfg(test)]
+        if let Err(err) = self.attempt(point) {
+            // Simulate the pair returned by a user session, including private errors.
+            return match err {
+                fdb::Error::RecoveryRequired(_) | fdb::Error::Io(_) => {
+                    self.tried(Err(fdb::Error::Withheld), || Some(Arc::new(err)))
+                }
+                _ => self.tried(Err(err), || None),
+            };
+        }
+        self.tried(call(session), || session.last_original_error())
+    }
+
+    fn tried(
+        &self,
+        result: fdb::Result<()>,
+        original: impl FnOnce() -> Option<Arc<fdb::Error>>,
+    ) -> fdb::Result<()> {
+        // This session belongs to one checker. Only consult its last error for the
+        // call that just returned Withheld, before another call can overwrite it.
+        if let Err(err) = &result {
+            let cause = matches!(err, fdb::Error::Withheld).then(original).flatten();
+            self.observe_fdb_error(cause.as_deref().unwrap_or(err));
+        }
+        result
     }
 
     /// The rights of all apps and the roles stay as they are while the guard exists.
@@ -370,7 +448,9 @@ impl Own {
     fn change_rights(&self, statements: &[String], app: AppId, new: Option<Rights>) -> Result<()> {
         let statements: Vec<_> = statements.iter().map(String::as_str).collect();
         let mut rights = self.rights.write().unwrap_or_else(|err| err.into_inner());
-        self.written(|| self.store.db().change_rights(&statements))?;
+        self.written(Mutation::Rights, || {
+            self.store.db().change_rights(&statements)
+        })?;
         match new {
             Some(new) => rights.insert(app, Arc::new(new)),
             None => rights.remove(&app),
@@ -401,7 +481,7 @@ impl Own {
             bytes(now),
             bytes(next),
         ];
-        self.written(|| {
+        self.written(Mutation::App, || {
             host.execute_params(
                 "INSERT INTO frt_apps (app, state, grant_now, grant_next) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (app) DO UPDATE SET state = excluded.state,
@@ -416,7 +496,9 @@ impl Own {
     fn delete_app(&self, host: &mut SqlSession, app: AppId) -> Result<()> {
         for table in [ANSWERS, USAGE, INDEXES, APPS] {
             let sql = format!("DELETE FROM {table} WHERE app = $1");
-            self.written(|| host.execute_params(&sql, &[fdb::Value::UInt64(app.0)]))?;
+            self.written(Mutation::Delete(table), || {
+                host.execute_params(&sql, &[fdb::Value::UInt64(app.0)])
+            })?;
         }
         Ok(())
     }
@@ -568,7 +650,7 @@ impl Own {
         ];
         // A change that was allowed by the old role is saved before this returns, or never.
         let _alone = self.rights.write().unwrap_or_else(|err| err.into_inner());
-        self.written(|| match role {
+        self.written(Mutation::Role, || match role {
             Some(role) => {
                 let row = [
                     key[0].clone(),
@@ -631,7 +713,9 @@ impl Own {
         // If only a part of this is written, it is written when the app is opened again.
         for name in wanted.difference(&before) {
             let sql = "INSERT INTO frt_indexes (name, app) VALUES ($1, $2)";
-            self.written(|| host.execute_params(sql, &index_row(name, app)))?;
+            self.written(Mutation::RequestIndex, || {
+                host.execute_params(sql, &index_row(name, app))
+            })?;
         }
         self.forget_indexes(&mut host, app, before.difference(&wanted))?;
         if wanted != before {
@@ -654,7 +738,9 @@ impl Own {
     ) -> Result<()> {
         for name in names {
             let sql = "DELETE FROM frt_indexes WHERE name = $1 AND app = $2";
-            self.written(|| host.execute_params(sql, &index_row(name, app)))?;
+            self.written(Mutation::ForgetIndex, || {
+                host.execute_params(sql, &index_row(name, app))
+            })?;
         }
         Ok(())
     }
@@ -709,7 +795,7 @@ impl Own {
         // A session, because `Database::create_index` cannot be cancelled.
         let mut session = SqlSession::new(Arc::clone(self.store.db()));
         session.set_cancel_token(Some(token.clone()));
-        session.execute(&sql)?;
+        self.maintain(Mutation::CreateIndex, || session.execute(&sql))?;
         self.renew_plans();
         self.at(Moment::IndexCreated);
         Ok(())
@@ -722,7 +808,7 @@ impl Own {
         let Ok(_alone) = self.rights.try_write() else {
             return Ok(false);
         };
-        match self.store.db().drop_index(name) {
+        match self.maintain(Mutation::DropIndex, || self.store.db().drop_index(name)) {
             Ok(()) | Err(fdb::Error::IndexNotFound(_)) => {}
             Err(fdb::Error::TransactionsActive(_)) => return Ok(false),
             Err(err) => return Err(err),
@@ -767,13 +853,15 @@ impl Own {
     /// Clean about so many pages of a table. The next call goes on from there.
     pub(crate) fn vacuum_step(&self, table: &str, pages: usize) -> fdb::Result<VacuumStep> {
         let db = self.store.db();
-        db.vacuum_step(db.table_id(table)?, pages)
+        self.maintain(Mutation::Vacuum, || {
+            db.vacuum_step(db.table_id(table)?, pages)
+        })
     }
 
     /// Returns whether the log begins again. It cannot while anybody has a transaction.
     pub(crate) fn checkpoint(&self) -> fdb::Result<bool> {
         let before = self.log_written();
-        self.store.db().checkpoint()?;
+        self.maintain(Mutation::Checkpoint, || self.store.db().checkpoint())?;
         // Everything in a new log was written since then.
         let bytes = self.log_bytes();
         Ok(bytes <= self.log_written() - before)
@@ -814,21 +902,35 @@ impl Own {
     pub(crate) fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
         let person = PersonKey::from_u64_id(self.identity.person.0);
         self.writable()?;
-        let result =
-            self.member(space)
-                .create_for_store(&mut self.store.space(space), home, person);
+        let result = self
+            .attempt(Mutation::Space)
+            .map_err(SyncError::from)
+            .and_then(|()| {
+                self.member(space)
+                    .create_for_store(&mut self.guarded_tx(space), home, person)
+            });
         Ok(self.observe_write(result)?)
     }
 
-    pub(crate) fn begin(&self, space: u64) -> OwnTx<'_> {
+    /// Saving a batch or creating a space takes several calls into fdb. Stop
+    /// between them, but never turn a completed commit into a failure.
+    fn guarded_tx(&self, space: u64) -> FdbTx<'_> {
         let mut tx = self.store.space(space);
-        if let Some(hook) = lock(&self.write_hook).clone() {
-            tx.set_hook(Some(Box::new(move |point| hook(point))));
-        }
+        let hook = lock(&self.write_hook).clone();
+        tx.set_hook(Some(Box::new(move |point| {
+            if matches!(point, Point::Write | Point::Commit) {
+                self.writable()?;
+            }
+            hook.as_ref().map_or(Ok(()), |hook| hook(point))
+        })));
+        tx
+    }
+
+    pub(crate) fn begin(&self, space: u64) -> OwnTx<'_> {
         OwnTx {
             member: self.member(space),
             own: self,
-            tx,
+            tx: self.guarded_tx(space),
         }
     }
 
@@ -906,10 +1008,50 @@ impl Own {
         result
     }
 
+    fn attempt(&self, _point: Mutation) -> fdb::Result<()> {
+        #[cfg(test)]
+        {
+            let hook = lock(&self.mutation_hook).clone();
+            if let Some(hook) = hook {
+                return hook(_point);
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_fdb_error(&self, err: &fdb::Error) {
+        if matches!(
+            err,
+            fdb::Error::RecoveryRequired(_)
+                | fdb::Error::CommitOutcomeUnknown { .. }
+                | fdb::Error::CommittedWithDegradedCdc { .. }
+        ) {
+            self.request_reopen(err.to_string());
+        }
+    }
+
+    /// Keep the typed error for housekeeping. In particular, a job on the writer
+    /// must stop it here, before sending the result back to the housekeeping thread.
+    fn maintain<T>(
+        &self,
+        point: Mutation,
+        write: impl FnOnce() -> fdb::Result<T>,
+    ) -> fdb::Result<T> {
+        if self.must_reopen() {
+            return Err(fdb::Error::Cancelled);
+        }
+        let result = self.attempt(point).and_then(|()| write());
+        if let Err(err) = &result {
+            self.observe_fdb_error(err);
+        }
+        self.check_cdc();
+        result
+    }
+
     /// Host statements have no return value. A degraded commit still succeeded.
-    fn written<T>(&self, write: impl FnOnce() -> fdb::Result<T>) -> Result<()> {
+    fn written<T>(&self, point: Mutation, write: impl FnOnce() -> fdb::Result<T>) -> Result<()> {
         self.writable()?;
-        let result = match write() {
+        let result = match self.attempt(point).and_then(|()| write()) {
             Ok(_) => Ok(()),
             Err(err @ fdb::Error::CommittedWithDegradedCdc { .. }) => {
                 self.request_reopen(err.to_string());

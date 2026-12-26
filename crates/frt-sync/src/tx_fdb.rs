@@ -653,7 +653,8 @@ impl<'a> FdbTx<'a> {
         self.txn.get_mut().expect("begun above")
     }
 
-    /// For tests, which can let any call of fdb fail or copy the files as they are at that moment.
+    /// The store checks whether it may still write here. Tests can also fail
+    /// individual calls or copy the files as they are at that moment.
     pub fn set_hook(&mut self, hook: Option<Hook<'a>>) {
         self.hook = hook;
     }

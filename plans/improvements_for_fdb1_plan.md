@@ -9,11 +9,11 @@
 | Proposal | Finding | Work |
 | --- | --- | --- |
 | 1. Build | `ViewWithoutContents` was handled in `5f7bdd7`. FI-21 added `Panicked` | A is included with this plan |
-| 2. Reopen | FI-20 fixed the failed log append. The store now records the first reason to reopen and signals once | [B done](improvements_for_fdb1_results.md). C extends coverage, D with [broker B3](../specs/frt_broker.md) |
+| 2. Reopen | FI-20 fixed the failed log append. The store now stops writes, retains the first reason and signals once | [B and C done](improvements_for_fdb1_results.md). D with [broker B3](../specs/frt_broker.md) |
 | 3. Snapshot version | FI-25 is available. The loop around `BEGIN` remains | E can start after A |
 | 4. One batch ahead | FI-24 removes unrelated grant interruptions. Index changes and end-of-stream handling still need tests | F can start after A. Keep the current reader if the tests fail |
 
-Prioritize C next. It completes coverage for an embedded store even before the broker can replace a process. Ship the host exit and broker restart together. E and F need no broker work.
+The embedded store now signals when its owner must reopen it. Ship the host exit and broker restart together in D. E and F need no broker work.
 
 ## 2. A — Upgrade and keep the existing contracts
 
@@ -24,7 +24,7 @@ Prioritize C next. It completes coverage for an embedded store even before the b
 
 ## 3. B — Decide once when to reopen
 
-**Done** with fdb `312142a`. See [results and remaining paths](improvements_for_fdb1_results.md).
+**Done** with fdb `312142a`. See [results](improvements_for_fdb1_results.md).
 
 In [sync errors](../crates/frt-sync/src/errors.rs), preserve `RecoveryRequired` as a distinct error through both `From<fdb::Error>` and `committed`. Use a name such as `RecoveryRequired` instead of grouping ordinary I/O with it. Cover both conversion paths with unit tests.
 
@@ -40,6 +40,8 @@ In [sync errors](../crates/frt-sync/src/errors.rs), preserve `RecoveryRequired` 
 3. Test two simultaneous causes, a normal save in progress, panic before and during saving, and a successful save racing another failure. Assert one notification and a flag that stays set until a fresh open. A degraded commit must remain visible after reopen.
 
 ## 4. C — Cover every write path
+
+**Done** with fdb `312142a`. See [fault injection, replay and checks](improvements_for_fdb1_results.md#c--cover-every-write-path).
 
 Check before admitting each mutation and record the result before converting it to text, retrying or returning. A call already inside fdb may finish. Allow required rollback and cleanup. No later mutation may start after the stop is observed.
 

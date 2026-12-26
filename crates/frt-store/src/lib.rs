@@ -28,6 +28,8 @@ mod housekeeping_tests;
 #[cfg(test)]
 mod query_tests;
 #[cfg(test)]
+mod reopen_tests;
+#[cfg(test)]
 mod rights_tests;
 #[cfg(test)]
 mod statement_tests;

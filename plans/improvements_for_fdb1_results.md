@@ -40,6 +40,50 @@ Cargo used the local dependency cache with `--offline`.
 
 An earlier store run could not start the idle and memory binaries during a concurrent rebuild (`Permission denied`). Both ran and passed in the full rerun.
 
+## C — Cover every write path
+
+**Implemented** on 2026-12-26 against FRT `efd9fac` and fdb `312142a`. Tests used fresh temporary databases. Reopen tests reused the same files within each case.
+
+The [writer](../crates/frt-store/src/writer.rs) checks the stop again at dispatch. [Own](../crates/frt-store/src/own.rs) also checks each write and commit inside a batch save or space creation. If a call is already in progress, it can finish. If more writes are needed, dropping the unfinished transaction rolls it back. A commit already admitted can succeed and return its version.
+
+The [checker](../crates/frt-store/src/app.rs) runs temporary writes through `Own`. On `Withheld` it inspects the original of that call before rollback or session replacement. Rollback is still allowed after a stop. A fatal error takes precedence over a simultaneous batch timeout. The read-only `check_zset` path is unchanged.
+
+[Housekeeping](../crates/frt-store/src/housekeeping.rs) keeps the diagnostic in `last_error`. Index drops and checkpoint retries run on the writer, which records a fatal error before handing the result back to housekeeping. The existing per-statement host checks and [demo setup](../crates/frt-broker/src/store_host.rs) already propagated failures. An unrestricted job can still hide errors in its return value, so only measurements and demo setup use it outside tests.
+
+### Fault injection and replay
+
+The [new tests](../crates/frt-store/src/reopen_tests.rs) inject `RecoveryRequired` and `CommitOutcomeUnknown` at individual calls. For restricted sessions they simulate the `Withheld` and original error pair for recovery and ordinary I/O. Tests count attempts, check that later writes cannot start, run a query and verify one notification.
+
+| Case | Observed behavior |
+| --- | --- |
+| Host role change fails while the writer is occupied | Queued submit and preview return `Closed`. The unrestricted job never runs |
+| Installation, rights change, removal, index request or removal, space creation | Processing stops at the failed statement, including failures partway through a sequence |
+| Grant change interrupted twice | The first reopen fails during grant completion. The next open completes the requested change |
+| Temporary begin, apply or rollback during submit and preview | The app gets `Closed`. Rows and bookkeeping stay unchanged. A failed apply still reaches rollback |
+| Checkpoint fails during another operation | A temporary transaction rolls back. A batch or space creation interrupted between writes reaches neither a second write nor commit |
+| Index creation and drop, second vacuum step, direct and writer checkpoints | The first fatal error survives in both the store and housekeeping. No further maintenance starts |
+| I/O, write conflict, full database and cancellation | A subsequent preview and a real batch commit succeed without reopening |
+
+The [unknown commit test](../crates/frt-store/src/write_tests.rs) injects a failure immediately before or after a real commit. In both cases the test reopens the database and submits the same change twice under app 17, session 99 and number 1. The price increases once from 50 to 51. There is one outbox entry and exactly one `frt_answers` row with `last = 1` and `before = 1`. Number 2 and a further replay of number 1 leave the price at 52.
+
+### Verification
+
+Cargo used the local dependency cache with `--offline`.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed |
+| `cargo check --locked --workspace --all-targets` | Passed |
+| `cargo clippy --locked -p frt-store -p frt-sync --all-targets` | No warnings |
+| `cargo test --locked -p frt-store --lib reopen_tests -- --test-threads=3` | 8 passed |
+| `cargo test --locked --release -p frt-sync --lib` | 116 passed |
+| `cargo test --locked -p frt-app --features in-process-store --test in_process` | 16 passed |
+| `cargo test --locked -p frt-store --no-fail-fast -- --test-threads=2` | 141 unit tests and 4 integration tests passed. One integration timing failure, six ignored by default |
+| `cargo test --locked -p frt-store --test hostile -- --test-threads=1 --nocapture` | All 3 enabled hostile-app tests passed |
+| `cargo test --locked -p frt-store --test idle -- --ignored --test-threads=1` | The one-minute idle test passed. Five other ignored tests remain unrun |
+
+The [hostile-app test](../crates/frt-store/tests/hostile.rs) `a_hostile_app_does_not_stop_another_one` exceeded its 800 ms write limit when run alongside other load tests. Its longest write took 867 ms in an earlier run with three test threads and 1,115 ms with two. With one test thread it took 510 ms and passed. The timing limit is unchanged. The concurrent runs remain a performance concern.
+
 ### Remaining work
 
-Phase C still needs to cover temporary writes and rollback in user sessions, errors from individual maintenance operations, and fault injection across host operations. The shared host statement helper, space creation and the writer queue already use the decision. An unrestricted job can still hide an error in its return value. Phase D connects the signal to the host and broker for automatic restart.
+Phase D connects the signal to the host and broker for automatic process replacement. The B3 sandbox checks belong to that phase. An embedded host must still close and reopen its store.

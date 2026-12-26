@@ -48,7 +48,8 @@ pub struct Housekept {
     /// Tables that were cleaned completely.
     pub vacuums: u64,
     pub checkpoints: u64,
-    /// The store works without what has failed here, but slower or with larger files.
+    /// A failed task can slow the store down or leave larger files. Check
+    /// [`Store::needs_reopening`](crate::store::Store::needs_reopening) before retrying.
     pub last_error: Option<String>,
 }
 
@@ -505,7 +506,7 @@ impl Housekeeping {
 
     fn checkpoint(&self, notes: &mut Notes, writer: &Writer) -> fdb::Result<()> {
         let mut new_log = self.own.checkpoint()?;
-        if !new_log && !lock(&self.state).queries {
+        if !new_log && !self.own.must_reopen() && !lock(&self.state).queries {
             // Then it was a batch. All others wait for this one, but there is little left to do.
             let again = writer.run(Source::Housekeeping, Own::checkpoint);
             new_log = again.transpose()?.unwrap_or(false);

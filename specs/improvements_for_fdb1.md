@@ -10,7 +10,7 @@
 | # | Change | Status |
 | --- | --- | --- |
 | [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done |
-| [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phase B done](../plans/improvements_for_fdb1_results.md). Phase C covers remaining writes. Automatic restart belongs to [broker B3](frt_broker.md) |
+| [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phases B and C done](../plans/improvements_for_fdb1_results.md). Automatic restart belongs to [broker B3](frt_broker.md) |
 | [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | Ready with FI-25 |
 | [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | Test index changes and byte limits first. FI-24 is available |
 
@@ -24,15 +24,17 @@ The exhaustive matches in [frt-sync](../crates/frt-sync/src/errors.rs) and [frt-
 
 **Problem.** [FI-20 fixed the lost commits after a failed log write](../../fdb/plans/frt_improvements_results.md#21-fi-20--what-could-not-be-logged-is-not-in-the-log). An ordinary `Io` can stay a device error. A table can still return `RecoveryRequired` for every subsequent change until the database is opened again.
 
-**After phase B**
+**After phase C**
 
 | Case | Today |
 | --- | --- |
 | Ordinary `Io` while saving a batch | `Error::Device`. The app gets `Internal` and can try again |
 | `RecoveryRequired`, an unknown outcome or a panic during the save | The writer stops. The failed batch and waiting batches get `Closed`. The host can inspect `Store::reopen_reason()` |
-| Temporary writes while trying a statement or preview | A user session can return `Withheld`. The host can inspect `last_original_error()` |
-| `RecoveryRequired` in housekeeping | Only a text in `last_error` |
+| Temporary writes while trying a statement or preview | The checker inspects the original of a `Withheld` error immediately. A fatal apply or rollback returns `Closed` to the app and keeps the reason private |
+| Recovery or unknown outcome during housekeeping | The executing thread stops writes. Housekeeping keeps `last_error` and suspends retries |
 | Recovery or unknown outcome during a host statement through `Own::written` or space creation | The caller gets the error and the store requests reopening |
+| Failure while completing a pending grant on startup | Opening fails. A later open resumes the pending grant |
+| `run_unlimited` | Dispatch stops with the writer. Jobs already admitted must propagate their own errors |
 | Degraded CDC at a batch or host commit | The commit counts as saved. The store requests reopening |
 | Reopen requested | The writer calls `Settings::on_reopen` once if set. [The broker host](../crates/frt-broker/src/store_host.rs) still needs to connect it in phase D |
 

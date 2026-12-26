@@ -617,6 +617,9 @@ impl Checker {
         limited.map_err(Failure::Running)?;
         let mut result = self.compute_once(app, number, &params, before, token);
         for _ in 0..REPEATS {
+            if app.own.must_reopen() {
+                break;
+            }
             match &result {
                 Err(Failure::Preparing(err) | Failure::Running(err)) if is_outdated(err) => {}
                 _ => break,
@@ -654,7 +657,7 @@ impl Checker {
         }
         app.own.start_trying(session).map_err(Failure::Running)?;
         app.own.count_dead(before);
-        let result = match session.apply_zset(&delta) {
+        let result = match app.own.apply(session, &delta) {
             Ok(_) => steps(statement, session, prepared, params),
             Err(err) => Err(Failure::Running(err)),
         };
