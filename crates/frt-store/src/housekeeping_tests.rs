@@ -806,7 +806,6 @@ fn housekeeping_changes_no_content() {
 /// Of a row that changes, fdb keeps all versions since the oldest query began, and they must fit on
 /// one page. Every batch changes the row of its space.
 #[test]
-#[ignore = "waits for fdb, which must drop versions that no transaction sees"]
 fn writing_goes_on_during_a_long_query() {
     let mut test = Test::with(&all(), fast());
     many_tasks(&test.store, 20_000);

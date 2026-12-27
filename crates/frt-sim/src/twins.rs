@@ -8,9 +8,6 @@
 //! **Not compared** are the numbers of versions. An app may see that something was written, but not
 //! what. An app may also learn that a key or a unique value is taken, if it could insert it
 //! otherwise. Then whatever is in the way is removed, and the same call must have the same answer.
-//!
-//! **One difference comes from fdb** and is only counted, see [`Pair::is_known`]. Once fdb has changed,
-//! the exception must go.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -60,12 +57,11 @@ pub struct Counts {
     happened: BTreeMap<&'static str, u64>,
 }
 
-const NAMES: [&str; 24] = [
+const NAMES: [&str; 23] = [
     "query: rows",
     "query: no rows",
     "query: computing failed",
     "query: refused at installation",
-    "only one has failed, without a visible row",
     "statement: refused at installation",
     "preview: changes",
     "preview: nothing to change",
@@ -99,8 +95,8 @@ impl Counts {
     }
 
     pub fn too_rare(&self) -> Vec<&'static str> {
-        (self.all().into_iter())
-            .filter(|(name, _)| *name != "only one has failed, without a visible row")
+        self.all()
+            .into_iter()
             .filter(|(_, count)| *count < self.calls / 5_000)
             .map(|(name, _)| name)
             .collect()
@@ -499,27 +495,21 @@ impl Pair {
     ///
     /// `ask` gets the number of steps of the batch to try. The store checks the steps before each
     /// statement on their own, so `parts` has these numbers, and then the number of all steps.
-    ///
-    /// Returns `None` for the [known](Self::is_known) difference.
     fn compare(
         &mut self,
         counts: &mut Counts,
         parts: &[usize],
         ask: impl Fn(&mut Twin, usize) -> Result<Said>,
-    ) -> Result<Option<Said>> {
+    ) -> Result<Said> {
         let all = parts[parts.len() - 1];
         let (a, b) = self.ask(|twin| ask(twin, all))?;
         if a.is_same(&b, !self.asked.is_empty()) {
-            return Ok(Some(a));
+            return Ok(a);
         }
         for &part in parts {
             let (a, b) = self.ask(|twin| ask(twin, part))?;
             if a.is_same(&b, !self.asked.is_empty()) {
                 continue;
-            }
-            if self.is_known(&a, &b)? {
-                counts.add("only one has failed, without a visible row");
-                return Ok(None);
             }
             if !(a.is_taken() || b.is_taken()) {
                 return Err(format!("different answers: {a:#?}\nand {b:#?}"));
@@ -539,33 +529,9 @@ impl Pair {
         }
         let (a, b) = self.ask(|twin| ask(twin, all))?;
         if a.is_same(&b, !self.asked.is_empty()) {
-            return Ok(Some(a));
-        }
-        if self.is_known(&a, &b)? {
-            counts.add("only one has failed, without a visible row");
-            return Ok(None);
+            return Ok(a);
         }
         Err(format!("nothing is hidden, but still {a:#?}\nand {b:#?}"))
-    }
-
-    /// A calculation without columns, such as `$1 + 3`, can fail in one store only. fdb does it as
-    /// soon as it finds a row, before it checks whether the app may see this row.
-    ///
-    /// Only accepted if the app sees no row of the table at all. With a range of an index, it can also
-    /// happen otherwise. A run that finds this fails, so that it is not mistaken for something else.
-    fn is_known(&self, a: &Said, b: &Said) -> Result<bool> {
-        let failed = |said: &Said| {
-            matches!(
-                said,
-                Said::Rows(Err(Answer::Invalid)) | Said::Preview(Err(Answer::Invalid))
-            )
-        };
-        if failed(a) == failed(b) {
-            return Ok(false);
-        }
-        let rows = self.twins[0].rows()?;
-        let sees = |no: &TableNo| rows[no].values().any(|row| self.rights.sees(*no, row));
-        Ok(!self.asked.iter().all(sees))
     }
 
     fn query(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result<String> {
@@ -585,9 +551,7 @@ impl Pair {
                 Err(err) => not_opened(&err),
             })
         });
-        let Some(said) = said.map_err(|err| format!("{err}\nafter {done}"))? else {
-            return Ok(done);
-        };
+        let said = said.map_err(|err| format!("{err}\nafter {done}"))?;
         counts.add(match said {
             Said::Rows(Ok(rows)) if rows.is_empty() => "query: no rows",
             Said::Rows(Ok(_)) => "query: rows",
@@ -658,10 +622,7 @@ impl Pair {
             twin.app = Some(app);
             Ok(Said::Preview(said))
         });
-        let Some(said) = said.map_err(context)? else {
-            // Only one of them would save it.
-            return Ok(done);
-        };
+        let said = said.map_err(context)?;
         counts.add(match &said {
             Said::NotOpened(_) => "statement: refused at installation",
             Said::Preview(Ok(Previewed::Changes(changes))) if changes.is_empty() => {
@@ -761,7 +722,7 @@ impl Pair {
             })))
         })?;
         match said {
-            Some(Said::Submitted(answer)) => Ok(answer),
+            Said::Submitted(answer) => Ok(answer),
             _ => Err("not an answer to a batch".into()),
         }
     }

@@ -650,7 +650,6 @@ fn several_hostile_apps_do_not_add_up() {
 
 /// All attacks of one app with the usual settings and in one space.
 #[test]
-#[ignore = "fails until fdb drops versions of a row that nobody can see"]
 fn a_hostile_app_does_not_stop_another_one_in_its_space() {
     let test = Test::new("space", 7, Settings::default().query_open_time);
     test.during(&ATTACKS, Duration::from_secs(40));

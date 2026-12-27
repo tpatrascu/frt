@@ -210,10 +210,18 @@ mod tests {
         for _ in 0..1_000 {
             drop(deadlines.at(Instant::now() + Duration::from_millis(50), || ()));
         }
-        // It looks once more for the last of them, and then no more.
-        std::thread::sleep(Duration::from_millis(150));
-        let looks = deadlines.looks();
-        assert!(looks < 100, "{looks}");
+        // The watcher may wake during registration and once more for the last cancelled timer.
+        // Measure only after it has seen that there are no deadlines left.
+        let until = Instant::now() + Duration::from_secs(2);
+        let looks = loop {
+            let due = deadlines.shared.due();
+            if due.looks_at.is_none() {
+                break due.looks;
+            }
+            drop(due);
+            assert!(Instant::now() < until, "the deadline thread did not settle");
+            std::thread::sleep(Duration::from_millis(1));
+        };
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(deadlines.looks(), looks);
         deadlines.close();

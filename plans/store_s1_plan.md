@@ -2,9 +2,10 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). All phases are done. Of the [seven problems](store_s1_results.md#what-has-to-change-before-s2) that phase G found, five are solved, one is accepted, and the last one does not hold up S2. **What is left are [tests and checks](store_s1_results.md#left-to-do)**
+- **Results:** [store_s1_results.md](store_s1_results.md). All phases are done, and the [final checks](store_s1_results.md#final-checks) are recorded. The [8 ms target is still open](store_s1_results.md#open-after-verification) on the VM's disk.
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
 - **Accepted on 2026-12-26:** more than 8 ms p99 during expensive queries, on a computer whose disk gets slower then ([why](store_s1_results.md#6--changes-during-expensive-queries))
+- **Measured again on 2026-12-27:** the [Phase G repeat](store_s1_results.md#phase-g-repeat-on-fdb-2c54a2bd) measured 10.26 to 12.23 ms p99 on the VM's disk, including runs without expensive queries. The commit alone exceeded 8 ms p99 in those runs.
 - **Waiting on you:** nothing. All four changes in fdb (also section 4) are done
 
 ## 1. Goal
@@ -293,7 +294,7 @@ cargo run --locked --release -p frt-sim -- --test twins --runs 300        # from
 - **Independent runs go side by side,** but at most as many as the computer has cores to spare, and never during a measurement.
 - Runs and tests that do not measure the disk use a directory in memory. One test fails if the disk is busy.
 - The test `hostile` measures how long an app waits. If it fails on a busy computer, repeat it on a quiet one.
-- The idle test over a minute needs `--test-threads=1` ([why](store_s1_results.md#two-tests-that-fail-for-other-reasons)).
+- The minute-long idle test is marked slow. Run it explicitly with `cargo test --locked --release -p frt-store --test idle -- --ignored`.
 - Copies with planted mistakes get their own build directory.
 - `cargo run --release -p frt-sim --example store_times -- MODE [ROWS]` measures what phase G has measured. `TMPDIR` must be on a disk then.
 - Each phase leaves everything passing and is one commit.

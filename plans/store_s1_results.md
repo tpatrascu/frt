@@ -381,7 +381,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 | 4 | Long rows hold up everybody for up to 2.6 s | Store | [Solved](#4--long-rows) |
 | 5 | Several hostile apps add up | Store | [Solved](#5--several-hostile-apps) |
 | 6 | More than 8 ms p99 during expensive queries | Disk | [Explained](#6--changes-during-expensive-queries). It holds with a constant disk. On this computer it is still missed. **Accepted** on 2026-12-26 |
-| 7 | Creating a large index holds up writes for up to 5.7 s | fdb | [Cause found](#7--creating-a-large-index). Sort the entries before adding them: [FI-18](../../fdb/specs/frt_improvements_3.md#fi-18-create-index-adds-its-entries-in-order), proposed and not implemented. S2 does not need it. Until then, create large indexes only when the user is idle |
+| 7 | Creating a large index holds up writes for up to 5.7 s | fdb | [FI-18](../../fdb/plans/frt_improvements_results.md#19-fi-18--create-index-adds-its-entries-in-order) sorts the entries before adding them. The checkpoint after a large build can still delay writes, so create large indexes when the user is idle. This does not hold up S2 |
 
 **For S3:** move tables in portions of 5,000 rows, not 50,000. It takes no longer.
 
@@ -390,7 +390,7 @@ All tests, all random runs and the slow tests pass, except the four that wait fo
 - An app can make the log grow with queries that overlap. A pause without queries now and then would solve it, and would delay queries by up to 2 s.
 - *Not measured:* the 16 bytes that each transaction leaves in the log of every checkpoint.
 - Near 32 MB, the size of a change still counts hidden columns. All devices use this limit, so the store cannot leave them out. An app could only notice it with hidden values of more than 12 KB per row on average.
-- After fdb has changed: run the four ignored tests, and remove the exception from the twin test. *The tests [have run](#after-fdb-has-changed), but the code still has to be changed.*
+- The tests that waited for fdb and the twin test exception were addressed in the [final checks](#final-checks).
 
 ## After G — Solve the problems of the store
 
@@ -517,11 +517,47 @@ Both fail in the same way with fdb `e2eed3d`, so the new version is not the caus
 - **`an_idle_store_does_nothing_for_a_minute` measures the test program too.** After 60 s, Rust's test program wakes up its main thread to print that a test "has been running for over 60 seconds". The test counts this as one wakeup. The store does nothing: with `--test-threads=1`, the test runs on the main thread itself and passes. Without this option, it failed in all eight runs that had a process of their own.
 - **`no_limit_can_be_exceeded_alone` stops at the large sorts,** because none of them ended within its rounds of 1 s. It failed in all five runs with the new version and in both with the old one. The likely cause is the busy computer. **The limits that it tries after the sorts were therefore not tested one by one** with the new version, only all at once.
 
-### Left to do
+### Final checks
 
-1. **In the code:** remove `#[ignore]` from the four tests, and the exception (`is_known`) from `twins.rs`. `Cargo.lock` already names fdb `c29dba3`.
-2. **The idle test:** make it independent of the message after 60 s, for example with a shorter time.
-3. **On a quiet computer:** the test `hostile` with all its parts, and the [checks of every phase](store_s1_plan.md#12-checks-for-every-phase). With the new fdb, the tests of `frt-sync`, `clippy`, the 100,000 twin runs and the measurements of phase G have not run.
+The four regression tests now run by default, and twin runs fail on the difference that `is_known` used to accept. The minute-long idle test excludes the test harness's main thread from its measurements so its progress message does not count as store activity. `Cargo.lock` pins fdb `2c54a2bd` for the final checks.
+
+The minute-long idle test passed with the progress message visible. `cargo fmt --all -- --check` and `cargo clippy --locked --all-targets` passed. All 100,000 strict twin runs passed across 950,714 steps. Each of the 23 expected cases met its coverage threshold. The 500 app runs, 100 statement runs and 20 crash runs also passed.
+
+All 116 `frt-sync` tests passed, as did 500 fdb seeds each for changes, devices, worlds and old copies. The in-memory sweeps passed 100,000 seeds each, covering 1,349,275 change steps, 1,648,046 device steps, 3,955,518 world events and 3,947,753 old-copy events.
+
+All four release `hostile` tests passed in isolation, including the limits previously skipped after the large sorts. The longest write took 674 ms with both apps in the same space and 500 ms with four hostile apps. A cancelled large sort finished at most 3.1 ms past its deadline. The allowed delay is 50 ms.
+
+The optimized all-targets workspace run had two failures. The broker test that restarts the store 20 times timed out on a memory-backed filesystem and passed on disk. The deadline thread test counted wakeups while the test was still registering timers. It now takes its first count once the watcher has seen that no timers remain. After that change, all 150 store unit tests passed, with the slow housekeeping test run separately. The unoptimized workspace run was stopped while its two long world tests were still running. Both tests passed in the optimized run.
+
+#### Phase G repeat on fdb `2c54a2bd`
+
+On 2026-12-27, the ten-million-row table loaded in 198.4 s and occupied 3,020 MB after checkpoint. The latency runs used 2,400 changes each and included the key and SQL cases with an empty and a nonempty outbox. The benchmarks ran in isolation with files on the VM's disk.
+
+| Rows | Expensive queries | Median until the view | p99 until the view | Commit p99 | Disk-only sync p99 |
+| --- | --- | --- | --- | --- | --- |
+| 100,000 | None | 5.87 ms | 10.97 ms | 9.36 ms | 7.33 ms |
+| 100,000 | Four | 5.61 ms | 10.26 ms | 8.75 ms | 8.13 ms |
+| 10,000,000 | None | 5.78 ms | 10.61 ms | 8.86 ms | 7.89 ms |
+| 10,000,000 | Four | 6.09 ms | 12.23 ms | 10.52 ms | 8.08 ms |
+
+The 8 ms target was missed even without expensive queries on this disk. The commit alone exceeded 8 ms p99 in all four runs. Before the commit, p99 was 2.15 to 2.50 ms. With the same ten-million-row table on a memory-backed filesystem and no expensive queries, p99 until the view was 4.58 ms and commit p99 was 1.74 ms. That control does not measure durable writes.
+
+The ten-million-row index built in 59.2 s. The longest concurrent write took 299 ms during creation and 552 ms during the drop. The peak size was 2,480 MB in the log and 5,882 MB across all files.
+
+| Rows moved | Rows per portion | Time | Longest concurrent write | Peak log | Peak size of all files |
+| --- | --- | --- | --- | --- | --- |
+| 10,000,000 | 50,000 | 308.0 s | 4.40 s | 174 MB | 6,201 MB |
+| 1,000,000 | 5,000 | 21.6 s | 161 ms | 77 MB | 3,416 MB |
+
+There were no refused writes during the index or move runs. The move results support using 5,000 rows per portion in S3.
+
+The first housekeeping pass over ten million rows took 29.8 s. In a separate 30 s run with concurrent writes, the longest write took 31.9 ms. Without disk sync, the median one-row write took 0.55 to 0.63 ms by key through the store, 0.63 to 0.71 ms by SQL, and 0.20 to 0.25 ms through `frt-sync` alone. An `UPDATE` directly through fdb as the app took 0.05 to 0.09 ms.
+
+At ten million rows, batches of 2,000 neighboring rows took at most 199 ms by key and 198 ms by SQL. For 2,000 scattered rows, nine writes finished within 479 ms and one returned `Timeout` after 945 ms, measured through the reply. A batch that touched 2,000 visible 7.5 KB rows was always refused as `TooLarge`. Endless statements returned `Timeout` in at most 501 ms.
+
+### Open after verification
+
+The 8 ms target remains open on the VM's disk, including the runs without expensive queries.
 
 **Not urgent:**
 

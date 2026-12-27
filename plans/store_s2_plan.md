@@ -27,7 +27,7 @@ An app opens a **group** of live queries. It gets their rows once, and afterward
 
 | Phase | Content | Depends on |
 | --- | --- | --- |
-| **A** | Groups, snapshots, bundles, `Take`, with a view for each live query | [Rest of S1](store_s1_results.md#left-to-do), number 1 |
+| **A** | Groups, snapshots, bundles, `Take`, with a view for each live query | [S1 regression tests and twin runs](store_s1_results.md#final-checks), done |
 | **B** | Changes of rights, limits, views that are given up | A |
 | **C** | Lists without a view | A, and the change in fdb |
 | **D** | Regions and channels | A. For the last point, B1 |

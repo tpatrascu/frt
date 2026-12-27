@@ -648,7 +648,6 @@ fn a_unique_value_with_hidden_columns_is_checked_after_the_rights() {
 /// could find a hidden title letter by letter, by trying other ranges. An index that it has asked
 /// for itself is enough.
 #[test]
-#[ignore = "fails until fdb computes nothing for rows that the rights hide"]
 fn a_failing_calculation_does_not_tell_what_hidden_rows_contain() {
     let mut grant = editor();
     grant.tables[0].condition = Some("price > 10".into());

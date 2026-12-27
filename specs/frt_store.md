@@ -1,6 +1,6 @@
 # FRT: store, V1
 
-**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built and measured. Of its [seven problems](../plans/store_s1_results.md#what-has-to-change-before-s2), none holds up S2 any more, but [some tests and checks](../plans/store_s1_results.md#left-to-do) are left. With it, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
+**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built, tested and measured. The [8 ms target is still open](../plans/store_s1_results.md#open-after-verification) on the VM's disk. With S1, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
@@ -403,7 +403,7 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **S1** ([plan](../plans/store_s1_plan.md)), built, [last checks](../plans/store_s1_results.md#left-to-do) open | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
+| **S1** ([plan](../plans/store_s1_plan.md)), built and [checked](../plans/store_s1_results.md#final-checks) | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
 | **S2** | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
 | **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |

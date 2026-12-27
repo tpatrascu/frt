@@ -598,7 +598,6 @@ fn time_is_limited() {
 
 /// A test for an optimized build.
 #[test]
-#[ignore = "fails until fdb can cancel the sort of an ORDER BY"]
 fn time_is_limited_for_large_sorts() {
     let dir = TempDir::new();
     let store = open_quiet(&dir, Settings::default());

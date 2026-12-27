@@ -45,13 +45,15 @@ fn schema() -> StoreSchema {
 }
 
 /// Time on a processor and the number of times that a thread went to sleep, of all threads but this
-/// one.
+/// one and the test harness main thread, which prints progress after 60 seconds.
 fn used() -> (Duration, u64) {
     let (mut time, mut sleeps) = (0, 0);
     let me = std::fs::read_link("/proc/thread-self").unwrap();
+    let main_thread = std::process::id().to_string();
     for thread in std::fs::read_dir("/proc/self/task").unwrap() {
         let path = thread.unwrap().path();
-        if path.file_name() == me.file_name() {
+        let id = path.file_name().unwrap();
+        if Some(id) == me.file_name() || id == main_thread.as_str() {
             continue;
         }
         let text = std::fs::read_to_string(path.join("schedstat")).unwrap();
