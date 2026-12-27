@@ -119,6 +119,13 @@ fn start_both(_: &Home, b: &Broker) {
     until(|| b.open_channel_count() == 3);
 }
 
+/// The broker repairs the rights of a store when it starts.
+fn start_all_stores(b: &Broker) {
+    for db in b.state().unwrap().databases {
+        b.store_apps(db.id).unwrap();
+    }
+}
+
 /// Runs in a process of its own, with the scenario in the environment.
 #[test]
 #[ignore = "started by the other tests"]
@@ -150,7 +157,9 @@ fn child() {
         Some(Arc::new(hook)),
     )
     .unwrap();
-    if let Some(scenario) = scenario {
+    if name == "start" {
+        start_all_stores(&b);
+    } else if let Some(scenario) = scenario {
         (scenario.start)(&home, &b);
         counting.store(true, Ordering::Relaxed);
         (scenario.run)(&home, &b);
@@ -372,17 +381,23 @@ fn crash_everywhere(name: &str) {
     let scenario = SCENARIOS.iter().find(|s| s.name == name).unwrap();
     let base = Home::new(&format!("crash-{name}"));
     (scenario.prepare)(&base);
-    // Without a crash.
-    let (before, after, steps) = {
+    // Without a crash. Looking at the rights starts stores, so it must not happen before the steps
+    // count.
+    let before = {
+        let home = copy(&base, "before");
+        let b = home.open();
+        (scenario.start)(&home, &b);
+        view(&b)
+    };
+    let (after, steps) = {
         let home = copy(&base, "whole");
         let counting = Arc::new(AtomicBool::new(false));
         let (b, steps) = open_counting(&home, &counting);
         (scenario.start)(&home, &b);
-        let before = view(&b);
         counting.store(true, Ordering::Relaxed);
         (scenario.run)(&home, &b);
         counting.store(false, Ordering::Relaxed);
-        (before, view(&b), steps.load(Ordering::Relaxed))
+        (view(&b), steps.load(Ordering::Relaxed))
     };
     assert_ne!(before, after);
     at_every_step(name, &base, steps, |home, b, at| {
@@ -447,6 +462,7 @@ fn a_start_that_repairs_everything_can_crash_anywhere() {
     let (after, steps) = {
         let home = copy(&base, "whole");
         let (b, steps) = open_counting(&home, &Arc::new(AtomicBool::new(true)));
+        start_all_stores(&b);
         (view(&b), steps.load(Ordering::Relaxed))
     };
     assert_eq!(after.grants.len(), 2);

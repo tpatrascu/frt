@@ -6,19 +6,22 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use frt_ipc::{FileFd, Handle};
 use frt_package::{self as pkg, DatabaseDecl, Manifest, format_hex_32};
 use frt_sandbox::{Limits, systemd::StdioMode};
 
 use crate::grants::DatabaseId;
-use crate::install::{Context, Manager};
-use crate::process::{ExitReason, spawn_package_store};
+use crate::install::{Context, Manager, Work};
+use crate::process::{ExitReason, Process, ProcessTable, spawn_package_store};
 use crate::proto::{
     store_control::{Call, Reply},
     *,
 };
-use crate::state::{find_app, stored_table_grant_from_package};
+use crate::state::{find_app, find_database, stored_table_grant_from_package};
 
 pub(crate) fn file(dir: &Path, name: &str) -> io::Result<File> {
     pkg::open_package_file_nofollow(dir, name).map_err(io::Error::other)
@@ -135,6 +138,55 @@ impl Context {
         }
         Ok(m)
     }
+
+    fn open_store(
+        &self,
+        processes: &Mutex<ProcessTable>,
+        db: &DatabaseRecord,
+        run: u64,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Arc<Process>> {
+        let name = format_hex_32(&db.id);
+        // The files belong to one process at a time.
+        let old = processes.lock().unwrap().store(&name);
+        if let Some(old) = old {
+            old.stop(ExitReason::Closed)?;
+        }
+        let dir = self.database(&db.id);
+        let call = Call::Open {
+            schema: fd(file(&dir, pkg::SCHEMA_PATH)?)?,
+            device_key: db.device_key,
+        };
+        let (child, socket, listener) = spawn_package_store(
+            &self.paths,
+            &name,
+            &dir,
+            Limits::STORE_DEFAULT,
+            StdioMode::Null,
+        )?;
+        let process = processes.lock().unwrap().insert_store(name, child);
+        // Whoever cancels looks for the process afterwards, so one of the two ends it.
+        let attached = if cancelled.load(Ordering::SeqCst) {
+            Err(io::Error::other("no longer needed"))
+        } else {
+            (self.control).attach_store(run, Some(db.id), process.clone(), socket, listener)
+        };
+        if let Err(e) = attached {
+            process.stop(ExitReason::Closed)?;
+            return Err(e);
+        }
+        self.step("store started");
+        status(self.control.rpc(run, call, self.times.open)?)?;
+        self.step("store opened");
+        Ok(process)
+    }
+}
+
+/// A thread that opens a store and stays until it ends.
+pub(crate) struct Start {
+    pub thread: JoinHandle<()>,
+    /// Then it ends its process itself.
+    pub cancelled: Arc<AtomicBool>,
 }
 
 impl Manager {
@@ -182,59 +234,82 @@ impl Manager {
         Ok(())
     }
 
-    pub fn start_store(&mut self, db: &DatabaseRecord) -> io::Result<()> {
-        let name = format_hex_32(&db.id);
-        let dir = self.database(&db.id);
-        let call = Call::Open {
-            schema: fd(file(&dir, pkg::SCHEMA_PATH)?)?,
-            device_key: db.device_key,
-        };
-        let (child, socket, listener) = spawn_package_store(
-            &self.paths,
-            &name,
-            &dir,
-            Limits::STORE_DEFAULT,
-            StdioMode::Null,
-        )?;
-        let index = self.next_id();
-        let process = self.processes.lock().unwrap().insert_store(name, child);
-        let opened = (self.control)
-            .attach_store(index, Some(db.id), process, socket, listener)
-            .and_then(|()| {
-                self.step("store started");
-                status(self.control.rpc(index, call, self.times.open)?)
+    /// Open the store on a thread of its own, because that can take long.
+    pub fn start_store(&mut self, db: DatabaseId, run: u64) {
+        let started = find_database(&self.state, &db)
+            .cloned()
+            .ok_or_else(|| io::Error::other("unknown database"))
+            .and_then(|record| {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let before = self.starts.remove(&db);
+                let (context, processes) = (self.context.clone(), self.processes.clone());
+                let (tx, stop) = (self.tx.clone(), cancelled.clone());
+                let thread = thread::Builder::new()
+                    .name("frt-store-start".into())
+                    .spawn(move || {
+                        if let Some(before) = before {
+                            let _ = before.thread.join();
+                        }
+                        match context.open_store(&processes, &record, run, &stop) {
+                            Ok(process) => {
+                                let _ = tx.send(Work::StoreOpened { db, run });
+                                // The kernel ends a sandbox together with the thread that started
+                                // it, so sleep here as long as the store runs.
+                                process.wait_end();
+                            }
+                            Err(e) => context.control.store_failed(db, run, e.to_string()),
+                        }
+                    })?;
+                self.starts.insert(db, Start { thread, cancelled });
+                Ok(())
             });
-        if let Err(e) = opened {
-            let _ = self.stop_store(db.id);
-            return Err(e);
+        if let Err(e) = started {
+            self.control.store_failed(db, run, e.to_string());
         }
-        self.stores.insert(db.id, index);
-        self.step("store opened");
-        Ok(())
     }
 
-    pub fn stop_store(&mut self, id: DatabaseId) -> io::Result<()> {
-        self.stores.remove(&id);
-        let process = self
-            .processes
-            .lock()
-            .unwrap()
-            .take_store(&format_hex_32(&id));
-        process.map_or(Ok(()), |p| p.stop(ExitReason::Closed))
+    /// Give a store the rights of the state as it is now. Until then, nobody gets a channel.
+    pub fn store_opened(&mut self, db: DatabaseId, run: u64) {
+        let state = self.state.clone();
+        match self.reconcile(run, db, &state, None) {
+            Ok(()) => self.control.store_ready(db, run),
+            Err(e) => self.control.store_failed(db, run, e.to_string()),
+        }
     }
 
-    fn rpc(&self, id: DatabaseId, call: Call) -> io::Result<Reply> {
-        let index = self
-            .stores
-            .get(&id)
-            .ok_or_else(|| io::Error::other("store not running"))?;
-        self.control.rpc(*index, call, self.times.command)
+    fn process(&self, db: DatabaseId) -> Option<Arc<Process>> {
+        let processes = self.processes.lock().unwrap();
+        processes.store(&format_hex_32(&db))
     }
-    pub fn command(&self, id: DatabaseId, call: Call) -> io::Result<()> {
-        status(self.rpc(id, call)?)
+
+    /// End a store that may have rights that it should not have. It starts again when needed.
+    pub fn discard_store(&mut self, db: DatabaseId, run: u64) -> io::Result<()> {
+        self.control.discard_store(run);
+        self.process(db)
+            .map_or(Ok(()), |p| p.stop(ExitReason::Closed))
     }
-    pub fn store_apps(&self, id: DatabaseId) -> io::Result<Vec<AppGrant>> {
-        match self.rpc(id, Call::Apps)? {
+
+    /// The database was not installed after all. Afterwards nobody uses its files.
+    pub fn abandon_store(&mut self, db: DatabaseId) -> io::Result<()> {
+        let start = self.starts.remove(&db);
+        if let Some(start) = &start {
+            start.cancelled.store(true, Ordering::SeqCst);
+        }
+        self.control.forget(db)?;
+        let process = (self.processes.lock().unwrap()).take_store(&format_hex_32(&db));
+        let stopped = process.map_or(Ok(()), |p| p.stop(ExitReason::Closed));
+        if let Some(start) = start {
+            let _ = start.thread.join();
+        }
+        stopped
+    }
+
+    pub fn command(&self, run: u64, call: Call) -> io::Result<()> {
+        status(self.control.rpc(run, call, self.times.command)?)
+    }
+
+    fn installed_apps(&self, run: u64) -> io::Result<Vec<AppGrant>> {
+        match self.control.rpc(run, Call::Apps, self.times.command)? {
             Reply::Apps(StoreControlAppsReply::Installed { apps }) => Ok(apps),
             other => Err(io::Error::other(format!(
                 "listing installed apps: {other:?}"
@@ -242,10 +317,15 @@ impl Manager {
         }
     }
 
+    pub fn store_apps(&mut self, id: DatabaseId) -> io::Result<Vec<AppGrant>> {
+        let run = self.need_store(id)?;
+        self.installed_apps(run)
+    }
+
     // Apps is a unary response. An oversized aggregate would make the store
     // impossible to reconcile on the next boot, even if every Install fits.
     pub fn check_capacity(
-        &self,
+        &mut self,
         app_id: u64,
         manifest: &Manifest,
         state: &BrokerState,
@@ -259,7 +339,7 @@ impl Manager {
             else {
                 continue;
             };
-            let mut apps = if self.stores.contains_key(&id) {
+            let mut apps = if find_database(&self.state, &id).is_some() {
                 self.store_apps(id)?
             } else {
                 Vec::new()
@@ -276,15 +356,16 @@ impl Manager {
         Ok(())
     }
 
-    /// An app must not keep rights that it has lost, so a store that does not confirm in time ends.
-    /// After any other command that takes too long, it goes on.
+    /// The state no longer has these rights. Only a running store still has to learn that. If it does
+    /// not confirm in time, it ends, because the app must not keep its access.
     pub fn remove_rights(&mut self, id: DatabaseId, app_id: u64) -> io::Result<()> {
-        if let Err(e) = self.command(id, Call::Remove { app_id }) {
-            let stop = self.stop_store(id);
-            return Err(io::Error::other(format!(
-                "Remove for app {app_id} failed ({e}), stopping store {}: {stop:?}",
-                format_hex_32(&id)
-            )));
+        let Some(run) = self.control.serving(id)? else {
+            return Ok(());
+        };
+        if let Err(e) = self.command(run, Call::Remove { app_id }) {
+            let name = format_hex_32(&id);
+            eprintln!("frt-broker: store {name} did not remove app {app_id}, ending it: {e}");
+            return self.discard_store(id, run);
         }
         self.step("rights removed");
         Ok(())
@@ -293,13 +374,14 @@ impl Manager {
     /// The persisted grant set is authoritative. Reopen even an unchanged grant
     /// because its package and query numbers may have changed.
     pub fn reconcile(
-        &mut self,
+        &self,
+        run: u64,
         id: DatabaseId,
         state: &BrokerState,
         only: Option<u64>,
     ) -> io::Result<()> {
         let current: HashMap<_, _> = self
-            .store_apps(id)?
+            .installed_apps(run)?
             .into_iter()
             .map(|a| (a.app_id, a.grant))
             .collect();
@@ -311,7 +393,8 @@ impl Manager {
             .collect();
         for &app in current.keys() {
             if only.is_none_or(|a| a == app) && !wanted.contains_key(&app) {
-                self.remove_rights(id, app)?;
+                self.command(run, Call::Remove { app_id: app })?;
+                self.step("rights removed");
             }
         }
         for (&app_id, grant) in &wanted {
@@ -346,7 +429,7 @@ impl Manager {
             };
             match current.get(&app_id) {
                 None => self.command(
-                    id,
+                    run,
                     Call::Install {
                         app_id,
                         grant: expected,
@@ -356,7 +439,7 @@ impl Manager {
                     },
                 )?,
                 Some(old) if old != &expected => self.command(
-                    id,
+                    run,
                     Call::ChangeGrant {
                         app_id,
                         grant: expected,
@@ -366,7 +449,7 @@ impl Manager {
             }
             self.step("rights written");
             self.command(
-                id,
+                run,
                 Call::OpenApp {
                     app_id,
                     db_name,

@@ -817,16 +817,11 @@ fn revoking_wins_over_a_store_that_answers_late_or_never() {
     assert_eq!(b.open_channel_count(), 0);
     assert_eq!(b.store_apps(db).unwrap()[0].app_id, c);
 
-    // The store never answers. After 5 s the broker stops it, which ends every channel.
+    // The store never answers. After 5 s the broker ends it, and with it every channel.
     let never = script(&b, c, &["open local", "event", "denied local", "closed"]);
     until(|| b.open_channel_count() == 1);
     signal_store(&b, &db, libc::SIGSTOP);
-    assert!(
-        revoke(c)
-            .unwrap_err()
-            .to_string()
-            .contains("stopping store")
-    );
+    revoke(c).unwrap();
     success(&b, never);
     assert!(b.store_pid(&format_hex_32(&db)).is_none());
     assert!(b.state().unwrap().grants.is_empty());

@@ -134,7 +134,8 @@ union DbBatchStep {
 }
 
 interface Broker @2 {
-    RequestDatabase(name: text) -> Granted(channel: handle<channel>) | Denied
+    // Unavailable: the app has the right, but its store does not start now. It can ask again.
+    RequestDatabase(name: text) -> Granted(channel: handle<channel>) | Denied | Unavailable
 
     event Revoked(grant: u64) @since 2
 }

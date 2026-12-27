@@ -10,18 +10,26 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
+use frt_broker::store_host::*;
+
+fn serve(dir: &str, demo: Option<bool>) -> Result<(), String> {
+    match run_serve(&PathBuf::from(dir), demo)? {
+        ServeEnd::Closed => Ok(()),
+        ServeEnd::Reopen => process::exit(REOPEN_EXIT_CODE),
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    use frt_broker::store_host::*;
     let result = match args.as_slice() {
         [flag] if flag == "--check" => run_check(),
         [flag, dir] if flag == "--self-test" => run_self_test(&PathBuf::from(dir)),
         [flag, dir] if flag == "--reopen-check" => run_reopen_check(&PathBuf::from(dir)),
-        [flag, dir] if flag == "--serve" => run_serve(&PathBuf::from(dir), None),
+        [flag, dir] if flag == "--serve" => serve(dir, None),
         [flag, dir, opt]
             if flag == "--serve" && matches!(opt.as_str(), "--demo" | "--seed-demo") =>
         {
-            run_serve(&PathBuf::from(dir), Some(opt == "--seed-demo"))
+            serve(dir, Some(opt == "--seed-demo"))
         }
         _ => {
             eprintln!(

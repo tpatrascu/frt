@@ -448,6 +448,10 @@ fn h6_idle() {
     let b = home.open();
     let launch = script(&b, 5, &["open tasks", "hold"]);
     until(|| b.open_channel_count() == 1);
+    // The other store runs without a channel, so its two minutes begin before the measurement.
+    for db in b.state().unwrap().databases {
+        b.store_apps(db.id).unwrap();
+    }
     thread::sleep(Duration::from_secs(15));
 
     // The kernel's own view of the timer for the grant.

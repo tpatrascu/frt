@@ -6,6 +6,7 @@
 
 pub mod grants;
 pub mod install;
+pub mod life;
 pub mod offer;
 mod reconcile;
 pub use install::{Choices, DatabaseChoice};
@@ -41,6 +42,7 @@ use frt_sandbox::systemd::StdioMode;
 use crate::grants::{GrantTable, synthetic_fixed_db_id};
 pub use crate::process::{Exit, ExitReason, Times};
 use crate::process::{ProcessTable, spawn_app, spawn_store, wait_app_until};
+pub use crate::serve::StoreStatus;
 use crate::serve::{AppRefusedStats, BrokerLoop, InitialBrokerState, ListenerOwner};
 
 /// Paths to the trusted runtime binaries used by the broker.
@@ -323,9 +325,12 @@ impl Broker {
 
     fn shutdown_inner(&mut self) {
         // Keep the exclusive home lock until every scope has stopped.
-        let _lock = self.worker.take().and_then(install::Worker::stop);
+        let mut stopped = self.worker.take().and_then(install::Worker::stop);
         self.event_loop.shutdown();
         self.processes.lock().unwrap().stop_all();
+        if let Some(stopped) = &mut stopped {
+            stopped.join_starts();
+        }
     }
 }
 

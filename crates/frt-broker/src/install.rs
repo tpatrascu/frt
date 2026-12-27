@@ -1,6 +1,6 @@
 //! Package management. One worker owns the home lock, writes the state and changes rights.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use frt_package::{self as pkg, DatabaseNeed};
 use frt_sandbox::{
@@ -25,8 +25,10 @@ use crate::{
     offer::{Offer, Offers},
     process::{ExitReason, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
-    reconcile::{directory, schema_hash, store_grant},
-    serve::{BrokerLoop, InitialBrokerState, Launch, LoopControl},
+    reconcile::{Start, directory, schema_hash, store_grant},
+    serve::{
+        BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, StoreStatus,
+    },
     state::*,
 };
 
@@ -57,15 +59,47 @@ pub struct Choices {
 pub(crate) enum Work {
     Run(Box<dyn FnOnce(&mut Manager) + Send>),
     Expired(RevokeOutcome),
+    /// Start the store of this database, on a thread of its own.
+    StartStore {
+        db: DatabaseId,
+        run: u64,
+    },
+    /// It is open. Now it needs its rights.
+    StoreOpened {
+        db: DatabaseId,
+        run: u64,
+    },
+    /// The answer to [`LoopControl::need`].
+    Served {
+        number: u64,
+        result: io::Result<u64>,
+    },
     Stop,
 }
 pub(crate) struct Worker {
     tx: mpsc::Sender<Work>,
-    thread: JoinHandle<StateStore>,
+    thread: JoinHandle<Stopped>,
+}
+
+/// What must outlive the worker.
+pub(crate) struct Stopped {
+    /// With the exclusive lock of the home.
+    _disk: StateStore,
+    starts: Vec<Start>,
+}
+
+impl Stopped {
+    /// Call this after the loop and all processes have ended, because the threads wait for them. A
+    /// store that starts meanwhile is cancelled and ends with its thread.
+    pub fn join_starts(&mut self) {
+        for start in self.starts.drain(..) {
+            let _ = start.thread.join();
+        }
+    }
 }
 
 impl Worker {
-    pub fn stop(self) -> Option<StateStore> {
+    pub fn stop(self) -> Option<Stopped> {
         let _ = self.tx.send(Work::Stop);
         self.thread.join().ok()
     }
@@ -81,7 +115,7 @@ pub(crate) struct Context {
     /// Identifies this broker in its offers.
     pub owner: Arc<()>,
     steps: Option<StepHook>,
-    sequence: AtomicU64,
+    sequence: Arc<AtomicU64>,
 }
 
 impl Context {
@@ -102,11 +136,16 @@ impl Context {
 
 pub(crate) struct Manager {
     disk: StateStore,
-    state: BrokerState,
-    context: Arc<Context>,
+    pub state: BrokerState,
+    pub context: Arc<Context>,
     pub processes: Arc<Mutex<ProcessTable>>,
-    pub stores: HashMap<DatabaseId, u64>,
     launches: HashMap<u64, AppId>,
+    pub tx: mpsc::Sender<Work>,
+    rx: mpsc::Receiver<Work>,
+    /// What arrived while the worker waited for a store.
+    backlog: VecDeque<Work>,
+    /// The last start of each database.
+    pub starts: HashMap<DatabaseId, Start>,
 }
 
 impl Deref for Manager {
@@ -117,7 +156,7 @@ impl Deref for Manager {
 }
 
 impl Broker {
-    /// Start every persisted database and reconcile rights before returning.
+    /// Repair what a crash has left. Stores start when somebody needs them.
     pub fn open(home: impl AsRef<Path>, paths: BrokerPaths) -> io::Result<Self> {
         Self::open_with(home, paths, Times::default(), None)
     }
@@ -141,6 +180,7 @@ impl Broker {
         .map_err(io::Error::other)?;
         let processes = Arc::new(Mutex::new(ProcessTable::default()));
         let (tx, rx) = mpsc::channel();
+        let sequence = Arc::new(AtomicU64::new(0));
         let event_loop = BrokerLoop::spawn_managed(
             InitialBrokerState {
                 app_channels: vec![],
@@ -150,7 +190,10 @@ impl Broker {
                 grants: GrantTable::new(),
                 db_name_map: HashMap::new(),
             },
-            Some(tx.clone()),
+            Some(Management {
+                worker: tx.clone(),
+                numbers: sequence.clone(),
+            }),
             times,
         )?;
         let context = Arc::new(Context {
@@ -161,31 +204,30 @@ impl Broker {
             times,
             owner: Arc::new(()),
             steps,
-            sequence: AtomicU64::new(0),
+            sequence,
         });
         let mut manager = Manager {
             disk,
             state,
             context: context.clone(),
             processes: processes.clone(),
-            stores: HashMap::new(),
             launches: HashMap::new(),
+            tx: tx.clone(),
+            rx,
+            backlog: VecDeque::new(),
+            starts: HashMap::new(),
         };
         let thread = thread::Builder::new()
             .name("frt-management".into())
             .spawn(move || {
-                while let Ok(work) = rx.recv() {
-                    match work {
-                        Work::Run(job) => job(&mut manager),
-                        Work::Expired(outcome) => {
-                            if let Err(e) = manager.finish_revoke(outcome) {
-                                eprintln!("frt-broker: grant expiry failed: {e}")
-                            }
-                        }
-                        Work::Stop => break,
-                    }
+                manager.work();
+                for start in manager.starts.values() {
+                    start.cancelled.store(true, Ordering::SeqCst);
                 }
-                manager.disk
+                Stopped {
+                    _disk: manager.disk,
+                    starts: manager.starts.into_values().collect(),
+                }
             })?;
         let broker = Self {
             worker: Some(Worker { tx, thread }),
@@ -222,11 +264,20 @@ impl Broker {
     pub fn store_apps(&self, id: DatabaseId) -> io::Result<Vec<AppGrant>> {
         self.manage(move |m| m.store_apps(id))
     }
+    pub fn store_status(&self, id: DatabaseId) -> io::Result<StoreStatus> {
+        self.event_loop.control().store_status(id)
+    }
     pub fn create_space(&self, id: DatabaseId, space: u64) -> io::Result<()> {
-        self.manage(move |m| m.command(id, Call::CreateSpace { space }))
+        self.manage(move |m| {
+            let run = m.need_store(id)?;
+            m.command(run, Call::CreateSpace { space })
+        })
     }
     pub fn set_role(&self, id: DatabaseId, space: u64, role: Option<u8>) -> io::Result<()> {
-        self.manage(move |m| m.command(id, Call::SetRole { space, role }))
+        self.manage(move |m| {
+            let run = m.need_store(id)?;
+            m.command(run, Call::SetRole { space, role })
+        })
     }
     pub fn remove_app(&self, app: AppId) -> io::Result<()> {
         self.manage(move |m| m.remove_app(app))
@@ -272,6 +323,53 @@ impl Manager {
         self.context.is_current(offer, &self.state)
     }
 
+    fn work(&mut self) {
+        loop {
+            let work = match self.backlog.pop_front() {
+                Some(work) => work,
+                None => match self.rx.recv() {
+                    Ok(work) => work,
+                    Err(_) => return,
+                },
+            };
+            match work {
+                Work::Run(job) => job(self),
+                Work::Expired(outcome) => {
+                    if let Err(e) = self.finish_revoke(outcome) {
+                        eprintln!("frt-broker: grant expiry failed: {e}")
+                    }
+                }
+                Work::StartStore { db, run } => self.start_store(db, run),
+                Work::StoreOpened { db, run } => self.store_opened(db, run),
+                // Nobody waits for this any more.
+                Work::Served { .. } => {}
+                Work::Stop => return,
+            }
+        }
+    }
+
+    /// The number of the running store. Starts it if necessary and waits for a short time.
+    pub fn need_store(&mut self, db: DatabaseId) -> io::Result<u64> {
+        if find_database(&self.state, &db).is_none() {
+            return Err(io::Error::other("unknown database"));
+        }
+        let own = self.next_id();
+        self.control.need(db, own);
+        // The loop answers in time. This is only for a broken one.
+        let limit = Instant::now() + self.times.command + LOOP_TIMEOUT;
+        loop {
+            let left = limit.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left).map_err(io::Error::other)? {
+                // Only the worker itself can do what it waits for.
+                Work::StartStore { db, run } => self.start_store(db, run),
+                Work::StoreOpened { db, run } => self.store_opened(db, run),
+                Work::Served { number, result } if number == own => return result,
+                Work::Served { .. } => {}
+                other => self.backlog.push_back(other),
+            }
+        }
+    }
+
     fn startup(&mut self) -> io::Result<()> {
         let (grants, expired) =
             GrantTable::from_state(&self.state, now_unix_secs()).map_err(io::Error::other)?;
@@ -284,11 +382,8 @@ impl Manager {
             .map_err(io::Error::other)?;
         self.step("packages cleaned");
         directory(&self.databases)?;
-        let state = self.state.clone();
-        for db in &state.databases {
+        for db in &self.state.databases {
             self.finish_schema(db)?;
-            self.start_store(db)?;
-            self.reconcile(db.id, &state, None)?;
         }
         self.discard_schema()?;
         self.control.publish(grants)
@@ -456,6 +551,7 @@ impl Manager {
         });
         let dropped = self.plan_grants(&mut after, app, &offer, &choices)?;
         encode_state_bytes(&after).map_err(io::Error::other)?;
+        // This also starts the stores that it needs, before anything changes.
         self.check_capacity(app, manifest, &after)?;
         let target = offer.stage.target_dir();
         let existed = target.try_exists()?;
@@ -472,13 +568,15 @@ impl Manager {
             offer.stage.commit().map_err(io::Error::other)?;
             self.step("package renamed");
             if let Some(db) = &new_db {
-                self.start_store(db)?;
+                self.need_store(db.id)?;
             }
             if silent {
                 self.save(after.clone())?;
             }
             for db in &manifest.databases {
-                self.reconcile(db.target.id(), &after, Some(app))?;
+                let id = db.target.id();
+                let run = self.need_store(id)?;
+                self.reconcile(run, id, &after, Some(app))?;
             }
             if !silent {
                 self.save(after.clone())?;
@@ -492,15 +590,17 @@ impl Manager {
                 self.save(before.clone())?;
                 for db in &manifest.databases {
                     let id = db.target.id();
+                    // Any other store takes the rights from the state when it starts.
                     if find_database(&before, &id).is_some()
-                        && self.reconcile(id, &before, Some(app)).is_err()
+                        && let Some(run) = self.control.serving(id)?
+                        && self.reconcile(run, id, &before, Some(app)).is_err()
                     {
-                        self.stop_store(id)?;
+                        self.discard_store(id, run)?;
                     }
                 }
             }
             if let Some(db) = new_db {
-                self.stop_store(db.id)?;
+                self.abandon_store(db.id)?;
                 let dir = self.database(&db.id);
                 if dir.try_exists()? {
                     pkg::remove_readonly_tree(&dir)?;

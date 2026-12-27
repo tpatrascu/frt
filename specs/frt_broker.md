@@ -221,7 +221,7 @@ For a database, this happens in a fixed order:
 
 1. The broker refuses new requests at once, also those that a store is still answering. The next steps can wait for a package that the user has just accepted, but not for one that is being unpacked or checked ([measured](#appendix-a-tests)).
 2. It writes the new state. From here on, the grant is gone even after a crash.
-3. The store removes the rights and closes the channels. If it does not confirm this within 5 seconds, the broker ends the store.
+3. If the store is running, it removes the rights and closes the channels. If it does not confirm this within 5 seconds, the broker ends it. A store that is not running takes its rights from the state when it starts, before any app gets a channel.
 4. The app gets `Revoked`.
 
 ### 4.4 Where data can flow

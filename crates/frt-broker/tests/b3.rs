@@ -5,11 +5,12 @@ mod common;
 use common::*;
 use frt_broker::{
     AppEntry, Broker, Choices, ExitReason, FixedConfig, Times, Update, grants::now_unix_secs,
-    proto::GrantUntil,
+    life::Phase, proto::GrantUntil,
 };
 use frt_package::format_hex_32;
 use frt_sandbox::{Scope, systemd::StdioMode};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -415,7 +416,9 @@ fn a_slow_store_goes_on_unless_somebody_lost_rights() {
             }
         }
     };
-    let b = Broker::open_with(&home.0, paths, times, Some(Arc::new(hook))).unwrap();
+    let hook: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(hook);
+    let open = || Broker::open_with(&home.0, paths.clone(), times, Some(hook.clone())).unwrap();
+    let b = open();
     let paused = |mode, time| *pause.lock().unwrap() = Some((mode, time));
 
     // A checker that takes too long ends, and nothing is left of the offer.
@@ -433,10 +436,25 @@ fn a_slow_store_goes_on_unless_somebody_lost_rights() {
     let start = Instant::now();
     let offer = b.offer(&package).unwrap();
     assert!(start.elapsed() >= SLOW);
+    // Installing waits only as long as for a command, because revoking waits for it. Then nothing is
+    // left, not even the store that is still opening.
     paused("--serve", SLOW);
     let start = Instant::now();
-    b.accept(offer, Choices::default()).unwrap();
-    assert!(start.elapsed() >= SLOW);
+    let error = b.accept(offer, Choices::default()).unwrap_err().to_string();
+    assert!(error.contains("does not start in time"), "{error}");
+    assert!(start.elapsed() < SLOW);
+    assert!(scope_of(&host, "--serve").is_none());
+    let databases = fs::read_dir(home.0.join("databases")).unwrap();
+    assert_eq!(databases.count(), 0);
+    install(&b, package);
+    let db = b.state().unwrap().databases[0].id;
+    drop(b);
+    let b = open();
+    // The next one waits less long, but opening goes on.
+    paused("--serve", SLOW);
+    assert!(b.store_apps(db).is_err());
+    until(|| b.store_apps(db).is_ok());
+    assert_eq!(b.store_status(db).unwrap().failures, 0);
 
     // A command that takes too long is an error only for its caller.
     let state = b.state().unwrap();
@@ -458,8 +476,270 @@ fn a_slow_store_goes_on_unless_somebody_lost_rights() {
     // But rights must go in time.
     freeze();
     let start = Instant::now();
-    b.revoke(state.grants[0].id).unwrap_err();
+    b.revoke(state.grants[0].id).unwrap();
     assert!(start.elapsed() >= times.command && start.elapsed() < times.open);
     assert_eq!(b.store_pid(&name), None);
     assert!(scope_of(&host, "--serve").is_none());
+}
+
+/// `DEFINE` with the right to add rows.
+fn writing() -> String {
+    DEFINE.replace("needs = [", "needs = [\"insert tasks(space, id, title)\", ")
+}
+
+/// One app with a database of its own and space 7, which it may write.
+fn writer(home: &Home, b: &Broker) -> (u64, [u8; 32]) {
+    let app = install(b, home.pack("Tasks", 1, &writing(), QUERY));
+    let db = b.state().unwrap().databases[0].id;
+    b.create_space(db, 7).unwrap();
+    b.set_role(db, 7, Some(2)).unwrap();
+    (app, db)
+}
+
+fn open_with(home: &Home, times: Times) -> Broker {
+    Broker::open_with(&home.0, Home::paths(), times, None).unwrap()
+}
+
+/// The program itself inside the sandbox.
+fn innermost(pid: u32) -> i32 {
+    let pids = fs::read_to_string(scope(pid).join("cgroup.procs")).unwrap();
+    pids.lines().last().unwrap().parse().unwrap()
+}
+
+#[test]
+fn an_app_survives_twenty_dead_stores_and_saves_every_row_once() {
+    let home = Home::new("b3-kills");
+    home.with_app();
+    // Every new store is healthy at once, so there are no pauses.
+    let mut times = Times::default();
+    times.stores.healthy = Duration::ZERO;
+    let b = open_with(&home, times);
+    let (app, db) = writer(&home, &b);
+    let name = format_hex_32(&db);
+    let run = script(&b, app, &["save tasks tasks 7 1 600", "rows 0 600 7"]);
+    let pid = b.app_pid(run);
+    let mut stores = Vec::new();
+    for i in 0..20 {
+        // Kill it at different moments of its work.
+        until(|| b.open_channel_count() == 1);
+        thread::sleep(Duration::from_millis(i * 7 % 40));
+        let store = b.store_pid(&name).unwrap();
+        assert!(!stores.contains(&store));
+        stores.push(store);
+        assert_eq!(unsafe { libc::kill(innermost(store), libc::SIGKILL) }, 0);
+        until(|| b.store_pid(&name).is_some_and(|new| new != store));
+        assert!(pid.is_some() && b.app_pid(run) == pid, "saved too fast");
+    }
+    let out = success(&b, run);
+    assert!(out.contains("saved 600, opened 21"), "{out:.200}");
+    let status = b.store_status(db).unwrap();
+    assert!(status.last_failure.unwrap().contains("Crashed"));
+}
+
+#[test]
+fn a_request_at_a_dying_store_moves_to_the_next_one() {
+    let home = Home::new("b3-moves");
+    home.with_app();
+    let b = home.open();
+    let (app, db) = writer(&home, &b);
+    let store = Scope::open(scope(b.store_pid(&format_hex_32(&db)).unwrap())).unwrap();
+    store.freeze().unwrap();
+    until(|| store.is_frozen().unwrap() == Some(true));
+    let run = script(&b, app, &["open tasks", "rows 0 0 7"]);
+    thread::sleep(Duration::from_millis(500));
+    assert!(b.app_pid(run).is_some() && b.open_channel_count() == 0);
+    store.kill().unwrap();
+    success(&b, run);
+    assert_eq!(b.store_status(db).unwrap().failures, 1);
+}
+
+#[test]
+fn a_store_that_cannot_write_asks_to_be_opened_again() {
+    let home = Home::new("b3-reopen");
+    home.with_app();
+    // Programs inherit this. A write over the limit below then fails instead of ending the store.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let b = home.open();
+    let (app, db) = writer(&home, &b);
+    let name = format_hex_32(&db);
+    let run = script(&b, app, &["save tasks tasks 7 1 600", "rows 0 600 7"]);
+    until(|| b.open_channel_count() == 1);
+    thread::sleep(Duration::from_millis(50));
+    let store = b.store_pid(&name).unwrap();
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let limited = unsafe {
+        libc::prlimit(
+            innermost(store),
+            libc::RLIMIT_FSIZE,
+            &none,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(limited, 0, "{}", io::Error::last_os_error());
+    let out = success(&b, run);
+    assert!(out.contains("saved 600, opened 2"), "{out:.200}");
+    assert_ne!(b.store_pid(&name), Some(store));
+    let status = b.store_status(db).unwrap();
+    assert_eq!(status.failures, 1);
+    assert_eq!(
+        status.last_failure.as_deref(),
+        Some("it asked to be opened again")
+    );
+}
+
+#[test]
+fn stores_run_only_while_somebody_needs_them() {
+    let home = Home::new("b3-demand");
+    home.with_app();
+    let mut times = Times::default();
+    times.stores.idle = Duration::from_millis(600);
+    let b = open_with(&home, times);
+    let (app, db) = writer(&home, &b);
+    let other = install(&b, home.pack("Reports", 1, "", ""));
+    drop(b);
+
+    let b = open_with(&home, times);
+    let name = format_hex_32(&db);
+    let phase = || b.store_status(db).unwrap().phase;
+    // Neither opening the broker nor an app without the right starts it.
+    success(&b, script(&b, other, &["denied tasks"]));
+    assert_eq!((phase(), b.store_pid(&name)), (Phase::Stopped, None));
+
+    // Two processes of the app wait for the same start.
+    let insert = "insert tasks 7 1 title=First";
+    let first = script(&b, app, &["open tasks", insert, "sleep 1500", "rows 0 1 7"]);
+    let second = script(&b, app, &["open tasks", "rows 0 1 7"]);
+    until(|| phase() == Phase::Running);
+    let store = b.store_pid(&name).unwrap();
+    success(&b, second);
+    success(&b, first);
+    assert_eq!(b.store_pid(&name), Some(store));
+    let unused = Instant::now();
+    until(|| phase() == Phase::Stopped);
+    let took = unused.elapsed();
+    assert!(took >= times.stores.idle / 2 && took < times.stores.idle * 3);
+    assert_eq!(b.store_pid(&name), None);
+    let status = b.store_status(db).unwrap();
+    assert_eq!((status.failures, status.last_failure), (0, None));
+
+    // Revoking needs no store. The next one starts without the rights.
+    let grant = b.state().unwrap().grants[0].id;
+    b.revoke(grant).unwrap();
+    assert_eq!(phase(), Phase::Stopped);
+    success(&b, script(&b, app, &["denied tasks"]));
+    assert_eq!(phase(), Phase::Stopped);
+    assert!(b.store_apps(db).unwrap().is_empty());
+}
+
+#[test]
+fn a_damaged_database_stays_as_it_is_and_wakes_up_nobody() {
+    let home = Home::new("b3-damaged");
+    home.with_app();
+    let b = home.open();
+    let (app, db) = writer(&home, &b);
+    success(
+        &b,
+        script(&b, app, &["open tasks", "insert tasks 7 1 title=First"]),
+    );
+    drop(b);
+    let dir = home.0.join("databases").join(format_hex_32(&db));
+    let good = files(&dir);
+    let store_files = || {
+        good.iter()
+            .filter(|(path, _)| !path.ends_with("schema.sql"))
+    };
+    for (path, content) in store_files() {
+        fs::write(path, vec![0x5a; content.len()]).unwrap();
+    }
+    let bad = files(&dir);
+    assert!(good != bad);
+
+    let mut times = Times::default();
+    times.stores.pause = Duration::from_millis(700);
+    times.call = Duration::from_secs(2);
+    let b = open_with(&home, times);
+    let ask = || success(&b, script(&b, app, &["unavailable tasks"]));
+    ask();
+    ask();
+    let status = b.store_status(db).unwrap();
+    assert_eq!((status.phase, status.failures), (Phase::Stopped, 2));
+    println!("{status:?}");
+    // The pause is over, but nobody asks.
+    let before = loop_time(&b);
+    thread::sleep(times.stores.pause * 2);
+    assert!(loop_time(&b) - before < Duration::from_millis(1));
+    assert_eq!(b.store_status(db).unwrap(), status);
+    // Now the pause is twice as long, and whoever asks meanwhile waits for its end.
+    ask();
+    let failed = Instant::now();
+    ask();
+    assert!(failed.elapsed() >= times.stores.pause * 2 - Duration::from_millis(200));
+    assert_eq!(b.store_status(db).unwrap().failures, 4);
+    // The next pause is longer than a request may wait. That is no failure of the store.
+    let asked = Instant::now();
+    ask();
+    assert!(asked.elapsed() >= times.call);
+    assert_eq!(b.store_status(db).unwrap().failures, 4);
+    assert!(files(&dir) == bad);
+
+    for (path, content) in store_files() {
+        fs::write(path, content).unwrap();
+    }
+    success(&b, script(&b, app, &["open tasks", "rows 0 1 7"]));
+    assert_eq!(b.store_status(db).unwrap().phase, Phase::Running);
+}
+
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+        } else {
+            all.insert(path.clone(), fs::read(&path).unwrap());
+        }
+    }
+    all
+}
+
+#[test]
+fn revoking_during_a_start_wins() {
+    let home = Home::new("b3-revoke-start");
+    home.with_app();
+    let (tell, opening) = mpsc::channel();
+    let (go_on, wait) = mpsc::channel::<()>();
+    let hold = Mutex::new((tell, wait));
+    let holding = Arc::new(Mutex::new(false));
+    let hook = {
+        let holding = holding.clone();
+        move |step: &'static str| {
+            if step == "store opened" && std::mem::take(&mut *holding.lock().unwrap()) {
+                let (tell, wait) = &*hold.lock().unwrap();
+                tell.send(()).unwrap();
+                wait.recv().unwrap();
+            }
+        }
+    };
+    install(&home.open(), home.pack("Tasks", 1, DEFINE, QUERY));
+    install(&home.open(), home.pack("Viewer", 1, &uses(), QUERY));
+    let steps = Some(Arc::new(hook) as _);
+    let b = Broker::open_with(&home.0, Home::paths(), Times::default(), steps).unwrap();
+    let state = b.state().unwrap();
+    let db = state.databases[0].id;
+    *holding.lock().unwrap() = true;
+    let tasks = script(&b, 1, &["denied tasks"]);
+    let viewer = script(&b, 2, &["open local"]);
+    opening.recv_timeout(Duration::from_secs(8)).unwrap();
+    // The app waits for the store, and gets its answer before the store is ready.
+    b.revoke(state.grants.iter().find(|g| g.holder == 1).unwrap().id)
+        .unwrap();
+    success(&b, tasks);
+    assert_eq!(b.store_status(db).unwrap().phase, Phase::Starting);
+    go_on.send(()).unwrap();
+    success(&b, viewer);
+    let apps = b.store_apps(db).unwrap();
+    assert_eq!(apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [2]);
 }

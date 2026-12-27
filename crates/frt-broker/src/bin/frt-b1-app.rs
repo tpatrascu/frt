@@ -49,7 +49,7 @@ fn run_db_roundtrip(db_name: &str, close_broker_first: bool) {
         .expect("RequestDatabase IPC failed");
     let store_ch_fd = match reply {
         RequestDatabaseReply::Granted { channel } => channel,
-        RequestDatabaseReply::Denied => panic!("expected Granted for `{db_name}`, got Denied"),
+        other => panic!("expected Granted for `{db_name}`, got {other:?}"),
     };
 
     if close_broker_first {
@@ -299,7 +299,7 @@ fn run_bench_first_query(db_name: &str) {
         .expect("RequestDatabase failed")
     {
         RequestDatabaseReply::Granted { channel } => channel,
-        RequestDatabaseReply::Denied => panic!("denied"),
+        other => panic!("{other:?}"),
     };
     let store_sock = Socket::from_owned_fd(store_ch_fd.into_owned_fd(), false).unwrap();
     let store_ch = app_loop.add_channel(store_sock, 1, ChannelMode::AppToService);
@@ -413,6 +413,9 @@ fn script_query(
 /// - `closed`: every open database channel must end, and calls on it must fail
 /// - `hold`: wait until the broker closes its channel
 /// - `timeout NAME`: the request must get no answer in time
+/// - `unavailable NAME`: the store must not start, although the app has the right
+/// - `save NAME TABLE SPACE FIRST COUNT`: insert that many rows, each until it is committed. When the
+///   channel ends, open the database again and send the same batch once more
 /// - `exit CODE`, `segfault`, `eat-memory`: end in that way
 /// - `sleep MS`: do nothing for so long
 /// - `linger`: close the channel to the broker and go on
@@ -521,6 +524,53 @@ fn run_script(commands: &[String]) {
                     "{name}: {reply:?}"
                 );
                 println!("timeout {name}");
+            }
+            ["unavailable", name] => {
+                let reply = broker.request_database((*name).to_owned());
+                assert!(
+                    matches!(reply, Ok(RequestDatabaseReply::Unavailable)),
+                    "{name}: {reply:?}"
+                );
+                println!("unavailable {name}");
+            }
+            ["save", name, table, space, first, count] => {
+                let first: u64 = first.parse().unwrap();
+                let mut db = None;
+                let mut opened = 0;
+                for id in first..first + count.parse::<u64>().unwrap() {
+                    seq += 1;
+                    let row = DbRowStep {
+                        table: (*table).to_owned(),
+                        op: 0,
+                        key: vec![DbValue::UInt64(space.parse().unwrap()), DbValue::UInt64(id)],
+                        set: vec![DbField {
+                            column: "title".into(),
+                            value: DbValue::Text(format!("Row {id}")),
+                        }],
+                    };
+                    loop {
+                        let open = db.get_or_insert_with(|| {
+                            opened += 1;
+                            let reply = broker.request_database((*name).to_owned()).unwrap();
+                            let RequestDatabaseReply::Granted { channel } = reply else {
+                                panic!("{name}: {reply:?}")
+                            };
+                            let sock = Socket::from_owned_fd(channel.into_owned_fd(), false);
+                            let ch =
+                                driver.add_channel(sock.unwrap(), 1, ChannelMode::AppToService);
+                            DbClient::new(ch)
+                        });
+                        // Only a lost channel leaves the result open. A second insert of the same
+                        // row would be a conflict.
+                        match open.submit(session, seq, vec![DbBatchStep::Row(row.clone())]) {
+                            Ok(SubmitReply::Committed { .. }) => break,
+                            Ok(reply) => panic!("row {id}: {reply:?}"),
+                            Err(_) => db = None,
+                        }
+                    }
+                }
+                println!("saved {count}, opened {opened}");
+                dbs.extend(db);
             }
             ["exit", code] => process::exit(code.parse().unwrap()),
             ["segfault"] => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },

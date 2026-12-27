@@ -1,0 +1,272 @@
+//! Rules for the life of a store: when it starts, ends and starts again. No clock, files or
+//! processes. Events and times go in, and the loop does what comes out.
+//!
+//! Each start has a number of its own. Reports with an old number change nothing.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Rules {
+    /// A store ends after nobody has used it for this long.
+    pub idle: Duration,
+    /// After this long without a failure, earlier ones no longer count.
+    pub healthy: Duration,
+    /// The first failure has no pause, the second this one. Then it doubles.
+    pub pause: Duration,
+    pub longest_pause: Duration,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            idle: Duration::from_secs(120),
+            healthy: Duration::from_secs(60),
+            pause: Duration::from_secs(1),
+            longest_pause: Duration::from_secs(60),
+        }
+    }
+}
+
+impl Rules {
+    #[must_use]
+    pub fn pause_after(&self, failures: u32) -> Duration {
+        match failures {
+            0 | 1 => Duration::ZERO,
+            n => (self.pause)
+                .saturating_mul(1 << (n - 2).min(16))
+                .min(self.longest_pause),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action<W> {
+    Start(u64),
+    /// Close the control channel. The store then finishes and ends by itself.
+    Stop(u64),
+    /// The store with this number serves the request now.
+    Serve(u64, W),
+    /// The start has failed, or the request has waited for too long.
+    Refuse(W),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Stopped,
+    Starting,
+    Running,
+    /// It gets no more requests, but its process may still have the files open.
+    Stopping,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum State {
+    /// Does not start before `until`.
+    Stopped {
+        until: Option<Instant>,
+    },
+    Starting,
+    Running {
+        since: Instant,
+        unused: Option<Instant>,
+    },
+    Stopping {
+        failed: bool,
+    },
+}
+
+/// One database. `W` is a request that waits for its store.
+#[derive(Debug)]
+pub struct StoreLife<W> {
+    rules: Rules,
+    numbers: Arc<AtomicU64>,
+    state: State,
+    /// The last start.
+    run: u64,
+    failures: u32,
+    /// Why the start with this number failed.
+    reason: Option<(u64, String)>,
+    waiting: Vec<(W, Instant)>,
+}
+
+impl<W: Copy> StoreLife<W> {
+    pub fn new(rules: Rules, numbers: Arc<AtomicU64>) -> Self {
+        Self {
+            rules,
+            numbers,
+            state: State::Stopped { until: None },
+            run: 0,
+            failures: 0,
+            reason: None,
+            waiting: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        match self.state {
+            State::Stopped { .. } => Phase::Stopped,
+            State::Starting => Phase::Starting,
+            State::Running { .. } => Phase::Running,
+            State::Stopping { .. } => Phase::Stopping,
+        }
+    }
+
+    #[must_use]
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
+    /// Since the last healthy time.
+    #[must_use]
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    #[must_use]
+    pub fn last_failure(&self) -> Option<&str> {
+        self.reason.as_ref().map(|(_, reason)| reason.as_str())
+    }
+
+    /// Whether the store failed and gets no more requests, although its process may still run.
+    #[must_use]
+    pub fn is_lost(&self) -> bool {
+        matches!(self.state, State::Stopping { failed: true })
+    }
+
+    /// Why this start or the store after it failed.
+    #[must_use]
+    pub fn failure_of(&self, run: u64) -> Option<&str> {
+        let (of, reason) = self.reason.as_ref()?;
+        (*of == run).then_some(reason)
+    }
+
+    /// Somebody needs the store, and waits for it until `until`.
+    pub fn request(&mut self, who: W, until: Instant, now: Instant) -> Vec<Action<W>> {
+        if let State::Running { unused, .. } = &mut self.state {
+            *unused = unused.map(|_| now);
+            return vec![Action::Serve(self.run, who)];
+        }
+        self.waiting.push((who, until));
+        self.tick(now)
+    }
+
+    /// Remove and return the waiting requests for which `gone` holds.
+    pub fn withdraw(&mut self, gone: impl Fn(&W) -> bool) -> Vec<W> {
+        let left = self.waiting.extract_if(.., |(who, _)| gone(who));
+        left.map(|(who, _)| who).collect()
+    }
+
+    /// The store is open and has exactly the rights of the state.
+    pub fn ready(&mut self, run: u64, now: Instant) -> Vec<Action<W>> {
+        if run != self.run || !matches!(self.state, State::Starting) {
+            return vec![];
+        }
+        self.state = State::Running {
+            since: now,
+            unused: Some(now),
+        };
+        let waiting = self.waiting.drain(..);
+        waiting.map(|(who, _)| Action::Serve(run, who)).collect()
+    }
+
+    /// The start has failed. Its process may still run, so [`StoreLife::ended`] must follow.
+    pub fn failed(&mut self, run: u64, reason: String) -> Vec<Action<W>> {
+        if run != self.run || !matches!(self.state, State::Starting) {
+            return vec![];
+        }
+        self.reason = Some((run, reason));
+        self.state = State::Stopping { failed: true };
+        let waiting = self.waiting.drain(..);
+        waiting.map(|(who, _)| Action::Refuse(who)).collect()
+    }
+
+    /// The store can no longer be reached, and nobody has asked for that.
+    pub fn closed(&mut self, run: u64, now: Instant) -> Vec<Action<W>> {
+        match self.state {
+            State::Starting => return self.failed(run, "it ended while starting".into()),
+            State::Running { since, .. } if run == self.run => {
+                self.was_running(since, now);
+                self.state = State::Stopping { failed: true };
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Its process has ended, or there never was one.
+    pub fn ended(&mut self, run: u64, reason: &str, now: Instant) -> Vec<Action<W>> {
+        if run != self.run {
+            return vec![];
+        }
+        let mut actions = self.closed(run, now);
+        if let State::Stopping { failed } = self.state {
+            let mut until = None;
+            if failed {
+                self.failures += 1;
+                until = Some(now + self.rules.pause_after(self.failures));
+                if self.reason.as_ref().is_none_or(|(of, _)| *of != run) {
+                    self.reason = Some((run, reason.to_owned()));
+                }
+            }
+            self.state = State::Stopped { until };
+        }
+        actions.extend(self.tick(now));
+        actions
+    }
+
+    /// Whether the store has an open channel or an unfinished call.
+    pub fn used(&mut self, run: u64, used: bool, now: Instant) {
+        if run == self.run
+            && let State::Running { unused, .. } = &mut self.state
+        {
+            *unused = (!used).then(|| unused.unwrap_or(now));
+        }
+    }
+
+    /// Do what is due.
+    pub fn tick(&mut self, now: Instant) -> Vec<Action<W>> {
+        let late = self.waiting.extract_if(.., |(_, until)| *until <= now);
+        let mut actions: Vec<_> = late.map(|(who, _)| Action::Refuse(who)).collect();
+        match self.state {
+            State::Stopped { until }
+                if !self.waiting.is_empty() && until.is_none_or(|u| u <= now) =>
+            {
+                self.run = self.numbers.fetch_add(1, Ordering::Relaxed) + 1;
+                self.state = State::Starting;
+                actions.push(Action::Start(self.run));
+            }
+            State::Running {
+                since,
+                unused: Some(unused),
+            } if unused + self.rules.idle <= now => {
+                self.was_running(since, now);
+                self.state = State::Stopping { failed: false };
+                actions.push(Action::Stop(self.run));
+            }
+            _ => {}
+        }
+        actions
+    }
+
+    /// When to call [`StoreLife::tick`] at the latest. `None` if nothing will happen by itself, so
+    /// a broken database that nobody asks for wakes up nobody.
+    #[must_use]
+    pub fn next_due(&self) -> Option<Instant> {
+        let requests = self.waiting.iter().map(|(_, until)| *until).min();
+        let own = match self.state {
+            State::Stopped { until } if !self.waiting.is_empty() => until,
+            State::Running { unused, .. } => unused.map(|t| t + self.rules.idle),
+            _ => None,
+        };
+        requests.into_iter().chain(own).min()
+    }
+
+    fn was_running(&mut self, since: Instant, now: Instant) {
+        if now.saturating_duration_since(since) >= self.rules.healthy {
+            self.failures = 0;
+        }
+    }
+}

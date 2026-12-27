@@ -351,6 +351,10 @@ impl GrantTable {
         revoked
     }
 
+    pub(crate) fn has_channels(&self, db: DatabaseId) -> bool {
+        self.channel_to_grant.keys().any(|ch| ch.db_id == db)
+    }
+
     pub(crate) fn forget_store(&mut self, db: DatabaseId) {
         let numbers: Vec<_> = self
             .channel_to_grant

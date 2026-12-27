@@ -16,6 +16,8 @@ use frt_sandbox::listener::SeccompListener;
 use frt_sandbox::systemd::{KILL_TIMEOUT, ScopedChild, StdioMode, has_exited, unique_unit_name};
 use frt_sandbox::{Limits, Profile, Scope};
 
+use crate::life::Rules;
+
 /// How long the broker waits for others. Tests use shorter times.
 #[derive(Debug, Clone, Copy)]
 pub struct Times {
@@ -29,6 +31,7 @@ pub struct Times {
     pub app_end: Duration,
     /// The same for a store, which may still be saving.
     pub store_end: Duration,
+    pub stores: Rules,
 }
 
 impl Default for Times {
@@ -39,6 +42,7 @@ impl Default for Times {
             command: Duration::from_secs(5),
             app_end: Duration::from_secs(1),
             store_end: Duration::from_secs(10),
+            stores: Rules::default(),
         }
     }
 }
@@ -233,6 +237,12 @@ impl Process {
             return Ok(None);
         }
         self.collect()
+    }
+
+    /// Sleep until the process has ended, however long that takes.
+    pub(crate) fn wait_end(&self) {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        while matches!(self.wait(DAY), Ok(None)) {}
     }
 
     /// Kill the process and wait until its scope is gone, also if it has already ended.

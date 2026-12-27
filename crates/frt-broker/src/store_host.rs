@@ -158,8 +158,43 @@ fn eager_settings() -> Settings {
     }
 }
 
-fn serve_settings() -> Settings {
+/// Exit code of a store that must be opened again before it can write.
+pub const REOPEN_EXIT_CODE: i32 = 75;
+
+/// Why serving ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServeEnd {
+    /// The broker has closed the control channel.
+    Closed,
+    /// The store has asked to be opened again.
+    Reopen,
+}
+
+/// Wakes the main thread. The first reason counts, also if it comes before anybody waits.
+#[derive(Clone, Default)]
+struct EndSignal(Arc<(Mutex<Option<ServeEnd>>, Condvar)>);
+
+impl EndSignal {
+    fn send(&self, end: ServeEnd) {
+        self.0.0.lock().unwrap().get_or_insert(end);
+        self.0.1.notify_all();
+    }
+
+    fn wait(&self) -> ServeEnd {
+        let mut end = self.0.0.lock().unwrap();
+        loop {
+            match *end {
+                Some(end) => return end,
+                None => end = self.0.1.wait(end).unwrap(),
+            }
+        }
+    }
+}
+
+fn serve_settings(end: &EndSignal) -> Settings {
+    let end = end.clone();
     Settings {
+        on_reopen: Some(Arc::new(move || end.send(ServeEnd::Reopen))),
         query_threads: 2,
         batch_rate: Rate {
             per_second: 10_000,
@@ -424,7 +459,7 @@ struct StoreService {
     ctrl: Option<ChannelId>,
     current: HashMap<AppId, Arc<App>>,
     channels: HashMap<ChannelId, AppChannel>,
-    ctrl_closed: Arc<(Mutex<bool>, Condvar)>,
+    end: EndSignal,
 }
 
 impl StoreService {
@@ -443,7 +478,7 @@ impl StoreService {
             person: Person(1),
         };
         let schema = store_schema(&schema(file)?).map_err(|e| e.to_string())?;
-        let store = Store::open(&self.dir, schema, identity, serve_settings())
+        let store = Store::open(&self.dir, schema, identity, serve_settings(&self.end))
             .map_err(|e| e.to_string())?;
         self.db = Some(OpenStore { store, identity });
         Ok(())
@@ -619,13 +654,15 @@ impl StoreService {
         }
     }
 
-    fn query(app: &App, number: u32, params: &[DbValue]) -> DatabaseQueryReply {
+    /// `None` if the store can no longer answer.
+    fn query(app: &App, number: u32, params: &[DbValue]) -> Option<DatabaseQueryReply> {
         let failed = |answer| match answer {
-            Answer::Revoked => DatabaseQueryReply::Revoked,
-            Answer::Denied => DatabaseQueryReply::Denied,
-            other => DatabaseQueryReply::Failed {
+            Answer::Closed => None,
+            Answer::Revoked => Some(DatabaseQueryReply::Revoked),
+            Answer::Denied => Some(DatabaseQueryReply::Denied),
+            other => Some(DatabaseQueryReply::Failed {
                 reason: format!("{other:?}"),
-            },
+            }),
         };
         let values: Vec<_> = params.iter().map(from_db_value).collect();
         let mut query = match app.query(number as usize, &values, u64::MAX) {
@@ -658,28 +695,32 @@ impl StoreService {
                 rows.push(row);
             }
         }
-        DatabaseQueryReply::Rows(DbQueryReply {
+        Some(DatabaseQueryReply::Rows(DbQueryReply {
             version: query.version().unwrap_or(0),
             rows,
-        })
+        }))
     }
 
+    /// Returns `false` if the store can no longer answer. The channel must then close, which tells
+    /// the app that nobody knows whether its batch was saved. It sends it again with the same number.
     fn handle_database(
         channel: ChannelId,
         app: &App,
         call: IncomingCall,
         ctx: &mut ServiceContext<'_>,
-    ) {
+    ) -> bool {
         let decoded = match DbCall::decode(1, call.method, &call.payload, call.handles) {
             Ok(c) => c,
             Err(_) => {
                 let _ = ctx.reply_error(channel, call.call_id, IpcError::Invalid);
-                return;
+                return true;
             }
         };
         match decoded {
             DbCall::Query { query_id, params } => {
-                let reply = Self::query(app, query_id, &params);
+                let Some(reply) = Self::query(app, query_id, &params) else {
+                    return false;
+                };
                 if let Ok((_method, bytes, handles)) = DbReply::Query(reply).encode(1) {
                     let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
                 } else {
@@ -740,11 +781,13 @@ impl StoreService {
                             Ok(Submitted::Rejected(rej)) => DatabaseSubmitReply::Rejected {
                                 reason: format!("{rej:?}"),
                             },
+                            Err(Answer::Closed) => return false,
                             Err(Answer::Revoked) => DatabaseSubmitReply::Revoked,
                             Err(ans) => DatabaseSubmitReply::Rejected {
                                 reason: format!("{ans:?}"),
                             },
                         },
+                        Err(Answer::Closed) => return false,
                         Err(Answer::Revoked) => DatabaseSubmitReply::Revoked,
                         Err(ans) => DatabaseSubmitReply::Rejected {
                             reason: format!("{ans:?}"),
@@ -758,6 +801,7 @@ impl StoreService {
                 }
             }
         }
+        true
     }
 }
 
@@ -782,7 +826,10 @@ impl ServiceHandler for StoreService {
                 }
             }
         } else if let Some(entry) = self.channels.get(&channel) {
-            Self::handle_database(channel, &entry.app, call, ctx);
+            if !Self::handle_database(channel, &entry.app, call, ctx) {
+                ctx.close_channel(channel);
+                self.closed(channel, ctx);
+            }
         } else {
             let _ = ctx.reply_error(channel, call.call_id, IpcError::Denied);
         }
@@ -791,15 +838,13 @@ impl ServiceHandler for StoreService {
     fn on_closed(&mut self, channel: ChannelId, ctx: &mut ServiceContext<'_>) {
         self.closed(channel, ctx);
         if self.ctrl.is_none() || self.ctrl == Some(channel) {
-            let (lock, cv) = &*self.ctrl_closed;
-            *lock.lock().unwrap() = true;
-            cv.notify_all();
+            self.end.send(ServeEnd::Closed);
         }
     }
 }
 
-fn open_demo(db_dir: &Path, seed_demo: bool) -> Result<(Store, App), String> {
-    let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, serve_settings())
+fn open_demo(db_dir: &Path, seed_demo: bool, end: &EndSignal) -> Result<(Store, App), String> {
+    let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, serve_settings(end))
         .map_err(|e| format!("Store::open failed: {e}"))?;
     let role_exists = store
         .role(SPACE_ID, HOST_IDENTITY.person)
@@ -841,20 +886,21 @@ fn open_demo(db_dir: &Path, seed_demo: bool) -> Result<(Store, App), String> {
     Ok((store, app))
 }
 
-/// Only the B1 fixed configuration opts into the demo fixture.
-pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<(), String> {
+/// Returns after the store is closed. Only the B1 fixed configuration opts into the demo fixture.
+pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> {
     let socket = control_socket()?;
-    let ctrl_closed = Arc::new((Mutex::new(false), Condvar::new()));
+    // Before the store opens, because it can ask for reopening at any time.
+    let end = EndSignal::default();
     let mut handler = StoreService {
         dir: db_dir.to_owned(),
         db: None,
         ctrl: None,
         current: HashMap::new(),
         channels: HashMap::new(),
-        ctrl_closed: Arc::clone(&ctrl_closed),
+        end: end.clone(),
     };
     if let Some(seed) = demo {
-        let (store, app) = open_demo(db_dir, seed)?;
+        let (store, app) = open_demo(db_dir, seed, &end)?;
         handler.db = Some(OpenStore {
             store,
             identity: HOST_IDENTITY,
@@ -865,16 +911,11 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<(), String> {
         .map_err(|e| format!("ServiceLoop::spawn failed: {e}"))?;
     service.add_channel(socket, ChannelMode::ServiceToService);
 
-    // Park main thread on condvar with zero wakeups until the broker closes FD 3.
-    let (lock, cv) = &*ctrl_closed;
-    let mut done = lock.lock().unwrap();
-    while !*done {
-        done = cv.wait(done).unwrap();
-    }
-
-    drop(done);
+    // Sleep with zero wakeups until the broker closes FD 3 or the store gives up.
+    let end = end.wait();
+    // Closes all channels and drops the store.
     service.shutdown();
-    Ok(())
+    Ok(end)
 }
 
 // ============================================================================
