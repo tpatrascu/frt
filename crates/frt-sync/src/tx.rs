@@ -126,9 +126,21 @@ impl Limit {
     }
 }
 
+/// Whose changes a transaction writes. This never decides what is written, only how much time live
+/// views may take for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// A change that was made on this device.
+    #[default]
+    Own,
+    /// Changes that this device takes from others.
+    Others,
+}
+
 /// What is written together with the rows. Whatever is not in it stays as it is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Records {
+    pub origin: Origin,
     pub meta: Option<Meta>,
     /// At most one for each number.
     pub outbox: BTreeMap<u64, OutboxWrite>,

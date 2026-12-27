@@ -282,6 +282,109 @@ fn step(
     write(txn, &[(old, -1), (task(id, &title(id), *votes), 1)]).unwrap();
 }
 
+/// Print the smallest time for all views of an app with which none of them is given up during six
+/// commits. The table has 100,000 other rows.
+///
+/// ```text
+/// cargo test --release -p frt-sim --test fdb_facts times_of_views -- --ignored --nocapture
+/// ```
+fn time_views(what: &str, query: &str, counts: &[usize]) {
+    const OTHERS: i64 = 100_000;
+    let dir = TempDir::new();
+    let mut config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    config.exec.in_memory_view_default_limit_step_ms = 50;
+    config.exec.in_memory_view_user_limit_step_ms = 50;
+    config.exec.in_memory_view_user_budget_bytes = 1 << 30;
+    config.exec.in_memory_view_budget_bytes = 1 << 30;
+    config.exec.user_views_in_memory_only = true;
+    let db = Arc::new(Database::open(&dir.0, config).unwrap());
+    sql(&db, TASKS);
+    let row = |id: i64| task(id, &format!("t{id}"), id % 1_000);
+    let mut txn = db.begin_owned_txn();
+    let others: Vec<_> = (0..OTHERS).map(|id| (row(id), 1)).collect();
+    write(&mut txn, &others).unwrap();
+    txn.commit().unwrap();
+    db.change_rights(&[
+        "CREATE USER app",
+        "GRANT SELECT ON tasks TO app",
+        "GRANT CREATE VIEW ON DATABASE TO app",
+    ])
+    .unwrap();
+    let mut app = SqlSession::new(Arc::clone(&db));
+    app.set_user(Some("app")).unwrap();
+
+    let mut next = OTHERS;
+    for &count in counts {
+        let names: Vec<_> = (0..count).map(|n| format!("{what}_{n}")).collect();
+        // More rows never need less time.
+        let mut limits = [10, 25, 50, 100, 250, 500, 1_000, 2_500]
+            .into_iter()
+            .peekable();
+        for rows in [2_000, 5_000] {
+            loop {
+                let limit = *limits.peek().expect("a limit that is enough");
+                let time = Some(Duration::from_millis(limit));
+                for name in &names {
+                    let sql = format!("CREATE MATERIALIZED VIEW {name} IN MEMORY AS {query}");
+                    app.execute(&sql).unwrap();
+                }
+                let mut longest = Duration::ZERO;
+                let enough = (0..6).all(|_| {
+                    // Always new rows. Those that come back make each search in the index slower.
+                    let delta: Vec<_> = (next..next + rows).map(|id| (row(id), 1)).collect();
+                    next += rows;
+                    let mut txn = db.begin_owned_txn();
+                    write(&mut txn, &delta).unwrap();
+                    txn.set_view_step_limits(time, time);
+                    let begin = Instant::now();
+                    txn.commit().unwrap();
+                    longest = longest.max(begin.elapsed());
+                    (names.iter()).all(|name| {
+                        let stats = db.view_memory_stats(name);
+                        stats.is_ok_and(|stats| stats.evicted_at.is_none())
+                    })
+                });
+                for name in &names {
+                    let sql = format!("DROP MATERIALIZED VIEW {name}");
+                    app.execute(&sql).unwrap();
+                }
+                if enough {
+                    println!(
+                        "{count} {what} views, {rows} rows: {limit} ms are enough, the longest \
+                         commit took {longest:.1?}"
+                    );
+                    break;
+                }
+                limits.next();
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "measures, and says something only in a release build on an idle computer"]
+fn times_of_views_with_lists() {
+    let query = "SELECT id, title FROM tasks WHERE votes >= 0";
+    time_views("list", query, &[1, 5, 20]);
+}
+
+#[test]
+#[ignore = "measures, and says something only in a release build on an idle computer"]
+fn times_of_views_with_sums() {
+    let query = "SELECT votes, COUNT(*) AS n FROM tasks GROUP BY votes";
+    time_views("sum", query, &[1, 5, 20]);
+}
+
+#[test]
+#[ignore = "measures, and says something only in a release build on an idle computer"]
+fn times_of_views_with_joins() {
+    let query = "SELECT t.id, u.title FROM tasks t JOIN tasks u ON t.votes = u.id";
+    time_views("join", query, &[1, 5]);
+}
+
 /// What live queries rely on.
 mod live {
     use fdb::{Error, EvictionReason, SqlResult, StatementKind};

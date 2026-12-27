@@ -196,7 +196,7 @@ These are the Y1 times of the [real code](../plans/sync_two_stores_results.md#g-
 
 Three rules follow:
 
-- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long. A transaction also ends after 32 MB of rows, so that long rows do not fill the memory.
+- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long. A transaction also ends after 32 MB of rows, so that long rows do not fill the memory. If at least 2,000 rows are different in the end, live views get [more time](frt_store.md) for it.
 - **Wait a moment when working offline for long.** With 1,000 own changes, a single foreign entry costs 20 ms. The store therefore collects foreign entries for up to a second in that case.
 - **Only the log decides.** A change that fails on its author's device is *blocked*, not lost: it keeps its number, is sent like any other, and gets its final result at its place in the order.
 

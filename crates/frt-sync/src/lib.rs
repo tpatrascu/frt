@@ -25,6 +25,8 @@ pub mod tx_mem;
 pub mod value;
 
 #[cfg(test)]
+mod bulk_tests;
+#[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]
 mod ordered_tests;

@@ -329,6 +329,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Live queries | 100 | Store |
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | 50 ms, checked in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
+| The same in a commit with at least 2,000 changed rows of others | 100 ms for each view, 250 ms for all views of an app | [Sync](frt_sync.md). Never for a change of an app on this device, however large it is |
 | Rows per change batch | 2,000 | Store. With 10,000, others waited for up to 1.1 s. Changes from other devices can have 10,000 |
 | Bytes per change batch | 4 MB for the change, 8 MB for its rows before and after | Store. Only columns that the app sees count for the rows, and one row is always allowed. For all columns together, the 32 MB of the [sync](frt_sync.md) also hold |
 | Changes per second | 50 on average, short bursts allowed | Store |

@@ -186,7 +186,7 @@ Proposed. Nothing is built before you agree.
 2. **Key packages and notices of removal** are written in the transaction of the removal and deleted when the recipient's `Have` shows the new epoch. The home and the author of the removal both keep them. Remove the workaround from `world.rs` **first**, and see the random runs fail.
 3. **`Contacts` message:** after `Have`, each side sends the contacts whose number the other does not have. Any member passes them on. Up to 32 per message.
 4. **Donor half:** takes the snapshot, encrypts each frame as today, writes it to a spool file and drops its slot at once. Then sends parts by number. It checks before each part that the joiner is still a member. One spool per database at a time, deleted at the end, after an hour without contact, and when the store opens.
-5. **Receiving half:** a `ReplicationSource` that takes frames from a queue. The import with 5,000 rows per transaction, the check of `LtHash16` and the cleaning up stay as they are.
+5. **Receiving half:** a `ReplicationSource` that takes frames from a queue. The import with 5,000 rows per transaction, its [time for live views](improvements_for_fdb2_results.md#f--time-for-views-during-bulk-sync), the check of `LtHash16` and the cleaning up stay as they are.
 6. `join_from_donor` becomes these two halves with a queue in between, so the tests of Y2 test the new code.
 7. **The owner is not the home:** the invitation counts only after the home has confirmed the entry. Until then the joiner gets "waiting for the home", and asks again.
 

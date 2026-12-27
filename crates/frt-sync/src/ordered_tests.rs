@@ -18,7 +18,7 @@ use crate::tx::{Limit, OutboxState, RowChange, Tx};
 use crate::tx_mem::MemTx;
 use crate::value::{Row, Value, row_bytes};
 
-struct Roster {
+pub(crate) struct Roster {
     home_person: PersonSecret,
     home_dev: DeviceSecret,
     me_person: PersonSecret,
@@ -31,7 +31,7 @@ struct Roster {
 }
 
 impl Roster {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             home_person: PersonSecret::from_seed([1; 32]),
             home_dev: DeviceSecret::from_seed([11; 32]),
@@ -45,15 +45,15 @@ impl Roster {
         }
     }
 
-    fn home(&self) -> DeviceKey {
+    pub(crate) fn home(&self) -> DeviceKey {
         self.home_dev.public()
     }
 
-    fn me(&self) -> DeviceKey {
+    pub(crate) fn me(&self) -> DeviceKey {
         self.me_dev.public()
     }
 
-    fn other(&self) -> DeviceKey {
+    pub(crate) fn other(&self) -> DeviceKey {
         self.other_dev.public()
     }
 
@@ -61,7 +61,7 @@ impl Roster {
         self.reader_dev.public()
     }
 
-    fn init<T: Tx>(&self, member: &Member<'_>, tx: &mut T) {
+    pub(crate) fn init<T: Tx>(&self, member: &Member<'_>, tx: &mut T) {
         let members = BTreeMap::from([
             (self.home_person.public(), Role::Owner),
             (self.me_person.public(), Role::Writer),

@@ -217,4 +217,56 @@ opens a transaction that has written something.
   checks and the same short simulations as for G passed. Clippy had no
   warnings.
 
-Phases F and H–J and their performance targets remain open.
+## F — Time for views during bulk sync
+
+`limit_views` in `tx_fdb.rs` is the only place that calls
+`set_view_step_limits`. A transaction with at least 2,000 changed rows of
+others gets 100 ms for each view and 250 ms for all views of an app. Every
+other commit keeps the 50 ms of S2 D7.
+
+- `Records` carries the origin, so all implementations of `Tx` pass it on. It
+  is `Own` unless `ordered.rs` or a join says otherwise. The difference that
+  the whole transaction writes counts, not its entries or portions.
+- Each attempt of `insert_shared_portion` sets the limits for its own
+  transaction. So does `delete_shared_portion`, which removes the rows of a
+  space in portions of 5,000. The plan did not name it, but views would be
+  given up there for the same reason.
+
+### Budgets (F)
+
+The smallest of 10, 25, 50, 100 and 250 ms with which no view was given up in
+six commits, with 100,000 other rows in the table (`times_of_views` in
+`fdb_facts`, release):
+
+| Views of one app | 2,000 new rows | 5,000 new rows |
+| --- | --- | --- |
+| 1, 5 and 20 lists | 10, 10 and 25 ms | 10, 25 and 100 ms |
+| 1, 5 and 20 sums with 1,000 groups | 10, 25 and 100 ms | 10, 50 and 100 ms |
+| 1 and 5 joins of the table with itself | 25 and 250 ms | 50 and 250 ms |
+
+An earlier run needed 50 ms for 20 lists with 2,000 rows. The threshold is
+2,000 and not 5,000 because of that. fdb begins the time of an app again on
+its exact path, so an app can delay such a commit by up to 0.5 s once.
+Afterwards the views that did not fit are gone.
+
+### Verification (F)
+
+- An own change of 4,000 rows gives up a view that 2,000 rows of others keep,
+  also on the home. 1,999 rows, or 2,500 of which 1,000 are deleted again in
+  the same transaction, do not count as bulk. The commit after a bulk one has
+  the usual limit again.
+- In one bulk commit, a slow view exceeded the limit for a view, 60 cheap ones
+  that of their app, and the list and the join of a third app stayed. Each had
+  the right reason. A list beside the slow view stayed too. The next change
+  arrived exactly.
+- With the policy planted wrong, for own changes too, two of the three tests
+  failed. The first version of the tests failed 2 of 8 runs, because it
+  mistook the cost of a first commit for that of a view. With that fixed, 30 of
+  30 optimized runs passed, six at a time. Unoptimized, the calibration then
+  had to begin with less work. Since that, 3 of 3 unoptimized runs and 4 of 4
+  optimized ones passed.
+- Library tests of sync and store, `failed_sync`, `fdb_facts`, `hostile`,
+  `memory`, `same_as_store`, both idle checks and the short simulations
+  passed.
+
+Phases H–J and their performance targets remain open.

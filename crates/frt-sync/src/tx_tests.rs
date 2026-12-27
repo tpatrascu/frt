@@ -27,8 +27,8 @@ use crate::test_tables::{
     NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
 use crate::tx::{
-    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite,
-    Records, RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
+    OutboxWrite, Records, RowChange, Tx,
 };
 use crate::tx_fdb::{FdbStore, FdbTx, Point};
 use crate::tx_mem::MemTx;
@@ -68,7 +68,7 @@ fn config() -> DbConfig {
     }
 }
 
-fn database(path: &Path, config: DbConfig) -> Arc<Database> {
+pub(crate) fn database(path: &Path, config: DbConfig) -> Arc<Database> {
     Arc::new(Database::open(path, config).unwrap())
 }
 
@@ -144,6 +144,7 @@ fn start() -> (Vec<RowChange>, Records) {
     let cert = DeviceCert::for_device(&person, &dev);
     let epoch_key = EpochKey::from_bytes([0x33; 32]);
     let records = Records {
+        origin: Origin::Own,
         meta: Some(meta(3)),
         outbox: BTreeMap::from([
             (1, OutboxWrite::Add(payload(1), applied)),

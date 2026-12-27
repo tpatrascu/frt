@@ -6,6 +6,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::index::key::encode_scan_bounds;
@@ -23,8 +24,8 @@ use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
-    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite,
-    Records, RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
+    OutboxWrite, Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value, row_bytes};
 
@@ -38,6 +39,27 @@ const ATTEMPTS: usize = 5;
 /// Rows are written in portions of about so many bytes, before and after. Between them, a transaction
 /// can be stopped. fdb takes about 25 ms for one.
 const PORTION_BYTES: usize = 1 << 20;
+
+/// From so many changed rows on, a transaction with changes of others gets more time for live views.
+/// With fewer, the usual 50 ms for all views of an app are enough for 20 lists.
+pub const BULK_ROWS: usize = 2_000;
+
+/// For each view in such a transaction. With 5,000 rows, a join needed less than 50 ms.
+pub const BULK_VIEW_TIME: Duration = Duration::from_millis(100);
+
+/// For all views of one user in such a transaction. With 5,000 rows, 20 lists or 20 sums needed up
+/// to 100 ms, and five joins more than that.
+pub const BULK_USER_TIME: Duration = Duration::from_millis(250);
+
+/// Give views more time while `txn` commits, if that is a large part of a synchronization. Otherwise
+/// views would be given up only because this device was offline for long.
+///
+/// An own change never gets this, or an app could take the time by making larger changes.
+fn limit_views(txn: &mut OwnedTransaction, origin: Origin, rows: usize) {
+    if origin == Origin::Others && rows >= BULK_ROWS {
+        txn.set_view_step_limits(Some(BULK_VIEW_TIME), Some(BULK_USER_TIME));
+    }
+}
 
 /// A table together with the index of its key.
 #[derive(Debug, Clone, Copy)]
@@ -281,6 +303,7 @@ impl FdbStore {
         let mut attempt = 1;
         loop {
             let mut txn = self.db.begin_owned_txn();
+            limit_views(&mut txn, Origin::Others, rows.len());
             let target = self.db.ingest_target(&table.name)?;
             let batch = rows_to_record_batch(target.schema(), &fdb_rows)?;
             let exec = ExecBatch::with_weights(batch, weights.clone().into())?;
@@ -336,6 +359,7 @@ impl FdbStore {
                 return Ok(0);
             }
             let count = fdb_rows.len();
+            limit_views(&mut txn, Origin::Others, count);
             let weights = vec![-1i64; count];
             let target = self.db.ingest_target(&table.name)?;
             let batch = rows_to_record_batch(target.schema(), &fdb_rows)?;
@@ -991,7 +1015,7 @@ impl<'a> FdbTx<'a> {
         local: &[LocalWrite],
     ) -> Result<u64> {
         // Whatever happens, the next call begins a new transaction. Dropping this one undoes it.
-        self.txn();
+        limit_views(self.txn_mut(), records.origin, difference.len());
         let written = (self.write_rows(difference))
             .and_then(|()| self.write_records(records))
             .and_then(|()| self.write_local(local))

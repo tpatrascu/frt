@@ -48,7 +48,7 @@ use crate::hash::LtHash16;
 use crate::identity::{Invitation, JoinRequest, invite_secret_hash};
 use crate::message::{JoinResponse, RemovedNotice};
 use crate::schema::{Schema, TableNo};
-use crate::tx::{EpochRecord, InviteRecord, Meta, OutboxEntry, OutboxState, Records, Tx};
+use crate::tx::{EpochRecord, InviteRecord, Meta, Origin, OutboxEntry, OutboxState, Records, Tx};
 use crate::tx_fdb::{
     FdbStore, decode_device_row, decode_member_row, decode_meta_row, decode_outbox_row,
     decode_seen_row, row_from_fdb,
@@ -1022,6 +1022,7 @@ fn build_installed_records(
         stopped: None,
     };
     Records {
+        origin: Origin::Others,
         meta: Some(meta),
         seen: donor_seen,
         members: donor_members

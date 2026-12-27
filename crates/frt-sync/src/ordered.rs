@@ -19,8 +19,8 @@ use crate::identity::DeviceCert;
 use crate::rows::Rows;
 use crate::schema::Schema;
 use crate::tx::{
-    EpochRecord, Hash, LogEntry, Meta, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange,
-    Tx,
+    EpochRecord, Hash, LogEntry, Meta, Origin, OutboxEntry, OutboxState, OutboxWrite, Records,
+    RowChange, Tx,
 };
 use crate::value::Value;
 
@@ -655,7 +655,10 @@ impl Member<'_> {
 
         let mut space_members = self.load_members(tx, &meta)?;
         let mut rows = Rows::new(self.schema, &*tx);
-        let mut records = Records::default();
+        let mut records = Records {
+            origin: Origin::Others,
+            ..Records::default()
+        };
         let mut ordered_items = Vec::new();
         let mut number = last_seen;
         let mut stop_batch = false;
@@ -767,7 +770,10 @@ impl Member<'_> {
         }
         let mut space_members = self.load_members(tx, &meta)?;
         let mut rows = Rows::new(self.schema, &*tx);
-        let mut records = Records::default();
+        let mut records = Records {
+            origin: Origin::Others,
+            ..Records::default()
+        };
         let mut number = last;
         for payload in new {
             if number > last && rows.bytes() > MAX_PORTION_ROW_BYTES {
@@ -885,7 +891,10 @@ impl Member<'_> {
         }
         // Only confirmed changes are left in `rows` now.
         let own_bytes = rows.bytes();
-        let mut records = Records::default();
+        let mut records = Records {
+            origin: Origin::Others,
+            ..Records::default()
+        };
         let mut applied_count = 0usize;
         for (taken, entry) in new.iter().enumerate() {
             if taken > 0 && rows.bytes() - own_bytes > MAX_PORTION_ROW_BYTES {
