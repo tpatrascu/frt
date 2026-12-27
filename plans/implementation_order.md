@@ -2,20 +2,9 @@
 
 Master execution plan across all FRT components, following the milestones in the [runtime design](../specs/frt_design_v1.md#13-order-of-work) and the step breakdowns in each component specification. Updated **2026-12-27**.
 
-<<<<<<< Updated upstream
-1. **Finish the core data path.** Broker B3 is done, with [one limit still slightly exceeded](broker_b3_results.md#decision). The [store S1 checks](store_s1_results.md#final-checks) are recorded, and its [8 ms target remains open](store_s1_results.md#open-after-verification) on the VM's disk. Complete [store S2](store_s2_plan.md) for registered live queries. App library A1 and headless UI toolkit U1 are already implemented.
-2. **Make two devices work.** Build sync Y3–Y4, the needed store S3 work, and app library A2. The goal is to exchange changes between real devices and build and test an app with two simulated devices. Sync Y1–Y2 are already done. Plan store and sync work together.
-3. **Build a usable shared app.** Build UI service U2, broker B4, app library A3–A4, and UI U3: windows, prompts, a shared table, drafts, conflict handling and developer tools. Coordinate B4's permission and data-flow logic with U2's prompt UI.
-4. **Add the first 3D view.** Build store S5 for large objects, UI U4 for an isolated GPU process, and server O1 for mailbox and relay. The shared table should be usable on its own before the 3D view is finished.
-5. **Support several apps together.** Build broker B5–B6 and store S4: app-to-app channels, passing access, connectors, published views and derived databases.
-6. **Expand synchronization.** Build sync Y5–Y6: merging, app-defined algorithms, joint approval and moving data between spaces.
-7. **Expand optional servers.** Build server O2–O4: server home and backup, a whole-database server, and moving between server arrangements.
-8. **Finish developer and product work.** Complete app library A5's guide, reference and examples before release. Build UI U5 when toolkit-based 3D and games are a priority, including sound and gamepad support. Any versioning work follows the project's current [backwards compatibility policy](../AGENTS.md#backwards-compatibility-policy).
-=======
 - **Detailed acceptance criteria:** [IPC](../specs/frt_ipc.md), [sandbox](../specs/frt_sandbox.md#9-decided), [broker](../specs/frt_broker.md#8-order-of-work), [store](../specs/frt_store.md#12-order-of-work), [sync](../specs/frt_sync.md#13-order-of-work), [app library](../specs/frt_app.md#10-order-of-work), [UI](../specs/frt_ui.md#8-order-of-work), and [optional servers](../specs/frt_server.md#10-order-of-work).
 - **Versioning rule:** while in R&D, update V1 in place without backwards-compatibility layers ([policy](../AGENTS.md#backwards-compatibility-policy)).
 - **Sandbox profiles** land with the service that needs them (`Profile::Sync` in Y3, `Profile::Ui` in U2, `Profile::Gpu` in U4, `Profile::Connector` in B6).
->>>>>>> Stashed changes
 
 ## 1. Completed foundation
 
@@ -25,7 +14,7 @@ Master execution plan across all FRT components, following the milestones in the
 | **B1** | Sandbox (`App`, `App+JIT`, `Store`), `frt-launch`, `frt-escape`, broker core | Done | [sandbox_broker_b1_results.md](sandbox_broker_b1_results.md) |
 | **B2** | Packages, signatures, grants in state file, revocation | Done | [broker_b2_results.md](broker_b2_results.md) |
 | **B3** | Store on-demand lifecycle, app suspend/freeze/restart, limits, memory pressure | Done | [broker_b3_results.md](broker_b3_results.md). One limit slightly exceeded (6.4 ms vs 5 ms under all loads at once); awaiting sign-off |
-| **S1** | Store sessions, one-off queries, writes, SQL statements, indexes, housekeeping | Built | [store_s1_results.md](store_s1_results.md). Small cleanup left before S2 ([S1 cleanup](#2-dependency-table)) |
+| **S1** | Store sessions, one-off queries, writes, SQL statements, indexes, housekeeping | Done | [store_s1_results.md](store_s1_results.md). The [final checks](store_s1_results.md#final-checks) are recorded; the [8 ms target remains open](store_s1_results.md#open-after-verification) on the VM's disk |
 | **fdb 5** | Reopen handling, `read_ts`, FI-19 (view without contents), FI-21 | Done | [improvements_for_fdb1_results.md](improvements_for_fdb1_results.md) |
 | **Y1** | In-process ordered sync exchange and undo/replay | Done | [sync_two_stores_results.md](sync_two_stores_results.md) |
 | **Y2** | Identity, Ed25519/HPKE/XChaCha20-Poly1305, `LtHash16`, snapshot join, removal | Done | [sync_y2_results.md](sync_y2_results.md) |
@@ -38,8 +27,7 @@ Master execution plan across all FRT components, following the milestones in the
 
 | Step | Milestone | Scope | Hard dependencies | Do not run in parallel with | Current state |
 | --- | --- | --- | --- | --- | --- |
-| **S1 cleanup** | M1 | Un-ignore 4 fdb-fixed tests, remove `is_known` in `twins.rs`, fix idle test 60 s harness wakeup, quiet-machine check | S1, fdb 5 | S2 | Ready ([store_s1_results.md](store_s1_results.md#left-to-do)) |
-| **[S2](store_s2_plan.md)** | M1 | Live query groups, FI-19 lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | S1 cleanup, fdb 5, B1–B3 | Y3 (Phases C, F) | Ready; D1–D7 accepted |
+| **[S2](store_s2_plan.md)** | M1 | Live query groups, FI-19 lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | S1, fdb 5, B1–B3 | Y3 (Phases C, F) | Ready; D1–D7 accepted |
 | **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3 (recommended after **S2**) | S2, B4 (broker loop/proto) | Plan written; waiting on D1–D10 (esp. D2, D7, D10), `sudo`, k8s test def |
 | **Y4** | M2 | Receipts, absent devices, log shortening, `LtHash16` copy comparison, moving the home, 6-partner mesh (1,000 devices) | Y3 | S3b, Y5 | Not planned |
 | **A2** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | A1, S2, Y3, B2 | A3 | Not planned |
@@ -69,7 +57,7 @@ Master execution plan across all FRT components, following the milestones in the
 ```mermaid
 flowchart TD
     M0["Done: IPC, B1-B3, S1, fdb 5, Y1-Y2, A1, U1"]
-    M1["M1: S1 cleanup -> S2 (live queries + store.frt)"]
+    M1["M1: S2 (live queries + store.frt)"]
     M2_Y3["M2a: Y3 + S3a (iroh sync + real keys)"]
     M2_Y4["M2b: Y4 (receipts, 1000-device mesh)"]
     M2_A2["M2b: A2 (frt test 2-device, frt build)"]
@@ -123,7 +111,7 @@ flowchart TD
 
 **Goal:** Live queries work end to end over shared-memory regions with the real `store.frt` IPC interface.
 
-- **Sequential path:** `S1 cleanup` -> `S2` (Phases A -> B/C/D -> E -> F).
+- **Sequential path:** `S2` (Phases A -> B/C/D -> E -> F).
   - Inside `S2`, Phases **B** (rights/limits/evictions), **C** (FI-19 lists without a view), and **D** (regions + `store.frt` channels) do not depend on each other once Phase A lands.
 - **Safe parallel prep for M2 (optional):**
   - Settle Y3's open decisions (D1–D10, especially D2, D7, D10) and define its Phase I Kubernetes test.
@@ -226,7 +214,7 @@ When running work in parallel (separate branches or agents), keep changes to eac
 
 | Hotspot | Steps that touch it | Rule |
 | --- | --- | --- |
-| `frt-store` (`writer.rs`, `own.rs`, `serve.rs`, `store.frt`) | S1 cleanup, S2, Y3 (Phase C), S5, S3b, S4, Y5, O3 | Never run two store-modifying steps concurrently |
+| `frt-store` (`writer.rs`, `own.rs`, `serve.rs`, `store.frt`) | S2, Y3 (Phase C), S5, S3b, S4, Y5, O3 | Never run two store-modifying steps concurrently |
 | `frt-broker` (`serve.rs`, `life.rs`, `store_host.rs`, `broker.frt`) | S2 (Phase D), Y3 (Phase F), B4, B5, B6 | Serialize broker changes; B4 and U2 can run in parallel once their prompt IPC contract is fixed |
 | `frt-sync` / `frt-net` | Y3, Y4, Y5, Y6 | Sequential along the sync chain; O1 can proceed after Y3 freezes the wire format |
 | `frt-ui` / UI service / `frt-gpu` | U2, U3, U4, U5 | U3 and U4 can run in parallel after U2; U5 follows U4 + U3 |
