@@ -562,7 +562,7 @@ fn a_store_that_cannot_write_asks_to_be_opened_again() {
     let b = home.open();
     let (app, db) = writer(&home, &b);
     let name = format_hex_32(&db);
-    let run = script(&b, app, &["save tasks tasks 7 1 600", "rows 0 600 7"]);
+    let run = script(&b, app, &["save tasks tasks 7 1 200", "rows 0 200 7"]);
     until(|| b.open_channel_count() == 1);
     thread::sleep(Duration::from_millis(50));
     let store = b.store_pid(&name).unwrap();
@@ -580,7 +580,7 @@ fn a_store_that_cannot_write_asks_to_be_opened_again() {
     };
     assert_eq!(limited, 0, "{}", io::Error::last_os_error());
     let out = success(&b, run);
-    assert!(out.contains("saved 600, opened 2"), "{out:.200}");
+    assert!(out.contains("saved 200, opened 2"), "{out:.200}");
     assert_ne!(b.store_pid(&name), Some(store));
     let status = b.store_status(db).unwrap();
     assert_eq!(status.failures, 1);

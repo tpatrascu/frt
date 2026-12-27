@@ -817,6 +817,13 @@ impl ServiceHandler for StoreService {
                 let _ = ctx.reply_error(channel, call.call_id, IpcError::Invalid);
                 return;
             };
+            // An app that has just lost its channel asks again at once, perhaps before the main
+            // thread wakes up. Without an answer, the broker asks the next store.
+            if matches!(decoded, Call::AddApp { .. })
+                && self.db().is_ok_and(|db| db.store.needs_reopening())
+            {
+                return;
+            }
             match self.control(decoded, ctx).encode(1) {
                 Ok((_, bytes, handles)) => {
                     let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
@@ -1135,4 +1142,93 @@ fn count_query_rows(app: &App, query_no: usize, params: &[Value]) -> Result<usiz
         total += batch.num_rows();
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use frt_ipc::{AppLoop, ChannelFd, ChannelPair};
+    use std::fs::{self, File};
+    use std::sync::mpsc;
+
+    /// From now on, writes to this file seem to work, but syncing it fails.
+    fn break_syncs(path: &Path) {
+        let null = File::options().write(true).open("/dev/null").unwrap();
+        let mut found = 0;
+        for entry in fs::read_dir("/proc/self/fd").unwrap() {
+            let entry = entry.unwrap().path();
+            if fs::read_link(&entry).is_ok_and(|target| target == path) {
+                let fd = entry.file_name().unwrap().to_str().unwrap();
+                let fd: i32 = fd.parse().unwrap();
+                assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), fd) }, fd);
+                found += 1;
+            }
+        }
+        assert!(found > 0, "{path:?} is not open");
+    }
+
+    /// Here nobody waits for the end, so the store stays in the state in which it is otherwise only
+    /// until the main thread wakes up.
+    #[test]
+    fn a_store_that_must_be_opened_again_accepts_no_app() {
+        let dir = PathBuf::from(format!("/var/tmp/frt-store-reopen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let end = EndSignal::default();
+        let (store, app) = open_demo(&dir, false, &end).unwrap();
+        let app = Arc::new(app);
+        let handler = StoreService {
+            dir: dir.clone(),
+            db: Some(OpenStore {
+                store,
+                identity: HOST_IDENTITY,
+            }),
+            ctrl: None,
+            current: HashMap::from([(DEMO_APP_ID, Arc::clone(&app))]),
+            channels: HashMap::new(),
+            end: end.clone(),
+        };
+        let service = ServiceLoop::spawn(ServiceConfig::new(1), handler).unwrap();
+        let (host, broker) = ChannelPair::service_to_service().unwrap();
+        service.add_channel(host, ChannelMode::ServiceToService);
+        let driver = AppLoop::spawn(|| ()).unwrap();
+        let control = driver.add_channel(broker, 1, ChannelMode::ServiceToService);
+        assert_eq!(control.wait_handshake(), Ok(1));
+        let control = store_control::Client::new(control);
+        let add = move |number| {
+            let (host, _app) = ChannelPair::service_to_app().unwrap();
+            let channel = ChannelFd::from_received(host.into_owned_fd()).unwrap();
+            control.add_app(DEMO_APP_ID.0, 11, number, channel)
+        };
+        let first = add(1);
+        assert!(
+            matches!(first, Ok(StoreControlAddAppReply::Ok)),
+            "{first:?}"
+        );
+
+        break_syncs(&dir.join("wal.log"));
+        let row = RowStep {
+            table: "tasks".into(),
+            op: Op::Insert,
+            key: vec![Value::UInt64(SPACE_ID), Value::UInt64(1)],
+            set: vec![("title".into(), Value::Text("Lost".into()))],
+            add: Vec::new(),
+            expect: Vec::new(),
+        };
+        let steps = vec![BatchStep::Row(row)];
+        let saved = app.submit(1, 1, ChangeBatch { steps }).unwrap().wait();
+        assert!(matches!(saved, Err(Answer::Closed)), "{saved:?}");
+
+        let (send, answer) = mpsc::channel();
+        let asking = thread::spawn(move || send.send(add(2)).unwrap());
+        let early = answer.recv_timeout(Duration::from_millis(300));
+        assert!(early.is_err(), "{early:?}");
+        assert_eq!(end.wait(), ServeEnd::Reopen);
+        service.shutdown();
+        // The channel is gone, which is no answer of the store.
+        assert!(answer.recv().unwrap().is_err());
+        asking.join().unwrap();
+        drop(app);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

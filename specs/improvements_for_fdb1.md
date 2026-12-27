@@ -51,7 +51,7 @@ In a copy of `41d12c0`, only `Cargo.lock` was changed with `cargo update fdb fdb
 | Failure while completing a pending grant on startup | Opening fails. A later open resumes the pending grant |
 | `run_unlimited` | Dispatch stops with the writer. Jobs already admitted must propagate their own errors |
 | Degraded CDC at a batch or host commit | The commit counts as saved. The store requests reopening |
-| Reopen requested | The writer calls `Settings::on_reopen` once if set. [The broker host](../crates/frt-broker/src/store_host.rs) still needs to connect it in phase D |
+| Reopen requested | The writer calls `Settings::on_reopen` once if set. [The store host of the broker](../crates/frt-broker/src/store_host.rs) then closes all channels and ends, and the broker starts a new one if somebody asks, since [phase C of B3](../plans/broker_b3_results.md#c--stores-on-demand-idle-stop-and-restart) |
 
 **Target behavior across phases B to D**
 
@@ -61,7 +61,7 @@ In a copy of `41d12c0`, only `Cargo.lock` was changed with `cargo update fdb fdb
 4. **Afterwards, nothing is written.** The writer, housekeeping and the statements of the host check the flag before each write. The failed batch and all that wait get `Closed`, as after an unknown commit today. An app may send its batch again under the same number: `frt_answers` tells whether it was saved.
 5. **`needs_reopening()`** returns `true` for all of these cases.
 6. **The host learns of it without asking,** through a callback in `Settings`, so that an idle store still does not wake up. `run_serve` then closes the store and ends its process with an exit code of its own, and the broker starts it again. That is simpler than replacing the database below all open apps and channels.
-7. **If it happens again at once,** the broker waits 1 s, then twice as long each time, up to 1 minute. Otherwise a full disk would restart the store without end. Restarting is part of [step B3](frt_broker.md) and not built yet.
+7. **If it happens again at once,** the broker waits 1 s, then twice as long each time, up to 1 minute. Otherwise a full disk would restart the store without end. [Phase C of B3](../plans/broker_b3_results.md#c--stores-on-demand-idle-stop-and-restart) does this.
 
 **Concurrency.** Work already inside fdb may finish. Cleanup and rollback must remain possible.
 
@@ -175,7 +175,7 @@ In an earlier run, `no_limit_can_be_exceeded_alone` in `hostile` failed once for
 
 **Two tests failed once** while other suites ran at the same time. fdb `1b7c30a` is not the cause:
 
-- **`a_store_that_cannot_write_asks_to_be_opened_again`** in [b3.rs](../crates/frt-broker/tests/b3.rs) ran into the limit of 8 s for the app. It normally takes about 5.5 s. In other runs, the app opened its channel three times instead of two, but every row was there. That happened in 2 of 40 runs, and with fdb `51f530f` in 1 of 40.
+- **`a_store_that_cannot_write_asks_to_be_opened_again`** in [b3.rs](../crates/frt-broker/tests/b3.rs) ran into the limit of 8 s for the app. In other runs, the app opened its channel three times instead of two, also with fdb `51f530f`. **Both are fixed.** A store that had to be opened again still accepted new channels for a moment, which were of no use. Now it leaves the request to the next store. The test saves 200 rows instead of 600 and takes less than 2 s. It passed 240 of 240 times, and without the fix failed 27 of 240 times.
 - **`the_next_query_is_not_cancelled_too`** of the store: installing the app took longer than its limit of 20 ms for a query. Afterwards, 150 of 150 runs passed with each of the two versions.
 
 ### What is left
