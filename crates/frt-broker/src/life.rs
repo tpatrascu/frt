@@ -283,6 +283,8 @@ pub enum AppAction {
     /// Ask the app to save and end.
     Stop(u64),
     Kill,
+    /// Give the app its share of the processor, or only the small one for the background.
+    SetLow(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,8 @@ pub enum AppPhase {
     /// It has not connected to the broker yet.
     Starting,
     Running,
+    /// Hidden, but it may go on.
+    Background,
     /// Hidden, and still saving.
     Suspending,
     Frozen,
@@ -314,7 +318,10 @@ pub struct AppLife {
     state: AppState,
     /// Events can be sent. Before that, a hidden app can only be frozen without a warning.
     connected: bool,
-    visible: bool,
+    /// It goes on while it is hidden.
+    background: bool,
+    /// `None` while it is visible.
+    hidden_since: Option<Instant>,
     /// Of the last `Suspend` or `Stop`.
     number: u64,
 }
@@ -323,13 +330,14 @@ impl AppLife {
     /// A visible app that has just been started. It has `save` for saving, and if it is hidden
     /// before it connects, `start` for connecting.
     #[must_use]
-    pub fn new(save: Duration, start: Duration) -> Self {
+    pub fn new(save: Duration, start: Duration, background: bool) -> Self {
         Self {
             save,
             start,
             state: AppState::Starting { freeze_at: None },
             connected: false,
-            visible: true,
+            background,
+            hidden_since: None,
             number: 0,
         }
     }
@@ -338,11 +346,25 @@ impl AppLife {
     pub fn phase(&self) -> AppPhase {
         match self.state {
             AppState::Starting { .. } => AppPhase::Starting,
+            AppState::Running if self.is_low() => AppPhase::Background,
             AppState::Running => AppPhase::Running,
             AppState::Suspending { .. } => AppPhase::Suspending,
             AppState::Frozen => AppPhase::Frozen,
             AppState::Stopping { .. } => AppPhase::Stopping,
         }
+    }
+
+    /// Whether the app has only the small share of the processor.
+    #[must_use]
+    pub fn is_low(&self) -> bool {
+        self.background && self.hidden_since.is_some()
+    }
+
+    /// Since when a frozen app has been hidden.
+    #[must_use]
+    pub fn frozen_since(&self) -> Option<Instant> {
+        let frozen = matches!(self.state, AppState::Frozen);
+        self.hidden_since.filter(|_| frozen)
     }
 
     fn suspend(&mut self, now: Instant) -> Vec<AppAction> {
@@ -356,7 +378,9 @@ impl AppLife {
     pub fn connected(&mut self, now: Instant) -> Vec<AppAction> {
         self.connected = true;
         match self.state {
-            AppState::Starting { .. } if self.visible => self.state = AppState::Running,
+            AppState::Starting { .. } if self.background || self.hidden_since.is_none() => {
+                self.state = AppState::Running
+            }
             AppState::Starting { .. } => return self.suspend(now),
             _ => {}
         }
@@ -364,7 +388,15 @@ impl AppLife {
     }
 
     pub fn set_visible(&mut self, visible: bool, now: Instant) -> Vec<AppAction> {
-        self.visible = visible;
+        let was_hidden = self.hidden_since.is_some();
+        self.hidden_since = (!visible).then(|| self.hidden_since.unwrap_or(now));
+        if self.background {
+            let changed = visible == was_hidden && !matches!(self.state, AppState::Stopping { .. });
+            return changed
+                .then_some(AppAction::SetLow(!visible))
+                .into_iter()
+                .collect();
+        }
         match &mut self.state {
             AppState::Starting { freeze_at } => {
                 *freeze_at = (!visible).then(|| freeze_at.unwrap_or(now + self.start));
@@ -442,4 +474,11 @@ impl AppLife {
             AppState::Running | AppState::Frozen => None,
         }
     }
+}
+
+/// The app to end when memory is needed: the frozen one that has been hidden longest.
+pub fn longest_hidden<'a>(apps: impl Iterator<Item = (u64, &'a AppLife)>) -> Option<u64> {
+    apps.filter_map(|(id, app)| Some((app.frozen_since()?, id)))
+        .min()
+        .map(|(_, id)| id)
 }

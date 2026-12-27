@@ -18,6 +18,13 @@ record InstalledApp {
     package_hash: bytes32,
     version: u64,
     allow_jit: bool,
+    allow_background: bool,
+}
+// Chosen by the user. Memory is in bytes. The weight is the share of the processor.
+record AppLimits {
+    memory: u64,
+    threads: u32,
+    weight: u32,
 }
 
 record AppRecord {
@@ -26,6 +33,7 @@ record AppRecord {
     name: text,
     installed: InstalledApp?,
     removed: bool,
+    limits: AppLimits?,
 }
 
 record DatabaseRecord {

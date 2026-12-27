@@ -11,6 +11,7 @@ pub mod offer;
 mod reconcile;
 pub use install::{Choices, DatabaseChoice};
 pub use offer::{Offer, Update};
+mod pressure;
 pub mod process;
 mod queries_file;
 pub mod serve;
@@ -53,6 +54,10 @@ pub struct BrokerPaths {
     pub launch_bin: PathBuf,
     pub escape_bin: PathBuf,
     pub store_host_bin: PathBuf,
+    /// Reports that the computer needs memory. Tests use the file of a small group.
+    pub pressure_file: PathBuf,
+    /// Says how much is left.
+    pub meminfo_file: PathBuf,
 }
 
 impl BrokerPaths {
@@ -67,6 +72,8 @@ impl BrokerPaths {
             launch_bin: launch_bin.into(),
             escape_bin: escape_bin.into(),
             store_host_bin: store_host_bin.into(),
+            pressure_file: "/proc/pressure/memory".into(),
+            meminfo_file: "/proc/meminfo".into(),
         }
     }
 }

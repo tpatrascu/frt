@@ -119,7 +119,7 @@ needs = ["read tasks(space, id, title) where not archived"]
 - An optional item can add columns or kinds of changes, but never widen a condition.
 - **The broker does not understand conditions.** It passes them to the store, which checks them against the schema.
 - The manifest is a small part of TOML: tables, whole numbers, booleans, strings and lists of strings. Anything unknown is refused.
-- **Not available yet:** interfaces, connectors, own queries and all rights except `jit`. If an app needs one of them, the installation stops with the reason. Optional ones are shown as unavailable.
+- **Not available yet:** interfaces, connectors, own queries and all rights except `jit` and `background`. If an app needs one of them, the installation stops with the reason. Optional ones are shown as unavailable.
 - A package can define one database and use several others.
 
 - **The identity of an app is publisher and name.** Two apps called "Tasks" from different publishers are different apps. The prompt shows this.
@@ -342,9 +342,9 @@ An app with the right to run in the background is not frozen, but gets a small s
 | Processes and threads | 64 | 64 | 32 |
 | Share of the processor (weight) | 100 visible, 10 in the background | 200 | 50 |
 
-These are starting values. The user can change them per app.
+These are starting values. The user can change those of an app: 64 MiB to 16 GiB, 8 to 1,024 threads, and a weight of 1 to 100. A new weight counts at once, the others from the next start. An app with a weight below 10 keeps it in the background.
 
-- **Too little memory in the system:** frozen apps end first, the one that was hidden longest at the front. Their state is in tables, so they come back as they were.
+- **Too little memory in the system:** frozen apps end first, one at a time, the one that was hidden longest at the front. This happens when less than 10% is available and processes wait for memory, or when less than 5% is available while something starts or is frozen. If memory runs out within a few seconds, the kernel can be faster. Their state is in tables, so they come back as they were.
 - **Over its own limit:** the kernel ends the process. The pane shows "Reports has stopped" with a button to start it again.
 - **Crashes:** three within a minute, and the app stays closed until the user opens it.
 - **Speed of the disk cannot be limited** by a normal user on this system. Apps write no files, so this concerns only stores. They have limits of their own ([limits per app](frt_store.md#8-limits-per-app)).

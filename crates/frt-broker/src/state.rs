@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use frt_ipc::{Decoder, EncodeError, Encoder, HandleCursor, HandleSet, Malformed};
 
 use crate::proto::{
-    AppRecord, BrokerState, DatabaseRecord, GrantObject, GrantSource, PublisherRecord,
+    AppLimits, AppRecord, BrokerState, DatabaseRecord, GrantObject, GrantSource, PublisherRecord,
     StoredTableGrant,
 };
 
@@ -182,6 +182,24 @@ pub fn empty_broker_state() -> BrokerState {
 }
 
 /// Validate all structural invariants of a [`BrokerState`].
+/// What the user can choose for an app.
+pub const APP_MEMORY: std::ops::RangeInclusive<u64> = 64 << 20..=16 << 30;
+pub const APP_THREADS: std::ops::RangeInclusive<u32> = 8..=1024;
+pub const APP_WEIGHT: std::ops::RangeInclusive<u32> = 1..=100;
+
+pub(crate) fn check_limits(limits: &AppLimits) -> Result<(), StateError> {
+    if APP_MEMORY.contains(&limits.memory)
+        && APP_THREADS.contains(&limits.threads)
+        && APP_WEIGHT.contains(&limits.weight)
+    {
+        Ok(())
+    } else {
+        Err(StateError::InvalidState(format!(
+            "{limits:?} is outside of {APP_MEMORY:?}, {APP_THREADS:?} and {APP_WEIGHT:?}"
+        )))
+    }
+}
+
 pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
     if state.next_app_id < 1 {
         return Err(StateError::InvalidState(
@@ -237,6 +255,9 @@ pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
                 "removed app {} cannot have an installed version",
                 app.id
             )));
+        }
+        if let Some(limits) = &app.limits {
+            check_limits(limits)?;
         }
         if let Some(inst) = &app.installed
             && inst.version < 1
@@ -765,6 +786,7 @@ pub fn allocate_app(
         name,
         installed: None,
         removed: false,
+        limits: None,
     });
     Ok(id)
 }

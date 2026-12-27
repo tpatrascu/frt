@@ -33,9 +33,9 @@ use frt_broker::proto::broker::{
 };
 use frt_broker::proto::store_control::{Call as StoreControlCall, Reply as StoreControlReply};
 use frt_broker::proto::{
-    AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, GrantChoices, GrantObject,
-    GrantRecord, GrantSource, GrantUntil, InstalledApp, PublisherRecord, StoreControlAddAppReply,
-    StoredTableGrant,
+    AppLimits, AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, GrantChoices,
+    GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp, PublisherRecord,
+    StoreControlAddAppReply, StoredTableGrant,
 };
 use frt_broker::serve::{BrokerLoop, InitialBrokerState};
 use frt_broker::state::{
@@ -154,8 +154,14 @@ fn rich_sample_state() -> BrokerState {
                     package_hash: key32(10),
                     version: 3,
                     allow_jit: false,
+                    allow_background: true,
                 }),
                 removed: false,
+                limits: Some(AppLimits {
+                    memory: 64 << 20,
+                    threads: 1024,
+                    weight: 1,
+                }),
             },
             AppRecord {
                 id: 2,
@@ -165,8 +171,10 @@ fn rich_sample_state() -> BrokerState {
                     package_hash: key32(20),
                     version: 1,
                     allow_jit: true,
+                    allow_background: false,
                 }),
                 removed: false,
+                limits: None,
             },
             AppRecord {
                 id: 3,
@@ -174,6 +182,7 @@ fn rich_sample_state() -> BrokerState {
                 name: "OldNotes".into(),
                 installed: None,
                 removed: true,
+                limits: None,
             },
             // Simulates state write 1 during install (allocated ID, not yet installed).
             AppRecord {
@@ -182,6 +191,7 @@ fn rich_sample_state() -> BrokerState {
                 name: "Pending".into(),
                 installed: None,
                 removed: false,
+                limits: None,
             },
         ],
         databases: vec![
@@ -326,6 +336,47 @@ fn state_roundtrip_permissions_and_app_number_preservation() {
 }
 
 #[test]
+fn limits_outside_of_the_range_are_neither_written_nor_read() {
+    let least = (64 << 20, 8, 1);
+    let most = (16 << 30, 1024, 100);
+    let outside = [
+        (least.0 - 1, 8, 1),
+        (least.0, 7, 1),
+        (least.0, 8, 0),
+        (most.0 + 1, 1024, 100),
+        (most.0, 1025, 100),
+        (most.0, 1024, 101),
+    ];
+    let mut state = rich_sample_state();
+    let mut check = |(memory, threads, weight)| {
+        state.apps[0].limits = Some(AppLimits {
+            memory,
+            threads,
+            weight,
+        });
+        encode_state_bytes(&state)
+    };
+    for limits in [least, most] {
+        decode_state_bytes(&check(limits).unwrap()).unwrap();
+    }
+    for limits in outside {
+        assert!(matches!(check(limits), Err(StateError::InvalidState(_))));
+    }
+    // Writing refuses them, so change the bytes: the weight is the last byte in which these differ.
+    let mut bytes = check(least).unwrap();
+    let other = check((least.0, least.1, 2)).unwrap();
+    let at = (0..bytes.len()).find(|&i| bytes[i] != other[i]).unwrap();
+    bytes[at] = 101;
+    let end = bytes.len() - 32;
+    let hash = blake3::hash(&bytes[..end]);
+    bytes[end..].copy_from_slice(hash.as_bytes());
+    assert!(matches!(
+        decode_state_bytes(&bytes),
+        Err(StateError::InvalidState(_))
+    ));
+}
+
+#[test]
 fn state_above_64kib_succeeds_and_above_1mib_is_refused() {
     let home = TempHome::new("large");
     let (mut store, mut state) = StateStore::open(home.path()).unwrap();
@@ -340,6 +391,7 @@ fn state_above_64kib_succeeds_and_above_1mib_is_refused() {
             package_hash: pub_key,
             version: i,
             allow_jit: false,
+            allow_background: false,
         });
     }
     let encoded = encode_state_bytes(&state).unwrap();
@@ -1054,6 +1106,7 @@ fn build_state_fixture(num_apps: u64, num_dbs: u8) -> BrokerState {
             package_hash: pk,
             version: 1,
             allow_jit: false,
+            allow_background: false,
         });
     }
     for d in 1..=num_dbs {

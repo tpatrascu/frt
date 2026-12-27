@@ -1,19 +1,23 @@
-//! Step B3 with real processes: exits, a loop that never spins, stores on demand and hidden apps.
+//! Step B3 with real processes: exits, a loop that never spins, stores on demand, hidden
+//! apps, limits and too little memory.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;
 use common::*;
 use frt_broker::{
-    AppEntry, Broker, Choices, ExitReason, FixedConfig, Times, Update,
+    AppEntry, Broker, BrokerPaths, Choices, ExitReason, FixedConfig, Times, Update,
     grants::{GrantTable, now_unix_secs},
     life::{AppPhase, Phase},
     process::{ProcessTable, spawn_app},
-    proto::{GrantChoices, GrantObject, GrantSource, GrantUntil},
+    proto::{AppLimits, GrantChoices, GrantObject, GrantSource, GrantUntil},
     serve::{BrokerLoop, InitialBrokerState, ListenerOwner},
 };
 use frt_package::format_hex_32;
 use frt_sandbox::{
-    Limits, Scope, bwrap::MountLayout, listener::SyscallTracker, systemd::StdioMode,
+    Limits, Scope,
+    bwrap::MountLayout,
+    listener::SyscallTracker,
+    systemd::{StdioMode, spawn_in_scope, unique_unit_name},
 };
 use std::{
     collections::BTreeMap,
@@ -1143,4 +1147,298 @@ fn a_frozen_app_with_too_many_messages_ends() {
     assert!(out.contains("Suspend") && out.contains("Revoked"), "{out}");
     broker.shutdown();
     processes.lock().unwrap().stop_all();
+}
+
+const BACKGROUND: &str = "[rights]\noptional = [\"background\"]\n";
+
+/// Install an app that may go on while it is hidden.
+fn install_background(home: &Home, b: &Broker, name: &str) -> u64 {
+    let offer = b.offer(home.pack(name, 1, BACKGROUND, "")).unwrap();
+    let mut choices = offer.choices().clone();
+    assert!(!choices.allow_background, "the user must choose it");
+    choices.allow_background = true;
+    b.accept(offer, choices).unwrap()
+}
+
+/// A number from a file of the scope in which this app runs.
+fn setting(b: &Broker, launch: u64, file: &str) -> u64 {
+    let path = scope(b.app_pid(launch).unwrap()).join(file);
+    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+}
+
+#[test]
+fn a_hidden_app_goes_on_only_with_the_right_to_do_so() {
+    let home = Home::new("b3-background");
+    home.with_app();
+    let b = home.open();
+    let app = install_background(&home, &b, "Player");
+    let launch = script(&b, app, &["saving never", "events 1", "hold"]);
+    until(|| phase(&b, launch) == Some(AppPhase::Running));
+    assert_eq!(setting(&b, launch, "cpu.weight"), 100);
+    b.set_visible(launch, false).unwrap();
+    assert_eq!(phase(&b, launch), Some(AppPhase::Background));
+    assert_eq!(setting(&b, launch, "cpu.weight"), 10);
+    // Otherwise systemd would bring back the old weight when it reads its files again.
+    let folder = scope(b.app_pid(launch).unwrap());
+    let unit = folder.file_name().unwrap().to_owned();
+    let known = || {
+        let args = ["--user", "show", "-p", "CPUWeight", "--value"];
+        let out = Command::new("systemctl").args(args).arg(&unit).output();
+        let out = String::from_utf8(out.unwrap().stdout).unwrap();
+        out.trim().parse::<u64>().unwrap()
+    };
+    until(|| known() == 10);
+    thread::sleep(SAVE * 2);
+    assert_eq!(scope_of_app(&b, launch).is_frozen().unwrap(), Some(false));
+    b.set_visible(launch, true).unwrap();
+    assert_eq!(phase(&b, launch), Some(AppPhase::Running));
+    assert_eq!(setting(&b, launch, "cpu.weight"), 100);
+    until(|| known() == 100);
+    // It does not answer, so that it has the time to print its first event.
+    b.close_app(launch).unwrap();
+    let (out, _) = b.take_app_output(launch);
+    assert!(out.starts_with("Stop"), "{out}");
+
+    // An update keeps the choice, but not if the app no longer asks for the right.
+    let allowed = |b: &Broker| {
+        let apps = b.state().unwrap().apps;
+        apps[0].installed.as_ref().unwrap().allow_background
+    };
+    let update = b.update(home.pack("Player", 2, BACKGROUND, "")).unwrap();
+    assert!(matches!(update, Update::Installed(_)) && allowed(&b));
+    let offer = b.offer(home.pack("Player", 3, "", "")).unwrap();
+    assert!(!offer.choices().allow_background);
+    let mut choices = offer.choices().clone();
+    choices.allow_background = true;
+    let error = b.accept(offer, choices).unwrap_err().to_string();
+    assert!(error.contains("background not declared"), "{error}");
+    let needed = BACKGROUND.replace("optional", "needs");
+    let offer = b.offer(home.pack("Other", 1, &needed, "")).unwrap();
+    assert!(offer.choices().allow_background);
+    let error = b.accept(offer, Choices::default()).unwrap_err().to_string();
+    assert!(error.contains("background required"), "{error}");
+}
+
+#[test]
+fn limits_of_an_app_are_kept_and_enforced() {
+    let home = Home::new("b3-limits");
+    home.with_app();
+    let b = home.open();
+    let app = install_background(&home, &b, "Player");
+    let limits = |memory, threads, weight| {
+        Some(AppLimits {
+            memory,
+            threads,
+            weight,
+        })
+    };
+    let running = script(&b, app, &["hold"]);
+    let of = |b: &Broker, launch| {
+        ["memory.max", "pids.max", "cpu.weight"].map(|file| setting(b, launch, file))
+    };
+    assert_eq!(of(&b, running), [1 << 30, 64, 100]);
+    assert!(b.set_limits(app, limits(1 << 20, 20, 7)).is_err());
+    assert!(b.set_limits(99, limits(64 << 20, 20, 7)).is_err());
+    b.set_limits(app, limits(64 << 20, 20, 7)).unwrap();
+    assert_eq!(of(&b, running), [1 << 30, 64, 7]);
+    // In the background, the lower one counts.
+    b.set_visible(running, false).unwrap();
+    assert_eq!(setting(&b, running, "cpu.weight"), 7);
+    b.set_limits(app, limits(64 << 20, 20, 50)).unwrap();
+    assert_eq!(setting(&b, running, "cpu.weight"), 10);
+    b.set_visible(running, true).unwrap();
+    assert_eq!(setting(&b, running, "cpu.weight"), 50);
+    drop(b);
+
+    let b = home.open();
+    let next = script(&b, app, &["hold"]);
+    assert_eq!(of(&b, next), [64 << 20, 20, 50]);
+    let hungry = script(&b, app, &["eat-memory"]);
+    let exit = b.wait_exit(hungry, Duration::from_secs(8)).unwrap();
+    assert_eq!(exit.unwrap().reason, ExitReason::OutOfMemory);
+    assert_eq!(phase(&b, next), Some(AppPhase::Running));
+    b.set_limits(app, None).unwrap();
+    assert_eq!(setting(&b, next, "cpu.weight"), 100);
+}
+
+#[test]
+fn a_visible_app_gets_ten_times_the_share_of_one_in_the_background() {
+    let home = Home::new("b3-share");
+    home.with_app();
+    let b = home.open();
+    let app = install_background(&home, &b, "Player");
+    let apps = [(); 2].map(|()| script(&b, app, &["spin"]));
+    let mut one: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    unsafe { libc::CPU_SET(0, &mut one) };
+    for launch in apps {
+        until(|| phase(&b, launch) == Some(AppPhase::Running));
+        // Every thread that can compute.
+        let pid = innermost(b.app_pid(launch).unwrap());
+        for thread in fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+            let name = thread.unwrap().file_name();
+            let tid = name.to_str().unwrap().parse().unwrap();
+            let set = unsafe { libc::sched_setaffinity(tid, size_of_val(&one), &one) };
+            assert_eq!(set, 0, "{}", io::Error::last_os_error());
+        }
+    }
+    b.set_visible(apps[1], false).unwrap();
+    let used = |launch| {
+        let stat = fs::read_to_string(scope(b.app_pid(launch).unwrap()).join("cpu.stat"));
+        let stat = stat.unwrap();
+        let used = stat.lines().next().unwrap().strip_prefix("usage_usec ");
+        used.unwrap().parse::<f64>().unwrap()
+    };
+    thread::sleep(SAVE);
+    let before = apps.map(used);
+    thread::sleep(Duration::from_secs(2));
+    let after = apps.map(used);
+    let ratio = (after[0] - before[0]) / (after[1] - before[1]);
+    println!("1 to {ratio:.1}");
+    assert!((8.0..12.5).contains(&ratio), "{ratio}");
+}
+
+/// Files that say how much memory is left, and that a small group waits for memory.
+struct FakeMemory {
+    paths: BrokerPaths,
+}
+
+impl FakeMemory {
+    fn new(home: &Home, pressure: PathBuf) -> Self {
+        let mut paths = Home::paths();
+        paths.pressure_file = pressure;
+        paths.meminfo_file = home.0.join("meminfo");
+        let memory = Self { paths };
+        memory.left(50);
+        memory
+    }
+    fn left(&self, percent: u64) {
+        let text = format!("MemTotal: 100 kB\nMemAvailable: {percent} kB\n");
+        let new = self.paths.meminfo_file.with_extension("new");
+        fs::write(&new, text).unwrap();
+        fs::rename(new, &self.paths.meminfo_file).unwrap();
+    }
+}
+
+fn wait_memory_needed(b: &Broker, launch: u64) -> Instant {
+    let exit = b.wait_exit(launch, Duration::from_secs(8)).unwrap();
+    assert_eq!(exit.expect("no exit").reason, ExitReason::MemoryNeeded);
+    Instant::now()
+}
+
+#[test]
+fn memory_pressure_ends_the_apps_that_were_hidden_longest() {
+    let home = Home::new("b3-pressure");
+    home.with_app();
+    let on = home.0.join("on");
+    fs::write(&on, "").unwrap();
+    let limits = Limits {
+        memory_max_bytes: 64 << 20,
+        ..Limits::APP_DEFAULT
+    };
+    let mut load = spawn_in_scope(
+        &unique_unit_name("b3-pressure"),
+        limits,
+        Path::new(env!("CARGO_BIN_EXE_frt-b1-app")),
+        &["--wait-for-memory".into(), on.clone().into()],
+        &[],
+        StdioMode::Null,
+    )
+    .unwrap();
+    until(|| load.scope().is_some());
+    let group = load.scope().unwrap().clone();
+    let pressure = group.path().join("memory.pressure");
+    let waited = || {
+        let text = fs::read_to_string(&pressure).unwrap();
+        let total = text.split_once("total=").unwrap().1.lines().next().unwrap();
+        Duration::from_micros(total.parse().unwrap())
+    };
+    until(|| waited() > Duration::from_millis(100));
+    fs::remove_file(&on).unwrap();
+    // The kernel updates the total every 2 s, and the last wait can take 2 s.
+    until(|| {
+        let before = waited();
+        thread::sleep(Duration::from_millis(2_500));
+        waited() == before
+    });
+
+    let memory = FakeMemory::new(&home, pressure.clone());
+    memory.left(7);
+    let b = Broker::open_with(&home.0, memory.paths.clone(), Times::default(), None).unwrap();
+    let player = install_background(&home, &b, "Player");
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+    let [background, visible] = [player, app].map(|app| script(&b, app, &["hold"]));
+    let [second, first, third] = [(); 3].map(|()| script(&b, app, &["hold"]));
+    until(|| phase(&b, background) == Some(AppPhase::Running));
+    b.set_visible(background, false).unwrap();
+    // The broker runs in this process.
+    let watched = || {
+        let files = fs::read_dir("/proc/self/fd").unwrap();
+        let mut files = files.filter_map(|f| fs::read_link(f.ok()?.path()).ok());
+        files.any(|f| f == pressure)
+    };
+    assert!(!watched(), "nothing to end");
+    for launch in [first, second, third] {
+        freeze(&b, launch);
+    }
+    until(watched);
+    let all_live = |launches: &[u64]| launches.iter().all(|&l| b.app_pid(l).is_some());
+    let all = [first, second, third, background, visible];
+    // Longer than two windows.
+    let windows = Duration::from_millis(4_500);
+
+    let before = waited();
+    thread::sleep(windows);
+    assert_eq!(waited(), before);
+    assert!(all_live(&all), "ended without any pressure");
+
+    // Pressure alone can come from a group that is over its own limit.
+    memory.left(50);
+    fs::write(&on, "").unwrap();
+    thread::sleep(windows);
+    assert!(
+        waited() - before > Duration::from_millis(40),
+        "{:?}",
+        waited() - before
+    );
+    assert!(all_live(&all), "ended although much memory is left");
+
+    memory.left(7);
+    let one = wait_memory_needed(&b, first);
+    assert!(all_live(&all[1..]));
+    let two = wait_memory_needed(&b, second);
+    memory.left(50);
+    assert!(two - one > Duration::from_millis(1_500), "{:?}", two - one);
+    thread::sleep(Duration::from_millis(2_500));
+    assert!(all_live(&all[2..]));
+    b.set_visible(third, true).unwrap();
+    assert_eq!(phase(&b, third), Some(AppPhase::Running));
+    until(|| !watched());
+    drop(b);
+    load.stop().unwrap();
+}
+
+#[test]
+fn very_little_memory_ends_a_hidden_app_at_the_next_start_or_hiding() {
+    let home = Home::new("b3-low");
+    home.with_app();
+    // Also without the file of the kernel for pressure.
+    let memory = FakeMemory::new(&home, home.0.join("none"));
+    let b = Broker::open_with(&home.0, memory.paths.clone(), Times::default(), None).unwrap();
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+    let [first, second, third] = [(); 3].map(|()| script(&b, app, &["hold"]));
+    for launch in [first, second] {
+        freeze(&b, launch);
+    }
+    memory.left(5);
+    let more = script(&b, app, &["hold"]);
+    assert!(b.app_pid(first).is_some());
+    memory.left(4);
+    let last = script(&b, app, &["hold"]);
+    wait_memory_needed(&b, first);
+    assert!(b.app_pid(second).is_some());
+    until(|| phase(&b, third) == Some(AppPhase::Running));
+    b.set_visible(third, false).unwrap();
+    wait_memory_needed(&b, second);
+    assert_eq!(phase(&b, third), Some(AppPhase::Frozen));
+    assert!([more, last].iter().all(|&l| b.app_pid(l).is_some()));
 }

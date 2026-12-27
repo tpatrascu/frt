@@ -773,7 +773,7 @@ impl Manifest {
 }
 
 fn is_right_supported(right: Right) -> bool {
-    matches!(right, Right::Jit)
+    matches!(right, Right::Jit | Right::Background)
 }
 
 /// Compare needed permissions between `old` and `new` manifests for an update.

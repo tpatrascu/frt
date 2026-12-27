@@ -400,6 +400,28 @@ fn script_query(
     }
 }
 
+/// Need more memory than a soft limit of the own scope allows. The kernel slows this down, which
+/// counts as waiting for memory. Only while the file `on` exists. Outside the sandbox.
+fn run_wait_for_memory(on: &str) {
+    let group = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let group = group.trim().strip_prefix("0::").unwrap();
+    assert!(group.ends_with(".scope"), "{group}");
+    let limit = format!("/sys/fs/cgroup{group}/memory.high");
+    let mut all = Vec::new();
+    loop {
+        while !std::path::Path::new(on).exists() {
+            all.clear();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Again and again, because systemd may remove it while it starts the scope.
+        std::fs::write(&limit, (16u32 << 20).to_string()).unwrap();
+        if all.len() == 40 {
+            all.clear();
+        }
+        all.push(std::hint::black_box(vec![1u8; 1 << 20]));
+    }
+}
+
 fn spin() -> ! {
     loop {
         std::hint::spin_loop();
@@ -705,6 +727,7 @@ fn main() {
         [flag] if flag == "--idle" => run_idle(),
         // Never connects to the broker.
         [flag] if flag == "--spin" => spin(),
+        [flag, on] if flag == "--wait-for-memory" => run_wait_for_memory(on),
         [flag] if flag == "--bench-noop" => run_bench_noop(),
         [flag, db] if flag == "--bench-first-query" => run_bench_first_query(db),
         [flag, iters] if flag == "--bench-cpu-ipc" => {

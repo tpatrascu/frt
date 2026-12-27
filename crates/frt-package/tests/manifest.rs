@@ -304,7 +304,6 @@ optional = true
         support.unavailable_optional,
         vec![
             UnsupportedItem::Right(Right::ThreeD),
-            UnsupportedItem::Right(Right::Background),
             UnsupportedItem::OutsideConnector {
                 server: OutsideServer::Origin("https://calendar.example.com".into())
             },
@@ -1661,7 +1660,6 @@ fn runtime_support_reports_every_needed_and_optional_unavailable_capability() {
         ("[[outside]]\nserver = \"ask\"\n", "ask"),
         ("[rights]\nneeds = [\"3d\"]\n", "3d"),
         ("[rights]\nneeds = [\"notifications\"]\n", "notifications"),
-        ("[rights]\nneeds = [\"background\"]\n", "background"),
     ];
     for (snippet, expected) in blocking_snippets {
         let m = parse_manifest(&format!("{base}\n{snippet}")).unwrap();
@@ -1671,16 +1669,15 @@ fn runtime_support_reports_every_needed_and_optional_unavailable_capability() {
         assert!(err.contains(expected), "err={err:?}, expected={expected:?}");
     }
 
-    // `jit` (needed or optional) is supported and never reported unavailable.
-    let jit_needed = parse_manifest(&format!("{base}\n[rights]\nneeds = [\"jit\"]\n")).unwrap();
-    let support = jit_needed.check_runtime_support();
-    assert!(support.is_installable());
-    assert!(support.unavailable_optional.is_empty());
-
-    let jit_opt = parse_manifest(&format!("{base}\n[rights]\noptional = [\"jit\"]\n")).unwrap();
-    let support = jit_opt.check_runtime_support();
-    assert!(support.is_installable());
-    assert!(support.unavailable_optional.is_empty());
+    // These are supported, needed or optional, and never reported unavailable.
+    for right in ["jit", "background"] {
+        for list in ["needs", "optional"] {
+            let text = format!("{base}\n[rights]\n{list} = [\"{right}\"]\n");
+            let support = parse_manifest(&text).unwrap().check_runtime_support();
+            assert!(support.is_installable());
+            assert!(support.unavailable_optional.is_empty());
+        }
+    }
 }
 
 // ============================================================================

@@ -455,6 +455,23 @@ fn cgroup_of(unit_name: &str, pid: u32) -> Option<PathBuf> {
     (path.file_name()?.to_str()? == format!("{unit_name}.scope")).then_some(path)
 }
 
+/// Tell systemd the weight of a running scope, which takes about 8 ms. Without that, a
+/// `daemon-reload` replaces a weight that was only written to the cgroup.
+pub fn set_scope_weight(unit_name: &str, weight: u32) -> io::Result<()> {
+    validate_unit_name(unit_name)?;
+    let out = Command::new("systemctl")
+        .args(["--user", "set-property", "--runtime"])
+        .arg(format!("{unit_name}.scope"))
+        .arg(format!("CPUWeight={weight}"))
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let text = String::from_utf8_lossy(&out.stderr);
+        Err(io::Error::other(text.trim().to_owned()))
+    }
+}
+
 /// Resolve the `/sys/fs/cgroup/...` path for a scope unit.
 pub fn scope_cgroup_dir(unit_name: &str, pid: Option<u32>) -> io::Result<PathBuf> {
     let scope = format!("{unit_name}.scope");

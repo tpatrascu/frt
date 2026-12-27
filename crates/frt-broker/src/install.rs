@@ -23,7 +23,8 @@ use crate::{
     Broker, BrokerPaths,
     grants::*,
     offer::{Offer, Offers},
-    process::{ExitReason, ProcessTable, Times, spawn_app},
+    pressure::Memory,
+    process::{ExitReason, Process, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
     reconcile::{Start, directory, schema_hash, store_grant},
     serve::{
@@ -52,13 +53,24 @@ impl Default for DatabaseChoice {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Choices {
     pub allow_jit: bool,
+    pub allow_background: bool,
     /// Overrides by local database name. Omitted entries keep the offered defaults.
     pub databases: BTreeMap<String, DatabaseChoice>,
+}
+
+fn limits_of(app: &AppRecord) -> Limits {
+    (app.limits.as_ref()).map_or(Limits::APP_DEFAULT, |l| Limits {
+        memory_max_bytes: l.memory,
+        tasks_max: l.threads,
+        cpu_weight: l.weight,
+    })
 }
 
 pub(crate) enum Work {
     Run(Box<dyn FnOnce(&mut Manager) + Send>),
     Expired(RevokeOutcome),
+    /// The loop has changed the weight of this process.
+    KeepWeight(Arc<Process>),
     /// Start the store of this database, on a thread of its own.
     StartStore {
         db: DatabaseId,
@@ -193,6 +205,7 @@ impl Broker {
             Some(Management {
                 worker: tx.clone(),
                 numbers: sequence.clone(),
+                memory: Memory::new(paths.pressure_file.clone(), paths.meminfo_file.clone()),
             }),
             times,
         )?;
@@ -279,6 +292,11 @@ impl Broker {
             m.command(run, Call::SetRole { space, role })
         })
     }
+    /// Limits for all processes of an app, or `None` for the usual ones. The weight counts at once,
+    /// memory and threads from the next start.
+    pub fn set_limits(&self, app: AppId, limits: Option<AppLimits>) -> io::Result<()> {
+        self.manage(move |m| m.set_limits(app, limits))
+    }
     pub fn remove_app(&self, app: AppId) -> io::Result<()> {
         self.manage(move |m| m.remove_app(app))
     }
@@ -341,6 +359,11 @@ impl Manager {
                 }
                 Work::StartStore { db, run } => self.start_store(db, run),
                 Work::StoreOpened { db, run } => self.store_opened(db, run),
+                Work::KeepWeight(process) => {
+                    if let Err(e) = process.keep_weight() {
+                        eprintln!("frt-broker: weight of {}: {e}", process.unit_name());
+                    }
+                }
                 // Nobody waits for this any more.
                 Work::Served { .. } => {}
                 Work::Stop => return,
@@ -412,6 +435,7 @@ impl Manager {
             .iter()
             .map(|d| (d.name.clone(), d.target.id()))
             .collect();
+        let limits = limits_of(app);
         let layout = MountLayout::AppPackage {
             package_dir: self.package(installed),
             target_in_sandbox: "/app/bin/app".into(),
@@ -422,12 +446,13 @@ impl Manager {
             holder,
             layout,
             installed.allow_jit,
-            Limits::APP_DEFAULT,
+            limits,
             args,
             &[],
             stdio,
         )?;
         let package_hash = installed.package_hash;
+        let background = installed.allow_background;
         let id = self.next_id();
         let process = self.processes.lock().unwrap().insert_app(id, child);
         if let Err(e) = self.control.attach_app(
@@ -436,6 +461,8 @@ impl Manager {
                 holder,
                 names,
                 package_hash,
+                background,
+                weight: limits.cpu_weight,
             },
             Arc::clone(&process),
             socket,
@@ -447,6 +474,17 @@ impl Manager {
         }
         self.launches.insert(id, holder);
         Ok(id)
+    }
+
+    fn set_limits(&mut self, app: AppId, limits: Option<AppLimits>) -> io::Result<()> {
+        let mut state = self.state.clone();
+        let record =
+            find_app_mut(&mut state, app).ok_or_else(|| io::Error::other("unknown app"))?;
+        record.limits = limits;
+        let weight = limits_of(record).cpu_weight;
+        // This also refuses values that are not allowed.
+        self.save(state)?;
+        self.control.set_weight(app, weight)
     }
 
     fn revoke_stores(&mut self, outcome: &RevokeOutcome) -> io::Result<()> {
@@ -548,6 +586,7 @@ impl Manager {
             package_hash: offer.stage.header().index_hash,
             version: meta.version,
             allow_jit: choices.allow_jit,
+            allow_background: choices.allow_background,
         });
         let dropped = self.plan_grants(&mut after, app, &offer, &choices)?;
         encode_state_bytes(&after).map_err(io::Error::other)?;

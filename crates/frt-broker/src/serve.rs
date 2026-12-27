@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use frt_ipc::handle::{ChannelFd, Handle, HandleSet};
 use frt_ipc::socket::RecvBorrow;
 use frt_ipc::{ChannelMode, ChannelPair, ChannelState, CloseReason, Error, ProtocolEvent, Socket};
+use frt_sandbox::Limits;
 use frt_sandbox::listener::{SeccompListener, SyscallTracker};
 use frt_sandbox::profiles::syscall_name;
 
@@ -30,7 +31,8 @@ use crate::grants::{
     now_unix_secs, synthetic_fixed_db_id,
 };
 use crate::install::Work;
-use crate::life::{Action, AppAction, AppLife, AppPhase, Phase, StoreLife};
+use crate::life::{Action, AppAction, AppLife, AppPhase, Phase, StoreLife, longest_hidden};
+use crate::pressure::Memory;
 use crate::process::{Exit, ExitReason, Process, ProcessTable, Times};
 use crate::proto::broker::{
     Call as BrokerCall, Event as BrokerEvent, Reply as BrokerReply, VERSION as BROKER_VERSION,
@@ -44,6 +46,10 @@ const MAX_NOTIFS_PER_TICK: usize = 4;
 
 const WAKE_TOKEN: u64 = 0;
 const TIMER_TOKEN: u64 = 1;
+const MEMORY_TOKEN: u64 = 2;
+
+/// Weight of a hidden app that may go on.
+const BACKGROUND_WEIGHT: u32 = 10;
 
 // Encode epoll token kinds in the top 3 bits of u64.
 const KIND_SHIFT: u32 = 61;
@@ -89,6 +95,9 @@ pub(crate) struct Launch {
     pub holder: AppId,
     pub package_hash: [u8; 32],
     pub names: HashMap<String, DatabaseId>,
+    /// It goes on while it is hidden.
+    pub background: bool,
+    pub weight: u32,
 }
 
 enum Endpoint {
@@ -225,6 +234,11 @@ impl LoopControl {
         self.request(|reply| ControlCmd::StoreStatus { db, reply })
     }
 
+    /// For all processes of an app.
+    pub fn set_weight(&self, app: AppId, weight: u32) -> io::Result<()> {
+        self.request(|reply| ControlCmd::SetWeight { app, weight, reply })
+    }
+
     pub fn set_visible(&self, launch: u64, visible: bool) -> io::Result<()> {
         self.request(|reply| ControlCmd::SetVisible {
             launch,
@@ -262,6 +276,7 @@ pub struct StoreStatus {
 pub(crate) struct Management {
     pub worker: std::sync::mpsc::Sender<Work>,
     pub numbers: Arc<AtomicU64>,
+    pub memory: Memory,
 }
 
 /// Who waits for a store.
@@ -324,6 +339,11 @@ enum ControlCmd {
     StoreStatus {
         db: DatabaseId,
         reply: Response<StoreStatus>,
+    },
+    SetWeight {
+        app: AppId,
+        weight: u32,
+        reply: Response<()>,
     },
     SetVisible {
         launch: u64,
@@ -539,9 +559,10 @@ impl Drop for BrokerLoop {
 
 impl AppChEntry {
     fn new(launch: Launch, socket: Socket, times: &Times) -> Self {
+        let life = AppLife::new(times.app_save, times.app_start, launch.background);
         Self {
             launch,
-            life: AppLife::new(times.app_save, times.app_start),
+            life,
             socket,
             pending_events: vec![],
             state: ChannelState::new(ChannelMode::ServiceToApp, BROKER_VERSION)
@@ -608,10 +629,11 @@ fn events_mask(want_out: bool) -> u32 {
 }
 
 fn epoll_add(epfd: RawFd, fd: RawFd, token: u64, want_out: bool) -> io::Result<()> {
-    let mut ev = libc::epoll_event {
-        events: events_mask(want_out),
-        u64: token,
-    };
+    epoll_ctl_add(epfd, fd, token, events_mask(want_out))
+}
+
+fn epoll_ctl_add(epfd: RawFd, fd: RawFd, token: u64, events: u32) -> io::Result<()> {
+    let mut ev = libc::epoll_event { events, u64: token };
     let rc = unsafe { libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, fd, &mut ev) };
     if rc < 0 {
         Err(io::Error::last_os_error())
@@ -815,6 +837,8 @@ fn run_broker_loop(
                 holder: app_id,
                 names: db_name_map.clone(),
                 package_hash: [0; 32],
+                background: false,
+                weight: Limits::APP_DEFAULT.cpu_weight,
             },
             socket,
         );
@@ -878,6 +902,11 @@ fn run_broker_loop(
                 KIND_APP_CH => state.app_event(id, mask, now),
                 KIND_STORE_CH => state.store_event(id, mask, now),
                 KIND_PROCESS => state.process_ended(id, now),
+                _ if token == MEMORY_TOKEN => {
+                    if (state.management.as_mut()).is_some_and(|m| m.memory.event()) {
+                        state.free_memory();
+                    }
+                }
                 _ if token == TIMER_TOKEN => {
                     if let Ok(due) = state.timer.on_readable(&mut state.grants, now_unix_secs()) {
                         state.expired(due);
@@ -1021,6 +1050,7 @@ impl Loop {
                 .retain(|_, l| l.owner != owner || l.listener.is_some());
         }
         let listener = self.add_listener(owner, listener, SyscallTracker::new())?;
+        self.free_memory_if_very_low();
         match endpoint {
             Endpoint::Store { index, db } => self.add_store(index, db, socket)?,
             Endpoint::App(launch) => self.add_app(launch, socket)?,
@@ -1281,6 +1311,11 @@ impl Loop {
                 }
                 AppAction::Freeze => {
                     self.set_frozen(launch, true);
+                    self.free_memory_if_very_low();
+                    continue;
+                }
+                AppAction::SetLow(_) => {
+                    self.apply_weight(launch);
                     continue;
                 }
                 AppAction::Thaw => {
@@ -1295,6 +1330,50 @@ impl Loop {
             if let Some(entry) = self.apps.get_mut(&launch) {
                 entry.pending_events.push(event);
                 let _ = flush_app_channel(self.ep, launch, entry);
+            }
+        }
+    }
+
+    fn apply_weight(&self, launch: u64) {
+        let Some(entry) = self.apps.get(&launch) else {
+            return;
+        };
+        let own = entry.launch.weight;
+        let low = entry.life.is_low();
+        let weight = if low { own.min(BACKGROUND_WEIGHT) } else { own };
+        if let Some(process) = self.process_of(Who::App(launch)) {
+            if let Err(e) = process.set_weight(weight) {
+                eprintln!("frt-broker: weight of {}: {e}", process.unit_name());
+            }
+            self.tell(Work::KeepWeight(Arc::clone(process)));
+        }
+    }
+
+    /// End the frozen app that nobody has seen for longest.
+    fn free_memory(&mut self) {
+        let apps = self.apps.iter().map(|(&id, a)| (id, &a.life));
+        if let Some(launch) = longest_hidden(apps) {
+            self.kill_app(launch, ExitReason::MemoryNeeded);
+        }
+    }
+
+    /// The kernel reports a quick shortage too late, so look at moments when one is likely.
+    fn free_memory_if_very_low(&mut self) {
+        if (self.management.as_ref()).is_some_and(|m| m.memory.is_very_low()) {
+            self.free_memory();
+        }
+    }
+
+    /// The kernel has something to watch only while there is an app to end.
+    fn watch_memory(&mut self) {
+        let frozen = |a: &AppChEntry| a.life.phase() == AppPhase::Frozen;
+        let any = self.apps.values().any(frozen);
+        if let Some(management) = &mut self.management
+            && let Some(fd) = management.memory.watch(any)
+        {
+            let events = libc::EPOLLPRI as u32;
+            if let Err(e) = epoll_ctl_add(self.ep, fd, MEMORY_TOKEN, events) {
+                eprintln!("frt-broker: watching the memory pressure: {e}");
             }
         }
     }
@@ -1335,6 +1414,7 @@ impl Loop {
             let actions = self.apps.get_mut(&id).unwrap().life.tick(now);
             self.act_app(id, actions);
         }
+        self.watch_memory();
         let running = (self.watched.values()).any(|w| matches!(w.who, Who::App(_)));
         if let Some((_, reply)) = self
             .apps_end
@@ -1447,6 +1527,19 @@ impl Loop {
                     failures: life.map_or(0, StoreLife::failures),
                     last_failure: life.and_then(StoreLife::last_failure).map(str::to_owned),
                 }));
+            }
+            ControlCmd::SetWeight { app, weight, reply } => {
+                let mut launches = Vec::new();
+                for (&launch, entry) in &mut self.apps {
+                    if entry.launch.holder == app {
+                        entry.launch.weight = weight;
+                        launches.push(launch);
+                    }
+                }
+                for launch in launches {
+                    self.apply_weight(launch);
+                }
+                let _ = reply.send(Ok(()));
             }
             ControlCmd::SetVisible {
                 launch,

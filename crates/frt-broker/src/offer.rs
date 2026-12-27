@@ -222,10 +222,13 @@ impl Offers {
         let diff = old
             .map(|a| self.context.manifest(a).map(|m| m.compare_needs(&manifest)))
             .transpose()?;
+        let keep = |right, allowed: fn(&InstalledApp) -> bool| {
+            manifest.rights.needs.contains(&right)
+                || (manifest.rights.optional.contains(&right) && installed.is_some_and(allowed))
+        };
         let mut choices = Choices {
-            allow_jit: manifest.rights.needs.contains(&Right::Jit)
-                || (manifest.rights.optional.contains(&Right::Jit)
-                    && installed.is_some_and(|i| i.allow_jit)),
+            allow_jit: keep(Right::Jit, |i| i.allow_jit),
+            allow_background: keep(Right::Background, |i| i.allow_background),
             ..Choices::default()
         };
         let mut targets = HashSet::new();
@@ -279,14 +282,17 @@ impl Offers {
         state: &BrokerState,
     ) -> io::Result<()> {
         let m = &offer.manifest;
-        if choices.allow_jit
-            && !m.rights.needs.contains(&Right::Jit)
-            && !m.rights.optional.contains(&Right::Jit)
-        {
-            return Err(io::Error::other("jit not declared"));
-        }
-        if !choices.allow_jit && m.rights.needs.contains(&Right::Jit) {
-            return Err(io::Error::other("jit required"));
+        for (right, allowed) in [
+            (Right::Jit, choices.allow_jit),
+            (Right::Background, choices.allow_background),
+        ] {
+            let needed = m.rights.needs.contains(&right);
+            if allowed && !needed && !m.rights.optional.contains(&right) {
+                return Err(io::Error::other(format!("{right} not declared")));
+            }
+            if !allowed && needed {
+                return Err(io::Error::other(format!("{right} required")));
+            }
         }
         if choices
             .databases

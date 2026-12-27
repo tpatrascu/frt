@@ -2,7 +2,9 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use Action::*;
-use frt_broker::life::{Action, AppAction, AppLife, AppPhase, Phase, Rules, StoreLife};
+use frt_broker::life::{
+    Action, AppAction, AppLife, AppPhase, Phase, Rules, StoreLife, longest_hidden,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::AtomicU64},
@@ -270,7 +272,7 @@ fn random_events_follow_the_model() {
 }
 
 fn app() -> AppLife {
-    AppLife::new(100 * MS, 10 * SEC)
+    AppLife::new(100 * MS, 10 * SEC, false)
 }
 
 #[test]
@@ -369,7 +371,7 @@ fn an_app_can_save_before_it_ends_unless_it_is_frozen() {
 #[test]
 fn random_events_never_leave_a_hidden_app_running() {
     use AppAction::*;
-    let mut seen = [0u32; 5];
+    let mut seen = [0u32; 6];
     for mut seed in 0..2_000u64 {
         let mut life = app();
         let mut now = Instant::now();
@@ -437,6 +439,7 @@ fn random_events_never_leave_a_hidden_app_running() {
                             frozen = true;
                             asked = None;
                         }
+                        SetLow(_) => panic!("no right to go on"),
                         Kill => {
                             assert!(stopping && (frozen || ready.is_some() || due));
                             killed = true;
@@ -462,5 +465,60 @@ fn random_events_never_leave_a_hidden_app_running() {
             assert_eq!(life.next_due(), due.or(mute_since.map(|t| t + 10 * SEC)));
         }
     }
+    assert_eq!(seen[AppPhase::Background as usize], 0);
+    seen[AppPhase::Background as usize] = u32::MAX;
     assert!(seen.iter().all(|&n| n > 5_000), "{seen:?}");
+}
+
+#[test]
+fn an_app_with_the_right_goes_on_in_the_background() {
+    use AppAction::*;
+    let now = Instant::now();
+    let new = || AppLife::new(100 * MS, 10 * SEC, true);
+    let mut app = new();
+    // Its share is small at once, not only when it has connected.
+    assert_eq!(app.set_visible(false, now), [SetLow(true)]);
+    assert_eq!(app.next_due(), None);
+    assert_eq!(app.connected(now), []);
+    assert_eq!(app.phase(), AppPhase::Background);
+    assert_eq!(app.set_visible(false, now), []);
+    assert_eq!((app.next_due(), app.frozen_since()), (None, None));
+    assert_eq!(app.set_visible(true, now), [SetLow(false)]);
+    assert_eq!(app.set_visible(true, now), []);
+    assert_eq!(app.phase(), AppPhase::Running);
+    assert_eq!(app.set_visible(false, now), [SetLow(true)]);
+    assert_eq!(app.stop(now), [Stop(1)]);
+    assert_eq!(app.set_visible(true, now), []);
+    assert_eq!(app.ready(1), [Kill]);
+}
+
+#[test]
+fn memory_comes_from_the_frozen_app_that_was_hidden_first() {
+    let now = Instant::now();
+    let mut apps: Vec<_> = (0..5).map(|_| app()).collect();
+    apps.push(AppLife::new(100 * MS, 10 * SEC, true));
+    let mut hide = |i: usize, at: u32, saved: bool| {
+        apps[i].connected(now);
+        apps[i].set_visible(false, now + at * MS);
+        if saved {
+            apps[i].ready(1);
+        }
+    };
+    // Hidden first, but still saving.
+    hide(0, 1, false);
+    // Shown again and hidden once more, so not the first any more.
+    hide(1, 2, true);
+    hide(2, 5, true);
+    hide(3, 4, true);
+    hide(5, 3, true);
+    apps[1].set_visible(true, now + 10 * MS);
+    apps[1].set_visible(false, now + 11 * MS);
+    apps[1].ready(2);
+    let mut left: BTreeMap<_, _> = (0u64..).zip(&apps).collect();
+    let mut order = vec![];
+    while let Some(id) = longest_hidden(left.iter().map(|(&id, &app)| (id, app))) {
+        order.push(id);
+        left.remove(&id);
+    }
+    assert_eq!(order, [3, 2, 1]);
 }

@@ -13,7 +13,9 @@ use frt_ipc::{ChannelPair, DEFAULT_CALL_TIMEOUT, Socket};
 use frt_sandbox::bwrap::{BwrapSpec, MountLayout};
 use frt_sandbox::checks::spawn_sandboxed;
 use frt_sandbox::listener::SeccompListener;
-use frt_sandbox::systemd::{KILL_TIMEOUT, ScopedChild, StdioMode, has_exited, unique_unit_name};
+use frt_sandbox::systemd::{
+    KILL_TIMEOUT, ScopedChild, StdioMode, has_exited, set_scope_weight, unique_unit_name,
+};
 use frt_sandbox::{Limits, Profile, Scope};
 
 use crate::life::Rules;
@@ -72,6 +74,8 @@ pub enum ExitReason {
     Flooded,
     /// The broker ended it because the app was removed.
     Revoked,
+    /// The broker ended it because it was hidden and the computer needed its memory.
+    MemoryNeeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,8 @@ pub struct Process {
     output: Mutex<(Option<ChildStdout>, Option<ChildStderr>)>,
     progress: Mutex<Progress>,
     reported: Condvar,
+    /// The last weight that was set, and whether systemd knows it.
+    weight: Mutex<(u32, bool)>,
 }
 
 /// `oom_kill` of the slice at the last exit. The slice is the same for all brokers.
@@ -145,6 +151,7 @@ impl Process {
             output: Mutex::new(output),
             progress: Mutex::default(),
             reported: Condvar::new(),
+            weight: Mutex::new((0, true)),
         })
     }
 
@@ -205,6 +212,33 @@ impl Process {
             }
         }
         Ok(())
+    }
+
+    /// Set the share of the processor at once. Afterwards, [`Process::keep_weight`] must follow on a
+    /// thread that may wait.
+    pub(crate) fn set_weight(&self, weight: u32) -> io::Result<()> {
+        *lock(&self.weight) = (weight, false);
+        if let Some(scope) = lock(&self.child).as_mut().and_then(ScopedChild::scope) {
+            scope.set_weight(weight)?;
+        }
+        Ok(())
+    }
+
+    /// Tell systemd the last weight, so that it does not bring back the old one.
+    pub(crate) fn keep_weight(&self) -> io::Result<()> {
+        let (weight, known) = {
+            let mut weight = lock(&self.weight);
+            let known = std::mem::replace(&mut weight.1, true);
+            (weight.0, known)
+        };
+        if known || self.exit().is_some() {
+            return Ok(());
+        }
+        match set_scope_weight(&self.unit_name, weight) {
+            // It has ended meanwhile.
+            Err(_) if self.wait(Duration::ZERO)?.is_some() => Ok(()),
+            result => result,
+        }
     }
 
     /// Note the status and the reason if the process has ended, and kill what is left of it.

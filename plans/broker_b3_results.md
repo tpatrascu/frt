@@ -8,7 +8,8 @@ Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same vir
 | [B](#b--offers-next-to-the-worker) | Done |
 | [C](#c--stores-on-demand-idle-stop-and-restart) | Done |
 | [D](#d--suspend-freeze-resume-and-stop) | Done |
-| E to H | Open |
+| [E](#e--limits-background-and-memory-pressure) | Done |
+| F to H | Open |
 
 ## A — Notice exits and stop quickly
 
@@ -152,3 +153,47 @@ Revoking during an offer of 100 MB took 21 ms median, but once 7.6 s when the di
 **Planted mistakes:** all 12 were caught, among them accepting an old number, no timer, `Resume` without thawing, a message that thaws, losing a change during the start, and no `Stop` when the broker ends.
 
 **Checks:** formatting, clippy, and all tests of `frt-sandbox` and `frt-broker` pass, `b3.rs` five more times, with 0 scopes left. The other crates did not change.
+
+## E — Limits, background and memory pressure
+
+- **Limits per app** are in the state file: memory, threads and weight. `Broker::set_limits` changes them. The weight counts at once, the others from the next start. An app that is removed and installed again keeps them.
+- **The right `background`** can be installed now. The user must allow it if it is optional. Such an app is not frozen when it is hidden, but gets the weight 10, or its own if that is lower.
+- **When memory runs low,** the broker ends the frozen app that has been hidden longest, with the reason `MemoryNeeded`. The rules are in `pressure.rs`.
+
+**When does the broker end an app?**
+
+| Moment | Condition |
+| --- | --- |
+| The kernel reports that processes waited for memory for 20 ms within 2 s | Less than 10% of the memory is available |
+| An app or a store starts, or an app is frozen | Less than 5% is available |
+
+One app ends each time. The kernel reports at most every 2 s, and only while an app is frozen.
+
+**Exit check** (debug build)
+
+| Check | Result |
+| --- | --- |
+| A visible app and one in the background, both computing on one processor | Shared 10.4 to 1 |
+| An app over its limit of 64 MiB | Ends with `OutOfMemory`, the others go on |
+| Three frozen apps and two events with real pressure from a small group | The two that were hidden longest end, in the right order. The third, a visible app and one in the background go on |
+| Wakeups in 60 s with a visible idle app and 2 stores (release build) | 0 |
+
+**What the measurements changed in the plan**
+
+- **1% instead of 10%.** A group that did nothing but load the same pages again reached 5% once and 10% never. In a group that grew by 10 MB per second, 1% was reported 4.5 s before the kernel ended a process, and 10% never.
+- **A quick shortage is not reported in time.** With 50 MB per second and 48 MB left, the kernel ended a process before any report. A normal user cannot get a window below 2 s. So the broker also looks at the free memory when something starts or is frozen.
+- **Pressure alone is not enough.** One app over its own limit of 128 MiB raised the value of the whole computer by 277 ms in 9 s, with 14 GB available. Without the second condition, any app could end all hidden ones that way.
+- **A new trigger can fire for no reason,** also with a threshold of 50%. The broker compares the total in the same file and ignores such events.
+- **`systemctl --user daemon-reload` resets a weight** that was only written to the cgroup. A frozen group stays frozen. So the loop writes the weight at once, and the worker then tells systemd, which takes about 8 ms.
+
+**Still open**
+
+- **The limits of 10% and 5% are chosen, not measured.** Trying them would need a computer without free memory. The tests replace the file that says how much is left.
+- **A very quick shortage** can still make the kernel end a process before the broker acts, if nothing starts or is hidden at that moment.
+- **Swap** was not tested. This computer has none.
+- **Nobody calls `set_limits` yet.** That is the job of the settings page.
+- **`OutOfMemory` without a restart** matters only from phase F on, because nothing restarts apps yet.
+
+**Planted mistakes:** all 12 were caught, among them ending the app that was hidden last, acting on pressure alone, believing a false event, keeping the low weight for a visible app, and not telling systemd the weight.
+
+**Checks:** formatting, clippy, and all tests of `frt-sandbox`, `frt-package` and `frt-broker` pass, `b3.rs` three times in a row, with 0 scopes left. The other crates did not change.
