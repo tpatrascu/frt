@@ -4,6 +4,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod cgroups;
 mod events;
 pub use events::{AppEvent, AppEvents, AppStatus};
 pub mod grants;

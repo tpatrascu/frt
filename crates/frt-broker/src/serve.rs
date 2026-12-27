@@ -26,6 +26,7 @@ use frt_sandbox::Limits;
 use frt_sandbox::listener::{SeccompListener, SyscallTracker};
 use frt_sandbox::profiles::syscall_name;
 
+use crate::cgroups::{Order, Orders};
 use crate::events::{AppEvents, AppStatus, EventLog};
 use crate::grants::{
     AppId, ChannelNumber, DatabaseId, ExpiryTimer, GrantId, GrantTable, RevokeOutcome,
@@ -505,10 +506,15 @@ impl BrokerLoop {
             tid: AtomicI32::new(0),
         });
         let bg_shared = Arc::clone(&shared);
+        let (orders, writer) = Orders::spawn()?;
         let thread = thread::Builder::new()
             .name("frt-broker".into())
             .spawn(move || {
-                run_broker_loop(epfd, wakefd, timer, initial, bg_shared, management, times);
+                run_broker_loop(
+                    epfd, wakefd, timer, initial, bg_shared, management, times, orders,
+                );
+                // All that the loop has asked for happens before its end.
+                let _ = writer.join();
             })?;
 
         Ok(Self {
@@ -789,6 +795,13 @@ struct Active {
     run: AppRun,
 }
 
+/// The reason counts from now on, the process ends a moment later.
+fn kill(orders: &Orders, process: &Arc<Process>, reason: ExitReason) {
+    if process.note_kill(reason) {
+        orders.send(Order::Kill(Arc::clone(process)));
+    }
+}
+
 /// Everything the loop knows.
 struct Loop {
     ep: RawFd,
@@ -810,6 +823,8 @@ struct Loop {
     grants: GrantTable,
     timer: ExpiryTimer,
     management: Option<Management>,
+    /// The loop must not write to cgroup files itself.
+    orders: Orders,
     /// Only for databases of packages. Those of a fixed configuration start once.
     lives: BTreeMap<DatabaseId, StoreLife<Waiter>>,
     /// Somebody waits until all apps have ended, but not longer than this.
@@ -844,6 +859,7 @@ fn receive(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_broker_loop(
     epfd: OwnedFd,
     wakefd: OwnedFd,
@@ -852,6 +868,7 @@ fn run_broker_loop(
     shared: Arc<SharedControl>,
     management: Option<Management>,
     times: Times,
+    orders: Orders,
 ) {
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     shared.tid.store(tid, Ordering::Release);
@@ -873,6 +890,7 @@ fn run_broker_loop(
         grants: initial.grants,
         timer,
         management,
+        orders,
         lives: BTreeMap::new(),
         apps_end: None,
         recv_buf: Box::new([0u8; frt_ipc::MAX_MESSAGE_BYTES]),
@@ -1089,7 +1107,7 @@ impl Loop {
 
     fn watch(&mut self, who: Who, process: Arc<Process>, listener: Option<u64>) -> io::Result<()> {
         let Some(pidfd) = process.watch()? else {
-            process.report();
+            self.clean(&process);
             return Err(io::Error::other("the process has already ended"));
         };
         let id = self.next_id();
@@ -1210,10 +1228,15 @@ impl Loop {
         for w in self.watched.values_mut() {
             if w.kill_at.is_some_and(|at| at <= now) {
                 w.kill_at = None;
-                if let Err(e) = w.process.kill(ExitReason::Closed) {
-                    eprintln!("frt-broker: killing {}: {e}", w.process.unit_name());
-                }
+                kill(&self.orders, &w.process, ExitReason::Closed);
             }
+        }
+    }
+
+    /// The process has ended.
+    fn clean(&self, process: &Process) {
+        if let Some(rest) = process.report() {
+            self.orders.send(Order::Clean(rest));
         }
     }
 
@@ -1382,9 +1405,7 @@ impl Loop {
         let Some(watched) = self.watched.values().find(|w| w.who == who) else {
             return false;
         };
-        if let Err(e) = watched.process.kill(ExitReason::Closed) {
-            eprintln!("frt-broker: killing {}: {e}", watched.process.unit_name());
-        }
+        kill(&self.orders, &watched.process, ExitReason::Closed);
         self.close(who);
         true
     }
@@ -1462,9 +1483,8 @@ impl Loop {
         let low = entry.life.is_low();
         let weight = if low { own.min(BACKGROUND_WEIGHT) } else { own };
         if let Some(process) = self.process_of(Who::App(app_run)) {
-            if let Err(e) = process.set_weight(weight) {
-                eprintln!("frt-broker: weight of {}: {e}", process.unit_name());
-            }
+            process.note_weight(weight);
+            self.orders.send(Order::Weight(Arc::clone(process)));
             self.tell(Work::KeepWeight(Arc::clone(process)));
         }
     }
@@ -1499,21 +1519,17 @@ impl Loop {
     }
 
     fn set_frozen(&self, app_run: u64, frozen: bool) {
-        if let Some(process) = self.process_of(Who::App(app_run))
-            && let Err(e) = process.set_frozen(frozen)
-        {
-            let name = process.unit_name();
-            eprintln!("frt-broker: freezing {name} ({frozen}): {e}");
+        if let Some(process) = self.process_of(Who::App(app_run)) {
+            let order = Order::Freeze(Arc::clone(process), frozen);
+            self.orders.send(order);
         }
     }
 
     /// Without waiting for its end.
     fn kill_app(&mut self, app_run: u64, reason: ExitReason) {
         let who = Who::App(app_run);
-        if let Some(process) = self.process_of(who)
-            && let Err(e) = process.kill(reason)
-        {
-            eprintln!("frt-broker: killing {}: {e}", process.unit_name());
+        if let Some(process) = self.process_of(who) {
+            kill(&self.orders, process, reason);
         }
         self.close(who);
     }
@@ -2040,7 +2056,7 @@ impl Loop {
         if let Some(listener) = watched.listener {
             self.close_listener(listener);
         }
-        watched.process.report();
+        self.clean(&watched.process);
         let exit = watched.process.exit();
         match watched.who {
             Who::Store(run) => self.store_ended(run, &why_ended(exit)),

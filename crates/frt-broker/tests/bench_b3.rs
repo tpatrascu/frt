@@ -12,7 +12,7 @@
 mod common;
 
 use common::{bench::*, *};
-use frt_broker::{Broker, Times, life::AppPhase, life::Phase, state::StepHook};
+use frt_broker::{Broker, Choices, Times, life::AppPhase, life::Phase, state::StepHook};
 use frt_package::format_hex_32;
 use frt_sandbox::Scope;
 use std::{
@@ -198,6 +198,13 @@ fn h1_hidden_and_h8_idle() {
             .filter(|n| b.store_pid(n.to_str().unwrap()).is_some())
             .count()
     };
+    // The broker with hidden apps watches this for the whole computer.
+    let waited = || {
+        let text = fs::read_to_string("/proc/pressure/memory").unwrap();
+        let total = text.split_once("total=").unwrap().1;
+        total.lines().next().unwrap().parse::<u64>().unwrap()
+    };
+    let waited_before = waited();
     let before = (watched.look(), scopes.iter().map(used).collect::<Vec<_>>());
     thread::sleep(Duration::from_secs(60));
     let after = (watched.look(), scopes.iter().map(used).collect::<Vec<_>>());
@@ -221,6 +228,10 @@ fn h1_hidden_and_h8_idle() {
         }
     }
     println!("  {woke} wakeups");
+    println!(
+        "  some process on the computer waited for memory for {} us",
+        waited() - waited_before
+    );
     assert!(all_frozen());
     assert_eq!(store_runs(&hidden, &home), 5);
     assert_eq!(store_runs(&no_store, &none), 0);
@@ -409,7 +420,7 @@ fn h4_saving_again() {
 }
 
 /// What happens while the honest app asks.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Load {
     switch: bool,
     busy: bool,
@@ -417,50 +428,76 @@ struct Load {
     unpack: bool,
 }
 
+const NONE: Load = Load {
+    switch: false,
+    busy: false,
+    kill: false,
+    unpack: false,
+};
+const ALL: Load = Load {
+    switch: true,
+    busy: false,
+    kill: true,
+    unpack: true,
+};
+
 #[test]
 #[ignore = "release measurement"]
 fn h5_honest_app() {
+    let switch = Load {
+        switch: true,
+        ..NONE
+    };
+    let kill = Load { kill: true, ..NONE };
+    let unpack = Load {
+        unpack: true,
+        ..NONE
+    };
+    honest_app(&[
+        ("nothing else", NONE, 5),
+        ("20 apps switched", switch, 5),
+        ("a store killed", kill, 5),
+        ("100 MB unpacked", unpack, 5),
+    ]);
+}
+
+#[test]
+#[ignore = "release measurement"]
+fn h5_honest_app_under_all_loads() {
+    let busy = Load { busy: true, ..ALL };
+    honest_app(&[
+        ("all three", ALL, 15),
+        ("all three, 10 of the 20 compute", busy, 5),
+    ]);
+}
+
+/// Each case with its load and its seconds.
+fn honest_app(cases: &[(&str, Load, u64)]) {
     let home = Home::on_disk("bench-honest3");
     home.with_app();
     let b = open_with(&home, no_pauses(), None);
     // `pack` always writes to the same file.
     let package = home.0.join("large");
     fs::rename(large(&home, "Large", 100), &package).unwrap();
+    // Hiding every fourth one changes only its weight.
     let others: Vec<_> = (0..20)
-        .map(|i| install(&b, home.pack(&format!("Other{i}"), 1, "", "")))
+        .map(|i| {
+            let background = i % 4 == 0;
+            let rights = if background {
+                "[rights]\noptional = [\"background\"]\n"
+            } else {
+                ""
+            };
+            let offer = b.offer(home.pack(&format!("Other{i}"), 1, rights, ""));
+            let choices = Choices {
+                allow_background: background,
+                ..Choices::default()
+            };
+            b.accept(offer.unwrap(), choices).unwrap()
+        })
         .collect();
-    let none = Load::default();
-    let all = Load {
-        switch: true,
-        busy: false,
-        kill: true,
-        unpack: true,
-    };
-    let cases = [
-        ("nothing else", none),
-        (
-            "20 apps switched",
-            Load {
-                switch: true,
-                ..none
-            },
-        ),
-        ("a store killed", Load { kill: true, ..none }),
-        (
-            "100 MB unpacked",
-            Load {
-                unpack: true,
-                ..none
-            },
-        ),
-        ("all three", all),
-        (
-            "all three, 10 of the 20 compute",
-            Load { busy: true, ..all },
-        ),
-    ];
-    println!("== answers of the broker to an honest app, 5 s each, all three 15 s");
-    for (n, (label, load)) in cases.into_iter().enumerate() {
+    println!("== answers of the broker to an honest app");
+    for (n, &(label, load, seconds)) in cases.iter().enumerate() {
         let launches: Vec<_> = (others.iter().enumerate())
             .filter(|_| load.switch)
             .map(|(i, &app)| match (i % 2, load.busy) {
@@ -520,7 +557,7 @@ fn h5_honest_app() {
                 }
                 took
             });
-            thread::sleep(Duration::from_secs(if n == 4 { 15 } else { 5 }));
+            thread::sleep(Duration::from_secs(seconds));
             stop.store(true, Ordering::Relaxed);
             (
                 switching.join().unwrap(),
@@ -531,7 +568,7 @@ fn h5_honest_app() {
         let grants = b.state().unwrap().grants;
         let grant = grants.iter().find(|g| g.holder == app).unwrap().id;
         b.revoke(grant).unwrap();
-        println!("  {label}, {switched} switches");
+        println!("  {label}, {seconds} s, {switched} switches");
         let out = success(&b, honest);
         print!("    {out}");
         let max = out.split_once("max_us=").unwrap().1;

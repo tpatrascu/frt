@@ -5,6 +5,7 @@ compile and fail its designated test. Both unchanged copies run all three
 test targets. Only temporary workspaces and their build products are edited.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 SUSPEND = "an_app_is_suspended_frozen_and_shown_again"
 IDLE = "an_idle_store_stops_without_counting_as_a_failure"
 PAUSES = "pauses_grow_and_only_a_healthy_minute_ends_them"
+WRITES = "the_loop_never_writes_to_the_files_of_a_scope"
 PRESSURE = "memory_comes_from_the_frozen_app_that_was_hidden_first"
 
 # Number, target, test, expected failure text, then one or more exact edits.
@@ -90,6 +92,16 @@ CASES = [
      ("life", "if self.recent.len() == 3 {", "if false {")),
     ("20", "b3", "scenarios::revoking_during_an_offer_invalidates_it", "on an `Ok` value",
      ("offer", "if m.is_current(&offer) {", "if true {")),
+    # Not in the plan: the loop writes to cgroup files itself.
+    ("21a", "b3", WRITES, "the loop has written: freezing",
+     ("serve", "self.orders.send(order);", "drop(order); let _ = process.set_frozen(frozen);")),
+    ("21b", "b3", WRITES, "the loop has written: weight",
+     ("serve", "self.orders.send(Order::Weight(Arc::clone(process)));",
+      "let _ = process.write_weight();")),
+    ("21c", "b3", WRITES, "the loop has written: killing",
+     ("serve", "orders.send(Order::Kill(Arc::clone(process)));", "let _ = process.kill_now();")),
+    ("21d", "b3", WRITES, "the loop has written: ",
+     ("serve", "self.orders.send(Order::Clean(rest));", "drop(rest);")),
 ]
 
 
@@ -145,8 +157,12 @@ def check(base, name, target=None, test=None, diagnostic=None, *edits):
 
 def replay(base):
     check(base, "control-before")
+    # These tests start no processes, so they disturb neither each other nor check_cleanup.
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda case: check(base, *case), [c for c in CASES if c[1] != "b3"]))
     for case in CASES:
-        check(base, *case)
+        if case[1] == "b3":
+            check(base, *case)
     check(base, "control-after")
 
 

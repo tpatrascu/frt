@@ -1,9 +1,9 @@
 # FRT: broker, V1
 
-**Status:** steps B1 to B3 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md), [B2](../plans/broker_b2_results.md) and [B3](../plans/broker_b3_results.md)), 2026-12-27. One limit of B3 is [exceeded](../plans/broker_b3_results.md#decision). Steps B4 to B6 (prompts, app-to-app, connectors) are not yet implemented.
+**Status:** steps B1 to B3 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md), [B2](../plans/broker_b2_results.md) and [B3](../plans/broker_b3_results.md)), 2026-12-27. One limit of B3 is [slightly exceeded](../plans/broker_b3_results.md#decision). Steps B4 to B6 (prompts, app-to-app, connectors) are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 2, 3 and 5.4.
 **Based on:** the implementation of B1 to B3 and measurements ([appendix A](#appendix-a-tests)).
-**Waiting on you:** the [change recommended before B4](../plans/broker_b3_results.md#why-an-answer-can-take-longer). Your decisions are in [section 9](#9-decided).
+**Waiting on you:** whether the small [excess of one limit](../plans/broker_b3_results.md#decision) is acceptable. Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
 
@@ -330,7 +330,7 @@ This is fast enough to start stores and apps on demand. Prepared processes in re
 
 **Stores** start when an app with a grant opens the database, and later also when the sync service has a message for it. They end after 2 minutes without a channel or a request.
 
-- **The first request** waits for the store. It took 67 ms median and 82 ms at most (40 runs, 1,000 rows): 18 ms for the sandbox, 48 ms for opening and 2.5 ms for the rights.
+- **The first request** waits for the store. It took 59 ms median and 80 ms at most (40 runs, 1,000 rows): 15 ms for the sandbox, 40 ms for opening and 2.4 ms for the rights.
 - **If a store crashes or cannot open,** it starts again at once, then after 1, 2, 4 … 60 s, but only while somebody waits for it. One healthy minute starts the count again. A store that cannot write any more asks for this itself, by ending with code 75.
 - **Its apps keep running.** They see the end of their channel, ask for a new one and send the open batch again. It is saved exactly once. This took 90 ms median after the store was killed.
 - **A damaged database** is never changed or created again. The reason goes to the log and into the status.
@@ -339,7 +339,9 @@ This is fast enough to start stores and apps on demand. Prepared processes in re
 
 1. The UI service reports that all panes of an app are hidden.
 2. The app gets `Suspend` and has 100 ms to save drafts. A hostile app can use this time and no more.
-3. When the app answers, or after the 100 ms, the broker freezes its process group. An app that is hidden while it starts gets `Suspend` once it has connected, and is frozen without it after 10 s. An app that answers at once was frozen 0.3 ms after it was hidden, and one that never answers after 107 ms at most. A shown app had its first answer from the store after 0.4 ms. The two short times are medians of 100.
+3. When the app answers, or after the 100 ms, the broker freezes its process group. An app that is hidden while it starts gets `Suspend` once it has connected, and is frozen without it after 10 s. An app that answers at once was frozen 0.4 ms after it was hidden, and one that never answers after 107 ms at most. A shown app had its first answer from the store after 0.4 ms. The two short times are medians of 100.
+
+**The loop of the broker never freezes or kills by itself.** Such a write can wait up to 8 ms for the kernel, and no app would get an answer meanwhile. A thread of its own does it, in the same order.
 
 An app with the right to run in the background is not frozen, but gets a small share of the processor.
 
@@ -383,7 +385,7 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 | --- | --- | --- |
 | **B1** | Start one app and one store in their sandboxes from a fixed configuration | An app without grants reaches nothing but the broker |
 | **B2** | Packages, signatures, grants in a file, revoking | Changing one byte of a package prevents its installation. After revoking, every channel derived from the grant is closed |
-| **B3** (done, [one limit exceeded](../plans/broker_b3_results.md#decision)) | Freezing, limits, restart after crashes | 20 hidden apps use no processor time. Killing any process leaves the others working |
+| **B3** (done, [one limit slightly exceeded](../plans/broker_b3_results.md#decision)) | Freezing, limits, restart after crashes | 20 hidden apps use no processor time. Killing any process leaves the others working |
 | **B4** | Prompts and the flow of data | For random sets of grants, the shown paths equal those of a simple, slow reference program |
 | **B5** | Channels between apps, passing on, buffers | An app can neither see nor guess which other apps are installed |
 | **B6** | Connectors | Redirects, foreign names, internal addresses and wrong certificates are refused in tests with a hostile server |
@@ -399,11 +401,11 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 
 **Step B3,** measured on 2026-12-27 in the same virtual machine as B2 ([full results](../plans/broker_b3_results.md#h--measurements)):
 
-- **Hidden:** 20 frozen apps on 5 databases, half of them busy loops that ignored `Suspend`, used 0 ns and woke up 0 times in 60 s. The same holds for a broker without a store, and for a damaged database that nobody asks for.
-- **Start** with 50 apps and 5 databases: 37 ms instead of 277 ms in B2, because no store starts. Until the first request is answered: 113 ms.
-- **Revoking** while a package of 100 MB is being unpacked: 22 ms median until the last channel ended, once 1.0 s when the disk stalled.
+- **Hidden:** 20 frozen apps on 5 databases, half of them busy loops that ignored `Suspend`, used 0 ns and woke up 0 times in 60 s. The same holds for a broker without a store, and for a damaged database that nobody asks for. In one of 7 runs, a broker woke up once, for an unknown reason.
+- **Start** with 50 apps and 5 databases: 32 ms instead of 277 ms in B2, because no store starts. Until the first request is answered: 103 ms.
+- **Revoking** while a package of 100 MB is being unpacked: 13 to 15 ms median until the last channel ended, once 11 s when the disk stalled.
 - **Killing** any process in each of its states left the others working, and all 20 planted mistakes were found.
-- **Honest app:** at most 4.0 ms for an answer while apps are switched, a store is killed or packages are unpacked. With all three at once, 7.8 ms, more than the limit of 5 ms. The loop then waits for the kernel when it freezes or kills an app ([proposed change](../plans/broker_b3_results.md#why-an-answer-can-take-longer)).
+- **Honest app:** at most 3.6 ms for an answer while apps are switched, a store is killed or packages are unpacked. With all three at once, 5 of 146,668 answers took more than the limit of 5 ms, at most 6.4 ms, because the app or the broker [waited for a processor](../plans/broker_b3_results.md#why-an-answer-can-take-longer).
 
 **Step B2,** measured on 2026-12-27 in a virtual machine with 6 processors of an i7-1165G7 ([full results](../plans/broker_b2_results.md)). Medians on a quiet disk:
 

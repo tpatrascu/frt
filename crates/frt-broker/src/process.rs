@@ -189,14 +189,38 @@ impl Process {
         Ok(fd)
     }
 
-    /// Kill every process of the scope without waiting. The first reason counts.
-    pub fn kill(&self, reason: ExitReason) -> io::Result<()> {
+    /// Its files can be written without the lock of the child, for which the loop would have to wait.
+    /// `None` after the exit.
+    fn scope(&self) -> Option<Arc<Scope>> {
         let mut child = lock(&self.child);
-        let Some(child) = child.as_mut() else {
-            return Ok(());
-        };
-        lock(&self.progress).killed.get_or_insert(reason);
-        child.kill()
+        child.as_mut().and_then(|c| c.scope().cloned())
+    }
+
+    /// Kill every process of the scope without waiting for the end. The first reason counts.
+    pub fn kill(&self, reason: ExitReason) -> io::Result<()> {
+        if self.note_kill(reason) {
+            self.kill_now()?;
+        }
+        Ok(())
+    }
+
+    /// Whether there is still something to kill. Then [`Process::kill_now`] must follow.
+    pub(crate) fn note_kill(&self, reason: ExitReason) -> bool {
+        let child = lock(&self.child);
+        if child.is_some() {
+            lock(&self.progress).killed.get_or_insert(reason);
+        }
+        child.is_some()
+    }
+
+    pub(crate) fn kill_now(&self) -> io::Result<()> {
+        if let Some(scope) = self.scope() {
+            scope.kill()?;
+        }
+        // Also if there is no scope yet.
+        lock(&self.child)
+            .as_mut()
+            .map_or(Ok(()), |c| c.child_mut().kill())
     }
 
     /// The process was asked to end. However it does so, this is the reason, unless there is one
@@ -207,7 +231,7 @@ impl Process {
 
     /// Freeze every process of the scope, or let all go on. Nothing happens after the exit.
     pub(crate) fn set_frozen(&self, frozen: bool) -> io::Result<()> {
-        if let Some(scope) = lock(&self.child).as_mut().and_then(ScopedChild::scope) {
+        if let Some(scope) = self.scope() {
             if frozen {
                 scope.freeze()?;
             } else {
@@ -217,11 +241,16 @@ impl Process {
         Ok(())
     }
 
-    /// Set the share of the processor at once. Afterwards, [`Process::keep_weight`] must follow on a
-    /// thread that may wait.
-    pub(crate) fn set_weight(&self, weight: u32) -> io::Result<()> {
+    /// Note the share of the processor. Then [`Process::write_weight`] must follow, so that it counts
+    /// at once, and [`Process::keep_weight`].
+    pub(crate) fn note_weight(&self, weight: u32) {
         *lock(&self.weight) = (weight, false);
-        if let Some(scope) = lock(&self.child).as_mut().and_then(ScopedChild::scope) {
+    }
+
+    /// Always the last one, so that a late write brings back no old weight.
+    pub(crate) fn write_weight(&self) -> io::Result<()> {
+        if let Some(scope) = self.scope() {
+            let weight = lock(&self.weight).0;
             scope.set_weight(weight)?;
         }
         Ok(())
@@ -246,6 +275,12 @@ impl Process {
 
     /// Note the status and the reason if the process has ended, and kill what is left of it.
     fn collect(&self) -> io::Result<Option<Exit>> {
+        drop(self.note_exit()?);
+        Ok(self.exit())
+    }
+
+    /// The same without killing. That happens when the result is dropped, which can take some time.
+    fn note_exit(&self) -> io::Result<Option<ScopedChild>> {
         let mut slot = lock(&self.child);
         if let Some(child) = slot.as_mut() {
             let Some(status) = child.try_wait()? else {
@@ -260,18 +295,21 @@ impl Process {
                 None => ExitReason::Crashed,
             };
             progress.exit = Some(Exit { status, reason });
-            *slot = None;
         }
-        Ok(self.exit())
+        Ok(slot.take())
     }
 
-    /// The loop has seen the end and read the last messages.
-    pub(crate) fn report(&self) {
-        if let Err(e) = self.collect() {
+    /// The loop has seen the end and read the last messages. Dropping the result kills what is left
+    /// of the process, which can take some time.
+    #[must_use]
+    pub(crate) fn report(&self) -> Option<ScopedChild> {
+        let rest = self.note_exit().unwrap_or_else(|e| {
             eprintln!("frt-broker: collecting {}: {e}", self.unit_name);
-        }
+            None
+        });
         lock(&self.progress).reported = true;
         self.reported.notify_all();
+        rest
     }
 
     /// The loop has ended. From here on, waiting looks at the process itself.

@@ -756,6 +756,8 @@ fn phase(b: &Broker, launch: u64) -> Option<AppPhase> {
 fn freeze(b: &Broker, launch: u64) -> Duration {
     let scope = scope_of_app(b, launch);
     until(|| phase(b, launch) == Some(AppPhase::Running));
+    // The broker thaws an app a moment after it has said so.
+    until(|| scope.is_frozen().unwrap() == Some(false));
     let start = Instant::now();
     b.set_visible(launch, false).unwrap();
     while scope.is_frozen().unwrap() != Some(true) {
@@ -1169,6 +1171,66 @@ fn setting(b: &Broker, launch: u64, file: &str) -> u64 {
     fs::read_to_string(path).unwrap().trim().parse().unwrap()
 }
 
+/// The broker has asked for it, but does not wait until it is written.
+fn until_weight(b: &Broker, launch: u64, weight: u64) {
+    until(|| setting(b, launch, "cpu.weight") == weight);
+}
+
+/// Such a write can wait for the kernel, and nobody would get an answer from the loop meanwhile.
+#[test]
+fn the_loop_never_writes_to_the_files_of_a_scope() {
+    let home = Home::new("b3-writes");
+    home.with_app();
+    // Without the file for memory pressure, because the loop does write to that one.
+    let memory = FakeMemory::new(&home, home.0.join("none"));
+    let b = Broker::open_with(&home.0, memory.paths.clone(), Times::default(), None).unwrap();
+    let player = install_background(&home, &b, "Player");
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+    let background = script(&b, player, &["hold"]);
+    let [first, crashing, closed, flood] = [
+        &["saving never", "hold"][..],
+        &["hold"],
+        &["saving never", "hold"],
+        &["events 1", "flood"],
+    ]
+    .map(|commands| script(&b, app, commands));
+    for launch in [background, first, crashing, closed, flood] {
+        until(|| phase(&b, launch) == Some(AppPhase::Running));
+    }
+    // It says once that the file is missing.
+    freeze(&b, first);
+    let tid = b.broker_thread_tid().unwrap();
+    let writes = || {
+        let io = fs::read_to_string(format!("/proc/self/task/{tid}/io")).unwrap();
+        let count = io.lines().find_map(|l| l.strip_prefix("syscw: ")).unwrap();
+        count.parse::<u64>().unwrap()
+    };
+    let before = writes();
+    let check = |what| assert_eq!(writes(), before, "the loop has written: {what}");
+
+    let group = scope_of_app(&b, first);
+    b.set_visible(first, true).unwrap();
+    until(|| group.is_frozen().unwrap() == Some(false));
+    freeze(&b, first);
+    check("freezing and thawing");
+    b.set_visible(background, false).unwrap();
+    until_weight(&b, background, 10);
+    check("weight");
+    let groups = [crashing, closed, flood].map(|launch| scope(b.app_pid(launch).unwrap()));
+    // The reason counts although somebody else does the killing.
+    b.close_app(closed).unwrap();
+    assert_stopped(&b, closed, ExitReason::Closed);
+    // It waits for its first event.
+    b.set_visible(flood, false).unwrap();
+    b.set_visible(flood, true).unwrap();
+    let exit = b.wait_exit(flood, Duration::from_secs(5)).unwrap();
+    assert_eq!(exit.unwrap().reason, ExitReason::Flooded);
+    check("killing");
+    crash_and_restart(&b, crashing, AppPhase::Running);
+    until(|| groups.iter().all(|g| !g.exists()));
+    check("what is left of an ended process");
+}
+
 #[test]
 fn a_hidden_app_goes_on_only_with_the_right_to_do_so() {
     let home = Home::new("b3-background");
@@ -1177,10 +1239,10 @@ fn a_hidden_app_goes_on_only_with_the_right_to_do_so() {
     let app = install_background(&home, &b, "Player");
     let launch = script(&b, app, &["saving never", "events 1", "hold"]);
     until(|| phase(&b, launch) == Some(AppPhase::Running));
-    assert_eq!(setting(&b, launch, "cpu.weight"), 100);
+    until_weight(&b, launch, 100);
     b.set_visible(launch, false).unwrap();
     assert_eq!(phase(&b, launch), Some(AppPhase::Background));
-    assert_eq!(setting(&b, launch, "cpu.weight"), 10);
+    until_weight(&b, launch, 10);
     // Otherwise systemd would bring back the old weight when it reads its files again.
     let folder = scope(b.app_pid(launch).unwrap());
     let unit = folder.file_name().unwrap().to_owned();
@@ -1195,7 +1257,7 @@ fn a_hidden_app_goes_on_only_with_the_right_to_do_so() {
     assert_eq!(scope_of_app(&b, launch).is_frozen().unwrap(), Some(false));
     b.set_visible(launch, true).unwrap();
     assert_eq!(phase(&b, launch), Some(AppPhase::Running));
-    assert_eq!(setting(&b, launch, "cpu.weight"), 100);
+    until_weight(&b, launch, 100);
     until(|| known() == 100);
     // It does not answer, so that it has the time to print its first event.
     b.close_app(launch).unwrap();
@@ -1243,14 +1305,15 @@ fn limits_of_an_app_are_kept_and_enforced() {
     assert!(b.set_limits(app, limits(1 << 20, 20, 7)).is_err());
     assert!(b.set_limits(99, limits(64 << 20, 20, 7)).is_err());
     b.set_limits(app, limits(64 << 20, 20, 7)).unwrap();
+    until_weight(&b, running, 7);
     assert_eq!(of(&b, running), [1 << 30, 64, 7]);
     // In the background, the lower one counts.
     b.set_visible(running, false).unwrap();
-    assert_eq!(setting(&b, running, "cpu.weight"), 7);
+    until_weight(&b, running, 7);
     b.set_limits(app, limits(64 << 20, 20, 50)).unwrap();
-    assert_eq!(setting(&b, running, "cpu.weight"), 10);
+    until_weight(&b, running, 10);
     b.set_visible(running, true).unwrap();
-    assert_eq!(setting(&b, running, "cpu.weight"), 50);
+    until_weight(&b, running, 50);
     drop(b);
 
     let b = home.open();
@@ -1262,7 +1325,7 @@ fn limits_of_an_app_are_kept_and_enforced() {
     assert_stopped(&b, hungry, ExitReason::OutOfMemory);
     assert_eq!(phase(&b, next), Some(AppPhase::Running));
     b.set_limits(app, None).unwrap();
-    assert_eq!(setting(&b, next, "cpu.weight"), 100);
+    until_weight(&b, next, 100);
 }
 
 #[test]
@@ -1551,7 +1614,7 @@ fn background_crashes_count_across_launches_in_a_rolling_minute() {
     let [hidden, shown] = [(); 2].map(|()| script(&b, app, &["hold"]));
     b.set_visible(hidden, false).unwrap();
     crash_and_restart(&b, hidden, AppPhase::Background);
-    assert_eq!(setting(&b, hidden, "cpu.weight"), 10);
+    until_weight(&b, hidden, 10);
     SECOND.store(30, Ordering::SeqCst);
     crash_and_restart(&b, shown, AppPhase::Running);
     SECOND.store(61, Ordering::SeqCst);

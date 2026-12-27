@@ -674,7 +674,8 @@ fn revocation_in_every_app_phase() {
             b.revoke(pair.grant).unwrap();
             assert_eq!(b.open_channel_count(), 1);
             if state == Frozen {
-                assert_eq!(scope_of_app(&b, run).is_frozen().unwrap(), Some(true));
+                let group = scope_of_app(&b, run);
+                until(|| group.is_frozen().unwrap() == Some(true));
                 b.set_visible(run, true).unwrap();
             }
         });
