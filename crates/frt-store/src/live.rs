@@ -12,6 +12,13 @@ use crate::follow::Follower;
 use crate::inbox::Inbox;
 pub use crate::inbox::MAX_LIVE;
 
+/// Source identity within one group. Value compares floating point parameters by their bits.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LiveKey {
+    pub(crate) number: usize,
+    pub(crate) params: Vec<Value>,
+}
+
 /// All live queries of an app. Dropping it ends them.
 ///
 /// If the store itself fails while it follows them, every call answers `Internal` from then on. The
@@ -45,8 +52,7 @@ impl Group {
     /// Follow a registered live query. Its rows come with a later [bundle](Self::take), when they
     /// are there. `Busy` for more than [`MAX_LIVE`].
     pub fn add(&self, number: usize, params: &[Value]) -> Result<LiveId, Answer> {
-        let text = self.app.live_text(number, params)?;
-        self.inbox.add(number, text)
+        self.inbox.add(self.app.live_key(number, params)?)
     }
 
     /// Follow the same query with other values. Until the bundle with the new snapshot, the old rows
@@ -54,7 +60,7 @@ impl Group {
     /// `NotFound` if the query has ended.
     pub fn change(&self, live: LiveId, params: &[Value]) -> Result<(), Answer> {
         let number = self.inbox.number(live)?;
-        self.inbox.change(live, self.app.live_text(number, params)?)
+        self.inbox.change(live, self.app.live_key(number, params)?)
     }
 
     /// No later bundle has anything of this query.

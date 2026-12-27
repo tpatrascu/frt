@@ -91,5 +91,55 @@ app inserts during view opening alongside direct host SQL. The separate
 - One overlapping simulator build lost its store library during linking.
   The succeeding locked build supplied the release binary for the runs above.
 
-The later phases and their performance targets remain open. No P6 files
-or phase J benchmark data are part of these results.
+## D — Live parameters
+
+`Shape::new` keeps the size bound, `Query::check`, translation and split,
+typed `LocalQuery::new`, readable-column lookup, array-column rejection and
+deep-stack protection at installation. The example-value passes,
+`Shape::text`, AST literal substitution, literal/cast helpers and reparse
+comparison are removed. Because the upstream fdb binder leaves `Value::Null`
+untyped, `frt_app_schema::params::typed_sql` wraps positional placeholders
+once at installation with `CAST($n AS <type>)` without interpolating values,
+and `Shape::new` re-binds the annotated SQL to verify budget, syntax and
+declared column types.
+
+`Inner::live_key` validates the registration number and `Query::accepts`
+before copying parameters into a bit-exact `LiveKey { number, params }`.
+`Group::add` and `Group::change` pass `Arc<LiveKey>` through `Inbox`,
+`Following` and `open_view` with no SQL parsing or deep-stack thread.
+`Own::create_view` converts values with `to_fdb`, calls
+`session.create_in_memory_view_params` with `InMemoryViewOptions::default()`
+under temporary `StatementKind::Schema` access, and restores query-only
+access on both success and error. S2 D2, Phase C step 3 and
+`specs/frt_store.md` §4.2 are updated so list sources extract filters before
+binding the remaining typed parameters.
+
+### Verification on the locked pair (D)
+
+- Formatting, workspace check and Clippy passed for all targets.
+- `frt-app-schema` (33 passed), `frt-app` (33 passed), `frt-sync` (117
+  passed) and `frt-store` library tests (177 passed, one slow housekeeping
+  test ignored) passed, including the 100,000-value differential comparison
+  between `create_in_memory_view_params` and `execute_params` (signed zero,
+  signed NaNs with distinct payloads, infinities, timestamps, quotes,
+  comments, semicolons, NUL and non-UTF-8 byte values), all-null declared
+  schema checks across all nine scalar types plus inferred and widened
+  columns and parameterized `LIMIT`, SQL containing `''` and `\'` across
+  install/add/change/snapshot/delta, bit-exact source sharing, in-flight
+  replacement deltas, rapid superseded opens and query-only restoration.
+- `fdb_facts` passed (12 passed, timing benchmark ignored), keeping SQL DDL
+  parameter rejection and adding the user-session `create_in_memory_view_params`
+  equivalence fact.
+- `failed_sync` (4 passed), `idle` (1 passed, minute-long check ignored),
+  and release `hostile` (4 passed), `memory` (1 passed) and `same_as_store`
+  (4 passed) passed.
+- Release simulations passed 500 `apps` runs, 100 `statements` runs, 300
+  `twins` runs, 20 FDB `crashes` runs and close regression seed 10129.
+- Release `live` passed 10,000 runs across 10 concurrent workers covering
+  seeds 10001 through 20000 exactly once (400,000 steps, 473,229 commits,
+  76,011 app submissions, 190,050 bundles, 88,923 snapshots, 130,493 deltas,
+  37,638 NaN rows, 23,377 `-0.0` rows, 342,851 `NULL` rows, 10,019 `LIMIT`
+  queries, **zero writer races and zero retries**).
+
+Phases E–J and their performance targets remain open. No P6 files or phase J
+benchmark data are part of these results.

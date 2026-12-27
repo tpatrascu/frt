@@ -48,7 +48,7 @@ pub(crate) const TOTALS: [&str; 24] = [
 pub struct Split {
     pub extraction: Extraction,
     /// What the store takes out of `WHERE`. All of them must hold. Only a [list](Extraction::Filter)
-    /// has any. The values of all other parameters are written into the text.
+    /// has any. The store binds all remaining parameters to the source.
     pub conditions: Vec<Condition>,
 }
 
@@ -94,10 +94,7 @@ pub fn split(query: &Translated, tables: &[LocalTable]) -> Result<Split> {
             let name = &query.params[no];
             return Err(Error::at(
                 span,
-                format!(
-                    "{name} stands alone in {place}. A live query contains its values as text, and \
-                     a number there means the position of a column. Use a column or an expression"
-                ),
+                format!("{name} stands alone in {place}. Use a column or an expression instead"),
             ));
         }
         let Some((select, table)) = list(&parsed) else {

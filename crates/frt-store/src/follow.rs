@@ -16,6 +16,7 @@ use crate::answer::{Answer, answer};
 use crate::app::Inner;
 use crate::bundle::{Bundle, Change, LiveId, Part};
 use crate::inbox::{Ended, Inbox, Reply, Taker, Wake};
+use crate::live::LiveKey;
 use crate::own::Own;
 use crate::reader::{JobHandle, MAX_JOBS, Reader};
 use crate::source::{Changes, Done, Snapshot, drop_view, load_view, open_view};
@@ -176,7 +177,7 @@ struct Now {
 }
 
 struct Next {
-    text: Arc<str>,
+    key: Arc<LiveKey>,
     /// Not there before it is the turn of this query.
     source: Option<u64>,
     /// Reads the rows of a source that was already there.
@@ -229,7 +230,7 @@ impl Live {
 }
 
 struct Source {
-    text: Arc<str>,
+    key: Arc<LiveKey>,
     /// The name of the view and its changes, once it is there.
     view: Option<(String, Changes)>,
 }
@@ -310,8 +311,8 @@ impl Following {
         for ended in news.ended {
             self.job_ended(ended);
         }
-        for (live, text) in news.wishes {
-            self.wish(live, text);
+        for (live, key) in news.wishes {
+            self.wish(live, key);
         }
         if news.closed && !self.closed {
             self.closed = true;
@@ -340,17 +341,17 @@ impl Following {
         self.next
     }
 
-    /// The text that a query should have now, or `None` if it should go.
-    fn wish(&mut self, live: LiveId, text: Option<Arc<str>>) {
-        match text {
-            Some(text) => {
+    /// The key that a query should have now, or `None` if it should go.
+    fn wish(&mut self, live: LiveId, key: Option<Arc<LiveKey>>) {
+        match key {
+            Some(key) => {
                 let query = self.lives.entry(live).or_default();
                 // One that is over stays so. The app learns it from the next bundle.
                 if query.ended.is_some() {
                     return;
                 }
                 let before = query.next.replace(Next {
-                    text,
+                    key,
                     source: None,
                     job: None,
                     changes: Vec::new(),
@@ -587,8 +588,8 @@ impl Following {
             let Some(next) = self.lives.get(&live).and_then(|query| query.next.as_ref()) else {
                 continue;
             };
-            let text = Arc::clone(&next.text);
-            let found = self.sources.iter().find(|(_, source)| source.text == text);
+            let key = Arc::clone(&next.key);
+            let found = self.sources.iter().find(|(_, source)| source.key == key);
             let found = found.map(|(no, source)| (*no, source.view.as_ref()));
             let (source, job) = match found {
                 // Its rows are for everybody who waits for it.
@@ -600,9 +601,14 @@ impl Following {
                 }
                 None => {
                     let no = self.number();
-                    let (view, sql) = (None, Arc::clone(&text));
-                    self.sources.insert(no, Source { text, view });
-                    self.start(What::Open(no), |app, reply| open_view(app, sql, reply));
+                    self.sources.insert(
+                        no,
+                        Source {
+                            key: Arc::clone(&key),
+                            view: None,
+                        },
+                    );
+                    self.start(What::Open(no), |app, reply| open_view(app, key, reply));
                     (no, None)
                 }
             };

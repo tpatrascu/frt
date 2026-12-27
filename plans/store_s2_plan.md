@@ -68,7 +68,7 @@ I tested fdb with a separate program that used it like the store would: views in
 | A commit that does not concern a view gives its reader nothing. `position` stays at the last change | The version of a bundle comes from the store, not from the readers |
 | **A change of rights only ends the readers of an app if it then reads something else.** Giving it the same right again, or taking `UPDATE` away, ends nothing. The same goes for prepared statements of others when a view is created | Less to repeat than the spec says |
 | Removing a user removes its views. An index can be dropped while views and readers are open | Housekeeping of S1 stays as it is |
-| A parameter (`$1`) in a view is refused | The store writes the values into the text |
+| SQL view DDL refuses a parameter (`$1`) | The store now uses the parameterized session API from [FDB2 D](improvements_for_fdb2_results.md#d--live-parameters) |
 | With 100 views and readers, fdb used no processor time in 40 s and did not wake up | As required |
 
 **Not checked:** ten million rows, joins of large tables, how much `Take` costs, and everything with regions beyond the [results of the IPC](ipc_results.md). There is also no trial of the [change in fdb](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents). But its code already calculates the changes of such queries without the contents of the view.
@@ -82,7 +82,7 @@ frt/crates/
     src/live.rs            groups: Add, Change, Remove, Take
     src/follow.rs          the thread that reads changes after each commit
     src/source.rs          where changes come from: a view, or a table (phase C)
-    src/shape.rs           SQL of a live query: values into the text, or conditions out of it
+    src/shape.rs           Check live queries at installation, extract list conditions in C
     src/waiting.rs         changes of one live query since the last bundle
     src/bundle.rs          bundles, snapshots, and from phase D regions
     src/serve.rs           channels of frt-ipc (phase D)
@@ -116,7 +116,7 @@ follow      all snapshots there? then one bundle with everything up to V
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
 | **D1** | **Lists do not use a view.** The store reads the snapshot from the table, and fdb computes the changes from the changed rows alone. Views are for totals, joins, `DISTINCT` and `LIMIT` | Works with ten million rows, needs no memory in the store, and opens in about 1 ms | One view for all lists: fails below 200,000 rows. One view for each list: 0.5 s to open with a million rows |
-| **D2** | **Views get the values of the parameters written into their text.** Only for lists does the store take conditions out and check them itself | Parameters work everywhere, also in a join. The code that splits a query only handles one table | Split queries with joins and groups too, as in the spec. Then they have the memory problem of one large view |
+| **D2** | **Bind typed values in the app session.** A group shares one source per registered query number and bit-exact parameter vector. For lists, first extract the conditions the store checks itself | Parameters work everywhere, also in a join. The code that splits a query only handles one table | Split queries with joins and groups too, as in the spec. Then they have the memory problem of one large view |
 | **D3** | **Apps do not share views.** Only equal queries of the same app do | Memory and time are counted for whoever causes them. No app can end the live queries of another, or notice that it exists. Much simpler | As in the spec: saves memory if two apps have the same query, the same values and the same rights, which will be rare |
 | **D4** | **Changes are merged by the whole row,** not by the key. The store does not check whether a live query has a key | Always correct, also for rows that occur twice. A wrong key only harms the app that declares it | Find a key for every query, and refuse some joins that would work |
 | **D5** | **Enable `always_buffer_logical_deltas` when opening the store.** Keep the bounded writer retry and count races before retrying | The first reader gets changes even from a transaction that wrote before it opened | The former empty host views kept every table watched and added about 0.02 ms per commit in the historical measurements |
@@ -140,7 +140,7 @@ follow      all snapshots there? then one bundle with everything up to V
 1. Give each app the right `CREATE VIEW` with its grant, and keep the kind `Schema` forbidden for all of its own SQL. Only the session that creates a view allows it. The store chooses the names, `frt_live_1`, and never uses one twice.
 2. Enable buffering as in D5. Opening a store creates no views. The writer still retries `CdcConsumerRaced` at most three times. Any race, even one resolved by retrying, fails the live simulation.
 3. Register live queries with the package, as a list of their own. Checked at installation: rights, types of parameters, and whether fdb can keep the query up to date. `ORDER BY` without `LIMIT`, time and random values are refused.
-4. Write `shape.rs`. It puts values into the text with the parser of `sqlparser`, never by joining strings, and parses the result again to compare it, as `grant.rs` does. Text, bytes, times, `NULL`, `NaN` and infinity get a `CAST` to the declared type.
+4. Check the SQL in `shape.rs` at installation. Annotate placeholders with the declared types so even a projected `NULL` keeps its type. At open, pass the values separately to `create_in_memory_view_params` in the app session.
 5. Write `live.rs`:
 
    ```rust
@@ -165,7 +165,7 @@ follow      all snapshots there? then one bundle with everything up to V
 8. Write `follow.rs`: one thread for all groups. It reads the apps in turns, one with much to read after the others. It never holds a lock that the writer needs.
 9. A view goes with its last live query. Creating one runs on the threads for queries, with their time limit and as one of the four queries of the app.
 
-**Exit check.** For 10,000 random runs with lists, totals, joins, `DISTINCT` and `LIMIT`: after each bundle, the rows of the app equal a new query as the app at this version. This includes queries that come, change and go during writes, rows that occur twice, and values such as `NULL`, `-0.0` and `NaN`. For 100,000 random values, a query with the value in its text finds the same rows as one with a parameter. Constant writing never fails because a live query opens. A change that is undone before `take` delivers nothing. `on_changed` comes once until the next `take`, and not for commits that do not concern the app.
+**Exit check.** For 10,000 random runs with lists, totals, joins, `DISTINCT` and `LIMIT`: after each bundle, the rows of the app equal a new query as the app at this version. This includes queries that come, change and go during writes, rows that occur twice, and values such as `NULL`, `-0.0` and `NaN`. For 100,000 random values, a parameterized view and `execute_params` return the same typed rows with the same multiplicities. Constant writing never fails because a live query opens. A change that is undone before `take` delivers nothing. `on_changed` comes once until the next `take`, and not for commits that do not concern the app.
 
 ### 5.1 Fix before B — the hang on close
 
@@ -240,7 +240,7 @@ Needs [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-content
    SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
    ```
 
-3. Other parameters stay in the text as values. Queries that then have the same text share a source.
+3. Extract list filters before annotating placeholders. Keep their values on each list. Bind the remaining parameters to the `contents = none` source in positional order. Within a group, lists with the same registered query number and bit-exact remaining values share that source. Bind all parameters for each snapshot.
 4. If a changed row moves from one list to another, it becomes `-1` in one and `+1` in the other.
 5. **Compare each changed row with each open list of this source.** At most 100 are possible, so an index over them would not be worth it.
 6. A snapshot is an ordinary query of S1, so it uses the indexes that the app asked for. The developer gets a warning at installation if a list has none for its conditions.
@@ -293,7 +293,7 @@ Needs [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-content
    | 8 | Keep waiting changes after a change of rights |
    | 9 | Use a region again that belongs to old rights |
    | 10 | Use a region again that the app has not released |
-   | 11 | Put a text with a quotation mark into the SQL without escaping it |
+   | 11 | Swap two parameter positions when opening a view |
    | 12 | Let `NULL = NULL` match when comparing taken-out conditions |
    | 13 | Forget the `-1` when a row leaves a list |
    | 14 | Disable logical delta buffering in D5 and leave the retry enabled. The race counter must detect a retried commit |
@@ -336,7 +336,7 @@ cargo run --locked --release -p frt-sim -- --test live --runs 500      # from A
 | --- | --- | --- |
 | The change in fdb is harder than it looks | C | A and B work without it, for tables up to some 100,000 rows. Then decide again about doing it in the store |
 | Many apps with many views make every commit slow, even if each keeps its limit | F, 16 apps | Lists cost little after C. Otherwise a limit for all views of the store together |
-| The comparison in the store differs from the one in fdb | C, both kinds of sources | Take out fewer types. Whatever stays in the text is compared by fdb |
+| The comparison in the store differs from the one in fdb | C, both kinds of sources | Take out fewer types. fdb compares the remaining bound parameters |
 | One thread for all groups is too slow with large changes | E, hostile app | Take turns between apps. A slow app gets a snapshot instead of all changes |
 | The answer to `Take` waits long after a `Reset`, because a query is slow | F | It ends after 2 s with `Timeout`, and the others go on |
 | S2 and B1 change the same interface at the same time | D | B1 first. Until then, phase D tests with a small program of its own |

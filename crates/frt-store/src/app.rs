@@ -26,7 +26,7 @@ use crate::follow::Follower;
 use crate::grant::{AppId, Limits, Rights, quoted};
 use crate::index::Index;
 use crate::limits::{Allowance, Deadlines, Rate};
-use crate::live::Group;
+use crate::live::{Group, LiveKey};
 use crate::own::{Own, TRYING};
 use crate::reader::{QueryRows, Reader};
 use crate::shape::{Shape, readable};
@@ -398,20 +398,24 @@ impl Inner {
     }
 
     /// A live query with these values.
-    pub(crate) fn live_text(
+    pub(crate) fn live_key(
         &self,
         number: usize,
         params: &[Value],
-    ) -> std::result::Result<Arc<str>, Answer> {
+    ) -> std::result::Result<Arc<LiveKey>, Answer> {
         let shape = self.live.get(number).ok_or(Answer::NotFound)?;
         if !shape.query.accepts(params) {
             return Err(Answer::Invalid);
         }
-        let text = shape.text(params).map_err(|reason| {
-            self.write_text(&format!("live query {number}: {reason}"));
-            Answer::Invalid
-        })?;
-        Ok(text.into())
+        Ok(Arc::new(LiveKey {
+            number,
+            params: params.to_vec(),
+        }))
+    }
+
+    /// Keys are checked against this immutable registration list before entering the group.
+    pub(crate) fn live_sql(&self, key: &LiveKey) -> &str {
+        &self.live[key.number].query.sql
     }
 
     /// A session for one query. [`Self::put_back`] keeps it for the next one.

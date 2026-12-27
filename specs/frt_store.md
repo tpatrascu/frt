@@ -94,12 +94,12 @@ Live queries are a list of their own in the package. The store prepares each que
 
 ### 4.2 One view for many parameters
 
-A materialized view cannot have parameters. How the store follows a query with parameters depends on its form ([measurements](../plans/store_s2_plan.md), decisions D1 to D3 there):
+The store binds parameters through the app session when it opens an in-memory view. The sharing rules depend on the query ([measurements](../plans/store_s2_plan.md), decisions D1 to D3 there):
 
 | Live query | What the store follows | Parameters |
 | --- | --- | --- |
-| **List:** columns, expressions and `WHERE` over one table | One source for all open lists of the app that differ only in the conditions taken out. It keeps no rows: snapshots come from the table, and fdb computes the changes from the changed rows | Conditions are taken out where possible. All other values are written into the text |
-| **Anything else:** totals, joins, subqueries, `DISTINCT`, `LIMIT`, `OVER` | A view for each set of values, in memory | All values are written into the text |
+| **List:** columns, expressions and `WHERE` over one table | One source for all open lists of the app that differ only in the conditions taken out. It keeps no rows: snapshots come from the table, and fdb computes the changes from the changed rows | Conditions are taken out where possible. Bind all remaining values to the source |
+| **Anything else:** totals, joins, subqueries, `DISTINCT`, `LIMIT`, `OVER` | A view for each set of values, in memory | Bind all values to the view |
 
 **A list** is split like this:
 
@@ -115,11 +115,11 @@ SELECT space, list, id, title FROM tasks WHERE NOT done
 SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 ```
 
-**What is taken out:** parts of `WHERE` that are connected by `AND` and compare a column with parameters: `=`, `IN`, `BETWEEN`, `<`, `<=`, `>` and `>=`. Column and parameter must have the same type, and not a floating-point one, because the store compares the values itself. `NULL` never matches. Anything else, such as `title ILIKE $3`, stays in the text with its value. That is just as correct, but only lists with the same value share a source.
+**What is taken out:** parts of `WHERE` that are connected by `AND` and compare a column with parameters: `=`, `IN`, `BETWEEN`, `<`, `<=`, `>` and `>=`. Column and parameter must have the same type, and not a floating-point one, because the store compares the values itself. `NULL` never matches. Anything else, such as `title ILIKE $3`, stays in the SQL as a parameter. Within one group, lists share a source only when their registration number and all remaining parameter bits match.
 
-**Where parameters are allowed:** everywhere, also within a join. The only exception is a parameter that stands alone in `ORDER BY` or `DISTINCT ON`. As a number in the text, it would mean the position of a column.
+**Where parameters are allowed:** everywhere, also within a join. The only exception is a parameter that stands alone in `ORDER BY` or `DISTINCT ON`. Use a column or an expression there.
 
-**Values never get into the text as text.** The store puts them into the syntax tree and prints it. Then it parses the result again and compares both. This has already found a mistake in the printer of `sqlparser`: a text with `''` or `\'` could have ended early. A text with a quote is therefore written as its bytes. Every value has the type of its parameter, by a `CAST`.
+**Values stay separate from SQL.** At installation the store annotates the placeholders with their declared types so even a projected `NULL` keeps its type. At open it passes the values to `create_in_memory_view_params`. The app's quotes and comments stay as written.
 
 **One empty view of the store on each shared table** stays as long as the store is open. Without any view on a table, creating the first one lets a transaction fail that has already written to it (`CdcConsumerRaced`). If that happens anyway, the writer repeats the batch, at most three times.
 
@@ -129,7 +129,7 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **Whose view is it?** The store creates sources and views in a session of the app. fdb then builds the rights of this app into them, so they cannot contain more than the app may read. They live in memory (`IN MEMORY REFRESH SYNC`).
 
-**Sharing.** Only live queries of the same app share a view, if their texts with all values are equal. Apps never share one. Memory and time are thus counted for whoever causes them, and no app can end the live queries of another or notice that it exists.
+**Sharing.** Only live queries of the same app share a view, if they use the same registered query and bit-equal parameter values. Apps never share one. Memory and time are thus counted for whoever causes them, and no app can end the live queries of another or notice that it exists.
 
 **Lists are not built like this yet.** fdb can follow a query without storing its result ([FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents)). Until [phase C](../plans/store_s2_plan.md#7-c--lists-without-a-view), a list also gets a view for each set of values.
 

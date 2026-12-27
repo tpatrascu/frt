@@ -181,6 +181,30 @@ impl Translated {
     }
 }
 
+/// Keep the declared types of positional parameters even when fdb binds an untyped null.
+/// Only surround placeholder tokens, preserving their numbers and the original SQL spelling.
+pub fn typed_sql(sql: &str, types: &[DataType]) -> Result<String> {
+    let mut writer = Writer::new(sql);
+    for token in tokens(sql)? {
+        let Token::Placeholder(name) = token.token else {
+            continue;
+        };
+        let ty = name
+            .strip_prefix('$')
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| types.get(i))
+            .ok_or_else(|| Error::at(token.span, format!("no type for {name}")))?;
+        writer.copy_until(token.span.start);
+        writer.result.sql.push_str("CAST(");
+        writer.copy_until(token.span.end);
+        writer.result.sql.push_str(" AS ");
+        writer.result.sql.push_str(ty.name());
+        writer.result.sql.push(')');
+    }
+    Ok(writer.finish().sql)
+}
+
 pub(crate) fn tokens(sql: &str) -> Result<Vec<TokenWithSpan>> {
     Ok(Tokenizer::new(&DIALECT, sql).tokenize_with_location()?)
 }

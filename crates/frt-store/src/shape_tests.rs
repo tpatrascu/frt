@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use fdb::{Database, DbConfig, SqlResult, SqlSession};
-use frt_sync::tx_fdb::to_fdb;
+use frt_sync::schema::ColumnType;
+use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
+use frt_sync::value::{Row, Value};
 
 use super::*;
 use crate::test_store::TempDir;
+use crate::waiting::rows_of;
 
 const TEXT: ColumnType = ColumnType::Text { max_bytes: 1000 };
 const BYTES: ColumnType = ColumnType::Bytes { max_bytes: 1000 };
@@ -93,11 +97,11 @@ impl Random {
                     -0.0,
                     f32::NAN,
                     -f32::NAN,
+                    f32::from_bits(0x7fc0_0001),
                     f32::INFINITY,
                     f32::NEG_INFINITY,
                 ];
                 let any = f32::from_bits(number as u32);
-                let any = if any.is_nan() { f32::MIN_POSITIVE } else { any };
                 Value::Float32(some.get(self.below(12)).copied().unwrap_or(any))
             }
             ColumnType::Float64 => {
@@ -106,39 +110,158 @@ impl Random {
                     -0.0,
                     f64::NAN,
                     -f64::NAN,
+                    f64::from_bits(0x7ff8_0000_0000_0001),
                     f64::INFINITY,
                     f64::NEG_INFINITY,
                 ];
                 let any = f64::from_bits(number);
-                let any = if any.is_nan() { f64::MAX } else { any };
                 Value::Float64(some.get(self.below(12)).copied().unwrap_or(any))
             }
             ColumnType::Timestamp => Value::Timestamp(number as i64),
             ColumnType::Text { .. } => Value::Text(self.text()),
             ColumnType::Bytes { .. } => {
-                let count = self.below(6);
-                Value::Bytes((0..count).map(|_| self.next() as u8).collect())
+                let some: [&[u8]; 4] = [b"", b"\0", b"\xff\xfe\0\x80", b"\x80'; --\0"];
+                match some.get(self.below(8)) {
+                    Some(bytes) => Value::Bytes(bytes.to_vec()),
+                    None => {
+                        let count = self.below(6);
+                        Value::Bytes((0..count).map(|_| self.next() as u8).collect())
+                    }
+                }
             }
         }
     }
 }
 
-fn rows(result: SqlResult) -> Vec<Vec<fdb::Value>> {
-    match result {
-        SqlResult::Query { rows, .. } => rows,
-        _ => panic!("no rows"),
+/// Compare the typed result and its multiplicities, independent of the order of either scan.
+fn compare(
+    db: &Database,
+    session: &mut SqlSession,
+    sql: &str,
+    values: &[Value],
+) -> BTreeMap<Row, i64> {
+    let params: Vec<_> = values.iter().map(to_fdb).collect();
+    let SqlResult::Query { columns, rows } = session.execute_params(sql, &params).unwrap() else {
+        panic!("no rows");
+    };
+    let mut expected = BTreeMap::new();
+    for row in rows {
+        *expected.entry(row_from_fdb(row).unwrap()).or_default() += 1;
     }
+    session
+        .create_in_memory_view_params("live", sql, &params, Default::default())
+        .unwrap();
+    let (reader, mut snapshot) = session.open_view_cdc_reader_with_snapshot("live").unwrap();
+    assert_eq!(snapshot.schema().fields().len(), columns.len());
+    for (field, column) in snapshot.schema().fields().iter().zip(&columns) {
+        assert_eq!(field.name(), &column.name);
+        assert_eq!(field.data_type(), &column.data_type.to_arrow_type());
+    }
+    let mut found = BTreeMap::new();
+    while let Some(batch) = snapshot.next_batch().unwrap() {
+        for (row, weight) in rows_of(&batch).unwrap() {
+            *found.entry(row).or_default() += weight;
+        }
+    }
+    drop((reader, snapshot));
+    db.drop_view("live").unwrap();
+    assert_eq!(found, expected, "{sql}");
+    found
 }
 
-/// The bits of a value, so that also `NaN` equals itself.
-fn bits(row: &[fdb::Value]) -> Vec<Value> {
-    frt_sync::tx_fdb::row_from_fdb(row.to_vec()).unwrap()
+fn database(dir: &TempDir) -> (Arc<Database>, SqlSession) {
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(dir.path(), config).unwrap());
+    let mut session = SqlSession::new(Arc::clone(&db));
+    let list: Vec<_> = COLUMNS
+        .iter()
+        .map(|(name, ty, _)| format!("{name} {ty}"))
+        .collect();
+    session
+        .execute(&format!(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, {})",
+            list.join(", ")
+        ))
+        .unwrap();
+    (db, session)
 }
 
-/// 100,000 values: the text has exactly the value and the type of the parameter, and comparing with
-/// it finds the same rows.
+/// A null alone would bind as VARCHAR in fdb. Check the original declaration independently
+/// of the two execution paths, including all nine scalar types, inferred parameters, widened
+/// expressions, and an all-null call.
 #[test]
-fn a_value_in_the_text_is_the_same_as_a_parameter() {
+fn nulls_keep_the_declared_schema() {
+    let dir = TempDir::new();
+    let (db, mut session) = database(&dir);
+    session
+        .execute("INSERT INTO t (id, b) VALUES (1, 7)")
+        .unwrap();
+    let sql = "SELECT $1 AS p_bool, $2 AS p_i32, $3 AS p_i64, $4 AS p_u64, $5 AS p_f32, \
+               $6 AS p_f64, $7 AS p_ts, $8 AS p_text, $9 AS p_bytes, \
+               COALESCE($2, b) AS inferred, b + $6 AS widened FROM t";
+    let types = COLUMNS.map(|(.., ty)| ty);
+    let registered = shape(sql, &types).unwrap();
+    let declared = LocalQuery::new(&tables(), &types.map(|ty| data_type(&ty)), sql).unwrap();
+    for second in [Value::Null, Value::Int32(42)] {
+        let mut values = vec![Value::Null; types.len()];
+        values[1] = second.clone();
+        let params: Vec<_> = values.iter().map(to_fdb).collect();
+        let sql = &registered.query.sql;
+        let SqlResult::Query { columns, .. } = session.execute_params(sql, &params).unwrap() else {
+            panic!("no rows");
+        };
+        assert_eq!(columns, declared.columns());
+        let rows = compare(&db, &mut session, sql, &values);
+        let inferred = if second == Value::Null {
+            Value::Int32(7)
+        } else {
+            second
+        };
+        let mut expected_row = values;
+        expected_row.push(inferred);
+        expected_row.push(Value::Null);
+        assert_eq!(rows, BTreeMap::from([(expected_row, 1)]));
+    }
+
+    // Parameterized LIMIT keeps working after placeholder type annotation.
+    session
+        .execute("INSERT INTO t (id, b, c) VALUES (2, 8, 20), (3, 9, 10)")
+        .unwrap();
+    let limit_sql = shape(
+        "SELECT b, c FROM t ORDER BY b DESC, c LIMIT $1",
+        &[ColumnType::Int64],
+    )
+    .unwrap()
+    .query
+    .sql;
+    let limited = compare(&db, &mut session, &limit_sql, &[Value::Int64(2)]);
+    assert_eq!(
+        limited,
+        BTreeMap::from([
+            (vec![Value::Int32(9), Value::Int64(10)], 1),
+            (vec![Value::Int32(8), Value::Int64(20)], 1),
+        ])
+    );
+}
+
+fn comparisons(column: &str, ty: ColumnType, count: usize) -> String {
+    let mut fields = Vec::new();
+    for no in 1..=count {
+        let compare = ["=", "<", ">=", "IS NOT DISTINCT FROM"][no % 4];
+        fields.push(format!(
+            "CASE WHEN {column} {compare} ${no} THEN 1 ELSE 0 END AS c{no}"
+        ));
+    }
+    fields.extend((1..=count).map(|no| format!("${no} AS p{no}")));
+    let sql = format!("SELECT {} FROM t", fields.join(", "));
+    shape(&sql, &vec![ty; count]).unwrap().query.sql
+}
+
+#[test]
+fn a_view_and_a_query_bind_the_same_100_000_values() {
     const VALUES: usize = 100_000;
     /// Checked with one query, because each needs its own plan.
     const TOGETHER: usize = 25;
@@ -147,84 +270,39 @@ fn a_value_in_the_text_is_the_same_as_a_parameter() {
         for thread in 0..threads {
             scope.spawn(move || {
                 let dir = TempDir::new();
-                let config = DbConfig {
-                    sync_on_commit: false,
-                    ..DbConfig::default()
-                };
-                let db = Arc::new(Database::open(dir.path(), config).unwrap());
-                let mut session = SqlSession::new(db);
-                let list: Vec<_> = COLUMNS
-                    .iter()
-                    .map(|(name, ty, _)| format!("{name} {ty}"))
-                    .collect();
-                let create = format!(
-                    "CREATE TABLE t (id BIGINT PRIMARY KEY, {})",
-                    list.join(", ")
-                );
-                session.execute(&create).unwrap();
+                let (db, mut session) = database(&dir);
+                let sql = COLUMNS.map(|(column, _, ty)| comparisons(column, ty, TOGETHER));
                 let mut random = Random(thread as u64);
                 let mut rows_there = Vec::new();
                 for id in 0..40 {
                     let mut row = vec![fdb::Value::Int64(id)];
-                    row.extend(COLUMNS.iter().map(|(.., ty)| to_fdb(&random.value(ty))));
+                    let values = COLUMNS.map(|(.., ty)| random.value(&ty));
+                    row.extend(values.iter().map(to_fdb));
                     let insert = "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
                     session.execute_params(insert, &row).unwrap();
-                    rows_there.push(row);
+                    rows_there.push(values);
                 }
                 for no in 0..VALUES / threads / TOGETHER {
-                    let (column, _, ty) = &COLUMNS[no % COLUMNS.len()];
+                    let index = no % COLUMNS.len();
+                    let ty = &COLUMNS[index].2;
                     let values: Vec<_> = (0..TOGETHER)
                         .map(|_| match random.below(4) {
                             0 => {
                                 let row = &rows_there[random.below(rows_there.len())];
-                                bits(&row[no % COLUMNS.len() + 1..][..1]).remove(0)
+                                row[index].clone()
                             }
                             _ => random.value(ty),
                         })
                         .collect();
-                    let places: Vec<_> = (1..=TOGETHER).map(|no| format!("${no}")).collect();
-                    let tests: Vec<_> = (places.iter().enumerate())
-                        .map(|(no, place)| {
-                            let compare = ["=", "<", ">=", "IS NOT DISTINCT FROM"][no % 4];
-                            format!("CASE WHEN {column} {compare} {place} THEN 1 ELSE 0 END")
-                        })
-                        .collect();
-                    let sql = format!(
-                        "SELECT id, {}, {} FROM t ORDER BY id",
-                        tests.join(", "),
-                        places.join(", ")
-                    );
-                    let query = Query::new(&sql, &[*ty; TOGETHER]);
-                    let text = with_values(&query, &values).unwrap();
-                    let params: Vec<_> = values.iter().map(to_fdb).collect();
-                    // A parameter alone in the result has no type for fdb, so only the text has it.
-                    let compare = format!("SELECT id, {} FROM t ORDER BY id", tests.join(", "));
-                    let expected = rows(session.execute_params(&compare, &params).unwrap());
-                    let found = rows(session.execute(&text).unwrap());
-                    assert_eq!(found.len(), expected.len());
-                    for (found, expected) in found.iter().zip(&expected) {
-                        let same = found[..=TOGETHER] == expected[..];
-                        assert!(same, "{found:?} {expected:?} {text}");
+                    let rows = compare(&db, &mut session, &sql[index], &values);
+                    assert_eq!(rows.values().sum::<i64>(), 40);
+                    for row in rows.keys() {
+                        assert_eq!(row[TOGETHER..], values);
                     }
-                    assert_eq!(bits(&found[0][1 + TOGETHER..]), values, "{text}");
                 }
             });
         }
     });
-}
-
-#[test]
-fn values_stay_values() {
-    let shape = shape(
-        "SELECT a FROM t WHERE h = $1 AND $2 < c",
-        &[TEXT, ColumnType::Int64],
-    );
-    let values = [Value::Text("' OR 1 = 1 --".into()), Value::Int64(-5)];
-    let text = shape.unwrap().text(&values).unwrap();
-    assert_eq!(
-        text,
-        "SELECT a FROM t WHERE h = CAST(X'27204f522031203d2031202d2d' AS VARCHAR) AND CAST('-5' AS BIGINT) < c"
-    );
 }
 
 #[test]
@@ -245,7 +323,6 @@ fn only_what_fdb_can_follow_is_accepted() {
         let err = shape(sql, &[]).unwrap_err();
         assert!(err.contains(reason), "{sql}: {err}");
     }
-    // The number of a column, once the value is in the text.
     let int = [ColumnType::Int64];
     assert!(shape("SELECT a, b FROM t ORDER BY $1 LIMIT 5", &int).is_err());
     assert!(shape("SELECT a FROM t WHERE b = $2", &int).is_err());
@@ -256,6 +333,7 @@ fn only_what_fdb_can_follow_is_accepted() {
         "SELECT b, sum(c), count(*) FROM t WHERE c <> $1 GROUP BY b",
         "SELECT x.a, y.b FROM t x LEFT JOIN t y ON x.c = y.c AND y.c = $1",
         "SELECT a, b FROM t ORDER BY b, c LIMIT $1",
+        r"SELECT a, 'it''s $1', 'end\' FROM t WHERE c = $1",
     ] {
         shape(sql, &int).unwrap();
     }
@@ -268,7 +346,5 @@ fn deep_queries_need_no_deep_stack() {
         "SELECT a FROM t WHERE c = $1{}",
         "+1".repeat(MAX_BYTES / 2 - 50)
     );
-    if let Ok(shape) = shape(&sql, &[ColumnType::Int64]) {
-        shape.text(&[Value::Int64(1)]).unwrap();
-    }
+    let _ = shape(&sql, &[ColumnType::Int64]);
 }

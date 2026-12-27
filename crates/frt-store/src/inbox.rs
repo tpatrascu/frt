@@ -10,6 +10,7 @@ use std::thread::Thread;
 
 use crate::answer::Answer;
 use crate::bundle::{Bundle, LiveId};
+use crate::live::LiveKey;
 use crate::source::Done;
 
 /// The live queries that an app can have.
@@ -81,8 +82,8 @@ struct State {
     /// The numbers of the queries. Contains also those that are over, until the app knows that.
     lives: BTreeMap<LiveId, usize>,
     last: u32,
-    /// The texts that queries should have now, or `None` if they should go. Only what has changed.
-    wishes: BTreeMap<LiveId, Option<Arc<str>>>,
+    /// The keys that queries should have now, or `None` if they should go. Only what has changed.
+    wishes: BTreeMap<LiveId, Option<Arc<LiveKey>>>,
     ended: Vec<Ended>,
     take: Option<Taker>,
     /// From the call until its answer.
@@ -108,7 +109,7 @@ impl State {
 
 #[derive(Default)]
 pub(crate) struct News {
-    pub(crate) wishes: BTreeMap<LiveId, Option<Arc<str>>>,
+    pub(crate) wishes: BTreeMap<LiveId, Option<Arc<LiveKey>>>,
     pub(crate) ended: Vec<Ended>,
     pub(crate) take: Option<Taker>,
     pub(crate) closed: bool,
@@ -137,7 +138,7 @@ impl Inbox {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    pub(crate) fn add(&self, number: usize, text: Arc<str>) -> Result<LiveId, Answer> {
+    pub(crate) fn add(&self, key: Arc<LiveKey>) -> Result<LiveId, Answer> {
         let mut state = self.state();
         if let Some(answer) = state.refusal() {
             return Err(answer);
@@ -147,8 +148,8 @@ impl Inbox {
         }
         state.last = state.last.checked_add(1).ok_or(Answer::Closed)?;
         let live = LiveId(state.last);
-        state.lives.insert(live, number);
-        state.wishes.insert(live, Some(text));
+        state.lives.insert(live, key.number);
+        state.wishes.insert(live, Some(key));
         drop(state);
         self.wake.wake();
         Ok(live)
@@ -162,7 +163,7 @@ impl Inbox {
         state.lives.get(&live).copied().ok_or(Answer::NotFound)
     }
 
-    pub(crate) fn change(&self, live: LiveId, text: Arc<str>) -> Result<(), Answer> {
+    pub(crate) fn change(&self, live: LiveId, key: Arc<LiveKey>) -> Result<(), Answer> {
         let mut state = self.state();
         if let Some(answer) = state.refusal() {
             return Err(answer);
@@ -171,7 +172,7 @@ impl Inbox {
         if !state.lives.contains_key(&live) {
             return Err(Answer::NotFound);
         }
-        state.wishes.insert(live, Some(text));
+        state.wishes.insert(live, Some(key));
         drop(state);
         self.wake.wake();
         Ok(())

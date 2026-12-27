@@ -551,6 +551,44 @@ mod live {
     }
 
     #[test]
+    fn a_user_view_binds_the_same_values_as_a_query() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        db.change_rights(&[
+            "CREATE USER app",
+            "GRANT SELECT ON tasks TO app WHERE id < 3",
+            "GRANT CREATE VIEW ON DATABASE TO app",
+        ])
+        .unwrap();
+        let mut app = SqlSession::new(Arc::clone(&db));
+        app.set_user(Some("app")).unwrap();
+        insert(&db, 1, 0);
+        insert(&db, 2, 1);
+        insert(&db, 3, 1);
+        let sql = "SELECT title, $2 AS label FROM tasks WHERE votes = $1";
+        let params = [Value::Int64(1), Value::VarChar("'; -- $1".into())];
+        let SqlResult::Query { rows, .. } = app.execute_params(sql, &params).unwrap() else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows, [vec![Value::VarChar("t2".into()), params[1].clone()]]);
+        app.create_in_memory_view_params("live", sql, &params, Default::default())
+            .unwrap();
+        let (reader, mut snapshot) = app.open_view_cdc_reader_with_snapshot("live").unwrap();
+        let mut found = Vec::new();
+        while let Some(batch) = snapshot.next_batch().unwrap() {
+            batch.append_rows(&mut found).unwrap();
+            assert!(
+                batch
+                    .weights_slice()
+                    .is_none_or(|weights| weights.iter().all(|w| *w == 1))
+            );
+        }
+        assert_eq!(found, rows);
+        drop((reader, snapshot));
+        db.drop_view("live").unwrap();
+    }
+
+    #[test]
     fn a_view_has_no_parameters() {
         let dir = TempDir::new();
         let db = open_live(&dir.0);

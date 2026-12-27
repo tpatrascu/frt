@@ -1,6 +1,6 @@
 //! What the rows of live queries come from, and the work of the threads for queries with it.
 //!
-//! A source is a view of fdb in the memory of the app. Live queries with the same text share one.
+//! A source is a view of fdb in the memory of the app. Live queries with the same key share one.
 
 use std::sync::Arc;
 
@@ -10,6 +10,7 @@ use fdb::{CancelToken, ExecBatch, ViewReader, ViewRows};
 use crate::answer::{Answer, answer, is_outdated};
 use crate::app::{Inner, REPEATS, UserSession};
 use crate::inbox::Reply;
+use crate::live::LiveKey;
 use crate::reader::{Job, Pause};
 use crate::waiting::{Weighted, rows_of};
 
@@ -90,24 +91,26 @@ fn remove(app: &Inner, name: &str) {
     }
 }
 
-/// Create a view for a text from [`Shape::text`](crate::shape::Shape::text), and read its rows.
-pub(crate) fn open_view(app: Arc<Inner>, text: Arc<str>, reply: Reply) -> Job {
+/// Create a view for a registered query, and read its rows.
+pub(crate) fn open_view(app: Arc<Inner>, key: Arc<LiveKey>, reply: Reply) -> Job {
     Box::new(move |token| {
         Box::pin(async move {
-            let result = open(&app, &text, &token).await;
+            let result = open(&app, &key, &token).await;
             reply.send(result)
         })
     })
 }
 
-async fn open(app: &Inner, text: &str, token: &CancelToken) -> Result<Done, Answer> {
+async fn open(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Done, Answer> {
     let mut created = Created { app, name: None };
     let (reader, rows) = in_session(app, token, |session| {
         // From an earlier attempt.
         if let Some(name) = created.name.take() {
             remove(app, &name);
         }
-        let name = app.own.create_view(&mut session.fdb, text)?;
+        let name = app
+            .own
+            .create_view(&mut session.fdb, app.live_sql(key), &key.params)?;
         let name = created.name.insert(name);
         app.own.follow_view(&session.fdb, name)
     })?;

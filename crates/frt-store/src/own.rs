@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, Weak};
 
 use fdb::{
-    CancelToken, DataType, Database, DbConfig, SqlResult, SqlSession, StatementKind, VacuumStep,
-    ViewReader, ViewRows,
+    CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, SqlResult, SqlSession,
+    StatementKind, VacuumStep, ViewReader, ViewRows,
 };
 use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
@@ -18,7 +18,8 @@ use frt_sync::governance::Role as SyncRole;
 use frt_sync::ordered::{Computed, Member};
 use frt_sync::schema::TableNo;
 use frt_sync::tx::{RowChange, Tx};
-use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local};
+use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local, to_fdb};
+use frt_sync::value::Value;
 
 use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
@@ -419,17 +420,20 @@ impl Own {
 
     /// Create a view in the session of an app, with its rights. Returns the name, which nobody has
     /// had before.
-    ///
-    /// The text must come from [`Shape`](crate::shape::Shape), which has made sure that it is one
-    /// query.
-    pub(crate) fn create_view(&self, session: &mut SqlSession, query: &str) -> fdb::Result<String> {
+    pub(crate) fn create_view(
+        &self,
+        session: &mut SqlSession,
+        sql: &str,
+        params: &[Value],
+    ) -> fdb::Result<String> {
         let name = format!(
             "frt_live_{}",
             self.views.fetch_add(1, Ordering::Relaxed) + 1
         );
-        let sql = format!("CREATE MATERIALIZED VIEW {name} IN MEMORY AS {query}");
+        let values: Vec<_> = params.iter().map(to_fdb).collect();
+        let options = InMemoryViewOptions::default();
         session.set_allowed(&[StatementKind::Schema]);
-        let result = session.execute(&sql);
+        let result = session.create_in_memory_view_params(&name, sql, &values, options);
         session.set_allowed(&[StatementKind::Query]);
         result.map(|_| name)
     }

@@ -117,12 +117,15 @@ fn live() -> Vec<Query> {
 }
 
 fn begin(grant: &Grant) -> Test {
+    begin_with(grant, &live())
+}
+
+fn begin_with(grant: &Grant, live: &[Query]) -> Test {
     let dir = TempDir::new();
     let store = open(dir.path());
     fill(&store);
-    let live = live();
     let package = Package {
-        live: &live,
+        live,
         ..Package::default()
     };
     let app = store.install(APP, grant, package).unwrap();
@@ -185,6 +188,126 @@ impl Test {
 
 fn text(text: &str) -> Value {
     Value::Text(text.into())
+}
+
+#[test]
+fn quoted_sql_survives_snapshots_and_changes() {
+    let sql = r"SELECT title, 'it''s $1' AS quoted, 'end\' AS slash, /* ü $2 */ $1 AS label, $2 AS ts
+               FROM tasks -- $3";
+    let query = Query::new(
+        sql,
+        &[ColumnType::Text { max_bytes: 100 }, ColumnType::Timestamp],
+    );
+    let mut test = begin_with(&reports(), &[query]);
+    let first = text("'; DROP TABLE tasks; --\0");
+    let ts = Value::Timestamp(1_700_000_000_000_000);
+    let live = test.group.add(0, &[first.clone(), ts.clone()]).unwrap();
+    test.seen.load(&test.group, live);
+    let row =
+        |title: &str, value, stamp| vec![text(title), text("it's $1"), text("end\\"), value, stamp];
+    assert_eq!(
+        test.seen.rows[&live],
+        BTreeMap::from([(row("Paint", first, ts), 1)])
+    );
+
+    test.group
+        .change(live, &[Value::Null, Value::Null])
+        .unwrap();
+    let paint = row("Paint", Value::Null, Value::Null);
+    let begin = Instant::now();
+    let snapshot = loop {
+        assert!(
+            begin.elapsed() < Duration::from_secs(20),
+            "it does not come"
+        );
+        let bundle = test.group.take().unwrap();
+        let found = bundle.parts.iter().find_map(|part| match &part.change {
+            Change::Snapshot(batches) if part.live == live => Some(batches.clone()),
+            _ => None,
+        });
+        test.seen.apply(bundle);
+        if let Some(batches) = found {
+            break batches;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let schema = snapshot[0].schema();
+    assert_eq!(
+        schema.field(3).data_type(),
+        &fdb::DataType::VarChar.to_arrow_type()
+    );
+    assert_eq!(
+        schema.field(4).data_type(),
+        &fdb::DataType::Timestamp.to_arrow_type()
+    );
+    assert_eq!(test.seen.rows[&live], BTreeMap::from([(paint.clone(), 1)]));
+
+    test.insert(3, "Clean");
+    let delta = test.group.take().unwrap();
+    assert!(matches!(delta.parts[0].change, Change::Delta(_)));
+    test.seen.apply(delta);
+    assert_eq!(
+        test.seen.rows[&live],
+        BTreeMap::from([(paint, 1), (row("Clean", Value::Null, Value::Null), 1)])
+    );
+}
+
+#[test]
+fn sources_share_only_the_same_registration_and_bits() {
+    let query = Query::new("SELECT $1 AS x FROM tasks", &[ColumnType::Float64]);
+    let mut test = begin_with(&reports(), &[query.clone(), query]);
+    let values = [
+        0.0,
+        -0.0,
+        f64::NAN,
+        -f64::NAN,
+        f64::from_bits(0x7ff8_0000_0000_0001),
+    ];
+    for value in values {
+        let params = [Value::Float64(value)];
+        let one = test.group.add(0, &params).unwrap();
+        let same = test.group.add(0, &params).unwrap();
+        let other = test.group.add(1, &params).unwrap();
+        for live in [one, same, other] {
+            test.seen.load(&test.group, live);
+            assert_eq!(
+                test.seen.rows[&live],
+                BTreeMap::from([(params.to_vec(), 1)])
+            );
+        }
+    }
+    test.wait_views(values.len() * 2);
+}
+
+#[test]
+fn superseded_opens_leave_nothing_after_removal_or_close() {
+    let mut test = begin(&reports());
+    let live = test.group.add(BY_TITLE, &[text("Paint")]).unwrap();
+    test.seen.load(&test.group, live);
+    for no in 0..50 {
+        test.group.change(live, &[text(&no.to_string())]).unwrap();
+    }
+    test.group.remove(live);
+    test.insert(3, "Paint");
+    assert_eq!(test.take(), 0);
+    test.wait_views(0);
+    assert_eq!(test.take(), 0);
+
+    for no in 0..50 {
+        test.group.add(BY_TITLE, &[text(&no.to_string())]).unwrap();
+    }
+    test.group = {
+        drop(test.group);
+        test.app.open_group(|| ()).unwrap()
+    };
+    let next = test.group.add(TITLES, &[]).unwrap();
+    test.seen = Seen::default();
+    test.seen.load(&test.group, next);
+    assert_eq!(test.seen.titles(next), ["Paint", "Paint"]);
+    test.wait_views(1);
+    test.group.remove(next);
+    test.wait_views(0);
+    assert_eq!(test.take(), 0);
 }
 
 #[test]
@@ -291,6 +414,32 @@ fn other_values_replace_the_rows() {
     test.group.change(live, &[text("Paint")]).unwrap();
     test.seen
         .until(&test.group, |seen| seen.titles(live) == ["Paint"]);
+    test.wait_views(1);
+
+    // While a replacement open is in flight, the old source keeps delivering deltas.
+    let (stops, stopped) = channel();
+    let (go, goes) = channel();
+    let goes = Mutex::new(goes);
+    *test.store.reader().hook.lock().unwrap() = Some(Box::new(move |_, _| {
+        if stops.send(()).is_ok() {
+            let _ = goes.lock().unwrap().recv();
+        }
+    }));
+    test.group.change(live, &[text("Clean")]).unwrap();
+    stopped.recv_timeout(Duration::from_secs(20)).unwrap();
+    test.insert(4, "Paint");
+    let bundle = test.group.take().unwrap();
+    assert!(matches!(
+        &bundle.parts[..],
+        [part] if part.live == live && matches!(part.change, Change::Delta(_))
+    ));
+    test.seen.apply(bundle);
+    assert_eq!(test.seen.titles(live), ["Paint", "Paint"]);
+    go.send(()).unwrap();
+    drop((stopped, go));
+    *test.store.reader().hook.lock().unwrap() = None;
+    test.seen
+        .until(&test.group, |seen| seen.titles(live) == ["Clean"]);
     test.wait_views(1);
 }
 
@@ -482,6 +631,29 @@ fn thirty_two_users_share_one_view_budget() {
         );
         seen.apply(bundle);
         assert_eq!(seen.titles(id), ["Clean", "Paint"]);
+    }
+}
+
+#[test]
+fn opening_a_view_restores_query_only_access_even_on_error() {
+    let test = begin(&reports());
+    let own = test.store.own();
+    let mut session = own.session(APP, &[fdb::StatementKind::Query]).unwrap();
+    let sql = "SELECT title FROM tasks WHERE title = $1";
+    for params in [vec![text("Paint")], vec![]] {
+        let created = own.create_view(&mut session, sql, &params);
+        if params.is_empty() {
+            assert!(created.is_err());
+        } else {
+            own.drop_view(&created.unwrap()).unwrap();
+        }
+        session.execute("SELECT title FROM tasks").unwrap();
+        assert!(
+            session
+                .execute("CREATE MATERIALIZED VIEW mine IN MEMORY AS SELECT title FROM tasks")
+                .is_err()
+        );
+        assert!(own.views().is_empty());
     }
 }
 

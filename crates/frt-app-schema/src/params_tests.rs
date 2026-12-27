@@ -150,3 +150,15 @@ fn positions_are_those_of_the_developer() {
     assert!(err.text.starts_with("Expected"), "{err}");
     assert_eq!(err.at, Some((2, place)), "{err}");
 }
+
+#[test]
+fn types_preserve_the_original_positions_and_sql_spelling() {
+    let sql = "SELECT 'é $1', $2, /* $3 */ $1,\r\n$2 -- $4";
+    let typed = super::typed_sql(sql, &[DataType::Int32, DataType::VarChar]).unwrap();
+    assert_eq!(
+        typed,
+        "SELECT 'é $1', CAST($2 AS VARCHAR), /* $3 */ CAST($1 AS INT32),\r\nCAST($2 AS VARCHAR) -- $4"
+    );
+    assert!(super::typed_sql("SELECT $0", &[DataType::Int32]).is_err());
+    assert!(super::typed_sql("SELECT $2", &[DataType::Int32]).is_err());
+}
