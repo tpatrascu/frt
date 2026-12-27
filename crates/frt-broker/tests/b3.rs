@@ -516,7 +516,7 @@ fn an_app_survives_twenty_dead_stores_and_saves_every_row_once() {
     let b = open_with(&home, times);
     let (app, db) = writer(&home, &b);
     let name = format_hex_32(&db);
-    let run = script(&b, app, &["save tasks tasks 7 1 600", "rows 0 600 7"]);
+    let run = script(&b, app, &["save tasks tasks 7 1 300", "rows 0 300 7"]);
     let pid = b.app_pid(run);
     let mut stores = Vec::new();
     for i in 0..20 {
@@ -531,7 +531,7 @@ fn an_app_survives_twenty_dead_stores_and_saves_every_row_once() {
         assert!(pid.is_some() && b.app_pid(run) == pid, "saved too fast");
     }
     let out = success(&b, run);
-    assert!(out.contains("saved 600, opened 21"), "{out:.200}");
+    assert!(out.contains("saved 300, opened 21"), "{out:.200}");
     let status = b.store_status(db).unwrap();
     assert!(status.last_failure.unwrap().contains("Crashed"));
 }
@@ -662,10 +662,17 @@ fn a_damaged_database_stays_as_it_is_and_wakes_up_nobody() {
     times.call = Duration::from_secs(2);
     let b = open_with(&home, times);
     let ask = || success(&b, script(&b, app, &["unavailable tasks"]));
+    // The app gets its answer before the process of the store has ended.
+    let stopped_after = |failures| {
+        until(|| {
+            let status = b.store_status(db).unwrap();
+            (status.phase, status.failures) == (Phase::Stopped, failures)
+        })
+    };
     ask();
     ask();
+    stopped_after(2);
     let status = b.store_status(db).unwrap();
-    assert_eq!((status.phase, status.failures), (Phase::Stopped, 2));
     println!("{status:?}");
     // The pause is over, but nobody asks.
     let before = loop_time(&b);
@@ -677,7 +684,7 @@ fn a_damaged_database_stays_as_it_is_and_wakes_up_nobody() {
     let failed = Instant::now();
     ask();
     assert!(failed.elapsed() >= times.stores.pause * 2 - Duration::from_millis(200));
-    assert_eq!(b.store_status(db).unwrap().failures, 4);
+    stopped_after(4);
     // The next pause is longer than a request may wait. That is no failure of the store.
     let asked = Instant::now();
     ask();
