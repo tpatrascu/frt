@@ -8,11 +8,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use fdb::exec::batch::rows_to_record_batch;
 use fdb::index::key::encode_scan_bounds;
 use fdb::{
-    CancelToken, ColumnDef, DataType, Database, ExecBatch, IndexId, IngestDelta, OrdValue,
-    OwnedTransaction, RowId, TableId,
+    CancelToken, ColumnDef, DataType, Database, ExecBatch, IndexId, IngestRowsDelta, IngestTarget,
+    OrdValue, OwnedTransaction, RowId, TableId,
 };
 
 use crate::change::{decode_effect, encode_effect};
@@ -286,7 +285,7 @@ impl FdbStore {
         }
     }
 
-    /// Insert a portion of rows into a shared table in a single transaction via `apply_zset`.
+    /// Insert a portion of rows into a shared table in a single transaction.
     pub(crate) fn insert_shared_portion(&self, no: TableNo, rows: &[Row]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -295,19 +294,16 @@ impl FdbStore {
             .schema
             .table(no)
             .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
-        let fdb_rows: Vec<Vec<fdb::Value>> = rows
-            .iter()
-            .map(|row| row.iter().map(to_fdb).collect())
+        let inserted: Vec<_> = (rows.iter())
+            .map(|row| (row.iter().map(to_fdb).collect(), 1))
             .collect();
-        let weights = vec![1i64; fdb_rows.len()];
         let mut attempt = 1;
         loop {
             let mut txn = self.db.begin_owned_txn();
             limit_views(&mut txn, Origin::Others, rows.len());
             let target = self.db.ingest_target(&table.name)?;
-            let batch = rows_to_record_batch(target.schema(), &fdb_rows)?;
-            let exec = ExecBatch::with_weights(batch, weights.clone().into())?;
-            match txn.apply_zset(&[IngestDelta { target, rows: exec }]) {
+            let (target, rows) = (&target, &inserted[..]);
+            match txn.apply_zset_rows(&[IngestRowsDelta { target, rows }]) {
                 Err(fdb::Error::IngestTargetInvalid(_)) if attempt < ATTEMPTS => {
                     attempt += 1;
                     continue;
@@ -344,27 +340,25 @@ impl FdbStore {
         let mut attempt = 1;
         loop {
             let mut txn = self.db.begin_owned_txn();
-            let mut fdb_rows = Vec::new();
+            let mut deleted = Vec::new();
             txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
                 if let Some(row) = txn.get(ids.table, id)? {
-                    fdb_rows.push(row.values);
-                    if fdb_rows.len() >= limit {
+                    deleted.push((row.values, -1));
+                    if deleted.len() >= limit {
                         return Ok(false);
                     }
                 }
                 Ok(true)
             })?;
-            if fdb_rows.is_empty() {
+            if deleted.is_empty() {
                 let _ = txn.finish_readonly();
                 return Ok(0);
             }
-            let count = fdb_rows.len();
+            let count = deleted.len();
             limit_views(&mut txn, Origin::Others, count);
-            let weights = vec![-1i64; count];
             let target = self.db.ingest_target(&table.name)?;
-            let batch = rows_to_record_batch(target.schema(), &fdb_rows)?;
-            let exec = ExecBatch::with_weights(batch, weights.into())?;
-            match txn.apply_zset(&[IngestDelta { target, rows: exec }]) {
+            let (target, rows) = (&target, &deleted[..]);
+            match txn.apply_zset_rows(&[IngestRowsDelta { target, rows }]) {
                 Err(fdb::Error::IngestTargetInvalid(_)) if attempt < ATTEMPTS => {
                     attempt += 1;
                     continue;
@@ -652,7 +646,7 @@ pub struct FdbTx<'a> {
 }
 
 /// Rows of each table, and whether each of them comes (1) or goes (-1).
-type Weighted = BTreeMap<TableNo, (Vec<Vec<fdb::Value>>, Vec<i64>)>;
+type Weighted = BTreeMap<TableNo, Vec<(Vec<fdb::Value>, i64)>>;
 
 /// What a transaction does next, or has just done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -936,22 +930,25 @@ impl<'a> FdbTx<'a> {
     fn write_portion(&mut self, portion: &[&RowChange]) -> Result<()> {
         let mut tables = Weighted::new();
         for change in portion {
-            let (rows, weights) = tables.entry(change.table).or_default();
+            let rows = tables.entry(change.table).or_default();
             for (row, weight) in [(&change.old, -1), (&change.new, 1)] {
                 if let Some(row) = row {
-                    rows.push(row.iter().map(to_fdb).collect());
-                    weights.push(weight);
+                    rows.push((row.iter().map(to_fdb).collect(), weight));
                 }
             }
         }
         let mut attempt = 1;
         loop {
-            let delta = self.delta(&tables)?;
-            if delta.is_empty() {
+            let targets = self.targets(&tables)?;
+            if targets.is_empty() {
                 return Ok(());
             }
+            let delta = targets.iter().zip(tables.values());
+            let delta: Vec<_> = delta
+                .map(|(target, rows)| IngestRowsDelta { target, rows })
+                .collect();
             self.at(Point::Write)?;
-            match self.txn_mut().apply_zset(&delta) {
+            match self.txn_mut().apply_zset_rows(&delta) {
                 // An index was finished or dropped just now. fdb notices that before it writes
                 // anything.
                 Err(fdb::Error::IngestTargetInvalid(_)) if attempt < ATTEMPTS => attempt += 1,
@@ -960,21 +957,19 @@ impl<'a> FdbTx<'a> {
         }
     }
 
-    /// Rows with their weights, in the form that fdb needs.
-    fn delta(&self, tables: &Weighted) -> Result<Vec<IngestDelta>> {
-        let mut delta = Vec::new();
-        for (&no, (rows, weights)) in tables {
+    /// The tables of some rows, in the same order.
+    fn targets(&self, tables: &Weighted) -> Result<Vec<IngestTarget>> {
+        let mut targets = Vec::new();
+        for &no in tables.keys() {
             let table = (self.store.schema.table(no))
                 .ok_or_else(|| Error::Bug(format!("unknown table {no:?}")))?;
-            // Another index makes a target invalid, so it is not kept.
+            // Another index makes a target invalid, so it is not kept. Resolving it again and
+            // looking at the indexes takes less than 2 µs.
             self.at(Point::Read)?;
-            let target = self.store.db.ingest_target(&table.name)?;
+            targets.push(self.store.db.ingest_target(&table.name)?);
             self.check_unique(no, table)?;
-            let batch = rows_to_record_batch(target.schema(), rows)?;
-            let rows = ExecBatch::with_weights(batch, weights.clone().into())?;
-            delta.push(IngestDelta { target, rows });
         }
-        Ok(delta)
+        Ok(targets)
     }
 
     /// Insert a row into an own table, or replace all of it (arbitrary key values).

@@ -176,7 +176,7 @@ on new log entries E, in one transaction:
     for the remaining own changes, oldest first:
         apply again, with `expect`
         if that fails: state = blocked. It stays in the outbox
-    write the difference between the rows before and after, with one apply_zset
+    write the difference between the rows before and after, with one apply_zset_rows
 ```
 
 **Tested with fdb.** 1,000 own changes to 1,000 rows were undone and repeated around one foreign change. The view reported **one** change with two rows, the old and new version of the foreign row. So nothing flickers.

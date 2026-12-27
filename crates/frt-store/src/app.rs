@@ -5,12 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
-    CancelToken, ExecBatch, IngestDelta, IngestTarget, PreparedStatement, SqlResult, SqlSession,
-    StatementKind,
+    CancelToken, IngestRowsDelta, IngestTarget, PreparedStatement, SqlSession, StatementKind,
 };
-use frt_sync::schema::{ColumnNo, ColumnType, TableNo};
+use frt_sync::schema::{ColumnType, Table, TableNo};
 use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
 use frt_sync::value::{Key, Row, Value, row_bytes};
@@ -18,12 +16,10 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::answer::{Answer, is_outdated};
-use crate::batch::{
-    BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep, column_name,
-};
+use crate::batch::{BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep};
 use crate::errors::{Error, Result};
 use crate::follow::Follower;
-use crate::grant::{AppId, Limits, Rights, quoted};
+use crate::grant::{AppId, Limits, Rights};
 use crate::index::Index;
 use crate::limits::{Allowance, Deadlines, Rate};
 use crate::live::{Group, LiveKey};
@@ -565,7 +561,7 @@ pub(crate) struct Checker {
     /// What [`Own::plans`] has returned then.
     plans: u64,
     /// The tables as the app sees them with these rights.
-    known: BTreeMap<TableNo, KnownTable>,
+    known: BTreeMap<TableNo, IngestTarget>,
     /// The same for the statements that were used.
     statements: BTreeMap<usize, (Statement, PreparedStatement)>,
 }
@@ -590,9 +586,19 @@ impl Failure {
     }
 }
 
-struct KnownTable {
-    target: IngestTarget,
-    by_key: PreparedStatement,
+/// The columns of each changed row that the app reads, and whether it comes (1) or goes (-1).
+type Visible = BTreeMap<TableNo, Vec<(Vec<fdb::Value>, i64)>>;
+
+/// The changes in the form that fdb needs. All of the tables must be known.
+fn delta<'a>(
+    known: &'a BTreeMap<TableNo, IngestTarget>,
+    changes: &'a Visible,
+) -> Vec<IngestRowsDelta<'a>> {
+    let delta = changes.iter().map(|(no, rows)| IngestRowsDelta {
+        target: &known[no],
+        rows,
+    });
+    delta.collect()
 }
 
 impl Checker {
@@ -636,56 +642,35 @@ impl Checker {
         if self.known.contains_key(&no) {
             return Ok(());
         }
-        let table = app.own.schema().tables().table(no);
-        let (Some(table), Some(allowed)) = (table, self.rights.table(no)) else {
-            return Err(fdb::Error::TableNotFound(String::new()));
-        };
-        let name = |no: &ColumnNo| quoted(column_name(table, *no));
-        let read: Vec<_> = allowed.read.iter().map(name).collect();
-        let key: Vec<_> = (table.key.iter().enumerate())
-            .map(|(position, no)| format!("{} = ${}", name(no), position + 1))
-            .collect();
-        let sql = format!(
-            "SELECT {} FROM {} WHERE {}",
-            read.join(", "),
-            quoted(&table.name),
-            key.join(" AND ")
-        );
-        let known = KnownTable {
-            target: self.session.fdb.ingest_target(&table.name)?,
-            by_key: self.session.fdb.prepare(&sql)?,
-        };
-        self.known.insert(no, known);
+        let target = self.session.fdb.ingest_target(&self.table(app, no)?.name)?;
+        self.known.insert(no, target);
         Ok(())
+    }
+
+    /// A table of which the app may read something.
+    fn table<'a>(&self, app: &'a Inner, no: TableNo) -> fdb::Result<&'a Table> {
+        let table = app.own.schema().tables().table(no);
+        table
+            .filter(|_| self.rights.table(no).is_some())
+            .ok_or_else(|| fdb::Error::TableNotFound(String::new()))
     }
 
     /// The columns of a row that the app may read, or `None` if there is no such row for it.
     pub(crate) fn read(&mut self, app: &Inner, no: TableNo, key: &Key) -> fdb::Result<Option<Row>> {
-        let params: Vec<_> = key.0.iter().map(to_fdb).collect();
-        let result = self.repeat(|checker| {
-            checker.know(app, no)?;
-            let by_key = &checker.known[&no].by_key;
-            checker.session.fdb.execute_prepared(by_key, &params)
-        })?;
-        let SqlResult::Query { rows, .. } = result else {
+        let values: Vec<_> = key.0.iter().map(to_fdb).collect();
+        let table = self.table(app, no)?;
+        let row = self.repeat(|checker| checker.session.fdb.get_by_key(&table.name, &values))?;
+        let (Some(row), Some(allowed)) = (row, self.rights.table(no)) else {
             return Ok(None);
         };
-        let table = app.own.schema().tables().table(no);
-        let (Some(table), Some(allowed)) = (table, self.rights.table(no)) else {
-            return Ok(None);
-        };
-        for row in rows {
-            let row = row_from_fdb(row).map_err(|err| fdb::Error::SqlExec(err.to_string()))?;
-            // For SQL, `-0.0` and `0.0` are the same key.
-            let same = (table.key.iter().zip(&key.0)).all(|(no, value)| {
-                let position = allowed.read.binary_search(no);
-                position.is_ok_and(|position| row[position] == *value)
-            });
-            if same {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
+        // These are the columns in `allowed.read`, in the order of the table.
+        let row = row_from_fdb(row).map_err(|err| fdb::Error::SqlExec(err.to_string()))?;
+        // For fdb, `-0.0` and `0.0` are the same key.
+        let same = (table.key.iter().zip(&key.0)).all(|(no, value)| {
+            let position = allowed.read.binary_search(no);
+            position.is_ok_and(|position| row[position] == *value)
+        });
+        Ok(same.then_some(row))
     }
 
     /// The steps by key that a statement stands for, if these changes were already made. They must
@@ -737,7 +722,9 @@ impl Checker {
             let prepared = prepared.map_err(Failure::Preparing)?;
             self.statements.insert(number, (statement, prepared));
         }
-        let delta = self.delta(app, before).map_err(Failure::Running)?;
+        let changes = self.visible(before);
+        self.know_all(app, &changes).map_err(Failure::Running)?;
+        let delta = delta(&self.known, &changes);
         let (statement, prepared) = &self.statements[&number];
         let session = &mut self.session.fdb;
         if delta.is_empty() {
@@ -764,38 +751,34 @@ impl Checker {
         result
     }
 
-    /// The changes in the form that fdb needs. The rows are complete, and fdb only gets the columns
-    /// that the app reads.
-    fn delta(&mut self, app: &Inner, changes: &[RowChange]) -> fdb::Result<Vec<IngestDelta>> {
-        let mut tables: BTreeMap<TableNo, (Vec<Vec<fdb::Value>>, Vec<i64>)> = BTreeMap::new();
+    /// The rows are complete, and fdb only gets the columns that the app reads.
+    fn visible(&self, changes: &[RowChange]) -> Visible {
+        let mut tables = Visible::new();
         for change in changes {
-            let (rows, weights) = tables.entry(change.table).or_default();
+            let rows = tables.entry(change.table).or_default();
             for (row, weight) in [(&change.old, -1), (&change.new, 1)] {
                 if let Some(row) = row {
                     let visible = self.rights.visible(change.table, row);
-                    rows.push(visible.iter().map(to_fdb).collect());
-                    weights.push(weight);
+                    rows.push((visible.iter().map(to_fdb).collect(), weight));
                 }
             }
         }
-        let mut delta = Vec::new();
-        for (no, (rows, weights)) in tables {
-            self.know(app, no)?;
-            let target = self.known[&no].target.clone();
-            let batch = rows_to_record_batch(target.schema(), &rows)?;
-            let rows = ExecBatch::with_weights(batch, weights.into())?;
-            delta.push(IngestDelta { target, rows });
-        }
-        Ok(delta)
+        tables
+    }
+
+    fn know_all(&mut self, app: &Inner, changes: &Visible) -> fdb::Result<()> {
+        (changes.keys()).try_for_each(|&no| self.know(app, no))
     }
 
     /// Ask fdb whether the app may make this change, and whether it fits to all rows, also to
     /// those that are hidden.
     pub(crate) fn check(&mut self, app: &Inner, changes: &[RowChange]) -> fdb::Result<()> {
+        let changes = self.visible(changes);
         self.repeat(|checker| {
-            let delta = checker.delta(app, changes)?;
+            checker.know_all(app, &changes)?;
+            let delta = delta(&checker.known, &changes);
             if !delta.is_empty() {
-                checker.session.fdb.check_zset(&delta)?;
+                checker.session.fdb.check_zset_rows(&delta)?;
             }
             Ok(())
         })
@@ -846,6 +829,13 @@ pub(crate) struct TestChecker {
 
 #[cfg(test)]
 impl TestChecker {
+    pub(crate) fn read(&mut self, table: TableNo, key: &Key) -> fdb::Result<Option<Row>> {
+        let all = self.app.own.keep_rights();
+        let rights = all.get(&self.app.id).expect("is installed");
+        self.checker.set_rights(&self.app.own, rights);
+        self.checker.read(&self.app, table, key)
+    }
+
     pub(crate) fn check(&mut self, changes: &[RowChange]) -> std::result::Result<(), Answer> {
         let all = self.app.own.keep_rights();
         let rights = all.get(&self.app.id).ok_or(Answer::Revoked)?;

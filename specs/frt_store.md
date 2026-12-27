@@ -203,7 +203,7 @@ A batch changes **one space**, because a change has its place in the log of one 
 3  SQL steps: compute the new rows with SELECT                    as the app
 4  role of the person in the space                                store
 5  apply the change to the rows in memory                         rules of the sync
-6  check_zset with the difference, in the columns the app reads   as the app
+6  check_zset_rows with the difference, in the columns the app reads   as the app
 7  write difference, outbox, answer and used bytes, commit        store, one disk sync
 ```
 

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
-    CdcSubscription, Database, DbConfig, ExecBatch, IngestDelta, OwnedTransaction, SqlSession,
-    Value,
+    CdcSubscription, Database, DbConfig, ExecBatch, IngestDelta, IngestRowsDelta, OwnedTransaction,
+    SqlSession, Value,
 };
 
 #[path = "../src/crash_copy.rs"]
@@ -111,6 +111,98 @@ fn a_transaction_goes_on_after_refused_rows() {
         rows(&db),
         [task(1, "a", 0), task(2, "b", 0), task(3, "c", 0)]
     );
+}
+
+/// The store writes rows without a batch in between. Each of the deltas in both forms, checked and
+/// written, as the host and as a user with a condition and a hidden column.
+#[test]
+fn rows_and_batches_have_the_same_effect() {
+    // The ID, the title, the votes and the weight.
+    type Changes = &'static [(i64, &'static str, i64, i64)];
+    const DELTAS: &[Changes] = &[
+        &[(4, "d", 1, 1)],
+        &[(1, "a", 1, -1), (1, "a", 5, 1)],
+        &[(1, "a", 1, -1)],
+        // Two rows swap a unique value.
+        &[
+            (1, "a", 1, -1),
+            (2, "b", 1, -1),
+            (1, "b", 1, 1),
+            (2, "a", 1, 1),
+        ],
+        &[(4, "d", 1, 1), (4, "d", 1, -1)],
+        &[(4, "d", 1, 1), (4, "d", 1, 1), (4, "d", 1, -1)],
+        &[(1, "a", 1, 1), (1, "a", 1, -1)],
+        &[(4, "d", 1, 0)],
+        &[],
+        // These three are only refused for the app, because of its condition.
+        &[(3, "h", 0, -1)],
+        &[(4, "d", 0, 1)],
+        &[(1, "a", 1, -1), (1, "a", 0, 1)],
+        // These are refused for both.
+        &[(1, "x", 1, -1)],
+        &[(9, "c", 1, -1)],
+        &[(1, "d", 1, 1)],
+        &[(4, "a", 1, 1)],
+        &[(4, "h", 1, 1)],
+        &[(3, "d", 1, 1)],
+        &[(4, "d", 1, 1), (5, "d", 1, 1)],
+        &[(4, "d", 1, 2)],
+        &[(1, "a", 1, -2)],
+        &[(4, "d", 1, 1), (9, "x", 1, -1)],
+    ];
+    for (user, expected) in [(None, 12), (Some("app"), 9)] {
+        for (at, changes) in DELTAS.iter().enumerate() {
+            let [batches, slices] = [false, true].map(|as_rows| {
+                let dir = TempDir::new();
+                let db = open(&dir.0);
+                sql(
+                    &db,
+                    "CREATE TABLE tasks (id BIGINT PRIMARY KEY, title TEXT UNIQUE,
+                                         votes BIGINT NOT NULL, note TEXT)",
+                );
+                // The app does not see the third one.
+                sql(
+                    &db,
+                    "INSERT INTO tasks VALUES (1, 'a', 1, 'n'), (2, 'b', 1, 'n'), (3, 'h', 0, 'n')",
+                );
+                sql(&db, "CREATE USER app");
+                sql(
+                    &db,
+                    "GRANT SELECT (id, title, votes), INSERT (id, title, votes),
+                           UPDATE (title, votes), DELETE ON tasks TO app WHERE votes > 0",
+                );
+                let mut session = SqlSession::new(Arc::clone(&db));
+                session.set_user(user).unwrap();
+                let target = session.ingest_target("tasks").unwrap();
+                let rows = changes.iter().map(|&(id, title, votes, weight)| {
+                    let mut row = task(id, title, votes);
+                    if user.is_none() {
+                        row.push(Value::VarChar("n".into()));
+                    }
+                    (row, weight)
+                });
+                let rows: Vec<_> = rows.collect();
+                let results = if as_rows {
+                    let (target, rows) = (&target, &rows[..]);
+                    let delta = [IngestRowsDelta { target, rows }];
+                    let checked = session.check_zset_rows(&delta);
+                    [checked, session.apply_zset_rows(&delta)]
+                } else {
+                    let (rows, weights): (Vec<_>, Vec<i64>) = rows.into_iter().unzip();
+                    let batch = rows_to_record_batch(target.schema(), &rows).unwrap();
+                    let rows = ExecBatch::with_weights(batch, weights.into()).unwrap();
+                    let delta = [IngestDelta { target, rows }];
+                    let checked = session.check_zset(&delta);
+                    [checked, session.apply_zset(&delta)]
+                };
+                let results = results.map(|result| result.map_err(|err| err.to_string()));
+                (results, self::rows(&db))
+            });
+            assert_eq!(batches, slices, "{user:?}, delta {at}");
+            assert_eq!(slices.0[1].is_ok(), at < expected, "{user:?}, delta {at}");
+        }
+    }
 }
 
 /// So the limit for a change has to be ours.

@@ -309,4 +309,67 @@ announces these too. Then the lookahead can go.
   more. It and the five decision tests passed with the lookahead.
 - Only tests and a comment changed.
 
-Phases I and J and their performance targets remain open.
+## I — The write path
+
+### Profile before the change
+
+`store_times rights 10000000`, without a disk sync. It now also shows the CPU
+time of all threads per call, and the parts of a change in fdb alone. Medians
+in µs, as an app with a condition and a hidden column:
+
+| Part | Before | With FI-38 |
+| --- | --- | --- |
+| Find the row: prepared query, `get_by_key` | 43 | 30 |
+| Convert to a batch and check it, check the rows | 60 | 53 |
+| Resolve the target of an app. Kept until rights or indexes change | 10 | Unchanged |
+| The same for the host, and list its indexes, for each write | 1.3 and 0.2 | 0.6 to see that a kept one is valid |
+
+### What changed
+
+- The store finds rows with `get_by_key`. The comparison of the exact key
+  stays, because `-0.0` and `0.0` are the same key for fdb.
+- Checking, trying a statement and writing pass rows with weights instead of
+  Arrow batches, also for the portions of a join. All rows that pass on a
+  unique value are still in one call.
+- **Not done: keeping targets in `frt-sync`,** and skipping `list_indexes`. It
+  would save about 1 µs of 270. `IngestTarget::is_valid` compares all index
+  IDs, so it would be safe.
+
+### Result
+
+Three runs each, alternating, 5,000 changes per line. Medians, and CPU per
+change:
+
+| One change | Before | After |
+| --- | --- | --- |
+| By key, app that sees everything | 636 to 668 µs, CPU 695 to 706 | 584 to 589 µs, CPU 625 to 638 |
+| By key, app with a condition | 669 to 689 µs, CPU 707 to 733 | 611 to 632 µs, CPU 644 to 679 |
+| By SQL, app with a condition | 731 to 749 µs, CPU 790 to 797 | 677 to 698 µs, CPU 739 to 755 |
+| `frt-sync` alone | 276 to 289 µs, CPU 303 to 320 | 254 to 262 µs, CPU 278 to 291 |
+
+So a change by key takes about 9 % less time and 7 to 11 % less CPU.
+
+**The target of 0.42 ms from S1 is not met, and these numbers cannot decide
+it.** `frt-sync` alone took 0.18 ms in S1 and 0.28 ms here before the change,
+so the computer or fdb is slower now. See J.
+
+One of the three runs after the change ended early, because a batch by SQL got
+`Timeout`. So the lines after it have two runs. Each run, before and
+after, has one pause of 250 to 350 ms during the changes by SQL, so it was
+probably that pause on a busy disk. J counts these.
+
+### Verification (I)
+
+- `rows_and_batches_have_the_same_effect` checks and writes 22 changes in both
+  forms, as the host and as an app with a condition and a hidden column.
+  Results, error texts and rows were equal. Among them are swapped unique
+  values, rows that cancel each other, and refused changes.
+- `a_row_is_looked_up_with_the_rights_of_the_app` compares lookups with SQL for
+  three grants, with a checker that was kept while the rights changed and with
+  a new one. Without rights to the table, it fails as before.
+- Library tests of sync (121) and store (181), `failed_sync` (4), `fdb_facts`
+  (14), `hostile` (5), `memory`, `same_as_store` (4) and both idle checks
+  passed. So did 200 runs of apps, 60 of statements, 150 of twins, 20 of
+  crashes and 600 of live queries, without a race. Clippy had no warnings.
+
+Phase J and its performance targets remain open.

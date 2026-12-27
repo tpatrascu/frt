@@ -2,9 +2,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
+use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx_fdb::Defaults;
-use frt_sync::value::{Row, Value};
+use frt_sync::value::{Key, Row, Value};
 
 use crate::answer::Answer;
 use crate::app::Query;
@@ -407,6 +407,59 @@ fn no_condition_opens_another_space() {
             assert!(store.own().run("SHOW USERS").is_empty(), "{condition}");
         }
     }
+}
+
+/// What the store looks up for a change by key is what the app gets for the same key with SQL, also
+/// after its rights have changed.
+#[test]
+fn a_row_is_looked_up_with_the_rights_of_the_app() {
+    let dir = TempDir::new();
+    let store = open(dir.path());
+    fill(&store);
+    let mut open_tasks = reports();
+    open_tasks.spaces = None;
+    open_tasks.tables[0].read = names(&["space", "id", "price"]);
+    open_tasks.tables[0].update = vec![];
+    open_tasks.tables[0].condition = Some("price > 55".into());
+    let mut no_tasks = reports();
+    no_tasks.tables.remove(0);
+    // Prepared once, and used with all of these rights.
+    let mut kept = None;
+    let mut seen = Vec::new();
+    for grant in [reports(), everything(), open_tasks, reports()] {
+        let columns = grant.tables[0].read.join(", ");
+        let sql = format!("SELECT {columns} FROM tasks WHERE space = $1 AND id = $2");
+        let query = [Query {
+            sql,
+            params: vec![ColumnType::UInt64; 2],
+        }];
+        // The same installation goes on with other rights.
+        if kept.is_none() {
+            store.install(REPORTS, &grant, &[]).unwrap();
+        }
+        store.change_grant(REPORTS, &grant).unwrap();
+        let app = store.open_app(REPORTS, &query).unwrap();
+        let kept = kept.get_or_insert_with(|| app.checker().unwrap());
+        let mut fresh = app.checker().unwrap();
+        let mut found = 0;
+        for (space, id) in [(7, 1), (7, 2), (7, 3), (8, 1), (8, 2), (0, 0)] {
+            let key = [Value::UInt64(space), Value::UInt64(id)];
+            let expected = ask(&app, 0, &key).unwrap().pop();
+            let key = Key(key.to_vec());
+            for checker in [&mut *kept, &mut fresh] {
+                let row = checker.read(TableNo(0), &key).unwrap();
+                assert_eq!(row, expected, "{key:?} with {grant:?}");
+            }
+            found += usize::from(expected.is_some());
+        }
+        seen.push(found);
+    }
+    assert_eq!(seen, [1, 3, 2, 1]);
+    // Without any right to the table, there is nothing to look up.
+    store.change_grant(REPORTS, &no_tasks).unwrap();
+    let key = Key(vec![Value::UInt64(7), Value::UInt64(1)]);
+    let row = kept.unwrap().read(TableNo(0), &key);
+    assert!(matches!(row, Err(fdb::Error::TableNotFound(_))), "{row:?}");
 }
 
 /// An app that gets the same rights again keeps what it has prepared.

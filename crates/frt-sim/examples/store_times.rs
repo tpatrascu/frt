@@ -32,7 +32,10 @@ use frt_sync::schema::{ColumnNo, ColumnType, Schema};
 use frt_sync::tx_fdb::{Defaults, FdbStore, Point};
 use frt_sync::value::{Key, Value};
 
-use fdb::{Database, SqlResult, SqlSession, StatementKind};
+use fdb::exec::batch::rows_to_record_batch;
+use fdb::{
+    Database, ExecBatch, IngestDelta, IngestRowsDelta, SqlResult, SqlSession, StatementKind,
+};
 
 #[path = "../src/crash_copy.rs"]
 mod crash_copy;
@@ -744,19 +747,37 @@ fn move_rows(setup: &Setup) -> Result<()> {
 }
 
 /// The same change on every way through the store, without waiting for the disk.
+/// The time that all threads of this process have worked.
+fn worked() -> Result<Duration> {
+    let mut nanos = 0;
+    for thread in std::fs::read_dir("/proc/self/task")? {
+        // A thread can end meanwhile.
+        if let Ok(text) = std::fs::read_to_string(thread?.path().join("schedstat")) {
+            nanos += text.split(' ').next().unwrap_or("0").parse::<u64>()?;
+        }
+    }
+    Ok(Duration::from_nanos(nanos))
+}
+
+/// What one change by key costs, with different rights, and what its parts cost in fdb alone.
 fn rights(setup: &Setup) -> Result<()> {
     const COUNT: u64 = 5_000;
     let measure = |name: &str, call: &mut dyn FnMut(u64) -> Result<()>| -> Result<()> {
         let mut times = Vec::new();
+        let mut before = Duration::ZERO;
         for n in 0..COUNT + 200 {
+            // The first ones prepare something.
+            if n == 200 {
+                before = worked()?;
+            }
             let begin = Instant::now();
             call(n)?;
-            // The first ones prepare something.
             if n >= 200 {
                 times.push(begin.elapsed());
             }
         }
-        println!("{name}: {}", show(times));
+        let cpu = (worked()? - before) / COUNT as u32;
+        println!("{name}: CPU {cpu:.1?}, time {}", show(times));
         Ok(())
     };
     let dir = setup.copy("rights")?;
@@ -811,7 +832,13 @@ fn rights(setup: &Setup) -> Result<()> {
                     Ok(())
                 })?;
             }
+            parts(setup, &mut session, user, &measure)?;
         }
+        let tasks = db.table_id("tasks")?;
+        measure("fdb alone, list the indexes", &mut |_| {
+            db.list_indexes(tasks)?;
+            Ok(())
+        })?;
     }
     let db = measure::open(&dir.0, 16, false)?;
     let schema = setup.schema.tables();
@@ -836,6 +863,66 @@ fn rights(setup: &Setup) -> Result<()> {
             Outcome::Applied(_) => Ok(()),
             Outcome::DoesNotApply(reason) => Err(format!("{reason:?}").into()),
         }
+    })
+}
+
+/// Measure a call with this name.
+type Measure<'a> = dyn Fn(&str, &mut dyn FnMut(u64) -> Result<()>) -> Result<()> + 'a;
+
+/// The parts of a change by key: finding the row, resolving the table, and checking the change in
+/// both forms.
+fn parts(
+    setup: &Setup,
+    session: &mut SqlSession,
+    user: Option<&str>,
+    measure: &Measure<'_>,
+) -> Result<()> {
+    let key = |n| [HOME, setup.any(HOME, n)].map(fdb::Value::UInt64);
+    let name = |what: &str| format!("fdb alone, {user:?}, {what}");
+    measure(&name("get_by_key"), &mut |n| {
+        let row = session.get_by_key("tasks", &key(n))?;
+        row.map(|_| ()).ok_or_else(|| "no row".into())
+    })?;
+    measure(&name("resolve the target"), &mut |_| {
+        session.ingest_target("tasks")?;
+        Ok(())
+    })?;
+    let target = session.ingest_target("tasks")?;
+    measure(
+        &name("is the target valid"),
+        &mut |_| match session.is_ingest_target_valid(&target) {
+            true => Ok(()),
+            false => Err("it is not".into()),
+        },
+    )?;
+    let mut changes = Vec::new();
+    for n in 0..1_000 {
+        let old = session.get_by_key("tasks", &key(n))?.ok_or("no row")?;
+        let mut new = old.clone();
+        let votes = new.iter_mut().find_map(|value| match value {
+            fdb::Value::Int64(votes) => Some(votes),
+            _ => None,
+        });
+        *votes.ok_or("no votes")? += 1;
+        changes.push((old, new));
+    }
+    let change = |n: u64| changes[(n % 1_000) as usize].clone();
+    let batch = |n| -> Result<ExecBatch> {
+        let (old, new) = change(n);
+        let batch = rows_to_record_batch(target.schema(), &[old, new])?;
+        Ok(ExecBatch::with_weights(batch, vec![-1, 1].into())?)
+    };
+    measure(&name("convert to a batch"), &mut |n| batch(n).map(|_| ()))?;
+    measure(&name("convert and check"), &mut |n| {
+        let (target, rows) = (target.clone(), batch(n)?);
+        session.check_zset(&[IngestDelta { target, rows }])?;
+        Ok(())
+    })?;
+    measure(&name("check rows"), &mut |n| {
+        let (old, new) = change(n);
+        let (target, rows) = (&target, &[(old, -1), (new, 1)][..]);
+        session.check_zset_rows(&[IngestRowsDelta { target, rows }])?;
+        Ok(())
     })
 }
 

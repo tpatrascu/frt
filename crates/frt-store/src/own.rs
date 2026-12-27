@@ -468,10 +468,10 @@ impl Own {
     pub(crate) fn apply(
         &self,
         session: &mut SqlSession,
-        delta: &[fdb::IngestDelta],
+        delta: &[fdb::IngestRowsDelta<'_>],
     ) -> fdb::Result<()> {
         self.trying(session, Mutation::Apply, |session| {
-            session.apply_zset(delta).map(|_| ())
+            session.apply_zset_rows(delta).map(|_| ())
         })
     }
 
