@@ -26,6 +26,7 @@ use crate::batch::{
     BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Pending,
     Previewed, Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
 };
+use crate::follow::Follower;
 use crate::grant::Rights;
 use crate::housekeeping::Housekeeping;
 use crate::limits::Rate;
@@ -37,6 +38,9 @@ use crate::turns::{Source, Turns};
 const MAX_WAITING: usize = 32;
 /// The size of the database is looked up again after at most so many written bytes.
 const MAX_UNMEASURED_BYTES: u64 = 16 << 20;
+
+/// How often a batch is saved again because somebody began to follow its table meanwhile.
+const MAX_RACES: usize = 3;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
@@ -86,6 +90,7 @@ pub(crate) struct Writer {
     queues: Mutex<Queues>,
     work: Condvar,
     room: Mutex<Room>,
+    follower: Arc<Follower>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -94,6 +99,7 @@ impl Writer {
         own: Arc<Own>,
         limits: WriteLimits,
         housekeeping: Arc<Housekeeping>,
+        follower: Arc<Follower>,
         on_reopen: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<Arc<Self>> {
         let writer = Arc::new(Self {
@@ -107,6 +113,7 @@ impl Writer {
             }),
             work: Condvar::new(),
             room: Mutex::default(),
+            follower,
             thread: Mutex::new(None),
         });
         writer.own.attach_writer(&writer);
@@ -144,6 +151,7 @@ impl Writer {
             let _ = catch_unwind(AssertUnwindSafe(job));
             let took = begin.elapsed();
             if writes {
+                self.follower.committed();
                 self.housekeeping.write_ended();
             }
             queues = lock(&self.queues);
@@ -396,16 +404,22 @@ impl Writer {
             Known::Forgotten => return Err(Reject::Forgotten.into()),
             Known::NotSaved => {}
         }
-        let version = match self.work_out(call, batch)? {
-            Some(ready) => {
-                let (computed, used) = (&ready.computed, ready.used_bytes);
-                // Long rows that are hidden from the app take their time only here.
-                (ready.tx).save(computed, app, (session, number), used, call.token)?
+        for left in (0..=MAX_RACES).rev() {
+            let Some(ready) = self.work_out(call, batch)? else {
+                break;
+            };
+            let (computed, used) = (&ready.computed, ready.used_bytes);
+            // Long rows that are hidden from the app take their time only here.
+            let saved = (ready.tx).save(computed, app, (session, number), used, call.token);
+            match saved {
+                // Should not happen, because the store follows every table from the beginning.
+                Err(Error::Raced) if left > 0 => {}
+                saved => return Ok(Submitted::Committed { version: saved? }),
             }
-            // The number is not remembered. If the batch comes again, it is as if it had arrived
-            // only then.
-            None => self.own.version(),
-        };
+        }
+        // The number is not remembered. If the batch comes again, it is as if it had arrived only
+        // then.
+        let version = self.own.version();
         Ok(Submitted::Committed { version })
     }
 

@@ -18,6 +18,9 @@ pub enum Error {
     Device(String),
     /// The caller has [stopped](crate::tx_fdb::FdbTx::set_stop) the transaction. Nothing was written.
     Stopped,
+    /// Somebody has begun to follow a table while the transaction was already writing to it. Nothing
+    /// was written, and the same can work at once.
+    Raced,
     /// The database has reached its limit. Nothing was written. Cleaning it may help.
     Full(String),
     /// The change failed. Reopen the database before attempting another write.
@@ -54,6 +57,7 @@ impl fmt::Display for Error {
         match self {
             Error::Device(text) => write!(f, "problem of this device: {text}"),
             Error::Stopped => write!(f, "stopped"),
+            Error::Raced => write!(f, "somebody began to follow the table meanwhile"),
             Error::Full(text) => write!(f, "no room on this device: {text}"),
             Error::RecoveryRequired(text) => write!(f, "reopen the database: {text}"),
             Error::Unknown(text) => write!(f, "unknown whether it was written: {text}"),
@@ -69,6 +73,7 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
     Device,
+    Raced,
     Full,
     RecoveryRequired,
     /// Evaluating the query of a view can report it, and that happens only while committing. Then
@@ -106,8 +111,8 @@ fn class(err: &Fdb) -> Class {
         Fdb::RecoveryRequired(_) => Class::RecoveryRequired,
 
         // Something else happened to the database at the same time.
+        Fdb::CdcConsumerRaced { .. } => Class::Raced,
         Fdb::WriteConflict { .. }
-        | Fdb::CdcConsumerRaced { .. }
         | Fdb::TransactionsActive(_)
         | Fdb::IndexBeingBuilt { .. }
         | Fdb::IngestTargetInvalid(_)
@@ -187,6 +192,7 @@ impl From<Fdb> for Error {
         let text = err.to_string();
         match class(&err) {
             Class::Device => Error::Device(text),
+            Class::Raced => Error::Raced,
             Class::Full => Error::Full(text),
             Class::RecoveryRequired => Error::RecoveryRequired(text),
             Class::Unknown => Error::Unknown(text),
@@ -210,6 +216,7 @@ pub(crate) fn committed(result: fdb::Result<u64>) -> Result<u64> {
     let text = err.to_string();
     match class(&err) {
         Class::Device | Class::View => Err(Error::Device(text)),
+        Class::Raced => Err(Error::Raced),
         Class::Full => Err(Error::Full(text)),
         Class::RecoveryRequired => Err(Error::RecoveryRequired(text)),
         Class::Unknown => Err(Error::Unknown(text)),
@@ -276,5 +283,12 @@ mod tests {
             abort_error: full(),
         };
         assert!(matches!(committed(Err(unknown)), Err(Error::Unknown(_))));
+    }
+
+    #[test]
+    fn a_race_can_be_repeated() {
+        let raced = || Fdb::CdcConsumerRaced { txn: TxnId(4) };
+        assert_eq!(Error::from(raced()), Error::Raced);
+        assert_eq!(committed(Err(raced())), Err(Error::Raced));
     }
 }

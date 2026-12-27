@@ -1,6 +1,6 @@
 //! What an app learns when a call fails.
 
-use fdb::Error as Fdb;
+use fdb::{Error as Fdb, EvictionReason};
 
 /// The fixed list of errors for apps. They contain no text, so they cannot name anything hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,14 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
 
         Fdb::IngestConflict { .. } | Fdb::UniqueViolation { .. } => Answer::Conflict,
 
+        // The original says why the view was given up.
+        Fdb::ViewEvicted { reason, .. } => match reason {
+            EvictionReason::OutOfMemory { .. } => Answer::TooLarge,
+            EvictionReason::TooSlow { .. } | EvictionReason::UserTooSlow { .. } => Answer::Timeout,
+            EvictionReason::Failed(_) => Answer::Invalid,
+            EvictionReason::Panicked(_) => Answer::Internal,
+        },
+
         Fdb::MemoryLimitExceeded { .. }
         | Fdb::SpillLimitExceeded { .. }
         | Fdb::RecursionLimitExceeded { .. }
@@ -103,11 +111,10 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
         | Fdb::CommitOutcomeUnknown { .. }
         | Fdb::CommittedWithDegradedCdc { .. }
         | Fdb::LateEvent { .. }
-        | Fdb::ViewEvicted { .. }
         | Fdb::ViewWithoutContents(_)
         | Fdb::ReplicatedTableReadOnly { .. } => Answer::Internal,
 
-        // Nothing here uses slots, streams or subscriptions.
+        // Only live queries use slots, and nothing uses streams or subscriptions.
         Fdb::CdcSlotExpired { .. }
         | Fdb::CdcSlotNotFound(_)
         | Fdb::CdcSlotAlreadyExists(_)

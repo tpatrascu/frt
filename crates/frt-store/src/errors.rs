@@ -19,6 +19,11 @@ pub enum Error {
         number: usize,
         reason: String,
     },
+    /// The same for a live query.
+    Live {
+        number: usize,
+        reason: String,
+    },
     /// The same for a statement.
     Statement {
         number: usize,
@@ -42,6 +47,7 @@ impl fmt::Display for Error {
             Error::Schema(text) => write!(f, "the tables cannot be used: {text}"),
             Error::Grant(text) => write!(f, "the grant cannot be used: {text}"),
             Error::Query { number, reason } => write!(f, "query {number}: {reason}"),
+            Error::Live { number, reason } => write!(f, "live query {number}: {reason}"),
             Error::Statement { number, reason } => write!(f, "statement {number}: {reason}"),
             Error::Index { number, reason } => write!(f, "index {number}: {reason}"),
             Error::Installed(app) => write!(f, "{app} is already installed"),

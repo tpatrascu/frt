@@ -127,7 +127,7 @@ impl StorePackage {
         Package {
             queries: &self.queries,
             statements: &self.statements,
-            indexes: &[],
+            ..Package::default()
         }
     }
 }

@@ -1,0 +1,495 @@
+//! Live queries: what an app gets, and when.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fdb::ExecBatch;
+use frt_sync::schema::ColumnType;
+use frt_sync::value::{Row, Value};
+
+use crate::answer::Answer;
+use crate::app::{App, Package, Query};
+use crate::bundle::{Bundle, Change, LiveId};
+use crate::errors::Error;
+use crate::grant::{AppId, Grant};
+use crate::live::{Group, MAX_LIVE};
+use crate::store::Store;
+use crate::test_store::{TempDir, fill, open, queries, reports, rows};
+use crate::waiting::rows_of;
+
+const APP: AppId = AppId(1);
+
+/// The rows of an app, kept up to date as the app would do it.
+#[derive(Default)]
+struct Seen {
+    rows: BTreeMap<LiveId, BTreeMap<Row, i64>>,
+    ended: BTreeMap<LiveId, Answer>,
+    version: u64,
+}
+
+fn add(rows: &mut BTreeMap<Row, i64>, batch: &ExecBatch) {
+    for (row, weight) in rows_of(batch).unwrap() {
+        assert_ne!(weight, 0);
+        let count = rows.entry(row.clone()).or_default();
+        *count += weight;
+        if *count == 0 {
+            rows.remove(&row);
+        }
+    }
+}
+
+impl Seen {
+    fn apply(&mut self, bundle: Bundle) {
+        assert!(bundle.version >= self.version);
+        self.version = bundle.version;
+        for part in bundle.parts {
+            match part.change {
+                Change::Snapshot(batches) => {
+                    let rows = self.rows.entry(part.live).or_default();
+                    rows.clear();
+                    batches.iter().for_each(|batch| add(rows, batch));
+                }
+                // Without a snapshot, there is nothing that could change.
+                Change::Delta(batch) => add(self.rows.get_mut(&part.live).unwrap(), &batch),
+                Change::Ended(answer) => {
+                    self.ended.insert(part.live, answer);
+                }
+            }
+            if let Some(rows) = self.rows.get(&part.live) {
+                assert!(rows.values().all(|count| *count > 0), "{rows:?}");
+            }
+        }
+    }
+
+    /// Take bundles until this is there.
+    fn until(&mut self, group: &Group, done: impl Fn(&Self) -> bool) {
+        let begin = Instant::now();
+        while !done(self) {
+            assert!(
+                begin.elapsed() < Duration::from_secs(20),
+                "it does not come"
+            );
+            self.apply(group.take().unwrap());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn load(&mut self, group: &Group, live: LiveId) {
+        self.until(group, |seen| seen.rows.contains_key(&live));
+    }
+
+    fn titles(&self, live: LiveId) -> Vec<String> {
+        let rows = self.rows[&live].iter();
+        let titles = rows.flat_map(|(row, count)| match &row[..] {
+            [Value::Text(title), ..] => vec![title.clone(); *count as usize],
+            _ => panic!("{row:?}"),
+        });
+        titles.collect()
+    }
+}
+
+struct Test {
+    store: Store,
+    app: App,
+    group: Group,
+    /// How often `on_changed` was called.
+    told: Arc<AtomicUsize>,
+    seen: Seen,
+    _dir: TempDir,
+}
+
+const TITLES: usize = 0;
+const BY_TITLE: usize = 1;
+const FAILS: usize = 2;
+
+fn live() -> Vec<Query> {
+    let mut live = queries(&["SELECT title FROM tasks"]);
+    let title = [ColumnType::Text { max_bytes: 100 }];
+    live.push(Query::new(
+        "SELECT title, done FROM tasks WHERE title = $1",
+        &title,
+    ));
+    live.push(Query::new("SELECT 1 / (id - 9) AS n FROM tasks", &[]));
+    live
+}
+
+fn begin(grant: &Grant) -> Test {
+    let dir = TempDir::new();
+    let store = open(dir.path());
+    fill(&store);
+    let live = live();
+    let package = Package {
+        live: &live,
+        ..Package::default()
+    };
+    let app = store.install(APP, grant, package).unwrap();
+    let told = Arc::new(AtomicUsize::new(0));
+    let telling = Arc::clone(&told);
+    let group = app.open_group(move || {
+        telling.fetch_add(1, Ordering::SeqCst);
+    });
+    Test {
+        group: group.unwrap(),
+        store,
+        app,
+        told,
+        seen: Seen::default(),
+        _dir: dir,
+    }
+}
+
+impl Test {
+    /// As the thread that writes would do it.
+    fn write(&self, sql: &str) {
+        self.store.own().run(sql);
+        self.store.follower().committed();
+    }
+
+    fn insert(&self, id: u64, title: &str) {
+        self.write(&format!(
+            "INSERT INTO tasks (space, id, title) VALUES (7, {id}, '{title}')"
+        ));
+    }
+
+    fn told(&self) -> usize {
+        self.told.load(Ordering::SeqCst)
+    }
+
+    fn wait_told(&self, count: usize) {
+        let begin = Instant::now();
+        while self.told() < count {
+            assert!(begin.elapsed() < Duration::from_secs(20), "not told");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn take(&mut self) -> usize {
+        let bundle = self.group.take().unwrap();
+        let count = bundle.parts.len();
+        self.seen.apply(bundle);
+        count
+    }
+
+    fn wait_views(&self, count: usize) {
+        let begin = Instant::now();
+        while self.store.own().live_views().len() != count {
+            let views = self.store.own().live_views();
+            assert!(begin.elapsed() < Duration::from_secs(20), "{views:?}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+fn text(text: &str) -> Value {
+    Value::Text(text.into())
+}
+
+#[test]
+fn a_query_gets_its_rows_and_then_only_changes() {
+    let mut test = begin(&reports());
+    let all = test.group.add(TITLES, &[]).unwrap();
+    let some = test.group.add(BY_TITLE, &[text("Paint")]).unwrap();
+    test.seen.load(&test.group, all);
+    test.seen.load(&test.group, some);
+    assert_eq!(test.seen.titles(all), ["Paint"]);
+
+    // The other query is not concerned, and neither is anybody by a row that is hidden.
+    test.insert(3, "Clean");
+    let bundle = test.group.take().unwrap();
+    assert_eq!(bundle.version, test.store.own().version());
+    assert!(matches!(&bundle.parts[..], [part] if part.live == all
+        && matches!(&part.change, Change::Delta(batch) if batch.num_rows() == 1)));
+    test.seen.apply(bundle);
+    test.write("INSERT INTO tasks (space, id, title) VALUES (8, 9, 'Hidden')");
+    assert_eq!(test.take(), 0);
+
+    // Equal rows count.
+    test.insert(4, "Clean");
+    test.write("DELETE FROM tasks WHERE id = 1 AND space = 7");
+    assert_eq!(test.take(), 2);
+    assert_eq!(test.seen.titles(all), ["Clean", "Clean"]);
+    assert!(test.seen.rows[&some].is_empty());
+}
+
+#[test]
+fn equal_queries_share_a_view_that_goes_with_the_last_one() {
+    let mut test = begin(&reports());
+    let one = test.group.add(TITLES, &[]).unwrap();
+    test.seen.load(&test.group, one);
+    let two = test.group.add(TITLES, &[]).unwrap();
+    test.insert(3, "Clean");
+    test.seen.load(&test.group, two);
+    assert_eq!(test.seen.titles(one), test.seen.titles(two));
+    let other = test.group.add(BY_TITLE, &[text("Clean")]).unwrap();
+    test.seen.load(&test.group, other);
+    test.wait_views(2);
+    test.group.remove(one);
+    test.insert(4, "More");
+    test.take();
+    assert_eq!(test.seen.titles(two), ["Clean", "More", "Paint"]);
+    assert_eq!(test.seen.titles(one), ["Clean", "Paint"]);
+    test.wait_views(2);
+    test.group.remove(two);
+    test.wait_views(1);
+    drop(test.group);
+    let begin = Instant::now();
+    while !test.store.own().live_views().is_empty() {
+        assert!(begin.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A second query joins a view while changes arrive. Those before its rows are read are part of
+/// them, and those after count once.
+#[test]
+fn changes_while_the_rows_are_read_count_once() {
+    let mut test = begin(&reports());
+    let one = test.group.add(TITLES, &[]).unwrap();
+    test.seen.load(&test.group, one);
+    // The thread stops before it reads the view, and again after that.
+    let (stops, stopped) = channel();
+    let (go, goes) = channel();
+    let goes = Mutex::new(goes);
+    *test.store.reader().hook.lock().unwrap() = Some(Box::new(move |_, _| {
+        if stops.send(()).is_ok() {
+            let _ = goes.lock().unwrap().recv();
+        }
+    }));
+    let two = test.group.add(TITLES, &[]).unwrap();
+    for (id, title) in [(3, "Before"), (4, "After")] {
+        stopped.recv_timeout(Duration::from_secs(20)).unwrap();
+        test.insert(id, title);
+        // Now the other query has it, and so the new one was offered it too.
+        assert_eq!(test.take(), 1);
+        go.send(()).unwrap();
+    }
+    drop((stopped, go));
+    test.seen.load(&test.group, two);
+    assert_eq!(test.seen.titles(one), ["After", "Before", "Paint"]);
+    assert_eq!(test.seen.titles(two), test.seen.titles(one));
+}
+
+#[test]
+fn other_values_replace_the_rows() {
+    let mut test = begin(&reports());
+    test.insert(3, "Clean");
+    let live = test.group.add(BY_TITLE, &[text("Paint")]).unwrap();
+    test.seen.load(&test.group, live);
+    test.group.change(live, &[text("Clean")]).unwrap();
+    test.seen
+        .until(&test.group, |seen| seen.titles(live) == ["Clean"]);
+    test.wait_views(1);
+    // The last one counts, however fast they come.
+    for no in 0..50 {
+        test.group
+            .change(live, &[text(&format!("None {no}"))])
+            .unwrap();
+    }
+    test.group.change(live, &[text("Paint")]).unwrap();
+    test.seen
+        .until(&test.group, |seen| seen.titles(live) == ["Paint"]);
+    test.wait_views(1);
+}
+
+#[test]
+fn an_app_is_told_once_and_only_if_there_is_something() {
+    let mut test = begin(&reports());
+    let live = test.group.add(TITLES, &[]).unwrap();
+    test.wait_told(1);
+    test.take();
+    assert_eq!(test.seen.titles(live), ["Paint"]);
+    // Nothing here concerns the app.
+    test.write("INSERT INTO tasks (space, id, title) VALUES (8, 9, 'Hidden')");
+    test.write("UPDATE tasks SET done = TRUE WHERE id = 1");
+    test.write("UPDATE lists SET name = 'x'");
+    assert_eq!(test.take(), 0);
+    assert_eq!(test.told(), 1);
+    for id in 10..20 {
+        test.insert(id, "x");
+    }
+    test.wait_told(2);
+    // Undone before anybody has taken it.
+    test.write("DELETE FROM tasks WHERE title = 'x'");
+    assert_eq!(test.take(), 0);
+    assert_eq!(test.told(), 2);
+    test.insert(20, "y");
+    test.wait_told(3);
+    assert_eq!(test.take(), 1);
+    assert_eq!(test.told(), 3);
+}
+
+#[test]
+fn a_query_that_fails_ends_alone() {
+    let mut test = begin(&reports());
+    let works = test.group.add(TITLES, &[]).unwrap();
+    let fails = test.group.add(FAILS, &[]).unwrap();
+    test.seen.load(&test.group, works);
+    test.seen.load(&test.group, fails);
+    test.insert(9, "Nine");
+    test.take();
+    assert_eq!(test.seen.ended, BTreeMap::from([(fails, Answer::Invalid)]));
+    assert_eq!(test.seen.titles(works), ["Nine", "Paint"]);
+    // It says so only once, and then it is as if there had never been one.
+    assert_eq!(test.take(), 0);
+    assert_eq!(test.group.change(fails, &[]), Err(Answer::NotFound));
+    let again = test.group.add(FAILS, &[]).unwrap();
+    test.seen
+        .until(&test.group, |seen| seen.ended.contains_key(&again));
+    assert_eq!(test.seen.ended[&again], Answer::Invalid);
+    test.wait_views(1);
+}
+
+#[test]
+fn wrong_calls_are_refused() {
+    let test = begin(&reports());
+    assert!(matches!(test.app.open_group(|| ()), Err(Answer::Busy)));
+    assert_eq!(test.group.add(99, &[]), Err(Answer::NotFound));
+    assert_eq!(test.group.add(BY_TITLE, &[]), Err(Answer::Invalid));
+    assert_eq!(
+        test.group.add(BY_TITLE, &[Value::Int64(1)]),
+        Err(Answer::Invalid)
+    );
+    let lives: Vec<_> = (0..MAX_LIVE)
+        .map(|_| test.group.add(TITLES, &[]).unwrap())
+        .collect();
+    assert_eq!(test.group.add(TITLES, &[]), Err(Answer::Busy));
+    test.group.remove(lives[0]);
+    assert_eq!(test.group.change(lives[0], &[]), Err(Answer::NotFound));
+    test.group.add(TITLES, &[]).unwrap();
+    drop(test.group);
+    test.app.open_group(|| ()).unwrap().take().unwrap();
+}
+
+#[test]
+fn a_closed_store_answers() {
+    let test = begin(&reports());
+    test.group.add(TITLES, &[]).unwrap();
+    drop(test.store);
+    assert!(matches!(test.group.take(), Err(Answer::Closed)));
+    assert_eq!(test.group.add(TITLES, &[]), Err(Answer::Closed));
+}
+
+#[test]
+fn an_app_with_a_query_that_nobody_can_follow_is_not_installed() {
+    let dir = TempDir::new();
+    let store = open(dir.path());
+    for sql in [
+        "SELECT title FROM tasks ORDER BY id",
+        "SELECT price FROM tasks",
+        "SELECT title FROM tasks WHERE due < now()",
+    ] {
+        let live = queries(&["SELECT title FROM tasks", sql]);
+        let package = Package {
+            live: &live,
+            ..Package::default()
+        };
+        match store.install(APP, &reports(), package) {
+            Err(Error::Live { number: 1, reason }) => {
+                assert!(!reason.contains("archived"), "{reason}");
+            }
+            other => panic!("{sql}: {:?}", other.err()),
+        }
+        assert_eq!(store.grant_of(APP), Ok(None));
+    }
+}
+
+/// An app cannot create views itself, although its user has the right.
+#[test]
+fn sql_of_an_app_creates_no_view() {
+    let test = begin(&reports());
+    for sql in [
+        "CREATE MATERIALIZED VIEW mine IN MEMORY AS SELECT title FROM tasks",
+        "DROP MATERIALIZED VIEW frt_watch_0",
+        "SELECT * FROM frt_watch_0",
+    ] {
+        let package = queries(&[sql]);
+        assert!(test.store.open_app(APP, &package).is_err(), "{sql}");
+    }
+}
+
+/// Rows come and go in one thread while another one opens, changes and closes queries.
+#[test]
+fn queries_come_and_go_while_others_write() {
+    let mut test = begin(&reports());
+    let own = Arc::clone(test.store.shared_own());
+    let done = Arc::new(AtomicUsize::new(0));
+    let writes = Arc::clone(&done);
+    let writer = std::thread::spawn(move || {
+        for no in 0..600_u64 {
+            // Fails if somebody who begins to follow gets in the way.
+            own.run(&match no % 3 {
+                2 => format!(
+                    "DELETE FROM tasks WHERE space = 7 AND id = {}",
+                    100 + no - 2
+                ),
+                _ => format!(
+                    "INSERT INTO tasks (space, id, title) VALUES (7, {}, 't{}')",
+                    100 + no,
+                    no % 5
+                ),
+            });
+        }
+        writes.store(1, Ordering::SeqCst);
+    });
+    let mut lives = Vec::new();
+    let mut no = 0;
+    while done.load(Ordering::SeqCst) == 0 {
+        no += 1;
+        let title = [text(&format!("t{}", no % 5))];
+        match no % 4 {
+            0 => {
+                while lives.len() > 6 {
+                    let (live, _) = lives.remove(no % 5);
+                    test.group.remove(live);
+                }
+            }
+            1 if !lives.is_empty() => {
+                let (live, number) = lives[no % lives.len()];
+                if number == BY_TITLE {
+                    test.group.change(live, &title).unwrap();
+                }
+            }
+            2 => lives.push((test.group.add(BY_TITLE, &title).unwrap(), BY_TITLE)),
+            _ => lives.push((test.group.add(TITLES, &[]).unwrap(), TITLES)),
+        }
+        test.take();
+    }
+    writer.join().unwrap();
+    for (live, _) in &lives {
+        test.seen.load(&test.group, *live);
+    }
+    // All openings are over once nothing comes anymore.
+    let mut quiet = 0;
+    while quiet < 100 {
+        std::thread::sleep(Duration::from_millis(2));
+        quiet = if test.take() == 0 { quiet + 1 } else { 0 };
+    }
+    assert_eq!(test.seen.ended, BTreeMap::new());
+    for (live, number) in lives {
+        let titles = test.seen.titles(live);
+        if number == TITLES {
+            let package = queries(&["SELECT title FROM tasks ORDER BY title"]);
+            let asking = test.store.open_app(APP, &package).unwrap();
+            let mut found = asking.query(0, &[], u64::MAX).unwrap();
+            let batches: Vec<_> = std::iter::from_fn(|| found.next_batch()).collect();
+            let expected: Vec<_> =
+                rows(&batches.into_iter().collect::<Result<Vec<_>, _>>().unwrap())
+                    .into_iter()
+                    .map(|row| row[0].clone())
+                    .collect();
+            assert_eq!(
+                titles.iter().map(|title| text(title)).collect::<Vec<_>>(),
+                expected
+            );
+        } else {
+            assert!(
+                titles.windows(2).all(|pair| pair[0] == pair[1]),
+                "{titles:?}"
+            );
+            assert!(titles.len() >= 40, "{titles:?}");
+        }
+    }
+}

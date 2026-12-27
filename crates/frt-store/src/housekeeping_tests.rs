@@ -192,6 +192,7 @@ fn queries_and_statements_use_a_new_index() {
         queries: &query,
         statements: &statement,
         indexes,
+        ..Package::default()
     };
     test.app = store.open_app(APP, package(&[])).unwrap();
     let wanted = [text("Task 7")];

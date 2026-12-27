@@ -30,6 +30,7 @@ impl Queries {
             queries: &self.queries,
             statements: &self.statements,
             indexes: &self.indexes,
+            ..Package::default()
         }
     }
 }

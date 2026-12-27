@@ -12,6 +12,7 @@ mod hostile;
 mod ipc;
 mod ipc_fixtures;
 mod ipc_runs;
+mod live;
 mod memory;
 mod reference;
 mod rng;
@@ -31,7 +32,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|ipc-decode|ipc-runs|app-table|app-views|ui-runs] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|ui-runs] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -53,6 +54,8 @@ enum Test {
     Statements,
     /// Two stores that an app must not be able to tell apart. Always with fdb.
     Twins,
+    /// Live queries of an app, compared with new queries. Always with fdb.
+    Live,
     /// Random and mutated inputs across all generated IPC decoders.
     IpcDecode,
     /// Seeded random IPC protocol runs with reference model and shrinker.
@@ -66,7 +69,7 @@ enum Test {
 }
 
 impl Test {
-    const ALL: [Test; 14] = [
+    const ALL: [Test; 15] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -76,6 +79,7 @@ impl Test {
         Test::Apps,
         Test::Statements,
         Test::Twins,
+        Test::Live,
         Test::IpcDecode,
         Test::IpcRuns,
         Test::AppTable,
@@ -95,6 +99,7 @@ impl Test {
             Test::Apps => "apps",
             Test::Statements => "statements",
             Test::Twins => "twins",
+            Test::Live => "live",
             Test::IpcDecode => "ipc-decode",
             Test::IpcRuns => "ipc-runs",
             Test::AppTable => "app-table",
@@ -140,7 +145,7 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
     }
     if matches!(
         options.tests[..],
-        [Test::Apps | Test::Statements | Test::Twins]
+        [Test::Apps | Test::Statements | Test::Twins | Test::Live]
     ) {
         options.store = StoreKind::Fdb;
     }
@@ -186,6 +191,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut apps = apps::Counts::default();
     let mut statements = statements::Counts::default();
     let mut twins = twins::Counts::default();
+    let mut live = live::Counts::default();
     let mut ipc_decode = ipc::DecodeCounts::default();
     let mut ipc_runs = ipc_runs::RunCounts::default();
     let mut app_table = app_table::Counts::default();
@@ -208,6 +214,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::Apps => apps::run(&schema, seed, &mut apps),
             Test::Statements => statements::run(&wide, seed, &mut statements),
             Test::Twins => twins::run(&wide, seed, &mut twins),
+            Test::Live => live::run(&wide, seed, &mut live),
             Test::IpcDecode => ipc::run_decode(seed, &mut ipc_decode),
             Test::IpcRuns => ipc_runs::run_protocol(seed, &mut ipc_runs),
             Test::AppTable => app_table::run(seed, &mut app_table),
@@ -229,6 +236,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             statements.too_rare(),
         ),
         Test::Twins => (twins.calls, twins.all(), twins.too_rare()),
+        Test::Live => (live.steps, live.all(), live.too_rare()),
         Test::IpcDecode => (ipc_decode.inputs, ipc_decode.all(), ipc_decode.too_rare()),
         Test::IpcRuns => (ipc_runs.steps, ipc_runs.all(), ipc_runs.too_rare()),
         Test::AppTable => (app_table.steps, app_table.all(), app_table.too_rare()),

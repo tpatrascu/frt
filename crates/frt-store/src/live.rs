@@ -1,0 +1,84 @@
+//! The live queries of an app, which it always sees at one common version.
+
+use std::sync::Arc;
+use std::sync::mpsc::channel;
+
+use frt_sync::value::Value;
+
+use crate::answer::Answer;
+use crate::app::Inner;
+use crate::bundle::{Bundle, LiveId};
+use crate::follow::Follower;
+use crate::inbox::Inbox;
+pub use crate::inbox::MAX_LIVE;
+
+/// All live queries of an app. Dropping it ends them.
+pub struct Group {
+    app: Arc<Inner>,
+    inbox: Arc<Inbox>,
+}
+
+impl Group {
+    pub(crate) fn open(
+        app: &Arc<Inner>,
+        follower: &Follower,
+        on_changed: Box<dyn Fn() + Send>,
+    ) -> Result<Self, Answer> {
+        if app.shared.is_removed() {
+            return Err(Answer::Revoked);
+        }
+        if !app.shared.open_group() {
+            return Err(Answer::Busy);
+        }
+        // From here on, dropping it lets the app open another one.
+        let group = Self {
+            app: Arc::clone(app),
+            inbox: Arc::new(Inbox::new(Arc::clone(follower.wake()))),
+        };
+        follower.add(app, &group.inbox, on_changed)?;
+        Ok(group)
+    }
+
+    /// Follow a registered live query. Its rows come with a later [bundle](Self::take), when they
+    /// are there. `Busy` for more than [`MAX_LIVE`].
+    pub fn add(&self, number: usize, params: &[Value]) -> Result<LiveId, Answer> {
+        let text = self.app.live_text(number, params)?;
+        self.inbox.add(number, text)
+    }
+
+    /// Follow the same query with other values. Until the bundle with the new snapshot, the old rows
+    /// count and stay up to date. A later snapshot always has the values of the last call.
+    /// `NotFound` if the query has ended.
+    pub fn change(&self, live: LiveId, params: &[Value]) -> Result<(), Answer> {
+        let number = self.inbox.number(live)?;
+        self.inbox.change(live, self.app.live_text(number, params)?)
+    }
+
+    /// No later bundle has anything of this query.
+    pub fn remove(&self, live: LiveId) {
+        self.inbox.remove(live);
+    }
+
+    /// Everything that has changed since the last bundle, and up to now. A new query without its rows
+    /// is left out. `Busy` if somebody else is taking one.
+    pub fn take(&self) -> Result<Bundle, Answer> {
+        let (sender, receiver) = channel();
+        self.take_with(move |bundle| {
+            let _ = sender.send(bundle);
+        });
+        receiver.recv().unwrap_or(Err(Answer::Internal))
+    }
+
+    /// The same without waiting. `taker` is called on the thread that all apps share, so it must
+    /// only pass on what it gets.
+    pub fn take_with(&self, taker: impl FnOnce(Result<Bundle, Answer>) + Send + 'static) {
+        self.inbox.take(Box::new(taker));
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.inbox.close();
+        self.app.shared.close_group();
+    }
+}

@@ -25,6 +25,9 @@ use crate::limits::{Deadline, Deadlines};
 const MAX_OPEN: usize = 4;
 /// Those and the ones that wait. The next one gets `Busy`.
 const MAX_CALLS: usize = 32;
+/// The work for live queries that an app can have besides. It counts as open queries too, so more
+/// would only wait.
+pub(crate) const MAX_JOBS: usize = MAX_OPEN;
 /// A query pauses while more than this waits for the receiver, whatever it has allowed.
 const MAX_UNREAD_BYTES: usize = 1 << 20;
 
@@ -39,8 +42,19 @@ struct Output {
     batch: Option<ExecBatch>,
 }
 
+/// What a thread computes for a live query. Gets the token that ends it.
+pub(crate) type Job = Box<dyn FnOnce(CancelToken) -> Task + Send>;
+
+enum What {
+    /// A registered query, for a [`QueryRows`].
+    Query,
+    /// Reports its result itself. Taken by the thread that begins with it.
+    Job(Mutex<Option<Job>>),
+}
+
 struct Call {
     app: Arc<Inner>,
+    what: What,
     number: usize,
     params: Vec<fdb::Value>,
     token: CancelToken,
@@ -49,7 +63,7 @@ struct Call {
     output: Mutex<Output>,
 }
 
-type Task = Pin<Box<dyn Future<Output = Result<(), Answer>> + Send>>;
+pub(crate) type Task = Pin<Box<dyn Future<Output = Result<(), Answer>> + Send>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -108,6 +122,8 @@ struct Calls {
     waiting: VecDeque<u64>,
     ready: VecDeque<u64>,
     count: usize,
+    /// How many of them are jobs.
+    jobs: usize,
     open: usize,
     running: usize,
     /// When a thread last served the app, in calls of all apps.
@@ -210,6 +226,7 @@ impl All {
             calls.waiting.retain(|other| *other != id);
             calls.open -= usize::from(query.is_open());
             calls.count -= 1;
+            calls.jobs -= usize::from(matches!(query.call.what, What::Job(_)));
             if calls.count == 0 {
                 self.apps.remove(&app);
             }
@@ -309,22 +326,58 @@ impl Reader {
         params: Vec<fdb::Value>,
         bytes: u64,
     ) -> Result<QueryRows, Answer> {
-        let mut all = lock(&this.all);
+        // Without a first batch, nobody would know that the query exists.
+        let allowed = i64::try_from(bytes).unwrap_or(i64::MAX).max(1);
+        let id = this.add(app, What::Query, (number, params), allowed)?;
+        Ok(QueryRows {
+            reader: Arc::clone(this),
+            id,
+            version: None,
+            over: false,
+        })
+    }
+
+    /// Run something for a live query, with the time and the turn of a query of this app. The
+    /// caller should not have more than [`MAX_JOBS`] of them for one app.
+    pub(crate) fn start_job(
+        this: &Arc<Self>,
+        app: &Arc<Inner>,
+        job: Job,
+    ) -> Result<JobHandle, Answer> {
+        let what = What::Job(Mutex::new(Some(job)));
+        let id = this.add(app, what, (0, Vec::new()), i64::MAX)?;
+        Ok(JobHandle {
+            reader: Arc::clone(this),
+            id,
+        })
+    }
+
+    fn add(
+        &self,
+        app: &Arc<Inner>,
+        what: What,
+        (number, params): (usize, Vec<fdb::Value>),
+        allowed: i64,
+    ) -> Result<u64, Answer> {
+        let is_job = matches!(what, What::Job(_));
+        let mut all = lock(&self.all);
         if all.closing {
             return Err(Answer::Closed);
         }
         let calls = all.apps.entry(app.id).or_default();
-        if calls.count >= MAX_CALLS {
+        if !is_job && calls.count - calls.jobs >= MAX_CALLS {
             return Err(Answer::Busy);
         }
         let id = all.next;
         all.next += 1;
         let calls = all.apps.entry(app.id).or_default();
         calls.count += 1;
+        calls.jobs += usize::from(is_job);
         calls.waiting.push_back(id);
         let query = Running {
             call: Arc::new(Call {
                 app: Arc::clone(app),
+                what,
                 number,
                 params,
                 token: CancelToken::new(),
@@ -336,9 +389,9 @@ impl Reader {
             time: app.shared.query_time(),
             open: None,
             cancelled: false,
-            abandoned: false,
-            // Without a first batch, nobody would know that the query exists.
-            allowed: i64::try_from(bytes).unwrap_or(i64::MAX).max(1),
+            // Nobody reads anything from a job, so it is forgotten once it is over.
+            abandoned: is_job,
+            allowed,
             unread: VecDeque::new(),
             unread_bytes: 0,
             version: None,
@@ -347,13 +400,23 @@ impl Reader {
         };
         all.queries.insert(id, query);
         drop(all);
-        this.work.notify_one();
-        Ok(QueryRows {
-            reader: Arc::clone(this),
-            id,
-            version: None,
-            over: false,
-        })
+        self.work.notify_one();
+        Ok(id)
+    }
+
+    /// End a job. One that has not begun never does.
+    fn cancel_job(&self, id: u64) {
+        let mut all = lock(&self.all);
+        let waiting = all.change(id, |query| {
+            query.cancelled = true;
+            query.call.unwanted.store(true, Ordering::Relaxed);
+            query.call.token.cancel();
+            query.state == State::Waiting
+        });
+        let removed = (waiting == Some(true)).then(|| all.remove(id));
+        drop(all);
+        drop(removed);
+        self.work.notify_one();
     }
 
     /// End a query, even if it is paused.
@@ -399,7 +462,14 @@ impl Reader {
                         }
                     };
                     let open = self.deadlines.at(Instant::now() + self.open_time, end);
-                    let task: Task = Box::pin(run(Arc::clone(&call)));
+                    let job = match &call.what {
+                        What::Query => None,
+                        What::Job(job) => lock(job).take(),
+                    };
+                    let task = match job {
+                        Some(job) => job(call.token.clone()),
+                        None => Box::pin(run(Arc::clone(&call))),
+                    };
                     (task, Some(open))
                 }
             };
@@ -487,7 +557,13 @@ impl Reader {
 }
 
 /// Lets the thread go. The query goes on when a thread polls it again.
-struct Pause(bool);
+pub(crate) struct Pause(bool);
+
+impl Pause {
+    pub(crate) fn new() -> Self {
+        Self(false)
+    }
+}
 
 impl Future for Pause {
     type Output = ();
@@ -536,7 +612,7 @@ async fn run(call: Arc<Call>) -> Result<(), Answer> {
                 (err, answer)
             }
             Failure::Running(err) => {
-                let answer = if is_shortage(&call, &err) {
+                let answer = if is_shortage(app, &err) {
                     Answer::Busy
                 } else {
                     answer(&err)
@@ -584,7 +660,7 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
             if after.is_none() {
                 break;
             }
-            Pause(false).await;
+            Pause::new().await;
             next = after;
             after = match next_batch(call, &mut stream) {
                 Ok(batch) => batch,
@@ -663,8 +739,8 @@ fn begin<'a>(
 
 /// Whether other queries have used up the memory, so that this one can work later. What it had
 /// itself is free again.
-fn is_shortage(call: &Call, err: &fdb::Error) -> bool {
-    let (own, limit) = (&call.app.own, call.app.shared.query_memory());
+pub(crate) fn is_shortage(app: &Inner, err: &fdb::Error) -> bool {
+    let (own, limit) = (&app.own, app.shared.query_memory());
     // The error does not say reliably which limit was reached.
     matches!(err, fdb::Error::MemoryLimitExceeded { .. })
         && own.query_memory().saturating_add(limit) > own.max_query_memory()
@@ -683,6 +759,18 @@ fn ask_again(call: &Call, session: &mut UserSession) -> Answer {
             app.write_log(session, &err);
             answer_to_preparing_again(&err)
         }
+    }
+}
+
+/// Work for a live query. It goes on without the handle.
+pub(crate) struct JobHandle {
+    reader: Arc<Reader>,
+    id: u64,
+}
+
+impl JobHandle {
+    pub(crate) fn cancel(self) {
+        self.reader.cancel_job(self.id);
     }
 }
 

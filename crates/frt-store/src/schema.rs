@@ -9,6 +9,7 @@ use crate::app::Package;
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant};
 use crate::own::{validate_grant, validate_indexes};
+use crate::shape::{Shape, readable};
 use crate::statement::Statement;
 
 /// Names of the store and of fdb itself.
@@ -60,6 +61,10 @@ impl StoreSchema {
                 .check()
                 .and_then(|()| bind(&query.sql, &query.params))
                 .map_err(|reason| Error::Query { number, reason })?;
+        }
+        let tables = readable(self, &rights);
+        for (number, query) in package.live.iter().enumerate() {
+            Shape::new(query, &tables).map_err(|reason| Error::Live { number, reason })?;
         }
         for (number, from) in package.statements.iter().enumerate() {
             let error = |reason| Error::Statement { number, reason };

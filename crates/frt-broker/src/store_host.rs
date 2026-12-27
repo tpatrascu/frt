@@ -15,6 +15,7 @@ use frt_ipc::{
 };
 use frt_store::answer::Answer;
 use frt_store::app::{App, Package, Query};
+use frt_store::app_schema::{check_package, store_schema};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits as StoreLimits, TableGrant};
 use frt_store::index::Index;
@@ -33,7 +34,6 @@ use crate::proto::store_control::{self, Call, Event, Reply};
 use crate::proto::*;
 use crate::queries_file::{self, Queries};
 use frt_app_schema::AppSchema;
-use frt_app_schema::store::{check_package, store_schema};
 
 pub const TASKS_TABLE: TableNo = TableNo(0);
 pub const SPACE_ID: u64 = 7;
@@ -877,6 +877,7 @@ fn open_demo(db_dir: &Path, seed_demo: bool, end: &EndSignal) -> Result<(Store, 
         queries: &queries,
         statements: &statements,
         indexes: &indexes,
+        ..Package::default()
     };
 
     // Install or open the fixed B1 granted app (AppId 1).
@@ -949,6 +950,7 @@ pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
         queries: &queries,
         statements: &statements,
         indexes: &indexes,
+        ..Package::default()
     };
 
     let app = store
@@ -1116,6 +1118,7 @@ pub fn run_reopen_check(db_dir: &Path) -> Result<(), String> {
         queries: &queries,
         statements: &statements,
         indexes: &indexes,
+        ..Package::default()
     };
     let app = store
         .open_app(DEMO_APP_ID, pkg)

@@ -5,26 +5,36 @@
 
 pub mod answer;
 pub mod app;
+pub mod app_schema;
 pub mod batch;
+pub mod bundle;
 mod deep;
 pub mod errors;
+mod follow;
 pub mod grant;
 pub mod housekeeping;
+mod inbox;
 pub mod index;
 pub mod limits;
+pub mod live;
 pub mod own;
 pub mod reader;
 pub mod schema;
 mod seen;
+mod shape;
+mod source;
 mod statement;
 pub mod store;
 mod turns;
+mod waiting;
 mod writer;
 
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
 mod housekeeping_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod query_tests;
 #[cfg(test)]

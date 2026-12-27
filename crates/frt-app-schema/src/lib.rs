@@ -7,7 +7,7 @@
 //! [`staged`](staged::staged) finds out which rows show changes before they are committed.
 //!
 //! This crate protects nothing. A hostile app can leave it out, so the store checks everything
-//! itself. Its tests compare both.
+//! itself. The store uses [`split`](split::split) too, and its tests compare the other checks.
 
 pub mod dml;
 pub mod error;
@@ -32,6 +32,3 @@ pub use query::{Rows, Source};
 pub use schema::{AppSchema, ColumnDef, Merge, SyncMode, TableDef};
 pub use split::{Condition, Extraction, Split, Test};
 pub use staged::{KeyPart, Staged};
-
-#[cfg(feature = "store")]
-pub mod store;

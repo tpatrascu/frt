@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use frt_store::app::{Package, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
+use frt_store::bundle::Change;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::own::{Identity, Person, Role};
@@ -66,8 +67,9 @@ fn used() -> (Duration, u64) {
     (Duration::from_nanos(time), sleeps)
 }
 
-fn check(time: Duration) {
-    let name = format!("frt_idle_{}_{}", std::process::id(), time.as_secs());
+/// With `lives` live queries, which the app has taken once.
+fn check(time: Duration, lives: usize) {
+    let name = format!("frt_idle_{}_{}_{lives}", std::process::id(), time.as_secs());
     let dir = TempDir(std::env::temp_dir().join(name));
     std::fs::create_dir_all(&dir.0).unwrap();
     let settings = Settings {
@@ -92,10 +94,18 @@ fn check(time: Duration) {
     };
     let package = Package {
         queries: &[Query::new("SELECT id FROM tasks WHERE n > 5", &[])],
+        live: &[Query::new(
+            "SELECT id FROM tasks WHERE n > $1",
+            &[ColumnType::UInt64],
+        )],
         indexes: &[Index::new("tasks", &["n"])],
         ..Package::default()
     };
     let app = store.install(AppId(1), &grant, package).unwrap();
+    let group = app.open_group(|| ()).unwrap();
+    for number in 0..lives {
+        group.add(0, &[Value::UInt64(number as u64)]).unwrap();
+    }
     for number in 1..=20 {
         let steps = vec![BatchStep::Row(RowStep {
             table: "tasks".into(),
@@ -116,6 +126,15 @@ fn check(time: Duration) {
         }
     }
     let begin = Instant::now();
+    let mut there = 0;
+    while there < lives {
+        let bundle = group.take().unwrap();
+        let snapshots =
+            (bundle.parts.iter()).filter(|part| matches!(part.change, Change::Snapshot(_)));
+        there += snapshots.count();
+        assert!(begin.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
     while !store.is_quiet() {
         assert!(begin.elapsed() < Duration::from_secs(30));
         std::thread::sleep(Duration::from_millis(5));
@@ -131,11 +150,12 @@ fn check(time: Duration) {
 
 #[test]
 fn an_idle_store_does_nothing() {
-    check(Duration::from_secs(3));
+    check(Duration::from_secs(3), 0);
+    check(Duration::from_secs(3), 100);
 }
 
 #[test]
 #[ignore = "slow"]
 fn an_idle_store_does_nothing_for_a_minute() {
-    check(Duration::from_secs(60));
+    check(Duration::from_secs(60), 100);
 }

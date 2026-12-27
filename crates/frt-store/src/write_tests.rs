@@ -1353,6 +1353,33 @@ fn a_failure_leaves_nothing_behind() {
     assert!(!test.store.needs_reopening());
 }
 
+/// Somebody begins to follow the table while a batch is saved. The store repeats it by itself, but
+/// not for ever.
+#[test]
+fn a_batch_is_repeated_after_a_race() {
+    let mut test = Test::new(&editor());
+    let races = |test: &Test, count| {
+        let left = AtomicUsize::new(count);
+        hook(&test.store, move |point| {
+            let races = point == Point::Commit
+                && (left.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    left.checked_sub(1)
+                }))
+                .is_ok();
+            if races { Err(SyncError::Raced) } else { Ok(()) }
+        });
+    };
+    let new = |id| vec![insert(id, &[("title", text("x"))])];
+    races(&test, 3);
+    test.commit(new(100));
+    let before = content(&test.store);
+    races(&test, 4);
+    assert_eq!(test.submit(new(101)), Err(Answer::Internal));
+    assert_eq!(content(&test.store), before);
+    assert_eq!(test.logged.take().len(), 1);
+    assert!(!test.store.needs_reopening());
+}
+
 /// If nobody knows whether a batch was saved, the store saves nothing more until it is opened
 /// again. Then the repeated batch is saved exactly once.
 #[test]

@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use fdb_query::types::DataType;
-use frt_app_schema::store::{check_package, column_type, store_schema};
 use frt_app_schema::{AppSchema, TableDef, Translated, dml};
 use frt_store::answer::Answer;
 use frt_store::app::{Package, Query};
+use frt_store::app_schema::{check_package, column_type, store_schema};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
@@ -15,6 +15,7 @@ use frt_store::own::{Identity, Person, Role};
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
 use frt_sync::crypto::DeviceKey;
+use frt_sync::schema::ColumnType;
 use frt_sync::schema::TableNo;
 use frt_sync::value::Value;
 
@@ -205,7 +206,7 @@ const FAIL_LATER: [&str; 3] = [
 
 #[test]
 fn the_same_statements_are_refused_as_by_the_store() {
-    let schema = AppSchema::parse(include_str!("schema.sql")).unwrap();
+    let schema = AppSchema::parse(include_str!("../../frt-app-schema/tests/schema.sql")).unwrap();
     let dir = std::env::temp_dir().join(format!("frt_app_schema_{}", std::process::id()));
     let dir = TempDir(dir);
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -307,7 +308,7 @@ fn narrowed_grants_match_installation() {
     use frt_store::index::Index;
     use frt_sync::schema::ColumnType;
 
-    let schema = AppSchema::parse(include_str!("schema.sql")).unwrap();
+    let schema = AppSchema::parse(include_str!("../../frt-app-schema/tests/schema.sql")).unwrap();
     let dir = TempDir(std::env::temp_dir().join(format!("frt_narrow_{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let me = Identity {
@@ -512,4 +513,51 @@ fn shared_defaults_and_unbounded_values_survive_conversion() {
     assert_eq!(default(9), Value::Text("hello".into()));
     assert_eq!(default(10), Value::Bytes(vec![1, 2]));
     assert_eq!(default(11), Value::Null);
+}
+
+/// The installer refuses a live query for the same reasons as the store.
+#[test]
+fn live_queries_are_checked_before_the_installation() {
+    let schema = AppSchema::parse(include_str!("../../frt-app-schema/tests/schema.sql")).unwrap();
+    let dir = std::env::temp_dir().join(format!("frt_live_schema_{}", std::process::id()));
+    let dir = TempDir(dir);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let me = Identity {
+        device: DeviceKey::from_u64_id(1),
+        person: Person(1),
+    };
+    let store = store_schema(&schema).unwrap();
+    let store = Store::open_unsynced(&dir.0, store, me, Settings::default()).unwrap();
+    let grant = all_rights(&schema);
+    for (sql, right) in [
+        ("SELECT id, title FROM tasks WHERE title = $1", true),
+        (
+            "SELECT title, count(*) AS n FROM tasks WHERE title <> $1 GROUP BY title",
+            true,
+        ),
+        (
+            "SELECT id, title FROM tasks WHERE title = $1 ORDER BY id",
+            false,
+        ),
+        ("SELECT id, random() FROM tasks WHERE title = $1", false),
+        (
+            "SELECT id FROM tasks WHERE title = $1 AND due < now()",
+            false,
+        ),
+        ("SELECT id FROM tasks", false),
+        ("SELECT id FROM nothing WHERE title = $1", false),
+    ] {
+        let live = [Query::new(sql, &[ColumnType::Text { max_bytes: 100 }])];
+        let package = || Package {
+            live: &live,
+            ..Package::default()
+        };
+        let checked = check_package(&schema, &grant, package());
+        assert_eq!(checked.is_ok(), right, "{sql}: {checked:?}");
+        let installed = store.install(AppId(1), &grant, package());
+        assert_eq!(installed.is_ok(), right, "{sql}: {:?}", installed.err());
+        if right {
+            store.remove(AppId(1)).unwrap();
+        }
+    }
 }

@@ -9,7 +9,7 @@ publish.workspace = true
 blake3 = "1.8.9"
 getrandom = "0.4.4"
 fdb.workspace = true
-frt-app-schema = { workspace = true, features = ["store"] }
+frt-app-schema.workspace = true
 sqlparser.workspace = true
 frt-ipc.workspace = true
 frt-package.workspace = true

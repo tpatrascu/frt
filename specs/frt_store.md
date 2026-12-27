@@ -5,6 +5,7 @@
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
 **Changed on 2026-12-26:** [4.1](#41-at-installation), [4.2](#42-one-view-for-many-parameters) and [5.1](#51-what-waits) follow the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
+**Changed on 2026-12-27:** phase A of [S2](../plans/store_s2_results.md) is built, with [one open problem](../plans/store_s2_results.md#open-a-run-that-hung). Sections 2, 3, 4.1, 4.2 and 5 say how live queries work now. Lists still get a view each, and rows do not travel through regions yet.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -43,10 +44,10 @@ flowchart TB
 | `sync_on_commit` | On, except for derived databases | "Saved" must mean saved |
 | `worker_threads` | 1 for apps, more for the store itself | One app must not occupy all cores |
 | `memory_limit_bytes` | 256 MiB | Below the limit of the process |
-| `in_memory_view_budget_bytes` | Open, measured in [S2](#12-order-of-work) | Live views have their own memory, on top of the line above. It must hold one pool per app that has live queries |
+| `in_memory_view_budget_bytes` | 256 MiB, and 1 MiB for each shared table. The number of apps is measured in [S2](#12-order-of-work) | Live views have their own memory, on top of the line above. It must hold one pool per app that has live queries, and the views of the store itself ([4.2](#42-one-view-for-many-parameters)) |
 | `in_memory_view_user_budget_bytes` | 64 MiB, checked in S2 | All live views of an app share this pool. 100 views with 200 rows and a reader each used 15 MiB. An app that fills it loses only views of its own |
-| `in_memory_view_default_limit_step_ms` | Open, measured in S2 | The longest that one view may hold up a commit. An app cannot exceed it |
-| `in_memory_view_user_limit_step_ms` | Open, measured in S2 | The same for all views of an app together |
+| `in_memory_view_default_limit_step_ms` | 50, checked in S2 | The longest that one view may hold up a commit. An app cannot exceed it |
+| `in_memory_view_user_limit_step_ms` | 50, checked in S2 | The same for all views of an app together |
 | `user_views_in_memory_only` | On | A durable view of an app could make the commits of everybody fail |
 | `max_database_bytes` | From the space that the user allows | Limit for all files of the database together |
 
@@ -56,7 +57,7 @@ Tables whose names begin with `frt_` belong to the store. Apps have no rights to
 
 An app gets one session per database. The store sets the app as its user, and the app cannot change that. In fact there are several: one for each query that runs, and one for the thread that writes.
 
-**From grant to rights.** The broker sends the approved grant. The store changes all rights of the app in one step (`change_rights`), so there is never a moment with half of them. It then creates missing indexes. Every app with live queries also gets the right `CREATE VIEW` ([4.2](#42-one-view-for-many-parameters)).
+**From grant to rights.** The broker sends the approved grant. The store changes all rights of the app in one step (`change_rights`), so there is never a moment with half of them. It then creates missing indexes. Every app also gets the right `CREATE VIEW` ([4.2](#42-one-view-for-many-parameters)). It cannot use it itself, because the store allows this kind of statement only while it creates a view for a live query.
 
 **A change of rights affects only calls that depend on them.** fdb checks the user and the creators of any views the call uses, including nested views. If a statement or Z-set target becomes invalid, the store prepares it again where it can retry safely. Once a query has delivered rows, an interruption ends it with `Busy` if the app can ask again or `Revoked` if it lost access.
 
@@ -81,11 +82,13 @@ The store itself works without a user, so it may do everything. Such code exists
 
 ### 4.1 At installation
 
-The store prepares each query of a package once, in a session of that app:
+Live queries are a list of their own in the package. The store prepares each query of a package once, in a session of that app:
 
 1. **fdb checks the rights.** A forbidden table or column looks as if it did not exist, and ends the installation.
 2. **Split it** into what fdb follows and what the store checks itself ([4.2](#42-one-view-for-many-parameters)).
 3. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape, such as `ROW_NUMBER()` over a whole table, gives a warning to the developer.
+
+**fdb must be able to keep a live query up to date.** Time, random values and `ORDER BY` without `LIMIT` are refused. The installer finds that out too, without a database.
 
 **The store does not ask for a key.** Only the app needs one, to see that an old and a new row belong together, so [`live_query!`](frt_app.md#3-queries) demands it. A wrong key harms only the app that declares it.
 
@@ -116,6 +119,10 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **Where parameters are allowed:** everywhere, also within a join. The only exception is a parameter that stands alone in `ORDER BY` or `DISTINCT ON`. As a number in the text, it would mean the position of a column.
 
+**Values never get into the text as text.** The store puts them into the syntax tree and prints it. Then it parses the result again and compares both. This has already found a mistake in the printer of `sqlparser`: a text with `''` or `\'` could have ended early. A text with a quote is therefore written as its bytes. Every value has the type of its parameter, by a `CAST`.
+
+**One empty view of the store on each shared table** stays as long as the store is open. Without any view on a table, creating the first one lets a transaction fail that has already written to it (`CdcConsumerRaced`). If that happens anyway, the writer repeats the batch, at most three times.
+
 **What a view costs.** Creating one read the whole table in the measurements: 18 ms with 100,000 rows, and 0.5 to 0.6 s with a million. One that takes more than 2 s ends with `Timeout`. Each view also makes commits a little slower. So values that change often, such as the text of a search, belong in a [view in the app](frt_app.md#45-views-in-the-app).
 
 **One implementation.** The compiler of the app and the store split queries with the same function, `split` in `frt-app-schema`. The store calls it itself, because it cannot trust what an app says about its queries.
@@ -124,7 +131,7 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **Sharing.** Only live queries of the same app share a view, if their texts with all values are equal. Apps never share one. Memory and time are thus counted for whoever causes them, and no app can end the live queries of another or notice that it exists.
 
-**Needed in fdb for lists:** following a query without storing its result ([FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents)). Until then, a list also gets a view for each set of values.
+**Lists are not built like this yet.** fdb can follow a query without storing its result ([FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents)). Until [phase C](../plans/store_s2_plan.md#7-c--lists-without-a-view), a list also gets a view for each set of values.
 
 ### 4.3 Tables with ten million rows
 
@@ -161,13 +168,28 @@ If more than 4 MiB wait, or more rows than a new snapshot would have, the table 
 
 ### 5.2 `Take`
 
-1. Determine the version: the lowest `view_applied_commit_ts` of all views in the group.
-2. Write the waiting changes up to this version into a [region](frt_ipc.md#6-regions-from-the-store-to-the-app), or a snapshot where one is due.
-3. Send the `Bundle`. `Changed` is allowed again.
+1. Determine the version: the last commit. fdb guarantees that all readers have its changes by then.
+2. Read every reader up to this version.
+3. Write the waiting changes into a [region](frt_ipc.md#6-regions-from-the-store-to-the-app), or a snapshot where one is due.
+4. Send the `Bundle`. `Changed` is allowed again.
 
-A new live query starts with a snapshot and its changes from exactly the same commit (`open_view_cdc_reader_with_snapshot`). It joins the group with the next `Take`.
+| Part of a bundle | Meaning |
+| --- | --- |
+| `Snapshot(rows)` | Replaces everything that the app has of this query |
+| `Delta(rows)` | Rows with `-1` or `+1`, or more for equal rows. Can follow a snapshot |
+| `Ended(answer)` | The query is over. Its last rows stay valid for the version of the last bundle |
+
+A new live query starts with a snapshot and its changes from exactly the same commit (`open_view_cdc_reader_with_snapshot`). It joins the group with the first `Take` after that, and nobody waits for it.
+
+**If an app asks for other values,** its old rows count until the bundle with the new snapshot, and stay up to date until then. That snapshot always has the values that the app has asked for last.
 
 `Changed` is sent only if something is really waiting. A commit that does not concern an app does not wake it.
+
+### 5.3 The thread that follows changes
+
+One thread serves the groups of all apps. After each commit, the writer wakes it without waiting for it. It owns everything about live queries, and others only leave it messages. So it needs no lock that the writer could wait for. It reads the apps in turns: after 4,096 changed rows of one, it is the turn of the next.
+
+It never reads tables or changes views itself. That is done by the threads for one-off queries, as one of the four queries that an app can have open, and with their time limit.
 
 ## 6. Writing
 
@@ -306,7 +328,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
 | Live queries | 100 | Store |
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
-| Time of live views in a commit | Open, measured in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
+| Time of live views in a commit | 50 ms, checked in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | Rows per change batch | 2,000 | Store. With 10,000, others waited for up to 1.1 s. Changes from other devices can have 10,000 |
 | Bytes per change batch | 4 MB for the change, 8 MB for its rows before and after | Store. Only columns that the app sees count for the rows, and one row is always allowed. For all columns together, the 32 MB of the [sync](frt_sync.md) also hold |
 | Changes per second | 50 on average, short bursts allowed | Store |

@@ -751,9 +751,6 @@ name = "frt-app-schema"
 version = "0.1.0"
 dependencies = [
  "fdb-query",
- "frt-app-schema",
- "frt-store",
- "frt-sync",
  "sqlparser",
 ]
 
@@ -851,7 +848,10 @@ dependencies = [
 name = "frt-store"
 version = "0.1.0"
 dependencies = [
+ "arrow-schema",
  "fdb",
+ "fdb-query",
+ "frt-app-schema",
  "frt-sync",
  "libc",
  "sqlparser",

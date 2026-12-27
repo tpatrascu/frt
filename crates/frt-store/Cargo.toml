@@ -6,7 +6,10 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+arrow-schema = "60.2.0"
 fdb.workspace = true
+fdb-query.workspace = true
+frt-app-schema.workspace = true
 frt-sync.workspace = true
 sqlparser.workspace = true
 

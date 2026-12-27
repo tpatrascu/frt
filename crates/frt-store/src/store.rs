@@ -11,10 +11,11 @@ use frt_sync::crypto::DeviceKey;
 use crate::app::{App, Package, Shared};
 use crate::batch::MAX_ROW_BYTES;
 use crate::errors::{Error, Result};
+use crate::follow::Follower;
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
-use crate::own::{Identity, Own, Person, Role, UnlimitedJob, WriteHook};
+use crate::own::{Identity, Own, Person, Role, UnlimitedJob, WriteHook, keeper_bytes};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
 use crate::turns::Source;
@@ -78,12 +79,20 @@ impl Default for Settings {
     }
 }
 
+/// What the live queries of an app can have together.
+const VIEWS_BYTES: usize = 64 << 20;
+/// So many apps can have live queries at the same time. fdb reserves the whole memory for each.
+const VIEWS_APPS: usize = 4;
+/// How long the live queries of an app can hold up a commit together.
+const VIEWS_MS: u32 = 50;
+
 /// A database for several apps.
 pub struct Store {
     own: Arc<Own>,
     apps: Mutex<BTreeMap<AppId, Arc<Shared>>>,
     reader: Arc<Reader>,
     writer: Arc<Writer>,
+    follower: Arc<Follower>,
     housekeeping: Arc<Housekeeping>,
     log: Log,
 }
@@ -123,7 +132,10 @@ impl Store {
             ..DbConfig::default()
         };
         config.exec.memory_limit_bytes = settings.memory_limit_bytes;
-        config.exec.in_memory_view_user_budget_bytes = 64 << 20;
+        config.exec.in_memory_view_user_budget_bytes = VIEWS_BYTES;
+        config.exec.in_memory_view_budget_bytes = VIEWS_APPS * VIEWS_BYTES + keeper_bytes(&schema);
+        config.exec.in_memory_view_user_limit_step_ms = VIEWS_MS;
+        config.exec.in_memory_view_default_limit_step_ms = VIEWS_MS;
         // A durable view of an app could make the commits of everybody fail.
         config.exec.user_views_in_memory_only = true;
         let own = Arc::new(Own::open(
@@ -152,17 +164,25 @@ impl Store {
             app_bytes: settings.app_bytes,
         };
         let reader = reader.map_err(fdb::Error::from)?;
+        let follower = Follower::start(Arc::clone(&own), Arc::clone(&reader));
+        let follower = follower.inspect_err(|_| reader.close());
+        let follower = follower.map_err(fdb::Error::from)?;
         let writer = Writer::new(
             Arc::clone(&own),
             limits,
             Arc::clone(&housekeeping),
+            Arc::clone(&follower),
             settings.on_reopen,
         );
         let writer = writer.map_err(fdb::Error::from);
         // From here on, dropping the store ends the threads.
         let store = Self {
-            writer: writer.inspect_err(|_| reader.close())?,
+            writer: writer.inspect_err(|_| {
+                follower.close();
+                reader.close();
+            })?,
             reader,
+            follower,
             own,
             apps: Mutex::new(BTreeMap::new()),
             housekeeping,
@@ -187,7 +207,13 @@ impl Store {
     ) -> Result<App> {
         self.own.install(app, grant)?;
         let opened = self.open_app(app, package);
-        if let Err(Error::Query { .. } | Error::Statement { .. } | Error::Index { .. }) = opened {
+        if let Err(
+            Error::Query { .. }
+            | Error::Live { .. }
+            | Error::Statement { .. }
+            | Error::Index { .. },
+        ) = opened
+        {
             self.remove(app)?;
         }
         opened
@@ -206,7 +232,11 @@ impl Store {
             Arc::clone(apps.entry(app).or_insert_with(new))
         };
         let (own, log) = (Arc::clone(&self.own), Arc::clone(&self.log));
-        let threads = (Arc::clone(&self.reader), Arc::clone(&self.writer));
+        let threads = (
+            Arc::clone(&self.reader),
+            Arc::clone(&self.writer),
+            Arc::clone(&self.follower),
+        );
         let package = package.into();
         let opened = App::open(own, app, shared, package, threads, log)?;
         self.own.request_indexes(app, package.indexes)?;
@@ -313,6 +343,16 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub(crate) fn shared_own(&self) -> &Arc<Own> {
+        &self.own
+    }
+
+    #[cfg(test)]
+    pub(crate) fn follower(&self) -> &Follower {
+        &self.follower
+    }
+
+    #[cfg(test)]
     pub(crate) fn keeper(&self) -> &Housekeeping {
         &self.housekeeping
     }
@@ -328,12 +368,14 @@ impl Store {
     }
 }
 
-/// Ends all queries and waits for the batch that is being saved. Apps that still exist get
+/// Ends all queries and groups, and waits for the batch that is being saved. Apps that still exist get
 /// `Closed`.
 impl Drop for Store {
     fn drop(&mut self) {
         self.housekeeping.close();
         self.writer.close();
+        // Before the threads for queries, because it gives them work.
+        self.follower.close();
         // It also ends the deadlines, which the writer has used until now.
         self.reader.close();
     }

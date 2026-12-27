@@ -304,6 +304,9 @@ impl Grant {
             }
             sql.push(table.statement(schema, self.spaces.as_deref(), user)?);
         }
+        // For live queries. The store allows it only while it creates a view itself, and nobody
+        // takes it away, because an app without tables cannot create any.
+        sql.push(format!("GRANT CREATE VIEW ON DATABASE TO {user}"));
         Ok(sql)
     }
 
@@ -423,6 +426,7 @@ mod tests {
                  WHERE \"space\" IN (7) AND (NOT archived)",
                 "GRANT SELECT (\"space\", \"id\", \"name\") ON \"lists\" TO app_1 \
                  WHERE \"space\" IN (7)",
+                "GRANT CREATE VIEW ON DATABASE TO app_1",
             ]
         );
     }

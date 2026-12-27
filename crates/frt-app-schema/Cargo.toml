@@ -8,13 +8,3 @@ publish.workspace = true
 [dependencies]
 fdb-query.workspace = true
 sqlparser.workspace = true
-
-frt-store = { workspace = true, optional = true }
-frt-sync = { workspace = true, optional = true }
-
-[features]
-store = ["dep:frt-store", "dep:frt-sync"]
-
-[dev-dependencies]
-# Exercise the optional bridge in the store comparison tests.
-frt-app-schema = { workspace = true, features = ["store"] }

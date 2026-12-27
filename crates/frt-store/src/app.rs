@@ -22,11 +22,14 @@ use crate::batch::{
     BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep, column_name,
 };
 use crate::errors::{Error, Result};
+use crate::follow::Follower;
 use crate::grant::{AppId, Limits, Rights, quoted};
 use crate::index::Index;
 use crate::limits::{Allowance, Deadlines, Rate};
+use crate::live::Group;
 use crate::own::{Own, TRYING};
 use crate::reader::{QueryRows, Reader};
+use crate::shape::{Shape, readable};
 use crate::statement::Statement;
 use crate::store::Log;
 use crate::writer::Writer;
@@ -47,6 +50,8 @@ pub(crate) struct Shared {
     /// Another app can have the same number afterwards.
     removed: AtomicBool,
     changes: Mutex<Allowance>,
+    /// Whether the app has a group of live queries.
+    has_group: AtomicBool,
 }
 
 impl Shared {
@@ -56,6 +61,7 @@ impl Shared {
             query_memory_bytes: AtomicU64::new(limits.query_memory_bytes),
             removed: AtomicBool::new(false),
             changes: Mutex::default(),
+            has_group: AtomicBool::new(false),
         }
     }
 
@@ -68,6 +74,15 @@ impl Shared {
         self.query_ms.store(limits.query_ms, Ordering::Relaxed);
         self.query_memory_bytes
             .store(limits.query_memory_bytes, Ordering::Relaxed);
+    }
+
+    /// Returns whether the app had none. It must be [closed](Self::close_group) then.
+    pub(crate) fn open_group(&self) -> bool {
+        !self.has_group.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn close_group(&self) {
+        self.has_group.store(false, Ordering::Release);
     }
 
     pub(crate) fn remove(&self) {
@@ -92,6 +107,9 @@ impl Shared {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Package<'a> {
     pub queries: &'a [Query],
+    /// Queries whose changes the app can follow, see [`App::open_group`]. fdb must be able to keep
+    /// them up to date, so time, random values and `ORDER BY` without `LIMIT` are refused.
+    pub live: &'a [Query],
     /// Each is one `INSERT`, `UPDATE` or `DELETE`, for the batches of the app.
     pub statements: &'a [Query],
     /// Ordinary indexes that make the queries faster. The store creates them later, and drops those
@@ -183,9 +201,11 @@ pub(crate) struct Inner {
     pub(crate) id: AppId,
     pub(crate) shared: Arc<Shared>,
     queries: Vec<(Query, Prepared)>,
+    live: Vec<Shape>,
     statements: Vec<Query>,
     reader: Arc<Reader>,
     writer: Arc<Writer>,
+    follower: Arc<Follower>,
     /// Only for the thread that writes. Not there before the first batch and after a panic.
     pub(crate) checker: Mutex<Option<Checker>>,
     /// Sessions for queries that nobody uses at the moment.
@@ -201,9 +221,18 @@ impl App {
         id: AppId,
         shared: Arc<Shared>,
         package: Package<'_>,
-        (reader, writer): (Arc<Reader>, Arc<Writer>),
+        (reader, writer, follower): (Arc<Reader>, Arc<Writer>, Arc<Follower>),
         log: Log,
     ) -> Result<Self> {
+        let live = {
+            let all_rights = own.keep_rights();
+            let rights = all_rights.get(&id).ok_or(Error::NotInstalled(id))?;
+            let tables = readable(own.schema(), rights);
+            let live = (package.live.iter().enumerate()).map(|(number, query)| {
+                Shape::new(query, &tables).map_err(|reason| Error::Live { number, reason })
+            });
+            live.collect::<Result<Vec<_>>>()?
+        };
         let inner = Arc::new(Inner {
             own,
             id,
@@ -211,9 +240,11 @@ impl App {
             queries: (package.queries.iter())
                 .map(|query| (query.clone(), Mutex::new(None)))
                 .collect(),
+            live,
             statements: package.statements.to_vec(),
             reader,
             writer,
+            follower,
             checker: Mutex::new(None),
             idle: Mutex::new(Vec::new()),
             log,
@@ -221,6 +252,9 @@ impl App {
         let mut session = inner.session(&[StatementKind::Query])?;
         for number in 0..package.queries.len() {
             inner.prepare_first(&mut session, number)?;
+        }
+        for number in 0..package.live.len() {
+            inner.check_live(&mut session, number)?;
         }
         let mut unchecked = Vec::new();
         for number in 0..package.statements.len() {
@@ -260,6 +294,17 @@ impl App {
         }
         let params = params.iter().map(to_fdb).collect();
         Reader::start(&self.inner.reader, &self.inner, number, params, bytes)
+    }
+
+    /// Follow registered live queries together. `Busy` if the app has a group already.
+    ///
+    /// `on_changed` is called when there is something to [take](Group::take), and then not again
+    /// before that. It runs on the thread that all apps share, so it must only signal somebody else.
+    pub fn open_group(
+        &self,
+        on_changed: impl Fn() + Send + 'static,
+    ) -> std::result::Result<Group, Answer> {
+        Group::open(&self.inner, &self.inner.follower, Box::new(on_changed))
     }
 
     /// Save a batch, or nothing of it.
@@ -357,6 +402,23 @@ impl Inner {
         self.queries.get(number).map(|(query, _)| query)
     }
 
+    /// A live query with these values.
+    pub(crate) fn live_text(
+        &self,
+        number: usize,
+        params: &[Value],
+    ) -> std::result::Result<Arc<str>, Answer> {
+        let shape = self.live.get(number).ok_or(Answer::NotFound)?;
+        if !shape.query.accepts(params) {
+            return Err(Answer::Invalid);
+        }
+        let text = shape.text(params).map_err(|reason| {
+            self.write_text(&format!("live query {number}: {reason}"));
+            Answer::Invalid
+        })?;
+        Ok(text.into())
+    }
+
     /// A session for one query. [`Self::put_back`] keeps it for the next one.
     pub(crate) fn reading_session(&self) -> fdb::Result<UserSession> {
         let idle = lock(&self.idle).pop();
@@ -425,6 +487,18 @@ impl Inner {
         let _unchanged = self.own.keep_rights();
         let prepared = self.in_time(session, |session| self.prepared(session, number, false));
         prepared.map(|_| ()).map_err(|err| error(err.to_string()))
+    }
+
+    /// Whether a live query also works in the database, and not only on its own.
+    fn check_live(&self, session: &mut UserSession, number: usize) -> Result<()> {
+        let _unchanged = self.own.keep_rights();
+        let sql = &self.live[number].query.sql;
+        let prepared = self.in_time(session, |session| session.fdb.prepare(sql));
+        let error = |err: fdb::Error| Error::Live {
+            number,
+            reason: err.to_string(),
+        };
+        prepared.map(|_| ()).map_err(error)
     }
 
     /// Whether a statement works with the rights of the app. Returns whether it depends on other

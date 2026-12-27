@@ -1,18 +1,30 @@
-//! Static package checks shared by the installer and the store comparison tests.
-//! No database, file or session is opened here.
+//! The tables and the package of an app, as its `schema.sql` describes them.
+//!
+//! The checks are for the installer. No database, file or session is opened here.
 
 use fdb_query::error::Error as FdbError;
 use fdb_query::local::{LocalQuery, LocalTable};
 use fdb_query::types::DataType;
-use frt_store::app::Package;
-use frt_store::grant::Grant;
-use frt_store::schema::StoreSchema;
-use frt_store::store::Settings;
+use frt_app_schema::{AppSchema, Error, Result};
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo, UniqueIndex};
 use frt_sync::tx_fdb::{Defaults, row_from_fdb};
 
-use crate::sql::{DIALECT, with_deep_stack};
-use crate::{AppSchema, Error, Result};
+use sqlparser::dialect::PostgreSqlDialect;
+
+use crate::app::Package;
+use crate::deep::with_deep_stack;
+use crate::grant::Grant;
+use crate::schema::StoreSchema;
+use crate::store::Settings;
+
+const DIALECT: PostgreSqlDialect = PostgreSqlDialect {};
+
+fn error(text: impl Into<String>) -> Error {
+    Error {
+        text: text.into(),
+        at: None,
+    }
+}
 
 pub fn column_type(ty: DataType, max_bytes: Option<u32>) -> Result<ColumnType> {
     // Unbounded columns are never indexable. The change row limit still applies.
@@ -27,11 +39,11 @@ pub fn column_type(ty: DataType, max_bytes: Option<u32>) -> Result<ColumnType> {
         DataType::Timestamp => ColumnType::Timestamp,
         DataType::VarChar => ColumnType::Text { max_bytes },
         DataType::VarBytes => ColumnType::Bytes { max_bytes },
-        DataType::List { .. } => return Err(Error::new("an array cannot be shared")),
+        DataType::List { .. } => return Err(error("an array cannot be shared")),
     })
 }
 
-fn data_type(ty: &ColumnType) -> DataType {
+pub(crate) fn data_type(ty: &ColumnType) -> DataType {
     match ty {
         ColumnType::Bool => DataType::Bool,
         ColumnType::Int32 => DataType::Int32,
@@ -48,7 +60,7 @@ fn data_type(ty: &ColumnType) -> DataType {
 fn column_no(index: usize) -> Result<ColumnNo> {
     u16::try_from(index)
         .map(ColumnNo)
-        .map_err(|_| Error::new("too many columns"))
+        .map_err(|_| error("too many columns"))
 }
 
 fn numbers(columns: &[usize]) -> Result<Vec<ColumnNo>> {
@@ -59,7 +71,7 @@ pub fn store_schema(schema: &AppSchema) -> Result<StoreSchema> {
     let mut defaults = Defaults::new();
     let (mut tables, mut unique) = (Vec::new(), Vec::new());
     for table in schema.tables().iter().filter(|t| t.sync.is_shared()) {
-        let no = TableNo(u16::try_from(tables.len()).map_err(|_| Error::new("too many tables"))?);
+        let no = TableNo(u16::try_from(tables.len()).map_err(|_| error("too many tables"))?);
         let mut columns = Vec::new();
         for (position, column) in table.columns.iter().enumerate() {
             columns.push(Column {
@@ -70,9 +82,9 @@ pub fn store_schema(schema: &AppSchema) -> Result<StoreSchema> {
             });
             if let Some(default) = &column.default {
                 let value = row_from_fdb(vec![default.clone()])
-                    .map_err(|e| Error::new(e.to_string()))?
+                    .map_err(|e| error(e.to_string()))?
                     .pop()
-                    .ok_or_else(|| Error::new("missing default"))?;
+                    .ok_or_else(|| error("missing default"))?;
                 defaults.insert((no, column_no(position)?), value);
             }
         }
@@ -89,8 +101,8 @@ pub fn store_schema(schema: &AppSchema) -> Result<StoreSchema> {
             });
         }
     }
-    let schema = Schema::new(tables, unique).map_err(|e| Error::new(e.to_string()))?;
-    StoreSchema::new(schema, defaults).map_err(|e| Error::new(e.to_string()))
+    let schema = Schema::new(tables, unique).map_err(|e| error(e.to_string()))?;
+    StoreSchema::new(schema, defaults).map_err(|e| error(e.to_string()))
 }
 
 /// A GRANT filter must be safe even on rows hidden from the app. In particular,
@@ -145,7 +157,7 @@ fn check_condition(table: &LocalTable, condition: &str) -> Result<()> {
         || bound.inferred_type() != Some(DataType::Bool)
         || !is_infallible_pred(&MirExpr::from_bound_expr(&bound)?, &info)
     {
-        return Err(Error::new(
+        return Err(error(
             "expected a Boolean condition without parameters that cannot fail",
         ));
     }
@@ -156,19 +168,28 @@ fn check_condition(table: &LocalTable, condition: &str) -> Result<()> {
 /// rewrites of INSERT, UPDATE and DELETE) on just the columns visible to this app.
 pub fn check_package(schema: &AppSchema, grant: &Grant, package: Package<'_>) -> Result<()> {
     let store = store_schema(schema)?;
-    with_deep_stack(|| {
+    with_deep_stack(|| Ok(check_parsed(schema, &store, grant, package))).map_err(error)?
+}
+
+fn check_parsed(
+    schema: &AppSchema,
+    store: &StoreSchema,
+    grant: &Grant,
+    package: Package<'_>,
+) -> Result<()> {
+    {
         let mut readable = Vec::new();
         for rights in &grant.tables {
             let table = schema
                 .table(&rights.table)
-                .ok_or_else(|| Error::new(format!("unknown table '{}'", rights.table)))?;
+                .ok_or_else(|| error(format!("unknown table '{}'", rights.table)))?;
             let full = table.local_table();
             if let Some(condition) = rights
                 .row_condition(grant.spaces.as_deref())
-                .map_err(Error::new)?
+                .map_err(error)?
             {
                 check_condition(&full, &condition)
-                    .map_err(|e| e.about(format!("condition for '{}'", table.name)))?;
+                    .map_err(|e| error(format!("condition for '{}': {}", table.name, e.text)))?;
             }
             let columns = full
                 .columns()
@@ -192,6 +213,6 @@ pub fn check_package(schema: &AppSchema, grant: &Grant, package: Package<'_>) ->
                     }
                 },
             )
-            .map_err(|e| Error::new(e.to_string()))
-    })
+            .map_err(|e| error(e.to_string()))
+    }
 }

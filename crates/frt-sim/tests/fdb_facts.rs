@@ -281,3 +281,279 @@ fn step(
     *votes += by;
     write(txn, &[(old, -1), (task(id, &title(id), *votes), 1)]).unwrap();
 }
+
+/// What live queries rely on.
+mod live {
+    use fdb::{Error, EvictionReason, SqlResult, StatementKind};
+
+    use super::*;
+
+    /// Keeps a table watched. No row can meet the condition, and fdb skips the view in each commit.
+    const KEEPER: &str =
+        "CREATE MATERIALIZED VIEW keeper IN MEMORY (contents = none, limit_bytes = 1048576)
+         AS SELECT id FROM tasks WHERE id = 0 AND id = 1";
+
+    fn open_live(path: &Path) -> Arc<Database> {
+        let mut config = DbConfig {
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        config.exec.in_memory_view_user_budget_bytes = 64 << 20;
+        config.exec.user_views_in_memory_only = true;
+        config.exec.in_memory_view_default_limit_step_ms = 50;
+        config.exec.in_memory_view_user_limit_step_ms = 50;
+        let db = Arc::new(Database::open(path, config).unwrap());
+        sql(&db, TASKS);
+        db
+    }
+
+    fn user(db: &Arc<Database>, name: &str, rights: &str) -> SqlSession {
+        db.change_rights(&[
+            &format!("CREATE USER {name}"),
+            &format!("GRANT {rights} ON tasks TO {name}"),
+            &format!("GRANT CREATE VIEW ON DATABASE TO {name}"),
+        ])
+        .unwrap();
+        let mut session = SqlSession::new(Arc::clone(db));
+        session.set_allowed(&[StatementKind::Query, StatementKind::Schema]);
+        session.set_user(Some(name)).unwrap();
+        session
+    }
+
+    fn insert(db: &Arc<Database>, id: i64, votes: i64) {
+        sql(
+            db,
+            &format!("INSERT INTO tasks VALUES ({id}, 't{id}', {votes})"),
+        );
+    }
+
+    fn view(session: &mut SqlSession, name: &str, query: &str) -> fdb::Result<SqlResult> {
+        session.execute(&format!(
+            "CREATE MATERIALIZED VIEW {name} IN MEMORY AS {query}"
+        ))
+    }
+
+    /// The rows of the next change, or `None` if there is none.
+    fn next(reader: &mut fdb::ViewReader) -> fdb::Result<Option<(u64, usize)>> {
+        let Some(mut change) = reader.next_batch()? else {
+            return Ok(None);
+        };
+        let mut rows = 0;
+        while let Some(batch) = change.rows.next_batch()? {
+            rows += batch.num_rows();
+        }
+        Ok(Some((change.commit_ts, rows)))
+    }
+
+    #[test]
+    fn only_the_first_view_of_a_table_lets_a_commit_fail() {
+        for keep in [false, true] {
+            let dir = TempDir::new();
+            let db = open_live(&dir.0);
+            if keep {
+                sql(&db, KEEPER);
+            }
+            let mut app = user(&db, "app", "SELECT");
+            let mut txn = db.begin_owned_txn();
+            write(&mut txn, &[(task(1, "a", 0), 1)]).unwrap();
+            view(&mut app, "live", "SELECT id FROM tasks").unwrap();
+            let committed = txn.commit();
+            if keep {
+                committed.unwrap();
+            } else {
+                assert!(
+                    matches!(committed, Err(Error::CdcConsumerRaced { .. })),
+                    "{committed:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_reader_only_ends_if_its_user_reads_something_else() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut one = user(&db, "one", "SELECT, UPDATE");
+        let mut two = user(&db, "two", "SELECT");
+        view(&mut one, "v1", "SELECT id FROM tasks WHERE votes > 0").unwrap();
+        view(&mut two, "v2", "SELECT id FROM tasks WHERE votes > 0").unwrap();
+        let (mut first, _) = one.open_view_cdc_reader_with_snapshot("v1").unwrap();
+        let (mut other, _) = two.open_view_cdc_reader_with_snapshot("v2").unwrap();
+        db.change_rights(&[
+            "REVOKE ALL ON tasks FROM one",
+            "GRANT SELECT ON tasks TO one",
+        ])
+        .unwrap();
+        assert_eq!(next(&mut first).unwrap(), None);
+        insert(&db, 1, 1);
+        assert_eq!(next(&mut first).unwrap().unwrap().1, 1);
+        insert(&db, 2, 1);
+        db.change_rights(&[
+            "REVOKE ALL ON tasks FROM one",
+            "GRANT SELECT (id, votes) ON tasks TO one",
+        ])
+        .unwrap();
+        // Also what was waiting, and it says so again and again.
+        for _ in 0..2 {
+            let ended = next(&mut first);
+            assert!(matches!(ended, Err(Error::RightsChanged(_))), "{ended:?}");
+        }
+        assert_eq!(next(&mut other).unwrap().unwrap().1, 1);
+        assert!(db.get_view("v1").is_none());
+        // The same without anything waiting, which is what a store with nothing to read sees.
+        assert_eq!(next(&mut other).unwrap().unwrap().1, 1);
+        db.change_rights(&["REVOKE ALL ON tasks FROM two"]).unwrap();
+        let ended = next(&mut other);
+        assert!(matches!(ended, Err(Error::RightsChanged(_))), "{ended:?}");
+    }
+
+    #[test]
+    fn views_go_with_their_user() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut app = user(&db, "app", "SELECT");
+        view(&mut app, "live", "SELECT id FROM tasks").unwrap();
+        let (mut reader, _) = app.open_view_cdc_reader_with_snapshot("live").unwrap();
+        db.change_rights(&["DROP USER app"]).unwrap();
+        assert!(db.get_view("live").is_none());
+        assert!(next(&mut reader).is_err());
+    }
+
+    #[test]
+    fn a_failing_view_is_given_up_and_the_commit_goes_on() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut app = user(&db, "app", "SELECT");
+        view(&mut app, "fails", "SELECT id, 1 / votes AS n FROM tasks").unwrap();
+        view(&mut app, "works", "SELECT id FROM tasks").unwrap();
+        view(
+            &mut app,
+            "slow",
+            "SELECT a.id FROM tasks a JOIN tasks b ON a.votes + b.votes < 0",
+        )
+        .unwrap();
+        let open = |name| app.open_view_cdc_reader_with_snapshot(name).unwrap().0;
+        let (mut fails, mut works, mut slow) = (open("fails"), open("works"), open("slow"));
+        insert(&db, 1, 0);
+        let reason = next(&mut fails);
+        let Err(Error::ViewEvicted {
+            reason: EvictionReason::Failed(_),
+            ..
+        }) = reason
+        else {
+            panic!("{reason:?}");
+        };
+        assert_eq!(next(&mut works).unwrap().unwrap().1, 1);
+        // As long as the row is there, it cannot be created again.
+        assert!(db.drop_view("fails").unwrap());
+        assert!(view(&mut app, "fails", "SELECT id, 1 / votes AS n FROM tasks").is_err());
+
+        sql(
+            &db,
+            "INSERT INTO tasks SELECT n + 10, 'x' || CAST(n AS VARCHAR), 1 FROM generate_series(1, 20000) AS s (n)",
+        );
+        let reason = next(&mut slow);
+        let Err(Error::ViewEvicted { reason, .. }) = reason else {
+            panic!("{reason:?}");
+        };
+        assert!(
+            matches!(
+                reason,
+                EvictionReason::TooSlow { .. } | EvictionReason::UserTooSlow { .. }
+            ),
+            "{reason:?}"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_is_not_read_fails_and_its_view_stays() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut app = user(&db, "app", "SELECT");
+        view(&mut app, "live", "SELECT id, title FROM tasks").unwrap();
+        let (mut reader, _) = app.open_view_cdc_reader_with_snapshot("live").unwrap();
+        for id in 0..6_000 {
+            insert(&db, id, 1);
+        }
+        let mut result = next(&mut reader);
+        while matches!(result, Ok(Some(_))) {
+            result = next(&mut reader);
+        }
+        assert!(
+            matches!(result, Err(Error::CdcSlotExpired { .. })),
+            "{result:?}"
+        );
+        assert!(app.open_view_cdc_reader_with_snapshot("live").is_ok());
+    }
+
+    #[test]
+    fn a_commit_that_does_not_concern_a_view_tells_its_reader_nothing() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut app = user(&db, "app", "SELECT");
+        view(&mut app, "live", "SELECT id FROM tasks WHERE votes = 7").unwrap();
+        let (mut reader, _) = app.open_view_cdc_reader_with_snapshot("live").unwrap();
+        let position = reader.position();
+        insert(&db, 1, 1);
+        assert_eq!(next(&mut reader).unwrap(), None);
+        assert_eq!(reader.position(), position);
+        insert(&db, 2, 7);
+        let last = db.latest_commit_ts();
+        assert_eq!(next(&mut reader).unwrap(), Some((last, 1)));
+        // A column that the view does not show.
+        sql(&db, "UPDATE tasks SET title = 'x' WHERE id = 2");
+        assert_eq!(next(&mut reader).unwrap(), None);
+    }
+
+    fn count(session: &mut SqlSession) -> i64 {
+        match session.execute("SELECT count(*) FROM tasks").unwrap() {
+            SqlResult::Query { rows, .. } => match rows[0][0] {
+                Value::Int64(count) => count,
+                ref other => panic!("{other:?}"),
+            },
+            _ => panic!("no rows"),
+        }
+    }
+
+    /// Once the last commit is known, all of its changes are there. A transaction that begins later
+    /// is never before the position of a reader.
+    #[test]
+    fn readers_have_everything_up_to_the_last_commit() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut app = user(&db, "app", "SELECT");
+        let create =
+            "CREATE MATERIALIZED VIEW live IN MEMORY (contents = none) AS SELECT id FROM tasks";
+        app.execute(create).unwrap();
+        let writing = Arc::clone(&db);
+        let writer = std::thread::spawn(move || (0..2_000).for_each(|id| insert(&writing, id, 1)));
+        for _ in 0..200 {
+            let mut reader = app.open_view_cdc_reader("live").unwrap();
+            let mut session = SqlSession::new(Arc::clone(&db));
+            session.execute("BEGIN").unwrap();
+            let at = session.read_ts().unwrap();
+            assert!(at >= reader.position());
+            let mut seen = count(&mut session);
+            session.execute("ROLLBACK").unwrap();
+            let last = db.latest_commit_ts();
+            let mut read = at;
+            while let Some((commit, rows)) = next(&mut reader).unwrap() {
+                if commit > at {
+                    seen += rows as i64;
+                    read = commit;
+                }
+            }
+            assert!(read >= last, "{read} {last}");
+            assert!(count(&mut session) >= seen);
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_view_has_no_parameters() {
+        let dir = TempDir::new();
+        let db = open_live(&dir.0);
+        let mut app = user(&db, "app", "SELECT");
+        assert!(view(&mut app, "live", "SELECT id FROM tasks WHERE votes = $1").is_err());
+    }
+}
