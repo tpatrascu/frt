@@ -15,7 +15,7 @@ use crate::follow::Follower;
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
-use crate::own::{Identity, Own, Person, Role, UnlimitedJob, WriteHook, keeper_bytes};
+use crate::own::{Identity, Own, Person, Role, UnlimitedJob, WriteHook};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
 use crate::turns::Source;
@@ -27,6 +27,8 @@ pub type Log = Arc<dyn Fn(AppId, &str) + Send + Sync>;
 pub struct Settings {
     /// For all queries together.
     pub memory_limit_bytes: usize,
+    /// Shared by all in-memory views, separate from query memory.
+    pub view_memory_limit_bytes: usize,
     /// For all files of the database together. `None` for no limit.
     pub max_database_bytes: Option<u64>,
     /// For the queries of all apps. If one app has long queries in all but one of them, the others
@@ -59,6 +61,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             memory_limit_bytes: 256 << 20,
+            view_memory_limit_bytes: 256 << 20,
             max_database_bytes: None,
             query_threads: 8,
             query_open_time: Duration::from_secs(30),
@@ -81,8 +84,6 @@ impl Default for Settings {
 
 /// What the live queries of an app can have together.
 const VIEWS_BYTES: usize = 64 << 20;
-/// So many apps can have live queries at the same time. fdb reserves the whole memory for each.
-const VIEWS_APPS: usize = 4;
 /// How long the live queries of an app can hold up a commit together.
 const VIEWS_MS: u32 = 50;
 
@@ -128,12 +129,14 @@ impl Store {
     ) -> Result<Self> {
         let mut config = DbConfig {
             sync_on_commit,
+            // A transaction can write before the first live query opens on its table.
+            always_buffer_logical_deltas: true,
             max_database_bytes: settings.max_database_bytes,
             ..DbConfig::default()
         };
         config.exec.memory_limit_bytes = settings.memory_limit_bytes;
         config.exec.in_memory_view_user_budget_bytes = VIEWS_BYTES;
-        config.exec.in_memory_view_budget_bytes = VIEWS_APPS * VIEWS_BYTES + keeper_bytes(&schema);
+        config.exec.in_memory_view_budget_bytes = settings.view_memory_limit_bytes;
         config.exec.in_memory_view_user_limit_step_ms = VIEWS_MS;
         config.exec.in_memory_view_default_limit_step_ms = VIEWS_MS;
         // A durable view of an app could make the commits of everybody fail.
@@ -312,6 +315,12 @@ impl Store {
     /// for tests, which copy the files.
     pub fn hold_housekeeping(&self) -> Held<'_> {
         self.housekeeping.hold()
+    }
+
+    /// Commit races and retries since open, for the simulator. The last failed
+    /// attempt counts as a race even when the retry budget is exhausted.
+    pub fn writer_races(&self) -> (u64, u64) {
+        self.writer.races()
     }
 
     /// Only for tests.

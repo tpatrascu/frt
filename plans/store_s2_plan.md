@@ -38,6 +38,8 @@ B, C and D do not depend on each other. **Until C is done, everything works,** b
 
 ## 2. What was checked beforehand
 
+**Historical measurements.** These predate fdb's logical delta buffering and lazy view budgets. See [FDB2 C](improvements_for_fdb2_results.md#c--first-views-and-memory) for the current checks.
+
 I tested fdb with a separate program that used it like the store would: views in memory, created as a user, with a pool of 64 MiB. The table had 100,000 rows unless noted. **Other programs used the computer heavily** (load of 15 to 32 on 16 processors), so the times are too high rather than too low. The files were in memory, without a disk sync.
 
 **One view for many parameters does not work for large tables.** This is the design in [section 4.2](../specs/frt_store.md#42-one-view-for-many-parameters) of the spec:
@@ -56,7 +58,7 @@ I tested fdb with a separate program that used it like the store would: views in
 
 | Fact | Consequence |
 | --- | --- |
-| **Creating the first view on a table lets a commit fail** with `CdcConsumerRaced`, if its transaction has already written. In 100 attempts during constant writing, 61 commits failed. With another view on the table, none of 42,504 did. fdb's code says the same: only a table without any view or reader is affected | The store keeps one empty view on each shared table ([D5](#4-decisions-and-one-change-in-fdb)) |
+| **Creating the first view on a table lets a commit fail** with `CdcConsumerRaced`, if its transaction has already written. In 100 attempts during constant writing, 61 commits failed. With another view on the table, none of 42,504 did. fdb's code says the same: only a table without any view or reader is affected | With buffering off this remains the control for [D5](#4-decisions-and-one-change-in-fdb) |
 | **The time limit of a view does not count while it is created.** One join took 71 s. Cancelling works: it ended 3 to 8 ms later, also for a view over the whole table | Creating a view counts as a query, with the 2 s of S1 |
 | A view that exceeds a limit of 10 ms in a commit is given up, and the commit succeeds. Together with writing 2,000 rows, this commit took 44 ms, and 83 ms with a limit of 50 ms | As documented |
 | `set_view_step_limit` replaces the limit for one transaction, but **then the limit for all views of a user together does not count** | The store never uses it. 100 views with 50 ms each could take 5 s |
@@ -117,7 +119,7 @@ follow      all snapshots there? then one bundle with everything up to V
 | **D2** | **Views get the values of the parameters written into their text.** Only for lists does the store take conditions out and check them itself | Parameters work everywhere, also in a join. The code that splits a query only handles one table | Split queries with joins and groups too, as in the spec. Then they have the memory problem of one large view |
 | **D3** | **Apps do not share views.** Only equal queries of the same app do | Memory and time are counted for whoever causes them. No app can end the live queries of another, or notice that it exists. Much simpler | As in the spec: saves memory if two apps have the same query, the same values and the same rights, which will be rare |
 | **D4** | **Changes are merged by the whole row,** not by the key. The store does not check whether a live query has a key | Always correct, also for rows that occur twice. A wrong key only harms the app that declares it | Find a key for every query, and refuse some joins that would work |
-| **D5** | **One empty view of the store on each shared table,** as long as the store is open | Otherwise, opening a live query lets changes of others fail. Costs about 0.02 ms per commit | Repeat the failed change. The store does that too if it happens anyway |
+| **D5** | **Enable `always_buffer_logical_deltas` when opening the store.** Keep the bounded writer retry and count races before retrying | The first reader gets changes even from a transaction that wrote before it opened | The former empty host views kept every table watched and added about 0.02 ms per commit in the historical measurements |
 | **D6** | **If a view is given up, the store creates it again once by itself.** If that happens again within a minute, the query ends and the app is told why. For 10 s after that, the app cannot create views | One large change should not empty the screen. A query that is always too slow must not come back all the time | Tell the app each time, as in the spec |
 | **D7** | **The views of an app get 50 ms per commit,** together | Commits of 2,000 rows need some time: a single filter needs 7 ms for them. An app can thus slow each commit by 50 ms, but not stop it | 10 ms protects better, but ordinary lists would be given up at every import |
 
@@ -136,7 +138,7 @@ follow      all snapshots there? then one bundle with everything up to V
 ## 5. A — Groups and bundles
 
 1. Give each app the right `CREATE VIEW` with its grant, and keep the kind `Schema` forbidden for all of its own SQL. Only the session that creates a view allows it. The store chooses the names, `frt_live_1`, and never uses one twice.
-2. Create the empty views of D5 when the store is opened. They belong to the store, so no app can follow them. If a change still fails with `CdcConsumerRaced`, the writer repeats it, at most three times.
+2. Enable buffering as in D5. Opening a store creates no views. The writer still retries `CdcConsumerRaced` at most three times. Any race, even one resolved by retrying, fails the live simulation.
 3. Register live queries with the package, as a list of their own. Checked at installation: rights, types of parameters, and whether fdb can keep the query up to date. `ORDER BY` without `LIMIT`, time and random values are refused.
 4. Write `shape.rs`. It puts values into the text with the parser of `sqlparser`, never by joining strings, and parses the result again to compare it, as `grant.rs` does. Text, bytes, times, `NULL`, `NaN` and infinity get a `CAST` to the declared type.
 5. Write `live.rs`:
@@ -217,7 +219,7 @@ There is also a weaker startup race in `frt-store/src/inbox.rs`: `Wake::belongs_
    | `Panicked` | `Internal`. Keep the panic text in the host log |
 
    `UserTooSlow` can also end views of the same app that were not slow. They are created again in the same way.
-4. **Memory of fdb.** It reserves the whole pool for each app with a view, so its standard value of 256 MiB is enough for four apps. Set 1 GiB, for 16 apps. This is only a limit. What is really used is measured in phase F. The next app with a view gets `Busy`.
+4. **Memory of fdb.** Start with 256 MiB shared across all views and 64 MiB per user. Query memory is separate. fdb charges actual allocations. The [32-user check](improvements_for_fdb2_results.md#c--first-views-and-memory) used 4,243,712 bytes under a 64 MiB shared ceiling. Use the larger workloads in phase F to tune that ceiling. Global query or view pressure gives `Busy`. An individual statement, view or user's pool exceeding its own limit gives `TooLarge`.
 5. If a reader fails with `CdcSlotExpired`, the thread was too slow. The query gets a new snapshot, and the log a line.
 
 **Exit check.** Every limit and every reason has a test that reaches it. Changing the rights 1,000 times during writes and `take` never delivers a hidden row or column, also not in the buffers. Changing the rights of one app never gives another one a `Snapshot`. An app that never calls `take` uses less than its limits after 100,000 commits, and is up to date again with one bundle. A view that is always too slow comes back at most as often as D6 says.
@@ -294,7 +296,7 @@ Needs [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-content
    | 11 | Put a text with a quotation mark into the SQL without escaping it |
    | 12 | Let `NULL = NULL` match when comparing taken-out conditions |
    | 13 | Forget the `-1` when a row leaves a list |
-   | 14 | Leave out the empty view of D5 and the repetition |
+   | 14 | Disable logical delta buffering in D5 and leave the retry enabled. The race counter must detect a retried commit |
    | 15 | Leave a view behind after the last live query |
    | 16 | Create a view again without the pause of D6 |
    | 17 | Apply parts of a bundle with `more` one by one |

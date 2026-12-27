@@ -93,11 +93,6 @@ impl Shared {
         self.removed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn query_memory(&self) -> usize {
-        let bytes = self.query_memory_bytes.load(Ordering::Relaxed);
-        usize::try_from(bytes).unwrap_or(usize::MAX)
-    }
-
     pub(crate) fn query_time(&self) -> Duration {
         Duration::from_millis(self.query_ms.load(Ordering::Relaxed))
     }

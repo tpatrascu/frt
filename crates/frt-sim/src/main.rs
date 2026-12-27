@@ -236,7 +236,11 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             statements.too_rare(),
         ),
         Test::Twins => (twins.calls, twins.all(), twins.too_rare()),
-        Test::Live => (live.steps, live.all(), live.too_rare()),
+        Test::Live => {
+            let mut counts = live.all();
+            counts.extend(live.writer_counts());
+            (live.steps, counts, live.too_rare())
+        }
         Test::IpcDecode => (ipc_decode.inputs, ipc_decode.all(), ipc_decode.too_rare()),
         Test::IpcRuns => (ipc_runs.steps, ipc_runs.all(), ipc_runs.too_rare()),
         Test::AppTable => (app_table.steps, app_table.all(), app_table.too_rare()),

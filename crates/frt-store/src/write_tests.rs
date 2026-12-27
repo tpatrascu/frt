@@ -1372,9 +1372,11 @@ fn a_batch_is_repeated_after_a_race() {
     let new = |id| vec![insert(id, &[("title", text("x"))])];
     races(&test, 3);
     test.commit(new(100));
+    assert_eq!(test.store.writer_races(), (3, 3));
     let before = content(&test.store);
     races(&test, 4);
     assert_eq!(test.submit(new(101)), Err(Answer::Internal));
+    assert_eq!(test.store.writer_races(), (7, 6));
     assert_eq!(content(&test.store), before);
     assert_eq!(test.logged.take().len(), 1);
     assert!(!test.store.needs_reopening());

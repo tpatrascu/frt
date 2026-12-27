@@ -4,6 +4,8 @@ Belongs to the [plan](store_s2_plan.md). Each phase adds a section.
 
 ## A — Groups and bundles
 
+**Historical results.** The empty host views and the four-app reservation limit below applied to fdb `2c54a2b`. [FDB2 C](improvements_for_fdb2_results.md#c--first-views-and-memory) replaces both and records the new measurements.
+
 **Built** on 2026-12-27 with fdb `2c54a2b`. [One random run hung](#solved-a-run-that-hung), which is fixed. An app can open a group, add, change and remove live queries, and take bundles. Everything runs inside the process. Rights that change, limits, and views that fdb gives up follow in phase B, and regions in phase D.
 
 | Exit check | Result |
@@ -110,6 +112,6 @@ After the random runs, only one type in `source.rs` was put into a `Box`. The te
 - **First:** the checks above that are missing.
 - **B:** A live query on a view that fdb has given up ends at once with its reason. The second attempt of D6 is missing. So are the limits for waiting changes and for snapshots.
 - **B:** After a change of rights that touches a live query, it ends with `Revoked`, also if it would still be allowed. Changes that already wait are still delivered.
-- **B:** The memory of fdb is enough for the views of four apps. The next app gets an error that does not say `Busy` yet.
+- **B (resolved in FDB2 C):** The old fdb reservation held space for four apps. A fifth app received the wrong error.
 - **C:** Each list has a view of its own.
 - **E:** The random runs have one app. Three apps, twins and a hostile app follow there.

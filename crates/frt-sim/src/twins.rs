@@ -1020,8 +1020,127 @@ fn towards(schema: &Schema, from: &Tables, to: &Tables) -> Vec<Step> {
     steps.collect()
 }
 
+/// The visible rows are identical. Only the host knows how much memory is in
+/// use, who owns the other views and where the two global limits are.
+fn memory_pressure(schema: &Schema, mib: usize) -> Result {
+    use fdb::{Error as Fdb, MemoryLimitScope, SqlSession};
+    use frt_store::bundle::Change as LiveChange;
+    use frt_store::schema::StoreSchema;
+    use frt_store::store::Settings;
+    use std::sync::Arc;
+
+    const LIVE: &str = "SELECT id, note FROM tasks";
+    const ROWS: usize = 2048;
+    let dir = TempDir::new();
+    let settings = Settings {
+        memory_limit_bytes: mib << 20,
+        view_memory_limit_bytes: mib << 20,
+        log: Arc::new(|_, _| {}),
+        ..Settings::default()
+    };
+    let tables = StoreSchema::new(schema.clone(), crate::apps::defaults()).map_err(text)?;
+    let store = Store::open_unsynced(dir.path(), tables, ME, settings).map_err(text)?;
+    let grant = everything(schema);
+    let hidden = [AppId(mib as u64), AppId(mib as u64 + 1)];
+    for id in hidden {
+        store.install(id, &grant, &[]).map_err(text)?;
+    }
+    let package = Package {
+        queries: &[Query::new(
+            "SELECT length(string_agg(note, '')) FROM tasks",
+            &[],
+        )],
+        live: &[Query::new(LIVE, &[])],
+        ..Package::default()
+    };
+    let app = store.install(APP, &grant, package).map_err(text)?;
+    let held = store
+        .run_unlimited(Box::new(move |db| {
+            let sql = format!(
+                "INSERT INTO tasks (space, id, title, note)
+            SELECT 1, n, CAST(n AS VARCHAR), '{}' FROM generate_series(1, {ROWS}) AS s(n)",
+                "x".repeat(1024)
+            );
+            SqlSession::new(Arc::clone(db)).execute(&sql)?;
+            let mut held = db.memory_manager().reserve("another query", None);
+            held.try_grow((mib << 20) - (128 << 10))?;
+            fdb::Result::Ok(held)
+        }))
+        .ok_or("closed during setup")?
+        .map_err(text)?;
+    if ask(&app, 0, &[]) != Err(Answer::Busy) {
+        return Err("global query pressure did not give Busy".into());
+    }
+    drop(held);
+    if ask(&app, 0, &[]) != Ok(vec![vec![Value::Int64((ROWS * 1024) as i64)]]) {
+        return Err("query failed after releasing memory".into());
+    }
+
+    // Fill the global pool with views in two other users, keeping both
+    // below their personal limits. The next identical view cannot fit.
+    let names = store
+        .run_unlimited(Box::new(move |db| {
+            let mut names = vec![];
+            for i in 0..64 {
+                let mut session = SqlSession::new(Arc::clone(db));
+                let user = hidden[i % 2].0;
+                session.set_user(Some(&format!("app_{user}")))?;
+                let name = format!("private_{user}_{i}");
+                let sql = format!("CREATE MATERIALIZED VIEW {name} IN MEMORY AS {LIVE}");
+                match session.execute(&sql) {
+                    Ok(_) => names.push(name),
+                    Err(Fdb::MemoryLimitExceeded {
+                        scope: MemoryLimitScope::GlobalViewPool,
+                        ..
+                    }) => break,
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(names)
+        }))
+        .ok_or("closed while filling view memory")?
+        .map_err(text)?;
+    let (wake, ready) = std::sync::mpsc::channel();
+    let group = app
+        .open_group(move || {
+            let _ = wake.send(());
+        })
+        .map_err(|answer| format!("{answer:?}"))?;
+    let snapshot = || -> Result<LiveChange> {
+        let live = group.add(0, &[]).map_err(|answer| format!("{answer:?}"))?;
+        ready.recv_timeout(Duration::from_secs(10)).map_err(text)?;
+        let mut bundle = group.take().map_err(|answer| format!("{answer:?}"))?;
+        if bundle.parts.len() != 1 || bundle.parts[0].live != live {
+            return Err("unexpected live parts under memory pressure".into());
+        }
+        Ok(bundle.parts.remove(0).change)
+    };
+    if !matches!(snapshot()?, LiveChange::Ended(Answer::Busy)) {
+        return Err("global view pressure did not give Busy".into());
+    }
+    store
+        .run_unlimited(Box::new(move |db| {
+            names
+                .iter()
+                .try_for_each(|name| db.drop_view(name).map(drop))
+        }))
+        .ok_or("closed while releasing view memory")?
+        .map_err(text)?;
+    match snapshot()? {
+        LiveChange::Snapshot(rows) if rows.iter().map(|b| b.num_rows()).sum::<usize>() == ROWS => {
+            Ok(())
+        }
+        _ => Err("live query failed after releasing memory".into()),
+    }
+}
+
 /// 5 to 14 random calls.
 pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
+    // One deterministic pair per simulation, alongside the random pairs.
+    if counts.calls == 0 {
+        memory_pressure(schema, 64)?;
+        memory_pressure(schema, 80)?;
+    }
     let mut rng = Rng::new(!seed);
     let count = 5 + rng.below(10);
     let steps = Seeded::some(&mut rng, count);

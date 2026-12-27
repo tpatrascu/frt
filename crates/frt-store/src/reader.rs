@@ -612,11 +612,7 @@ async fn run(call: Arc<Call>) -> Result<(), Answer> {
                 (err, answer)
             }
             Failure::Running(err) => {
-                let answer = if is_shortage(app, &err) {
-                    Answer::Busy
-                } else {
-                    answer(&err)
-                };
+                let answer = answer(&err);
                 (err, answer)
             }
             Failure::Interrupted => return ask_again(&call, &mut session),
@@ -723,15 +719,6 @@ fn begin<'a>(
         first,
         second,
     })
-}
-
-/// Whether other queries have used up the memory, so that this one can work later. What it had
-/// itself is free again.
-pub(crate) fn is_shortage(app: &Inner, err: &fdb::Error) -> bool {
-    let (own, limit) = (&app.own, app.shared.query_memory());
-    // The error does not say reliably which limit was reached.
-    matches!(err, fdb::Error::MemoryLimitExceeded { .. })
-        && own.query_memory().saturating_add(limit) > own.max_query_memory()
 }
 
 /// The answer to a query that a change of rights has interrupted: `Busy` if the app can simply

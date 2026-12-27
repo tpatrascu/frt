@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -90,6 +91,8 @@ pub(crate) struct Writer {
     queues: Mutex<Queues>,
     work: Condvar,
     room: Mutex<Room>,
+    races: AtomicU64,
+    retries: AtomicU64,
     follower: Arc<Follower>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -113,6 +116,8 @@ impl Writer {
             }),
             work: Condvar::new(),
             room: Mutex::default(),
+            races: AtomicU64::default(),
+            retries: AtomicU64::default(),
             follower,
             thread: Mutex::new(None),
         });
@@ -132,6 +137,13 @@ impl Writer {
             })?;
         *lock(&writer.thread) = Some(thread);
         Ok(writer)
+    }
+
+    pub(crate) fn races(&self) -> (u64, u64) {
+        (
+            self.races.load(Ordering::Relaxed),
+            self.retries.load(Ordering::Relaxed),
+        )
     }
 
     fn work(&self) {
@@ -418,8 +430,13 @@ impl Writer {
             // Long rows that are hidden from the app take their time only here.
             let saved = (ready.tx).save(computed, app, (session, number), used, call.token);
             match saved {
-                // Should not happen, because the store follows every table from the beginning.
-                Err(Error::Raced) if left > 0 => {}
+                Err(Error::Raced) => {
+                    self.races.fetch_add(1, Ordering::Relaxed);
+                    if left == 0 {
+                        return Err(Error::Raced.into());
+                    }
+                    self.retries.fetch_add(1, Ordering::Relaxed);
+                }
                 saved => return Ok(Submitted::Committed { version: saved? }),
             }
         }

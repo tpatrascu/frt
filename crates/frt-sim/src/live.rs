@@ -12,17 +12,20 @@ use std::time::{Duration, Instant};
 use fdb::{Database, ExecBatch, SqlSession};
 use frt_store::answer::Answer;
 use frt_store::app::{App, Package, Query};
+use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::bundle::{Bundle, Change, LiveId};
 use frt_store::errors::Error;
 use frt_store::grant::AppId;
 use frt_store::live::Group;
+use frt_store::own::Role;
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
+use frt_sync::change::Op;
 use frt_sync::schema::{ColumnType, Schema};
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
 use frt_sync::value::{Row, Value};
 
-use crate::apps::{ME, RIGHTS, defaults};
+use crate::apps::{ME, OTHER, RIGHTS, defaults};
 use crate::rng::Rng;
 use crate::store::TempDir;
 
@@ -132,6 +135,9 @@ const QUERIES: [(&str, &str, &[ColumnType]); 18] = [
 pub struct Counts {
     pub steps: u64,
     commits: u64,
+    submissions: u64,
+    races: u64,
+    retries: u64,
     bundles: u64,
     snapshots: u64,
     deltas: u64,
@@ -178,7 +184,15 @@ impl Counts {
                 all.push((name, self.kinds.get(name).copied().unwrap_or(0)));
             }
         }
+        all.push(("app submissions", self.submissions));
         all
+    }
+
+    pub fn writer_counts(&self) -> [(&'static str, u64); 2] {
+        [
+            ("writer races", self.races),
+            ("writer retries", self.retries),
+        ]
     }
 
     pub fn too_rare(&self) -> Vec<&'static str> {
@@ -338,6 +352,7 @@ struct World<'a> {
     store: &'a Store,
     schema: &'a Schema,
     app: &'a App,
+    writer: App,
     group: Group,
     told: Arc<AtomicUsize>,
     /// What `told` was after the last bundle.
@@ -352,6 +367,29 @@ impl World<'_> {
     fn write(&self, writes: Vec<Write>) -> Result {
         let done = (self.store).run_unlimited(Box::new(move |db| commit(db, &writes)));
         done.unwrap_or_else(|| Err("the store writes nothing anymore".into()))
+    }
+
+    /// Submit while the new view opens. Host SQL uses only keys 0 through 5.
+    fn submit(&self, number: u64) -> Result {
+        let row = RowStep {
+            table: "tasks".into(),
+            op: Op::Insert,
+            key: vec![Value::UInt64(1), Value::UInt64(100 + number)],
+            set: vec![("title".into(), Value::Text("submitted".into()))],
+            add: vec![],
+            expect: vec![],
+        };
+        let batch = ChangeBatch {
+            steps: vec![BatchStep::Row(row)],
+        };
+        let result = self
+            .writer
+            .submit(1, number, batch)
+            .and_then(|pending| pending.wait());
+        match result {
+            Ok(Submitted::Committed { .. }) => Ok(()),
+            other => Err(format!("writer submission {number}: {other:?}")),
+        }
     }
 
     fn random_values(&self, rng: &mut Rng, number: usize) -> Vec<Value> {
@@ -524,7 +562,7 @@ impl World<'_> {
         Ok(())
     }
 
-    fn step(&mut self, rng: &mut Rng, counts: &mut Counts) -> Result {
+    fn step(&mut self, step: usize, rng: &mut Rng, counts: &mut Counts) -> Result {
         counts.steps += 1;
         let ids: Vec<_> = self.lives.keys().copied().collect();
         let refused = |answer: Answer| format!("a call was refused: {answer:?}");
@@ -569,6 +607,9 @@ impl World<'_> {
                 if live.is_some() {
                     return Err("two queries have the same number".into());
                 }
+                self.submit(step as u64)?;
+                counts.submissions += 1;
+                counts.commits += 1;
                 // While its rows are read.
                 for _ in 0..rng.below(6) {
                     self.write(vec![random_write(rng, self.schema)])?;
@@ -622,6 +663,15 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     let store =
         store_schema.and_then(|schema| Store::open_unsynced(dir.path(), schema, ME, settings));
     let store = store.map_err(|err| err.to_string())?;
+    store
+        .create_space(1, OTHER)
+        .map_err(|err| err.to_string())?;
+    store
+        .set_role(1, ME.person, Some(Role::Writer))
+        .map_err(|err| err.to_string())?;
+    let writer = store
+        .install(AppId(2), &RIGHTS[0].grant(&tables), &[])
+        .map_err(|err| err.to_string())?;
     let rights = if rng.percent(50) {
         &RIGHTS[0]
     } else {
@@ -656,6 +706,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         store: &store,
         schema: &tables,
         app: &app,
+        writer,
         group: group.map_err(|answer| format!("no group: {answer:?}"))?,
         told,
         told_before: 0,
@@ -663,10 +714,16 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         lives: BTreeMap::new(),
         version: 0,
     };
-    for _ in 0..STEPS {
-        world.step(&mut rng, counts)?;
+    let result = (1..=STEPS)
+        .try_for_each(|step| world.step(step, &mut rng, counts))
+        .and_then(|()| world.settle(counts));
+    let (races, retries) = store.writer_races();
+    counts.races += races;
+    counts.retries += retries;
+    if races != 0 || retries != 0 {
+        return Err(format!("{races} writer races, {retries} retries"));
     }
-    world.settle(counts)?;
+    result?;
     drop(world);
     wait_for_views(&store, 0)
 }
@@ -676,8 +733,7 @@ fn wait_for_views(store: &Store, count: usize) -> Result {
     let begin = Instant::now();
     loop {
         let views = store.run_unlimited(Box::new(|db| db.list_views()));
-        let mut views = views.ok_or("the store writes nothing anymore")?;
-        views.retain(|name| name.starts_with("frt_live_"));
+        let views = views.ok_or("the store writes nothing anymore")?;
         if views.len() == count {
             return Ok(());
         }

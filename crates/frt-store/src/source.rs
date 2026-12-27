@@ -10,7 +10,7 @@ use fdb::{CancelToken, ExecBatch, ViewReader, ViewRows};
 use crate::answer::{Answer, answer, is_outdated};
 use crate::app::{Inner, REPEATS, UserSession};
 use crate::inbox::Reply;
-use crate::reader::{Job, Pause, is_shortage};
+use crate::reader::{Job, Pause};
 use crate::waiting::{Weighted, rows_of};
 
 /// All rows of a live query.
@@ -156,16 +156,9 @@ fn in_session<T>(
     token: &CancelToken,
     mut call: impl FnMut(&mut UserSession) -> fdb::Result<T>,
 ) -> Result<T, Answer> {
-    let failed = |err: &fdb::Error| {
-        if is_shortage(app, err) {
-            Answer::Busy
-        } else {
-            answer(err)
-        }
-    };
     let mut session = app.reading_session().map_err(|err| {
         app.write_text(&err.to_string());
-        failed(&err)
+        answer(&err)
     })?;
     session.fdb.set_cancel_token(Some(token.clone()));
     let mut result = session.set_limits(&app.shared);
@@ -192,7 +185,7 @@ fn in_session<T>(
             if !token.is_cancelled() {
                 app.write_log(&session, &err);
             }
-            Err(failed(&err))
+            Err(answer(&err))
         }
     };
     app.put_back(session);

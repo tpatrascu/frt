@@ -1,6 +1,6 @@
 //! What an app learns when a call fails.
 
-use fdb::{Error as Fdb, EvictionReason};
+use fdb::{Error as Fdb, EvictionReason, MemoryLimitScope};
 
 /// The fixed list of errors for apps. They contain no text, so they cannot name anything hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +65,14 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
             EvictionReason::Panicked(_) => Answer::Internal,
         },
 
-        Fdb::MemoryLimitExceeded { .. }
-        | Fdb::SpillLimitExceeded { .. }
+        Fdb::MemoryLimitExceeded { scope, .. } => match scope {
+            MemoryLimitScope::Global | MemoryLimitScope::GlobalViewPool => Answer::Busy,
+            MemoryLimitScope::Statement
+            | MemoryLimitScope::View
+            | MemoryLimitScope::UserViewPool => Answer::TooLarge,
+        },
+
+        Fdb::SpillLimitExceeded { .. }
         | Fdb::RecursionLimitExceeded { .. }
         | Fdb::ViewMemoryExceeded { .. } => Answer::TooLarge,
 
@@ -141,4 +147,52 @@ pub(crate) fn answer_to_preparing_again(err: &Fdb) -> Answer {
         Answer::Denied | Answer::NotFound | Answer::Invalid => Answer::Revoked,
         other => other,
     }
+}
+
+#[test]
+fn memory_refusals_depend_only_on_the_budget_that_refused() {
+    use MemoryLimitScope::*;
+    use fdb::exec::spill::{MemoryManager, MemoryReservation, ViewMemoryBudget};
+    use fdb_query::types::UserId;
+    use std::sync::Arc;
+
+    fn refused(
+        held: &mut MemoryReservation,
+        bytes: usize,
+        expected: MemoryLimitScope,
+        result: Answer,
+    ) {
+        let err = held.try_grow(bytes).unwrap_err();
+        assert!(
+            matches!(err, Fdb::MemoryLimitExceeded { scope, .. } if scope == expected),
+            "{err:?}"
+        );
+        assert_eq!(answer(&err), result);
+    }
+
+    let global = Arc::new(MemoryManager::new(100, 1.0));
+    let statement = Arc::new(MemoryManager::child(Arc::clone(&global), 80, 1.0));
+    let mut query = statement.reserve("query", None);
+    let mut other = global.reserve("other", None);
+    other.try_grow(50).unwrap();
+    refused(&mut query, 81, Statement, Answer::TooLarge);
+    refused(&mut query, 60, Global, Answer::Busy);
+    drop(other);
+    query.try_grow(60).unwrap();
+
+    let budget = Arc::new(ViewMemoryBudget::new(120, 100));
+    let view = |user, limit| {
+        let manager = budget.memory_for_view(Some(UserId(user)), limit).unwrap();
+        Arc::new(manager).reserve("view", None)
+    };
+    let mut first = view(1, 80);
+    let mut second = view(1, 80);
+    let mut hidden = view(2, 80);
+    first.try_grow(60).unwrap();
+    refused(&mut second, 81, View, Answer::TooLarge);
+    refused(&mut second, 50, UserViewPool, Answer::TooLarge);
+    hidden.try_grow(50).unwrap();
+    refused(&mut second, 20, GlobalViewPool, Answer::Busy);
+    drop(hidden);
+    second.try_grow(20).unwrap();
 }

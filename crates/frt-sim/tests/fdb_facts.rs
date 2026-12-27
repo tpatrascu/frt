@@ -288,14 +288,14 @@ mod live {
 
     use super::*;
 
-    /// Keeps a table watched. No row can meet the condition, and fdb skips the view in each commit.
-    const KEEPER: &str =
-        "CREATE MATERIALIZED VIEW keeper IN MEMORY (contents = none, limit_bytes = 1048576)
-         AS SELECT id FROM tasks WHERE id = 0 AND id = 1";
-
     fn open_live(path: &Path) -> Arc<Database> {
+        open_buffering(path, false)
+    }
+
+    fn open_buffering(path: &Path, buffer: bool) -> Arc<Database> {
         let mut config = DbConfig {
             sync_on_commit: false,
+            always_buffer_logical_deltas: buffer,
             ..DbConfig::default()
         };
         config.exec.in_memory_view_user_budget_bytes = 64 << 20;
@@ -346,26 +346,27 @@ mod live {
     }
 
     #[test]
-    fn only_the_first_view_of_a_table_lets_a_commit_fail() {
-        for keep in [false, true] {
+    fn buffering_includes_a_write_before_the_first_view() {
+        for buffer in [false, true] {
             let dir = TempDir::new();
-            let db = open_live(&dir.0);
-            if keep {
-                sql(&db, KEEPER);
-            }
+            let db = open_buffering(&dir.0, buffer);
             let mut app = user(&db, "app", "SELECT");
             let mut txn = db.begin_owned_txn();
             write(&mut txn, &[(task(1, "a", 0), 1)]).unwrap();
             view(&mut app, "live", "SELECT id FROM tasks").unwrap();
+            let (mut reader, mut snapshot) =
+                app.open_view_cdc_reader_with_snapshot("live").unwrap();
+            assert!(snapshot.next_batch().unwrap().is_none());
             let committed = txn.commit();
-            if keep {
-                committed.unwrap();
+            if buffer {
+                assert_eq!(next(&mut reader).unwrap(), Some((committed.unwrap(), 1)));
             } else {
                 assert!(
                     matches!(committed, Err(Error::CdcConsumerRaced { .. })),
                     "{committed:?}"
                 );
             }
+            assert_eq!(next(&mut reader).unwrap(), None);
         }
     }
 

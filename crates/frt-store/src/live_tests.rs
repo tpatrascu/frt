@@ -175,8 +175,8 @@ impl Test {
 
     fn wait_views(&self, count: usize) {
         let begin = Instant::now();
-        while self.store.own().live_views().len() != count {
-            let views = self.store.own().live_views();
+        while self.store.own().views().len() != count {
+            let views = self.store.own().views();
             assert!(begin.elapsed() < Duration::from_secs(20), "{views:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -236,7 +236,7 @@ fn equal_queries_share_a_view_that_goes_with_the_last_one() {
     test.wait_views(1);
     drop(test.group);
     let begin = Instant::now();
-    while !test.store.own().live_views().is_empty() {
+    while !test.store.own().views().is_empty() {
         assert!(begin.elapsed() < Duration::from_secs(20));
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -395,7 +395,7 @@ fn a_panic_ends_only_this_group() {
     assert_eq!(group.change(live, &[]), Err(Answer::Internal));
     assert!(matches!(group.take(), Err(Answer::Internal)));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    let views = || test.store.own().live_views().len();
+    let views = || test.store.own().views().len();
     while views() != 0 {
         assert!(begin.elapsed() < Duration::from_secs(20), "a view is left");
         std::thread::sleep(Duration::from_millis(1));
@@ -431,17 +431,75 @@ fn an_app_with_a_query_that_nobody_can_follow_is_not_installed() {
     }
 }
 
+#[test]
+fn thirty_two_users_share_one_view_budget() {
+    use crate::store::Settings;
+    use crate::test_store::{Logged, open_with};
+
+    let dir = TempDir::new();
+    let settings = Settings {
+        view_memory_limit_bytes: 64 << 20,
+        ..Settings::default()
+    };
+    let store = open_with(dir.path(), &Logged::default(), settings);
+    assert!(store.own().views().is_empty());
+    fill(&store);
+    let live = queries(&["SELECT title FROM tasks"]);
+    let mut groups = Vec::new();
+    for id in 1..=32 {
+        let package = Package {
+            live: &live,
+            ..Package::default()
+        };
+        let app = store.install(AppId(id), &reports(), package).unwrap();
+        let group = app.open_group(|| {}).unwrap();
+        let id = group.add(0, &[]).unwrap();
+        let mut seen = Seen::default();
+        seen.load(&group, id);
+        assert_eq!(seen.titles(id), ["Paint"]);
+        groups.push((group, id, seen));
+    }
+    let stats = store
+        .run_unlimited(Box::new(|db| db.stats().in_memory_views))
+        .unwrap();
+    eprintln!("32 users: {stats:?}");
+    assert_eq!((stats.views, stats.user_pools), (32, 32));
+    assert_eq!(
+        (stats.budget_bytes, stats.user_budget_bytes),
+        (64 << 20, 64 << 20)
+    );
+    assert!(stats.claimed_bytes > 0 && stats.claimed_bytes < stats.budget_bytes);
+    assert_eq!(stats.claimed_bytes, stats.user_pools_used_bytes);
+
+    store
+        .own()
+        .run("INSERT INTO tasks (space, id, title) VALUES (7, 3, 'Clean')");
+    store.follower().committed();
+    for (group, id, mut seen) in groups {
+        let bundle = group.take().unwrap();
+        assert!(
+            matches!(&bundle.parts[..], [part] if part.live == id && matches!(part.change, Change::Delta(_)))
+        );
+        seen.apply(bundle);
+        assert_eq!(seen.titles(id), ["Clean", "Paint"]);
+    }
+}
+
 /// An app cannot create views itself, although its user has the right.
 #[test]
 fn sql_of_an_app_creates_no_view() {
     let test = begin(&reports());
+    let own = test.store.own();
+    assert!(own.views().is_empty());
+    own.run("CREATE MATERIALIZED VIEW host_titles IN MEMORY AS SELECT title FROM tasks");
     for sql in [
         "CREATE MATERIALIZED VIEW mine IN MEMORY AS SELECT title FROM tasks",
-        "DROP MATERIALIZED VIEW frt_watch_0",
-        "SELECT * FROM frt_watch_0",
+        "DROP MATERIALIZED VIEW host_titles",
+        "SELECT * FROM host_titles",
     ] {
         let package = queries(&[sql]);
         assert!(test.store.open_app(APP, &package).is_err(), "{sql}");
+        assert_eq!(own.views(), ["host_titles"]);
     }
 }
 

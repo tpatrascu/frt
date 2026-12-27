@@ -21,7 +21,6 @@ use frt_sync::tx::{RowChange, Tx};
 use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local};
 
 use crate::answer::is_outdated;
-use crate::app_schema::data_type;
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant, Rights, quoted};
 use crate::index::{Index, Parts, is_ours};
@@ -40,14 +39,6 @@ const MAX_SESSIONS: usize = 32;
 
 /// No query needs longer, and it could not be open longer either.
 const MAX_QUERY_MS: u64 = 30_000;
-
-/// The least that a view can have.
-const KEEPER_BYTES: usize = 1 << 20;
-
-/// What the [views of the store](Own::keep_watching) take from the memory for views.
-pub(crate) fn keeper_bytes(schema: &StoreSchema) -> usize {
-    schema.tables().tables().count() * KEEPER_BYTES
-}
 
 /// A person, the same on all devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -355,7 +346,6 @@ impl Own {
         };
         own.check_cdc();
         own.writable()?;
-        own.keep_watching()?;
         own.finish_all()?;
         own.writable()?;
         Ok(own)
@@ -377,6 +367,7 @@ impl Own {
     }
 
     /// What the queries of all apps use now.
+    #[cfg(test)]
     pub(crate) fn query_memory(&self) -> usize {
         self.store.db().memory_manager().used_bytes()
     }
@@ -426,30 +417,6 @@ impl Own {
         Ok(())
     }
 
-    /// Create one empty view on each shared table, which stays as long as the store is open.
-    ///
-    /// If nobody followed a table yet, the first view on it would let a transaction fail that has
-    /// already written to it. No row can meet both conditions, so fdb skips these views in every
-    /// commit. They belong to the host, so no app can follow them.
-    fn keep_watching(&self) -> Result<()> {
-        let mut host = lock(&self.host);
-        for (no, table) in self.schema.tables().tables() {
-            let column = table.key.first().and_then(|no| table.column(*no));
-            let column =
-                column.ok_or_else(|| Error::Schema(format!("'{}' has no key", table.name)))?;
-            let (key, ty) = (quoted(&column.name), data_type(&column.ty).name());
-            let sql = format!(
-                "CREATE MATERIALIZED VIEW frt_watch_{} IN MEMORY
-                     (contents = none, limit_bytes = {KEEPER_BYTES}, limit_step_ms = 0) AS
-                 SELECT {key} FROM {} WHERE {key} = CAST(1 AS {ty}) AND {key} = CAST(2 AS {ty})",
-                no.0,
-                quoted(&table.name),
-            );
-            host.execute(&sql)?;
-        }
-        Ok(())
-    }
-
     /// Create a view in the session of an app, with its rights. Returns the name, which nobody has
     /// had before.
     ///
@@ -481,12 +448,10 @@ impl Own {
         self.store.db().drop_view(name).map(|_| ())
     }
 
-    /// The views of all live queries.
+    /// All views, including any created by the host.
     #[cfg(test)]
-    pub(crate) fn live_views(&self) -> Vec<String> {
-        let mut views = self.store.db().list_views();
-        views.retain(|name| name.starts_with("frt_live_"));
-        views
+    pub(crate) fn views(&self) -> Vec<String> {
+        self.store.db().list_views()
     }
 
     /// Begin a transaction in the session of an app that writes, to see what a change would do.
