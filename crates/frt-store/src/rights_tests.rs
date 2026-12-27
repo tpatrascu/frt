@@ -312,6 +312,132 @@ fn a_grant_that_fdb_refuses_changes_nothing() {
     ));
 }
 
+/// Conditions that try to get out of their parentheses, and whether they are allowed as they are.
+const TRICKS: [(&str, bool); 28] = [
+    ("done) OR (TRUE", false),
+    ("TRUE) OR (space <> 7", false),
+    ("TRUE\n) OR (\nTRUE", false),
+    ("TRUE) OR TRUE --", false),
+    ("TRUE) OR TRUE /*", false),
+    ("TRUE /*", false),
+    ("TRUE */ OR TRUE", false),
+    ("(TRUE", false),
+    ("TRUE)", false),
+    (")", false),
+    ("", false),
+    ("-- nothing", false),
+    ("TRUE; GRANT SELECT ON tasks TO app_17", false),
+    ("TRUE, TRUE", false),
+    ("TRUE TRUE", false),
+    ("'a' = 'a') OR ('' = '", false),
+    ("'a' = E'\\'') OR (TRUE --'", false),
+    // fdb knows no such strings, but it is one expression.
+    ("'a' <> E'\\') OR (TRUE'", false),
+    ("title = 'a') OR (TRUE", false),
+    ("title = \"title) OR (TRUE", false),
+    ("title = $$a$$) OR (TRUE", false),
+    ("space = $1", false),
+    ("EXISTS (SELECT 1 FROM tasks)", false),
+    ("TRUE OR space = 8", true),
+    ("space = 8 OR NOT archived -- ) OR (TRUE", true),
+    ("TRUE /* ) OR (TRUE */", true),
+    ("title <> ') OR (TRUE'", true),
+    ("title <> ') OR (TRUE --'\r-- more\r", true),
+];
+
+/// fdb gets the condition together with the spaces, as one text. Whatever an app writes there, other
+/// spaces stay hidden: in a new grant, in a changed one, and in one that is finished after a crash.
+#[test]
+fn no_condition_opens_another_space() {
+    let with = |condition: &str| {
+        let mut grant = reports();
+        grant.tables[0].condition = Some(condition.into());
+        grant
+    };
+    let ids = queries(&["SELECT space, id FROM tasks ORDER BY space, id"]);
+    let check = |store: &Store, condition: &str| {
+        let app = store.open_app(REPORTS, &ids).unwrap();
+        let found = ask(&app, 0, &[]).unwrap();
+        assert!(!found.is_empty(), "{condition}");
+        for row in found {
+            assert_eq!(row[0], Value::UInt64(7), "{condition}");
+        }
+        let hidden = change(
+            Some(task(8, 1, "Gift", false)),
+            Some(task(8, 1, "Gift", true)),
+        );
+        let answer = app.checker().unwrap().check(&hidden);
+        assert_eq!(answer, Err(Answer::Conflict), "{condition}");
+    };
+    for (condition, allowed) in TRICKS {
+        let dir = TempDir::new();
+        let store = open(dir.path());
+        fill(&store);
+        let grant = with(condition);
+        let installed = store.install(REPORTS, &grant, &[]).map(|_| ());
+        assert_eq!(installed.is_ok(), allowed, "{condition}: {installed:?}");
+        if allowed {
+            check(&store, condition);
+            store.remove(REPORTS).unwrap();
+        } else {
+            assert!(matches!(installed, Err(Error::Grant(_))), "{installed:?}");
+            assert!(store.own().run("SHOW USERS").is_empty());
+        }
+
+        store.install(REPORTS, &reports(), &[]).unwrap();
+        let changed = store.change_grant(REPORTS, &grant);
+        assert_eq!(changed.is_ok(), allowed, "{condition}: {changed:?}");
+        check(&store, condition);
+
+        // As if the process had ended before fdb got the rights. An older store may have accepted
+        // the condition.
+        store.remove(REPORTS).unwrap();
+        let bytes = grant.encode();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        store.own().run(&format!(
+            "INSERT INTO frt_apps (app, state, grant_now, grant_next) VALUES (17, 1, X'', X'{hex}')"
+        ));
+        drop(store);
+        let store = open(dir.path());
+        let expected = allowed.then_some(grant);
+        assert_eq!(store.grant_of(REPORTS), Ok(expected), "{condition}");
+        if allowed {
+            check(&store, condition);
+        } else {
+            assert!(store.own().run("SHOW USERS").is_empty(), "{condition}");
+        }
+    }
+}
+
+/// An app that gets the same rights again keeps what it has prepared.
+#[test]
+fn the_same_grant_changes_nothing() {
+    let dir = TempDir::new();
+    let logged = Logged::default();
+    let store = open_logged(dir.path(), &logged);
+    fill(&store);
+    let app = store
+        .install(REPORTS, &reports(), &queries(&[ALL_TASKS]))
+        .unwrap();
+    let kept = || app.kept_statement(0).lock().unwrap().clone().unwrap().1;
+    let (before, grants) = (kept(), store.own().run("SHOW GRANTS"));
+    store.change_grant(REPORTS, &reports()).unwrap();
+    assert_eq!(ask(&app, 0, &[]).unwrap().len(), 1);
+    assert!(std::sync::Arc::ptr_eq(&before, &kept()));
+    assert_eq!(store.own().run("SHOW GRANTS"), grants);
+
+    // Rights that the new grant does not have are gone, and nobody else has lost any.
+    store.install(OTHER, &everything(), &[]).unwrap();
+    store.change_grant(REPORTS, &everything()).unwrap();
+    assert_eq!(ask(&app, 0, &[]).unwrap().len(), 3);
+    assert!(!std::sync::Arc::ptr_eq(&before, &kept()));
+    store.remove(OTHER).unwrap();
+    store.change_grant(REPORTS, &reports()).unwrap();
+    assert_eq!(store.own().run("SHOW GRANTS"), grants);
+    assert_eq!(ask(&app, 0, &[]).unwrap().len(), 1);
+    assert_eq!(logged.take(), [] as [String; 0]);
+}
+
 #[test]
 fn an_app_does_not_notice_changes_for_another_one() {
     let dir = TempDir::new();
@@ -538,6 +664,12 @@ fn only_one_file_works_without_a_user() {
         "set_user",
         "set_allowed",
         "change_rights(",
+        "apply_rights",
+        "set_user_grants",
+        "create_index_with_cancel",
+        "drop_index_",
+        "checkpoint_with_outcome",
+        "create_in_memory_view",
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = 0;

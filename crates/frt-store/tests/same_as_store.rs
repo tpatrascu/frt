@@ -375,10 +375,21 @@ fn narrowed_grants_match_installation() {
         "1 / votes = 1",
         "EXISTS (SELECT 1)",
         "random() > 0",
+        "done) OR (TRUE",
+        "TRUE) OR TRUE --",
+        "TRUE) OR TRUE /*",
+        "(TRUE",
+        "",
+        "-- nothing",
     ] {
         let mut bad = grant.clone();
         bad.tables[0].condition = Some(condition.into());
         compare(&bad, Package::default(), false);
+    }
+    for condition in ["votes > 0 -- ) OR (TRUE", "title <> ') OR (TRUE'"] {
+        let mut good = grant.clone();
+        good.tables[0].condition = Some(condition.into());
+        compare(&good, Package::default(), true);
     }
     // With a space restriction, the complete predicate is Boolean even when
     // the supplied expression is NULL. NULL alone has no Boolean type.

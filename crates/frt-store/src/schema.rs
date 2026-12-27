@@ -7,7 +7,7 @@ use frt_sync::value::Value;
 
 use crate::app::Package;
 use crate::errors::{Error, Result};
-use crate::grant::{AppId, Grant};
+use crate::grant::Grant;
 use crate::own::{validate_grant, validate_indexes};
 use crate::shape::{Shape, readable};
 use crate::statement::Statement;
@@ -54,7 +54,7 @@ impl StoreSchema {
         memory_limit: usize,
         mut bind: impl FnMut(&str, &[frt_sync::schema::ColumnType]) -> std::result::Result<(), String>,
     ) -> Result<()> {
-        validate_grant(self, AppId(1), grant, memory_limit)?;
+        validate_grant(self, grant, memory_limit)?;
         let rights = grant.rights(self).map_err(Error::Grant)?;
         for (number, query) in package.queries.iter().enumerate() {
             query

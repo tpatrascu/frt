@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, Weak};
 
 use fdb::{
-    CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, SqlResult, SqlSession,
-    StatementKind, VacuumStep, ViewReader, ViewRows,
+    Action, CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, RightsStatement,
+    SqlResult, SqlSession, StatementKind, VacuumStep, ViewReader, ViewRows,
 };
 use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
@@ -23,7 +23,7 @@ use frt_sync::value::Value;
 
 use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
-use crate::grant::{AppId, Grant, Rights, quoted};
+use crate::grant::{AppId, Grant, Rights};
 use crate::index::{Index, Parts, is_ours};
 use crate::schema::StoreSchema;
 use crate::writer::Writer;
@@ -250,12 +250,10 @@ fn unreadable(table: &str) -> SyncError {
 
 pub(crate) fn validate_grant(
     schema: &StoreSchema,
-    app: AppId,
     grant: &Grant,
     memory_limit: usize,
 ) -> Result<()> {
-    let statements = grant.statements(schema, &app.user());
-    statements.map_err(Error::Grant)?;
+    grant.specs(schema).map_err(Error::Grant)?;
     let limit = u64::try_from(memory_limit).unwrap_or(u64::MAX);
     if grant.limits.query_memory_bytes == 0 || grant.limits.query_memory_bytes > limit {
         return Err(Error::Grant(format!(
@@ -529,13 +527,15 @@ impl Own {
         self.rights.read().unwrap_or_else(|err| err.into_inner())
     }
 
-    /// `new` are the rights of the app afterwards.
-    fn change_rights(&self, statements: &[String], app: AppId, new: Option<Rights>) -> Result<()> {
-        let statements: Vec<_> = statements.iter().map(String::as_str).collect();
+    /// `new` are the rights of the app afterwards, and `change` gives them to its user.
+    fn change_rights(
+        &self,
+        app: AppId,
+        new: Option<Rights>,
+        change: impl FnOnce(&Database) -> fdb::Result<()>,
+    ) -> Result<()> {
         let mut rights = self.rights.write().unwrap_or_else(|err| err.into_inner());
-        self.written(Mutation::Rights, || {
-            self.store.db().change_rights(&statements)
-        })?;
+        self.written(Mutation::Rights, || change(self.store.db()))?;
         match new {
             Some(new) => rights.insert(app, Arc::new(new)),
             None => rights.remove(&app),
@@ -588,12 +588,6 @@ impl Own {
         Ok(())
     }
 
-    fn has_user(&self, host: &mut SqlSession, app: AppId) -> Result<bool> {
-        let name = fdb::Value::VarChar(app.user());
-        let users = rows(host.execute("SHOW USERS")?);
-        Ok(users.iter().any(|user| user.first() == Some(&name)))
-    }
-
     /// Finish what the row of an app says. Returns its grant afterwards, and why fdb has refused
     /// the new one, if it has.
     fn finish(
@@ -606,14 +600,16 @@ impl Own {
             Installed::Ready(grant) => Ok((Some(grant), None)),
             Installed::Changing { old, new } => {
                 let mut refused = None;
-                let statements = new.statements(&self.schema, &app.user());
-                match statements.and_then(|sql| Ok((sql, new.rights(&self.schema)?))) {
+                let specs = new.specs(&self.schema);
+                match specs.and_then(|specs| Ok((specs, new.rights(&self.schema)?))) {
                     Err(reason) => refused = Some(reason),
-                    Ok((mut sql, rights)) => {
-                        if !self.has_user(host, app)? {
-                            sql.insert(0, format!("CREATE USER {}", app.user()));
-                        }
-                        match self.change_rights(&sql, app, Some(rights)) {
+                    Ok((specs, rights)) => {
+                        // Creates the user if there is none. The right to create views is for live
+                        // queries. The store allows it only while it creates a view itself.
+                        let change = |db: &Database| {
+                            db.set_user_grants(&app.user(), &[Action::CreateView], &specs)
+                        };
+                        match self.change_rights(app, Some(rights), change) {
                             Ok(()) => {}
                             // It depends only on the grant, so trying again would not help. fdb
                             // has changed nothing then.
@@ -634,9 +630,13 @@ impl Own {
                 Ok((now, refused))
             }
             Installed::Removing(_) => {
-                if self.has_user(host, app)? {
-                    self.change_rights(&[format!("DROP USER {}", app.user())], app, None)?;
-                }
+                self.change_rights(app, None, |db| {
+                    match db.apply_rights(&[RightsStatement::DropUser(app.user())]) {
+                        // This was done before a crash.
+                        Err(fdb::Error::UserNotFound(_)) => Ok(()),
+                        result => result,
+                    }
+                })?;
                 self.at(Moment::RightsChanged);
                 self.delete_app(host, app)?;
                 Ok((None, None))
@@ -691,12 +691,12 @@ impl Own {
 
     /// Refuse what cannot work before anything is written. What fdb says about a condition is only
     /// known when the rights change.
-    fn check_grant(&self, app: AppId, grant: &Grant) -> Result<()> {
-        validate_grant(&self.schema, app, grant, self.max_query_memory())
+    fn check_grant(&self, grant: &Grant) -> Result<()> {
+        validate_grant(&self.schema, grant, self.max_query_memory())
     }
 
     pub(crate) fn install(&self, app: AppId, grant: &Grant) -> Result<()> {
-        self.check_grant(app, grant)?;
+        self.check_grant(grant)?;
         let mut host = lock(&self.host);
         if self.current(&mut host, app)?.is_some() {
             return Err(Error::Installed(app));
@@ -706,7 +706,7 @@ impl Own {
     }
 
     pub(crate) fn change_grant(&self, app: AppId, grant: &Grant) -> Result<()> {
-        self.check_grant(app, grant)?;
+        self.check_grant(grant)?;
         let mut host = lock(&self.host);
         let old = self.current(&mut host, app)?;
         if old.is_none() {
@@ -852,21 +852,13 @@ impl Own {
         let Some(parts) = Parts::from_name(name, self.schema.tables()) else {
             return Ok(());
         };
-        let columns = parts
-            .columns
-            .iter()
-            .filter_map(|no| parts.table.column(*no));
-        let columns: Vec<_> = columns.map(|column| quoted(&column.name)).collect();
-        let sql = format!(
-            "CREATE INDEX {} ON {} ({})",
-            quoted(name),
-            quoted(&parts.table.name),
-            columns.join(", ")
-        );
-        // A session, because `Database::create_index` cannot be cancelled.
-        let mut session = SqlSession::new(Arc::clone(self.store.db()));
-        session.set_cancel_token(Some(token.clone()));
-        self.maintain(Mutation::CreateIndex, || session.execute(&sql))?;
+        // The columns in fdb have the order of the schema, or the store would not have opened.
+        let positions = (parts.columns.iter()).map(|no| usize::from(no.0)).collect();
+        let db = self.store.db();
+        self.maintain(Mutation::CreateIndex, || {
+            let table = db.table_id(&parts.table.name)?;
+            db.create_index_with_cancel(name, table, positions, false, token)
+        })?;
         self.renew_plans();
         self.at(Moment::IndexCreated);
         Ok(())

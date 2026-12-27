@@ -6,13 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use fdb::{Action, TableGrantSpec};
 use frt_sync::change::{Malformed, Reader, Writer};
-use frt_sync::schema::{ColumnNo, Schema, Table, TableNo};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
-use sqlparser::tokenizer::Token;
+use frt_sync::schema::{ColumnNo, Table, TableNo};
 
-use crate::deep::with_deep_stack;
+use crate::app_schema::check_one_expression;
 use crate::schema::StoreSchema;
 
 /// The number of an app on this device, chosen by the host and never by the app.
@@ -34,7 +32,7 @@ impl AppId {
 
 /// The longest condition. fdb keeps all rights in a table, so a grant should stay small.
 const MAX_CONDITION_BYTES: usize = 4_096;
-/// So that the statements for fdb have a limit too.
+/// So that the conditions for fdb have a limit too.
 const MAX_SPACES: usize = 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,33 +77,6 @@ impl Default for Limits {
 
 pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Parse the text as one expression and print it again.
-///
-/// What is printed cannot end the statement around it, and contains no comments.
-fn one_expression(text: &str) -> Result<String, String> {
-    if text.len() > MAX_CONDITION_BYTES {
-        return Err(format!("it is longer than {MAX_CONDITION_BYTES} bytes"));
-    }
-    with_deep_stack(|| parse_and_print(text))
-}
-
-fn parse_and_print(text: &str) -> Result<String, String> {
-    let parse = |text: &str| {
-        let mut parser = Parser::new(&PostgreSqlDialect {}).try_with_sql(text)?;
-        let expr = parser.parse_expr()?;
-        parser.expect_token(&Token::EOF)?;
-        Ok(expr)
-    };
-    let error = |err: sqlparser::parser::ParserError| err.to_string();
-    let expr = parse(text).map_err(error)?;
-    let printed = expr.to_string();
-    // A mistake in printing could mean something else than what was approved.
-    if parse(&printed).map_err(error)? != expr {
-        return Err("it cannot be printed again".into());
-    }
-    Ok(printed)
 }
 
 pub(crate) fn columns(
@@ -173,13 +144,8 @@ impl Rights {
 }
 
 impl TableGrant {
-    /// The one statement that gives these rights.
-    fn statement(
-        &self,
-        schema: &StoreSchema,
-        spaces: Option<&[u64]>,
-        user: &str,
-    ) -> Result<String, String> {
+    /// These rights as fdb wants them, with the names of the schema.
+    fn spec(&self, schema: &StoreSchema, spaces: Option<&[u64]>) -> Result<TableGrantSpec, String> {
         let name = &self.table;
         let mut tables = schema.tables().tables();
         let (no, table) = tables
@@ -214,25 +180,23 @@ impl TableGrant {
             }
         }
 
-        let list = |names: &[String]| {
-            let names: Vec<_> = names.iter().map(|name| quoted(name)).collect();
-            names.join(", ")
-        };
-        let mut actions = vec![format!("SELECT ({})", list(&self.read))];
-        for (action, names) in [("INSERT", &self.insert), ("UPDATE", &self.update)] {
+        let mut actions = vec![(Action::Select, Some(self.read.clone()))];
+        for (action, names) in [
+            (Action::Insert, &self.insert),
+            (Action::Update, &self.update),
+        ] {
             if !names.is_empty() {
-                actions.push(format!("{action} ({})", list(names)));
+                actions.push((action, Some(names.clone())));
             }
         }
         if self.delete {
-            actions.push("DELETE".into());
+            actions.push((Action::Delete, None));
         }
-
-        let mut sql = format!("GRANT {} ON {} TO {user}", actions.join(", "), quoted(name));
-        if let Some(condition) = self.row_condition(spaces)? {
-            sql += &format!(" WHERE {condition}");
-        }
-        Ok(sql)
+        Ok(TableGrantSpec {
+            relation: table.name.clone(),
+            actions,
+            condition: self.row_condition(spaces)?,
+        })
     }
 
     /// The complete predicate for fdb, including any space restriction. The package
@@ -245,16 +209,22 @@ impl TableGrant {
             conditions.push(format!("\"space\" IN ({})", spaces.join(", ")));
         }
         if let Some(condition) = &self.condition {
-            let condition = one_expression(condition)
-                .map_err(|err| format!("the condition for '{name}': {err}"))?;
-            conditions.push(format!("({condition})"));
+            let error = |err| format!("the condition for '{name}': {err}");
+            if condition.len() > MAX_CONDITION_BYTES {
+                let err = format!("it is longer than {MAX_CONDITION_BYTES} bytes");
+                return Err(error(err));
+            }
+            // fdb only sees the whole text, in which `done) OR (TRUE` would be fine and show all
+            // spaces. A comment at the end of the condition ends with its line.
+            check_one_expression(condition).map_err(error)?;
+            conditions.push(format!("(\n{condition}\n)"));
         }
         Ok((!conditions.is_empty()).then(|| conditions.join(" AND ")))
     }
 }
 
 impl Grant {
-    /// Only for a grant whose [`Self::statements`] fdb has accepted.
+    /// Only for a grant whose [`Self::specs`] fdb has accepted.
     pub(crate) fn rights(&self, schema: &StoreSchema) -> Result<Rights, String> {
         let mut tables = BTreeMap::new();
         for grant in &self.tables {
@@ -281,13 +251,8 @@ impl Grant {
         })
     }
 
-    /// The statements that give a user exactly these rights, whatever it had before. They must run
-    /// as one change.
-    pub(crate) fn statements(
-        &self,
-        schema: &StoreSchema,
-        user: &str,
-    ) -> Result<Vec<String>, String> {
+    /// All rights to tables that a user has with this grant.
+    pub(crate) fn specs(&self, schema: &StoreSchema) -> Result<Vec<TableGrantSpec>, String> {
         if let Some(spaces) = &self.spaces {
             if spaces.is_empty() {
                 return Err("there is no space".into());
@@ -296,18 +261,15 @@ impl Grant {
                 return Err(format!("there are more than {MAX_SPACES} spaces"));
             }
         }
-        let mut sql = revoke_all(schema.tables(), user);
+        let mut specs = Vec::with_capacity(self.tables.len());
         for (position, table) in self.tables.iter().enumerate() {
             let before = &self.tables[..position];
             if before.iter().any(|other| other.table == table.table) {
                 return Err(format!("the table '{}' is there twice", table.table));
             }
-            sql.push(table.statement(schema, self.spaces.as_deref(), user)?);
+            specs.push(table.spec(schema, self.spaces.as_deref())?);
         }
-        // For live queries. The store allows it only while it creates a view itself, and nobody
-        // takes it away, because an app without tables cannot create any.
-        sql.push(format!("GRANT CREATE VIEW ON DATABASE TO {user}"));
-        Ok(sql)
+        Ok(specs)
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -396,39 +358,54 @@ fn flag(input: &mut Reader) -> Result<bool, Malformed> {
     Ok(input.array::<1>()? != [0])
 }
 
-fn revoke_all(schema: &Schema, user: &str) -> Vec<String> {
-    let tables = schema.tables();
-    tables
-        .map(|(_, table)| format!("REVOKE ALL ON {} FROM {user}", quoted(&table.name)))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_store::{reports, schema};
+    use crate::test_store::{names, reports, schema};
 
-    fn condition(text: &str) -> Result<Vec<String>, String> {
+    /// The whole condition for `tasks`.
+    fn condition(text: &str) -> Result<String, String> {
         let mut grant = reports();
         grant.tables[0].condition = Some(text.into());
-        grant.statements(&schema(), "app_1")
+        let specs = grant.specs(&schema())?;
+        Ok(specs[0].condition.clone().unwrap())
     }
 
     #[test]
-    fn a_grant_becomes_one_statement_for_each_table() {
+    fn a_grant_becomes_one_specification_for_each_table() {
+        let mut grant = reports();
+        grant.tables[1].insert = names(&["space", "id", "name"]);
+        grant.tables[1].delete = true;
+        let some = |columns: &[&str]| Some(names(columns));
         assert_eq!(
-            reports().statements(&schema(), "app_1").unwrap(),
+            grant.specs(&schema()).unwrap(),
             [
-                "REVOKE ALL ON \"tasks\" FROM app_1",
-                "REVOKE ALL ON \"lists\" FROM app_1",
-                "GRANT SELECT (\"space\", \"id\", \"title\", \"done\", \"due\"), \
-                 UPDATE (\"done\") ON \"tasks\" TO app_1 \
-                 WHERE \"space\" IN (7) AND (NOT archived)",
-                "GRANT SELECT (\"space\", \"id\", \"name\") ON \"lists\" TO app_1 \
-                 WHERE \"space\" IN (7)",
-                "GRANT CREATE VIEW ON DATABASE TO app_1",
+                TableGrantSpec {
+                    relation: "tasks".into(),
+                    actions: vec![
+                        (
+                            Action::Select,
+                            some(&["space", "id", "title", "done", "due"])
+                        ),
+                        (Action::Update, some(&["done"])),
+                    ],
+                    condition: Some("\"space\" IN (7) AND (\nnot archived\n)".into()),
+                },
+                TableGrantSpec {
+                    relation: "lists".into(),
+                    actions: vec![
+                        (Action::Select, some(&["space", "id", "name"])),
+                        (Action::Insert, some(&["space", "id", "name"])),
+                        (Action::Delete, None),
+                    ],
+                    condition: Some("\"space\" IN (7)".into()),
+                },
             ]
         );
+        grant.spaces = None;
+        let conditions = grant.specs(&schema()).unwrap().into_iter();
+        let conditions: Vec<_> = conditions.map(|spec| spec.condition).collect();
+        assert_eq!(conditions, [Some("(\nnot archived\n)".into()), None]);
     }
 
     #[test]
@@ -449,14 +426,10 @@ mod tests {
         // Deep, but not too long.
         assert!(condition(&format!("price = 1{}", "+1".repeat(2_000))).is_ok());
         // The end of the line must not hide what follows.
-        let sql = condition("done OR archived -- or not").unwrap();
-        assert!(sql[2].ends_with("AND (done OR archived)"), "{}", sql[2]);
-        let sql = condition("title = 'a'') OR (TRUE'").unwrap();
-        assert!(
-            sql[2].ends_with("AND (title = 'a'') OR (TRUE')"),
-            "{}",
-            sql[2]
-        );
+        for text in ["done OR archived -- or not", "title = 'a'') OR (TRUE'"] {
+            let whole = format!("\"space\" IN (7) AND (\n{text}\n)");
+            assert_eq!(condition(text), Ok(whole));
+        }
     }
 
     #[test]
@@ -489,7 +462,7 @@ mod tests {
         for (edit, reason) in edits {
             let mut grant = reports();
             edit(&mut grant);
-            let err = grant.statements(&schema(), "app_1").unwrap_err();
+            let err = grant.specs(&schema()).unwrap_err();
             assert!(err.contains(reason), "{err}");
         }
     }

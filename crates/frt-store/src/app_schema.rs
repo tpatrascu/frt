@@ -9,7 +9,11 @@ use frt_app_schema::{AppSchema, Error, Result};
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo, UniqueIndex};
 use frt_sync::tx_fdb::{Defaults, row_from_fdb};
 
+use fdb_query::sql::binder::check_token_budget;
+use sqlparser::ast::Expr;
 use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::app::Package;
 use crate::deep::with_deep_stack;
@@ -105,23 +109,35 @@ pub fn store_schema(schema: &AppSchema) -> Result<StoreSchema> {
     StoreSchema::new(schema, defaults).map_err(|e| error(e.to_string()))
 }
 
+/// Parse a text that must be one expression and nothing else.
+///
+/// The caller needs [`with_deep_stack`], also to drop the result.
+fn one_expression(text: &str) -> Result<Expr> {
+    let tokens = Tokenizer::new(&DIALECT, text).tokenize()?;
+    check_token_budget(tokens.iter())?;
+    let mut parser = Parser::new(&DIALECT).with_tokens(tokens);
+    let expr = parser.parse_expr()?;
+    parser.expect_token(&Token::EOF)?;
+    Ok(expr)
+}
+
+/// Whether a text stays one expression within parentheses that stand on lines of their own. What
+/// the expression means is for fdb to check.
+pub(crate) fn check_one_expression(text: &str) -> std::result::Result<(), String> {
+    with_deep_stack(|| one_expression(text).map(drop).map_err(|err| err.text))
+}
+
 /// A GRANT filter must be safe even on rows hidden from the app. In particular,
 /// division by a hidden column could reveal the presence of a zero through an error.
 /// Use fdb's scalar binder and its pre-optimization infallibility test.
 fn check_condition(table: &LocalTable, condition: &str) -> Result<()> {
     use fdb_query::sql::binder::{
-        BoundRelation, BoundSource, Scope, ScopeColumn, bind_scalar_expr, check_token_budget,
+        BoundRelation, BoundSource, Scope, ScopeColumn, bind_scalar_expr,
     };
     use fdb_query::sql::ir::{ColInfo, MirExpr};
     use fdb_query::sql::opt::rewrite::is_infallible_pred;
-    use sqlparser::parser::Parser;
-    use sqlparser::tokenizer::{Token, Tokenizer};
 
-    let tokens = Tokenizer::new(&DIALECT, condition).tokenize()?;
-    check_token_budget(tokens.iter())?;
-    let mut parser = Parser::new(&DIALECT).with_tokens(tokens);
-    let expr = parser.parse_expr()?;
-    parser.expect_token(&Token::EOF)?;
+    let expr = one_expression(condition)?;
     let columns = table.columns();
     let relation = BoundRelation {
         source: BoundSource::Table(Default::default()),

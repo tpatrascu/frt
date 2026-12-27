@@ -186,4 +186,35 @@ opens a transaction that has written something.
 - One fact, `a_failing_view_is_given_up_and_the_commit_goes_on`, needs an
   unoptimized build. Optimized, its slow view is too fast to be evicted.
 
-Phases E, F and H–J and their performance targets remain open.
+## E — Structured rights and index builds
+
+- `Grant::specs` gives fdb tables, columns, actions and conditions as data.
+  `set_user_grants` replaces all rights of an app at once and creates its user
+  if needed, so the search for the user is gone. Removing uses `apply_rights`
+  and accepts that a removal before a crash has already deleted the user.
+- fdb checks the condition together with the spaces as one expression. There,
+  `done) OR (TRUE` would be fine and open every space. So the store first
+  checks that the text of the app is one expression on its own, with the code
+  that already checked packages. The parentheses stand on lines of their own,
+  so a comment cannot hide them. The text is no longer printed from the tree.
+- `create_index_with_cancel` gets the table and column numbers. The temporary
+  session is gone.
+- The list of calls that only `own.rs` may use has the new ones too.
+
+### Verification (E)
+
+- 28 conditions, 21 of them forbidden, were tried with a real hidden space:
+  as a new grant, as a changed one, and as one that is finished after a crash.
+  A refused grant left no user, or the old rights. Package checks and
+  installation gave the same answers. Without the new check, the test failed
+  at `done) OR (TRUE`, which fdb accepted.
+- The same grant again keeps prepared statements. A larger and then again
+  smaller grant leaves exactly the rights of the smaller one.
+- An index that nobody wants anymore is cancelled while it is built, and so
+  is one when the store closes. Neither counts as created.
+- Library tests of store (179) and sync (118), `failed_sync` (4),
+  `fdb_facts` (12), `hostile` (5), `memory`, `same_as_store` (4), both idle
+  checks and the same short simulations as for G passed. Clippy had no
+  warnings.
+
+Phases F and H–J and their performance targets remain open.
