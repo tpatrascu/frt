@@ -26,12 +26,15 @@ use frt_sandbox::Limits;
 use frt_sandbox::listener::{SeccompListener, SyscallTracker};
 use frt_sandbox::profiles::syscall_name;
 
+use crate::events::{AppEvents, AppStatus, EventLog};
 use crate::grants::{
     AppId, ChannelNumber, DatabaseId, ExpiryTimer, GrantId, GrantTable, RevokeOutcome,
     now_unix_secs, synthetic_fixed_db_id,
 };
 use crate::install::Work;
-use crate::life::{Action, AppAction, AppLife, AppPhase, Phase, StoreLife, longest_hidden};
+use crate::life::{
+    Action, AppAction, AppLife, AppPhase, Crashes, Phase, Restart, StoreLife, longest_hidden,
+};
 use crate::pressure::Memory;
 use crate::process::{Exit, ExitReason, Process, ProcessTable, Times};
 use crate::proto::broker::{
@@ -91,7 +94,10 @@ pub struct InitialBrokerState {
 type Response<T> = std::sync::mpsc::Sender<io::Result<T>>;
 
 pub(crate) struct Launch {
+    /// Stable for the pane. Only the first process has `run == id`.
     pub id: u64,
+    /// Used for every channel, pending call and epoll token.
+    pub run: u64,
     pub holder: AppId,
     pub package_hash: [u8; 32],
     pub names: HashMap<String, DatabaseId>,
@@ -248,18 +254,34 @@ impl LoopControl {
     }
 
     /// Ask an app to save and end. It is killed if it takes too long.
-    pub fn stop_app(&self, launch: u64) -> io::Result<()> {
-        self.request(|reply| ControlCmd::StopApp { launch, reply })
+    /// Returns true if the worker might already be starting a replacement.
+    pub fn stop_app(&self, launch: u64, reason: ExitReason) -> io::Result<bool> {
+        self.request(|reply| ControlCmd::StopApp {
+            launch,
+            reason,
+            reply,
+        })
+    }
+
+    pub fn restarting(&self, launch: u64) -> io::Result<bool> {
+        self.request(|reply| ControlCmd::Restarting { launch, reply })
+    }
+
+    pub fn restart_failed(&self, launch: u64) {
+        self.0.push(ControlCmd::RestartFailed(launch));
+    }
+
+    pub fn app_status(&self, launch: u64) -> io::Result<Option<AppStatus>> {
+        self.request(|reply| ControlCmd::AppStatus { launch, reply })
+    }
+
+    pub fn app_statuses(&self) -> io::Result<HashMap<u64, AppStatus>> {
+        self.request(|reply| ControlCmd::AppStatuses { reply })
     }
 
     /// The same for all apps at once. Returns when all have ended, or when their time is over.
     pub fn stop_apps(&self) -> io::Result<()> {
         self.request(|reply| ControlCmd::StopApps { reply })
-    }
-
-    /// `None` if the app has no channel to the broker any more.
-    pub fn app_phase(&self, launch: u64) -> io::Result<Option<AppPhase>> {
-        self.request(|reply| ControlCmd::AppPhase { launch, reply })
     }
 }
 
@@ -283,7 +305,7 @@ pub(crate) struct Management {
 #[derive(Debug, Clone, Copy)]
 enum Waiter {
     App {
-        launch: u64,
+        app_run: u64,
         call: u32,
         grant: GrantId,
         until: Instant,
@@ -352,14 +374,23 @@ enum ControlCmd {
     },
     StopApp {
         launch: u64,
-        reply: Response<()>,
+        reason: ExitReason,
+        reply: Response<bool>,
+    },
+    Restarting {
+        launch: u64,
+        reply: Response<bool>,
+    },
+    RestartFailed(u64),
+    AppStatus {
+        launch: u64,
+        reply: Response<Option<AppStatus>>,
+    },
+    AppStatuses {
+        reply: Response<HashMap<u64, AppStatus>>,
     },
     StopApps {
         reply: Response<()>,
-    },
-    AppPhase {
-        launch: u64,
-        reply: Response<Option<AppPhase>>,
     },
     PackageHash {
         id: u64,
@@ -395,6 +426,7 @@ enum ControlCmd {
 }
 
 struct SharedControl {
+    events: Arc<EventLog>,
     wake_fd: RawFd,
     /// `None` after the loop has ended, so that nobody waits for it.
     cmds: Mutex<Option<VecDeque<ControlCmd>>>,
@@ -466,6 +498,7 @@ impl BrokerLoop {
         epoll_add(epfd.as_raw_fd(), timer.as_raw_fd(), TIMER_TOKEN, false)?;
 
         let shared = Arc::new(SharedControl {
+            events: Arc::default(),
             wake_fd: wakefd.as_raw_fd(),
             cmds: Mutex::new(Some(VecDeque::new())),
             tid: AtomicI32::new(0),
@@ -481,6 +514,10 @@ impl BrokerLoop {
             shared,
             thread: Some(thread),
         })
+    }
+
+    pub fn events(&self) -> AppEvents {
+        self.shared.events.subscribe()
     }
 
     pub fn thread_tid(&self) -> Option<i32> {
@@ -540,7 +577,11 @@ impl BrokerLoop {
     }
 
     pub fn app_phase(&self, launch: u64) -> io::Result<Option<AppPhase>> {
-        self.control().app_phase(launch)
+        Ok(self
+            .control()
+            .app_status(launch)?
+            .map(|s| s.phase)
+            .filter(|&phase| phase != AppPhase::Stopped))
     }
 
     pub fn shutdown(&mut self) {
@@ -582,7 +623,7 @@ struct AppChEntry {
 }
 
 struct PendingDbGrant {
-    launch_id: u64,
+    app_run: u64,
     app_call_id: u32,
     grant_id: GrantId,
     db_id: DatabaseId,
@@ -733,11 +774,31 @@ struct Watched {
     kill_at: Option<Instant>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppRun {
+    Process(u64),
+    Restarting,
+    WhenShown,
+}
+
+struct Active {
+    holder: AppId,
+    visible: bool,
+    background: bool,
+    run: AppRun,
+}
+
 /// Everything the loop knows.
 struct Loop {
     ep: RawFd,
     times: Times,
+    /// Channels by process number. A launch survives the loss of its channel and process.
     apps: HashMap<u64, AppChEntry>,
+    active: HashMap<u64, Active>,
+    crashes: HashMap<AppId, Crashes>,
+    statuses: HashMap<u64, AppStatus>,
+    events: Arc<EventLog>,
+    processes: Arc<Mutex<ProcessTable>>,
     stores: HashMap<u64, StoreChEntry>,
     /// Only for databases of a fixed configuration.
     store_by_db_id: HashMap<DatabaseId, u64>,
@@ -798,6 +859,11 @@ fn run_broker_loop(
         ep: epfd.as_raw_fd(),
         times,
         apps: HashMap::new(),
+        active: HashMap::new(),
+        crashes: HashMap::new(),
+        statuses: HashMap::new(),
+        events: shared.events.clone(),
+        processes: initial.processes.clone(),
         stores: HashMap::new(),
         store_by_db_id: HashMap::new(),
         listeners: HashMap::new(),
@@ -834,6 +900,7 @@ fn run_broker_loop(
         let _ = state.add_app(
             Launch {
                 id: app_id,
+                run: app_id,
                 holder: app_id,
                 names: db_name_map.clone(),
                 package_hash: [0; 32],
@@ -930,6 +997,7 @@ fn run_broker_loop(
 
     // Dropping the state closes all broker-side sockets and the timer, so child stores and apps see
     // the end. From here on, somebody who waits for a process has to look at it directly.
+    shared.events.close();
     *shared.cmds.lock().unwrap() = None;
     for watched in state.watched.values() {
         watched.process.unwatch();
@@ -958,13 +1026,39 @@ impl Loop {
     }
 
     fn add_app(&mut self, launch: Launch, socket: Socket) -> io::Result<()> {
-        let id = launch.id;
-        epoll_add(self.ep, socket.as_raw_fd(), KIND_APP_CH | id, false)?;
+        let Launch {
+            id,
+            run,
+            holder,
+            background,
+            ..
+        } = launch;
+        epoll_add(self.ep, socket.as_raw_fd(), KIND_APP_CH | run, false)?;
         let mut entry = AppChEntry::new(launch, socket, &self.times);
-        if !flush_app_channel(self.ep, id, &mut entry) {
-            return Err(io::Error::other("app handshake failed"));
+        // Even a process that dies before Hello has an exit to collect and count.
+        let connected = flush_app_channel(self.ep, run, &mut entry);
+        self.apps.insert(run, entry);
+        let visible = if id == run {
+            if let Some(history) = self.crashes.get_mut(&holder) {
+                history.opened();
+            }
+            true
+        } else {
+            self.active[&id].visible
+        };
+        self.active.insert(
+            id,
+            Active {
+                holder,
+                visible,
+                background,
+                run: AppRun::Process(run),
+            },
+        );
+        self.change(id, AppPhase::Starting, None);
+        if !connected {
+            self.close(Who::App(run));
         }
-        self.apps.insert(id, entry);
         Ok(())
     }
 
@@ -1032,7 +1126,12 @@ impl Loop {
                 let name = db.map_or("checker".into(), |id| frt_package::format_hex_32(&id));
                 (Who::Store(*index), ListenerOwner::Store(name))
             }
-            Endpoint::App(launch) => (Who::App(launch.id), ListenerOwner::App(launch.id)),
+            Endpoint::App(launch) => {
+                if launch.run != launch.id && !self.restarting(launch.id) {
+                    return Err(io::Error::other("app restart cancelled"));
+                }
+                (Who::App(launch.run), ListenerOwner::App(launch.id))
+            }
         };
         // The database may no longer want this start.
         if let Endpoint::Store {
@@ -1044,18 +1143,35 @@ impl Loop {
         {
             return Err(io::Error::other("nobody waits for this store"));
         }
-        // Successive checkers share one diagnostics slot.
-        if matches!(owner, ListenerOwner::Store(_)) {
-            self.listeners
-                .retain(|_, l| l.owner != owner || l.listener.is_some());
-        }
+        // Successive checkers and successive processes of a launch share one diagnostics slot.
+        self.listeners
+            .retain(|_, l| l.owner != owner || l.listener.is_some());
         let listener = self.add_listener(owner, listener, SyscallTracker::new())?;
         self.free_memory_if_very_low();
-        match endpoint {
-            Endpoint::Store { index, db } => self.add_store(index, db, socket)?,
-            Endpoint::App(launch) => self.add_app(launch, socket)?,
+        let result = match endpoint {
+            Endpoint::Store { index, db } => self
+                .add_store(index, db, socket)
+                .and_then(|()| self.watch(who, process, Some(listener))),
+            Endpoint::App(launch) => {
+                let id = launch.id;
+                self.add_app(launch, socket).and_then(|()| {
+                    if let Err(e) = self.watch(who, process.clone(), Some(listener)) {
+                        self.close(who);
+                        self.finish_app(id, ExitReason::Crashed);
+                        return Err(e);
+                    }
+                    self.processes.lock().unwrap().set_app(id, process);
+                    if !self.active[&id].visible {
+                        self.set_visible(id, false)?;
+                    }
+                    Ok(())
+                })
+            }
+        };
+        if result.is_err() {
+            self.close_listener(listener);
         }
-        self.watch(who, process, Some(listener))
+        result
     }
 
     /// Answer calls that have waited for too long.
@@ -1070,7 +1186,7 @@ impl Loop {
                 // An answer of the store that comes later must open nothing.
                 store
                     .pending
-                    .retain(|_, p| p.launch_id != id || !expired.contains(&p.app_call_id));
+                    .retain(|_, p| p.app_run != id || !expired.contains(&p.app_call_id));
             }
             if !flush_app_channel(self.ep, id, app) {
                 broken.push(Who::App(id));
@@ -1162,8 +1278,8 @@ impl Loop {
         let waiting = self.lives.values_mut();
         let waiting: Vec<_> = waiting.flat_map(|l| l.withdraw(revoked)).collect();
         for waiter in waiting {
-            if let Waiter::App { launch, call, .. } = waiter {
-                self.deny(launch, call);
+            if let Waiter::App { app_run, call, .. } = waiter {
+                self.deny(app_run, call);
             }
         }
     }
@@ -1185,13 +1301,13 @@ impl Loop {
                 Action::Stop(run) => self.close(Who::Store(run)),
                 Action::Serve(run, who) => match who {
                     Waiter::App {
-                        launch,
+                        app_run,
                         call,
                         grant,
                         until,
                     } => {
                         if self
-                            .add_channel(run, db, launch, call, grant, until)
+                            .add_channel(run, db, app_run, call, grant, until)
                             .is_none()
                         {
                             let reply = if self.grants.is_active(grant, now_unix_secs()) {
@@ -1199,7 +1315,7 @@ impl Loop {
                             } else {
                                 BrokerRequestDatabaseReply::Denied
                             };
-                            self.answer(launch, call, reply);
+                            self.answer(app_run, call, reply);
                         }
                     }
                     Waiter::Worker(number) => self.tell(Work::Served {
@@ -1207,8 +1323,8 @@ impl Loop {
                         result: Ok(run),
                     }),
                 },
-                Action::Refuse(Waiter::App { launch, call, .. }) => {
-                    self.answer(launch, call, BrokerRequestDatabaseReply::Unavailable);
+                Action::Refuse(Waiter::App { app_run, call, .. }) => {
+                    self.answer(app_run, call, BrokerRequestDatabaseReply::Unavailable);
                 }
                 Action::Refuse(Waiter::Worker(number)) => {
                     let life = self.lives.get(&db);
@@ -1274,13 +1390,13 @@ impl Loop {
 
     fn notify_revoked(&mut self, outcome: &RevokeOutcome) {
         for revoked in &outcome.revoked_grants {
-            for (&launch, entry) in self
+            for (&app_run, entry) in self
                 .apps
                 .iter_mut()
                 .filter(|(_, a)| a.launch.holder == revoked.holder)
             {
                 (entry.pending_events).push(BrokerEvent::Revoked { grant: revoked.id });
-                let _ = flush_app_channel(self.ep, launch, entry);
+                let _ = flush_app_channel(self.ep, app_run, entry);
             }
         }
     }
@@ -1291,7 +1407,10 @@ impl Loop {
     }
 
     /// Do what the rules for an app say.
-    fn act_app(&mut self, launch: u64, actions: Vec<AppAction>) {
+    fn act_app(&mut self, app_run: u64, actions: Vec<AppAction>) {
+        if let Some(entry) = self.apps.get(&app_run) {
+            self.change(entry.launch.id, entry.life.phase(), None);
+        }
         let deadline_ms = self.times.app_save.as_millis() as u32;
         for action in actions {
             let event = match action {
@@ -1301,7 +1420,7 @@ impl Loop {
                 },
                 AppAction::Resume => BrokerEvent::Resume,
                 AppAction::Stop(number) => {
-                    if let Some(process) = self.process_of(Who::App(launch)) {
+                    if let Some(process) = self.process_of(Who::App(app_run)) {
                         process.asked_to_end(ExitReason::Closed);
                     }
                     BrokerEvent::Stop {
@@ -1310,38 +1429,38 @@ impl Loop {
                     }
                 }
                 AppAction::Freeze => {
-                    self.set_frozen(launch, true);
+                    self.set_frozen(app_run, true);
                     self.free_memory_if_very_low();
                     continue;
                 }
                 AppAction::SetLow(_) => {
-                    self.apply_weight(launch);
+                    self.apply_weight(app_run);
                     continue;
                 }
                 AppAction::Thaw => {
-                    self.set_frozen(launch, false);
+                    self.set_frozen(app_run, false);
                     continue;
                 }
                 AppAction::Kill => {
-                    self.kill_app(launch, ExitReason::Closed);
+                    self.kill_app(app_run, ExitReason::Closed);
                     continue;
                 }
             };
-            if let Some(entry) = self.apps.get_mut(&launch) {
+            if let Some(entry) = self.apps.get_mut(&app_run) {
                 entry.pending_events.push(event);
-                let _ = flush_app_channel(self.ep, launch, entry);
+                let _ = flush_app_channel(self.ep, app_run, entry);
             }
         }
     }
 
-    fn apply_weight(&self, launch: u64) {
-        let Some(entry) = self.apps.get(&launch) else {
+    fn apply_weight(&self, app_run: u64) {
+        let Some(entry) = self.apps.get(&app_run) else {
             return;
         };
         let own = entry.launch.weight;
         let low = entry.life.is_low();
         let weight = if low { own.min(BACKGROUND_WEIGHT) } else { own };
-        if let Some(process) = self.process_of(Who::App(launch)) {
+        if let Some(process) = self.process_of(Who::App(app_run)) {
             if let Err(e) = process.set_weight(weight) {
                 eprintln!("frt-broker: weight of {}: {e}", process.unit_name());
             }
@@ -1352,8 +1471,8 @@ impl Loop {
     /// End the frozen app that nobody has seen for longest.
     fn free_memory(&mut self) {
         let apps = self.apps.iter().map(|(&id, a)| (id, &a.life));
-        if let Some(launch) = longest_hidden(apps) {
-            self.kill_app(launch, ExitReason::MemoryNeeded);
+        if let Some(app_run) = longest_hidden(apps) {
+            self.kill_app(app_run, ExitReason::MemoryNeeded);
         }
     }
 
@@ -1378,8 +1497,8 @@ impl Loop {
         }
     }
 
-    fn set_frozen(&self, launch: u64, frozen: bool) {
-        if let Some(process) = self.process_of(Who::App(launch))
+    fn set_frozen(&self, app_run: u64, frozen: bool) {
+        if let Some(process) = self.process_of(Who::App(app_run))
             && let Err(e) = process.set_frozen(frozen)
         {
             let name = process.unit_name();
@@ -1388,8 +1507,8 @@ impl Loop {
     }
 
     /// Without waiting for its end.
-    fn kill_app(&mut self, launch: u64, reason: ExitReason) {
-        let who = Who::App(launch);
+    fn kill_app(&mut self, app_run: u64, reason: ExitReason) {
+        let who = Who::App(app_run);
         if let Some(process) = self.process_of(who)
             && let Err(e) = process.kill(reason)
         {
@@ -1424,14 +1543,114 @@ impl Loop {
         }
     }
 
-    fn stop_app(&mut self, launch: u64, now: Instant) {
-        if let Some(entry) = self.apps.get_mut(&launch) {
-            let actions = entry.life.stop(now);
-            self.act_app(launch, actions);
-        } else {
-            // It has closed its channel and gets no message any more.
-            self.kill_app(launch, ExitReason::Closed);
+    fn change(&mut self, launch: u64, phase: AppPhase, reason: Option<ExitReason>) {
+        let status = AppStatus { phase, reason };
+        if self.statuses.insert(launch, status) != Some(status) {
+            self.events.changed(launch, status);
         }
+    }
+
+    fn run_of(&self, launch: u64) -> Option<u64> {
+        match self.active.get(&launch)?.run {
+            AppRun::Process(run) => Some(run),
+            _ => None,
+        }
+    }
+
+    fn restarting(&self, launch: u64) -> bool {
+        self.active
+            .get(&launch)
+            .is_some_and(|a| a.run == AppRun::Restarting)
+    }
+
+    fn restart(&mut self, launch: u64) {
+        self.active.get_mut(&launch).unwrap().run = AppRun::Restarting;
+        self.change(launch, AppPhase::Starting, None);
+        self.tell(Work::Restart(launch));
+    }
+
+    fn finish_app(&mut self, launch: u64, reason: ExitReason) {
+        self.active.remove(&launch);
+        self.change(launch, AppPhase::Stopped, Some(reason));
+        self.tell(Work::ForgetLaunch(launch));
+    }
+
+    fn app_ended(&mut self, run: u64, reason: ExitReason) {
+        let Some((&launch, app)) = self
+            .active
+            .iter()
+            .find(|(_, a)| a.run == AppRun::Process(run))
+        else {
+            return;
+        };
+        if reason != ExitReason::Crashed || self.management.is_none() {
+            self.finish_app(launch, reason);
+            return;
+        }
+        let holder = app.holder;
+        let now = (self.times.crash_clock)();
+        let restart =
+            self.crashes
+                .entry(holder)
+                .or_default()
+                .crashed(now, app.visible, app.background);
+        self.change(launch, AppPhase::Stopped, Some(reason));
+        match restart {
+            Restart::Now => self.restart(launch),
+            Restart::WhenShown => self.active.get_mut(&launch).unwrap().run = AppRun::WhenShown,
+            Restart::StayClosed => {
+                self.finish_app(launch, reason);
+                // The lockout belongs to the app, including its other pending restarts.
+                let pending: Vec<_> = self
+                    .active
+                    .iter()
+                    .filter(|(_, a)| a.holder == holder && !matches!(a.run, AppRun::Process(_)))
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in pending {
+                    self.finish_app(id, reason);
+                }
+            }
+        }
+    }
+
+    fn set_visible(&mut self, launch: u64, visible: bool) -> io::Result<()> {
+        let app = self
+            .active
+            .get_mut(&launch)
+            .ok_or_else(|| io::Error::other("the app is not running"))?;
+        app.visible = visible;
+        match app.run {
+            AppRun::Process(run) => {
+                if let Some(entry) = self.apps.get_mut(&run) {
+                    let actions = entry.life.set_visible(visible, Instant::now());
+                    self.act_app(run, actions);
+                }
+            }
+            AppRun::WhenShown if visible => self.restart(launch),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn stop_app(&mut self, launch: u64, reason: ExitReason, now: Instant) -> bool {
+        let Some(app) = self.active.get(&launch) else {
+            return false;
+        };
+        let AppRun::Process(run) = app.run else {
+            let restarting = app.run == AppRun::Restarting;
+            self.finish_app(launch, reason);
+            return restarting;
+        };
+        if reason == ExitReason::Closed
+            && let Some(entry) = self.apps.get_mut(&run)
+        {
+            let actions = entry.life.stop(now);
+            self.act_app(run, actions);
+        } else {
+            self.kill_app(run, reason);
+        }
+        false
     }
 
     /// Returns `false` for the last command.
@@ -1529,15 +1748,15 @@ impl Loop {
                 }));
             }
             ControlCmd::SetWeight { app, weight, reply } => {
-                let mut launches = Vec::new();
-                for (&launch, entry) in &mut self.apps {
+                let mut runs = Vec::new();
+                for (&app_run, entry) in &mut self.apps {
                     if entry.launch.holder == app {
                         entry.launch.weight = weight;
-                        launches.push(launch);
+                        runs.push(app_run);
                     }
                 }
-                for launch in launches {
-                    self.apply_weight(launch);
+                for app_run in runs {
+                    self.apply_weight(app_run);
                 }
                 let _ = reply.send(Ok(()));
             }
@@ -1546,33 +1765,41 @@ impl Loop {
                 visible,
                 reply,
             } => {
-                let result = match self.apps.get_mut(&launch) {
-                    Some(entry) => {
-                        let actions = entry.life.set_visible(visible, Instant::now());
-                        self.act_app(launch, actions);
-                        Ok(())
-                    }
-                    None => Err(io::Error::other("the app is not running")),
-                };
-                let _ = reply.send(result);
+                let _ = reply.send(self.set_visible(launch, visible));
             }
-            ControlCmd::StopApp { launch, reply } => {
-                self.stop_app(launch, Instant::now());
-                let _ = reply.send(Ok(()));
+            ControlCmd::StopApp {
+                launch,
+                reason,
+                reply,
+            } => {
+                let pending = self.stop_app(launch, reason, Instant::now());
+                let _ = reply.send(Ok(pending));
             }
             ControlCmd::StopApps { reply } => {
                 let now = Instant::now();
-                let apps: Vec<_> = self.apps.keys().copied().collect();
+                let apps: Vec<_> = self.active.keys().copied().collect();
                 for launch in apps {
-                    self.stop_app(launch, now);
+                    self.stop_app(launch, ExitReason::Closed, now);
                 }
                 self.apps_end = Some((now + self.times.app_save, reply));
             }
-            ControlCmd::AppPhase { launch, reply } => {
-                let _ = reply.send(Ok(self.apps.get(&launch).map(|a| a.life.phase())));
+            ControlCmd::Restarting { launch, reply } => {
+                let _ = reply.send(Ok(self.restarting(launch)));
+            }
+            ControlCmd::RestartFailed(launch) => {
+                if self.restarting(launch) {
+                    self.finish_app(launch, ExitReason::Crashed);
+                }
+            }
+            ControlCmd::AppStatus { launch, reply } => {
+                let _ = reply.send(Ok(self.statuses.get(&launch).copied()));
+            }
+            ControlCmd::AppStatuses { reply } => {
+                let _ = reply.send(Ok(self.statuses.clone()));
             }
             ControlCmd::PackageHash { id, reply } => {
-                let _ = reply.send(Ok(self.apps.get(&id).map(|app| app.launch.package_hash)));
+                let entry = self.run_of(id).and_then(|run| self.apps.get(&run));
+                let _ = reply.send(Ok(entry.map(|app| app.launch.package_hash)));
             }
             ControlCmd::GetAppStats { app_id, reply } => {
                 send_reply(&reply, self.refused(&ListenerOwner::App(app_id)));
@@ -1724,10 +1951,23 @@ impl Loop {
                 };
                 epoll_del(self.ep, entry.socket.as_raw_fd());
                 entry.state.close(CloseReason::PeerClosed);
-                let own = |w: &Waiter| matches!(w, Waiter::App { launch, .. } if *launch == id);
+                let own = |w: &Waiter| matches!(w, Waiter::App { app_run, .. } if *app_run == id);
                 for life in self.lives.values_mut() {
                     life.withdraw(own);
                 }
+                // A late AddApp must neither reach the replacement nor restart a dead store.
+                let mut changed = Vec::new();
+                for (&run, store) in &mut self.stores {
+                    let before = store.pending.len();
+                    store.pending.retain(|_, p| p.app_run != id);
+                    if store.pending.len() != before {
+                        changed.push(run);
+                    }
+                }
+                for run in changed {
+                    self.note_use(run, Instant::now());
+                }
+                self.change(entry.launch.id, AppPhase::Stopping, None);
                 let holder = entry.launch.holder;
                 // The app itself has closed only when none of its processes is left.
                 if self.apps.values().all(|a| a.launch.holder != holder) {
@@ -1766,14 +2006,14 @@ impl Loop {
                     for (_, p) in entry.pending.drain() {
                         if self.management.is_some() {
                             let who = Waiter::App {
-                                launch: p.launch_id,
+                                app_run: p.app_run,
                                 call: p.app_call_id,
                                 grant: p.grant_id,
                                 until: p.until,
                             };
                             self.need_store(db, who, p.until, now);
                         } else {
-                            self.deny(p.launch_id, p.app_call_id);
+                            self.deny(p.app_run, p.app_call_id);
                         }
                     }
                 }
@@ -1800,8 +2040,10 @@ impl Loop {
             self.close_listener(listener);
         }
         watched.process.report();
-        if let Who::Store(run) = watched.who {
-            self.store_ended(run, &why_ended(watched.process.exit()));
+        let exit = watched.process.exit();
+        match watched.who {
+            Who::Store(run) => self.store_ended(run, &why_ended(exit)),
+            Who::App(run) => self.app_ended(run, exit.map_or(ExitReason::Closed, |e| e.reason)),
         }
     }
 
@@ -1832,8 +2074,10 @@ impl Loop {
                     if outcome.flood_exceeded {
                         entry.stopped_for_flood = true;
                         close = true;
-                        if let ListenerOwner::App(app) = entry.owner {
-                            self.kill_app(app, ExitReason::Flooded);
+                        if let ListenerOwner::App(app) = entry.owner
+                            && let Some(run) = self.run_of(app)
+                        {
+                            self.kill_app(run, ExitReason::Flooded);
                         }
                     }
                 }
@@ -1845,53 +2089,53 @@ impl Loop {
         }
     }
 
-    fn deny(&mut self, launch_id: u64, call_id: u32) {
-        self.answer(launch_id, call_id, BrokerRequestDatabaseReply::Denied);
+    fn deny(&mut self, app_run: u64, call_id: u32) {
+        self.answer(app_run, call_id, BrokerRequestDatabaseReply::Denied);
     }
 
-    fn answer(&mut self, launch_id: u64, call_id: u32, reply: BrokerRequestDatabaseReply) {
-        let Some(entry) = self.apps.get_mut(&launch_id) else {
+    fn answer(&mut self, app_run: u64, call_id: u32, reply: BrokerRequestDatabaseReply) {
+        let Some(entry) = self.apps.get_mut(&app_run) else {
             return;
         };
         let ver = entry.state.negotiated_version().unwrap_or(1);
         let reply = BrokerReply::RequestDatabase(reply);
         if let Ok((_method, bytes, handles)) = reply.encode(ver) {
             let _ = entry.state.send_reply_final(call_id, &bytes, handles);
-            let _ = flush_app_channel(self.ep, launch_id, entry);
+            let _ = flush_app_channel(self.ep, app_run, entry);
         }
     }
 
     fn broker_call(
         &mut self,
-        launch_id: u64,
+        app_run: u64,
         call_id: u32,
         method: u16,
         payload: &[u8],
         handles: HandleSet,
         now: Instant,
     ) {
-        let Some(entry) = self.apps.get_mut(&launch_id) else {
+        let Some(entry) = self.apps.get_mut(&app_run) else {
             return;
         };
         let ver = entry.state.negotiated_version().unwrap_or(1);
         match BrokerCall::decode(ver, method, payload, handles) {
             Ok(BrokerCall::RequestDatabase { name }) => {
-                if (self.request_database(launch_id, call_id, &name, now)).is_none() {
-                    self.deny(launch_id, call_id);
+                if (self.request_database(app_run, call_id, &name, now)).is_none() {
+                    self.deny(app_run, call_id);
                 }
             }
             Ok(BrokerCall::Ready { number }) => {
                 let reply = BrokerReply::Ready;
                 if let Ok((_method, bytes, handles)) = reply.encode(ver) {
                     let _ = entry.state.send_reply_final(call_id, &bytes, handles);
-                    let _ = flush_app_channel(self.ep, launch_id, entry);
+                    let _ = flush_app_channel(self.ep, app_run, entry);
                 }
                 let actions = entry.life.ready(number);
-                self.act_app(launch_id, actions);
+                self.act_app(app_run, actions);
             }
             Err(_) => {
                 let _ = entry.state.send_reply_error(call_id, Error::Invalid);
-                let _ = flush_app_channel(self.ep, launch_id, entry);
+                let _ = flush_app_channel(self.ep, app_run, entry);
             }
         }
     }
@@ -1899,14 +2143,14 @@ impl Loop {
     /// `None` if the app has no right to this database. Nothing starts then.
     fn request_database(
         &mut self,
-        launch_id: u64,
+        app_run: u64,
         call_id: u32,
         name: &str,
         received: Instant,
     ) -> Option<()> {
         self.expire_due_grants();
         let now = now_unix_secs();
-        let launch = &self.apps.get(&launch_id)?.launch;
+        let launch = &self.apps.get(&app_run)?.launch;
         let own = launch.names.get(name).and_then(|&db_id| {
             let grant = (self.grants).active_database_grant(launch.holder, &db_id, now)?;
             Some((grant.id, db_id))
@@ -1920,7 +2164,7 @@ impl Loop {
         let until = received + self.times.call;
         if self.management.is_some() {
             let who = Waiter::App {
-                launch: launch_id,
+                app_run,
                 call: call_id,
                 grant: grant_id,
                 until,
@@ -1929,7 +2173,7 @@ impl Loop {
             return Some(());
         }
         let index = *self.store_by_db_id.get(&db_id)?;
-        self.add_channel(index, db_id, launch_id, call_id, grant_id, until)
+        self.add_channel(index, db_id, app_run, call_id, grant_id, until)
     }
 
     /// Ask the store to serve a new channel. `None` if the app must not get one.
@@ -1937,7 +2181,7 @@ impl Loop {
         &mut self,
         index: u64,
         db_id: DatabaseId,
-        launch_id: u64,
+        app_run: u64,
         call_id: u32,
         grant_id: GrantId,
         until: Instant,
@@ -1945,7 +2189,7 @@ impl Loop {
         if !self.grants.is_active(grant_id, now_unix_secs()) {
             return None;
         }
-        let holder = self.apps.get(&launch_id)?.launch.holder;
+        let holder = self.apps.get(&app_run)?.launch.holder;
 
         // Create a direct `service_to_app` channel (`SO_PASSRIGHTS = 0` on the store end!).
         let (store_sock, app_sock) = ChannelPair::service_to_app().ok()?;
@@ -1965,7 +2209,7 @@ impl Loop {
         store.pending.insert(
             id,
             PendingDbGrant {
-                launch_id,
+                app_run,
                 app_call_id: call_id,
                 grant_id,
                 db_id,
@@ -2000,7 +2244,7 @@ impl Loop {
         let Some(pending) = store.pending.remove(&call_id) else {
             return;
         };
-        let (launch_id, app_call_id) = (pending.launch_id, pending.app_call_id);
+        let (app_run, app_call_id) = (pending.app_run, pending.app_call_id);
         let added = result.is_ok_and(|(payload, handles)| {
             let method = crate::proto::store_control::METHOD_ADD_APP;
             matches!(
@@ -2009,7 +2253,7 @@ impl Loop {
             )
         });
         if !added || self.grant_channel(pending).is_none() {
-            self.deny(launch_id, app_call_id);
+            self.deny(app_run, app_call_id);
         }
     }
 
@@ -2022,7 +2266,7 @@ impl Loop {
         if !self.grants.is_active(pending.grant_id, now) {
             return None;
         }
-        let entry = self.apps.get_mut(&pending.launch_id)?;
+        let entry = self.apps.get_mut(&pending.app_run)?;
         let channel = ChannelFd::from_received(pending.app_end?.into_owned_fd()).ok()?;
         let ver = entry.state.negotiated_version().unwrap_or(1);
         let reply = BrokerReply::RequestDatabase(BrokerRequestDatabaseReply::Granted { channel });
@@ -2031,7 +2275,7 @@ impl Loop {
             .state
             .send_reply_final(pending.app_call_id, &bytes, handles)
             .is_err()
-            || !flush_app_channel(self.ep, pending.launch_id, entry)
+            || !flush_app_channel(self.ep, pending.app_run, entry)
         {
             // The channel is broken. Its event closes it.
             return Some(());

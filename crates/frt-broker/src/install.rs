@@ -69,6 +69,8 @@ fn limits_of(app: &AppRecord) -> Limits {
 pub(crate) enum Work {
     Run(Box<dyn FnOnce(&mut Manager) + Send>),
     Expired(RevokeOutcome),
+    Restart(u64),
+    ForgetLaunch(u64),
     /// The loop has changed the weight of this process.
     KeepWeight(Arc<Process>),
     /// Start the store of this database, on a thread of its own.
@@ -146,12 +148,18 @@ impl Context {
     }
 }
 
+struct AppStart {
+    holder: AppId,
+    args: Vec<OsString>,
+    stdio: StdioMode,
+}
+
 pub(crate) struct Manager {
     disk: StateStore,
     pub state: BrokerState,
     pub context: Arc<Context>,
     pub processes: Arc<Mutex<ProcessTable>>,
-    launches: HashMap<u64, AppId>,
+    launches: HashMap<u64, AppStart>,
     pub tx: mpsc::Sender<Work>,
     rx: mpsc::Receiver<Work>,
     /// What arrived while the worker waited for a store.
@@ -332,7 +340,17 @@ impl Broker {
         args: Vec<OsString>,
         stdio: StdioMode,
     ) -> io::Result<u64> {
-        self.manage(move |m| m.start_app(app, &args, stdio))
+        self.manage(move |m| {
+            let id = m.next_id();
+            let start = AppStart {
+                holder: app,
+                args,
+                stdio,
+            };
+            m.start_app(id, id, &start)?;
+            m.launches.insert(id, start);
+            Ok(id)
+        })
     }
 }
 
@@ -352,6 +370,17 @@ impl Manager {
             };
             match work {
                 Work::Run(job) => job(self),
+                Work::Restart(id) => {
+                    if let Some(start) = self.launches.get(&id)
+                        && let Err(e) = self.start_app(id, self.next_id(), start)
+                    {
+                        eprintln!("frt-broker: restarting launch {id}: {e}");
+                        self.control.restart_failed(id);
+                    }
+                }
+                Work::ForgetLaunch(id) => {
+                    self.launches.remove(&id);
+                }
                 Work::Expired(outcome) => {
                     if let Err(e) = self.finish_revoke(outcome) {
                         eprintln!("frt-broker: grant expiry failed: {e}")
@@ -426,7 +455,12 @@ impl Manager {
         Ok(())
     }
 
-    fn start_app(&mut self, holder: AppId, args: &[OsString], stdio: StdioMode) -> io::Result<u64> {
+    fn start_app(&self, id: u64, run: u64, start: &AppStart) -> io::Result<()> {
+        // Close or shutdown may have cancelled this while the worker was busy.
+        if run != id && !self.control.restarting(id)? {
+            return Ok(());
+        }
+        let holder = start.holder;
         let app = find_app(&self.state, holder).ok_or_else(|| io::Error::other("unknown app"))?;
         let manifest = self.manifest(app)?;
         let installed = app.installed.as_ref().unwrap();
@@ -447,17 +481,20 @@ impl Manager {
             layout,
             installed.allow_jit,
             limits,
-            args,
+            &start.args,
             &[],
-            stdio,
+            start.stdio,
         )?;
         let package_hash = installed.package_hash;
         let background = installed.allow_background;
-        let id = self.next_id();
-        let process = self.processes.lock().unwrap().insert_app(id, child);
+        let process = Process::new(child);
+        if run != id {
+            self.step("app restarting");
+        }
         if let Err(e) = self.control.attach_app(
             Launch {
                 id,
+                run,
                 holder,
                 names,
                 package_hash,
@@ -468,12 +505,10 @@ impl Manager {
             socket,
             listener,
         ) {
-            self.processes.lock().unwrap().take_app(id);
             let _ = process.stop(ExitReason::Closed);
             return Err(e);
         }
-        self.launches.insert(id, holder);
-        Ok(id)
+        Ok(())
     }
 
     fn set_limits(&mut self, app: AppId, limits: Option<AppLimits>) -> io::Result<()> {
@@ -534,11 +569,12 @@ impl Manager {
         let launches: Vec<_> = self
             .launches
             .iter()
-            .filter(|(_, a)| **a == app)
+            .filter(|(_, a)| a.holder == app)
             .map(|(&id, _)| id)
             .collect();
         for id in launches {
             self.launches.remove(&id);
+            self.control.stop_app(id, ExitReason::Revoked)?;
             let process = self.processes.lock().unwrap().app(id);
             if let Some(process) = process
                 && let Err(e) = process.stop(ExitReason::Revoked)

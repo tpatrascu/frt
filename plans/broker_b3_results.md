@@ -9,7 +9,8 @@ Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same vir
 | [C](#c--stores-on-demand-idle-stop-and-restart) | Done |
 | [D](#d--suspend-freeze-resume-and-stop) | Done |
 | [E](#e--limits-background-and-memory-pressure) | Done |
-| F to H | Open |
+| [F](#f--app-crashes-and-status) | Done |
+| G and H | Open |
 
 ## A — Notice exits and stop quickly
 
@@ -197,3 +198,28 @@ One app ends each time. The kernel reports at most every 2 s, and only while an 
 **Planted mistakes:** all 12 were caught, among them ending the app that was hidden last, acting on pressure alone, believing a false event, keeping the low weight for a visible app, and not telling systemd the weight.
 
 **Checks:** formatting, clippy, and all tests of `frt-sandbox`, `frt-package` and `frt-broker` pass, `b3.rs` three times in a row, with 0 scopes left. The other crates did not change.
+
+## F — App crashes and status
+
+The broker restarts an installed app only after `Crashed`. The pane keeps its launch number. The new process gets a fresh number for its channel, calls and pending database requests. The worker uses the original arguments and standard streams with the package, limits and rights installed at the time of the restart.
+
+- **Three crashes in a rolling minute** stop automatic restarts across all launches of the app. A crash exactly 60 s old has expired. Opening the app explicitly resets the count. Other live processes keep running.
+- **Hidden apps** wait until shown, including after a crash during `Suspend`. An app allowed to run in the background restarts hidden with its reduced weight.
+- **The last process to close its channel** ends the app's `AppCloses` grants before the replacement can ask for a database.
+- **The UI** can subscribe with `Broker::events()` and read `app_status(launch)` or the whole snapshot with `app_statuses()`. A stopped launch keeps its reason. A reader more than 1,024 changes behind gets `AppEvent::Resync` and should take a fresh snapshot. Other readers continue independently.
+
+**Exit check** (debug build)
+
+| Check | Result |
+| --- | --- |
+| 2,000 runs of 200 random events with an invented clock | The restart decisions agree with a model that keeps the whole history |
+| Kill a process three times, updating the package between the first and second crash | Two replacements on the same launch, the second with the new package. The third crash leaves it stopped. A fresh launch can restart again |
+| Two launches of one app, one in the background, with real exits at invented seconds 0, 30, 61 and 62 | The first three restart. The fourth stays closed |
+| Crash during `Suspend`, then show or close | Only showing starts another process |
+| Hide or close while the worker is starting a replacement | The replacement freezes or is discarded |
+| Two processes with an `AppCloses` grant | The first crash keeps the grant. After the last process crashes, the grant is gone from the broker and store |
+| 1,024 and 1,025 unread changes | Only the second reader needs a snapshot |
+
+**Scope.** The fixed B1 test configuration has no package worker and runs its apps once. `wait_exit` and captured output refer to an individual process. Use the event receiver to follow a launch through replacements. If starting a replacement fails, the broker logs the error and leaves the launch stopped with `Crashed`.
+
+**Checks.** Formatting, workspace Clippy and the launcher and escape builds passed. Across all targets of `frt-broker` and `frt-sandbox`, 124 tests passed, 0 failed and 9 were ignored. No scopes or temporary homes remained.

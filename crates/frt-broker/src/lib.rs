@@ -4,6 +4,8 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod events;
+pub use events::{AppEvent, AppEvents, AppStatus};
 pub mod grants;
 pub mod install;
 pub mod life;
@@ -41,7 +43,7 @@ use frt_sandbox::listener::{
 use frt_sandbox::systemd::{KILL_TIMEOUT, StdioMode};
 
 use crate::grants::{GrantTable, synthetic_fixed_db_id};
-use crate::life::AppPhase;
+pub use crate::life::AppPhase;
 pub use crate::process::{Exit, ExitReason, Times};
 use crate::process::{ProcessTable, spawn_app, spawn_store, wait_app_until};
 pub use crate::serve::StoreStatus;
@@ -308,7 +310,9 @@ impl Broker {
         self.event_loop.thread_tid()
     }
 
-    /// Wait up to `timeout` for app `app_id` to exit.
+    /// Wait for the process currently associated with this launch, up to `timeout`.
+    /// A crash ends this wait even when the launch will restart. Use [`Broker::events`]
+    /// to follow a launch across restarts.
     pub fn wait_app(&self, app_id: u64, timeout: Duration) -> io::Result<Option<ExitStatus>> {
         Ok(self.wait_exit(app_id, timeout)?.map(|exit| exit.status))
     }
@@ -318,11 +322,28 @@ impl Broker {
         wait_app_until(&self.processes, app_id, timeout)
     }
 
-    /// Tell the broker whether anybody can see this running app. The last call counts, also while the
+    /// Tell the broker whether anybody can see this launch. Showing a hidden launch can restart it
+    /// after a crash. The last call counts, also while the
     /// app is still starting. A hidden app can save for 100 ms and is then frozen, and a visible one
     /// goes on at once. This does not wait for the app.
     pub fn set_visible(&self, launch: u64, visible: bool) -> io::Result<()> {
         self.event_loop.set_visible(launch, visible)
+    }
+
+    /// Subscribe before taking a snapshot. If more than 1,024 changes accumulate, the next
+    /// read returns [`AppEvent::Resync`]. Take another snapshot with [`Broker::app_statuses`].
+    pub fn events(&self) -> AppEvents {
+        self.event_loop.events()
+    }
+
+    /// The current state, including the reason a launch stopped. Unknown launches return `None`.
+    pub fn app_status(&self, launch: u64) -> io::Result<Option<AppStatus>> {
+        self.event_loop.control().app_status(launch)
+    }
+
+    /// A snapshot of all launches, including those that have ended.
+    pub fn app_statuses(&self) -> io::Result<HashMap<u64, AppStatus>> {
+        self.event_loop.control().app_statuses()
     }
 
     /// `None` if the app is not running.
@@ -333,9 +354,16 @@ impl Broker {
     /// End an app, and return when it has ended. It can save for 100 ms. A frozen app has already
     /// done so and ends at once.
     pub fn close_app(&self, launch: u64) -> io::Result<()> {
+        if self
+            .event_loop
+            .control()
+            .stop_app(launch, ExitReason::Closed)?
+        {
+            // An in-flight sandbox start must have noticed cancellation and cleaned up.
+            self.manage(|_| Ok(()))?;
+        }
         let process = self.processes.lock().unwrap().app(launch);
         let process = process.ok_or_else(|| io::Error::other("unknown launch"))?;
-        self.event_loop.control().stop_app(launch)?;
         match process.wait(KILL_TIMEOUT)? {
             Some(_) => Ok(()),
             None => Err(io::Error::new(
@@ -345,7 +373,7 @@ impl Broker {
         }
     }
 
-    /// Read captured stdout and stderr of app `app_id` up to its end (only when
+    /// Read captured stdout and stderr of the latest process of this launch up to its end (only when
     /// `StdioMode::Piped` was used).
     pub fn take_app_output(&self, app_id: u64) -> (String, String) {
         // Not locked while reading, because the app may still be running.

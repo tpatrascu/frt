@@ -522,3 +522,32 @@ fn memory_comes_from_the_frozen_app_that_was_hidden_first() {
     }
     assert_eq!(order, [3, 2, 1]);
 }
+
+#[test]
+fn random_crashes_match_the_full_history() {
+    use frt_broker::life::{Crashes, Restart};
+    for mut seed in 0..2_000 {
+        let mut history = Vec::new();
+        let mut crashes = Crashes::default();
+        let mut now = Instant::now();
+        let mut locked = false;
+        for _ in 0..200 {
+            now += [0, 1, 29, 30, 59, 60, 61][random(&mut seed) as usize % 7] * SEC;
+            if random(&mut seed).is_multiple_of(9) {
+                history.clear();
+                locked = false;
+                crashes.opened();
+            }
+            history.push(now);
+            locked |= history.iter().filter(|&&t| t + 60 * SEC > now).count() >= 3;
+            let visible = random(&mut seed).is_multiple_of(2);
+            let background = random(&mut seed).is_multiple_of(3);
+            let expected = match (locked, visible, background) {
+                (true, ..) => Restart::StayClosed,
+                (false, false, false) => Restart::WhenShown,
+                _ => Restart::Now,
+            };
+            assert_eq!(crashes.crashed(now, visible, background), expected);
+        }
+    }
+}

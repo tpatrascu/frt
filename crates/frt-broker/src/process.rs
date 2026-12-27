@@ -37,6 +37,8 @@ pub struct Times {
     pub app_end: Duration,
     /// The same for a store, which may still be saving.
     pub store_end: Duration,
+    /// Monotonic time for the crash window. Tests can advance it between exits.
+    pub crash_clock: fn() -> Instant,
     pub stores: Rules,
 }
 
@@ -50,6 +52,7 @@ impl Default for Times {
             app_start: Duration::from_secs(10),
             app_end: Duration::from_secs(1),
             store_end: Duration::from_secs(10),
+            crash_clock: Instant::now,
             stores: Rules::default(),
         }
     }
@@ -377,8 +380,8 @@ impl ProcessTable {
         self.stores.remove(name)
     }
 
-    pub(crate) fn take_app(&mut self, launch: u64) -> Option<Arc<Process>> {
-        self.apps.remove(&launch)
+    pub(crate) fn set_app(&mut self, launch: u64, process: Arc<Process>) {
+        self.apps.insert(launch, process);
     }
 
     /// Kill everything at once, then wait until every scope is gone.

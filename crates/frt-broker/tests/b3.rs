@@ -5,7 +5,8 @@
 mod common;
 use common::*;
 use frt_broker::{
-    AppEntry, Broker, BrokerPaths, Choices, ExitReason, FixedConfig, Times, Update,
+    AppEntry, AppEvent, AppStatus, Broker, BrokerPaths, Choices, ExitReason, FixedConfig, Times,
+    Update,
     grants::{GrantTable, now_unix_secs},
     life::{AppPhase, Phase},
     process::{ProcessTable, spawn_app},
@@ -206,18 +207,20 @@ fn grants_until_the_app_closes_end_with_its_last_process() {
     choices.databases.get_mut("tasks").unwrap().until = GrantUntil::AppCloses;
     let app = b.accept(offer, choices).unwrap();
     let db = b.state().unwrap().databases[0].id;
-    let running = [(); 2].map(|()| script(&b, app, &["open tasks", "hold"]));
-    until(|| b.open_channel_count() == 2);
-    for (i, launch) in running.into_iter().enumerate() {
-        let pid = b.app_pid(launch).unwrap();
-        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
-        b.wait_exit(launch, Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        // The loop ends the grant before it reports the exit.
-        assert_eq!(b.has_active_grant(app, db), i == 0);
-    }
-    until(|| b.state().unwrap().grants.is_empty());
+    let first = script(&b, app, &["open tasks", "hold"]);
+    let last = script(&b, app, &["hold"]);
+    until(|| b.open_channel_count() == 1 && phase(&b, last) == Some(AppPhase::Running));
+    // The automatic replacement is another live process.
+    crash_and_restart(&b, first, AppPhase::Running);
+    until(|| b.open_channel_count() == 1);
+    assert!(b.has_active_grant(app, db));
+    b.close_app(first).unwrap();
+    assert!(b.has_active_grant(app, db));
+    crash_and_restart(&b, last, AppPhase::Running);
+    assert!(!b.has_active_grant(app, db));
+    assert!(b.state().unwrap().grants.is_empty());
+    assert!(b.store_apps(db).unwrap().is_empty());
+    success(&b, script(&b, app, &["denied tasks"]));
 }
 
 fn staging(home: &Home) -> usize {
@@ -835,6 +838,7 @@ fn a_thousand_switches_end_as_asked_last() {
     let commands: Vec<_> = modes.iter().map(|m| ["--script", m, "spin"]).collect();
     let commands: Vec<_> = commands.iter().map(<[_; 3]>::as_slice).collect();
     let b = fixed(&commands, 1 << 30);
+    let mut slow = b.events();
     thread::scope(|s| {
         for launch in 1..=commands.len() as u64 {
             let b = &b;
@@ -874,6 +878,14 @@ fn a_thousand_switches_end_as_asked_last() {
             });
         }
     });
+    assert_eq!(slow.try_recv(), Ok(AppEvent::Resync));
+    let snapshot = b.app_statuses().unwrap();
+    assert_eq!(snapshot.len(), commands.len());
+    assert!(
+        snapshot
+            .values()
+            .all(|s| s.reason == Some(ExitReason::Closed))
+    );
 }
 
 #[test]
@@ -963,6 +975,8 @@ fn a_frozen_app_can_be_revoked_removed_closed_and_killed() {
     let start = Instant::now();
     b.remove_app(app).unwrap();
     ends(removed, ExitReason::Revoked, start);
+    assert_stopped(&b, removed, ExitReason::Revoked);
+    assert_stopped(&b, killed, ExitReason::Revoked);
     // For apps that have ended.
     assert!(b.set_visible(removed, true).is_err());
     assert_eq!(phase(&b, removed), None);
@@ -1256,6 +1270,7 @@ fn limits_of_an_app_are_kept_and_enforced() {
     let hungry = script(&b, app, &["eat-memory"]);
     let exit = b.wait_exit(hungry, Duration::from_secs(8)).unwrap();
     assert_eq!(exit.unwrap().reason, ExitReason::OutOfMemory);
+    assert_stopped(&b, hungry, ExitReason::OutOfMemory);
     assert_eq!(phase(&b, next), Some(AppPhase::Running));
     b.set_limits(app, None).unwrap();
     assert_eq!(setting(&b, next, "cpu.weight"), 100);
@@ -1322,6 +1337,7 @@ impl FakeMemory {
 fn wait_memory_needed(b: &Broker, launch: u64) -> Instant {
     let exit = b.wait_exit(launch, Duration::from_secs(8)).unwrap();
     assert_eq!(exit.expect("no exit").reason, ExitReason::MemoryNeeded);
+    assert_stopped(b, launch, ExitReason::MemoryNeeded);
     Instant::now()
 }
 
@@ -1441,4 +1457,202 @@ fn very_little_memory_ends_a_hidden_app_at_the_next_start_or_hiding() {
     wait_memory_needed(&b, second);
     assert_eq!(phase(&b, third), Some(AppPhase::Frozen));
     assert!([more, last].iter().all(|&l| b.app_pid(l).is_some()));
+}
+
+fn assert_stopped(b: &Broker, launch: u64, reason: ExitReason) {
+    let stopped = AppStatus {
+        phase: AppPhase::Stopped,
+        reason: Some(reason),
+    };
+    assert_eq!(b.app_status(launch).unwrap(), Some(stopped));
+    assert_eq!(b.app_statuses().unwrap()[&launch], stopped);
+    assert_eq!(b.app_pid(launch), None);
+}
+
+fn crash(b: &Broker, launch: u64) -> u32 {
+    let pid = b.app_pid(launch).unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    pid
+}
+
+fn crash_and_restart(b: &Broker, launch: u64, expected: AppPhase) {
+    let old = crash(b, launch);
+    until(|| b.app_pid(launch).is_some_and(|pid| pid != old) && phase(b, launch) == Some(expected));
+    assert_eq!(
+        b.app_status(launch).unwrap().unwrap(),
+        AppStatus {
+            phase: expected,
+            reason: None
+        }
+    );
+}
+
+#[test]
+fn crashes_restart_the_same_launch_twice_with_the_current_package() {
+    let home = Home::new("b3-restart");
+    home.with_app();
+    let b = home.open();
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+    let mut events = b.events();
+    let launch = script(&b, app, &["saving exit", "events 1"]);
+    until(|| phase(&b, launch) == Some(AppPhase::Running));
+    let old = b.launched_package(launch).unwrap().unwrap();
+    crash_and_restart(&b, launch, AppPhase::Running);
+    assert_eq!(b.launched_package(launch).unwrap(), Some(old));
+    let update = b.update(home.pack("Reports", 2, "", "")).unwrap();
+    assert!(matches!(update, Update::Installed(_)));
+    let new = b.state().unwrap().apps[0]
+        .installed
+        .as_ref()
+        .unwrap()
+        .package_hash;
+    assert_ne!(old, new);
+    assert_eq!(b.launched_package(launch).unwrap(), Some(old));
+    crash_and_restart(&b, launch, AppPhase::Running);
+    assert_eq!(b.launched_package(launch).unwrap(), Some(new));
+    crash(&b, launch);
+    for _ in 0..3 {
+        for phase in [
+            AppPhase::Starting,
+            AppPhase::Running,
+            AppPhase::Stopping,
+            AppPhase::Stopped,
+        ] {
+            let reason = (phase == AppPhase::Stopped).then_some(ExitReason::Crashed);
+            assert_eq!(
+                events.recv_timeout(Duration::from_secs(5)).unwrap(),
+                AppEvent::Changed {
+                    launch,
+                    status: AppStatus { phase, reason }
+                }
+            );
+        }
+    }
+    assert_stopped(&b, launch, ExitReason::Crashed);
+    assert!(b.set_visible(launch, true).is_err());
+    assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+    // The next explicit open has a fresh count. Piped output and arguments survive a restart.
+    let next = script(&b, app, &["saving never", "events 1"]);
+    assert_ne!(launch, next);
+    crash_and_restart(&b, next, AppPhase::Running);
+    b.close_app(next).unwrap();
+    assert_stopped(&b, next, ExitReason::Closed);
+    assert!(b.take_app_output(next).0.starts_with("Stop"));
+}
+
+#[test]
+fn background_crashes_count_across_launches_in_a_rolling_minute() {
+    use std::sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<Instant> = OnceLock::new();
+    let times = Times {
+        crash_clock: || {
+            *START.get_or_init(Instant::now) + Duration::from_secs(SECOND.load(Ordering::SeqCst))
+        },
+        ..Times::default()
+    };
+    let home = Home::new("b3-crash-window");
+    home.with_app();
+    let b = open_with(&home, times);
+    let app = install_background(&home, &b, "Player");
+    let [hidden, shown] = [(); 2].map(|()| script(&b, app, &["hold"]));
+    b.set_visible(hidden, false).unwrap();
+    crash_and_restart(&b, hidden, AppPhase::Background);
+    assert_eq!(setting(&b, hidden, "cpu.weight"), 10);
+    SECOND.store(30, Ordering::SeqCst);
+    crash_and_restart(&b, shown, AppPhase::Running);
+    SECOND.store(61, Ordering::SeqCst);
+    crash_and_restart(&b, hidden, AppPhase::Background);
+    SECOND.store(62, Ordering::SeqCst);
+    crash(&b, shown);
+    let exit = b.wait_exit(shown, Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(exit.reason, ExitReason::Crashed);
+    assert_stopped(&b, shown, ExitReason::Crashed);
+    assert_eq!(phase(&b, hidden), Some(AppPhase::Background));
+}
+
+#[test]
+fn a_crash_during_suspend_waits_for_visibility_and_can_be_cancelled() {
+    let home = Home::new("b3-crash-suspend");
+    home.with_app();
+    let b = home.open();
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+    let launch = script(&b, app, &["saving never", "events 1", "exit 7"]);
+    for show in [true, false] {
+        until(|| phase(&b, launch) == Some(AppPhase::Running));
+        b.set_visible(launch, false).unwrap();
+        let exit = b
+            .wait_exit(launch, Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(exit.status.code(), Some(7));
+        assert_stopped(&b, launch, ExitReason::Crashed);
+        b.set_visible(launch, false).unwrap();
+        assert_stopped(&b, launch, ExitReason::Crashed);
+        if show {
+            b.set_visible(launch, true).unwrap();
+        } else {
+            b.close_app(launch).unwrap();
+            assert!(b.set_visible(launch, true).is_err());
+            assert_stopped(&b, launch, ExitReason::Closed);
+        }
+    }
+}
+
+#[test]
+fn visibility_and_close_during_a_restart_reach_the_new_process() {
+    let home = Home::new("b3-restarting");
+    home.with_app();
+    let (tell, starting) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let limit = Duration::from_secs(5);
+    let hook = move |step| {
+        if step == "app restarting" {
+            tell.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(limit).unwrap();
+        }
+    };
+    let b = Broker::open_with(
+        &home.0,
+        Home::paths(),
+        Times::default(),
+        Some(Arc::new(hook)),
+    )
+    .unwrap();
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+    let launch = script(&b, app, &["hold"]);
+    let pause_restart = || {
+        until(|| phase(&b, launch) == Some(AppPhase::Running));
+        crash(&b, launch);
+        starting.recv_timeout(limit).unwrap();
+        assert_eq!(
+            b.app_status(launch).unwrap().unwrap().phase,
+            AppPhase::Starting
+        );
+    };
+    pause_restart();
+    b.set_visible(launch, false).unwrap();
+    resume.send(()).unwrap();
+    until(|| phase(&b, launch) == Some(AppPhase::Frozen));
+    b.set_visible(launch, true).unwrap();
+    pause_restart();
+    thread::scope(|s| {
+        let closing = s.spawn(|| b.close_app(launch));
+        until(|| b.app_status(launch).unwrap().unwrap().reason == Some(ExitReason::Closed));
+        resume.send(()).unwrap();
+        closing.join().unwrap().unwrap();
+    });
+    assert_stopped(&b, launch, ExitReason::Closed);
+    assert!(b.set_visible(launch, true).is_err());
+    let flood = run(&b, app, &["--flood-syscalls"]);
+    assert_eq!(
+        b.wait_exit(flood, limit).unwrap().unwrap().reason,
+        ExitReason::Flooded
+    );
+    assert_stopped(&b, flood, ExitReason::Flooded);
 }

@@ -299,6 +299,45 @@ pub enum AppPhase {
     Frozen,
     /// It was asked to end, or killed.
     Stopping,
+    /// The launch has no process. A hidden app may still restart when shown.
+    Stopped,
+}
+
+/// Shared by all launches of one installed app. Only the two most recent
+/// crashes matter until a third locks the app out.
+#[derive(Debug, Default)]
+pub struct Crashes {
+    recent: std::collections::VecDeque<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Restart {
+    Now,
+    WhenShown,
+    StayClosed,
+}
+
+impl Crashes {
+    /// Opening the app explicitly clears the lockout.
+    pub fn opened(&mut self) {
+        self.recent.clear();
+    }
+
+    /// The third crash in a rolling minute locks out automatic starts until opened again.
+    pub fn crashed(&mut self, now: Instant, visible: bool, background: bool) -> Restart {
+        if self.recent.len() < 3 {
+            self.recent
+                .retain(|&t| now.duration_since(t) < Duration::from_secs(60));
+            self.recent.push_back(now);
+        }
+        if self.recent.len() == 3 {
+            Restart::StayClosed
+        } else if visible || background {
+            Restart::Now
+        } else {
+            Restart::WhenShown
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
