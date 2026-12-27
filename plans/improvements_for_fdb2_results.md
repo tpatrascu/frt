@@ -383,7 +383,7 @@ alone (median). `store_times live` and `bulk` are new, `index` shows more.
 | --- | --- | --- |
 | Opening with an index (FI-36) | p99 below 20 ms | **Missed narrowly:** 21 to 24 ms, of which about 16 ms are disk syncs that a view in memory does not need. **A usual join: 215 ms** |
 | Writes during an index build (FI-37) | p99 well below 1 s | **Met:** 45 and 126 ms. **But the longest waited 0.67 s and was refused** |
-| Writes during the checkpoint after it | p99 well below 1 s | **Met:** at most 8 ms, but it took only 0.12 s, so there are 6 samples per run |
+| Writes during the checkpoint after it | p99 well below 1 s | **Not measured apart:** the longest wait above belongs to this checkpoint |
 | One change by key (FI-38) | Below 0.42 ms, less CPU | **CPU is lower,** see [I](#i--the-write-path). **The time is not met:** 0.58 to 0.63 ms |
 | Limits | They hold, and usual queries stay | **Met.** No setting changes |
 
@@ -420,13 +420,16 @@ One change every 20 ms, two runs:
 | --- | --- | --- | --- | --- |
 | 20 s before | 4.9 ms | 8.3 and 8.4 ms | 12 ms | 995 each |
 | Building, 57 and 61 s | 7.0 and 6.8 ms | 45 and 126 ms | 0.66 and 0.67 s | 2,621 and 2,754 |
-| Until the next checkpoint is done, 0.12 s | 5.0 and 4.6 ms | 5 and 8 ms | 8 ms | 6 each |
+| The rest of the checkpoint, 0.12 s | 5.0 and 4.6 ms | 5 and 8 ms | 8 ms | 6 each |
 | 20 s after it | 5.0 ms | 9.2 and 9.3 ms | 45 ms | 994 each |
 
-**At the end of each build, one change is refused with `Timeout`,** although
-its app did nothing wrong. fdb publishes the index with a last `fdatasync` of
-the data file, and no commit is possible meanwhile. In a third run, slowed down
-by `strace`, this one call took 4.3 s. Such a batch has written nothing and can
+**After each build, one change is refused with `Timeout`,** although its app did
+nothing wrong. *Corrected on 2026-12-28:* this is not the end of the build, but
+the checkpoint right after it. It syncs the data file while no commit is
+possible. The program saw the index only after this wait, so the wait counts as
+"building" above. In a third run, slowed down by `strace`, this one call took
+4.3 s. [FI-41](../../fdb/specs/frt_improvements_7.md#fi-41-start-writeback-for-evicted-pages)
+has the cause, and a change that brought the longest wait down to 0.05 s. Such a batch has written nothing and can
 be sent again. The log grew to 2.5 GB.
 
 ### Memory of live queries
@@ -440,8 +443,8 @@ list for both tables:
 | 16 | Yes and no | 48.9 MB | 3.1 MB |
 | 32 | No | 97.8 MB | 3.1 MB |
 
-Nothing was given up. **A join that names the list only once keeps all 50,000
-lists, about 10 MB per query.** An app reached its 64 MiB with these and got
+Nothing was given up. **A join that names the list only once keeps all
+lists of both spaces, about 10 MB per query.** An app reached its 64 MiB with these and got
 `TooLarge`, so the limit holds. With four of them per app, 40 MB, 16 apps did
 not fit into the 256 MiB, and a query got `Busy`.
 
@@ -487,14 +490,16 @@ None of these ten runs had a refused batch. Both versions had a pause of 250 to
 
 ## What remains
 
-For fdb. Nothing has been changed there:
+For fdb. Nothing has been changed there. The proposals are in
+[part 7](../../fdb/specs/frt_improvements_7.md) of its improvements:
 
 1. **Opening a view in memory syncs the disk four times,** through
    `note_recording_armed_at` and `release_view`. That is nearly all of the 17 ms.
 2. **`l.id = t.list AND t.list = $2` does not limit `lists`.** Until fdb derives
    `l.id = $2`, an app has to write it.
-3. **The last sync of an index build blocks all commits.** Syncing the data
-   file once more before taking the gate could leave little for it.
+3. **The checkpoint after an index build blocks all commits** while it syncs the
+   data file. Syncing it once more before taking the gate was tried, and is not
+   enough.
 4. **Filtered scans do not announce their last batch** (FI-39, see
    [H](#h--the-last-batch-without-extra-credit)). So the store keeps reading one batch ahead.
 
