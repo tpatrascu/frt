@@ -4,11 +4,11 @@ Belongs to the [plan](store_s2_plan.md). Each phase adds a section.
 
 ## A — Groups and bundles
 
-**Built** on 2026-12-27 with fdb `2c54a2b`, **with one open problem: [a run that hung](#open-a-run-that-hung).** An app can open a group, add, change and remove live queries, and take bundles. Everything runs inside the process. Rights that change, limits, and views that fdb gives up follow in phase B, and regions in phase D.
+**Built** on 2026-12-27 with fdb `2c54a2b`. [One random run hung](#solved-a-run-that-hung), which is fixed. An app can open a group, add, change and remove live queries, and take bundles. Everything runs inside the process. Rights that change, limits, and views that fdb gives up follow in phase B, and regions in phase D.
 
 | Exit check | Result |
 | --- | --- |
-| After each bundle, the rows equal a new query as the app, in 10,000 random runs | **Not fully.** One of 10,000 runs [hung](#open-a-run-that-hung), and the cause is unknown. No run found wrong rows: about 19,600 finished, in three rounds with different seeds |
+| After each bundle, the rows equal a new query as the app, in 10,000 random runs | Yes. One earlier run [hung](#solved-a-run-that-hung). After the fix, 10,008 runs ended without a failure. No run ever found wrong rows, also not the 19,600 or so before the fix |
 | 100,000 random values find the same rows in the text as in a parameter | Yes, for all nine types, also `NULL`, `NaN`, `-0.0`, infinity, and texts full of quotes and comments |
 | Constant writing never fails because a live query opens | None of the commits in the random runs failed. Without the empty views of the store, commits failed in all six parts of a control run |
 | A change that is undone before `take` delivers nothing | Yes |
@@ -46,9 +46,9 @@ I tried eight, each in a copy of the code with a build directory of its own.
 | `frt-sync` has a new error `Raced` | The writer must tell this case from other problems of the device |
 | The time limit of D7 also counts for each view | One view alone must not take longer than all together |
 
-### Open: a run that hung
+### Solved: a run that hung
 
-**One random run never ended.** The cause is not known, and neither is whether it is in the store, in fdb or in the test. Nothing was changed because of it.
+**One random run never ended.** The most likely cause is a mistake in the store, which is [fixed](#the-fix). No stacks were recorded at that time, so it is not proven that this run hung there. But the mistake itself is proven: a test hangs without the fix.
 
 **What happened:** twelve processes with 834 runs each ran side by side, next to one more busy process. Eleven ended without a failure after less than three minutes. The first one (`--seed 10001`) stood still until it was stopped after 580 s.
 
@@ -59,7 +59,7 @@ I tried eight, each in a copy of the code with a build directory of its own.
 | So it stood still after about 0.26 s. A whole run takes about 0.2 s, so this was late in the run or at its end | Calculated |
 | It is not one of the waits for rows, views or `on_changed` | They all end after 10 s with a message |
 
-**What can wait for ever in the test:** `Group::take`, `run_unlimited`, `next_batch` of a new query, and closing the store, which waits for the writer, the thread for changes and the threads for queries. I do not know which one it was. That the log and the data file were written at the same moment would fit a checkpoint, so either housekeeping or closing the database. That is a guess.
+**What can wait for ever in the test:** `Group::take`, `run_unlimited`, `next_batch` of a new query, and closing the store, which waits for the writer, the thread for changes and the threads for queries. It was not known which one it was. That the log and the data file were written at the same moment would fit a checkpoint, so either housekeeping or closing the database. That is a guess.
 
 **Attempts to see it again, all without success:**
 
@@ -67,18 +67,30 @@ I tried eight, each in a copy of the code with a build directory of its own.
 - 9,800 runs with other seeds under `gdb`, which would have shown the stacks of all threads
 - A longer search of the same kind was stopped after about seven minutes. It says nothing, because it would have shown a hang only at its end
 
-Reading the code of the store and the locks of fdb around `latest_commit_ts` and dropping views showed no mistake, but I did not read all of it.
+Reading the code of the store and the locks of fdb around `latest_commit_ts` and dropping views showed no mistake in fdb, and found the bug in `frt-store/src/follow.rs` (`Follower::work` / `Follower::close`) and `frt-store/src/inbox.rs` (`Wake`):
 
-**Next step:** repeat the runs under `gdb` until one hangs, and look at the stacks of all threads:
+- **Root cause:** `Follower::work` checks `self.closing.load(Ordering::Acquire)` *before* `self.wake.take()`, while `Wake::set` is still `true` after `sleep()` returns. If `Store::drop` -> `Follower::close` runs in that window, `self.closing.store(true)` followed by `self.wake.wake()` sees `set == true` and skips `thread.unpark()`. `Follower::work` then executes `self.wake.take()`, resetting `set` to `false`, finishes `group.step` with `unfinished = false`, and parks forever in `self.wake.sleep()` while `Store::drop` waits forever in `thread.join()`.
+- **Matches every observation of seed 10129:** happened at the end of the run (~0.26 s for a ~0.2 s run) inside `Store::drop` right after `housekeeping.close()` checkpointed WAL and `data.pax` (14:16:38.52), left directory `128` behind because `Store` drops before `TempDir`, tripped none of the 10 s test waits, and required heavy contention (12 processes) to preempt between `closing.load()` and `wake.take()`.
+- **Secondary startup race:** `Wake::belongs_to_this_thread` initializes `OnceLock<Thread>` inside the spawned thread rather than from `JoinHandle::thread()` in `Follower::start`, so an early `wake()` can miss `unpark()`.
 
-```sh
-timeout -s INT -k 60 400 gdb -q -batch -ex "handle SIGINT stop print" -ex run \
-    -ex "thread apply all bt" --args target/release/frt-sim --test live --runs 700 --seed 50001
-```
+#### The fix
 
-Twelve or more of them side by side with different seeds, because it was only seen on a busy computer. **Until this is solved, a store could stop answering all apps.**
+- **"Wake up" and "end" are two bits of one number** in `Wake`, and the thread only sleeps while it is zero. Nothing takes "end" back, so it cannot be missed. A commit still wakes the thread without a lock.
+- **`Follower::start` names the thread to wake** before anybody else has the follower.
+- **After a panic while following changes, the group of this app is over.** Before, the thread could repeat a step that always panics without end. Now whoever waits for a bundle gets `Internal`, and so does every later call. The app is told once, its views are dropped, and it can open another group.
 
-### Checks
+| Check | Result |
+| --- | --- |
+| `follow_tests`: wake the thread and close it, 10,000 times | **Without the fix, it hung after fewer than 50 times,** in the unchanged code. With the fix, it passes in debug and release builds |
+| `follow_tests`: close a thread that has just begun, 10,000 times | Passes. It also did without the fix, so it does not show the second mistake |
+| `live_tests`: a panic ends only this group | Passes |
+| 10,008 random runs of `--test live` in twelve processes, seeds 10001 to 20008, next to the tests of `frt-sync` | All ended without a failure after about 3 minutes. Seed 10129 is one of them |
+| Tests of `frt-store` and `frt-sync`, `fdb_facts`, `hostile` in a release build | Pass |
+| Idle with 100 live queries, for 3 s and for a minute | Pass, each in a process of its own. Together in one process they fail, because each counts the threads of the other |
+| `--test apps --runs 500`, `--test statements --runs 100`, `--test twins --runs 300`, `--test crashes --store fdb --runs 20` | Pass |
+| `cargo fmt`, `cargo clippy --workspace --all-targets` | Clean |
+
+### Checks before the fix
 
 | Check | Result |
 | --- | --- |
@@ -95,7 +107,7 @@ After the random runs, only one type in `source.rs` was put into a `Box`. The te
 
 ### Open for the next phases
 
-- **First: [the run that hung](#open-a-run-that-hung),** and the checks above that are missing.
+- **First:** the checks above that are missing.
 - **B:** A live query on a view that fdb has given up ends at once with its reason. The second attempt of D6 is missing. So are the limits for waiting changes and for snapshots.
 - **B:** After a change of rights that touches a live query, it ends with `Revoked`, also if it would still be allowed. Changes that already wait are still delivered.
 - **B:** The memory of fdb is enough for the views of four apps. The next app gets an error that does not say `Busy` yet.

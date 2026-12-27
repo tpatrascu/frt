@@ -5,7 +5,7 @@
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
 **Changed on 2026-12-26:** [4.1](#41-at-installation), [4.2](#42-one-view-for-many-parameters) and [5.1](#51-what-waits) follow the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
-**Changed on 2026-12-27:** phase A of [S2](../plans/store_s2_results.md) is built, with [one open problem](../plans/store_s2_results.md#open-a-run-that-hung). Sections 2, 3, 4.1, 4.2 and 5 say how live queries work now. Lists still get a view each, and rows do not travel through regions yet.
+**Changed on 2026-12-27:** phase A of [S2](../plans/store_s2_results.md) is built. Sections 2, 3, 4.1, 4.2 and 5 say how live queries work now. Lists still get a view each, and rows do not travel through regions yet.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary

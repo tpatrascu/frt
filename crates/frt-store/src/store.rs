@@ -366,6 +366,11 @@ impl Store {
     pub(crate) fn reader(&self) -> &Reader {
         &self.reader
     }
+
+    #[cfg(test)]
+    pub(crate) fn shared_reader(&self) -> &Arc<Reader> {
+        &self.reader
+    }
 }
 
 /// Ends all queries and groups, and waits for the batch that is being saved. Apps that still exist get

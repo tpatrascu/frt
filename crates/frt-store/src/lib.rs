@@ -32,6 +32,8 @@ mod writer;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod follow_tests;
+#[cfg(test)]
 mod housekeeping_tests;
 #[cfg(test)]
 mod live_tests;

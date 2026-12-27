@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -36,7 +36,6 @@ pub(crate) struct Follower {
     new: Mutex<Option<Vec<Following>>>,
     /// How many there are. Without any, nobody has to wake the thread.
     count: AtomicUsize,
-    closing: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -48,13 +47,14 @@ impl Follower {
             wake: Arc::default(),
             new: Mutex::new(Some(Vec::new())),
             count: AtomicUsize::new(0),
-            closing: AtomicBool::new(false),
             thread: Mutex::new(None),
         });
         let working = Arc::clone(&follower);
         let thread = std::thread::Builder::new()
             .name("frt-follower".into())
             .spawn(move || working.work())?;
+        // Before anybody else has the follower, so that no wake-up can miss the thread.
+        follower.wake.belongs_to(thread.thread().clone());
         *lock(&follower.thread) = Some(thread);
         Ok(follower)
     }
@@ -102,8 +102,7 @@ impl Follower {
 
     /// End the thread. All groups answer `Closed` then.
     pub(crate) fn close(&self) {
-        self.closing.store(true, Ordering::Release);
-        self.wake.wake();
+        self.wake.close();
         let thread = lock(&self.thread).take();
         if let Some(thread) = thread {
             let _ = thread.join();
@@ -111,18 +110,17 @@ impl Follower {
     }
 
     fn work(&self) {
-        self.wake.belongs_to_this_thread();
         let mut groups: Vec<Following> = Vec::new();
         let mut unfinished = false;
         loop {
             if !unfinished {
                 self.wake.sleep();
             }
-            if self.closing.load(Ordering::Acquire) {
+            // First, so that nothing that comes from now on is missed.
+            let (woken, closed) = self.wake.take();
+            if closed {
                 break;
             }
-            // First, so that nothing that comes from now on is missed.
-            let woken = self.wake.take();
             groups.extend(
                 (lock(&self.new).as_mut())
                     .into_iter()
@@ -135,8 +133,8 @@ impl Follower {
                 match step {
                     Ok(finished) => unfinished |= !finished,
                     Err(_) => {
-                        group.app.write_text("panic while following changes");
-                        group.end_all(Answer::Internal);
+                        group.fail();
+                        // Its views are still to be dropped.
                         unfinished = true;
                     }
                 }
@@ -270,10 +268,41 @@ struct Following {
 }
 
 impl Following {
+    /// After a panic, the group is over. The next step ends its queries, as if the app had closed
+    /// it. If there is a panic in that as well, nothing more is tried, so this happens at most twice.
+    fn fail(&mut self) {
+        let takes = [self.take.take(), self.inbox.fail()];
+        let tell = !std::mem::replace(&mut self.told, true) && !self.closed;
+        if self.closed {
+            self.jobs.clear();
+            self.unused.clear();
+            self.inbox.end();
+        }
+        // They come from others, so there can be a panic in them too.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            for take in takes.into_iter().flatten() {
+                take(Err(Answer::Internal));
+            }
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if tell {
+                (self.on_changed)();
+            }
+        }));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            self.app.write_text("panic while following changes");
+        }));
+    }
+
     /// Do what there is to do. Returns whether that was everything.
     fn step(&mut self, own: &Own, woken: bool) -> bool {
-        let news = self.inbox.news();
-        if woken || !news.is_empty() {
+        let mut news = self.inbox.news();
+        let is_new = woken || !news.is_empty();
+        // Before anything else, so that it gets an answer also after a panic.
+        if let Some(take) = news.take.take() {
+            self.take = Some(take);
+        }
+        if is_new {
             // Whoever takes a bundle must get what was committed before. A message can also be there
             // already while its wake-up is still to come.
             self.goal = Some(own.version());
@@ -283,9 +312,6 @@ impl Following {
         }
         for (live, text) in news.wishes {
             self.wish(live, text);
-        }
-        if news.take.is_some() {
-            self.take = news.take;
         }
         if news.closed && !self.closed {
             self.closed = true;
@@ -489,9 +515,9 @@ impl Following {
 
     /// Give the app what has changed, if it waits for it.
     fn answer(&mut self) {
-        let Some(take) = self.take.take() else {
+        if self.take.is_none() {
             return;
-        };
+        }
         let mut parts = Vec::new();
         let mut ended = Vec::new();
         for (&live, query) in &mut self.lives {
@@ -527,10 +553,12 @@ impl Following {
         self.release(None, None);
         self.told = false;
         self.inbox.taken(&ended);
-        take(Ok(Bundle {
-            version: self.version,
-            parts,
-        }));
+        if let Some(take) = self.take.take() {
+            take(Ok(Bundle {
+                version: self.version,
+                parts,
+            }));
+        }
     }
 
     fn tell(&mut self) {

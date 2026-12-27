@@ -4,7 +4,7 @@
 //! live queries.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
@@ -18,34 +18,53 @@ pub const MAX_LIVE: usize = 100;
 /// Called on the thread that follows changes, so it must only pass on what it gets.
 pub(crate) type Taker = Box<dyn FnOnce(Result<Bundle, Answer>) + Send>;
 
-/// Wakes a thread without a lock.
+/// Somebody has woken the thread since it last looked.
+const WOKEN: u8 = 1;
+/// The thread must end. Never taken back.
+const CLOSED: u8 = 2;
+
+/// Wakes a thread without a lock, or ends it.
+///
+/// Both are in one number, and the thread only sleeps while it is zero. So it cannot miss that it
+/// must end, whatever else wakes it at the same moment.
 #[derive(Default)]
 pub(crate) struct Wake {
-    set: AtomicBool,
+    state: AtomicU8,
     thread: OnceLock<Thread>,
 }
 
 impl Wake {
-    /// Comes from the thread itself, before it first sleeps.
-    pub(crate) fn belongs_to_this_thread(&self) {
-        let _ = self.thread.set(std::thread::current());
+    /// Must come before anybody can wake it.
+    pub(crate) fn belongs_to(&self, thread: Thread) {
+        let _ = self.thread.set(thread);
     }
 
     pub(crate) fn wake(&self) {
-        if !self.set.swap(true, Ordering::AcqRel)
+        self.set(WOKEN);
+    }
+
+    pub(crate) fn close(&self) {
+        self.set(CLOSED);
+    }
+
+    fn set(&self, bit: u8) {
+        // Otherwise, it is awake already, or somebody else is just waking it.
+        if self.state.fetch_or(bit, Ordering::AcqRel) == 0
             && let Some(thread) = self.thread.get()
         {
             thread.unpark();
         }
     }
 
-    /// Whether somebody has woken it since the last call.
-    pub(crate) fn take(&self) -> bool {
-        self.set.swap(false, Ordering::AcqRel)
+    /// Whether somebody has woken it since the last call, and whether it must end.
+    pub(crate) fn take(&self) -> (bool, bool) {
+        let before = self.state.fetch_and(!WOKEN, Ordering::AcqRel);
+        (before & WOKEN != 0, before & CLOSED != 0)
     }
 
+    /// Returns at once if it must end.
     pub(crate) fn sleep(&self) {
-        while !self.set.load(Ordering::Acquire) {
+        while self.state.load(Ordering::Acquire) == 0 {
             std::thread::park();
         }
     }
@@ -68,10 +87,23 @@ struct State {
     take: Option<Taker>,
     /// From the call until its answer.
     taking: bool,
-    /// The app does not need the group anymore.
+    /// The app does not need the group anymore, or it has failed.
     closed: bool,
+    /// There was a panic. The app gets `Internal` from now on.
+    failed: bool,
     /// Nobody reads this anymore.
     over: bool,
+}
+
+impl State {
+    /// What the app gets for every call, once the group is over.
+    fn refusal(&self) -> Option<Answer> {
+        if self.failed {
+            Some(Answer::Internal)
+        } else {
+            self.over.then_some(Answer::Closed)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -107,8 +139,8 @@ impl Inbox {
 
     pub(crate) fn add(&self, number: usize, text: Arc<str>) -> Result<LiveId, Answer> {
         let mut state = self.state();
-        if state.over {
-            return Err(Answer::Closed);
+        if let Some(answer) = state.refusal() {
+            return Err(answer);
         }
         if state.lives.len() >= MAX_LIVE {
             return Err(Answer::Busy);
@@ -124,16 +156,16 @@ impl Inbox {
 
     pub(crate) fn number(&self, live: LiveId) -> Result<usize, Answer> {
         let state = self.state();
-        if state.over {
-            return Err(Answer::Closed);
+        if let Some(answer) = state.refusal() {
+            return Err(answer);
         }
         state.lives.get(&live).copied().ok_or(Answer::NotFound)
     }
 
     pub(crate) fn change(&self, live: LiveId, text: Arc<str>) -> Result<(), Answer> {
         let mut state = self.state();
-        if state.over {
-            return Err(Answer::Closed);
+        if let Some(answer) = state.refusal() {
+            return Err(answer);
         }
         // It may have ended since `number`.
         if !state.lives.contains_key(&live) {
@@ -156,8 +188,8 @@ impl Inbox {
 
     pub(crate) fn take(&self, taker: Taker) {
         let mut state = self.state();
-        let refused = if state.over {
-            Answer::Closed
+        let refused = if let Some(answer) = state.refusal() {
+            answer
         } else if state.taking {
             Answer::Busy
         } else {
@@ -185,6 +217,14 @@ impl Inbox {
     pub(crate) fn close(&self) {
         self.state().closed = true;
         self.wake.wake();
+    }
+
+    /// Close the group because of a panic. Jobs can still say how they ended, so that their views
+    /// are dropped. Returns who waits for a bundle and is not known to the thread yet.
+    pub(crate) fn fail(&self) -> Option<Taker> {
+        let mut state = self.state();
+        (state.closed, state.failed) = (true, true);
+        state.take.take()
     }
 
     pub(crate) fn news(&self) -> News {

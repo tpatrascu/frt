@@ -13,6 +13,9 @@ use crate::inbox::Inbox;
 pub use crate::inbox::MAX_LIVE;
 
 /// All live queries of an app. Dropping it ends them.
+///
+/// If the store itself fails while it follows them, every call answers `Internal` from then on. The
+/// app can drop the group and open another one.
 pub struct Group {
     app: Arc<Inner>,
     inbox: Arc<Inbox>,

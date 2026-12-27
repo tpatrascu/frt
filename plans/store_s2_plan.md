@@ -2,7 +2,7 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 4, 5, 8 and 11, [IPC](../specs/frt_ipc.md), sections 5 and 6, and [UI](../specs/frt_ui.md#43-rules), section 4.3. This is step S2 of the [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb. The checks in section 2 were made at `c29dba3`
-- **Results:** are in [store_s2_results.md](store_s2_results.md). Phase A is built. [One random run hung](store_s2_results.md#open-a-run-that-hung), and the cause is not known yet
+- **Results:** are in [store_s2_results.md](store_s2_results.md). Phase A is built. [One random run hung](store_s2_results.md#solved-a-run-that-hung), because closing the store could miss to wake a thread. This is [fixed](#51-fix-before-b--the-hang-on-close)
 - **Decided:** D1 to D7 as proposed, on 2026-12-26 ([section 4](#4-decisions-and-one-change-in-fdb))
 - **Database prerequisites available.** The [fdb update](improvements_for_fdb1_plan.md) includes [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents) for phase C and FI-21 for running app views
 
@@ -164,6 +164,33 @@ follow      all snapshots there? then one bundle with everything up to V
 9. A view goes with its last live query. Creating one runs on the threads for queries, with their time limit and as one of the four queries of the app.
 
 **Exit check.** For 10,000 random runs with lists, totals, joins, `DISTINCT` and `LIMIT`: after each bundle, the rows of the app equal a new query as the app at this version. This includes queries that come, change and go during writes, rows that occur twice, and values such as `NULL`, `-0.0` and `NaN`. For 100,000 random values, a query with the value in its text finds the same rows as one with a parameter. Constant writing never fails because a live query opens. A change that is undone before `take` delivers nothing. `on_changed` comes once until the next `take`, and not for commits that do not concern the app.
+
+### 5.1 Fix before B — the hang on close
+
+**Done** on 2026-12-27, see the [results](store_s2_results.md#solved-a-run-that-hung). The text below describes the code before the fix.
+
+**Cause.** In `frt-store/src/follow.rs`, `Follower::work` checks `self.closing.load(Ordering::Acquire)` **before** `self.wake.take()`, while `Wake::set` is still `true` after `Wake::sleep` returns:
+
+1. `Follower::work` exits `self.wake.sleep()` (`wake.set == true`), checks `self.closing` (`false`), and is preempted before `self.wake.take()`.
+2. `Store::drop` calls `Follower::close()`, which sets `self.closing = true`, calls `self.wake.wake()`, and blocks in `thread.join()`. Because `wake.set` is already `true`, `Wake::wake`'s `swap(true)` returns `true` and does **not** call `unpark()`.
+3. `Follower::work` resumes, calls `self.wake.take()` — clearing `wake.set` to `false` — finishes `group.step` with `unfinished = false`, loops back to `self.wake.sleep()`, sees `wake.set == false`, and parks for ever.
+
+There is also a weaker startup race in `frt-store/src/inbox.rs`: `Wake::belongs_to_this_thread` sets `OnceLock<Thread>` inside the spawned thread, with no fence against the first `sleep()` load, so an early `wake()` can observe `self.thread.get() == None` and skip `unpark()` while the follower enters `park()`.
+
+**Fix** (keeps `Follower::committed` lock-free):
+
+1. Replace the separate `Wake::set` (`AtomicBool`) and `Follower::closing` (`AtomicBool`) with one 2-bit `AtomicU8` in `Wake` (`const WOKEN: u8 = 1; const CLOSED: u8 = 2;`):
+   - `wake()`: `if self.state.fetch_or(WOKEN, Ordering::AcqRel) == 0 { thread.unpark(); }`
+   - `close()`: `if self.state.fetch_or(CLOSED, Ordering::AcqRel) == 0 { thread.unpark(); }`
+   - `sleep()`: `while self.state.load(Ordering::Acquire) == 0 { std::thread::park(); }`
+   - `take() -> (bool, bool)`: `let prev = self.state.fetch_and(!WOKEN, Ordering::AcqRel); (prev & WOKEN != 0, prev & CLOSED != 0)`. Because `take()` never clears `CLOSED`, `sleep()` can never park once `close()` has been called.
+2. Set `Wake`'s `Thread` handle in `Follower::start` from `JoinHandle::thread().clone()` **before** `Follower::start` returns `Ok(follower)` (removing `belongs_to_this_thread`), so `thread` is always initialized before any caller can call `wake()` or `close()`.
+3. In `Follower::work`, break immediately when `take()` reports `closed == true` (both after `sleep()` and before running `group.step`). Also avoid spinning forever if `group.step` panics repeatedly (answer any pending `group.take` with `Err(Answer::Internal)` and mark `group.closed = true` on panic). **As built,** the inbox is closed instead, so that the next step still drops the views of the group. A second panic gives the group up.
+
+**Verification.**
+
+- Add a unit test in `frt-store` that opens a `Follower` and races repeated `wake()` calls against `Follower::close()` across 10,000 iterations (and a second test that spawns and immediately closes it) with a short timeout; confirm it fails quickly on the unfixed code and passes with the fix. A yield between `closing.load()` and `wake.take()` turned out not to be needed.
+- Re-run the 10,000 random `--test live` runs across 12 concurrent processes (including seed 10129) to finish the Phase A exit check.
 
 ## 6. B — Rights, limits and views that are given up
 

@@ -373,6 +373,41 @@ fn a_closed_store_answers() {
 }
 
 #[test]
+fn a_panic_ends_only_this_group() {
+    let test = begin(&reports());
+    drop(test.group);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calling = Arc::clone(&calls);
+    let group = test.app.open_group(move || {
+        calling.fetch_add(1, Ordering::SeqCst);
+        panic!("on purpose");
+    });
+    let group = group.unwrap();
+    let live = group.add(TITLES, &[]).unwrap();
+    let begin = Instant::now();
+    // Every call is answered, also while the thread meets the panic.
+    while !matches!(group.take(), Err(Answer::Internal)) {
+        assert!(begin.elapsed() < Duration::from_secs(20), "no panic");
+        // Its rows must come while nobody takes them, or the app is not told.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(group.add(TITLES, &[]), Err(Answer::Internal));
+    assert_eq!(group.change(live, &[]), Err(Answer::Internal));
+    assert!(matches!(group.take(), Err(Answer::Internal)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let views = || test.store.own().live_views().len();
+    while views() != 0 {
+        assert!(begin.elapsed() < Duration::from_secs(20), "a view is left");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The thread goes on, and the app can begin again.
+    drop(group);
+    let group = test.app.open_group(|| ()).unwrap();
+    let live = group.add(TITLES, &[]).unwrap();
+    Seen::default().load(&group, live);
+}
+
+#[test]
 fn an_app_with_a_query_that_nobody_can_follow_is_not_installed() {
     let dir = TempDir::new();
     let store = open(dir.path());
