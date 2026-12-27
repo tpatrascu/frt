@@ -872,7 +872,8 @@ impl Own {
         Ok(())
     }
 
-    /// Returns whether it is gone. It has to stay as long as anybody has a transaction.
+    /// Returns whether it is gone. It has to stay as long as somebody writes to its table. Queries
+    /// that are open can go on with it, and fdb frees its pages at a checkpoint after them.
     pub(crate) fn drop_index(&self, name: &str) -> fdb::Result<bool> {
         // Whoever keeps the rights has prepared something that must stay usable. Waiting for them
         // would hold up everybody who comes after.
@@ -929,7 +930,8 @@ impl Own {
         })
     }
 
-    /// Returns whether the log begins again. It cannot while anybody has a transaction.
+    /// Returns whether the log begins again. It cannot while anybody has written something in a
+    /// transaction that is still open.
     pub(crate) fn checkpoint(&self) -> fdb::Result<bool> {
         self.maintain(Mutation::Checkpoint, || {
             Ok(self.store.db().checkpoint_with_outcome()?.wal_truncated)

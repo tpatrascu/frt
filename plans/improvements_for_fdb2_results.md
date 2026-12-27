@@ -141,5 +141,49 @@ binding the remaining typed parameters.
   37,638 NaN rows, 23,377 `-0.0` rows, 342,851 `NULL` rows, 10,019 `LIMIT`
   queries, **zero writer races and zero retries**).
 
-Phases E–J and their performance targets remain open. No P6 files or phase J
-benchmark data are part of these results.
+## G — Housekeeping and joins during reads
+
+Taken before E and F, as the plan allows, because the bump to P6–P9 changes
+what the WAL and index tests expect. Both crates are now at
+`77c7afb9006ef8a19e6169724cd994e72c5b3f14`. Every test starts with files of
+this revision.
+
+The new pin alone broke four store tests, not only the two WAL tests. Two
+more had used a refused `DROP INDEX` or a kept log to prove that a reader was
+open. `a_receiver_that_never_reads_is_limited` and the query panic test now
+use the rows that `VACUUM` can remove as evidence. The maintenance error test
+opens a transaction that has written something.
+
+- `Sleep::is_over` only looks at the deadline. The second checkpoint, in the
+  turn of the writer, no longer asks for open queries. These still decide
+  when `VACUUM` runs. An index dropped during a query counts like a write, so
+  the cleaning after that query frees its pages.
+- The three housekeeping tests keep the reader paused during each assertion
+  and then compare its whole snapshot, including the first batch.
+- `drop_subscription_with_retry` with its text match and sleeps is gone. The
+  temporary tables have no other writer. A new attempt after a crash of the
+  joiner also drops the slot that is left on the donor. Before, its name was
+  thrown away.
+
+### Verification (G)
+
+- Overlapping queries in `hostile`: 100 queries of 10,000 rows each with at
+  least one always open, 102 new logs, the longest log 6.9 MB, three indexes
+  dropped meanwhile, the longest write of 500 rows 111 ms. A transaction that
+  had written something kept the log above 6 MiB until it ended.
+- Joins: revoked, interrupted and crashed ones, with copies of the files of
+  both devices during the snapshot and after the first portion. An unrelated
+  reader kept its snapshot throughout, and other spaces were written. No
+  slots, subscriptions or temporary tables were left, also after reopening,
+  and new changes converged.
+- Library tests of sync (118) and store (177), `failed_sync` (4) and
+  `fdb_facts` (12, unoptimized) passed. In release, `hostile` (5), `memory`,
+  `same_as_store` and both idle checks passed, as did short simulations
+  (100 apps, 30 statements, 60 twins, 10 crashes, 300 live without a race).
+- `no_limit_can_be_exceeded_alone` failed twice, once on its own. A large
+  sort takes 1.0 to 1.2 s here, and the test watched for 1 s. It now watches
+  for 2.5 s, which is longer than a query may take.
+- One fact, `a_failing_view_is_given_up_and_the_commit_goes_on`, needs an
+  unoptimized build. Optimized, its slow view is too fast to be evicted.
+
+Phases E, F and H–J and their performance targets remain open.

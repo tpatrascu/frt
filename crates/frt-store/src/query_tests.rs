@@ -687,15 +687,18 @@ fn a_receiver_that_never_reads_is_limited() {
     };
     let store = open_quiet(&dir, settings);
     many_tasks(&store, 20_000);
-    store.own().run("CREATE INDEX titles ON tasks (title)");
     let sql = queries(&["SELECT title FROM tasks", ENDLESS]);
     let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+    let vacuum = || store.own().vacuum_step("tasks", usize::MAX).unwrap().stats;
+    vacuum();
     let begin = Instant::now();
     let mut unread: Vec<_> = [0, 0, 1, 1]
         .map(|number| app.query(number, &[], u64::MAX).unwrap())
         .into();
     soon(|| store.reader().paused(GREEDY) == 4);
-    assert!(store.own().try_run("DROP INDEX titles").is_err());
+    // Their version of the database keeps rows that nobody else can see anymore.
+    store.own().run("DELETE FROM tasks WHERE id <= 100");
+    assert_eq!(vacuum().slots_reclaimed, 0);
     let bytes = store.reader().unread_bytes();
     assert!((1 << 20..12 << 20).contains(&bytes), "{bytes}");
 
@@ -703,7 +706,7 @@ fn a_receiver_that_never_reads_is_limited() {
     let took = begin.elapsed();
     assert!(took >= Duration::from_millis(400), "{took:?}");
     assert!(took < Duration::from_millis(400) + LATE * 2, "{took:?}");
-    store.own().try_run("DROP INDEX titles").unwrap();
+    assert_eq!(vacuum().slots_reclaimed, 100);
     // What was there before still arrives.
     for found in &mut unread {
         let (all, error) = rest(found);
@@ -843,8 +846,9 @@ fn a_panic_ends_one_query() {
     let log = logged.take();
     assert!(log.len() == 10 && log[0].contains("planted"), "{log:?}");
     // The query that had begun no longer holds its version.
-    store.own().run("CREATE INDEX titles ON tasks (title)");
-    store.own().try_run("DROP INDEX titles").unwrap();
+    store.own().run("DELETE FROM tasks WHERE id <= 100");
+    let cleaned = store.own().vacuum_step("tasks", usize::MAX).unwrap();
+    assert_eq!(cleaned.stats.slots_reclaimed, 100);
 }
 
 /// A session is used again after its query was cancelled.

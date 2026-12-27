@@ -579,7 +579,7 @@ dependencies = [
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#aaaf375e8eb9a5eb0e42fac2c8459550326202f5"
+source = "git+file:///home/gigid/dev/fdb?branch=main#77c7afb9006ef8a19e6169724cd994e72c5b3f14"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -594,7 +594,7 @@ dependencies = [
 [[package]]
 name = "fdb-query"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#aaaf375e8eb9a5eb0e42fac2c8459550326202f5"
+source = "git+file:///home/gigid/dev/fdb?branch=main#77c7afb9006ef8a19e6169724cd994e72c5b3f14"
 dependencies = [
  "arrow-arith",
  "arrow-array",

@@ -479,10 +479,22 @@ pub fn purge_removed_space(store: &FdbStore, space: u64) -> Result<u64> {
 /// Clean up any leftover temporary subscription and partial shared rows from a crashed/aborted
 /// join for `space` without affecting any other space or an already-installed space.
 pub fn cleanup_partial_join(store: &FdbStore, space: u64) -> Result<u64> {
+    drop_join_subscription(store, space)?;
+    delete_partial_rows(store, space)
+}
+
+/// Drop the temporary subscription of a join with its tables, if there is one. Others can read, and
+/// write to all other tables, meanwhile. Returns the slot that has to be dropped on the donor.
+fn drop_join_subscription(store: &FdbStore, space: u64) -> Result<Option<(String, u64)>> {
     let sub_name = join_subscription_name(space);
-    if store.db().subscription(&sub_name).is_some() {
-        let _ = drop_subscription_with_retry(store.db(), &sub_name)?;
+    if store.db().subscription(&sub_name).is_none() {
+        return Ok(None);
     }
+    let slot = store.db().drop_subscription(&sub_name, OnDrop::Drop)?;
+    Ok(slot.map(|slot| (slot.slot_name, slot.generation)))
+}
+
+fn delete_partial_rows(store: &FdbStore, space: u64) -> Result<u64> {
     // Only delete shared rows if the space has NOT finished installing `frt_space`.
     if store.space(space).meta()?.is_some() {
         return Ok(0);
@@ -534,8 +546,12 @@ pub fn join_from_donor(
     if joiner_store.space(space).meta()?.is_some() {
         return Err(Error::Device(format!("joiner already has space {space}")));
     }
-    // Recover cleanly if a previous join attempt for this space crashed mid-way.
-    cleanup_partial_join(joiner_store, space)?;
+    // Recover cleanly if a previous join attempt for this space crashed mid-way. Then the donor can
+    // still have its slot, whose name belongs to the joiner's database alone.
+    if let Some((slot_name, generation)) = drop_join_subscription(joiner_store, space)? {
+        drop_donor_slot(donor_store.db(), &slot_name, generation);
+    }
+    delete_partial_rows(joiner_store, space)?;
 
     let sub_name = join_subscription_name(space);
     let prefix = join_table_prefix(space);
@@ -600,10 +616,8 @@ pub fn join_from_donor(
 
     match import_result {
         Ok((rows_imported, portions_committed)) => {
-            if let Some((slot_name, generation)) =
-                drop_subscription_with_retry(joiner_store.db(), &sub_name)?
-            {
-                drop_slot_if_present(donor_store.db(), &slot_name, generation);
+            if let Some((slot_name, generation)) = drop_join_subscription(joiner_store, space)? {
+                drop_donor_slot(donor_store.db(), &slot_name, generation);
             }
             Ok(JoinStats {
                 frames_sent,
@@ -619,24 +633,6 @@ pub fn join_from_donor(
             Err(err)
         }
     }
-}
-
-/// Drop a temporary join subscription, retrying briefly if another space on the same database has
-/// an active transaction (`fdb` refuses `DROP TABLE` while any transaction is open).
-fn drop_subscription_with_retry(db: &Database, sub_name: &str) -> Result<Option<(String, u64)>> {
-    for attempt in 0..500 {
-        match db.drop_subscription(sub_name, OnDrop::Drop) {
-            Ok(abandoned) => return Ok(abandoned.map(|a| (a.slot_name, a.generation))),
-            Err(err)
-                if attempt + 1 < 500
-                    && err.to_string().contains("while transactions are active") =>
-            {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(err) => return Err(Error::from(err)),
-        }
-    }
-    unreachable!()
 }
 
 /// Complete an in-memory join (for `frt-sim` in-memory runs) using the exact same authorization,
@@ -1202,20 +1198,17 @@ fn frame_aad(space_tag: SpaceTag, epoch: u64, seq: u64) -> Vec<u8> {
 fn cleanup_donor_slot(donor_db: &Database, tracker: &Arc<Mutex<Option<(String, u64)>>>) {
     let tracked = tracker.lock().unwrap().take();
     if let Some((slot_name, generation)) = tracked {
-        if generation != 0 {
-            drop_slot_if_present(donor_db, &slot_name, generation);
-        } else {
-            for slot in donor_db.list_cdc_slots() {
-                if slot.name == slot_name {
-                    drop_slot_if_present(donor_db, &slot.name, slot.generation);
-                }
-            }
-        }
+        drop_donor_slot(donor_db, &slot_name, generation);
     }
 }
 
-fn drop_slot_if_present(donor_db: &Database, slot_name: &str, generation: u64) {
-    let _ = donor_db.drop_cdc_slot(slot_name, generation);
+/// Does nothing if the slot is gone already. `generation` is 0 if the snapshot was not complete.
+fn drop_donor_slot(donor_db: &Database, slot_name: &str, generation: u64) {
+    for slot in donor_db.list_cdc_slots() {
+        if slot.name == slot_name && [0, slot.generation].contains(&generation) {
+            let _ = donor_db.drop_cdc_slot(&slot.name, slot.generation);
+        }
+    }
 }
 
 /// Encrypted, donor-authorized `ReplicationSource` wrapping `DatabaseSource` over AEAD-sealed
@@ -1404,7 +1397,18 @@ mod tests {
     use crate::ordered::Member;
     use crate::test_tables::{TASKS, TITLE, delete, insert, schema, task, task_key, text, update};
     use crate::tx::Limit;
-    use crate::tx_tests::{TempDir, open};
+    use crate::tx_tests::{TempDir, crash_copy, open};
+
+    /// Nothing of a join may be left on either side.
+    fn check_no_leftovers(donor: &FdbStore, joiner: &FdbStore) {
+        assert!(donor.db().list_cdc_slots().is_empty());
+        assert!(joiner.db().list_subscriptions().unwrap().is_empty());
+        let tables = joiner.db().list_tables();
+        assert!(
+            !tables.iter().any(|name| name.starts_with("join_")),
+            "{tables:?}"
+        );
+    }
 
     fn make_change(steps: Vec<crate::change::Step>) -> Change {
         Change::new(&schema(), steps).unwrap()
@@ -1827,9 +1831,154 @@ mod tests {
         assert!(result.is_err(), "mid-join removal must abort snapshot");
         assert!(removed_once.load(Ordering::SeqCst));
         // Donor CDC slot MUST be dropped and joiner must have no leftover space or temp tables!
-        assert!(home_store.db().list_cdc_slots().is_empty());
-        assert!(joiner_store.db().list_subscriptions().unwrap().is_empty());
+        check_no_leftovers(&home_store, &joiner_store);
         assert!(joiner_store.space(7).meta().unwrap().is_none());
+        drop(joiner_store);
+        let joiner_store = open(&d_joiner);
+        check_no_leftovers(&home_store, &joiner_store);
+        assert!(joiner_store.space(7).meta().unwrap().is_none());
+    }
+
+    /// The process of the joiner ends in the middle, so nobody cleans up on either device. The next
+    /// attempt does, while somebody else reads.
+    #[test]
+    fn a_join_that_crashed_is_cleaned_up_on_both_devices() {
+        let schema = schema();
+        let (owner, joining) = (
+            PersonSecret::from_seed([1; 32]),
+            PersonSecret::from_seed([2; 32]),
+        );
+        let home = DeviceSecret::from_seed([11; 32]);
+        let device = DeviceSecret::from_seed([12; 32]);
+        let dirs = Arc::new([(); 3].map(|()| (TempDir::new(), TempDir::new())));
+        let (home_store, joiner_store) = (open(&dirs[0].0), open(&dirs[0].1));
+        let member = |space, device: &DeviceSecret| Member {
+            schema: &schema,
+            space,
+            device: device.public(),
+        };
+        // The joiner has another space already.
+        let other = member(42, &device);
+        let cert = DeviceCert::for_device(&joining, &device);
+        let key = EpochKey::from_bytes([0x42; 32]);
+        other
+            .create(&mut joiner_store.space(42), device.public(), cert, key)
+            .unwrap();
+        let mut step = insert(1, "keep");
+        step.key.0[0] = Value::UInt64(42);
+        let other_key = step.key.clone();
+        Session::new(other, device.clone())
+            .local(&mut joiner_store.space(42), &make_change(vec![step]))
+            .unwrap();
+
+        let cert = DeviceCert::for_device(&owner, &home);
+        let key = EpochKey::from_bytes([0x52; 32]);
+        member(7, &home)
+            .create(&mut home_store.space(7), home.public(), cert, key)
+            .unwrap();
+        let mut session = Session::new(member(7, &home), home.clone());
+        let steps = (1..=50).map(|id| insert(id, &format!("t{id}"))).collect();
+        session
+            .local(&mut home_store.space(7), &make_change(steps))
+            .unwrap();
+        let invitation = create_invitation(
+            &mut home_store.space(7),
+            7,
+            "S".into(),
+            owner.public(),
+            home.public(),
+            Role::Writer,
+        )
+        .unwrap();
+        let cert = DeviceCert::for_device(&joining, &device);
+        let request = JoinRequest::create(&invitation, &device, cert).unwrap();
+        let admission =
+            redeem_invitation(&mut session, &mut home_store.space(7), &owner, &request).unwrap();
+
+        // The files of both devices during the snapshot, and after the first portion.
+        let from = Arc::clone(&dirs);
+        let copy = move |number: usize| {
+            crash_copy::crash_copy(from[0].0.path(), from[number].0.path());
+            crash_copy::crash_copy(from[0].1.path(), from[number].1.path());
+        };
+        let copy_import = copy.clone();
+        let mut imported = |_, portion| {
+            if portion == 0 {
+                copy_import(2);
+            }
+            Ok(())
+        };
+        let hooks = JoinHooks {
+            on_donor_chunk: Some(Box::new(move |chunk| {
+                if chunk == 1 {
+                    copy(1);
+                }
+                Ok(())
+            })),
+            on_import_portion: Some(&mut imported),
+        };
+        join_from_donor(
+            &home_store,
+            &joiner_store,
+            &device,
+            &admission.response,
+            hooks,
+        )
+        .unwrap();
+        check_no_leftovers(&home_store, &joiner_store);
+
+        for (number, (home_copy, joiner_copy)) in dirs[1..].iter().enumerate() {
+            let (home_store, joiner_store) = (open(home_copy), open(joiner_copy));
+            // Otherwise this would test nothing.
+            assert_eq!(home_store.db().list_cdc_slots().len(), 1 - number);
+            assert!(joiner_store.db().subscription("frt_join_7").is_some());
+            let reading = joiner_store.space(42);
+            assert!(reading.get(TASKS, &other_key).unwrap().is_some());
+
+            let stats = join_from_donor(
+                &home_store,
+                &joiner_store,
+                &device,
+                &admission.response,
+                JoinHooks::default(),
+            )
+            .unwrap();
+            assert_eq!(stats.rows_imported, 50);
+            check_no_leftovers(&home_store, &joiner_store);
+            assert!(reading.get(TASKS, &other_key).unwrap().is_some());
+            drop(reading);
+            drop(joiner_store);
+
+            // It also goes on with new changes after opening it once more.
+            let joiner_store = open(joiner_copy);
+            check_no_leftovers(&home_store, &joiner_store);
+            let mut home_session = Session::new(member(7, &home), home.clone());
+            let mut joiner_session = Session::new(member(7, &device), device.clone());
+            joiner_session
+                .local(
+                    &mut joiner_store.space(7),
+                    &make_change(vec![insert(100, "new")]),
+                )
+                .unwrap();
+            settle_pair(
+                &home_store,
+                &mut home_session,
+                &joiner_store,
+                &mut joiner_session,
+                7,
+            );
+            let hash = |store: &FdbStore| store.space(7).meta().unwrap().unwrap().row_lthash;
+            assert_eq!(hash(&joiner_store), hash(&home_store));
+            assert!(
+                home_store
+                    .space(7)
+                    .get(TASKS, &task_key(100))
+                    .unwrap()
+                    .is_some()
+            );
+            let kept = joiner_store.space(42).get(TASKS, &other_key).unwrap();
+            assert!(kept.is_some());
+        }
     }
 
     #[test]
@@ -2527,6 +2676,13 @@ mod tests {
             n
         });
 
+        // Somebody else also reads all the time. This holds one snapshot until the end.
+        let reading = joiner_store.space(99);
+        let seen = |id| {
+            let key = Key(vec![Value::UInt64(99), Value::UInt64(id)]);
+            reading.get(TASKS, &key).unwrap()
+        };
+        let before: Vec<_> = (1..=1_000).map(seen).collect();
         let stats = join_from_donor(
             &donor_store,
             &joiner_store,
@@ -2537,11 +2693,13 @@ mod tests {
         .unwrap();
         stop.store(true, Ordering::Relaxed);
         let other_writes = writer.join().unwrap();
+        assert!((1..=1_000).map(seen).eq(before.iter().cloned()));
+        assert!(other_writes > before.iter().flatten().count() as u64);
+        drop(reading);
 
         assert!(other_writes > 0);
         assert_eq!(stats.rows_imported, 200);
-        assert!(donor_store.db().list_cdc_slots().is_empty());
-        assert!(joiner_store.db().subscription("frt_join_7").is_none());
+        check_no_leftovers(&donor_store, &joiner_store);
         assert_eq!(
             joiner_store.space(7).meta().unwrap().unwrap().row_lthash,
             donor_store.space(7).meta().unwrap().unwrap().row_lthash

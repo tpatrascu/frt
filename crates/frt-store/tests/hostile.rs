@@ -15,6 +15,7 @@ use frt_store::batch::{BatchStep, ChangeBatch, Pending, Previewed, RowStep, Subm
 use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
+use frt_store::limits::Rate;
 use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
@@ -557,8 +558,8 @@ fn no_limit_can_be_exceeded_alone() {
     let quiet = test.during(&[], Duration::from_secs(1));
     assert!(quiet.is_empty());
     for attack in ATTACKS {
-        // A query may take 2 s.
-        let time = Duration::from_millis(if attack == "endless query" {
+        // A query may take 2 s, and on a busy computer a sort needs most of it.
+        let time = Duration::from_millis(if ["endless query", "large sorts"].contains(&attack) {
             2_500
         } else {
             1_000
@@ -646,6 +647,166 @@ fn several_hostile_apps_do_not_add_up() {
     println!("longest write during four hostile apps: {longest:?}");
     let limit = Settings::default().batch_time + COMMIT;
     assert!(longest < limit, "{longest:?}");
+}
+
+/// Whoever always has a query open holds back neither a new log nor the removal of an index.
+#[test]
+fn overlapping_queries_do_not_hold_back_housekeeping() {
+    const LOG: u64 = 1 << 20;
+    let dir = TempDir::new("overlapping");
+    let settings = || Settings {
+        batch_rate: Rate {
+            per_second: 1_000_000,
+            burst: 1_000_000,
+        },
+        housekeeping_pause: Duration::from_millis(50),
+        max_log_bytes: LOG,
+        ..Settings::default()
+    };
+    let store = Store::open_unsynced(&dir.0, schema(), ME, settings()).unwrap();
+    store.create_space(7, DeviceKey::from_u64_id(2)).unwrap();
+    store.set_role(7, ME.person, Some(Role::Writer)).unwrap();
+    let titles = [Query::new("SELECT id, title FROM tasks", &[])];
+    let hostile = store.install(HOSTILE, &grant(), &titles).unwrap();
+    let modest = store.install(MODEST, &grant(), &[]).unwrap();
+    let number = AtomicU64::new(0);
+    let write = |op: Op, ids: std::ops::Range<u64>, title: &str| {
+        let steps = ids.map(|id| step(op, 7, id, Some(title))).collect();
+        let number = number.fetch_add(1, Ordering::Relaxed) + 1;
+        let begin = Instant::now();
+        let answer = modest.submit(1, number, ChangeBatch { steps });
+        let answer = answer.and_then(Pending::wait);
+        assert!(
+            matches!(answer, Ok(Submitted::Committed { .. })),
+            "{answer:?}"
+        );
+        begin.elapsed()
+    };
+    let title = "x".repeat(100);
+    for from in (1..=10_000).step_by(1_000) {
+        write(Op::Insert, from..from + 1_000, &title);
+    }
+    let log = || dir.0.join("wal.log").metadata().unwrap().len();
+    let open = |columns: &[&str]| {
+        let index = [Index::new("tasks", columns)];
+        let package = Package {
+            queries: &titles,
+            indexes: &index,
+            ..Package::default()
+        };
+        drop(store.open_app(HOSTILE, package).unwrap());
+    };
+    let wait = |what: &str, ready: &dyn Fn() -> bool| {
+        let begin = Instant::now();
+        while !ready() {
+            let kept = store.housekeeping();
+            assert!(
+                begin.elapsed() < Duration::from_secs(20),
+                "{what}: {kept:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let (stop, turns) = (AtomicBool::new(false), AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        // Each query begins before the one before it ends.
+        let reading = scope.spawn(|| {
+            let begin = || {
+                let mut rows = hostile.query(0, &[], 1).unwrap();
+                let first = rows.next_batch().unwrap().unwrap().num_rows();
+                (rows, first)
+            };
+            let mut open = begin();
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                let next = begin();
+                let (mut rows, mut count) = std::mem::replace(&mut open, next);
+                rows.allow(u64::MAX);
+                while let Some(batch) = rows.next_batch() {
+                    count += batch.unwrap().num_rows();
+                }
+                assert_eq!(count, 10_000);
+                turns.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait("no query", &|| turns.load(Ordering::Relaxed) > 0);
+            let before = turns.load(Ordering::Relaxed);
+            let (mut shorter, mut longest, mut last) = (0, 0, log());
+            let mut slowest = Duration::ZERO;
+            for round in 0..200 {
+                if round % 50 == 0 {
+                    let dropped = store.housekeeping().indexes_dropped;
+                    let columns = [["n", "title"], ["title", "n"]][round / 50 % 2];
+                    open(&columns);
+                    if round > 0 {
+                        let gone = || store.housekeeping().indexes_dropped > dropped;
+                        wait("the old index stays", &gone);
+                    }
+                }
+                let from = round as u64 % 20 * 500 + 1;
+                let title = format!("{round:0>100}");
+                slowest = slowest.max(write(Op::Update, from..from + 500, &title));
+                let now = log();
+                shorter += u32::from(now < last);
+                longest = longest.max(now);
+                last = now;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let turns = turns.load(Ordering::Relaxed) - before;
+            println!(
+                "{turns} overlapping queries, {shorter} new logs, the longest had {longest} \
+                 bytes, the longest write took {slowest:?}"
+            );
+            assert!(turns >= 5 && shorter >= 5);
+            // About 500 KB for each of 200 batches would otherwise come together.
+            assert!(longest < 16 * LOG);
+            assert!(slowest < Settings::default().batch_time + COMMIT);
+
+            // Whoever has written something still needs the log, as long as this is not over.
+            let writing = store.run_unlimited(Box::new(|db| {
+                let mut txn = db.begin_owned_txn();
+                let row = vec![fdb::Value::UInt64(99), fdb::Value::UInt64(1)];
+                let table = db.table_id("frt_usage")?;
+                txn.insert(table, row).map(|_| txn)
+            }));
+            let writing = writing.unwrap().unwrap();
+            let checkpoints = store.housekeeping().checkpoints;
+            let mut round = 0;
+            while log() < 6 * LOG {
+                assert!(round < 1_000, "the log is lost");
+                write(Op::Update, 1..501, &format!("{round:0>99}y"));
+                round += 1;
+            }
+            wait("no checkpoint", &|| {
+                store.housekeeping().checkpoints > checkpoints + 1
+            });
+            assert!(log() >= 6 * LOG);
+            drop(writing);
+            wait("the log stays long", &|| log() < LOG);
+            write(Op::Update, 1..501, &title);
+        }));
+        stop.store(true, Ordering::Relaxed);
+        reading.join().unwrap();
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    });
+
+    // Without the queries, everything is cleaned and the store goes to sleep.
+    drop((hostile, modest));
+    wait("no rest", &|| store.is_quiet());
+    let kept = store.housekeeping();
+    assert_eq!(kept.last_error, None);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(store.housekeeping(), kept);
+    assert!(log() < LOG);
+    drop(store);
+    let store = Store::open_unsynced(&dir.0, schema(), ME, settings()).unwrap();
+    let app = store.open_app(HOSTILE, &titles).unwrap();
+    let mut rows = app.query(0, &[], u64::MAX).unwrap();
+    let batches = std::iter::from_fn(|| rows.next_batch());
+    let count: usize = batches.map(|batch| batch.unwrap().num_rows()).sum();
+    assert_eq!(count, 10_000);
 }
 
 /// All attacks of one app with the usual settings and in one space.

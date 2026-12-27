@@ -1,8 +1,10 @@
 //! One thread that creates and drops indexes, runs `VACUUM` and makes checkpoints.
 //!
 //! None of this changes what anybody can read, so batches and queries go on meanwhile. Two things
-//! must not meet a transaction, though: dropping an index, and beginning a new log. They get a turn
-//! among those who write, and wait until no query is open. **No query is ever held up for them.**
+//! must not meet somebody who writes, though: dropping an index, and beginning a new log. They get a
+//! turn among those who write. They do not wait for open queries, which keep the pages of a dropped
+//! index until they end. Only `VACUUM` waits for them, because it could remove little before.
+//! **No query is ever held up for any of this.**
 //!
 //! The thread sleeps until there is something to do. An idle store does not wake up.
 
@@ -64,16 +66,13 @@ struct Sleep {
 }
 
 impl Sleep {
-    /// Whether something can be tried that is only possible while no query is open, and not before
-    /// `at`. If not, wait for that.
-    fn is_over(&mut self, at: Instant, queries: bool) -> bool {
-        if Instant::now() < at {
+    /// Whether something can be tried that should not be tried before `at`. If not, wait for that.
+    fn is_over(&mut self, at: Instant) -> bool {
+        let over = Instant::now() >= at;
+        if !over {
             self.until(at);
-            false
-        } else {
-            self.gap |= queries;
-            !queries
         }
+        over
     }
 
     fn until(&mut self, at: Instant) {
@@ -396,9 +395,7 @@ impl Housekeeping {
             notes.room_at = Some(now + self.times.pause);
             return Ok(Task::Clean { urgent: true });
         }
-        if written >= state.log_due
-            || (notes.log_at).is_some_and(|at| sleep.is_over(at, state.queries))
-        {
+        if written >= state.log_due || (notes.log_at).is_some_and(|at| sleep.is_over(at)) {
             return Ok(Task::Checkpoint);
         }
 
@@ -413,7 +410,7 @@ impl Housekeeping {
             return Ok(Task::Create(name, token));
         }
         if let Some(name) = there.difference(&state.wanted).find(possible)
-            && sleep.is_over(notes.drop_at.unwrap_or(now), state.queries)
+            && sleep.is_over(notes.drop_at.unwrap_or(now))
         {
             return Ok(Task::Drop(name.clone()));
         }
@@ -454,7 +451,14 @@ impl Housekeeping {
                 let gone = writer.run(Source::Housekeeping, move |own| own.drop_index(&wanted));
                 if gone.transpose()? == Some(true) {
                     notes.drop_at = None;
-                    lock(&self.state).done.indexes_dropped += 1;
+                    let mut state = lock(&self.state);
+                    state.done.indexes_dropped += 1;
+                    // Like old rows, its pages stay as long as the queries that are open now. The
+                    // checkpoint after them makes the pages free.
+                    if state.queries {
+                        state.gap = false;
+                        state.last_write = Instant::now();
+                    }
                 } else {
                     notes.drop_at = Some(Instant::now() + RETRY);
                 }
@@ -506,8 +510,9 @@ impl Housekeeping {
 
     fn checkpoint(&self, notes: &mut Notes, writer: &Writer) -> fdb::Result<()> {
         let mut new_log = self.own.checkpoint()?;
-        if !new_log && !self.own.must_reopen() && !lock(&self.state).queries {
-            // Then it was a batch. All others wait for this one, but there is little left to do.
+        if !new_log && !self.own.must_reopen() {
+            // Usually a batch was in the way. All others wait for this one, but there is little left
+            // to do.
             let again = writer.run(Source::Housekeeping, Own::checkpoint);
             new_log = again.transpose()?.unwrap_or(false);
         }

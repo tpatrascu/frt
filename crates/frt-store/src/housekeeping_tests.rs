@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fdb::ExecBatch;
 use frt_sync::schema::ColumnType;
 use frt_sync::value::Value;
 
@@ -16,6 +17,7 @@ use crate::grant::AppId;
 use crate::index::Index;
 use crate::limits::Rate;
 use crate::own::Moment;
+use crate::reader::QueryRows;
 use crate::store::{Settings, Store};
 use crate::test_store::{Logged, TempDir, ask, crash_copy, open_with, queries, reports};
 use crate::write_tests::{
@@ -99,6 +101,12 @@ fn save(app: &App, session: u64, number: u64, steps: Vec<RowStep>) {
 
 fn data_bytes(path: &Path) -> u64 {
     path.join("data.pax").metadata().unwrap().len()
+}
+
+/// What fdb can use again.
+fn free_bytes(store: &Store) -> u64 {
+    let free = store.run_unlimited(Box::new(|db| db.stats().size.free_data_bytes));
+    free.unwrap()
 }
 
 fn log_bytes(path: &Path) -> u64 {
@@ -231,9 +239,50 @@ fn queries_and_statements_use_a_new_index() {
     assert_eq!(test.logged.take(), [] as [String; 0]);
 }
 
+/// The whole result of a query of one column of text that has paused after its first batch.
+fn finish(mut found: QueryRows, first: ExecBatch) -> Vec<String> {
+    found.allow(u64::MAX);
+    let rest = std::iter::from_fn(|| found.next_batch()).map(|batch| batch.unwrap());
+    let mut titles = Vec::new();
+    for batch in std::iter::once(first).chain(rest) {
+        let mut rows = Vec::new();
+        batch.append_rows(&mut rows).unwrap();
+        titles.extend(rows.into_iter().map(|row| format!("{row:?}")));
+    }
+    titles.sort_unstable();
+    titles
+}
+
+/// The same, for a query that nothing interrupts.
+fn whole(app: &App) -> Vec<String> {
+    let mut found = app.query(0, &[], 1).unwrap();
+    let first = found.next_batch().unwrap().unwrap();
+    finish(found, first)
+}
+
+/// Longer than anything here may take, so that only the test itself ends its queries.
+fn long_queries(settings: Settings) -> Settings {
+    Settings {
+        query_open_time: Duration::from_secs(120),
+        ..settings
+    }
+}
+
+fn wait_until(store: &Store, what: &str, ready: impl Fn() -> bool) {
+    let begin = Instant::now();
+    while !ready() {
+        let kept = store.housekeeping();
+        assert!(
+            begin.elapsed() < Duration::from_secs(20),
+            "{what}: {kept:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
-fn an_index_is_dropped_once_no_query_is_open() {
-    let test = Test::with(&all(), eager());
+fn an_index_is_dropped_while_a_query_is_open() {
+    let test = Test::with(&all(), long_queries(eager()));
     let store = &test.store;
     many_tasks(store, 20_000);
     let index = [Index::new("tasks", &["title"])];
@@ -245,20 +294,26 @@ fn an_index_is_dropped_once_no_query_is_open() {
     };
     let app = store.open_app(APP, package).unwrap();
     quiet(store);
+    let before = whole(&app);
+    assert_eq!(before.len(), 20_003);
     // Pauses after the first batch.
     let mut found = app.query(0, &[], 1).unwrap();
-    let first = found.next_batch().unwrap().unwrap().num_rows();
-    store.open_app(APP, &all_titles).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let first = found.next_batch().unwrap().unwrap();
     assert_eq!(there(store), names(&["2"]));
+    store.open_app(APP, &all_titles).unwrap();
+    wait_until(store, "the index stays", || there(store).is_empty());
     // Others can go on meanwhile.
     save(&app, SESSION, 1, vec![update(1, &[("title", text("b"))])]);
-    found.allow(u64::MAX);
-    let rest = std::iter::from_fn(|| found.next_batch());
-    let rest: usize = rest.map(|batch| batch.unwrap().num_rows()).sum();
-    assert_eq!(first + rest, 20_003);
+    assert_eq!(store.reader().paused(APP), 1);
+    // Its pages are not free yet.
+    let pages = || free_bytes(store);
+    let kept = pages();
+
+    assert!(finish(found, first) == before);
+    assert_ne!(whole(&app), before);
     quiet(store);
-    assert_eq!(there(store), [] as [String; 0]);
+    assert!(pages() > kept, "{} of {kept}", pages());
+    assert_eq!(store.housekeeping().last_error, None);
 }
 
 /// Everything happens all the time, and nobody notices.
@@ -564,16 +619,16 @@ fn a_long_log_does_not_wait_for_a_pause() {
     assert!(longest < 4 * max_log_bytes, "{longest}, {kept:?}");
 }
 
-/// A checkpoint cannot begin a new log while a query is open, so it has to come back.
+/// An open query does not need the old log.
 #[test]
-fn a_new_log_begins_after_the_last_query() {
+fn a_new_log_begins_while_a_query_is_open() {
     let mut test = Test::with(
         &all(),
-        Settings {
+        long_queries(Settings {
             max_log_bytes: 1 << 20,
             housekeeping_pause: Duration::from_millis(200),
             ..fast()
-        },
+        }),
     );
     many_tasks(&test.store, 20_000);
     let titles = queries(&["SELECT title FROM tasks"]);
@@ -581,9 +636,11 @@ fn a_new_log_begins_after_the_last_query() {
     quiet(&test.store);
     let path = test.dir.path().to_owned();
     assert!(log_bytes(&path) < 200_000);
+    let all_before = whole(&reading);
     let mut found = reading.query(0, &[], 1).unwrap();
-    found.next_batch().unwrap().unwrap();
+    let first = found.next_batch().unwrap().unwrap();
     let before = test.store.housekeeping().checkpoints;
+    let written = test.store.own().log_written();
     let mut number = 0;
     while test.store.housekeeping().checkpoints == before {
         // Few batches, see `writing_goes_on_during_a_long_query`.
@@ -592,8 +649,14 @@ fn a_new_log_begins_after_the_last_query() {
         let steps = (0..100).map(|id| insert(100_000 + number + id, &[("title", title.clone())]));
         test.commit(steps.collect());
     }
-    assert!(log_bytes(&path) > 1 << 20);
-    drop(found);
+    assert!(test.store.own().log_written() - written > 1 << 20);
+    wait_until(&test.store, "the log is long", || {
+        log_bytes(&path) < 1 << 20
+    });
+    assert_eq!(test.store.reader().paused(OTHER), 1);
+    // The new rows are not for this query.
+    assert!(finish(found, first) == all_before);
+    assert_eq!(whole(&reading).len(), all_before.len() + number as usize);
     quiet(&test.store);
     assert!(log_bytes(&path) < 1 << 20);
 }
@@ -603,30 +666,28 @@ fn a_new_log_begins_after_the_last_query() {
 fn a_new_log_begins_although_nobody_writes() {
     let test = Test::with(
         &all(),
-        Settings {
+        long_queries(Settings {
             housekeeping_pause: Duration::from_millis(400),
             ..fast()
-        },
+        }),
     );
     // On a busy computer, this can take longer than the pause.
     let held = test.store.hold_housekeeping();
     many_tasks(&test.store, 20_000);
     let titles = queries(&["SELECT title FROM tasks"]);
     let reading = test.store.install(OTHER, &all(), &titles).unwrap();
+    let before = whole(&reading);
     let mut found = reading.query(0, &[], 1).unwrap();
-    found.next_batch().unwrap().unwrap();
-    drop(held);
-    let begin = Instant::now();
-    while test.store.housekeeping().checkpoints == 0 {
-        assert!(begin.elapsed() < Duration::from_secs(20));
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let first = found.next_batch().unwrap().unwrap();
     assert!(log_bytes(test.dir.path()) > 1 << 20);
-    drop(found);
-    while log_bytes(test.dir.path()) > 1 << 20 {
-        assert!(begin.elapsed() < Duration::from_secs(20));
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let written = test.store.own().version();
+    drop(held);
+    wait_until(&test.store, "the log is long", || {
+        log_bytes(test.dir.path()) < 1 << 20
+    });
+    assert_eq!(test.store.reader().paused(OTHER), 1);
+    assert_eq!(test.store.own().version(), written);
+    assert!(finish(found, first) == before);
 }
 
 fn narrow(max_database_bytes: u64) -> Settings {

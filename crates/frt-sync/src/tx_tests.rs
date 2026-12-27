@@ -34,6 +34,9 @@ use crate::tx_fdb::{FdbStore, FdbTx, Point};
 use crate::tx_mem::MemTx;
 use crate::value::{Key, Row, Value};
 
+#[path = "../../frt-sim/src/crash_copy.rs"]
+pub(crate) mod crash_copy;
+
 /// A new directory that is deleted in the end.
 pub(crate) struct TempDir(PathBuf);
 

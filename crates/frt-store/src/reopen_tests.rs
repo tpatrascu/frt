@@ -316,15 +316,16 @@ fn maintenance_preserves_the_error_and_stops_before_another_step() {
                 wait_for(store, || store.housekeeping().indexes_created == 1);
             }
             let held = store.hold_housekeeping();
-            // The first checkpoint cannot reset the log with a transaction open.
-            // Housekeeping knows of no query, so it asks the writer to try again.
-            let mut reader = store
-                .own()
-                .session(APP, &[fdb::StatementKind::Query])
-                .unwrap();
-            if point == Checkpoint && nth == 2 {
-                store.own().start_reading(&mut reader).unwrap();
-            }
+            // The first checkpoint cannot begin a new log while somebody has written something in
+            // an open transaction, so housekeeping asks the writer to try again.
+            let writing = (point == Checkpoint && nth == 2).then(|| {
+                store.run_unlimited(Box::new(|db| {
+                    let mut txn = db.begin_owned_txn();
+                    let row = vec![fdb::Value::UInt64(99), fdb::Value::UInt64(1)];
+                    txn.insert(db.table_id("frt_usage").unwrap(), row).unwrap();
+                    txn
+                }))
+            });
             let calls = inject(store, point, nth, fail);
             match point {
                 CreateIndex => drop(request()),
@@ -333,7 +334,7 @@ fn maintenance_preserves_the_error_and_stops_before_another_step() {
             }
             drop(held);
             wait_for(store, || store.housekeeping().last_error.is_some());
-            store.own().end_reading(&mut reader).unwrap();
+            drop(writing);
             assert_eq!(store.housekeeping().last_error, Some(fail().to_string()));
             assert_eq!(store.reopen_reason(), Some(fail().to_string().as_str()));
             let held = store.hold_housekeeping();
