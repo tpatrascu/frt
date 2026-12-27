@@ -18,7 +18,7 @@ use crate::write_tests::{
 };
 
 fn recovery() -> Fdb {
-    Fdb::RecoveryRequired(None)
+    Fdb::RecoveryRequired(fdb::RecoveryCause::PriorSyncFailure)
 }
 
 fn io() -> Fdb {
