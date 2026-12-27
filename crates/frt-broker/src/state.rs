@@ -79,8 +79,8 @@ pub enum WriteFault {
     FailAfterRenameBeforeDirSync,
 }
 
-/// Called with a name between the durable steps of package management. Only the crash tests set
-/// one, to stop the process there without any cleanup.
+/// Test hook for package management and process lifecycle steps. The broker loop reports
+/// `database requested`, `database denied` and `AddApp sent` itself. Never block on those steps.
 pub type StepHook = std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// Errors returned while locking, loading, validating, or saving `BrokerState`.

@@ -10,7 +10,8 @@ Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same vir
 | [D](#d--suspend-freeze-resume-and-stop) | Done |
 | [E](#e--limits-background-and-memory-pressure) | Done |
 | [F](#f--app-crashes-and-status) | Done |
-| G and H | Open |
+| [G](#g--end-to-end-tests-and-planted-mistakes) | Done |
+| H | Open |
 
 ## A — Notice exits and stop quickly
 
@@ -223,3 +224,51 @@ The broker restarts an installed app only after `Crashed`. The pane keeps its la
 **Scope.** The fixed B1 test configuration has no package worker and runs its apps once. `wait_exit` and captured output refer to an individual process. Use the event receiver to follow a launch through replacements. If starting a replacement fails, the broker logs the error and leaves the launch stopped with `Crashed`.
 
 **Checks.** Formatting, workspace Clippy and the launcher and escape builds passed. Across all targets of `frt-broker` and `frt-sandbox`, 124 tests passed, 0 failed and 9 were ignored. No scopes or temporary homes remained.
+
+## G — End-to-end tests and planted mistakes
+
+The [new B3 scenarios](../crates/frt-broker/tests/b3/scenarios.rs) use two databases, Tasks and Notes. Two Notes clients keep their channels open while a process dies. Both then write and read through those channels, and the second sees the first client's write. The clients and their store keep their process IDs. Tasks also accepts a new write.
+
+**Process deaths.** Each state ran twice, first killing the indicated process and then killing the broker at the same point.
+
+| Process | States |
+| --- | --- |
+| App | Starting, running, in the background, suspending, frozen, stopping |
+| Store | Starting, running, stopping after an idle period |
+| Checker | Checking an offer |
+
+Before killing the broker, the child lists every PID in its scopes, including the sandbox wrappers. In all ten cases the parent saw every PID and scope disappear without reopening the home or doing any cleanup.
+
+**Revocation.** The tests revoke a grant in all seven app states, including stopped, and with a store stopped, starting, running, stopping or waiting to restart. A channel that arrives late cannot restore the grant. An offer being checked when the grant changes becomes stale. Requests for foreign databases and requests after revocation start neither store.
+
+**Hostile apps.** One app ignores `Suspend` and sends an unsolicited `Ready` followed by 10,000 more during suspension. Another keeps creating threads until frozen. The tests also cover a hidden app flooding the broker with refused calls, three deliberate crashes and an app exceeding its 64 MiB limit. The other database stays usable.
+
+**Crash recovery.** The [B2 crash tests](../crates/frt-broker/tests/b2_crash.rs) interrupted 115 steps, including writes for changed limits and the background permission. They now stop before and after a store starts, when it opens and once its rights have been reconciled. After recovery, the saved state and store rights always agreed with either the complete old state or the complete new one.
+
+**Planted mistakes.** All 20 were caught. Numbers 12, 15, 16 and 19 each have two variants, giving 24 changed copies. The unchanged copies before and after had zero findings. Each changed copy had to compile and fail the named test with the expected diagnostic. The [runner](../crates/frt-broker/tests/b3/mistakes.py) checks for leftover scopes and temporary homes after each copy.
+
+| Mistakes in the [plan](broker_b3_plan.md#11-g--end-to-end-tests-and-planted-mistakes) | What caught them |
+| --- | --- |
+| 1 | Processor time while waiting for an unanswered call |
+| 2–5 | Freeze deadline, save number, thaw order and visibility during startup |
+| 6–7 | Exit reason of a replacement app and start of a store during an idle stop |
+| 8–11 | Unauthorized starts, early or late channels and store rights after a concurrent revocation |
+| 12–14 | Waiting requests, increasing pauses and failure count after an idle stop |
+| 15 | Exit code 75 and an early request to reopen followed by a close |
+| 16–18 | Order of eviction, freezing without background permission and restoring processor weight |
+| 19 | Exit after exceeding the memory limit and restart decisions against the full crash history |
+| 20 | Acceptance of a stale offer |
+
+Run the copies on an idle test machine with the same prerequisites as the broker tests.
+
+```sh
+CARGO_TARGET_DIR=/var/tmp/frt/target python3 crates/frt-broker/tests/b3/mistakes.py
+```
+
+**IPC tests.** One test now waits for the wake callback after receiving an event. The other verifies channel removal and allows up to two seconds for the peer to see EOF because a concurrent fork can briefly hold a copy of the socket. The library tests passed 15 consecutive runs with 12 test threads.
+
+**Earlier failures.** A control run exposed a race in the frozen-app test. The broker counted a channel while the app was still connecting to the store. The app now requests an unknown database after the handshake. The test waits for that request before freezing the app. A memory-pressure test also timed out in that run. The runner uses two test threads per copy.
+
+Two `frt-store` tests timed out on writes while another build was running. With `RUST_TEST_THREADS=1` and the timing tests running alone, the full `frt-package`, `frt-ipc` and `frt-store` run passed with 240 tests and 11 ignored. The time limits are unchanged.
+
+**Final checks.** Formatting, workspace Clippy and the launcher and escape builds passed. With `RUST_TEST_THREADS=2`, all targets of `frt-broker` and `frt-sandbox` finished with 136 tests passed, 0 failed and 10 ignored. No scopes or temporary homes remained.

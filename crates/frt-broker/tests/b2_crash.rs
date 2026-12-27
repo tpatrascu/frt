@@ -11,7 +11,7 @@ use common::*;
 use frt_broker::{
     Broker, Times, Update,
     grants::GrantId,
-    proto::{AppGrant, GrantObject, GrantRecord, GrantUntil, InstalledApp},
+    proto::{AppGrant, AppLimits, GrantObject, GrantRecord, GrantUntil, InstalledApp},
     state::StateStore,
 };
 use frt_package::{self as pkg, format_hex_32};
@@ -45,6 +45,36 @@ const SCENARIOS: &[Scenario] = &[
         prepare: Home::with_app,
         start: |_, _| {},
         run: |home, b| assert_eq!(install(b, home.pack("Tasks", 1, DEFINE, QUERY)), 1),
+    },
+    Scenario {
+        name: "limits",
+        prepare: two_apps,
+        start: start_both,
+        run: |_, b| {
+            b.set_limits(
+                1,
+                Some(AppLimits {
+                    memory: 128 << 20,
+                    threads: 24,
+                    weight: 37,
+                }),
+            )
+            .unwrap()
+        },
+    },
+    Scenario {
+        name: "background",
+        prepare: two_apps,
+        start: |_, _| {},
+        run: |home, b| {
+            let manifest = "[rights]\noptional = [\"background\"]\n";
+            let offer = b.offer(home.pack("Player", 1, manifest, "")).unwrap();
+            let choices = frt_broker::Choices {
+                allow_background: true,
+                ..Default::default()
+            };
+            b.accept(offer, choices).unwrap();
+        },
     },
     // Fewer rights without asking. Tasks keeps running with its old version.
     Scenario {
@@ -221,6 +251,7 @@ fn copy(base: &Home, tag: &str) -> Home {
 #[derive(Debug, PartialEq)]
 struct View {
     apps: Vec<(u64, InstalledApp)>,
+    limits: BTreeMap<u64, AppLimits>,
     grants: Vec<GrantRecord>,
     rights: Vec<([u8; 32], Vec<AppGrant>)>,
 }
@@ -243,6 +274,11 @@ fn view(b: &Broker) -> View {
         }
     }
     View {
+        limits: state
+            .apps
+            .iter()
+            .filter_map(|a| Some((a.id, a.limits.clone()?)))
+            .collect(),
         apps: state
             .apps
             .into_iter()
@@ -418,6 +454,14 @@ fn crash_everywhere(name: &str) {
 #[test]
 fn install_happens_completely_or_not_at_all() {
     crash_everywhere("install");
+}
+#[test]
+fn changing_limits_happens_completely_or_not_at_all() {
+    crash_everywhere("limits");
+}
+#[test]
+fn accepting_background_happens_completely_or_not_at_all() {
+    crash_everywhere("background");
 }
 #[test]
 fn a_narrower_update_happens_completely_or_not_at_all() {

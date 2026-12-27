@@ -929,15 +929,24 @@ fn an_app_can_be_hidden_while_it_starts() {
 fn a_frozen_app_can_be_revoked_removed_closed_and_killed() {
     let home = Home::new("b3-frozen");
     home.with_app();
-    let b = home.open();
+    let (b, opened) = scenarios::observe(&home, Times::default(), "database denied");
     let app = install(&b, home.pack("Tasks", 1, DEFINE, QUERY));
     let grant = b.state().unwrap().grants[0].id;
     let revoked = script(
         &b,
         app,
-        &["open tasks", "events 3", "denied tasks", "closed"],
+        &[
+            "open tasks",
+            "denied unknown",
+            "events 3",
+            "denied tasks",
+            "closed",
+        ],
     );
-    until(|| b.open_channel_count() == 1);
+    // The broker counts the channel before the app finishes the store handshake.
+    // The next request for an unknown name proves that the handshake finished.
+    opened.recv_timeout(Duration::from_secs(8)).unwrap();
+    assert_eq!(b.open_channel_count(), 1);
     freeze(&b, revoked);
     b.revoke(grant).unwrap();
     assert_eq!(b.open_channel_count(), 0);
@@ -1656,3 +1665,6 @@ fn visibility_and_close_during_a_restart_reach_the_new_process() {
     );
     assert_stopped(&b, flood, ExitReason::Flooded);
 }
+
+#[path = "b3/scenarios.rs"]
+mod scenarios;

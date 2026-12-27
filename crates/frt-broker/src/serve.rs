@@ -296,6 +296,7 @@ pub struct StoreStatus {
 
 /// The worker, and the numbers for stores and launches that it shares with the loop.
 pub(crate) struct Management {
+    pub steps: Option<crate::state::StepHook>,
     pub worker: std::sync::mpsc::Sender<Work>,
     pub numbers: Arc<AtomicU64>,
     pub memory: Memory,
@@ -2120,8 +2121,18 @@ impl Loop {
         let ver = entry.state.negotiated_version().unwrap_or(1);
         match BrokerCall::decode(ver, method, payload, handles) {
             Ok(BrokerCall::RequestDatabase { name }) => {
-                if (self.request_database(app_run, call_id, &name, now)).is_none() {
+                let denied = self
+                    .request_database(app_run, call_id, &name, now)
+                    .is_none();
+                if denied {
                     self.deny(app_run, call_id);
+                }
+                if let Some(step) = self.management.as_ref().and_then(|m| m.steps.as_ref()) {
+                    step(if denied {
+                        "database denied"
+                    } else {
+                        "database requested"
+                    });
                 }
             }
             Ok(BrokerCall::Ready { number }) => {
@@ -2220,6 +2231,9 @@ impl Loop {
         );
         let _ = flush_store_channel(self.ep, index, store);
         self.note_use(index, Instant::now());
+        if let Some(step) = self.management.as_ref().and_then(|m| m.steps.as_ref()) {
+            step("AddApp sent");
+        }
         Some(())
     }
 

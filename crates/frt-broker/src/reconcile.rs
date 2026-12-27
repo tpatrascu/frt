@@ -157,6 +157,7 @@ impl Context {
             schema: fd(file(&dir, pkg::SCHEMA_PATH)?)?,
             device_key: db.device_key,
         };
+        self.step("store starting");
         let (child, socket, listener) = spawn_package_store(
             &self.paths,
             &name,
@@ -272,7 +273,10 @@ impl Manager {
     pub fn store_opened(&mut self, db: DatabaseId, run: u64) {
         let state = self.state.clone();
         match self.reconcile(run, db, &state, None) {
-            Ok(()) => self.control.store_ready(db, run),
+            Ok(()) => {
+                self.step("store reconciled");
+                self.control.store_ready(db, run);
+            }
             Err(e) => self.control.store_failed(db, run, e.to_string()),
         }
     }

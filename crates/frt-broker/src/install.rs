@@ -212,6 +212,7 @@ impl Broker {
             },
             Some(Management {
                 worker: tx.clone(),
+                steps: steps.clone(),
                 numbers: sequence.clone(),
                 memory: Memory::new(paths.pressure_file.clone(), paths.meminfo_file.clone()),
             }),

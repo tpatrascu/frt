@@ -507,6 +507,10 @@ fn handle_events(
 /// - `events COUNT`: print the next events of any kind
 /// - `saving at-once|late MS|never|wrong|exit|close`: how to answer `Suspend` and `Stop` from
 ///   now on, or from the start if this is the first command
+/// - `delay-connect MS`: as the first command, wait before Hello
+/// - `ready COUNT`: send this many unsolicited answers with an invalid number
+/// - `threads`: repeatedly start and join a thread
+/// - `flood`: continuously make refused system calls
 /// - `spin`: use as much processor time as possible, for ever
 /// - `latency`: ask the broker about every 0.5 ms until a grant is revoked, and print how long the
 ///   answers took
@@ -521,6 +525,18 @@ fn handle_events(
 /// - `sleep MS`: do nothing for so long
 /// - `linger`: close the channel to the broker and go on
 fn run_script(commands: &[String]) {
+    let commands = match commands {
+        [first, rest @ ..] if first.starts_with("delay-connect ") => {
+            let ms = first
+                .strip_prefix("delay-connect ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(ms));
+            rest
+        }
+        _ => commands,
+    };
     let fd = unsafe { OwnedFd::from_raw_fd(3) };
     let driver = AppLoop::spawn(|| {}).unwrap();
     // Before the connection, because the first event can follow at once.
@@ -613,6 +629,25 @@ fn run_script(commands: &[String]) {
             ["saving", how @ ..] => {
                 *saving.lock().unwrap() = Saving::parse(how);
             }
+            ["ready", count] => {
+                for _ in 0..count.parse().unwrap() {
+                    broker.ready(0).unwrap();
+                }
+                println!("ready {count}");
+            }
+            ["threads"] => {
+                // Leave a visible footprint in pids.current, then keep creating
+                // threads until the group freezes.
+                for _ in 0..12 {
+                    std::thread::spawn(std::thread::park);
+                }
+                loop {
+                    std::thread::spawn(|| std::thread::sleep(Duration::from_millis(2)))
+                        .join()
+                        .unwrap();
+                }
+            }
+            ["flood"] => run_flood_syscalls(),
             ["spin"] => spin(),
             ["latency"] => {
                 let mut us = Vec::new();

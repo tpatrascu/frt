@@ -1704,7 +1704,6 @@ mod tests {
     use super::*;
     use crate::frame::{FLAG_END, FrameHeader, Hello, MAX_PAYLOAD_BYTES};
     use crate::socket::ChannelPair;
-    use std::sync::atomic::AtomicBool;
 
     struct EchoAndStreamService {
         stream_remaining: HashMap<(ChannelId, u32), usize>,
@@ -1811,10 +1810,9 @@ mod tests {
         )
         .unwrap();
 
-        let woke = Arc::new(AtomicBool::new(false));
-        let woke_cb = Arc::clone(&woke);
+        let (wake, woke) = std::sync::mpsc::channel();
         let app = AppLoop::spawn(move || {
-            woke_cb.store(true, Ordering::Relaxed);
+            wake.send(()).unwrap();
         })
         .unwrap();
 
@@ -1862,7 +1860,8 @@ mod tests {
         ch.call_unary(4, vec![], HandleSet::new()).unwrap();
         let ev = ch.recv_event().expect("coalesced event");
         assert_eq!(ev.event_id, 7);
-        assert!(woke.load(Ordering::Relaxed));
+        // The loop queues the event before it calls on_wake.
+        woke.recv_timeout(Duration::from_secs(2)).unwrap();
         // Second call without re-arming produces no extra event.
         ch.call_unary(4, vec![], HandleSet::new()).unwrap();
         assert!(ch.try_recv_event().is_none());
@@ -1915,6 +1914,14 @@ mod tests {
             peer.recv_frame().unwrap(),
             crate::RecvOutcome::Frame(_)
         ));
+        // A concurrent fork can hold a duplicate until exec. Wait for EOF, while
+        // still requiring the handler to have removed the channel before replying.
+        let mut fd = libc::pollfd {
+            fd: peer.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 2000) }, 1);
         assert!(matches!(
             peer.recv_frame().unwrap(),
             crate::RecvOutcome::Closed

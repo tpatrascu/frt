@@ -1151,6 +1151,14 @@ mod tests {
     use std::fs::{self, File};
     use std::sync::mpsc;
 
+    #[test]
+    fn reopening_before_the_main_thread_waits_wins_over_close() {
+        let end = EndSignal::default();
+        serve_settings(&end).on_reopen.unwrap()();
+        end.send(ServeEnd::Closed);
+        assert_eq!(end.wait(), ServeEnd::Reopen);
+    }
+
     /// From now on, writes to this file seem to work, but syncing it fails.
     fn break_syncs(path: &Path) {
         let null = File::options().write(true).open("/dev/null").unwrap();
