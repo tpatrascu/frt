@@ -31,20 +31,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Folder of the scope of a running process.
-fn scope(pid: u32) -> PathBuf {
-    let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
-    let group = group.trim().strip_prefix("0::/").unwrap();
-    assert!(group.ends_with(".scope"), "{group}");
-    PathBuf::from("/sys/fs/cgroup").join(group)
-}
-
-fn monotonic() -> Duration {
-    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
-
 /// Processor time that the broker's loop has used so far.
 fn loop_time(b: &Broker) -> Duration {
     let tid = b.broker_thread_tid().unwrap();
@@ -511,12 +497,6 @@ fn writer(home: &Home, b: &Broker) -> (u64, [u8; 32]) {
 
 fn open_with(home: &Home, times: Times) -> Broker {
     Broker::open_with(&home.0, Home::paths(), times, None).unwrap()
-}
-
-/// The program itself inside the sandbox.
-fn innermost(pid: u32) -> i32 {
-    let pids = fs::read_to_string(scope(pid).join("cgroup.procs")).unwrap();
-    pids.lines().last().unwrap().parse().unwrap()
 }
 
 #[test]

@@ -6,12 +6,14 @@
 //!   is for the moments at which the loop is awake anyway.
 //! - A group that is only over its own limit counts too. So the available memory must also be low.
 //! - A new trigger can fire once or twice for no reason. The total in the same file shows that.
+//! - Removing a trigger blocks for about 5 ms, sometimes 12 ms. The loop must not wait for that.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+use std::thread;
 
 /// Waiting for so long within [`WINDOW_US`] wakes up the loop. With 10%, even a group that did
 /// nothing but load the same pages again caused no event.
@@ -76,11 +78,21 @@ impl Memory {
         Ok(Trigger { file, total_us })
     }
 
+    /// Close the trigger on a thread of its own. This also removes it from `epoll`. Until then it can
+    /// still wake up the loop, which ignores it. Without a thread, it closes here.
+    fn remove(&mut self) {
+        if let Some(trigger) = self.trigger.take() {
+            let name = "frt-pressure-end".to_owned();
+            let _ = thread::Builder::new()
+                .name(name)
+                .spawn(move || drop(trigger));
+        }
+    }
+
     /// Watch, or stop doing so. Returns the handle for `EPOLLPRI` if it is new.
     pub fn watch(&mut self, on: bool) -> Option<RawFd> {
         if !on {
-            // Closing it also removes it from `epoll`.
-            self.trigger = None;
+            self.remove();
         } else if self.trigger.is_none() && !self.failed {
             match self.register() {
                 Ok(trigger) => {
@@ -100,7 +112,7 @@ impl Memory {
     pub fn event(&mut self) -> bool {
         let Ok(total) = self.total() else {
             // The file is gone, and the handle would be ready for ever.
-            self.trigger = None;
+            self.remove();
             self.failed = true;
             return false;
         };
@@ -125,6 +137,7 @@ impl Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn numbers_come_from_the_right_line() {
@@ -133,6 +146,26 @@ mod tests {
         assert!(!is_below("MemTotal: 1000 kB\n", 10));
         let pressure = "some avg10=0.00 avg60=0.00 avg300=0.00 total=12\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=3\n";
         assert_eq!(number(pressure, "total="), Some(12));
+    }
+
+    /// With the file of the kernel, because only that one blocks.
+    #[test]
+    fn nobody_waits_until_a_trigger_is_removed() {
+        let mut memory = Memory::new("/proc/pressure/memory".into(), "/proc/meminfo".into());
+        if !memory.pressure.exists() {
+            return;
+        }
+        let mut times: Vec<_> = (0..21)
+            .map(|_| {
+                assert!(memory.watch(true).is_some());
+                thread::sleep(Duration::from_millis(10));
+                let start = Instant::now();
+                memory.watch(false);
+                start.elapsed()
+            })
+            .collect();
+        times.sort_unstable();
+        assert!(times[10] < Duration::from_millis(1), "{times:?}");
     }
 
     #[test]

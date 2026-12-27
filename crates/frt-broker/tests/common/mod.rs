@@ -1,6 +1,8 @@
 //! Homes, signed packages and installed apps for the package tests.
 #![allow(dead_code)]
 
+pub mod bench;
+
 use frt_broker::{
     Broker, BrokerPaths, Choices,
     grants::{GrantTable, now_unix_secs},
@@ -228,4 +230,24 @@ pub fn raw(publisher: [u8; 32], signer: u8, entries: &[(&str, u64, &[u8])]) -> V
 pub fn install(b: &Broker, package: PathBuf) -> u64 {
     b.accept(b.offer(package).unwrap(), Choices::default())
         .unwrap()
+}
+
+/// Folder of the scope of a running process.
+pub fn scope(pid: u32) -> PathBuf {
+    let group = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+    let group = group.trim().strip_prefix("0::/").unwrap();
+    assert!(group.ends_with(".scope"), "{group}");
+    PathBuf::from("/sys/fs/cgroup").join(group)
+}
+
+pub fn monotonic() -> Duration {
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// The program itself inside the sandbox.
+pub fn innermost(pid: u32) -> i32 {
+    let pids = fs::read_to_string(scope(pid).join("cgroup.procs")).unwrap();
+    pids.lines().last().unwrap().parse().unwrap()
 }

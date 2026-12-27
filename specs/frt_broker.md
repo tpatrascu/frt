@@ -1,9 +1,9 @@
 # FRT: broker, V1
 
-**Status:** steps B1 and B2 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md) and [B2](../plans/broker_b2_results.md)), 2026-12-27. Steps B3 to B6 (freezing, prompts, app-to-app, connectors) are not yet implemented.
+**Status:** steps B1 to B3 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md), [B2](../plans/broker_b2_results.md) and [B3](../plans/broker_b3_results.md)), 2026-12-27. One limit of B3 is [exceeded](../plans/broker_b3_results.md#decision). Steps B4 to B6 (prompts, app-to-app, connectors) are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 2, 3 and 5.4.
-**Based on:** the implementation of B1 and B2 and measurements ([appendix A](#appendix-a-tests)).
-**Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
+**Based on:** the implementation of B1 to B3 and measurements ([appendix A](#appendix-a-tests)).
+**Waiting on you:** the [change recommended before B4](../plans/broker_b3_results.md#why-an-answer-can-take-longer). Your decisions are in [section 9](#9-decided).
 
 ## 1. Summary
 
@@ -12,7 +12,7 @@ The broker starts every other process and decides what each app may reach.
 - **Packages.** An app is one signed file with a program and a list of what it needs. Most of that list is computed from its queries ([section 3](#3-packages)).
 - **Grants.** Every permission is one record: who, which object, which rights, since when, until when. Grants form a tree, so revoking one also ends everything derived from it ([section 4](#4-grants)).
 - **Reach.** Before a grant is made, the broker computes which data could flow to which people because of it, also through other apps ([4.4](#44-where-data-can-flow)).
-- **Processes.** Apps and stores start on demand, freeze when hidden and end when unused ([section 6](#6-life-of-a-process)).
+- **Processes.** Apps and stores start on demand, freeze when hidden, and stores end when unused ([section 6](#6-life-of-a-process)).
 - **It runs as an ordinary user service.** The complete sandbox, limits and freezing worked here without administrator rights ([appendix A](#appendix-a-tests)).
 
 ## 2. What it does and does not do
@@ -221,7 +221,7 @@ For a database, this happens in a fixed order:
 
 1. The broker refuses new requests at once, also those that a store is still answering. The next steps can wait for a package that the user has just accepted, but not for one that is being unpacked or checked ([measured](#appendix-a-tests)).
 2. It writes the new state. From here on, the grant is gone even after a crash.
-3. If the store is running, it removes the rights and closes the channels. If it does not confirm this within 5 seconds, the broker ends it. A store that is not running takes its rights from the state when it starts, before any app gets a channel.
+3. If the store is running, it removes the rights and closes the channels. If it does not confirm this within 5 seconds, the broker ends it, and it starts again when somebody needs it. **Revoking does not start a stopped store.** Until its next start, the database still contains the old rights, but nobody can use them. The store corrects them from the state before any app gets a channel.
 4. The app gets `Revoked`.
 
 ### 4.4 Where data can flow
@@ -279,7 +279,7 @@ Every app has one channel to the broker from the start. Everything else comes th
 
 ```text
 interface Broker {
-  Request(Want, reason) -> Granted(handle) | Denied     // may show a prompt
+  Request(Want, reason) -> Granted(handle) | Denied | Unavailable     // may show a prompt
   PassOn(grant, rights, peer) -> Ok | NotAllowed
   PickFile(kinds, read | write) -> handle | Cancelled
   NewBuffer(size) -> BufferId, handle                   // to send large data to another app
@@ -294,6 +294,10 @@ interface Broker {
 }
 ```
 
+- **`Unavailable`** means that the app has the right, but the store did not start within 30 s or cannot open the database. The app may ask again. `Denied` means that it has no right.
+- **The number** of `Suspend` and `Stop` belongs in the answer `Ready`. A late answer to an older request does not count.
+- So far, `Request` exists only for databases, as `RequestDatabase(name)`. `Ready` and the four events exist. The other calls come with B4 and B5.
+
 Stores, the UI service and the sync service have a second, larger interface: opening a database, reporting that a pane is hidden, or asking for a store to be started because a message has arrived. Apps cannot reach it.
 
 ## 6. Life of a process
@@ -305,10 +309,12 @@ stateDiagram-v2
     Running --> Suspending: hidden
     Suspending --> Frozen: ready, or after 100 ms
     Frozen --> Running: visible again
-    Frozen --> Stopped: memory needed, or unused for long
+    Frozen --> Stopped: memory needed
     Running --> Stopped: closed, crashed or over a limit
-    Stopped --> Starting: opened again
+    Stopped --> Starting: opened again, or restarted after a crash
 ```
+
+This is the life of an app. **Frozen apps have no time limit yet:** without saved drafts, ending one would lose what is on its screen. That can change with [step A3 of the app library](frt_app.md#10-order-of-work).
 
 ### 6.1 Starting
 
@@ -322,13 +328,18 @@ stateDiagram-v2
 
 This is fast enough to start stores and apps on demand. Prepared processes in reserve are worth it only for the [GPU process](frt_ui.md#64-one-gpu-process-for-all-apps).
 
-**Stores** start when an app opens the database or the sync service has a message for it, and end after some minutes without either.
+**Stores** start when an app with a grant opens the database, and later also when the sync service has a message for it. They end after 2 minutes without a channel or a request.
+
+- **The first request** waits for the store. It took 67 ms median and 82 ms at most (40 runs, 1,000 rows): 18 ms for the sandbox, 48 ms for opening and 2.5 ms for the rights.
+- **If a store crashes or cannot open,** it starts again at once, then after 1, 2, 4 … 60 s, but only while somebody waits for it. One healthy minute starts the count again. A store that cannot write any more asks for this itself, by ending with code 75.
+- **Its apps keep running.** They see the end of their channel, ask for a new one and send the open batch again. It is saved exactly once. This took 90 ms median after the store was killed.
+- **A damaged database** is never changed or created again. The reason goes to the log and into the status.
 
 ### 6.2 Hiding and freezing
 
 1. The UI service reports that all panes of an app are hidden.
 2. The app gets `Suspend` and has 100 ms to save drafts. A hostile app can use this time and no more.
-3. When the app answers, or after the 100 ms, the broker freezes its process group. An app that is hidden while it starts gets `Suspend` once it has connected, and is frozen without it after 10 s. In my test, freezing took 0.2 ms and continuing 0.1 ms, in rare cases up to 27 ms and 4 ms.
+3. When the app answers, or after the 100 ms, the broker freezes its process group. An app that is hidden while it starts gets `Suspend` once it has connected, and is frozen without it after 10 s. An app that answers at once was frozen 0.3 ms after it was hidden, and one that never answers after 107 ms at most. A shown app had its first answer from the store after 0.4 ms. The two short times are medians of 100.
 
 An app with the right to run in the background is not frozen, but gets a small share of the processor.
 
@@ -346,7 +357,8 @@ These are starting values. The user can change those of an app: 64 MiB to 16 GiB
 
 - **Too little memory in the system:** frozen apps end first, one at a time, the one that was hidden longest at the front. This happens when less than 10% is available and processes wait for memory, or when less than 5% is available while something starts or is frozen. If memory runs out within a few seconds, the kernel can be faster. Their state is in tables, so they come back as they were.
 - **Over its own limit:** the kernel ends the process. The pane shows "Reports has stopped" with a button to start it again.
-- **Crashes:** three within a minute, and the app stays closed until the user opens it.
+- **Crashes:** the broker starts the app again at once, with its installed version. A hidden app without the right to run in the background waits until it is shown. After the third crash within a minute, the app stays closed until the user opens it.
+- **The UI service** can ask for the state of every app and the reason why it ended, and gets each change as an event.
 - **Speed of the disk cannot be limited** by a normal user on this system. Apps write no files, so this concerns only stores. They have limits of their own ([limits per app](frt_store.md#8-limits-per-app)).
 
 ### 6.4 If the broker itself fails
@@ -371,7 +383,7 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 | --- | --- | --- |
 | **B1** | Start one app and one store in their sandboxes from a fixed configuration | An app without grants reaches nothing but the broker |
 | **B2** | Packages, signatures, grants in a file, revoking | Changing one byte of a package prevents its installation. After revoking, every channel derived from the grant is closed |
-| **B3** | Freezing, limits, restart after crashes | 20 hidden apps use no processor time. Killing any process leaves the others working |
+| **B3** (done, [one limit exceeded](../plans/broker_b3_results.md#decision)) | Freezing, limits, restart after crashes | 20 hidden apps use no processor time. Killing any process leaves the others working |
 | **B4** | Prompts and the flow of data | For random sets of grants, the shown paths equal those of a simple, slow reference program |
 | **B5** | Channels between apps, passing on, buffers | An app can neither see nor guess which other apps are installed |
 | **B6** | Connectors | Redirects, foreign names, internal addresses and wrong certificates are refused in tests with a hostile server |
@@ -384,6 +396,14 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 - The runtime depends on systemd.
 
 ## Appendix A: tests
+
+**Step B3,** measured on 2026-12-27 in the same virtual machine as B2 ([full results](../plans/broker_b3_results.md#h--measurements)):
+
+- **Hidden:** 20 frozen apps on 5 databases, half of them busy loops that ignored `Suspend`, used 0 ns and woke up 0 times in 60 s. The same holds for a broker without a store, and for a damaged database that nobody asks for.
+- **Start** with 50 apps and 5 databases: 37 ms instead of 277 ms in B2, because no store starts. Until the first request is answered: 113 ms.
+- **Revoking** while a package of 100 MB is being unpacked: 22 ms median until the last channel ended, once 1.0 s when the disk stalled.
+- **Killing** any process in each of its states left the others working, and all 20 planted mistakes were found.
+- **Honest app:** at most 4.0 ms for an answer while apps are switched, a store is killed or packages are unpacked. With all three at once, 7.8 ms, more than the limit of 5 ms. The loop then waits for the kernel when it freezes or kills an app ([proposed change](../plans/broker_b3_results.md#why-an-answer-can-take-longer)).
 
 **Step B2,** measured on 2026-12-27 in a virtual machine with 6 processors of an i7-1165G7 ([full results](../plans/broker_b2_results.md)). Medians on a quiet disk:
 
@@ -401,7 +421,6 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 - **Crashes:** the broker was killed at every step of installing, updating, removing and revoking. Each operation had happened completely or not at all.
 - **Honest app:** at most 3.8 ms for an answer of the broker during installations of 100 MB.
 - **Idle:** 0 wakeups in 60 s with 5 installed apps and a grant that expires in one hour.
-- **While a package of 100 MB is being unpacked** ([step B3](../plans/broker_b3_results.md#b--offers-next-to-the-worker)): the last channel of a revoked grant ended after 26 ms on a quiet disk, instead of about 140 ms in B2. New requests are denied at once.
 
 **Step B1.** Initial probe made on 2026-12-23; step B1 implemented and measured on 2026-12-26 ([full results](../plans/sandbox_broker_b1_results.md)) as a normal user on kernel `7.0.0-56-generic`, systemd `259.9`, bubblewrap `0.11.1`.
 
@@ -412,4 +431,4 @@ Part of steps 1, 3 and 4 of the [runtime design](frt_design_v1.md#13-order-of-wo
 - **Limits & freezing:** `MemoryMax`, `TasksMax`, `CPUWeight`, and writable `cgroup.freeze` verified without root; `io` controller is unavailable to normal users.
 - **Limiting addresses:** `IPAddressDeny=any` on a user unit had no effect. A request to a server on the same computer still succeeded.
 
-**Not tested yet:** power failures, crash-loop restarts, prompts, data-flow graph, app-to-app channels, connectors, and the systemd file descriptor store.
+**Not tested yet:** power failures, prompts, data-flow graph, app-to-app channels, connectors, and the systemd file descriptor store.

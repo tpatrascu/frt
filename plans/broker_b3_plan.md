@@ -6,7 +6,7 @@
 - **Overlaps:** phase D of the [plan for live queries](store_s2_plan.md) changes `store_host.rs` and `serve.rs` too. Do not work on both at once
 - **Results:** record them in `broker_b3_results.md` in this directory
 - **Decided:** D1 to D12 as proposed, on 2026-12-27 ([section 4](#4-decisions)). D4, D6 and D9 change what the spec or B2 says
-- **Waiting on you:** nothing
+- **Waiting on you:** whether the broker loop should stop writing to cgroup files itself before B4. One limit of [phase H](#12-h--measure-and-decide) was exceeded because of that ([results](broker_b3_results.md#decision))
 
 ## 1. Goal
 

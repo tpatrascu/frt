@@ -360,11 +360,12 @@ fn print_latencies(mut us: Vec<u64>) {
     us.sort_unstable();
     let n = us.len();
     println!(
-        "count={n} median_us={} p95_us={} p99_us={} max_us={}",
+        "count={n} median_us={} p95_us={} p99_us={} max_us={} over_5ms={}",
         us[n / 2],
         us[n * 95 / 100],
         us[n * 99 / 100],
-        us[n - 1]
+        us[n - 1],
+        us.iter().filter(|&&us| us > 5_000).count()
     );
 }
 
@@ -520,7 +521,8 @@ fn handle_events(
 /// - `timeout NAME`: the request must get no answer in time
 /// - `unavailable NAME`: the store must not start, although the app has the right
 /// - `save NAME TABLE SPACE FIRST COUNT`: insert that many rows, each until it is committed. When the
-///   channel ends, open the database again and send the same batch once more
+///   channel ends, open the database again, send the same batch once more, and print the time when
+///   it was committed
 /// - `exit CODE`, `segfault`, `eat-memory`: end in that way
 /// - `sleep MS`: do nothing for so long
 /// - `linger`: close the channel to the broker and go on
@@ -687,7 +689,7 @@ fn run_script(commands: &[String]) {
             ["save", name, table, space, first, count] => {
                 let first: u64 = first.parse().unwrap();
                 let mut db = None;
-                let mut opened = 0;
+                let (mut opened, mut committed) = (0, 1);
                 for id in first..first + count.parse::<u64>().unwrap() {
                     seq += 1;
                     let row = DbRowStep {
@@ -718,6 +720,10 @@ fn run_script(commands: &[String]) {
                             Ok(reply) => panic!("row {id}: {reply:?}"),
                             Err(_) => db = None,
                         }
+                    }
+                    if opened > committed {
+                        println!("time {}", monotonic_ns());
+                        committed = opened;
                     }
                 }
                 println!("saved {count}, opened {opened}");

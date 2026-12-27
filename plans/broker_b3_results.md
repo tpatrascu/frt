@@ -2,6 +2,22 @@
 
 Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same virtual machine as [B2](broker_b2_results.md), debug build unless noted.
 
+## Decision
+
+**All limits hold but one: an honest app can wait more than 5 ms for the broker** while apps are switched, stores are killed and a large package is unpacked, all at the same time. The loop writes to cgroup files itself and has to wait while systemd sets up another scope. **Recommended before B4:** [move these writes off the loop](#why-an-answer-can-take-longer).
+
+| Limit of [section 12](broker_b3_plan.md#12-h--measure-and-decide) | Measured | Verdict |
+| --- | --- | --- |
+| 20 hidden apps use no processor time | 0 ns in 60 s | Holds |
+| 20 hidden apps do not wake up | 0 wakeups in 60 s | Holds |
+| A hostile app runs at most 120 ms after it was hidden | 107 ms, longest of 200 in the final run | Holds |
+| Showing an app until the first answer of its store: 16 ms median | 0.4 ms | Holds |
+| First request with a stopped store: 150 ms median | 67 ms | Holds |
+| Saving again after the store was killed: 300 ms median | 90 ms | Holds |
+| Revoking during an offer: 100 ms median | 22 ms | Holds |
+| An honest app's reply is delayed by at most 5 ms | **7.8 ms** with all loads at once, 5 of 23,436 answers over 5 ms. With one load at a time 4.0 ms, but 6.6 ms in an earlier run | **Exceeded** |
+| Nothing wakes up while idle | 0 wakeups in 60 s | Holds |
+
 | Phase | Status |
 | --- | --- |
 | [A](#a--notice-exits-and-stop-quickly) | Done |
@@ -11,7 +27,7 @@ Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same vir
 | [E](#e--limits-background-and-memory-pressure) | Done |
 | [F](#f--app-crashes-and-status) | Done |
 | [G](#g--end-to-end-tests-and-planted-mistakes) | Done |
-| H | Open |
+| [H](#h--measurements) | Done. One limit is exceeded, see [Decision](#decision) |
 
 ## A — Notice exits and stop quickly
 
@@ -272,3 +288,73 @@ CARGO_TARGET_DIR=/var/tmp/frt/target python3 crates/frt-broker/tests/b3/mistakes
 Two `frt-store` tests timed out on writes while another build was running. With `RUST_TEST_THREADS=1` and the timing tests running alone, the full `frt-package`, `frt-ipc` and `frt-store` run passed with 240 tests and 11 ignored. The time limits are unchanged.
 
 **Final checks.** Formatting, workspace Clippy and the launcher and escape builds passed. With `RUST_TEST_THREADS=2`, all targets of `frt-broker` and `frt-sandbox` finished with 136 tests passed, 0 failed and 10 ignored. No scopes or temporary homes remained.
+
+## H — Measurements
+
+[tests/bench_b3.rs](../crates/frt-broker/tests/bench_b3.rs) and, for numbers 6 and 7 of the plan, [tests/bench_b2.rs](../crates/frt-broker/tests/bench_b2.rs). Release build, homes on the disk, same virtual machine as before. Times in ms.
+
+### Hidden and idle
+
+Three brokers ran during the same 60 s, because nothing at all may happen in any of them. All 171 threads of the brokers, apps, stores and sandboxes had 0 context switches and used 0 ns.
+
+| Broker | What it had |
+| --- | --- |
+| 1 | 20 hidden apps on 5 databases, all with an open channel. 10 of them had each been using a processor and ignored `Suspend` |
+| 2 | 4 installed apps, one of them running, and no store |
+| 3 | One app whose damaged database could not be opened twice. Nobody asked again |
+
+The idle test of B2, with a grant that expires in one hour, also had 0 wakeups.
+
+### Freezing, starting and killing
+
+| | Runs | Median | Longest |
+| --- | --- | --- | --- |
+| Hidden until frozen, app answers at once | 100 | 0.3 | 1.1 |
+| Hidden until frozen, app never answers | 100 | 100.4 | 107.0 |
+| The same, and it computes | 100 | 100.3 | 101.2 |
+| Shown until the first answer of the store | 100 | 0.4 | 1.2 |
+| **First request with a stopped store** of 1,000 rows, until the first answer | 40 | 67 | 82 |
+| of this: sandbox | | 18 | 24 |
+| of this: opening | | 48 | 61 |
+| of this: reconciling | | 2.5 | 3.8 |
+| of this: everything else | | 0.6 | |
+| **Store killed until its app has saved again** | 40 | 90 | 149 |
+| **Revoking** 20 ms after an offer of 100 MB began, until the last channel ended | 40 | 22 | 1,011 |
+| `Broker::open` with 50 apps and 5 databases (B2: 277) | 10 | 37 | 47 |
+| The same until the first request is answered (B2: 293) | 10 | 113 | 125 |
+
+- **Killing a store** counts only the first death, which has no pause. After more deaths within a minute, the [pauses](#c--stores-on-demand-idle-stop-and-restart) come on top.
+- **The longest revocation** happened during an offer that took 1.1 s instead of 0.13 s, so the disk stalled, as in [phase B](#b--offers-next-to-the-worker).
+
+### Honest app
+
+An app asks the broker about every 0.5 ms, for 5 s per case and 15 s for all loads together.
+
+| Meanwhile | Answers | Median | p99 | Longest | Over 5 ms |
+| --- | --- | --- | --- | --- | --- |
+| Nothing | 8,264 | 0.03 | 0.1 | 2.4 | 0 |
+| 20 apps hidden and shown again every 0.2 s | 8,413 | 0.03 | 0.1 | 2.0 | 0 |
+| A store killed 45 times | 8,104 | 0.04 | 0.6 | 2.9 | 0 |
+| 12 offers of 100 MB | 8,850 | 0.03 | 0.3 | 4.0 | 0 |
+| All three | 23,436 | 0.04 | 0.9 | **7.8** | 5 |
+| All three, and 10 of the 20 apps compute while visible | 7,404 | 0.03 | 2.1 | **18.9** | 10 |
+
+The longest answer differs between runs. With all three, it took 3.7 to 8.8 ms in six other runs of 5 s with the fix below. In an earlier run with only a killed store, one answer took 6.6 ms.
+
+### Why an answer can take longer
+
+**Fixed: removing the memory trigger.** While 20 apps were switched, up to 9 answers in 5 s took more than 5 ms, the longest 11.2 ms. When no app is frozen any more, the broker stops watching the memory pressure. The kernel makes whoever closes that file wait, here 4.8 ms median and 11.8 ms at most. This now happens on a short-lived thread. A new test fails if the loop does it itself.
+
+**Open: writing to cgroup files.** `cgroup.freeze` and `cgroup.kill` normally take less than 0.1 ms. In a trace with all loads at once, 17 writes took more than 1 ms, the longest 8.0 ms, with only about 0.03 ms of processor time. So the loop was waiting. The likely reason is a lock of the kernel that systemd holds while it sets up or removes a scope. The trace does not show who holds it.
+
+- **What to change:** a thread of its own does these writes, in the order in which the loop asks for them. The loop notes the reason and goes on. The thread must not hold the lock of the process during a write, otherwise the loop would wait for that instead.
+- **What it costs:** thawing and killing can come some milliseconds after the message that belongs to them. The planted mistakes about freezing, thawing and killing have to run again.
+- **Why it is not done here:** the [plan](broker_b3_plan.md#2-what-was-checked-beforehand) decided that the loop writes these files. Changing that affects every way to freeze, thaw and end a process.
+- **What it does not solve:** with 10 computing apps on 6 processors, the app and the broker also wait for a processor. How much of the 18.9 ms this is was not measured.
+
+### Limits of these measurements
+
+- **Stalls of the disk** disturbed some runs. In one of them, a store needed over 8 s to open, and the benchmark gave up. It now waits up to 60 s, and a stall shows as a slow result.
+- **The app and the databases are small.** Showing a real app also has to draw, and a large database takes longer to open.
+
+**Checks:** formatting, workspace Clippy and the launcher and escape builds passed. With `RUST_TEST_THREADS=2`, the tests of `frt-broker` and `frt-sandbox` finished with 137 passed and 0 failed. `b1`, `b3` and the crash tests ran alone, the others next to each other. The planted mistakes of phase G did not run again. No scopes or temporary homes remained. The other crates did not change.
