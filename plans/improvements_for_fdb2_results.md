@@ -269,4 +269,44 @@ Afterwards the views that did not fit are gone.
   `memory`, `same_as_store`, both idle checks and the short simulations
   passed.
 
-Phases H–J and their performance targets remain open.
+## H — The last batch without extra credit
+
+**Decision: the reader keeps computing one batch ahead (`Begun::second`).**
+`next_batch_with_eof` does not announce the end of every query. The plan asks
+to report such queries to fdb before removing the lookahead.
+
+The version without lookahead was built and tested. All five decision tests of
+[part 5](improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works)
+passed with it, three of which failed before FI-39. A new one failed:
+`SELECT id FROM tasks WHERE id + 0 <= 5` over 20,000 rows returned its five
+rows, then waited for credit, kept its place and its version of the database,
+and ended with `Timeout`.
+
+### For fdb
+
+31 kinds of queries were tried over a table with 20,000 rows. No batch ever
+followed an announced end. These did not announce theirs:
+
+| Query | Batches | Rows |
+| --- | --- | --- |
+| `WHERE id <= 4096`, also `8192`, with the key as an index | 11, 21 | 4,096, 8,192 |
+| `WHERE id + 0 <= 5`, also `4096`, `5000` and `8192` | 1, 11, 13, 21 | As many as asked for |
+| `SELECT id FROM tasks UNION ALL SELECT id FROM tasks WHERE id + 0 < 0` | 50 | 20,000 |
+
+A scan still has ranges to read after its last match, so it cannot know. It
+could read on until it has the next match or the end. That is what the store
+does now, one call later. Lists of an app are often such scans. Scans that end
+with a match, point lookups, `LIMIT`, sorts, groups and joins announced it.
+
+`scans_do_not_announce_their_last_batch` in `fdb_facts` fails once fdb
+announces these too. Then the lookahead can go.
+
+### Verification (H)
+
+- `a_filtered_scan_with_nothing_at_its_end_completes_without_allow` covers
+  three such queries with exactly enough credit and with too little for the
+  last batch. Each ends and gives its place free before the receiver asks for
+  more. It and the five decision tests passed with the lookahead.
+- Only tests and a comment changed.
+
+Phases I and J and their performance targets remain open.

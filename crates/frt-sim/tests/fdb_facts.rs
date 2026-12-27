@@ -385,6 +385,50 @@ fn times_of_views_with_joins() {
     time_views("join", query, &[1, 5]);
 }
 
+/// Why the store computes a batch ahead. Without that, a query whose receiver has allowed just enough
+/// for the last batch would wait for more, and keep its version of the database until it times out.
+///
+/// If the second half fails, fdb has learned to announce the end of these too. Then
+/// `Begun::second` in the reader of the store can go.
+#[test]
+fn scans_do_not_announce_their_last_batch() {
+    let dir = TempDir::new();
+    let db = open(&dir.0);
+    sql(&db, TASKS);
+    sql(
+        &db,
+        "INSERT INTO tasks SELECT n, 't' || CAST(n AS VARCHAR), n % 10 FROM generate_series(1, 20000) AS s (n)",
+    );
+    let announced = |query: &str| {
+        let session = SqlSession::new(Arc::clone(&db));
+        let mut stream = session.execute_stream(query).unwrap();
+        let mut announced = false;
+        while let Some(batch) = stream.next_batch_with_eof() {
+            assert!(!announced, "a batch after the last one: {query}");
+            announced = batch.unwrap().1;
+        }
+        announced
+    };
+    for query in [
+        "SELECT id FROM tasks",
+        "SELECT id FROM tasks WHERE id = 5",
+        "SELECT id FROM tasks WHERE id > 19000",
+        "SELECT id FROM tasks LIMIT 5000",
+        "SELECT id FROM tasks ORDER BY title",
+        "SELECT votes, COUNT(*) FROM tasks GROUP BY votes",
+        "SELECT a.id FROM tasks a JOIN tasks b ON a.id = b.id",
+    ] {
+        assert!(announced(query), "{query}");
+    }
+    for query in [
+        "SELECT id FROM tasks WHERE id <= 4096",
+        "SELECT id FROM tasks WHERE id + 0 <= 5",
+        "SELECT id FROM tasks UNION ALL SELECT id FROM tasks WHERE id + 0 < 0",
+    ] {
+        assert!(!announced(query), "{query}");
+    }
+}
+
 /// What live queries rely on.
 mod live {
     use fdb::{Error, EvictionReason, SqlResult, StatementKind};

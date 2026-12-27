@@ -1331,6 +1331,49 @@ fn multi_batch_exact_and_oversized_final_batch_complete_without_allow() {
     );
 }
 
+/// fdb does not know that nothing follows the last batch of a scan whose remaining rows do not match,
+/// see `scans_do_not_announce_their_last_batch` in `fdb_facts`. Such a query must end all the same,
+/// and give its version and its place free.
+#[test]
+fn a_filtered_scan_with_nothing_at_its_end_completes_without_allow() {
+    let dir = TempDir::new();
+    let settings = Settings {
+        query_open_time: Duration::from_secs(5),
+        ..Settings::default()
+    };
+    let store = open_quiet(&dir, settings);
+    many_tasks(&store, 20_000);
+    let sql = queries(&[
+        "SELECT id FROM tasks WHERE id + 0 <= 5",
+        "SELECT id FROM tasks WHERE id <= 4096",
+        "SELECT id FROM tasks WHERE id + 0 <= 5000",
+    ]);
+    let app = store.install(GREEDY, &tasks(), &sql).unwrap();
+    for (number, count) in [(0, 5), (1, 4_096), (2, 5_000)] {
+        let mut sizes = Vec::new();
+        let mut measure = app.query(number, &[], u64::MAX).unwrap();
+        while let Some(batch) = measure.next_batch() {
+            sizes.push(u64::try_from(batch.unwrap().batch.get_array_memory_size()).unwrap());
+        }
+        let all: u64 = sizes.iter().sum();
+        // Exactly enough, and so little that only the last batch exceeds it.
+        for bytes in [all, all - sizes.last().unwrap() + 1] {
+            let begin = Instant::now();
+            let mut found = app.query(number, &[], bytes).unwrap();
+            let mut left = count;
+            for _ in &sizes {
+                left -= first(&mut found).len();
+            }
+            assert_eq!(left, 0);
+            // Before the receiver asks whether there is more.
+            soon(|| store.reader().states(GREEDY) == (0, 0));
+            let end = found.next_batch().map(|res| res.map(|b| b.num_rows()));
+            assert_eq!(end, None, "query {number} with {bytes} bytes");
+            assert!(begin.elapsed() < Duration::from_secs(4));
+        }
+    }
+}
+
 /// Phase F decision test: paused large queries survive unrelated grant changes and index builds,
 /// and deliver zero extra rows after own revocation or grant change.
 #[test]

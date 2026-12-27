@@ -681,8 +681,9 @@ struct Begun<'a> {
 
 /// Compute the first batch. Until then, everything can be repeated.
 ///
-/// The query stays one batch ahead of the receiver because `SqlBatchStream` only reports
-/// end-of-stream on the following `next_batch` call. A result whose final batch exhausts or
+/// The query stays one batch ahead of the receiver because `next_batch_with_eof` does not announce
+/// the end of every scan. If the remaining rows do not match, only the following call finds out, see
+/// `scans_do_not_announce_their_last_batch` in `fdb_facts`. A result whose final batch exhausts or
 /// exceeds the receiver's byte credit (`allowed <= 0`) therefore still finishes immediately
 /// without extra credit, closes its read transaction, and frees its open slot once the batch is
 /// popped. On multi-batch queries, fetching the next lookahead batch after resumption checks
