@@ -44,7 +44,7 @@ flowchart TB
 | `sync_on_commit` | On, except for derived databases | "Saved" must mean saved |
 | `worker_threads` | 1 for apps, more for the store itself | One app must not occupy all cores |
 | `memory_limit_bytes` | 256 MiB | Below the limit of the process |
-| `in_memory_view_budget_bytes` | 256 MiB, and 1 MiB for each shared table. The number of apps is measured in [S2](#12-order-of-work) | Live views have their own memory, on top of the line above. It must hold one pool per app that has live queries, and the views of the store itself ([4.2](#42-one-view-for-many-parameters)) |
+| `in_memory_view_budget_bytes` | 256 MiB, shared by all apps, and at most 64 MiB for each | Live views have their own memory, on top of the line above. 20 usual queries of an app [need 3 MB](../plans/improvements_for_fdb2_results.md#memory-of-live-queries) ([4.2](#42-one-view-for-many-parameters)) |
 | `in_memory_view_user_budget_bytes` | 64 MiB, checked in S2 | All live views of an app share this pool. 100 views with 200 rows and a reader each used 15 MiB. An app that fills it loses only views of its own |
 | `in_memory_view_default_limit_step_ms` | 50, checked in S2 | The longest that one view may hold up a commit. An app cannot exceed it |
 | `in_memory_view_user_limit_step_ms` | 50, checked in S2 | The same for all views of an app together |
@@ -328,7 +328,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
 | Live queries | 100 | Store |
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
-| Time of live views in a commit | 50 ms, checked in S2 | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
+| Time of live views in a commit | 50 ms, [checked](../plans/improvements_for_fdb2_results.md#commits-next-to-a-hostile-app) | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | The same in a commit with at least 2,000 changed rows of others | 100 ms for each view, 250 ms for all views of an app | [Sync](frt_sync.md). Never for a change of an app on this device, however large it is |
 | Rows per change batch | 2,000 | Store. With 10,000, others waited for up to 1.1 s. Changes from other devices can have 10,000 |
 | Bytes per change batch | 4 MB for the change, 8 MB for its rows before and after | Store. Only columns that the app sees count for the rows, and one row is always allowed. For all columns together, the 32 MB of the [sync](frt_sync.md) also hold |
@@ -416,7 +416,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **Crash.** Everything committed is there again. Live queries start with `Reset` and a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 
-**Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. fdb does the first, the second and the creation of indexes in short steps ([FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps)), and [`vacuum_step`](../../fdb/docs/OPERATIONS.md#run-maintenance-checkpoint-vacuum-and-hint-sweeps) ends after a few pages, so the store need not split this work itself. Writes can still wait when the disk is slow: at 1,000,000 rows, the longest wait was below 10 ms in only some of the runs ([results](../../fdb/plans/frt_improvements_results.md)). A unique index also waits for open transactions, so it must not be created on the writer thread.
+**Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. fdb does the first, the second and the creation of indexes in short steps ([FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps)), and [`vacuum_step`](../../fdb/docs/OPERATIONS.md#run-maintenance-checkpoint-vacuum-and-hint-sweeps) ends after a few pages, so the store need not split this work itself. Writes can still wait when the disk is slow: at 1,000,000 rows, the longest wait was below 10 ms in only some of the runs ([results](../../fdb/plans/frt_improvements_results.md)). A unique index also waits for open transactions, so it must not be created on the writer thread. At the end of building an index on ten million rows, commits [wait for up to 0.7 s](../plans/improvements_for_fdb2_results.md#writes-during-an-index-build), and longer on a slow disk. A batch that waits then can get `Timeout`.
 
 The pause before housekeeping is 10 s. Only removing an index and beginning a new log need a turn on the writer thread, because an open transaction that has written something would prevent both. Open queries do not. `VACUUM` still waits for the queries from before the last write, which can need the old rows. A table is cleaned once as many rows can be removed as it has pages, and every table once after opening. A full database is cleaned at once.
 

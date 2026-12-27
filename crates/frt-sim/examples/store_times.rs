@@ -1,7 +1,7 @@
 //! How long the store takes for the batches of apps, with real databases on a disk.
 //!
 //! ```text
-//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|long|hostile|log [ROWS [CHANGES [THREADS]]]
+//! cargo run --release -p frt-sim --example store_times -- load|change|queries|index|clean|move|rights|large|long|hostile|log|live|bulk [ROWS [CHANGES [THREADS]]]
 //! ```
 //!
 //! The first run with a number of rows fills a table and keeps its files in `TMPDIR`, as
@@ -18,9 +18,11 @@ use std::time::{Duration, Instant};
 
 use frt_store::app::{App, Package, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, MAX_ROWS, Pending, RowStep, Submitted};
+use frt_store::bundle::Change as Shown;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
+use frt_store::live::Group;
 use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
@@ -29,12 +31,14 @@ use frt_sync::change::{Change, Op, Step};
 use frt_sync::crypto::DeviceKey;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema};
+use frt_sync::tx::{Origin, Records, RowChange, Tx};
 use frt_sync::tx_fdb::{Defaults, FdbStore, Point};
 use frt_sync::value::{Key, Value};
 
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
-    Database, ExecBatch, IngestDelta, IngestRowsDelta, SqlResult, SqlSession, StatementKind,
+    Database, ExecBatch, InMemoryViewOptions, IngestDelta, IngestRowsDelta, SqlResult, SqlSession,
+    StatementKind,
 };
 
 #[path = "../src/crash_copy.rs"]
@@ -227,18 +231,24 @@ fn vote_by_sql(space: u64, id: u64) -> BatchStep {
 /// Counts the batches of an app.
 struct Sender<'a> {
     app: &'a App,
+    session: u64,
     last: AtomicU64,
 }
 
 impl<'a> Sender<'a> {
     fn new(app: &'a App) -> Self {
-        let last = AtomicU64::new(0);
-        Self { app, last }
+        // An app that is opened again must not repeat its numbers.
+        static SESSIONS: AtomicU64 = AtomicU64::new(1);
+        Self {
+            app,
+            session: SESSIONS.fetch_add(1, Ordering::Relaxed),
+            last: AtomicU64::new(0),
+        }
     }
 
     fn send(&self, steps: Vec<BatchStep>) -> Result<Submitted> {
         let number = self.last.fetch_add(1, Ordering::Relaxed) + 1;
-        let answer = self.app.submit(1, number, ChangeBatch { steps });
+        let answer = (self.app).submit(self.session, number, ChangeBatch { steps });
         answer
             .and_then(Pending::wait)
             .map_err(|answer| format!("{answer:?}").into())
@@ -588,6 +598,9 @@ fn write_until(
     Ok(times)
 }
 
+/// The longest wait for the checkpoint after an index.
+const LONG: Duration = Duration::from_secs(60);
+
 /// Create and drop an index of an app while another one writes.
 fn index(setup: &Setup) -> Result<()> {
     let dir = setup.copy("index")?;
@@ -596,6 +609,12 @@ fn index(setup: &Setup) -> Result<()> {
     let app = store.install(APP, &grant(true), &[])?;
     let sender = Sender::new(&app);
     let votes = |n| vec![vote(HOME, setup.any(HOME, n))];
+    let some_time = || {
+        let end = Instant::now() + LONG / 3;
+        move || Instant::now() > end
+    };
+    let times = write_until(&store, &sender, MODEST_PAUSE, votes, some_time())?;
+    println!("before, writes: {}", show(times));
     let before = size(&dir.0)? / 1_000_000;
     let files = Files::watch(&dir.0);
     let begin = Instant::now();
@@ -610,6 +629,20 @@ fn index(setup: &Setup) -> Result<()> {
     })?;
     let took = begin.elapsed();
     println!("create an index: {took:.1?}, writes: {}", show(times));
+    // The first checkpoint afterwards has the most to do, so its writes are counted apart.
+    let begin = Instant::now();
+    let checkpoints = store.housekeeping().checkpoints;
+    let times = write_until(&store, &sender, MODEST_PAUSE, votes, || {
+        store.housekeeping().checkpoints > checkpoints || begin.elapsed() > LONG
+    })?;
+    let done = store.housekeeping().checkpoints - checkpoints;
+    let took = begin.elapsed();
+    println!(
+        "until the next checkpoint ({done}): {took:.1?}, writes: {}",
+        show(times)
+    );
+    let times = write_until(&store, &sender, MODEST_PAUSE, votes, some_time())?;
+    println!("afterwards, writes: {}", show(times));
     println!("  {before} MB before, {}", files.show());
     let begin = Instant::now();
     store.open_app(OTHER, Package::default())?;
@@ -1238,11 +1271,468 @@ fn log(setup: &Setup) -> Result<()> {
     Ok(())
 }
 
+/// Live queries of a restricted app with the parameters space and list. Each list has 100 rows in a
+/// space. The last one is a plain list.
+const LIVE_QUERIES: [(&str, &str); 6] = [
+    (
+        "total",
+        "SELECT COUNT(*) AS n, SUM(votes) AS votes FROM tasks WHERE space = $1 AND list = $2",
+    ),
+    (
+        "join",
+        "SELECT t.id, t.votes, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list \
+         WHERE t.space = $1 AND t.list = $2",
+    ),
+    (
+        "DISTINCT",
+        "SELECT DISTINCT done, votes FROM tasks WHERE space = $1 AND list = $2",
+    ),
+    (
+        "LIMIT",
+        "SELECT id, title, votes FROM tasks WHERE space = $1 AND list = $2 ORDER BY id LIMIT 20",
+    ),
+    (
+        "join that names the list twice",
+        "SELECT t.id, t.votes, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list \
+         WHERE t.space = $1 AND t.list = $2 AND l.space = $1 AND l.id = $2",
+    ),
+    (
+        "list",
+        "SELECT id, title, votes FROM tasks WHERE space = $1 AND list = $2",
+    ),
+];
+
+/// Compares each changed row with so many lists of the space.
+const HOSTILE_QUERY: &str = "SELECT t.id FROM tasks t JOIN lists l ON l.space = t.space AND t.votes > l.id + 1000000000 AND l.id < $3 \
+                             WHERE t.space = $1 AND t.list = $2";
+
+/// Live queries on a large table with an index: opening them and their memory, or commits with many
+/// rows.
+///
+/// Without a disk sync, the times of opening say what the database itself needs.
+fn live(setup: &Setup, sync: bool, only_bulk: bool) -> Result<()> {
+    let dir = setup.copy("live")?;
+    Disk::check(&dir)?;
+    let store = setup.open(&dir.0, sync, settings())?;
+    let db = database(&store)?;
+    let lists = setup.rows / LIVE;
+    for space in [HOME, AWAY] {
+        SqlSession::new(Arc::clone(&db)).execute(&format!(
+            "INSERT INTO lists (space, id, name) \
+             SELECT {space}, n - 1, 'List ' || CAST(n AS VARCHAR) FROM generate_series(1, {lists}) AS s (n)"
+        ))?;
+    }
+    let mut queries = LIVE_QUERIES.map(|(_, sql)| (sql, 2)).to_vec();
+    queries.push((HOSTILE_QUERY, 3));
+    let queries = statements(&queries);
+    let indexes = [Index::new("tasks", &["space", "list"])];
+    let package = Package {
+        live: &queries,
+        indexes: &indexes,
+        ..Package::default()
+    };
+    let app = store.install(APP, &live_grant(), package)?;
+    while store.housekeeping().indexes_created == 0 || !store.is_quiet() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // For new plans.
+    db.checkpoint()?;
+    sync_disk()?;
+    if only_bulk {
+        drop(app);
+        return bulk(setup, &store, &db, &queries);
+    }
+    open_live(setup, &app, &db)?;
+    drop(app);
+    view_memory(&store, &db, &queries)
+}
+
+fn live_grant() -> Grant {
+    let mut grant = grant(true);
+    grant.tables.push(TableGrant {
+        table: "lists".into(),
+        read: ["space", "id", "name"].map(String::from).to_vec(),
+        ..TableGrant::default()
+    });
+    grant
+}
+
+/// How often each row is there.
+#[derive(Debug, Default, PartialEq)]
+struct Rows(BTreeMap<String, i64>);
+
+impl Rows {
+    fn add(&mut self, batch: &ExecBatch) -> Result<()> {
+        let mut rows = Vec::new();
+        batch.append_rows(&mut rows)?;
+        for (at, row) in rows.iter().enumerate() {
+            let weight = batch
+                .weights
+                .as_ref()
+                .map_or(1, |weights| weights.value(at));
+            let count = self.0.entry(format!("{row:?}")).or_default();
+            *count += weight;
+        }
+        self.0.retain(|_, count| *count != 0);
+        Ok(())
+    }
+
+    fn of(session: &SqlSession, sql: &str, params: &[fdb::Value]) -> Result<Self> {
+        let mut found = Self::default();
+        let prepared = session.prepare(sql)?;
+        let mut stream = session.execute_prepared_stream(&prepared, params)?;
+        while let Some(batch) = stream.next_batch() {
+            found.add(&batch?)?;
+        }
+        Ok(found)
+    }
+}
+
+/// Open each kind of query with 500 different lists, as the store does it and through the store.
+fn open_live(setup: &Setup, app: &App, db: &Arc<Database>) -> Result<()> {
+    const COUNT: u64 = 500;
+    let lists = setup.rows / LIVE;
+    let list = |n: u64| n * 7_919 % lists;
+    let sender = Sender::new(app);
+    let mut session = SqlSession::new(Arc::clone(db));
+    session.set_user(Some(&format!("app_{}", APP.0)))?;
+    for (name, sql) in &LIVE_QUERIES[..5] {
+        let (mut created, mut read) = (Vec::new(), Vec::new());
+        for n in 0..COUNT {
+            let params = [HOME, list(n)].map(fdb::Value::UInt64);
+            let options = InMemoryViewOptions::default();
+            let begin = Instant::now();
+            session.create_in_memory_view_params("opened", sql, &params, options)?;
+            created.push(begin.elapsed());
+            let begin = Instant::now();
+            let (mut reader, mut rows) = session.open_view_cdc_reader_with_snapshot("opened")?;
+            let mut batches = Vec::new();
+            while let Some(batch) = rows.next_batch()? {
+                batches.push(batch);
+            }
+            read.push(begin.elapsed());
+            if n % 25 == 0 {
+                let mut seen = Rows::default();
+                batches.iter().try_for_each(|batch| seen.add(batch))?;
+                // The index cannot be used for this one, so it reads all rows of the space.
+                let scan = sql.replace("list = $2", "list + 0 = $2");
+                let check = |seen: &Rows, sql| -> Result<()> {
+                    match *seen == Rows::of(&session, sql, &params)? {
+                        true => Ok(()),
+                        false => Err(format!("{name}, list {}: other rows", list(n)).into()),
+                    }
+                };
+                check(&seen, if n < 50 { &scan } else { sql })?;
+                // The first rows of the list, which `LIMIT` shows too.
+                for row in 0..3 {
+                    sender.save(vec![vote(HOME, list(n) + row * lists)])?;
+                }
+                while let Some(mut change) = reader.next_batch()? {
+                    while let Some(batch) = change.rows.next_batch()? {
+                        seen.add(&batch)?;
+                    }
+                }
+                check(&seen, if n < 50 { &scan } else { sql })?;
+            }
+            drop((reader, rows));
+            db.drop_view("opened")?;
+        }
+        println!("open a {name}: create {}", show(created));
+        println!("  read its rows: {}", show(read));
+    }
+    let live = Live::open(app)?;
+    for (no, (name, _)) in LIVE_QUERIES.iter().enumerate() {
+        let mut times = Vec::new();
+        for n in 0..COUNT {
+            let begin = Instant::now();
+            let id = live.group.add(no, &[number(HOME), number(list(n + COUNT))]);
+            let id = id.map_err(|answer| format!("{answer:?}"))?;
+            live.until_open(1)?;
+            times.push(begin.elapsed());
+            live.group.remove(id);
+        }
+        println!("open a {name} through the store: {}", show(times));
+    }
+    Ok(())
+}
+
+/// A group of live queries, and a message whenever there is something to take.
+struct Live {
+    group: Group,
+    changed: Receiver<()>,
+}
+
+impl Live {
+    fn open(app: &App) -> Result<Self> {
+        let (sender, changed) = channel();
+        let group = app.open_group(move || {
+            let _ = sender.send(());
+        });
+        let group = group.map_err(|answer| format!("{answer:?}"))?;
+        Ok(Self { group, changed })
+    }
+
+    /// Take until so many snapshots have come.
+    fn until_open(&self, mut count: usize) -> Result<()> {
+        while count > 0 {
+            self.changed.recv_timeout(Duration::from_secs(10))?;
+            let (snapshots, ended) = self.take()?;
+            if let Some(answer) = ended.first() {
+                return Err(format!("the query has ended: {answer}").into());
+            }
+            count = count.saturating_sub(snapshots);
+        }
+        Ok(())
+    }
+
+    /// Returns the number of snapshots, and why queries have ended.
+    fn take(&self) -> Result<(usize, Vec<String>)> {
+        let bundle = self.group.take().map_err(|answer| format!("{answer:?}"))?;
+        let (mut snapshots, mut ended) = (0, Vec::new());
+        for part in bundle.parts {
+            match part.change {
+                Shown::Snapshot(_) => snapshots += 1,
+                Shown::Delta(_) => {}
+                Shown::Ended(answer) => ended.push(format!("{answer:?}")),
+            }
+        }
+        Ok((snapshots, ended))
+    }
+}
+
+/// Those that every usual app has. The first join keeps all lists of the space.
+const USUAL: [usize; 5] = [0, 2, 3, 4, 5];
+
+/// An app with 20 live queries, four of each kind.
+fn twenty(store: &Store, id: u64, queries: &[Query], kinds: &[usize]) -> Result<(App, Live)> {
+    let id = AppId(id);
+    let package = Package {
+        live: queries,
+        ..Package::default()
+    };
+    let app = match store.grant_of(id)? {
+        None => store.install(id, &live_grant(), package)?,
+        Some(_) => store.open_app(id, package)?,
+    };
+    let live = Live::open(&app)?;
+    for n in 0..20 {
+        let added = (live.group).add(kinds[n % kinds.len()], &[number(HOME), number(n as u64)]);
+        added.map_err(|answer| format!("{answer:?}"))?;
+        live.until_open(1)?;
+    }
+    Ok((app, live))
+}
+
+/// The memory for views of apps with 20 live queries each, during 500 changes that all of them see.
+/// Hidden apps do not take these.
+fn view_memory(store: &Store, db: &Arc<Database>, queries: &[Query]) -> Result<()> {
+    let resident = || -> Result<u64> {
+        let text = std::fs::read_to_string("/proc/self/statm")?;
+        let pages: u64 = text.split(' ').nth(1).ok_or("no size")?.parse()?;
+        Ok(pages * 4_096 / 1_000_000)
+    };
+    for (count, visible) in [(1, true), (1, false), (16, true), (16, false), (32, false)] {
+        let evictions = db.stats().in_memory_views.evictions;
+        let before = resident()?;
+        let apps = (0..count).map(|no| twenty(store, 100 + no, queries, &USUAL));
+        let apps: Vec<_> = apps.collect::<Result<_>>()?;
+        let sender = Sender::new(&apps[0].0);
+        let mut largest = db.stats().in_memory_views;
+        for n in 0..500 {
+            sender.save(vec![vote(HOME, n % 20)])?;
+            for (_, live) in apps.iter().filter(|_| visible) {
+                let (_, ended) = live.take()?;
+                if !ended.is_empty() {
+                    return Err(format!("queries have ended: {ended:?}").into());
+                }
+            }
+            let now = db.stats().in_memory_views;
+            if now.claimed_bytes > largest.claimed_bytes {
+                largest = now;
+            }
+        }
+        println!(
+            "{count} apps, visible: {visible}: {} views, all {:.1} MB, the largest app {:.1} MB, \
+             {} given up. The process has {before} and then {} MB",
+            largest.views,
+            largest.claimed_bytes as f64 / 1e6,
+            largest.fullest_user_pool_bytes as f64 / 1e6,
+            largest.evictions - evictions,
+            resident()?,
+        );
+        drop(apps);
+        wait_for_views(db, 0)?;
+    }
+    // Only joins that keep all lists, until there is no memory for more.
+    let mut apps = Vec::new();
+    let refused = loop {
+        match twenty(store, 100 + apps.len() as u64, queries, &[1]) {
+            Ok(app) if apps.len() < 32 => apps.push(app),
+            Ok(_) => break "nothing".into(),
+            Err(err) => break err.to_string(),
+        }
+    };
+    let now = db.stats().in_memory_views;
+    println!(
+        "20 joins with all lists each: {} apps, all {:.1} MB, the largest app {:.1} MB, then: {refused}",
+        apps.len(),
+        now.claimed_bytes as f64 / 1e6,
+        now.fullest_user_pool_bytes as f64 / 1e6,
+    );
+    drop(apps);
+    wait_for_views(db, 0)
+}
+
+fn wait_for_views(db: &Database, count: usize) -> Result<()> {
+    let end = Instant::now() + Duration::from_secs(10);
+    while db.stats().in_memory_views.views != count {
+        if Instant::now() > end {
+            return Err("there are other views".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
+/// An app writes 50 rows per second while changes of others are committed, without and with an app
+/// whose views need too much time. A third app has 20 usual live queries, which must stay.
+fn bulk(setup: &Setup, store: &Store, db: &Arc<Database>, queries: &[Query]) -> Result<()> {
+    const ROWS: u64 = 5_000;
+    let writing = store.install(OTHER, &grant(true), &[])?;
+    let sender = Sender::new(&writing);
+    let shared = Arc::new(FdbStore::open_unsynced(
+        Arc::clone(db),
+        setup.schema.tables().clone(),
+    )?);
+    // The rows of the first 50 lists, which the queries show.
+    let lists = setup.rows / LIVE;
+    let mut rows = Vec::new();
+    for n in 0..ROWS {
+        let key = Key(vec![number(HOME), number(n % 50 + n / 50 * lists)]);
+        let row = shared.space(HOME).get(tables::TASKS, &key)?;
+        rows.push((key, row.ok_or("no such row")?));
+    }
+    let mut usual = None;
+    let cases = [
+        (false, false, 1),
+        (false, false, 5_000),
+        (true, false, 1),
+        (true, false, 5_000),
+        (true, true, 1),
+        (true, true, 5_000),
+    ];
+    for (live, hostile, count) in cases {
+        if live && usual.is_none() {
+            usual = Some(twenty(store, 100, queries, &USUAL)?);
+        }
+        let attack = hostile
+            .then(|| -> Result<_> {
+                let package = Package {
+                    live: queries,
+                    ..Package::default()
+                };
+                let id = AppId(200);
+                let app = match store.grant_of(id)? {
+                    None => store.install(id, &live_grant(), package)?,
+                    Some(_) => store.open_app(id, package)?,
+                };
+                let live = Live::open(&app)?;
+                // The most that can still be opened.
+                let (mut open, mut lists) = (0, 50_000);
+                while open < 20 && lists > 10 {
+                    let params = [HOME, open, lists].map(number);
+                    let id = live.group.add(LIVE_QUERIES.len(), &params);
+                    let id = id.map_err(|answer| format!("{answer:?}"))?;
+                    if live.until_open(1).is_ok() {
+                        open += 1;
+                    } else {
+                        live.group.remove(id);
+                        lists = lists * 3 / 4;
+                    }
+                }
+                println!("{open} hostile queries with {lists} lists or more");
+                Ok((app, live))
+            })
+            .transpose()?;
+        let evictions = db.stats().in_memory_views.evictions;
+        let commits = Mutex::new(Vec::new());
+        let stop = AtomicBool::new(false);
+        let times = std::thread::scope(|scope| -> Result<_> {
+            let (commits, stop, shared, rows) = (&commits, &stop, &shared, &mut rows);
+            let others = scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let mut difference = Vec::new();
+                    for (key, row) in rows.iter_mut().take(count) {
+                        let old = row.clone();
+                        if let Value::Int64(votes) = &mut row[5] {
+                            *votes += 1;
+                        }
+                        difference.push(RowChange {
+                            table: tables::TASKS,
+                            key: key.clone(),
+                            old: Some(old),
+                            new: Some(row.clone()),
+                        });
+                    }
+                    let records = Records {
+                        origin: Origin::Others,
+                        ..Records::default()
+                    };
+                    // On the thread that also writes for apps.
+                    let shared = Arc::clone(shared);
+                    let took = store.run_unlimited(Box::new(move |_| {
+                        let begin = Instant::now();
+                        let written = shared.space(HOME).write(&difference, &records);
+                        written.map(|()| begin.elapsed())
+                    }));
+                    match took {
+                        Some(Ok(took)) => commits.lock().unwrap().push(took),
+                        other => panic!("{other:?}"),
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let end = Instant::now() + Duration::from_secs(10);
+            let votes = |n| vec![vote(AWAY, setup.any(AWAY, n))];
+            let times = write_until(store, &sender, MODEST_PAUSE, votes, || Instant::now() > end);
+            stop.store(true, Ordering::Relaxed);
+            others.join().map_err(|_| "a commit of others has failed")?;
+            times
+        })?;
+        println!(
+            "commits of others with {count} rows, usual live queries: {live}, hostile app: {hostile}"
+        );
+        println!("  writes of an app: {}", show(times));
+        let commits = commits.into_inner()?;
+        println!(
+            "  first ones of others: {:.1?}",
+            &commits[..commits.len().min(3)]
+        );
+        println!("  all of others: {}", show(commits));
+        let ended = match &usual {
+            Some((_, live)) => live.take()?.1,
+            None => Vec::new(),
+        };
+        let evicted = db.stats().in_memory_views.evictions - evictions;
+        println!("  {evicted} views given up, queries of the usual app that ended: {ended:?}");
+        if !ended.is_empty() {
+            return Err("usual queries have ended".into());
+        }
+        if let Some((_, live)) = &attack {
+            println!(
+                "  queries of the hostile app that ended: {:?}",
+                live.take()?.1
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let rows = arguments.get(1).map_or(Ok(100_000), |text| text.parse())?;
     let number = |at: usize, default| arguments.get(at).map_or(Ok(default), |text| text.parse());
-    // Only for `change` and `queries`.
+    // Only for `change` and `queries`. With 0 changes, `live` does without a disk sync.
     let (count, threads) = (
         number(2, 3_000)?,
         number(3, Settings::default().query_threads as u64)?,
@@ -1261,9 +1751,11 @@ fn main() -> Result<()> {
         Some("long") => long(setup),
         Some("hostile") => hostile(setup),
         Some("log") => log(setup),
+        Some("live") => live(setup, count != 0, false),
+        Some("bulk") => live(setup, true, true),
         _ => Err(
             "which one? load, change, queries, index, clean, move, rights, large, long, \
-             hostile or log"
+             hostile, log, live or bulk"
                 .into(),
         ),
     }

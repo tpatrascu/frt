@@ -219,7 +219,7 @@ There is also a weaker startup race in `frt-store/src/inbox.rs`: `Wake::belongs_
    | `Panicked` | `Internal`. Keep the panic text in the host log |
 
    `UserTooSlow` can also end views of the same app that were not slow. They are created again in the same way.
-4. **Memory of fdb.** Start with 256 MiB shared across all views and 64 MiB per user. Query memory is separate. fdb charges actual allocations. The [32-user check](improvements_for_fdb2_results.md#c--first-views-and-memory) used 4,243,712 bytes under a 64 MiB shared ceiling. Use the larger workloads in phase F to tune that ceiling. Global query or view pressure gives `Busy`. An individual statement, view or user's pool exceeding its own limit gives `TooLarge`.
+4. **Memory of fdb.** Start with 256 MiB shared across all views and 64 MiB per user. Query memory is separate. fdb charges actual allocations. The [32-user check](improvements_for_fdb2_results.md#c--first-views-and-memory) used 4,243,712 bytes under a 64 MiB shared ceiling. **[Measured in FDB2 J](improvements_for_fdb2_results.md#memory-of-live-queries):** 20 usual queries need 3.1 MB per app, and 32 such apps 98 MB, so both limits stay. A join that reads a whole table keeps it, and then the limit per user stops the app. Global query or view pressure gives `Busy`. An individual statement, view or user's pool exceeding its own limit gives `TooLarge`.
 5. If a reader fails with `CdcSlotExpired`, the thread was too slow. The query gets a new snapshot, and the log a line.
 
 **Exit check.** Every limit and every reason has a test that reaches it. Changing the rights 1,000 times during writes and `take` never delivers a hidden row or column, also not in the buffers. Changing the rights of one app never gives another one a `Snapshot`. An app that never calls `take` uses less than its limits after 100,000 commits, and is up to date again with one bundle. A view that is always too slow comes back at most as often as D6 says.
@@ -315,7 +315,7 @@ On an idle computer with the disk sync on, in two processes:
 6. **The design has to change before S3** if
    - a change takes more than 8 ms p99 without expensive queries. With them, S1 already [misses it on this computer](store_s1_results.md#6--changes-during-expensive-queries), which is accepted,
    - 100 open lists slow down a commit by more than 1 ms,
-   - opening a list takes longer than 20 ms p99, with any number of rows,
+   - opening a list takes longer than 20 ms p99, with any number of rows. **[FDB2 J](improvements_for_fdb2_results.md#opening-live-queries) measured 22 ms** with ten million rows, nearly all of it for disk syncs in fdb that a view in memory does not need. So fdb has to change, not this design,
    - or a limit does not hold.
 7. Write the results, and correct the spec and the settings marked "measured in S2".
 

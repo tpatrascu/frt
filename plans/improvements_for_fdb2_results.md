@@ -203,7 +203,7 @@ opens a transaction that has written something.
 
 ### Verification (E)
 
-- 28 conditions, 21 of them forbidden, were tried with a real hidden space:
+- 28 conditions, 23 of them forbidden, were tried with a real hidden space:
   as a new grant, as a changed one, and as one that is finished after a crash.
   A refused grant left no user, or the old rights. Package checks and
   installation gave the same answers. Without the new check, the test failed
@@ -356,7 +356,8 @@ so the computer or fdb is slower now. See J.
 One of the three runs after the change ended early, because a batch by SQL got
 `Timeout`. So the lines after it have two runs. Each run, before and
 after, has one pause of 250 to 350 ms during the changes by SQL, so it was
-probably that pause on a busy disk. J counts these.
+probably that pause on a busy disk. [J](#j--verification-and-measurements)
+repeated this.
 
 ### Verification (I)
 
@@ -372,4 +373,137 @@ probably that pause on a busy disk. J counts these.
   passed. So did 200 runs of apps, 60 of statements, 150 of twins, 20 of
   crashes and 600 of live queries, without a race. Clippy had no warnings.
 
-Phase J and its performance targets remain open.
+## J — Verification and measurements
+
+FRT `8098b67` with fdb `77c7afb`, on 2026-12-27. 16 threads, 10 million tasks
+in two spaces, 50,000 lists in each. The disk sync was on, and takes 3.2 ms
+alone (median). `store_times live` and `bulk` are new, `index` shows more.
+
+| Question | Target | Result |
+| --- | --- | --- |
+| Opening with an index (FI-36) | p99 below 20 ms | **Missed narrowly:** 21 to 24 ms, of which about 16 ms are disk syncs that a view in memory does not need. **A usual join: 215 ms** |
+| Writes during an index build (FI-37) | p99 well below 1 s | **Met:** 45 and 126 ms. **But the longest waited 0.67 s and was refused** |
+| Writes during the checkpoint after it | p99 well below 1 s | **Met:** at most 8 ms, but it took only 0.12 s, so there are 6 samples per run |
+| One change by key (FI-38) | Below 0.42 ms, less CPU | **CPU is lower,** see [I](#i--the-write-path). **The time is not met:** 0.58 to 0.63 ms |
+| Limits | They hold, and usual queries stay | **Met.** No setting changes |
+
+### Opening live queries
+
+An app with a condition, a hidden column and an index over space and list.
+Each list has 100 tasks. 500 samples per line and run, two runs. "Create" is
+fdb alone, the rest goes through the store, until the app has the snapshot:
+
+| Query | Create: median, p99 | Through the store: median, p99, longest |
+| --- | --- | --- |
+| Total | 16.2 to 16.4, 20.4 to 22.5 ms | 16.8 to 17.0, 22.4 to 23.1, 57 ms |
+| `DISTINCT` | 16.2 to 16.4, 21.6 to 22.4 ms | 16.9 to 17.0, 21.1 to 22.9, 58 ms |
+| `LIMIT` | 16.3 to 16.5, 20.7 to 22.2 ms | 17.2 to 17.3, 22.2 to 24.3, 58 ms |
+| Join, one run with the list named for both tables | 17.1, 23.4 ms | 17.2, 22.5, 27 ms |
+| Join, with the list named only for the tasks | 170, 198 ms | 188 to 191, 207 to 215, 230 ms |
+| Plain list | Not measured | 17.1 to 17.5, 21.9 to 22.3, 57 ms |
+
+- Reading the first snapshot takes 0.03 to 0.04 ms, p99 below 0.08 ms.
+- With 100,000 rows, the medians were the same. So the number of rows no longer
+  matters, except for the last join.
+- Without a disk sync for commits, opening took just as long. A trace shows
+  why: two times for each view, fdb writes `cdc/manifest.current` and syncs the
+  file and its directory. That took 8.6 ms each time, so nearly all of it.
+- For 20 lists of each kind, the first snapshot and the view after three
+  changes had the same rows as SQL. For two of them, that SQL could not use the
+  index.
+
+### Writes during an index build
+
+One change every 20 ms, two runs:
+
+| Part | Median | p99 | Longest | Samples |
+| --- | --- | --- | --- | --- |
+| 20 s before | 4.9 ms | 8.3 and 8.4 ms | 12 ms | 995 each |
+| Building, 57 and 61 s | 7.0 and 6.8 ms | 45 and 126 ms | 0.66 and 0.67 s | 2,621 and 2,754 |
+| Until the next checkpoint is done, 0.12 s | 5.0 and 4.6 ms | 5 and 8 ms | 8 ms | 6 each |
+| 20 s after it | 5.0 ms | 9.2 and 9.3 ms | 45 ms | 994 each |
+
+**At the end of each build, one change is refused with `Timeout`,** although
+its app did nothing wrong. fdb publishes the index with a last `fdatasync` of
+the data file, and no commit is possible meanwhile. In a third run, slowed down
+by `strace`, this one call took 4.3 s. Such a batch has written nothing and can
+be sent again. The log grew to 2.5 GB.
+
+### Memory of live queries
+
+20 queries per app, four of each kind, during 500 changes. The join names the
+list for both tables:
+
+| Apps | Bundles are taken | All views | The largest app |
+| --- | --- | --- | --- |
+| 1 | Yes and no | 3.1 MB | 3.1 MB |
+| 16 | Yes and no | 48.9 MB | 3.1 MB |
+| 32 | No | 97.8 MB | 3.1 MB |
+
+Nothing was given up. **A join that names the list only once keeps all 50,000
+lists, about 10 MB per query.** An app reached its 64 MiB with these and got
+`TooLarge`, so the limit holds. With four of them per app, 40 MB, 16 apps did
+not fit into the 256 MiB, and a query got `Busy`.
+
+### Commits next to a hostile app
+
+One change of an app every 20 ms, and commits of others with 0.1 s between
+them, 10 s each. The hostile app had 20 queries, each as expensive as could
+still be opened. Median and p99:
+
+| Live queries | Others, 1 row | Others, 5,000 rows | Changes of the app next to 5,000 rows |
+| --- | --- | --- | --- |
+| None | 4.2 and 14 ms | 141 and 181 ms | 5.3 and 173 ms |
+| 20 usual ones | 4.9 and 17 ms | 182 and 221 ms | 5.5 and 202 ms |
+| And 20 hostile ones | 6.4 and 21 ms | 417 and 632 ms | 5.0 and 459 ms |
+
+Only the 5,000 rows made fdb give up views: 8 of the 20 hostile ones. The other
+12 stay below the 250 ms of [F](#f--time-for-views-during-bulk-sync) and use
+most of it in each such commit. No usual query ended, and no change was
+refused. This is what F allows, so **the settings of C and F stay.** There were
+only 19 commits in the last case, so its p99 is the longest one.
+
+### The refused batch of phase I
+
+The measurement was repeated five times each, before and after the change of I.
+None of these ten runs had a refused batch. Both versions had a pause of 250 to
+340 ms in each measurement by SQL. So it was one in 17 runs. Its cause was not found.
+
+### Verification (J)
+
+- Formatting, `cargo check` and Clippy for all targets passed without warnings,
+  with the locked files.
+- Library tests of sync (121) and store (181), `failed_sync` (4) and
+  `fdb_facts` (14, and 4 measurements ignored). The first three ran with
+  optimization and debug assertions. In a release build: `hostile` (5),
+  `memory`, `same_as_store` (4), `idle` and the idle check of a minute.
+- Simulations of apps (500), statements (100), twins (300) and crashes with
+  fdb (20).
+- 10,000 live runs, seeds 10001 to 20000 in ten ranges at the same time as the
+  others. That includes 10129 under contention. **0 writer races and 0 retries**
+  in total, no hidden row or column, and the same answers everywhere.
+- Not done: live bundles in the twin simulation. That belongs to
+  [S2 E](store_s2_plan.md).
+
+## What remains
+
+For fdb. Nothing has been changed there:
+
+1. **Opening a view in memory syncs the disk four times,** through
+   `note_recording_armed_at` and `release_view`. That is nearly all of the 17 ms.
+2. **`l.id = t.list AND t.list = $2` does not limit `lists`.** Until fdb derives
+   `l.id = $2`, an app has to write it.
+3. **The last sync of an index build blocks all commits.** Syncing the data
+   file once more before taking the gate could leave little for it.
+4. **Filtered scans do not announce their last batch** (FI-39, see
+   [H](#h--the-last-batch-without-extra-credit)). So the store keeps reading one batch ahead.
+
+For FRT:
+
+1. A batch that only waited for fdb gets `Timeout`. The time could begin once
+   it holds what it needs, or the answer could be `Busy`.
+2. S1's 0.42 ms needs a comparison on one computer with one state. `frt-sync`
+   alone has become slower since then, from 0.18 to 0.26 ms, and it is not known
+   whether that is the computer, fdb or FRT.
+3. The rest of [S2 F](store_s2_plan.md#10-f--measure-and-decide) and the twins
+   of S2 E.
