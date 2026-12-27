@@ -409,7 +409,14 @@ fn errors_go_to_the_log() {
     own.run("CREATE VIEW shares AS SELECT id, 1 / (id - 1) AS share FROM tasks");
     own.run("GRANT SELECT ON shares TO app_17");
     let app = store
-        .open_app(REPORTS, &queries(&["SELECT share FROM shares"]))
+        .open_app(
+            REPORTS,
+            &queries(&[
+                "SELECT share FROM shares",
+                "SELECT id FROM tasks",
+                "SELECT CAST(title AS BIGINT) FROM tasks",
+            ]),
+        )
         .unwrap();
     assert_eq!(ask(&app, 0, &[]).err(), Some(Answer::Internal));
     let log = logged.take();
@@ -417,6 +424,16 @@ fn errors_go_to_the_log() {
         log.len() == 1 && log[0].contains("division by zero"),
         "{log:?}"
     );
+
+    // The same pooled session succeeds and then fails for a different reason.
+    assert_eq!(app.idle_sessions(), 1);
+    assert!(ask(&app, 1, &[]).is_ok());
+    assert_eq!(app.idle_sessions(), 1);
+    assert_eq!(ask(&app, 2, &[]), Err(Answer::Invalid));
+    let log = logged.take();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(!log[0].contains("division by zero"), "{log:?}");
+    assert!(log[0].contains("Paint"), "{log:?}");
 }
 
 /// fdb fills in the defaults when it checks an insertion, so it must know them.

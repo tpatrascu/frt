@@ -429,10 +429,15 @@ fn fail(file: &'static str, skip: usize) {
         let signal = signalled.recv_timeout(Duration::from_secs(10));
         assert_eq!(signal, Ok(()), "{file} {skip}");
         assert_eq!(submit(&app, saved + 1), Err(Answer::Closed));
+    } else {
+        assert_eq!(saved, 40);
+        submit(&app, saved + 1).unwrap();
+        saved += 1;
     }
     assert_eq!(store.needs_reopening(), is_final);
     assert_eq!(count(&app), saved);
     drop((app, store));
+    assert_eq!(signalled.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     check(&disk, saved, is_final);
 }
 

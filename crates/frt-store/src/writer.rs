@@ -321,7 +321,7 @@ impl Writer {
         let result = checker
             .session
             .set_limits(&app.shared)
-            .map_err(Refusal::App);
+            .map_err(Refusal::from);
         let result = result.and_then(|()| {
             work(&mut Call {
                 app,
@@ -337,23 +337,29 @@ impl Writer {
             Err(Refusal::Conflict(conflict)) => Ok(T::conflict(conflict)),
             Err(Refusal::Rejected(reject)) => Ok(T::rejected(reject)),
             Err(Refusal::Closed) => Err(Answer::Closed),
-            Err(Refusal::App(err)) => match answer(&err) {
-                Answer::Denied => {
-                    app.write_log(&checker.session, &err);
-                    Ok(T::rejected(Reject::Denied))
-                }
-                Answer::Timeout => Ok(T::rejected(Reject::Timeout)),
-                Answer::TooLarge => Ok(T::rejected(Reject::TooLarge)),
-                other => {
-                    app.write_log(&checker.session, &err);
-                    if matches!(err, fdb::Error::DatabaseFull { .. }) {
-                        self.housekeeping.needs_room();
-                        Ok(T::rejected(Reject::Full))
-                    } else {
-                        Err(other)
+            Err(Refusal::App(err, original)) => {
+                let report = || match &original {
+                    Some(cause) => app.log_error(&err, Some(cause)),
+                    None => app.write_log(&checker.session, &err),
+                };
+                match answer(&err) {
+                    Answer::Denied => {
+                        report();
+                        Ok(T::rejected(Reject::Denied))
+                    }
+                    Answer::Timeout => Ok(T::rejected(Reject::Timeout)),
+                    Answer::TooLarge => Ok(T::rejected(Reject::TooLarge)),
+                    other => {
+                        report();
+                        if matches!(err, fdb::Error::DatabaseFull { .. }) {
+                            self.housekeeping.needs_room();
+                            Ok(T::rejected(Reject::Full))
+                        } else {
+                            Err(other)
+                        }
                     }
                 }
-            },
+            }
             Err(Refusal::Lost(text)) => {
                 app.write_text(&text);
                 Err(Answer::Revoked)
@@ -655,7 +661,7 @@ enum Refusal {
     /// fdb has refused a statement that it accepted when the app was opened.
     Preparing(fdb::Error),
     /// fdb has refused something in the session of the app.
-    App(fdb::Error),
+    App(fdb::Error, Option<Arc<fdb::Error>>),
     Store(Error),
 }
 
@@ -676,7 +682,8 @@ impl From<Failure> for Refusal {
         match failure {
             Failure::Revoked(reason) => Refusal::Lost(reason),
             Failure::Preparing(err) => Refusal::Preparing(err),
-            Failure::Running(err) => Refusal::App(err),
+            Failure::Running(err) => Refusal::App(err, None),
+            Failure::Private(err, cause) => Refusal::App(err, Some(cause)),
             Failure::TooLarge => Reject::TooLarge.into(),
         }
     }
@@ -690,7 +697,7 @@ impl From<Reject> for Refusal {
 
 impl From<fdb::Error> for Refusal {
     fn from(err: fdb::Error) -> Self {
-        Refusal::App(err)
+        Refusal::App(err, None)
     }
 }
 

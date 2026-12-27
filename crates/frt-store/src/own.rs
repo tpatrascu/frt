@@ -34,9 +34,6 @@ const ANSWERS: &str = "frt_answers";
 const USAGE: &str = "frt_usage";
 const INDEXES: &str = "frt_indexes";
 
-/// fdb keeps a tenth of its limit for making room, and at least this.
-const FDB_RESERVE_PAGES: u64 = 128;
-
 /// The store remembers the batches of so many sessions of an app. If another one saves something,
 /// the session that has saved nothing for the longest time is forgotten.
 const MAX_SESSIONS: usize = 32;
@@ -545,11 +542,9 @@ impl Own {
         result: fdb::Result<()>,
         original: impl FnOnce() -> Option<Arc<fdb::Error>>,
     ) -> fdb::Result<()> {
-        // This session belongs to one checker. Only consult its last error for the
-        // call that just returned Withheld, before another call can overwrite it.
+        // The next user call, including rollback, clears the private cause.
         if let Err(err) = &result {
-            let cause = matches!(err, fdb::Error::Withheld).then(original).flatten();
-            self.observe_fdb_error(cause.as_deref().unwrap_or(err));
+            self.observe_fdb_error(original().as_deref().unwrap_or(err));
         }
         result
     }
@@ -967,11 +962,9 @@ impl Own {
 
     /// Returns whether the log begins again. It cannot while anybody has a transaction.
     pub(crate) fn checkpoint(&self) -> fdb::Result<bool> {
-        let before = self.log_written();
-        self.maintain(Mutation::Checkpoint, || self.store.db().checkpoint())?;
-        // Everything in a new log was written since then.
-        let bytes = self.log_bytes();
-        Ok(bytes <= self.log_written() - before)
+        self.maintain(Mutation::Checkpoint, || {
+            Ok(self.store.db().checkpoint_with_outcome()?.wal_truncated)
+        })
     }
 
     /// The bytes written to the log since the database was opened.
@@ -1150,11 +1143,8 @@ impl Own {
         let result = self.attempt(point).and_then(|()| write());
         if let Err(err) = &result {
             self.observe_fdb_error(err);
-            // Only the next write tells whether a sync has failed. An idle store has none.
-            if matches!(err, fdb::Error::Io(_))
-                && let Err(err) = self.store.db().checkpoint()
-            {
-                self.observe_fdb_error(&err);
+            if matches!(err, fdb::Error::Io(_)) && self.store.db().needs_recovery() {
+                self.request_reopen(err.to_string());
             }
         }
         self.check_cdc();
@@ -1181,10 +1171,7 @@ impl Own {
         let size = self.store.db().stats().size;
         // Free pages are used again, while the file never becomes smaller.
         let used = size.total_bytes().saturating_sub(size.free_data_bytes);
-        let least = FDB_RESERVE_PAGES * self.store.db().config().page_size as u64;
-        let limit = size.limit_bytes;
-        let writable = limit.map(|limit| limit.saturating_sub(least.max(limit / 10)));
-        (used, writable)
+        (used, size.writable_bytes)
     }
 }
 

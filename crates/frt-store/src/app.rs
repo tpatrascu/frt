@@ -475,10 +475,10 @@ impl Inner {
         session.fdb.set_cancel_token(Some(token.clone()));
         let end = Instant::now() + self.shared.query_time();
         let deadline = self.reader.deadlines().at(end, move || token.cancel());
-        let result = call(session);
+        let result = call(session).inspect_err(|err| self.write_log(session, err));
         drop(deadline);
         session.fdb.set_cancel_token(None);
-        result.inspect_err(|err| self.write_log(session, err))
+        result
     }
 
     fn prepare_first(&self, session: &mut UserSession, number: usize) -> Result<()> {
@@ -535,12 +535,15 @@ impl Inner {
 
     /// What fdb tells an app can leave out the reason, but the log has it.
     pub(crate) fn write_log(&self, session: &UserSession, err: &fdb::Error) {
+        self.log_error(err, session.fdb.last_original_error().as_deref());
+    }
+
+    pub(crate) fn log_error(&self, err: &fdb::Error, original: Option<&fdb::Error>) {
         let mut text = err.to_string();
-        // It can also be an older one, if the session was not involved this time.
-        if let Some(original) = session.fdb.last_original_error() {
+        if let Some(original) = original {
             let original = original.to_string();
             if original != text {
-                text = format!("{text}. Last error of the session: {original}");
+                text = format!("{text}. Original error: {original}");
             }
         }
         self.write_text(&text);
@@ -574,7 +577,18 @@ pub(crate) enum Failure {
     Revoked(String),
     Preparing(fdb::Error),
     Running(fdb::Error),
+    /// A rollback or session replacement would lose the host diagnostic.
+    Private(fdb::Error, Arc<fdb::Error>),
     TooLarge,
+}
+
+impl Failure {
+    fn before_cleanup(self, session: &SqlSession) -> Self {
+        match (self, session.last_original_error()) {
+            (Self::Running(err), Some(original)) => Self::Private(err, original),
+            (failure, _) => failure,
+        }
+    }
 }
 
 struct KnownTable {
@@ -695,7 +709,8 @@ impl Checker {
                 break;
             }
             match &result {
-                Err(Failure::Preparing(err) | Failure::Running(err)) if is_outdated(err) => {}
+                Err(Failure::Preparing(err) | Failure::Running(err) | Failure::Private(err, _))
+                    if is_outdated(err) => {}
                 _ => break,
             }
             self.forget();
@@ -735,6 +750,7 @@ impl Checker {
             Ok(_) => steps(statement, session, prepared, params),
             Err(err) => Err(Failure::Running(err)),
         };
+        let result = result.map_err(|failure| failure.before_cleanup(session));
         // Whatever has happened, nothing of it may stay. After the time is over, fdb would refuse
         // this too.
         session.set_cancel_token(None);
@@ -742,8 +758,9 @@ impl Checker {
         session.set_cancel_token(Some(token.clone()));
         if let Err(err) = ended {
             // The transaction ends together with its session.
+            let failure = Failure::Running(err).before_cleanup(session);
             self.session = app.session(&TRYING).map_err(Failure::Running)?;
-            return Err(Failure::Running(err));
+            return Err(failure);
         }
         result
     }

@@ -263,7 +263,10 @@ fn ordinary_errors_allow_another_write() {
         inject(store, Mutation::Role, 1, fail);
         assert!(store.set_role(7, ME.person, None).is_err());
         inject(store, Mutation::Checkpoint, 1, fail);
+        let before = store.own().log_written();
         assert!(store.own().checkpoint().is_err());
+        // Probing with a second checkpoint would write a checkpoint record.
+        assert_eq!(store.own().log_written(), before);
         assert!(!store.needs_reopening());
         drop(held);
         test.commit(vec![done(1)]);

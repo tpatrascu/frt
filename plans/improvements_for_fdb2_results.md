@@ -16,3 +16,21 @@ cancellation, `always_buffer_logical_deltas`, lazy view budgets and all five
 
 Formatting, the locked workspace check for all targets and locked Clippy
 for all targets passed. The verification below uses this same lockfile.
+
+## B — Recovery and pooled calls
+
+Maintenance records the immediate error and checks `needs_recovery` on
+I/O. The injected I/O test checks that no checkpoint record was written.
+Space admission and checkpoint scheduling use the reported writable ceiling
+and truncation outcome. SQL stream cancellation is checked by fdb. The
+second batch remains until H. The host captures private causes before
+rollback and session replacement.
+
+- The focused reopen, housekeeping, statement, cancellation and pooled error
+  tests passed (58 passed, one slow housekeeping test ignored). The same
+  session reported a withheld division error, succeeded, then reported only
+  the new cast failure.
+- `failed_sync` passed all 18 log, five data and four directory failures.
+  Each required one signal before any further submission. Both failures
+  syncing a replacement log allowed continued writing without a signal.
+  Process and power-loss copies passed replay in every case.

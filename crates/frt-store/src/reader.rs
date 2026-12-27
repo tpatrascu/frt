@@ -662,7 +662,7 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
             }
             Pause::new().await;
             next = after;
-            after = match next_batch(call, &mut stream) {
+            after = match stream.next_batch().transpose() {
                 Ok(batch) => batch,
                 Err(err) if is_outdated(&err) => {
                     call.app.forget(call.number, &begun.statement);
@@ -681,18 +681,6 @@ struct Begun<'a> {
     stream: SqlBatchStream<'a>,
     first: Option<ExecBatch>,
     second: Option<ExecBatch>,
-}
-
-/// The next batch, or `None` after the last one.
-///
-/// A cancelled stream of fdb can end as if it were complete, or with rows computed from a part of
-/// the table. So nothing counts that came after the token was cancelled.
-fn next_batch(call: &Call, stream: &mut SqlBatchStream<'_>) -> fdb::Result<Option<ExecBatch>> {
-    let next = stream.next_batch().transpose()?;
-    if call.token.is_cancelled() {
-        return Err(fdb::Error::Cancelled);
-    }
-    Ok(next)
 }
 
 /// Compute the first batch. Until then, everything can be repeated.
@@ -717,9 +705,9 @@ fn begin<'a>(
     let begun = (session.fdb)
         .execute_prepared_stream(&statement, &call.params)
         .and_then(|mut stream| {
-            let first = next_batch(call, &mut stream)?;
+            let first = stream.next_batch().transpose()?;
             let second = match first {
-                Some(_) => next_batch(call, &mut stream)?,
+                Some(_) => stream.next_batch().transpose()?,
                 None => None,
             };
             Ok((stream, first, second))
