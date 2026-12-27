@@ -9,11 +9,11 @@
 | Proposal | Finding | Work |
 | --- | --- | --- |
 | 1. Build | `ViewWithoutContents` was handled in `5f7bdd7`. FI-21 added `Panicked` | A is included with this plan |
-| 2. Reopen | FI-20 fixed the failed log append. The store now stops writes, retains the first reason and signals once | [B and C done](improvements_for_fdb1_results.md). D with [broker B3](../specs/frt_broker.md) |
+| 2. Reopen | FI-20 fixed the failed log append. The store now stops writes, retains the first reason and signals once | [B and C done](improvements_for_fdb1_results.md). [D done with phase C of broker B3](broker_b3_results.md#c--stores-on-demand-idle-stop-and-restart) |
 | 3. Snapshot version | FI-25 is available. `start_reading` now reads `session.read_ts()` directly | [E done](improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
 | 4. One batch ahead | FI-24 and index changes no longer interrupt running queries, but end-of-stream detection without extra byte credit still needs lookahead | [F done](improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works): current reader retained with reproducer tests |
 
-The embedded store now signals when its owner must reopen it. Ship the host exit and broker restart together in D. E and F need no broker work.
+The embedded store now signals when its owner must reopen it. The host exit and the broker restart came together in D, [with broker B3](broker_b3_results.md#c--stores-on-demand-idle-stop-and-restart). E and F need no broker work.
 
 ## 2. A — Upgrade and keep the existing contracts
 
@@ -56,6 +56,8 @@ Check before admitting each mutation and record the result before converting it 
 Extend the [write hooks](../crates/frt-store/src/write_tests.rs) with test-only injection at the other boundaries. Inject recovery and unknown outcomes where possible, including a failure outside the writer while jobs are queued. Count subsequent write attempts. Verify no new writes, a usable read, and one notification. Repeat with ordinary I/O and the other nonfatal cases and verify a later write succeeds. Reopen on the same files and replay identical app, session, number and contents for both possible unknown outcomes. Check rows, outbox and `frt_answers` for exactly one change.
 
 ## 5. D — Replace the store process with B3
+
+**Done** in [phase C of broker B3](broker_b3_results.md#c--stores-on-demand-idle-stop-and-restart). The steps below describe the code before it.
 
 1. Create the shutdown signal before `Store::open` in [run_serve](../crates/frt-broker/src/store_host.rs). Let the existing condition variable distinguish control-channel closure from a reopen request, including an early notification. Stop IPC, release handles and return a distinct status through [frt-store-host](../crates/frt-broker/src/bin/frt-store-host.rs). Avoid turning `Closed` into a definitive batch rejection.
 2. [The broker loop](../crates/frt-broker/src/serve.rs) currently removes a lost store and denies pending requests. Reap the old child, remove its scope, listener and control channel, and [spawn a replacement](../crates/frt-broker/src/process.rs) for the same directory without reseeding. Register fresh handles and complete the handshake before routing new requests. Suppress restarts during intentional shutdown. Report incompatible or corrupt files to the host without attempting to recreate them.

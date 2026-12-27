@@ -156,6 +156,8 @@ record AppGrant {
 // db_names lists the local database names declared in the manifest.
 // An unscoped queries.sql is valid only for a single declared database.
 interface StoreControl @1 {
+    // A store that must be opened again does not answer AddApp. When its channel closes, the broker
+    // asks the next store.
     AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>) -> Ok | Denied
     Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
     Open(schema: handle<file>, device_key: bytes32) -> Ok | Refused(reason: text)
