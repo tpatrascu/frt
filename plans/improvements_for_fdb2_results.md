@@ -352,6 +352,7 @@ So a change by key takes about 9 % less time and 7 to 11 % less CPU.
 **The target of 0.42 ms from S1 is not met, and these numbers cannot decide
 it.** `frt-sync` alone took 0.18 ms in S1 and 0.28 ms here before the change,
 so the computer or fdb is slower now. See J.
+**Accepted on 2026-12-28.**
 
 One of the three runs after the change ended early, because a batch by SQL got
 `Timeout`. So the lines after it have two runs. Each run, before and
@@ -384,7 +385,7 @@ alone (median). `store_times live` and `bulk` are new, `index` shows more.
 | Opening with an index (FI-36) | p99 below 20 ms | **Missed narrowly:** 21 to 24 ms, of which about 16 ms are disk syncs that a view in memory does not need. **A usual join: 215 ms** |
 | Writes during an index build (FI-37) | p99 well below 1 s | **Met:** 45 and 126 ms. **But the longest waited 0.67 s and was refused** |
 | Writes during the checkpoint after it | p99 well below 1 s | **Not measured apart:** the longest wait above belongs to this checkpoint |
-| One change by key (FI-38) | Below 0.42 ms, less CPU | **CPU is lower,** see [I](#i--the-write-path). **The time is not met:** 0.58 to 0.63 ms |
+| One change by key (FI-38) | Below 0.42 ms, less CPU | **CPU is lower,** see [I](#i--the-write-path). **The time is not met:** 0.58 to 0.63 ms, accepted on 2026-12-28 |
 | Limits | They hold, and usual queries stay | **Met.** No setting changes |
 
 ### Opening live queries
@@ -507,8 +508,8 @@ For FRT:
 
 1. A batch that only waited for fdb gets `Timeout`. The time could begin once
    it holds what it needs, or the answer could be `Busy`.
-2. S1's 0.42 ms needs a comparison on one computer with one state. `frt-sync`
-   alone has become slower since then, from 0.18 to 0.26 ms, and it is not known
-   whether that is the computer, fdb or FRT.
+2. Closed: missing S1's 0.42 ms was accepted on 2026-12-28. `frt-sync` alone has
+   become slower since then, from 0.18 to 0.26 ms, and it is not known whether
+   that is the computer, fdb or FRT.
 3. The rest of [S2 F](store_s2_plan.md#10-f--measure-and-decide) and the twins
    of S2 E.

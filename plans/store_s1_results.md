@@ -555,9 +555,11 @@ The first housekeeping pass over ten million rows took 29.8 s. In a separate 30 
 
 At ten million rows, batches of 2,000 neighboring rows took at most 199 ms by key and 198 ms by SQL. For 2,000 scattered rows, nine writes finished within 479 ms and one returned `Timeout` after 945 ms, measured through the reply. A batch that touched 2,000 visible 7.5 KB rows was always refused as `TooLarge`. Endless statements returned `Timeout` in at most 501 ms.
 
-### Open after verification
+### Accepted after verification
 
-The 8 ms target remains open on the VM's disk, including the runs without expensive queries.
+**Accepted on 2026-12-28:** on the VM's disk, a change takes 10.26 to 12.23 ms p99 until the view, also without expensive queries, instead of 8 ms. The commit alone exceeds 8 ms there. The target itself stays 8 ms.
+
+**Also accepted on 2026-12-28:** one change by key without disk sync takes about 0.6 ms, up from [about 0.42 ms](#what-rights-and-statements-cost). [The cause is not known](improvements_for_fdb2_results.md#i--the-write-path).
 
 **Not urgent:**
 

@@ -1,6 +1,6 @@
 # FRT: store, V1
 
-**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built, tested and measured. The [8 ms target is still open](../plans/store_s1_results.md#open-after-verification) on the VM's disk. With S1, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
+**Status:** draft for discussion, 2026-12-23. Step [S1](#12-order-of-work) is built, tested and measured. Missing the 8 ms target on the VM's disk is [accepted](../plans/store_s1_results.md#accepted-after-verification). With S1, sections 3, 4.3, 6 and 8 were corrected. The rest is not implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 4, 7 and 10.
 **Based on:** fdb at commit `7017bb2`, where Z-set ingestion and [users and permissions](../../fdb/specs/users_permissions.md) are implemented. The times were measured at `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)).
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
@@ -220,7 +220,7 @@ Until the app has the change in its live view, with a disk sync ([results](../pl
 | 100,000 | Four expensive ones | 2.4 to 2.8 ms | 15 to 43 ms |
 | 10,000,000 | Four expensive ones | 2.4 to 2.9 ms | 8 to 19 ms |
 
-**The target is 8 ms p99, and on this computer it is missed during expensive queries,** because its disk gets slower while the processors are busy. With a disk that always takes 1.5 ms, and no other busy programs, p99 is below 8 ms ([results](../plans/store_s1_results.md#6--changes-during-expensive-queries)). This was accepted on 2026-12-26. Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
+**The target is 8 ms p99, and on this computer it is missed during expensive queries,** because its disk gets slower while the processors are busy. With a disk that always takes 1.5 ms, and no other busy programs, p99 is below 8 ms ([results](../plans/store_s1_results.md#6--changes-during-expensive-queries)). This was accepted on 2026-12-26. Later runs also missed it without expensive queries, with 10.6 to 11.0 ms, which was [accepted](../plans/store_s1_results.md#accepted-after-verification) on 2026-12-28. Without the disk, a change takes about 0.4 ms. About half of it is for the app, such as its rights and answers, and the other half for the rules and the outbox.
 
 **One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 600 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put up to 2,000 rows into one batch.
 

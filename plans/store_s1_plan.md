@@ -2,10 +2,10 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 2, 3, 6, 7.4, 8 and 11. This is step S1 of its [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb, as in the [sync plan](sync_two_stores_plan.md#3-structure). The checks in section 2 were made at `8366dba`
-- **Results:** [store_s1_results.md](store_s1_results.md). All phases are done, and the [final checks](store_s1_results.md#final-checks) are recorded. The [8 ms target is still open](store_s1_results.md#open-after-verification) on the VM's disk.
+- **Results:** [store_s1_results.md](store_s1_results.md). All phases are done, and the [final checks](store_s1_results.md#final-checks) are recorded. Missing the 8 ms target on the VM's disk is [accepted](store_s1_results.md#accepted-after-verification).
 - **Decided:** D1 to D4 ([section 4](#4-decisions-and-one-change-in-fdb)), accepted on 2026-12-25
 - **Accepted on 2026-12-26:** more than 8 ms p99 during expensive queries, on a computer whose disk gets slower then ([why](store_s1_results.md#6--changes-during-expensive-queries))
-- **Measured again on 2026-12-27:** the [Phase G repeat](store_s1_results.md#phase-g-repeat-on-fdb-2c54a2bd) measured 10.26 to 12.23 ms p99 on the VM's disk, including runs without expensive queries. The commit alone exceeded 8 ms p99 in those runs.
+- **Measured again on 2026-12-27:** the [Phase G repeat](store_s1_results.md#phase-g-repeat-on-fdb-2c54a2bd) measured 10.26 to 12.23 ms p99 on the VM's disk, including runs without expensive queries. The commit alone exceeded 8 ms p99 in those runs. [Accepted](store_s1_results.md#accepted-after-verification) on 2026-12-28.
 - **Waiting on you:** nothing. All four changes in fdb (also section 4) are done
 
 ## 1. Goal
@@ -279,7 +279,7 @@ On an idle computer, with the disk sync on:
 3. **What rights cost** compared with the same change without an app, and what a statement costs compared with fdb's own.
 4. The largest allowed batch, by key and by SQL.
 5. Write the results, and correct the spec, at least sections 3, 4.3, 6.1, 6.2 and 8.
-6. **The design has to change before S2** if a change takes more than 8 ms p99, if one app can hold up another for more than 0.5 s, or if a limit does not hold. *The first one is missed on this computer during expensive queries. Accepted on 2026-12-26, because the disk causes it.*
+6. **The design has to change before S2** if a change takes more than 8 ms p99, if one app can hold up another for more than 0.5 s, or if a limit does not hold. *The first one is missed on this computer during expensive queries. Accepted on 2026-12-26, because the disk causes it. Since 2026-12-28 this also covers [runs without them](store_s1_results.md#accepted-after-verification).*
 
 ## 12. Checks for every phase
 

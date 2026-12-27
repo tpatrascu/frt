@@ -14,7 +14,7 @@ Master execution plan across all FRT components, following the milestones in the
 | **B1** | Sandbox (`App`, `App+JIT`, `Store`), `frt-launch`, `frt-escape`, broker core | Done | [sandbox_broker_b1_results.md](sandbox_broker_b1_results.md) |
 | **B2** | Packages, signatures, grants in state file, revocation | Done | [broker_b2_results.md](broker_b2_results.md) |
 | **B3** | Store on-demand lifecycle, app suspend/freeze/restart, limits, memory pressure | Done | [broker_b3_results.md](broker_b3_results.md). One limit slightly exceeded (6.4 ms vs 5 ms under all loads at once); awaiting sign-off |
-| **S1** | Store sessions, one-off queries, writes, SQL statements, indexes, housekeeping | Done | [store_s1_results.md](store_s1_results.md). The [final checks](store_s1_results.md#final-checks) are recorded; the [8 ms target remains open](store_s1_results.md#open-after-verification) on the VM's disk |
+| **S1** | Store sessions, one-off queries, writes, SQL statements, indexes, housekeeping | Done | [store_s1_results.md](store_s1_results.md). The [final checks](store_s1_results.md#final-checks) are recorded; missing the 8 ms target on the VM's disk is [accepted](store_s1_results.md#accepted-after-verification) |
 | **fdb 5** | Reopen handling, `read_ts`, FI-19 (view without contents), FI-21 | Done | [improvements_for_fdb1_results.md](improvements_for_fdb1_results.md) |
 | **Y1** | In-process ordered sync exchange and undo/replay | Done | [sync_two_stores_results.md](sync_two_stores_results.md) |
 | **Y2** | Identity, Ed25519/HPKE/XChaCha20-Poly1305, `LtHash16`, snapshot join, removal | Done | [sync_y2_results.md](sync_y2_results.md) |

@@ -313,7 +313,7 @@ On an idle computer with the disk sync on, in two processes:
 4. **Memory** of the store with 1 and 16 apps with 20 live queries each, visible and hidden. Choose the memory for views from this.
 5. **A burst** of 500 commits: how many `Changed` and bundles, and how long until the app is up to date.
 6. **The design has to change before S3** if
-   - a change takes more than 8 ms p99 without expensive queries. With them, S1 already [misses it on this computer](store_s1_results.md#6--changes-during-expensive-queries), which is accepted,
+   - a change takes more than 8 ms p99 because of the store. On this VM's disk S1 already misses 8 ms, with and without expensive queries, which is [accepted](store_s1_results.md#accepted-after-verification). So compare with its 10.26 to 12.23 ms there,
    - 100 open lists slow down a commit by more than 1 ms,
    - opening a list takes longer than 20 ms p99, with any number of rows. **[FDB2 J](improvements_for_fdb2_results.md#opening-live-queries) measured 22 ms** with ten million rows, nearly all of it for disk syncs in fdb that a view in memory does not need. So fdb has to change, not this design,
    - or a limit does not hold.
