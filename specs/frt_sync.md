@@ -344,7 +344,7 @@ Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of
 | --- | --- | --- |
 | **Y1**, done ([plan](../plans/sync_two_stores_plan.md), [results](../plans/sync_two_stores_results.md)) | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
 | **Y2**, done ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)) | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test (10/10 pass), 10,000 `fdb` + 200,000 memory Y2 runs pass, 16/16 planted mistakes caught |
-| **Y3** | Sync service with iroh: local network, known addresses | Two laptops synchronize without any other computer. A recording of the network shows no connection to a third party |
+| **Y3** | Sync service with iroh: local network, known addresses | Two devices synchronize without any other computer, in an automated test on Kubernetes (to be defined) |
 | **Y4** | Receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
 | **Y5** | Merging, algorithms in an app, large objects | Counters, sets, fields and the order of lists are equal after every order of messages |
 | **Y6** | Joint approval, moving between spaces, text | Killing a process at any step never leads to different results |
