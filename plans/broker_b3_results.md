@@ -7,7 +7,8 @@ Results of the [plan](broker_b3_plan.md). Measured on 2026-12-27 in the same vir
 | [A](#a--notice-exits-and-stop-quickly) | Done |
 | [B](#b--offers-next-to-the-worker) | Done |
 | [C](#c--stores-on-demand-idle-stop-and-restart) | Done |
-| D to H | Open |
+| [D](#d--suspend-freeze-resume-and-stop) | Done |
+| E to H | Open |
 
 ## A — Notice exits and stop quickly
 
@@ -111,3 +112,43 @@ Revoking during an offer of 100 MB took 21 ms median, but once 7.6 s when the di
 | Next to three suites | 1.1 ms / 1 | 1.5 ms / 2 |
 
 **On a busy disk, a test of B1 can fail.** `granted_app_talks_directly_to_sandboxed_store_and_enforces_rights` keeps its database on the disk and waits 15 s. While 1.5 GB were being written again and again, the store waited longer than that for the journal of the file system. In one more of about 35 such runs, the test failed after 1.5 s. The message was lost and it did not happen again, so the cause is not known.
+
+## D — Suspend, freeze, resume and stop
+
+- **A hidden app** gets `Suspend` and is frozen when it answers, at the latest after 100 ms. A visible one is thawed and gets `Resume`. The rules are in `life.rs`, like those for stores.
+- **New functions:** `Broker::set_visible`, `Broker::close_app` and `Broker::app_phase`.
+- **An answer counts only for the last request.** `Suspend` and `Stop` carry a number for this.
+- **Messages to a frozen app** wait and do not thaw it. If more than 1 MiB waits, its channel closes and the app ends.
+- **When the broker ends,** all apps get `Stop` at the same time, while their stores still work.
+- **`Broker` is back at version 1,** with its three new events and `Ready`.
+
+**Exit check** (debug build)
+
+| Check | Result |
+| --- | --- |
+| 1,000 switches at random moments, for each of 5 apps that answer at once, after 3 ms, after 99 ms, never, or with a wrong number | Every 100 switches, the app was in the state asked for last |
+| Time until an app that does not answer is frozen, 9 times each | Never before 100 ms, median below 110 ms |
+| A frozen app that would use a whole processor | No processor time in 1 s |
+| Revoke, remove, close and kill a frozen app | Each works in less than 100 ms, with the right reason |
+| First message after thawing a revoked app | `Revoked` |
+| Another app on the same store as a frozen one | Saved 20 rows in less than 1 s, start included, 5 of 5 times |
+| Ending the broker with 20 apps, 19 of which never answer | Less than 1 s in all. The other one saved a row after `Stop` |
+| Wakeups in 60 s with a visible idle app and 2 stores (release build) | 0 |
+
+**Rules against the model:** 2,000 random runs with 200 events each. No hidden app goes on without a deadline, and no timer runs without a reason.
+
+**Not in the plan**
+
+- **An app that never connects** cannot get `Suspend`. If it is hidden, it is frozen after 10 s, because otherwise it could avoid being frozen.
+- **If the channel of a frozen app ends,** the app is thawed and gets the usual second to end. Without that, the sandbox around a killed app would stay frozen, and the reason of its end would be wrong.
+- **Closing the channel after `Stop`** gives an app no more time than the 100 ms.
+- **An app that was asked to end** counts as `Closed`, also if it ends with an error.
+
+**Still open**
+
+- **Nobody calls `set_visible` yet.** That is the job of the UI service.
+- **100 ms were tested only with a single row** in memory, not with a real app and a slow disk. A3 measures that.
+
+**Planted mistakes:** all 12 were caught, among them accepting an old number, no timer, `Resume` without thawing, a message that thaws, losing a change during the start, and no `Stop` when the broker ends.
+
+**Checks:** formatting, clippy, and all tests of `frt-sandbox` and `frt-broker` pass, `b3.rs` five more times, with 0 scopes left. The other crates did not change.

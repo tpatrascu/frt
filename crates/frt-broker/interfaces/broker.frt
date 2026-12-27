@@ -133,11 +133,20 @@ union DbBatchStep {
     Sql(statement: u32, params: [DbValue]),
 }
 
-interface Broker @2 {
+interface Broker @1 {
     // Unavailable: the app has the right, but its store does not start now. It can ask again.
     RequestDatabase(name: text) -> Granted(channel: handle<channel>) | Denied | Unavailable
+    // The app has saved what Suspend or Stop with this number asked for. The broker freezes or ends
+    // it at once instead of at the deadline. An old number changes nothing.
+    Ready(number: u64)
 
-    event Revoked(grant: u64) @since 2
+    event Revoked(grant: u64)
+    // Nobody sees the app any more. It is frozen at the deadline, whether it is ready or not.
+    event Suspend(number: u64, deadline_ms: u32)
+    // The app is visible again. It may or may not have been frozen since Suspend.
+    event Resume()
+    // The app ends at the deadline. It can also end by itself before.
+    event Stop(number: u64, deadline_ms: u32)
 }
 
 record StoreGrant {

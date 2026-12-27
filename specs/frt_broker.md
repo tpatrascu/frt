@@ -285,12 +285,12 @@ interface Broker {
   NewBuffer(size) -> BufferId, handle                   // to send large data to another app
   SendBuffer(BufferId, channel) -> Ok
   OpenPane(kind) -> Ok | NotAllowed
-}
-interface Lifecycle {                                   // implemented by the app
-  Suspend(deadline) -> Ready                            // save drafts now
-  Resume()
-  Stop(deadline) -> Ready
-  Revoked(grant)
+  Ready(number)                                         // saved, after Suspend or Stop
+
+  event Suspend(number, deadline)                       // save drafts now
+  event Resume()
+  event Stop(number, deadline)
+  event Revoked(grant)
 }
 ```
 
@@ -328,7 +328,7 @@ This is fast enough to start stores and apps on demand. Prepared processes in re
 
 1. The UI service reports that all panes of an app are hidden.
 2. The app gets `Suspend` and has 100 ms to save drafts. A hostile app can use this time and no more.
-3. The broker freezes its process group. In my test, freezing took 0.2 ms and continuing 0.1 ms, in rare cases up to 27 ms and 4 ms.
+3. When the app answers, or after the 100 ms, the broker freezes its process group. An app that is hidden while it starts gets `Suspend` once it has connected, and is frozen without it after 10 s. In my test, freezing took 0.2 ms and continuing 0.1 ms, in rare cases up to 27 ms and 4 ms.
 
 An app with the right to run in the background is not frozen, but gets a small share of the processor.
 

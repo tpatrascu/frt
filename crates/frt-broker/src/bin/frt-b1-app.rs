@@ -6,13 +6,13 @@
 use std::env;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use frt_ipc::handle::Handle;
 use frt_ipc::{AppLoop, CallError, ChannelMode, Error as IpcError, Socket};
 
-use frt_broker::proto::broker::Client as BrokerClient;
+use frt_broker::proto::broker::{Client as BrokerClient, Event};
 use frt_broker::proto::database::Client as DbClient;
 use frt_broker::proto::{
     BrokerRequestDatabaseReply as RequestDatabaseReply, DatabaseQueryReply as QueryReply,
@@ -400,6 +400,81 @@ fn script_query(
     }
 }
 
+fn spin() -> ! {
+    loop {
+        std::hint::spin_loop();
+    }
+}
+
+/// How the app answers `Suspend` and `Stop`.
+#[derive(Clone, Copy)]
+enum Saving {
+    AtOnce,
+    /// After so many milliseconds.
+    Late(u64),
+    Never,
+    /// With the number of the request before.
+    Wrong,
+    /// Like `AtOnce`, but `Stop` ends the process.
+    Exit,
+    /// Like `AtOnce`, but `Stop` closes the channel, and the process goes on.
+    Close,
+}
+
+impl Saving {
+    /// The words of a command `saving`.
+    fn parse(how: &[&str]) -> Self {
+        match how {
+            ["at-once"] => Self::AtOnce,
+            ["late", ms] => Self::Late(ms.parse().unwrap()),
+            ["never"] => Self::Never,
+            ["wrong"] => Self::Wrong,
+            ["exit"] => Self::Exit,
+            ["close"] => Self::Close,
+            _ => panic!("cannot save {how:?}"),
+        }
+    }
+}
+
+/// Answer requests to save on a thread of its own, while the script goes on, and pass all events on.
+fn handle_events(
+    ch: frt_ipc::AppChannel,
+    saving: Arc<Mutex<Saving>>,
+) -> mpsc::Receiver<(Event, u64)> {
+    let (tx, events) = mpsc::channel();
+    std::thread::spawn(move || {
+        let broker = BrokerClient::new(ch.clone());
+        while let Some(event) = ch.recv_event() {
+            let now = monotonic_ns();
+            let event = Event::decode(1, event.event_id, &event.payload, event.handles).unwrap();
+            let number = match &event {
+                Event::Suspend { number, .. } | Event::Stop { number, .. } => Some(*number),
+                _ => None,
+            };
+            let stop = matches!(event, Event::Stop { .. });
+            let _ = tx.send((event, now));
+            let Some(number) = number else { continue };
+            let saving = *saving.lock().unwrap();
+            // The end of the channel may come before the answer.
+            let _ = match saving {
+                Saving::Exit if stop => process::exit(0),
+                Saving::Close if stop => {
+                    ch.close();
+                    Ok(())
+                }
+                Saving::AtOnce | Saving::Exit | Saving::Close => broker.ready(number),
+                Saving::Late(ms) => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    broker.ready(number)
+                }
+                Saving::Never => Ok(()),
+                Saving::Wrong => broker.ready(number - 1),
+            };
+        }
+    });
+    events
+}
+
 /// Run one command per argument, so that a test can say what an installed app does:
 /// - `open NAME`: request a database. The commands below use the one opened last
 /// - `denied NAME`: the request must be denied
@@ -407,7 +482,11 @@ fn script_query(
 /// - `cut QUERY PARAM...`: repeat the query until its rights are revoked
 /// - `insert TABLE SPACE ID COLUMN=VALUE...`: must be committed. `_` in a text means a space
 /// - `event`: wait for `Broker::Revoked` and print its grant
-/// - `latency`: ask the broker about every 0.5 ms until an event arrives, and print how long the
+/// - `events COUNT`: print the next events of any kind
+/// - `saving at-once|late MS|never|wrong|exit|close`: how to answer `Suspend` and `Stop` from
+///   now on, or from the start if this is the first command
+/// - `spin`: use as much processor time as possible, for ever
+/// - `latency`: ask the broker about every 0.5 ms until a grant is revoked, and print how long the
 ///   answers took
 /// - `time`: print the monotonic time
 /// - `closed`: every open database channel must end, and calls on it must fail
@@ -420,15 +499,23 @@ fn script_query(
 /// - `sleep MS`: do nothing for so long
 /// - `linger`: close the channel to the broker and go on
 fn run_script(commands: &[String]) {
-    use frt_broker::proto::broker::Event;
     let fd = unsafe { OwnedFd::from_raw_fd(3) };
     let driver = AppLoop::spawn(|| {}).unwrap();
+    // Before the connection, because the first event can follow at once.
+    let first = commands.first().and_then(|c| c.strip_prefix("saving "));
+    let first = first.map(|how| Saving::parse(&how.split_whitespace().collect::<Vec<_>>()));
+    let saving = Arc::new(Mutex::new(first.unwrap_or(Saving::AtOnce)));
     let ch = driver.add_channel(
         Socket::from_owned_fd(fd, false).unwrap(),
-        2,
+        1,
         ChannelMode::AppToService,
     );
-    assert_eq!(ch.wait_handshake(), Ok(2));
+    let events = handle_events(ch.clone(), Arc::clone(&saving));
+    let revoked = |event| match event {
+        Event::Revoked { grant } => Some(grant),
+        _ => None,
+    };
+    assert_eq!(ch.wait_handshake(), Ok(1));
     let broker = BrokerClient::new(ch.clone());
     // The store recognizes a repeated batch by session and number, so each run needs its own.
     let session = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64;
@@ -493,14 +580,21 @@ fn run_script(commands: &[String]) {
                 assert!(matches!(reply, SubmitReply::Committed { .. }), "{reply:?}");
             }
             ["event"] => {
-                let event = ch.recv_event().expect("expected a revocation");
-                let Event::Revoked { grant } =
-                    Event::decode(2, event.event_id, &event.payload, event.handles).unwrap();
-                println!("revoked {grant}");
+                let grant = events.iter().find_map(|(event, _)| revoked(event));
+                println!("revoked {}", grant.expect("expected a revocation"));
             }
+            ["events", count] => {
+                for _ in 0..count.parse().unwrap() {
+                    println!("{:?}", events.recv().expect("expected an event").0);
+                }
+            }
+            ["saving", how @ ..] => {
+                *saving.lock().unwrap() = Saving::parse(how);
+            }
+            ["spin"] => spin(),
             ["latency"] => {
                 let mut us = Vec::new();
-                while ch.try_recv_event().is_none() {
+                while !events.try_iter().any(|(event, _)| revoked(event).is_some()) {
                     let start = Instant::now();
                     let reply = broker.request_database("no-such-db".to_owned());
                     us.push(start.elapsed().as_micros() as u64);
@@ -585,7 +679,10 @@ fn run_script(commands: &[String]) {
                 ch.close();
                 std::thread::sleep(Duration::from_secs(60));
             }
-            ["hold"] => assert!(ch.recv_event().is_none(), "expected the end of the channel"),
+            ["hold"] => {
+                let grant = events.iter().find_map(|(event, _)| revoked(event));
+                assert_eq!(grant, None, "expected the end of the channel");
+            }
             _ => panic!("unknown command {command:?}"),
         }
     }
@@ -606,6 +703,8 @@ fn main() {
             run_honest_latency(n, d);
         }
         [flag] if flag == "--idle" => run_idle(),
+        // Never connects to the broker.
+        [flag] if flag == "--spin" => spin(),
         [flag] if flag == "--bench-noop" => run_bench_noop(),
         [flag, db] if flag == "--bench-first-query" => run_bench_first_query(db),
         [flag, iters] if flag == "--bench-cpu-ipc" => {

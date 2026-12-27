@@ -37,9 +37,10 @@ use frt_sandbox::checks::{StartupCheckConfig, StartupCheckError, StartupChecks, 
 use frt_sandbox::listener::{
     DEFAULT_DISTINCT_WARN_THRESHOLD, DEFAULT_MAX_REFUSED_PER_SEC, SyscallTracker,
 };
-use frt_sandbox::systemd::StdioMode;
+use frt_sandbox::systemd::{KILL_TIMEOUT, StdioMode};
 
 use crate::grants::{GrantTable, synthetic_fixed_db_id};
+use crate::life::AppPhase;
 pub use crate::process::{Exit, ExitReason, Times};
 use crate::process::{ProcessTable, spawn_app, spawn_store, wait_app_until};
 pub use crate::serve::StoreStatus;
@@ -310,6 +311,33 @@ impl Broker {
         wait_app_until(&self.processes, app_id, timeout)
     }
 
+    /// Tell the broker whether anybody can see this running app. The last call counts, also while the
+    /// app is still starting. A hidden app can save for 100 ms and is then frozen, and a visible one
+    /// goes on at once. This does not wait for the app.
+    pub fn set_visible(&self, launch: u64, visible: bool) -> io::Result<()> {
+        self.event_loop.set_visible(launch, visible)
+    }
+
+    /// `None` if the app is not running.
+    pub fn app_phase(&self, launch: u64) -> io::Result<Option<AppPhase>> {
+        self.event_loop.app_phase(launch)
+    }
+
+    /// End an app, and return when it has ended. It can save for 100 ms. A frozen app has already
+    /// done so and ends at once.
+    pub fn close_app(&self, launch: u64) -> io::Result<()> {
+        let process = self.processes.lock().unwrap().app(launch);
+        let process = process.ok_or_else(|| io::Error::other("unknown launch"))?;
+        self.event_loop.control().stop_app(launch)?;
+        match process.wait(KILL_TIMEOUT)? {
+            Some(_) => Ok(()),
+            None => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{} did not end", process.unit_name()),
+            )),
+        }
+    }
+
     /// Read captured stdout and stderr of app `app_id` up to its end (only when
     /// `StdioMode::Piped` was used).
     pub fn take_app_output(&self, app_id: u64) -> (String, String) {
@@ -318,12 +346,15 @@ impl Broker {
         process.map(|p| p.take_output()).unwrap_or_default()
     }
 
-    /// Shut down the broker event loop and stop every managed store and app scope.
+    /// Let all apps save for 100 ms, then shut down the broker event loop and stop every managed store and app scope.
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }
 
     fn shutdown_inner(&mut self) {
+        // First the apps, while their stores still save. They also end together with the worker,
+        // because the thread that started a sandbox must not end before it.
+        let _ = self.event_loop.control().stop_apps();
         // Keep the exclusive home lock until every scope has stopped.
         let mut stopped = self.worker.take().and_then(install::Worker::stop);
         self.event_loop.shutdown();

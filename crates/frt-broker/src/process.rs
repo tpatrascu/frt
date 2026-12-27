@@ -27,6 +27,10 @@ pub struct Times {
     pub open: Duration,
     /// For any other command to a store.
     pub command: Duration,
+    /// For an app to save after `Suspend` or `Stop`. Then it is frozen or killed.
+    pub app_save: Duration,
+    /// For a hidden app to connect after its start. Then it is frozen without `Suspend`.
+    pub app_start: Duration,
     /// For an app to end after its channel to the broker has closed.
     pub app_end: Duration,
     /// The same for a store, which may still be saving.
@@ -40,6 +44,8 @@ impl Default for Times {
             call: DEFAULT_CALL_TIMEOUT,
             open: Duration::from_secs(60),
             command: Duration::from_secs(5),
+            app_save: Duration::from_millis(100),
+            app_start: Duration::from_secs(10),
             app_end: Duration::from_secs(1),
             store_end: Duration::from_secs(10),
             stores: Rules::default(),
@@ -76,6 +82,7 @@ pub struct Exit {
 
 #[derive(Default)]
 struct Progress {
+    /// Why the broker has killed it or asked it to end.
     killed: Option<ExitReason>,
     exit: Option<Exit>,
     /// The loop reports the exit after it has read the last messages.
@@ -180,6 +187,24 @@ impl Process {
         };
         lock(&self.progress).killed.get_or_insert(reason);
         child.kill()
+    }
+
+    /// The process was asked to end. However it does so, this is the reason, unless there is one
+    /// already.
+    pub(crate) fn asked_to_end(&self, reason: ExitReason) {
+        lock(&self.progress).killed.get_or_insert(reason);
+    }
+
+    /// Freeze every process of the scope, or let all go on. Nothing happens after the exit.
+    pub(crate) fn set_frozen(&self, frozen: bool) -> io::Result<()> {
+        if let Some(scope) = lock(&self.child).as_mut().and_then(ScopedChild::scope) {
+            if frozen {
+                scope.freeze()?;
+            } else {
+                scope.thaw()?;
+            }
+        }
+        Ok(())
     }
 
     /// Note the status and the reason if the process has ended, and kill what is left of it.

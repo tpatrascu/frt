@@ -1,14 +1,20 @@
-//! Step B3 with real processes: exits, and a loop that never spins.
+//! Step B3 with real processes: exits, a loop that never spins, stores on demand and hidden apps.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;
 use common::*;
 use frt_broker::{
-    AppEntry, Broker, Choices, ExitReason, FixedConfig, Times, Update, grants::now_unix_secs,
-    life::Phase, proto::GrantUntil,
+    AppEntry, Broker, Choices, ExitReason, FixedConfig, Times, Update,
+    grants::{GrantTable, now_unix_secs},
+    life::{AppPhase, Phase},
+    process::{ProcessTable, spawn_app},
+    proto::{GrantChoices, GrantObject, GrantSource, GrantUntil},
+    serve::{BrokerLoop, InitialBrokerState, ListenerOwner},
 };
 use frt_package::format_hex_32;
-use frt_sandbox::{Scope, systemd::StdioMode};
+use frt_sandbox::{
+    Limits, Scope, bwrap::MountLayout, listener::SyscallTracker, systemd::StdioMode,
+};
 use std::{
     collections::BTreeMap,
     fs,
@@ -749,4 +755,392 @@ fn revoking_during_a_start_wins() {
     success(&b, viewer);
     let apps = b.store_apps(db).unwrap();
     assert_eq!(apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [2]);
+}
+
+fn scope_of_app(b: &Broker, launch: u64) -> Scope {
+    Scope::open(scope(b.app_pid(launch).unwrap())).unwrap()
+}
+
+fn phase(b: &Broker, launch: u64) -> Option<AppPhase> {
+    b.app_phase(launch).unwrap()
+}
+
+/// Hide a running app and return how long it took until all of it stood still.
+fn freeze(b: &Broker, launch: u64) -> Duration {
+    let scope = scope_of_app(b, launch);
+    until(|| phase(b, launch) == Some(AppPhase::Running));
+    let start = Instant::now();
+    b.set_visible(launch, false).unwrap();
+    while scope.is_frozen().unwrap() != Some(true) {
+        assert!(start.elapsed() < Duration::from_secs(5), "not frozen");
+        thread::sleep(Duration::from_micros(100));
+    }
+    let took = start.elapsed();
+    assert_eq!(phase(b, launch), Some(AppPhase::Frozen));
+    took
+}
+
+const SAVE: Duration = Duration::from_millis(100);
+
+#[test]
+fn a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time() {
+    let modes = ["at-once", "late 30", "never", "wrong", "late 300"];
+    let modes = modes.map(|m| format!("saving {m}"));
+    let mut commands: Vec<Vec<&str>> = modes.iter().map(|m| vec!["--script", m, "hold"]).collect();
+    commands.push(vec!["--script", "saving never", "spin"]);
+    let commands: Vec<_> = commands.iter().map(Vec::as_slice).collect();
+    let b = fixed(&commands, 1 << 30);
+    for launch in 1..=6 {
+        let mut times: Vec<_> = (0..9)
+            .map(|_| {
+                let took = freeze(&b, launch);
+                b.set_visible(launch, true).unwrap();
+                took
+            })
+            .collect();
+        times.sort_unstable();
+        let (least, median) = (times[0], times[4]);
+        let expected = match launch {
+            1 => Duration::ZERO..SAVE / 10,
+            2 => Duration::from_millis(30)..Duration::from_millis(40),
+            _ => SAVE..SAVE * 11 / 10,
+        };
+        assert!(least >= expected.start, "{launch}: {times:?}");
+        assert!(median < expected.end, "{launch}: {times:?}");
+    }
+    // The last one would use a whole processor.
+    let stat = scope(b.app_pid(6).unwrap()).join("cpu.stat");
+    let used = || {
+        fs::read_to_string(&stat)
+            .unwrap()
+            .lines()
+            .next()
+            .map(str::to_owned)
+    };
+    freeze(&b, 6);
+    let before = (used(), loop_time(&b));
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(used(), before.0);
+    assert!(loop_time(&b) - before.1 < Duration::from_millis(5));
+}
+
+#[test]
+fn a_thousand_switches_end_as_asked_last() {
+    let modes = ["at-once", "late 3", "late 99", "never", "wrong"];
+    let modes = modes.map(|m| format!("saving {m}"));
+    let commands: Vec<_> = modes.iter().map(|m| ["--script", m, "spin"]).collect();
+    let commands: Vec<_> = commands.iter().map(<[_; 3]>::as_slice).collect();
+    let b = fixed(&commands, 1 << 30);
+    thread::scope(|s| {
+        for launch in 1..=commands.len() as u64 {
+            let b = &b;
+            s.spawn(move || {
+                let scope = scope_of_app(b, launch);
+                // Not the same moments in every run.
+                let mut seed = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64 + launch;
+                println!("app {launch}: seed {seed}");
+                let mut random = |n: u64| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed % n
+                };
+                for i in 1..=1000 {
+                    let visible = random(2) == 0;
+                    b.set_visible(launch, visible).unwrap();
+                    // Most of the time nothing, else around the answer and the deadline.
+                    let us = match random(20) {
+                        0 => 95_000 + random(10_000),
+                        1..=4 => random(5_000),
+                        _ => 0,
+                    };
+                    thread::sleep(Duration::from_micros(us));
+                    if i % 100 == 0 {
+                        thread::sleep(SAVE * 13 / 10);
+                        let wanted = if visible {
+                            AppPhase::Running
+                        } else {
+                            AppPhase::Frozen
+                        };
+                        assert_eq!(phase(b, launch), Some(wanted), "{launch}, switch {i}");
+                        assert_eq!(scope.is_frozen().unwrap(), Some(!visible), "{launch}, {i}");
+                    }
+                }
+                b.close_app(launch).unwrap();
+            });
+        }
+    });
+}
+
+#[test]
+fn an_app_can_be_hidden_while_it_starts() {
+    let home = Home::new("b3-start-hidden");
+    home.with_app();
+    let times = Times {
+        app_start: Duration::from_millis(700),
+        ..Times::default()
+    };
+    let b = open_with(&home, times);
+    let app = install(&b, home.pack("Reports", 1, "", ""));
+
+    let hidden = script(&b, app, &["events 2"]);
+    b.set_visible(hidden, false).unwrap();
+    until(|| phase(&b, hidden) == Some(AppPhase::Frozen));
+    b.set_visible(hidden, true).unwrap();
+    let out = success(&b, hidden);
+    assert_eq!(out, "Suspend { number: 1, deadline_ms: 100 }\nResume\n");
+
+    let shown = script(&b, app, &["saving never", "sleep 300", "hold"]);
+    b.set_visible(shown, false).unwrap();
+    b.set_visible(shown, true).unwrap();
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(phase(&b, shown), Some(AppPhase::Running));
+
+    // This one never connects to the broker.
+    let mute = run(&b, app, &["--spin"]);
+    let start = Instant::now();
+    b.set_visible(mute, false).unwrap();
+    let scope = scope_of_app(&b, mute);
+    until(|| scope.is_frozen().unwrap() == Some(true));
+    assert!(start.elapsed() >= times.app_start);
+    b.set_visible(mute, true).unwrap();
+    until(|| scope.is_frozen().unwrap() == Some(false));
+    assert_eq!(phase(&b, mute), Some(AppPhase::Starting));
+    b.close_app(mute).unwrap();
+}
+
+#[test]
+fn a_frozen_app_can_be_revoked_removed_closed_and_killed() {
+    let home = Home::new("b3-frozen");
+    home.with_app();
+    let b = home.open();
+    let app = install(&b, home.pack("Tasks", 1, DEFINE, QUERY));
+    let grant = b.state().unwrap().grants[0].id;
+    let revoked = script(
+        &b,
+        app,
+        &["open tasks", "events 3", "denied tasks", "closed"],
+    );
+    until(|| b.open_channel_count() == 1);
+    freeze(&b, revoked);
+    b.revoke(grant).unwrap();
+    assert_eq!(b.open_channel_count(), 0);
+    thread::sleep(Duration::from_millis(50));
+    let frozen = scope_of_app(&b, revoked).is_frozen().unwrap();
+    assert_eq!(frozen, Some(true), "the message has thawed it");
+    b.set_visible(revoked, true).unwrap();
+    let out = success(&b, revoked);
+    let expected = format!(
+        "Suspend {{ number: 1, deadline_ms: 100 }}\nRevoked {{ grant: {grant} }}\nResume\n"
+    );
+    assert_eq!(out, expected);
+
+    let [closed, killed, removed] = [(); 3].map(|()| script(&b, app, &["saving never", "hold"]));
+    for launch in [closed, killed, removed] {
+        freeze(&b, launch);
+    }
+    let ends = |launch, reason, start: Instant| {
+        let exit = b.wait_exit(launch, Duration::from_secs(5)).unwrap();
+        let took = start.elapsed();
+        let exit = exit.expect("no exit");
+        assert_eq!(exit.reason, reason);
+        assert!(took < SAVE, "{reason:?} after {took:?}");
+        exit
+    };
+    let start = Instant::now();
+    b.close_app(closed).unwrap();
+    ends(closed, ExitReason::Closed, start);
+    // Only the program itself. The frozen sandbox around it must notice that.
+    let pid = innermost(b.app_pid(killed).unwrap());
+    let start = Instant::now();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    let exit = ends(killed, ExitReason::Crashed, start);
+    assert_eq!(exit.status.code(), Some(128 + libc::SIGKILL));
+    let start = Instant::now();
+    b.remove_app(app).unwrap();
+    ends(removed, ExitReason::Revoked, start);
+    // For apps that have ended.
+    assert!(b.set_visible(removed, true).is_err());
+    assert_eq!(phase(&b, removed), None);
+    b.close_app(removed).unwrap();
+    assert!(b.close_app(99).is_err());
+}
+
+#[test]
+fn a_closed_app_can_save_but_not_stay() {
+    let b = fixed(
+        &[
+            &["--script", "saving never", "hold"],
+            &["--script", "saving close", "spin"],
+            &["--script", "saving at-once", "spin"],
+            &["--script", "saving exit", "spin"],
+            // No crash, because it was asked to end.
+            &["--script", "saving never", "events 1", "exit 3"],
+        ],
+        1 << 30,
+    );
+    for launch in 1..=5 {
+        until(|| phase(&b, launch) == Some(AppPhase::Running));
+        let start = Instant::now();
+        b.close_app(launch).unwrap();
+        let took = start.elapsed();
+        // The first two keep going until the deadline, the others end before.
+        let expected = if launch <= 2 {
+            SAVE..SAVE * 2
+        } else {
+            Duration::ZERO..SAVE
+        };
+        assert!(expected.contains(&took), "{launch}: {took:?}");
+        let exit = b.wait_exit(launch, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(exit.reason, ExitReason::Closed);
+        assert_eq!(exit.status.success(), launch == 4);
+    }
+}
+
+#[test]
+fn all_apps_save_at_the_same_time_when_the_broker_ends() {
+    let home = Home::new("b3-shutdown");
+    home.with_app();
+    let b = home.open();
+    let (app, _) = writer(&home, &b);
+    let mut apps: Vec<_> = (0..19)
+        .map(|_| script(&b, app, &["saving never", "hold"]))
+        .collect();
+    // This one saves something when it is asked to end.
+    apps.push(script(
+        &b,
+        app,
+        &[
+            "saving never",
+            "open tasks",
+            "events 1",
+            "insert tasks 7 1 title=Draft",
+            "hold",
+        ],
+    ));
+    for &launch in &apps {
+        until(|| phase(&b, launch) == Some(AppPhase::Running));
+    }
+    until(|| b.open_channel_count() == 1);
+    freeze(&b, apps[0]);
+    let scopes: Vec<_> = (apps.iter())
+        .map(|&launch| scope(b.app_pid(launch).unwrap()))
+        .collect();
+    let start = Instant::now();
+    drop(b);
+    let took = start.elapsed();
+    assert!(took >= SAVE && took < SAVE * 10, "{took:?}");
+    assert!(scopes.iter().all(|s| !s.exists()));
+
+    let b = home.open();
+    let read = script(&b, app, &["open tasks", "rows 0 1 7"]);
+    success(&b, read);
+}
+
+#[test]
+fn a_frozen_app_does_not_delay_another_one_on_the_same_store() {
+    let home = Home::new("b3-frozen-peer");
+    home.with_app();
+    let b = home.open();
+    let (app, _) = writer(&home, &b);
+    let other = script(&b, app, &["save tasks tasks 7 100000 100000"]);
+    until(|| b.open_channel_count() == 1);
+    for i in 0..5 {
+        // It stands still at any point of its work, also while the store answers it.
+        thread::sleep(Duration::from_millis(20 + 7 * i));
+        freeze(&b, other);
+        let first = i * 20 + 1;
+        let save = format!("save tasks tasks 7 {first} 20");
+        let start = Instant::now();
+        let out = success(&b, script(&b, app, &[&save]));
+        assert!(out.contains("saved 20, opened 1"), "{out}");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        b.set_visible(other, true).unwrap();
+    }
+    assert!(b.app_pid(other).is_some());
+    b.close_app(other).unwrap();
+}
+
+/// More messages than fit into the queue, all at once and only for the first app.
+#[test]
+fn a_frozen_app_with_too_many_messages_ends() {
+    let each = frt_ipc::HEADER_LEN + 8;
+    let too_many = frt_ipc::MAX_OUTBOUND_BYTES / each + 5_000;
+    let mut grants = GrantTable::new();
+    let expiry = now_unix_secs() + 4;
+    for (holder, count) in [(1, too_many), (2, too_many / 2)] {
+        for i in 0..count as u64 {
+            let mut db = [0; 32];
+            db[..8].copy_from_slice(&i.to_le_bytes());
+            let choices = GrantChoices {
+                spaces: None,
+                accepted_optional: vec![],
+                explicit_tables: vec![],
+                passed_on_name: None,
+            };
+            let (object, until) = (GrantObject::Database(db), GrantUntil::Date(expiry));
+            grants
+                .issue(
+                    holder,
+                    object,
+                    GrantSource::Prompt,
+                    until,
+                    choices,
+                    now_unix_secs(),
+                )
+                .unwrap();
+        }
+    }
+    let processes = Arc::new(Mutex::new(ProcessTable::default()));
+    let (mut app_channels, mut listeners) = (vec![], vec![]);
+    let paths = Home::paths();
+    for id in [1, 2] {
+        let (process, socket, listener) = spawn_app(
+            &paths.bwrap_path,
+            &paths.launch_bin,
+            id,
+            MountLayout::AppBinary {
+                host_binary: env!("CARGO_BIN_EXE_frt-b1-app").into(),
+            },
+            false,
+            Limits::APP_DEFAULT,
+            &["--script", "events 2", "hold"].map(Into::into),
+            &[],
+            StdioMode::Piped,
+        )
+        .unwrap();
+        processes.lock().unwrap().insert_app(id, process);
+        app_channels.push((id, socket));
+        listeners.push((ListenerOwner::App(id), listener, SyscallTracker::new()));
+    }
+    let mut broker = BrokerLoop::spawn(InitialBrokerState {
+        app_channels,
+        store_channels: vec![],
+        listeners,
+        processes: processes.clone(),
+        grants,
+        db_name_map: Default::default(),
+    })
+    .unwrap();
+    let process = |id| processes.lock().unwrap().app(id).unwrap();
+    let phase = |id| broker.app_phase(id).unwrap();
+    for id in [1, 2] {
+        until(|| phase(id) == Some(AppPhase::Running));
+        broker.set_visible(id, false).unwrap();
+        until(|| phase(id) == Some(AppPhase::Frozen));
+    }
+    assert!(now_unix_secs() < expiry, "the test is too slow");
+    let exit = process(1).wait(Duration::from_secs(8)).unwrap();
+    assert!(exit.is_some());
+    assert_eq!((phase(1), phase(2)), (None, Some(AppPhase::Frozen)));
+    broker.set_visible(2, true).unwrap();
+    assert!(process(2).wait(Duration::from_secs(5)).unwrap().is_some());
+    let (out, _) = process(2).take_output();
+    assert!(out.contains("Suspend") && out.contains("Revoked"), "{out}");
+    broker.shutdown();
+    processes.lock().unwrap().stop_all();
 }

@@ -1,8 +1,8 @@
-//! The rules for stores, with an invented clock.
+//! The rules for stores and apps, with an invented clock.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use Action::*;
-use frt_broker::life::{Action, Phase, Rules, StoreLife};
+use frt_broker::life::{Action, AppAction, AppLife, AppPhase, Phase, Rules, StoreLife};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::AtomicU64},
@@ -267,4 +267,200 @@ fn random_events_follow_the_model() {
         }
     }
     assert!(seen.iter().all(|&n| n > 10_000), "{seen:?}");
+}
+
+fn app() -> AppLife {
+    AppLife::new(100 * MS, 10 * SEC)
+}
+
+#[test]
+fn an_app_is_suspended_frozen_and_shown_again() {
+    use AppAction::*;
+    let now = Instant::now();
+    let mut app = app();
+    assert_eq!(app.phase(), AppPhase::Starting);
+    assert_eq!(app.connected(now), []);
+    assert_eq!(app.set_visible(true, now), []);
+    assert_eq!(app.next_due(), None);
+
+    // The deadline counts from the first request to hide.
+    assert_eq!(app.set_visible(false, now), [Suspend(1)]);
+    assert_eq!(app.set_visible(false, now + 50 * MS), []);
+    assert_eq!(app.next_due(), Some(now + 100 * MS));
+    assert_eq!(app.tick(now + 99 * MS), []);
+    assert_eq!(app.tick(now + 100 * MS), [Freeze]);
+    // Too late, but the app may have sent it before.
+    assert_eq!(app.ready(1), []);
+    assert_eq!((app.phase(), app.next_due()), (AppPhase::Frozen, None));
+    assert_eq!(app.set_visible(false, now), []);
+    assert_eq!(app.set_visible(true, now), [Thaw, Resume]);
+
+    // An answer to the first request does not count for the second.
+    assert_eq!(app.set_visible(false, now), [Suspend(2)]);
+    assert_eq!(app.set_visible(true, now), [Resume]);
+    assert_eq!(app.set_visible(false, now), [Suspend(3)]);
+    assert_eq!(app.ready(2), []);
+    assert_eq!(app.phase(), AppPhase::Suspending);
+    assert_eq!(app.ready(3), [Freeze]);
+}
+
+#[test]
+fn an_app_hidden_while_it_starts_is_suspended_once_it_can_save() {
+    use AppAction::*;
+    let now = Instant::now();
+    let mut quick = app();
+    assert_eq!(quick.set_visible(false, now), []);
+    assert_eq!(quick.connected(now), [Suspend(1)]);
+
+    let mut shown = app();
+    assert_eq!(shown.set_visible(false, now), []);
+    assert_eq!(shown.set_visible(true, now), []);
+    assert_eq!(shown.next_due(), None);
+    assert_eq!(shown.connected(now), []);
+    assert_eq!(shown.phase(), AppPhase::Running);
+
+    // Otherwise an app could avoid being frozen by never connecting.
+    let mut mute = app();
+    assert_eq!(mute.set_visible(false, now), []);
+    assert_eq!(mute.set_visible(false, now + SEC), []);
+    assert_eq!(mute.tick(now + 10 * SEC), [Freeze]);
+    assert_eq!(mute.set_visible(true, now), [Thaw]);
+    assert_eq!(mute.phase(), AppPhase::Starting);
+    assert_eq!(mute.set_visible(false, now), []);
+    assert_eq!(mute.tick(now + 10 * SEC), [Freeze]);
+    // Its message was already on the way.
+    assert_eq!(mute.connected(now), []);
+    assert_eq!(mute.set_visible(true, now), [Thaw, Resume]);
+}
+
+#[test]
+fn an_app_can_save_before_it_ends_unless_it_is_frozen() {
+    use AppAction::*;
+    let now = Instant::now();
+    let mut slow = app();
+    slow.connected(now);
+    slow.set_visible(false, now);
+    assert_eq!(slow.stop(now + 90 * MS), [Stop(2)]);
+    // The answer to `Suspend`.
+    assert_eq!(slow.ready(1), []);
+    assert_eq!(slow.stop(now + 95 * MS), []);
+    assert_eq!(slow.set_visible(true, now), []);
+    assert_eq!(slow.set_visible(false, now), []);
+    assert_eq!(slow.next_due(), Some(now + 190 * MS));
+    assert_eq!(slow.tick(now + 190 * MS), [Kill]);
+    assert_eq!((slow.ready(2), slow.next_due()), (vec![], None));
+
+    let mut quick = app();
+    quick.connected(now);
+    assert_eq!(quick.stop(now), [Stop(1)]);
+    assert_eq!(quick.ready(1), [Kill]);
+    assert_eq!(quick.ready(1), []);
+
+    let mut frozen = app();
+    frozen.connected(now);
+    frozen.set_visible(false, now);
+    frozen.ready(1);
+    assert_eq!(frozen.stop(now), [Kill]);
+    assert_eq!(frozen.phase(), AppPhase::Stopping);
+    assert_eq!(frozen.set_visible(true, now), []);
+}
+
+/// What the app and the kernel see. The rules are checked again from this alone.
+#[test]
+fn random_events_never_leave_a_hidden_app_running() {
+    use AppAction::*;
+    let mut seen = [0u32; 5];
+    for mut seed in 0..2_000u64 {
+        let mut life = app();
+        let mut now = Instant::now();
+        let (mut connected, mut visible, mut frozen, mut killed) = (false, true, false, false);
+        // The last request to save that still counts, whether it was to end, and its deadline.
+        let mut asked: Option<(u64, bool, Instant)> = None;
+        let mut last_number = 0;
+        let mut stopping = false;
+        // Since when a hidden app has been able to run without a request to save.
+        let mut mute_since: Option<Instant> = None;
+        for _ in 0..200 {
+            let step = [0, 1, 40, 150, 12_000][random(&mut seed) as usize % 5];
+            let then = now + (random(&mut seed) % (step + 1)) as u32 * MS;
+            now = life.next_due().map_or(then, |due| then.min(due.max(now)));
+            let mut ready = None;
+            let actions = match random(&mut seed) % 8 {
+                0 => {
+                    connected = true;
+                    life.connected(now)
+                }
+                1..=4 => {
+                    visible = random(&mut seed).is_multiple_of(2);
+                    life.set_visible(visible, now)
+                }
+                5 | 6 => {
+                    let old = random(&mut seed) % 2;
+                    ready = asked.filter(|(n, ..)| old == 0 && *n == last_number);
+                    life.ready(last_number.saturating_sub(old))
+                }
+                _ if random(&mut seed).is_multiple_of(16) => {
+                    let first = !std::mem::replace(&mut stopping, true);
+                    let actions = life.stop(now);
+                    let expected = match (first, frozen) {
+                        (false, _) => vec![],
+                        (true, true) => vec![Kill],
+                        (true, false) => vec![Stop(last_number + 1)],
+                    };
+                    assert_eq!(actions, expected);
+                    actions
+                }
+                _ => vec![],
+            };
+            for actions in [actions, life.tick(now)] {
+                for action in actions {
+                    assert!(!killed);
+                    let due = asked.is_some_and(|(.., until)| until <= now);
+                    match action {
+                        Suspend(n) | Stop(n) => {
+                            assert!(!frozen && n == last_number + 1);
+                            assert!(connected || action == Stop(n));
+                            last_number = n;
+                            asked = Some((n, action == Stop(n), now + 100 * MS));
+                        }
+                        Resume => {
+                            assert!(visible && connected && !frozen && !stopping);
+                            asked = None;
+                        }
+                        Thaw => {
+                            assert!(visible && std::mem::take(&mut frozen));
+                        }
+                        Freeze => {
+                            assert!(!visible && !frozen && !stopping);
+                            let mute = mute_since.is_some_and(|t| now >= t + 10 * SEC);
+                            assert!(ready.is_some() || due || (asked.is_none() && mute));
+                            frozen = true;
+                            asked = None;
+                        }
+                        Kill => {
+                            assert!(stopping && (frozen || ready.is_some() || due));
+                            killed = true;
+                            asked = None;
+                        }
+                    }
+                }
+            }
+            seen[life.phase() as usize] += 1;
+            // What must be true after every event.
+            assert!(asked.is_none_or(|(.., until)| until > now), "too late");
+            assert!(!stopping || killed || asked.is_some_and(|(_, stop, _)| stop));
+            if !stopping {
+                assert!(!visible || !frozen);
+                assert!(
+                    visible || frozen || !connected || asked.is_some(),
+                    "runs hidden"
+                );
+            }
+            let mute = !visible && !connected && !frozen && !stopping;
+            mute_since = mute.then(|| mute_since.unwrap_or(now));
+            let due = asked.map(|(.., until)| until);
+            assert_eq!(life.next_due(), due.or(mute_since.map(|t| t + 10 * SEC)));
+        }
+    }
+    assert!(seen.iter().all(|&n| n > 5_000), "{seen:?}");
 }

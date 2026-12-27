@@ -1,7 +1,9 @@
-//! Rules for the life of a store: when it starts, ends and starts again. No clock, files or
-//! processes. Events and times go in, and the loop does what comes out.
+//! Rules for the life of a store: when it starts, ends and starts again. And for the life of an app:
+//! when it is suspended, frozen and stopped. No clock, files or processes. Events and times go in,
+//! and the loop does what comes out.
 //!
-//! Each start has a number of its own. Reports with an old number change nothing.
+//! Each start of a store, and each request to an app to save, has a number of its own. Reports with
+//! an old number change nothing.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -267,6 +269,177 @@ impl<W: Copy> StoreLife<W> {
     fn was_running(&mut self, since: Instant, now: Instant) {
         if now.saturating_duration_since(since) >= self.rules.healthy {
             self.failures = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppAction {
+    /// Ask the app to save. It answers with this number.
+    Suspend(u64),
+    Resume,
+    Freeze,
+    Thaw,
+    /// Ask the app to save and end.
+    Stop(u64),
+    Kill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppPhase {
+    /// It has not connected to the broker yet.
+    Starting,
+    Running,
+    /// Hidden, and still saving.
+    Suspending,
+    Frozen,
+    /// It was asked to end, or killed.
+    Stopping,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AppState {
+    Starting { freeze_at: Option<Instant> },
+    Running,
+    Suspending { until: Instant },
+    Frozen,
+    Stopping { until: Option<Instant> },
+}
+
+/// One process of an app.
+#[derive(Debug)]
+pub struct AppLife {
+    save: Duration,
+    start: Duration,
+    state: AppState,
+    /// Events can be sent. Before that, a hidden app can only be frozen without a warning.
+    connected: bool,
+    visible: bool,
+    /// Of the last `Suspend` or `Stop`.
+    number: u64,
+}
+
+impl AppLife {
+    /// A visible app that has just been started. It has `save` for saving, and if it is hidden
+    /// before it connects, `start` for connecting.
+    #[must_use]
+    pub fn new(save: Duration, start: Duration) -> Self {
+        Self {
+            save,
+            start,
+            state: AppState::Starting { freeze_at: None },
+            connected: false,
+            visible: true,
+            number: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> AppPhase {
+        match self.state {
+            AppState::Starting { .. } => AppPhase::Starting,
+            AppState::Running => AppPhase::Running,
+            AppState::Suspending { .. } => AppPhase::Suspending,
+            AppState::Frozen => AppPhase::Frozen,
+            AppState::Stopping { .. } => AppPhase::Stopping,
+        }
+    }
+
+    fn suspend(&mut self, now: Instant) -> Vec<AppAction> {
+        self.number += 1;
+        self.state = AppState::Suspending {
+            until: now + self.save,
+        };
+        vec![AppAction::Suspend(self.number)]
+    }
+
+    pub fn connected(&mut self, now: Instant) -> Vec<AppAction> {
+        self.connected = true;
+        match self.state {
+            AppState::Starting { .. } if self.visible => self.state = AppState::Running,
+            AppState::Starting { .. } => return self.suspend(now),
+            _ => {}
+        }
+        vec![]
+    }
+
+    pub fn set_visible(&mut self, visible: bool, now: Instant) -> Vec<AppAction> {
+        self.visible = visible;
+        match &mut self.state {
+            AppState::Starting { freeze_at } => {
+                *freeze_at = (!visible).then(|| freeze_at.unwrap_or(now + self.start));
+                vec![]
+            }
+            AppState::Running if !visible => self.suspend(now),
+            AppState::Suspending { .. } if visible => {
+                self.state = AppState::Running;
+                vec![AppAction::Resume]
+            }
+            AppState::Frozen if visible && self.connected => {
+                self.state = AppState::Running;
+                vec![AppAction::Thaw, AppAction::Resume]
+            }
+            AppState::Frozen if visible => {
+                self.state = AppState::Starting { freeze_at: None };
+                vec![AppAction::Thaw]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The app has saved what the request with this number asked for.
+    pub fn ready(&mut self, number: u64) -> Vec<AppAction> {
+        match self.state {
+            AppState::Suspending { .. } if number == self.number => {
+                self.state = AppState::Frozen;
+                vec![AppAction::Freeze]
+            }
+            AppState::Stopping { until: Some(_) } if number == self.number => {
+                self.state = AppState::Stopping { until: None };
+                vec![AppAction::Kill]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// End the app. A frozen one has already saved.
+    pub fn stop(&mut self, now: Instant) -> Vec<AppAction> {
+        match self.state {
+            AppState::Stopping { .. } => vec![],
+            AppState::Frozen => {
+                self.state = AppState::Stopping { until: None };
+                vec![AppAction::Kill]
+            }
+            _ => {
+                self.number += 1;
+                let until = Some(now + self.save);
+                self.state = AppState::Stopping { until };
+                vec![AppAction::Stop(self.number)]
+            }
+        }
+    }
+
+    /// Do what is due.
+    pub fn tick(&mut self, now: Instant) -> Vec<AppAction> {
+        if self.next_due().is_none_or(|due| due > now) {
+            return vec![];
+        }
+        if matches!(self.state, AppState::Stopping { .. }) {
+            self.state = AppState::Stopping { until: None };
+            vec![AppAction::Kill]
+        } else {
+            self.state = AppState::Frozen;
+            vec![AppAction::Freeze]
+        }
+    }
+
+    /// When to call [`AppLife::tick`] at the latest.
+    #[must_use]
+    pub fn next_due(&self) -> Option<Instant> {
+        match self.state {
+            AppState::Starting { freeze_at: due } | AppState::Stopping { until: due } => due,
+            AppState::Suspending { until } => Some(until),
+            AppState::Running | AppState::Frozen => None,
         }
     }
 }

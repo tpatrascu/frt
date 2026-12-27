@@ -1743,56 +1743,52 @@ fn live_broker_loop_one_second_date_expiry_revokes_parent_and_passed_on_child() 
 
 #[test]
 fn revocation_before_the_peer_hello_waits_for_version_negotiation() {
-    for version in [1, BROKER_VERSION] {
-        let (broker, app) = ChannelPair::service_to_app().unwrap();
-        let db = synthetic_fixed_db_id("tasks");
-        let mut grants = GrantTable::new();
-        let grant = grants
-            .issue(
-                1,
-                GrantObject::Database(db),
-                GrantSource::Prompt,
-                GrantUntil::Revoked,
-                GrantChoices {
-                    spaces: None,
-                    accepted_optional: vec![],
-                    explicit_tables: vec![],
-                    passed_on_name: None,
-                },
-                now_unix_secs(),
-            )
-            .unwrap();
-        let mut bloop = BrokerLoop::spawn(InitialBrokerState {
-            app_channels: vec![(1, broker)],
-            store_channels: vec![],
-            listeners: vec![],
-            processes: Arc::new(Mutex::new(ProcessTable::default())),
-            grants,
-            db_name_map: HashMap::from([("tasks".into(), db)]),
-        })
+    let (broker, app) = ChannelPair::service_to_app().unwrap();
+    let db = synthetic_fixed_db_id("tasks");
+    let mut grants = GrantTable::new();
+    let grant = grants
+        .issue(
+            1,
+            GrantObject::Database(db),
+            GrantSource::Prompt,
+            GrantUntil::Revoked,
+            GrantChoices {
+                spaces: None,
+                accepted_optional: vec![],
+                explicit_tables: vec![],
+                passed_on_name: None,
+            },
+            now_unix_secs(),
+        )
         .unwrap();
-        // Force revocation before the broker knows whether this peer supports events.
-        assert!(!bloop.revoke_grant(grant).is_empty());
-        let driver = AppLoop::spawn(|| {}).unwrap();
-        let channel = driver.add_channel(app, version, ChannelMode::AppToService);
-        assert_eq!(channel.wait_handshake(), Ok(version));
-        let client = BrokerClient::new(channel);
-        assert!(matches!(
-            client.request_database("tasks".into()).unwrap(),
-            BrokerRequestDatabaseReply::Denied
-        ));
-        let channel = client.into_inner();
-        if version >= 2 {
-            assert_eq!(
-                wait_for_revoked_event(&channel, Duration::from_secs(2)),
-                BrokerEvent::Revoked { grant }
-            );
-        }
-        assert!(channel.try_recv_event().is_none());
-        channel.close();
-        driver.shutdown();
-        bloop.shutdown();
-    }
+    let mut bloop = BrokerLoop::spawn(InitialBrokerState {
+        app_channels: vec![(1, broker)],
+        store_channels: vec![],
+        listeners: vec![],
+        processes: Arc::new(Mutex::new(ProcessTable::default())),
+        grants,
+        db_name_map: HashMap::from([("tasks".into(), db)]),
+    })
+    .unwrap();
+    // Force revocation before the broker knows that this peer has connected.
+    assert!(!bloop.revoke_grant(grant).is_empty());
+    let driver = AppLoop::spawn(|| {}).unwrap();
+    let channel = driver.add_channel(app, BROKER_VERSION, ChannelMode::AppToService);
+    assert_eq!(channel.wait_handshake(), Ok(BROKER_VERSION));
+    let client = BrokerClient::new(channel);
+    assert!(matches!(
+        client.request_database("tasks".into()).unwrap(),
+        BrokerRequestDatabaseReply::Denied
+    ));
+    let channel = client.into_inner();
+    assert_eq!(
+        wait_for_revoked_event(&channel, Duration::from_secs(2)),
+        BrokerEvent::Revoked { grant }
+    );
+    assert!(channel.try_recv_event().is_none());
+    channel.close();
+    driver.shutdown();
+    bloop.shutdown();
 }
 
 #[test]
