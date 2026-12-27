@@ -1,19 +1,21 @@
 # FRT: what changes in the store with fdb part 5
 
 **Status.** Partly implemented. See the [implementation plan](../plans/improvements_for_fdb1_plan.md) for the remaining work and checks.
-**Scope.** The [store](frt_store.md) and [part 5 of the fdb improvements](../../fdb/specs/frt_improvements_5.md#6-for-frt). Reviewed against FRT `47fd902` with both fdb crates updated to `312142a`. Checked again at FRT `41d12c0` with fdb `66196af`, which adds FI-26: [results](#checked-with-fdb-66196af). The fix for failed syncs was checked at FRT `d2ec508` with fdb `51f530f`: [results](#checked-with-fdb-51f530f).
+**Scope.** The [store](frt_store.md) and [part 5 of the fdb improvements](../../fdb/specs/frt_improvements_5.md#6-for-frt). Reviewed against FRT `47fd902` with both fdb crates updated to `312142a`. Checked again at FRT `41d12c0` with fdb `66196af`, which adds FI-26: [results](#checked-with-fdb-66196af). The fix for failed syncs was checked at FRT `d2ec508` with fdb `51f530f`: [results](#checked-with-fdb-51f530f), and the repair of partly written pages at FRT `3b541c8` with fdb `1b7c30a`: [results](#checked-with-fdb-1b7c30a).
 
-**Upgrade warning.** The new fdb rejected a [test database checkpointed by the old version](../plans/improvements_for_fdb1_plan.md) with `CorruptWal`. Preserve existing files and use a fresh database for testing. `66196af` does not change the files again.
+**Upgrade warning.** The new fdb rejected a [test database checkpointed by the old version](../plans/improvements_for_fdb1_plan.md) with `CorruptWal`. Preserve existing files and use a fresh database for testing. `66196af` and `51f530f` do not change the files again.
+
+**Before updating to fdb `1b7c30a`,** end all transactions, run `CHECKPOINT` with the old version and close the database. The new version cannot read the old records of changed rows in `wal.log`. It takes them for a damaged end and **drops these changes without an error**. After a checkpoint, the log has none of them. For test databases, a fresh one is enough.
 
 ## Summary
 
 | # | Change | Status |
 | --- | --- | --- |
-| [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done. `66196af` needs no change in the code, `51f530f` only in two tests |
+| [1](#1-build-with-the-current-fdb) | Build with fdb main at `312142a` | Done. `66196af` needs no change in the code, `51f530f` only in two tests, `1b7c30a` nothing |
 | [2](#2-open-the-database-again-after-a-failed-write) | Stop writes when recovery is required or the outcome is unknown | [Phases B and C done](../plans/improvements_for_fdb1_results.md). Automatic restart belongs to [broker B3](frt_broker.md) |
 | [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | [Phase E done](../plans/improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
 | [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | [Phase F done](../plans/improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works): second batch stays for end detection without extra credit |
-| [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **Done** with fdb `51f530f`: [change and test in the store](#the-change-in-the-store) |
+| [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **Done** with fdb `51f530f`: [change and test in the store](#the-change-in-the-store). [Partly written pages](#partly-written-pages) are repaired since `1b7c30a` |
 | [6](#6-live-queries-that-fdb-can-skip) | Measure that fdb skips live queries that a commit does not concern | New, for store S2. FI-26 is available |
 
 FI-21 now contains panics while computing views. [Store S2](../plans/store_s2_plan.md) can use this and FI-19. Its eviction handling needs to recognize `EvictionReason::Panicked` and keep the text private.
@@ -153,13 +155,34 @@ The files keep their format. Commits that were lost before do not come back.
 
 In an earlier run, `no_limit_can_be_exceeded_alone` in `hostile` failed once for a reason that was not recorded. With several runs at the same time, tests of this program exceed their time limits, with `66196af` too.
 
+### Partly written pages
+
+**Fixed in fdb `1b7c30a`** on 2026-12-27 ([bug report](../../fdb/review/51f530f/BUG_REPORT.md#fix)). If the power failed while a page of 32 KB was being written, some of its blocks could be old and others new. The database then could not be opened any more, and failed with `CorruptPage` every time, also without a failed sync. Now fdb repairs such a page from the log.
+
+- **The store needs no change.**
+- **The log grows faster,** because it also gets the old values of changed bytes. In the measurements of fdb, a commit of one row took 0.53 KB instead of 0.28 KB, and 1.47 KB instead of 0.40 KB with two indexes. So the store reaches `max_log_bytes` sooner and makes checkpoints more often.
+- **`CorruptPage` now means other damage,** for example by a faulty disk. One rare case after a power failure remains: a page of which only hints about visibility have changed, on a disk that does not even write 4 KB as a whole.
+
+### Checked with fdb `1b7c30a`
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt`, `cargo check --workspace --all-targets`, `cargo clippy` for the store, sync and broker | No errors or warnings |
+| Unit tests of `frt-store` and `frt-sync`, `in_process` of `frt-app` | 147, 116 and 16 passed, 4 of the store are ignored by default and were not run |
+| `failed_sync`, `hostile`, `memory` and `idle`, with the idle test of one minute | 10 passed, one ignored in `hostile` was not run |
+| All tests of `frt-broker` except the release measurements | Passed, one of them not every time, see below |
+| All 30 unit tests of `frt-sim` | Passed, three of them in a release build, because they take too long in a debug build |
+
+**Two tests failed once** while other suites ran at the same time. fdb `1b7c30a` is not the cause:
+
+- **`a_store_that_cannot_write_asks_to_be_opened_again`** in [b3.rs](../crates/frt-broker/tests/b3.rs) ran into the limit of 8 s for the app. It normally takes about 5.5 s. In other runs, the app opened its channel three times instead of two, but every row was there. That happened in 2 of 40 runs, and with fdb `51f530f` in 1 of 40.
+- **`the_next_query_is_not_cancelled_too`** of the store: installing the app took longer than its limit of 20 ms for a query. Afterwards, 150 of 150 runs passed with each of the two versions.
+
 ### What is left
 
-For [phase D](../plans/improvements_for_fdb1_plan.md#5-d--replace-the-store-process-with-b3):
-
-- **Opening can fail with `Io`** if the disk still has a problem. Trying again later loses nothing, so the planned waiting times fit.
-- **Opening after a crash takes longer:** with a log of 64 MB, which is also the default of `max_log_bytes`, about 345 ms instead of 147 ms.
-- **`CorruptPage` remains possible** after a power failure in the middle of writing a page, also without a failed sync. This is a separate fault in fdb and still open. Trying again does not help, so the broker should report it instead of restarting the store again and again.
+- **Opening can fail with `Io`** if the disk still has a problem. Trying again later loses nothing. The broker does that since [phase C of B3](../plans/broker_b3_results.md#c--stores-on-demand-idle-stop-and-restart), with growing pauses and only if somebody asks for the store.
+- **Trying again does not help against `CorruptPage`.** The broker uses the same pauses for it, changes nothing in the files, and gives the reason in `Broker::store_status`. Nobody tells the user yet.
+- **Opening after a crash takes longer** than before `51f530f`: with a log of 64 MB, which is also the default of `max_log_bytes`, about 345 ms instead of 147 ms.
 
 Stopping after every `Io` instead is still not advised, because a full disk would then also close the store.
 

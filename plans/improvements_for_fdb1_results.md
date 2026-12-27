@@ -156,3 +156,5 @@ Per the plan's decision rule, `Begun::second` is retained in [reader.rs](../crat
 Phase D connects the reopen signal to the host and broker for automatic process replacement. The B3 sandbox checks belong to that phase. An embedded host must still close and reopen its store.
 
 **Failed syncs** are handled with fdb `51f530f`: [change and checks](../specs/improvements_for_fdb1.md#the-change-in-the-store).
+
+**Partly written pages** are repaired by fdb `1b7c30a`, without a change in the store: [checks and what to do before updating](../specs/improvements_for_fdb1.md#partly-written-pages).
