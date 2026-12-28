@@ -1,6 +1,6 @@
 # Implementation order
 
-Master execution plan across all FRT components, following the milestones in the [runtime design](../specs/frt_design_v1.md#13-order-of-work) and the step breakdowns in each component specification. Updated **2026-12-27**.
+Master execution plan across all FRT components, following the milestones in the [runtime design](../specs/frt_design_v1.md#13-order-of-work) and the step breakdowns in each component specification. Updated **2026-12-28**.
 
 - **Detailed acceptance criteria:** [IPC](../specs/frt_ipc.md), [sandbox](../specs/frt_sandbox.md#9-decided), [broker](../specs/frt_broker.md#8-order-of-work), [store](../specs/frt_store.md#12-order-of-work), [sync](../specs/frt_sync.md#13-order-of-work), [app library](../specs/frt_app.md#10-order-of-work), [UI](../specs/frt_ui.md#8-order-of-work), and [optional servers](../specs/frt_server.md#10-order-of-work).
 - **Versioning rule:** while in R&D, update V1 in place without backwards-compatibility layers ([policy](../AGENTS.md#backwards-compatibility-policy)).
@@ -29,15 +29,15 @@ Master execution plan across all FRT components, following the milestones in the
 | --- | --- | --- | --- | --- | --- |
 | **[S2](store_s2_plan.md)** | M1 | Live query groups, FI-19 lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | S1, fdb 5, B1–B3 | Y3 (Phases C, F) | Ready; D1–D7 accepted |
 | **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3 (recommended after **S2**) | S2, B4 (broker loop/proto) | Plan written; D1–D10 accepted. Waiting on `sudo`, k8s test def |
-| **Y4** | M2 | Receipts, absent devices, log shortening, `LtHash16` copy comparison, moving the home, 6-partner mesh (1,000 devices) | Y3 | S3b, Y5 | Not planned |
-| **A2** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | A1, S2, Y3, B2 | A3 | Not planned |
-| **U2** | M3 | UI service (`Profile::Ui`): Wayland windows/tabs/panes, subsurfaces, scrolling, popups, IME/clipboard/AccessKit, sync status, prompts UI, invite/pairing UI | U1, B3, S2, Y3 (for status/invites/pairing) | U3 | Not planned; coordinate prompt IPC with B4 |
-| **B4** | M3 | Permission prompts, data-flow graph (sources -> drains -> audience), `PickFile`, `OpenPane` | B3, Y3 (space membership/audience) | Y3 (Phase F), B5, B6 | Not planned; coordinate prompt IPC with U2 |
+| **[Y4](sync_y4_plan.md)** | M2 | **Passing on changes of others (phase A), names (phase B)**, receipts, absent devices, log shortening, `LtHash16` copy comparison, moving the home, 6-partner mesh (1,000 devices) | Y3 | S3b, S5, Y5, O1 (phases C, D) | Plan written; D1–D9 proposed, waiting on you. O1 needs phase A, and U2 and B4 need phase B, so these two come first |
+| **[A2](app_a2_plan.md)** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | Phases A–C: A1, B2 (**can start now**). D, E: Y3 (phase C). F: S2 (phase D) | A3 | Plan written; D1–D9 proposed, waiting on you |
+| **[U2](ui_u2_plan.md)** | M3 | UI service (`Profile::Ui`): Wayland windows/tabs/panes, subsurfaces, scrolling, popups, IME/clipboard/AccessKit, sync status, prompts UI, invite/pairing UI | Phases A–E: U1, B3, S2. F: contract of B4. G: Y3, Y4 (phase B) | U3, Y4 (phase G) | Plan written; D1–D11 proposed, waiting on you, and on a laptop with GNOME for power and real displays |
+| **[B4](broker_b4_plan.md)** | M3 | Permission prompts, data-flow graph (sources -> drains -> audience), `PickFile`, `OpenPane` | B3, Y3 (space membership/audience), Y4 (phase B, for names) | Y3 (Phase F), B5, B6 | Plan written; D1–D9 proposed, waiting on you. Fixes the [contract with U2](broker_b4_plan.md#31-the-contract-with-the-ui-service) |
 | **A3** | M3 | Drafts, session state, 100 ms `Suspend`/`Stop` persistence, undo, `#[command(retry)]`, conflict surfacing, `done_when` status | A2, B3, Y3 (Y4 for `Received`) | A2, A4 | Not planned; coordinate staging/drafts with U3 |
 | **U3** | M3 | Staged edits, held rows when teammates edit a list, conflict display, first usable shared table app | U2, A3, S2, Y3 | U2 | Not planned |
 | **A4** | M3 | Developer CLI: `frt run` (real sandbox + live reload), `frt inspect`, `frt check` (schema/query/migration checks) | A3, B3, U2 (S3b for full migration checks) | A3 | Not planned |
-| **O1** | M4 (can start after M2/Y3) | `frt-server`: encrypted mailbox and iroh relay (multi-tenant limits, no open relay) | Y3 | O2 | Not planned |
-| **S5** | M4 | Large objects: raw + app-divided parts, `objects/` storage, `GetPart`/`GetRange`, ref-count cleanup | S2 (`store.frt` + IPC buffers); Y3/Y4 for sync transfer | S3b, S4 | Not planned |
+| **[O1](server_o1_plan.md)** | M4 (can start after M2/Y3) | `frt-server`: encrypted mailbox and iroh relay (multi-tenant limits, no open relay) | Phases A, B: none. From C: Y3, **Y4 (phase A)** | O2, Y4 (phases C, D) | Plan written; D1–D9 proposed, waiting on you, and on a rented computer for the last phase |
+| **[S5](store_s5_plan.md)** | M4 | Large objects: raw + app-divided parts, `objects/` storage, `GetPart`/`GetRange`, ref-count cleanup | S2 (`store.frt` + IPC buffers); Y3 (phase C) for rows of other devices; B4 (phase E) for picked files. Transfer between devices is Y5 | Y4, S3b, S4, Y5, O3 | Plan written; D1–D9 proposed, waiting on you |
 | **U4** | M4 | Per-app locked GPU process (`Profile::Gpu`, `wgpu`/`naga`), Wayland `dmabuf`/`syncobj` layers, pointer capture, streaming large 3D models in parts | U2 (and **S5** for streaming 20 GB models in parts) | U5 | Not planned |
 | **S3b** | M5 (or late M4) | Schema version switching per space, side-by-side table versions, 5,000-row migrations, package attached as large object, broker schema-update support | Y3 (S3a), S5 (for attached package), B2 | S4, S5, Y4 | Not planned |
 | **B5** | M5 | App-to-app channels, passing on narrower grants (`PassOn`), broker-sealed buffers (`NewBuffer`/`SendBuffer`), combining grants | B4 | B4, B6 | Not planned |
@@ -82,8 +82,9 @@ flowchart TD
     M0 --> M1 --> M2_Y3
     M2_Y3 --> M2_Y4
     M2_Y3 --> M2_A2
-    M2_Y3 --> M4_O1
+    M2_Y4 -->|"phase A"| M4_O1
     M2_Y3 --> M3_U2
+    M2_Y4 -->|"phase B"| M3_U2
     M2_A2 --> M3_A3U3
     M3_U2 --> M3_A3U3
     M3_U2 --> M4_U4
@@ -116,6 +117,8 @@ flowchart TD
 - **Safe parallel prep for M2 (optional):**
   - Define Y3's Phase I Kubernetes test. Its decisions D1–D10 are accepted.
   - Run Y3's standalone, non-overlapping checks: Phase E.1 (iroh mDNS local discovery in network namespaces), Phase D (`frt-net/src/links.rs` pure state machine), or Phase B (`frt-sync` persisted key wraps & split snapshot).
+  - Run [A2](app_a2_plan.md) phases A–C (`frt new`, `frt build`, keys). They only need A1 and B2.
+  - Run [O1](server_o1_plan.md) phases A–B (the mailbox without devices). They are new crates.
   - **Do not** start Y3 Phases C or F until S2 is merged (shared edits in `writer.rs`, `store_host.rs`, `serve.rs`, and `broker.frt`).
 
 ### Milestone 2 — Make two devices work
@@ -124,13 +127,13 @@ flowchart TD
 
 - **Step 2a (sequential gate):** `Y3` (includes `S3a`).
   - Inside `Y3`, Phase C (`frt-store` signing & sync) and Phases D/E (`frt-net` rules + iroh) do not depend on each other and can proceed in parallel after Phase A/B before joining in Phase F.
-- **Step 2b (parallel tracks once Y3 lands):**
+- **Step 2b (parallel tracks once Y3 lands).** Y4 begins with its phases A and B, which are small, because O1, U2 and B4 wait for them:
 
   | Track | Step | Touches |
   | --- | --- | --- |
   | **Track A** | **Y4** | `frt-sync`, `frt-net`, `frt-store/src/sync.rs` |
   | **Track B** | **A2** | `frt-app`, `frt-app-macros`, `frt-package` / CLI (`frt build`, `frt test`) |
-  | **Track C (early M4)** | **O1** | New `frt-server` crate (mailbox + iroh relay; only needs Y3) |
+  | **Track C (early M4)** | **O1** | New `frt-server` and `frt-box` crates. Phases C and D also touch `frt-net` and `frt-sync`: after Y4 phase A, and not at the same time as its other phases |
   | **Track D (early M3)** | **U2 core** | New UI service crate (Wayland windows, tabs, panes, layers; only needs U1 + B3 + S2) |
 
 ### Milestone 3 — Build a usable shared app
@@ -214,8 +217,8 @@ When running work in parallel (separate branches or agents), keep changes to eac
 
 | Hotspot | Steps that touch it | Rule |
 | --- | --- | --- |
-| `frt-store` (`writer.rs`, `own.rs`, `serve.rs`, `store.frt`) | S2, Y3 (Phase C), S5, S3b, S4, Y5, O3 | Never run two store-modifying steps concurrently |
-| `frt-broker` (`serve.rs`, `life.rs`, `store_host.rs`, `broker.frt`) | S2 (Phase D), Y3 (Phase F), B4, B5, B6 | Serialize broker changes; B4 and U2 can run in parallel once their prompt IPC contract is fixed |
-| `frt-sync` / `frt-net` | Y3, Y4, Y5, Y6 | Sequential along the sync chain; O1 can proceed after Y3 freezes the wire format |
+| `frt-store` (`writer.rs`, `own.rs`, `serve.rs`, `store.frt`) | S2, Y3 (Phase C), Y4, S5, S3b, S4, Y5, O3 | Never run two store-modifying steps concurrently |
+| `frt-broker` (`serve.rs`, `life.rs`, `store_host.rs`, `broker.frt`) | S2 (Phase D), Y3 (Phase F), Y4 (Phase B), B4, U2 (Phase G), B5, B6 | Serialize broker changes; B4 and U2 can run in parallel on their [contract](broker_b4_plan.md#31-the-contract-with-the-ui-service) (`shell.frt`), until phase G of U2 adds pairing |
+| `frt-sync` / `frt-net` | Y3, Y4, O1 (Phases C, D), U2 (Phase G), Y5, Y6 | Sequential along the sync chain. O1 and U2 take a turn in it with these phases, after Y4 phases A and B |
 | `frt-ui` / UI service / `frt-gpu` | U2, U3, U4, U5 | U3 and U4 can run in parallel after U2; U5 follows U4 + U3 |
 | `frt-app` / CLI | A2, A3, A4, A5 | Sequential along the app-library chain; runs cleanly in parallel with broker, UI service, and server work |

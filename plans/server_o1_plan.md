@@ -1,0 +1,318 @@
+# Implementation plan: mailbox server with relay
+
+- **Specification:** [optional servers](../specs/frt_server.md), sections [2](../specs/frt_server.md#2-rules-for-both), [4](../specs/frt_server.md#4-server-for-the-mailbox) and [9](../specs/frt_server.md#9-operation), and step O1 of its [order of work](../specs/frt_server.md#10-order-of-work)
+- **Depends on:** [Y3](sync_y3_plan.md#31-what-other-plans-can-build-on) (connections, broker, contacts) and [phase A of Y4](sync_y4_plan.md#5-a--passing-on-the-changes-of-others). Without that phase, a device drops every change that its author does not bring in person, so a mailbox would be useless. Phases A and B, the server alone, need neither
+- **Overlaps:** phases C and D change `frt-net`, `frt-sync` and the sandbox of the sync service, so not at the same time as Y4
+- **Database:** the latest `main` of `fdb`, on the server too
+- **Results:** record them in `server_o1_results.md` in this directory
+- **Decided:** nothing yet. D1 to D9 are proposals ([section 4](#4-decisions)). D2, D3 and D5 change what the spec says
+- **Waiting on you:** D1 to D9. For phase G a rented computer with a public address, and `sudo` for the test network, as in Y3
+
+## 1. Goal
+
+Two people work together although their computers are never switched on at the same time, and although both are behind a router. The server in between can read nothing.
+
+**Done when**
+
+- Ana sends a change and switches off, then Bob switches on and has it. What exactly he has then depends on the home, see below,
+- two devices behind different routers find each other, directly if possible, otherwise through the relay,
+- a copy of the server's disk contains no readable text and no key of a person or name of a space,
+- a device of one team can neither find a space of another team nor open one, and nobody without a registered space can use the server at all,
+- the server can be switched off, lose everything, or lie, and no device ends up with wrong or missing data once it meets another device,
+- all other tests pass without any server,
+- every planted mistake of [phase F](#10-f--prove-that-it-holds) is found.
+
+**What Bob has, depending on the home.** Only the home gives a change its place in the order ([sync](../specs/frt_sync.md)). In O1, the home is always a device:
+
+| Home | Ana's change on Bob's device |
+| --- | --- |
+| Ana's device | Confirmed, visible |
+| Bob's device | He gives it its number. Confirmed, visible |
+| Eva's device, which is off | It is there, but **not visible** until Eva's device was on once. Then it comes from the mailbox, also if Ana and Eva are both off again |
+
+So a team whose home is a laptop still waits for it. The server as home solves this, and that is O2. **I would show this in the interface** ("Waiting for Eva's laptop"), which `SpaceState.home` and `home_last_seen` of Y4 allow.
+
+| Part of this step | Not part of it | Comes in |
+| --- | --- | --- |
+| Keeping encrypted messages until all have them, at most 30 days | Server as home, backups, recovery code | O2 |
+| Relay, and learning the own public address | Large objects | O2, with [S5](store_s5_plan.md) |
+| Accounts, limits, separate teams | Payment | Not planned |
+| Entering and removing a server, per space | Moving to another one while people edit | O4 |
+| Program, container, updates, monitoring | A server that can read | O3 |
+
+| Phase | Content | Depends on |
+| --- | --- | --- |
+| **A** | Mailbox without a network: what is kept, for whom, how long | |
+| **B** | Server program: connections, accounts, limits | A |
+| **C** | Devices use the mailbox | B, Y4 A |
+| **D** | Relay and public addresses | B |
+| **E** | Operation: installing, updating, monitoring | B |
+| **F** | Random runs, hostile servers and clients, planted mistakes | A to E |
+| **G** | Measurements over the internet, and decision | F |
+
+## 2. What was checked beforehand
+
+I read `iroh` and `iroh-relay` 1.7.0 and ran two small programs with a relay and four devices, all on this computer, with direct connections switched off.
+
+**The relay**
+
+| Fact | Consequence |
+| --- | --- |
+| `iroh-relay` can be used as a library. It asks a function of ours for each device that connects | Only devices of registered spaces get in |
+| Two devices on the list: connected after 3.9 ms, 16 MB in 0.3 s. A device that is not on the list reached nobody in 6 s, and nobody reached it | Works |
+| A device that is taken off the list keeps its connection. `clients().disconnect(key)` ends it at once, and it could not return | Do both when somebody is removed |
+| **The relay does not separate teams.** A device of another team that was on the list too got a connection in 3.7 ms, because it knew the key | The spec asks for more than that. Three ways, see below |
+| Limits: bytes per second and device exist. Limits for new connections exist as settings, but the documentation says that they do nothing | We count connections ourselves, before the relay sees them |
+| **`http://` works without a certificate.** Contents are encrypted between the devices anyway. The keys of the devices are visible to whoever listens | Enough for a small computer in an office. A public server uses a certificate |
+
+**Three ways to separate teams at the relay**
+
+| | How | Result |
+| --- | --- | --- |
+| One relay for all registered devices | As above | Another team's device can knock if it knows the connection key, which is random and never shown. The device behind it refuses, because the certificate is missing ([Y3](sync_y3_plan.md#31-what-other-plans-can-build-on)) |
+| One relay per team, chosen by a token | I built it: one port, and the token decides which `RelayService` gets the connection. Same team connected in 1.8 ms. Other team and wrong token: nothing in 5 s | **Real separation, but iroh has one token per address.** A person who is in two teams on the same server could only talk to one of them |
+| Ask for each pair | iroh has no place for it. A small change in the library | The right one in the long run |
+
+**Direct connections through a router**
+
+| Fact | Consequence |
+| --- | --- |
+| A device has to know its address as seen from outside. iroh asks the relay for that, on **a second port (UDP 7842) that insists on a certificate** | That would mean two more things to set up for a small server |
+| An endpoint can be told its address: `add_external_addr` | **Our server can simply say it,** because it sees the address of each device that is connected directly ([D3](#4-decisions)) |
+| The [sandbox of Y3](sync_y3_plan.md#10-f--sandbox-and-broker) allows no TCP and no names. The relay needs both | A small extension: TCP only to the port of the server, and the broker looks up the name |
+
+**The messages**
+
+| Fact | Consequence |
+| --- | --- |
+| `Envelope`s are encrypted and signed, `OrderBatch`es are signed by the home. Any member may pass both on | The server needs to understand neither. It keeps numbered pieces of bytes |
+| The hidden name of a space (`space_tag`) changes with each epoch | The list has to be registered again whenever somebody leaves |
+| A device that was off during such a change knows only the old name | The message with the new key must be found under the old one |
+| `Have` says what a device lacks, but Y4 changes its contents | The mailbox gets calls of its own that do not depend on `Have` ([D1](#4-decisions)) |
+
+**Not checked**
+
+- Real routers. Whether an address that our server reports is enough for a direct connection. Phase D begins with this.
+- Networks that block UDP completely.
+- More than four devices. How many spaces fit on a small computer.
+- 386 packages are in the tree of iroh with its relay. I have not read them.
+
+## 3. Structure
+
+```text
+frt/crates/
+  frt-box/                 new: the calls between device and server, and the rules
+    src/message.rs         List, Put, Get, Done, ... Checked like every message
+    src/shelf.rs           what is kept for whom, and when it goes. Pure, no clock, no disk
+    src/account.rs         signed lists, limits. Pure
+  frt-server/              new: the program
+    src/main.rs            setup, code for the first start, settings
+    src/disk.rs            keeps the shelf in fdb
+    src/node.rs            iroh, connections, who may do what
+    src/relay.rs           iroh-relay and its list
+    src/watch.rs           numbers for monitoring
+    server.service, Containerfile
+  frt-net/src/mailbox.rs   the server as a partner of a device
+  frt-sync/src/governance.rs   SetServer
+  frt-sim/src/mailbox.rs   random runs, `--test mailbox`
+```
+
+```mermaid
+sequenceDiagram
+    participant A as Ana (home)
+    participant M as Server
+    participant B as Bob
+    A->>M: Register(tag, list of keys), signed for the account
+    A->>A: change, confirmed at once
+    A->>M: Put(log of the space, 18, bytes)
+    M->>M: saved
+    M-->>A: Ok
+    Note over A: switches off
+    B->>M: List(tag, what I have)
+    M-->>B: log: up to 18
+    B->>M: Get(log, from 18)
+    M-->>B: bytes
+    B->>B: check signatures, decrypt, save
+    B->>M: Done(log, 18)
+    M->>M: all on the list have it: delete
+```
+
+### 3.1 The calls
+
+A connection of its own (`ALPN frt/box/1`) from the device to the server. iroh proves both keys.
+
+```text
+Register(list)                       -> Ok | Refused | LimitReached
+  // SpaceList { account, tag, number, keys: [connection key], replaces: tag? }, signed
+
+Hello(tag)                           -> Welcome(your address, limits) | Unknown
+List(tag, have: [(stream, number)])  -> [(stream, first, last)]
+Put(tag, stream, number, bytes)      -> Ok | Full | TooLarge
+Get(tag, stream, from, max bytes)    -> [(number, bytes)]
+Done(tag, stream, number)
+event News(tag, stream, last)        @coalesce
+```
+
+- **A stream is a random-looking name of 32 bytes,** computed from the tag and what it contains: the envelopes of one author, the log of one term, or the contacts and keys. The server cannot tell which it is.
+- **Three kinds of keeping:** numbered pieces (envelopes, log), only the newest (contacts, receipts, name cards), and pieces for one device (its new key after a change of members).
+- **`Unknown`** is the answer for a wrong tag, a tag of another team, and one of which the device was removed.
+- **Two different contents for the same number:** both are kept, at most three, each with the key of who brought it. The server cannot know which one is right. The devices can, because of the signature. So a hostile member cannot block a number.
+
+## 4. Decisions
+
+All proposed. Please accept or change them.
+
+| # | Decision | Why | Otherwise |
+| --- | --- | --- | --- |
+| **D1** | **The server keeps numbered bytes and does not take part in the exchange.** `mailbox.rs` on the device translates | The server stays the same when the protocol between devices changes. It cannot make mistakes with contents that it does not know | A partner with `Have` and `Need`, as in the spec. Less code on the device, but the server has to be updated together with all devices |
+| **D2** | **One relay for all registered devices.** Later one question per pair, if iroh accepts the change. I would offer it to them | A foreign device can knock, but only if it knows a secret key, and the door stays closed. A person can be in several teams | One relay per team. Works only for people who are in one team |
+| **D3** | **Our server tells each device its public address.** No second port, no certificate needed for it | "One program, one folder, one port" stays nearly true: one number, for UDP and TCP | iroh's way, with port 7842 and a certificate |
+| **D4** | **A certificate only for servers with a name.** With one, `Let's Encrypt` through iroh's relay. Without, `http` with the encryption that the devices have anyway | A computer in an office has no name | Always a certificate. Then nobody runs a server at home |
+| **D5** | **An account needs a code from whoever runs the server.** The key of the account is computed from that of the owner **and** that of the server | No open registration means nobody to defend against at first. Two servers cannot find out that they have the same customer | Open registration with small limits. Possible later, needs protection against thousands of accounts |
+| **D6** | **`GovOp::SetServer`** enters a server into a space: key, addresses, purpose. Only an owner can, and all members see it | As in the spec. A device contacts no server that is not in the log of one of its spaces, or in an invitation | |
+| **D7** | **Mailbox first, then directly.** A device puts its messages there at once, and still connects to its partners | A change should not be lost because the lid is closed two seconds later | Only if somebody is offline. Saves traffic, and fails exactly when it matters |
+| **D8** | **Kept for at most 30 days** and 1 GB per space. If a device needs more, it comes back as in [Y4](sync_y4_plan.md) | The same number as for absent devices, so there is only one rule | |
+| **D9** | **The server stores no address and no contact in its log.** Addresses are only in memory. Numbers per account and day are kept for 30 days | What does not exist cannot be handed over | |
+
+## 5. A — Mailbox without a network
+
+1. **`shelf.rs`:** streams, numbers, sizes, who has what. Input: a call and the time. Output: an answer and changes for the disk.
+2. **Deleting:** a piece goes when all keys on the list have said `Done`, or after 30 days. If a stream has lost its beginning, `List` says so with `first`, and the device knows that it needs another way.
+3. **A new list for the same space** (`replaces`) moves nothing. The old tag stays readable for those who are on **both** lists, until they have collected their new key, at most 30 days. Whoever was removed gets `Unknown` for both, at once.
+4. **Limits per account:** bytes, spaces, keys per space (1,000), pieces per device and hour. Per piece `MAX_MESSAGE_BYTES`.
+5. **`Full`** refuses new pieces and never deletes older ones. The devices show it, and go on directly.
+6. **Checks of messages** as in Y2: sizes before memory, no recursion, everything else refused.
+
+**Exit check.** 100,000 random runs with up to 20 devices: a piece is never deleted before all have it or 30 days are over, never readable for others, and the counted bytes are right. 1,000,000 damaged messages cause no crash.
+
+## 6. B — The server program
+
+1. **`disk.rs`:** three tables in fdb. `Ok` is sent only after the commit. Puts that arrive together share one.
+2. **First start:** creates the key of the server and shows a code: key, addresses, and a code for the first account. As text and as a QR code in the terminal.
+3. **`frt-server account new|list|limit|remove`.** Removing one shows what will be deleted and asks.
+4. **Who may do what:** `Register` only with the signature of an account. All else only with a connection key that is on the list of this tag. The check is one function, used by every call.
+5. **Fair use:** traffic, requests and open connections per account with a bucket each. One account that uses all of its share does not slow down another by more than 10%.
+6. **Sandbox:** the program locks itself after its start with a new `Profile::Server`: its folder, UDP and TCP, no programs, no other files. `frt-escape --server` tests it.
+7. **Ends at any time.** Nothing is lost that was answered with `Ok`.
+
+**Exit check.** Three processes on one computer: server, Ana, Bob, with a small test client. The server is killed 200 times while pieces arrive. Afterwards, every confirmed piece is there. A text search over its folder for names, titles and keys of persons finds nothing.
+
+## 7. C — Devices use the mailbox
+
+1. **`SetServer`** in the log, and the calls `SetServer(space, code)`, `RemoveServer(space)` and `ServerState(space)` in the broker for [U2](ui_u2_plan.md). `ServerState`: reachable, used storage, last contact.
+2. **`links.rs`** gets the server as a partner that does not count as one of the six. One connection for all spaces on the same server. It ends after 5 minutes without news if the computer is running on its battery, and then every 15 minutes a short one.
+3. **`mailbox.rs`** puts own envelopes, carried ones, and the log if this device is the home. Everything else only if `List` shows that it is missing, after a random pause. So 1,000 devices do not all bring the same piece.
+4. **What comes from the mailbox** goes through the same checks as from a member that passes something on. The server is nobody: it has no role, and a wrong piece counts against no member.
+5. **A new epoch:** the owner's device puts the sealed keys under the old tag, registers the new list, and only then uses the new tag.
+6. **Invitations** contain the server. The new device can reach the inviting one through the relay. Joining still needs a member's device that is online, because the server has no copy of the whole space ([O2](../specs/frt_server.md#10-order-of-work)).
+7. **Removing the server:** the owner's entry reaches everybody directly or through it, then its data is deleted. If it cannot be reached, it deletes everything by itself after 30 days.
+
+**Exit check.** The three rows of the table in [section 1](#1-goal), each with real stores. Bob is removed while he is off: he gets nothing more. Eva was off at the same time: she gets the new key from the mailbox and everything after it. A space without a server never contacts one, which a test checks by counting packets.
+
+## 8. D — Relay and public addresses
+
+1. **Begin with the open question** ([section 2](#2-what-was-checked-beforehand)): two devices behind two routers in network namespaces, one server outside. Is the address from `Welcome` enough for a direct connection? If not, iroh's own way with port 7842.
+2. **Who gets in:** connection keys on any registered list. A changed list also ends open connections.
+3. **Limits** per device from `iroh-relay`, plus our own per account, and 20 new connections per second and address.
+4. **Sandbox of the sync service:** TCP only to ports that the broker has named for the servers of this user. Names are looked up by the broker, which hands over addresses. `frt-escape --sync` gets the new cases.
+5. **iroh's own servers** are never used. The test of Y3 that searches for `presets::N0` stays, and one more counts all addresses that are contacted.
+6. **Without UDP,** everything goes through the relay, also the mailbox, because the server is a device of its own relay.
+
+**Exit check.** In the test network: both behind a simple router, connected directly. Both behind a router that gives out a new port each time: through the relay. UDP blocked: through the relay. The server switched off: existing direct connections remain. A device that is on no list: nothing.
+
+## 9. E — Operation
+
+1. **Three ways to install:** one program, a `systemd` service with `DynamicUser` and a folder of its own, and a container file. A page of documentation with a small computer at the office and a rented one.
+2. **Settings** in one file with six entries: folder, port, name, limits, contact, monitoring port. Everything else has a default.
+3. **Updating:** stop, replace, start. Devices reconnect after random pauses of up to 30 s, so not all at once.
+4. **Monitoring** on a local port in the usual text format (Prometheus): devices, spaces, bytes, oldest piece, refused calls. Numbers per account only as a number, never a name.
+5. **Backup:** not needed, and the documentation says why. If the disk is lost, a new server with a new key is entered, and the devices bring what is missing.
+6. **A page for users** about what a server can see: keys of devices, times, amounts, addresses, who shares a space with whom.
+
+**Exit check.** On an empty computer, or a new container, from the download to the first change that went through it in less than 10 minutes, only with the page of documentation. An update while 100 test devices are writing loses nothing.
+
+## 10. F — Prove that it holds
+
+1. **Random runs (`--test mailbox`):** 2 to 8 real stores, a server in the same process, a clock under our control. Devices go on and off, meet or never meet, members leave, the server is entered, removed, full, restarted, set back to an old state, or loses everything. Rules: the rules of Y2 to Y4 still hold, and whenever the home has been on after the author, everybody who then switches on has the change, without meeting anybody. 20,000 runs.
+2. **The same runs without a server** have the same results at the end, only later.
+3. **Hostile servers:** drops pieces, repeats old ones, mixes spaces, invents pieces, says `Ok` and saves nothing, gives a wrong public address, sends 10 GB. No device has wrong data. As soon as two devices meet, nothing is missing.
+4. **Hostile clients:**
+
+   | Attempt | Result |
+   | --- | --- |
+   | Guesses tags, or uses one of another team | `Unknown`, in the same time as for one that does not exist |
+   | Was removed and comes back with the old tag | `Unknown` |
+   | Puts rubbish under numbers of others | Kept next to the right one, and ignored by all devices |
+   | Says `Done` for others | Counts only for its own key |
+   | Fills the storage of its space | `Full` for this account only |
+   | 10,000 connections | Limit per address and account |
+   | Uses the relay as a tunnel to a device of another account | Possible if both want it. Counts for both accounts |
+   | Registers a list with foreign keys | They notice nothing. It only costs the account |
+   | An old list with a smaller number | `Refused` |
+
+5. **Planted mistakes,** each in a copy of its own, plus an unchanged one:
+
+   | # | Mistake |
+   | --- | --- |
+   | 1 | Say `Ok` before the commit |
+   | 2 | Delete after the first `Done` |
+   | 3 | Count `Done` of a removed device as missing, forever |
+   | 4 | Answer differently for foreign and unknown tags |
+   | 5 | Let a removed device read the old tag |
+   | 6 | Leave open relay connections alone when the list changes |
+   | 7 | Keep only the first content for a number |
+   | 8 | Take a piece from the mailbox without checking its signature |
+   | 9 | Use the new tag before the list is registered |
+   | 10 | Write the key of the author into the name of a stream |
+   | 11 | Treat the server as a member |
+   | 12 | Accept an older list |
+   | 13 | Show `Confirmed` because the server has it |
+   | 14 | Contact a server for a space that has none |
+   | 15 | Put addresses into the log |
+   | 16 | All devices bring the same piece |
+
+**Exit check.** All runs and tests pass, all 16 mistakes are found, and the unchanged copy has none. The random runs of Y2 to Y4 still pass.
+
+## 11. G — Measure and decide
+
+On a small rented computer (2 processors, 4 GB) and two networks at different places. Load comes from a program that imitates many devices. First on this computer, over loopback.
+
+| | The design has to change before O2 if |
+| --- | --- |
+| Change on Ana's device until it is visible on Bob's, both on, through the mailbox | More than 0.5 s plus the way |
+| Bob switches on after a day with 1,000 changes, until all are there | More than 5 s |
+| Direct connections between two ordinary home networks | Fewer than 7 of 10 attempts at different places |
+| Connected devices on the small computer, idle | Fewer than 10,000 |
+| Pieces per second, saved | Fewer than 2,000 |
+| Memory per connected device | More than 100 KB |
+| A second account while the first uses everything it may | More than 10% slower |
+| Storage of a space with 1,000 devices, 10 changes per second, 30 days | More than its limit of 1 GB |
+| Wakeups of an idle laptop per minute with a server, on battery | More than twice as many as without |
+
+Then write `server_o1_results.md` and correct the specs: [servers](../specs/frt_server.md) (4: calls instead of `Have`, relay between teams, what Bob has. 9: ports), [synchronization](../specs/frt_sync.md) (`SetServer`, new epoch) and [sandbox](../specs/frt_sandbox.md#4-profiles).
+
+## 12. Checks for every phase
+
+```sh
+cargo update fdb
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets
+cargo test --locked --all-targets
+cargo run --locked --release -p frt-sim -- --test world --runs 2000       # without a server, as before
+cargo run --locked --release -p frt-sim -- --test mailbox --runs 2000     # from C
+```
+
+- **Tests never contact a computer outside,** and never use iroh's public servers. Only phase G does, with your server.
+- `frt-sync` and `frt-store` must not depend on `frt-box`. `cargo tree` checks this, as proof that a server is optional.
+- Each phase leaves everything passing and is one commit.
+
+## 13. Main risks
+
+| Risk | Where it shows | Response |
+| --- | --- | --- |
+| People expect that Bob sees everything, and the home is a closed laptop | After O1 | Say so in the interface, suggest a computer that is usually on (Y4 has `suggested_home`), and do O2 soon |
+| Direct connections fail with the address from our server | D | iroh's way with a certificate. Otherwise the relay, which costs traffic |
+| A new version of iroh changes the relay | Later | Fixed to one version, all of it in `relay.rs` and `node.rs` |
+| 386 packages on a computer that is reachable from everywhere | B | Sandbox, no secrets on the server except its own key, `cargo audit` before each release |
+| Whoever runs the server for many teams has legal duties (connection data, abuse) | Before offering it | [D9](#4-decisions) keeps little. The rest is not a technical question, so ask somebody who knows |
+| Encryption and hidden names of our own | F | The [review by a specialist](../specs/frt_sync.md#4-keys) includes the mailbox |
