@@ -355,7 +355,7 @@ An app with the right to run in the background is not frozen, but gets a small s
 | Processes and threads | 64 | 64 | 32 |
 | Share of the processor (weight) | 100 visible, 10 in the background | 200 | 50 |
 
-These are starting values. The user can change those of an app: 64 MiB to 16 GiB, 8 to 1,024 threads, and a weight of 1 to 100. A new weight counts at once, the others from the next start. An app with a weight below 10 keeps it in the background.
+These are starting values. The user can change those of an app: 64 MiB to 16 GiB, 8 to 1,024 threads, and a weight of 1 to 100. The user can also choose how long the live queries of an app [keep their views unread](frt_store.md#55-apps-that-take-nothing), from 1 s to a day. The weight and this time count at once, the others from the next start. An app with a weight below 10 keeps it in the background.
 
 - **Too little memory in the system:** frozen apps end first, one at a time, the one that was hidden longest at the front. This happens when less than 10% is available and processes wait for memory, or when less than 5% is available while something starts or is frozen. If memory runs out within a few seconds, the kernel can be faster. Their state is in tables, so they come back as they were.
 - **Over its own limit:** the kernel ends the process. The pane shows "Reports has stopped" with a button to start it again.

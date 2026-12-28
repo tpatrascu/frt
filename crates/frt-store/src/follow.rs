@@ -100,6 +100,7 @@ impl Follower {
             unused: Vec::new(),
             take: None,
             patience: None,
+            unread: None,
             rights: None,
             closed: false,
         };
@@ -195,6 +196,13 @@ enum What {
     Unwanted,
 }
 
+struct Unread {
+    since: Instant,
+    /// When the app loses its views. The alarm wakes the thread then.
+    until: Instant,
+    _alarm: Deadline,
+}
+
 /// The live queries of one app.
 struct Following {
     app: Arc<Inner>,
@@ -219,6 +227,8 @@ struct Following {
     take: Option<Taker>,
     /// When `take` gets an answer even if rows are missing. Set while it waits for them.
     patience: Option<(Instant, Deadline)>,
+    /// Set while the app has views, but does not take what it was told of.
+    unread: Option<Unread>,
     /// The rights for which the sources were last asked for changes. `None` before the first bundle.
     rights: Option<Arc<Rights>>,
     closed: bool,
@@ -284,12 +294,14 @@ impl Following {
         }
         let finished = self.follow() && self.answer(own) && self.start_jobs();
         self.tell();
+        let rests = self.rest();
         #[cfg(test)]
         for (peak, bytes) in [Live::waiting_bytes, Live::ready_bytes].iter().enumerate() {
             let bytes = self.lives.values().map(bytes).sum();
             self.app.shared.peaks[peak].fetch_max(bytes, Ordering::Relaxed);
         }
-        finished
+        // The views are still to be dropped.
+        finished && !rests
     }
 
     fn is_over(&self) -> bool {
@@ -595,7 +607,8 @@ impl Following {
         true
     }
 
-    /// Whether the app has to wait for rows. Not longer than a query may take.
+    /// Whether the app has to wait for rows. Not longer than the queries may take that are missing,
+    /// of which only some can run at once.
     fn must_wait(&mut self) -> bool {
         self.lives.values_mut().for_each(Live::wake);
         if !self.lives.values().any(Live::is_missing) {
@@ -605,7 +618,9 @@ impl Following {
         let until = match &self.patience {
             Some((until, _)) => *until,
             None => {
-                let until = now + self.app.shared.query_time();
+                let coming = self.lives.values().filter(|query| query.is_coming());
+                let turns = coming.count().div_ceil(MAX_JOBS).max(1) as u32;
+                let until = now + self.app.shared.query_time() * turns;
                 let wake = Arc::clone(self.inbox.wake());
                 let deadline = (self.reader.deadlines()).at(until, move || wake.wake());
                 self.patience = Some((until, deadline));
@@ -666,6 +681,40 @@ impl Following {
             self.told = true;
             (self.on_changed)();
         }
+    }
+
+    /// Drop the views of an app that has left changes unread for too long, mostly because it is hidden.
+    /// Each commit has to compute them. Returns whether it has lost any.
+    ///
+    /// It knows that there is something to take. When it does, its queries get new rows.
+    fn rest(&mut self) -> bool {
+        if !self.told || self.take.is_some() || self.sources.is_empty() {
+            self.unread = None;
+            return false;
+        }
+        let now = Instant::now();
+        let since = self.unread.as_ref().map_or(now, |unread| unread.since);
+        // The user can change the time meanwhile.
+        let until = since + self.app.shared.unread_time();
+        if now < until {
+            if !(self.unread.as_ref()).is_some_and(|unread| unread.until == until) {
+                let wake = Arc::clone(self.inbox.wake());
+                let alarm = (self.reader.deadlines()).at(until, move || wake.wake());
+                self.unread = Some(Unread {
+                    since,
+                    until,
+                    _alarm: alarm,
+                });
+            }
+            return false;
+        }
+        self.unread = None;
+        let sources: Vec<_> = self.sources.keys().copied().collect();
+        for source in sources {
+            self.source_lost(source);
+        }
+        self.lives.values_mut().for_each(Live::rest);
+        true
     }
 
     /// Let the threads for queries do what is missing, as many things at once as an app can have

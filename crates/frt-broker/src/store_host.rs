@@ -260,6 +260,7 @@ impl From<&Grant> for StoreGrant {
             query_ms: g.limits.query_ms,
             query_memory_bytes: g.limits.query_memory_bytes,
             indexes: g.limits.indexes,
+            unread_ms: g.limits.unread_ms,
         }
     }
 }
@@ -277,6 +278,7 @@ impl From<StoreGrant> for Grant {
                 query_ms: g.query_ms,
                 query_memory_bytes: g.query_memory_bytes,
                 indexes: g.indexes,
+                unread_ms: g.unread_ms,
             },
         }
     }

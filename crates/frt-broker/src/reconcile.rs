@@ -68,6 +68,7 @@ pub(crate) fn names(m: &Manifest) -> Vec<String> {
 pub(crate) fn store_grant(
     db: Option<&DatabaseDecl>,
     choices: &GrantChoices,
+    chosen: Option<&AppLimits>,
 ) -> io::Result<StoreGrant> {
     let tables = if let Some(db) = db {
         let optional = choices
@@ -94,6 +95,7 @@ pub(crate) fn store_grant(
         query_ms: limits.query_ms,
         query_memory_bytes: limits.query_memory_bytes,
         indexes: limits.indexes,
+        unread_ms: chosen.map_or(limits.unread_ms, |chosen| chosen.unread_ms.into()),
     })
 }
 
@@ -351,7 +353,7 @@ impl Manager {
             apps.retain(|a| a.app_id != app_id);
             apps.push(AppGrant {
                 app_id,
-                grant: store_grant(Some(db), &record.choices)?,
+                grant: store_grant(Some(db), &record.choices, None)?,
             });
             Reply::Apps(StoreControlAppsReply::Installed { apps })
                 .encode(1)
@@ -423,7 +425,8 @@ impl Manager {
                 }
                 None => return Err(io::Error::other("grant missing from installed manifest")),
             };
-            let expected = store_grant(if passed { None } else { declared }, &grant.choices)?;
+            let declaration = if passed { None } else { declared };
+            let expected = store_grant(declaration, &grant.choices, app.limits.as_ref())?;
             let sql = || {
                 if declared.is_some() {
                     queries(&path)

@@ -10,7 +10,7 @@
 **The same day,** phase C of [S2](../plans/store_s2_results.md#c--lists-without-a-view) is built. Section 4.2 says what lists share, and when they cannot.
 **The same day,** phase D of [S2](../plans/store_s2_results.md#d--regions-and-channels) is built. Section 5 says how rows reach another process, and section 8 what an app may hold.
 **Also on 2026-12-28,** S2 was [tested](../plans/store_s2_results.md#e--prove-that-it-holds) and [measured](../plans/store_s2_results.md#f--measure-and-decide). Sections 2, 4.2 and 8 have the results.
-**Waiting on you:** what to do about [many apps that show the same data](../plans/store_s2_results.md#to-decide-before-s3). Your other decisions are in [section 13](#13-decided).
+**Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
 
@@ -142,7 +142,7 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **What a list costs** ([measured](../plans/store_s2_results.md#opening-and-scrolling)): opening one with 200 rows takes 2.5 to 2.8 ms until the app has them, p99 below 9 ms, with 100,000 rows in the table and with ten million. Scrolling by a page takes about 2.2 ms. Its source needs 128 KiB for its queue and nothing for rows. 100 open lists of one query slow down a commit as much as one.
 
-**What a view costs** ([measured](../plans/store_s2_results.md#what-live-queries-cost-the-writer)): a total or a join opens in 2 to 3 ms. In a commit of one row, a view takes about 0.09 ms if the row concerns it. If not, fdb skips it, but only if the query has a condition like `list = $1`. With a range such as `id BETWEEN $1 AND $2`, it takes 0.01 to 0.02 ms each time. With 16 apps that all show the same data with 20 live queries each, a commit takes 7 to 9 ms longer. What to do about that is [not decided](../plans/store_s2_results.md#to-decide-before-s3).
+**What a view costs** ([measured](../plans/store_s2_results.md#what-live-queries-cost-the-writer)): a total or a join opens in 2 to 3 ms. In a commit of one row, a view takes about 0.09 ms if the row concerns it. If not, fdb skips it, but only if the query has a condition like `list = $1`. With a range such as `id BETWEEN $1 AND $2`, it takes 0.01 to 0.02 ms each time. With 16 apps that all show the same data with 20 live queries each, a commit takes 7 to 9 ms longer. Hidden ones [cost nothing](#55-apps-that-take-nothing) after 30 s.
 
 ### 4.3 Tables with ten million rows
 
@@ -196,7 +196,7 @@ A message has at most 64 KiB, and the description of 100 changed queries can nee
 
 A new live query starts with a snapshot and its changes from exactly the same commit (`open_view_cdc_reader_with_snapshot`). It joins the group with the first `Take` after that, and nobody waits for it.
 
-**`Take` waits only for queries that have lost their rows,** because of their rights, a limit or a view that was given up. That takes at most the time of a query. Whoever is not ready then ends with `Timeout`, and the others go on.
+**`Take` waits only for queries that have lost their rows,** because of their rights, a limit, a view that was given up or a [rest](#55-apps-that-take-nothing). That takes at most the time of a query for every four of them, because only four run at once. Whoever is not ready then ends with `Timeout`, and the others go on.
 
 **If an app asks for other values,** its old rows count until the bundle with the new snapshot, and stay up to date until then. That snapshot always has the values that the app has asked for last.
 
@@ -217,6 +217,16 @@ If the store cannot say whether a batch was saved, it closes the channel. The ap
 One thread serves the groups of all apps. After each commit, the writer wakes it without waiting for it. It owns everything about live queries, and others only leave it messages. So it needs no lock that the writer could wait for. It reads the apps in turns: after 4,096 changed rows of one, it is the turn of the next.
 
 It never reads tables or changes views itself. That is done by the threads for one-off queries, as one of the four queries that an app can have open, and with their time limit.
+
+### 5.5 Apps that take nothing
+
+**An app that leaves changes unread for 30 s loses its views.** Mostly it is hidden, and therefore [frozen](frt_broker.md#6-life-of-a-process). Without views, commits have no work with it, and it holds no memory for them. The user can choose another time for each app.
+
+1. The time begins with the `Changed` that the app does not answer. An app that was told of nothing keeps its views.
+2. Afterwards, the store only keeps the queries with their values. Nothing more is read for the app, not even for a query that it adds.
+3. When the app takes its next bundle, the store creates the views again. The bundle waits for them and has a snapshot for each query.
+
+If the rights have changed meanwhile, the new ones count. A rest is no failure of a view, so a query can rest as often as it likes. [Measured](../plans/store_s2_results.md#decided-apps-that-take-nothing-lose-their-views): 20 queries come back in 10 to 23 ms.
 
 ## 6. Writing
 
@@ -357,6 +367,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Rows of one live query | 16 MiB in a snapshot | Store. A query with more ends with `TooLarge` |
 | Regions that an app holds | 64 MiB for its live queries, of which changes can use 48, and 16 MiB for one-off queries | Store, see [regions](frt_ipc.md#64-limits) |
 | Changes that wait for the app | 4 MiB for each live query, 16 MiB together | Store, see [5.1](#51-what-waits) |
+| Unread changes | 30 s. The user can choose between 1 s and a day for each app | Store. Then the app [loses its views](#55-apps-that-take-nothing) until it takes a bundle |
 | Memory of live views | 64 MiB, 25 times what [20 usual live queries](../plans/store_s2_results.md#memory) need | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | 50 ms, [checked](../plans/improvements_for_fdb2_results.md#commits-next-to-a-hostile-app) | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | The same in a commit with at least 2,000 changed rows of others | 100 ms for each view, 250 ms for all views of an app | [Sync](frt_sync.md). Never for a change of an app on this device, however large it is |
@@ -483,6 +494,10 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 - One batch changes one space.
 - Apps register their SQL statements in advance, like queries. A batch contains only number and parameters.
 - A batch may use the writer for at most 0.5 s, and since phase G it has at most 2,000 rows. The 2 s remain for queries.
+
+**For live queries,** decided on 2026-12-28:
+
+- An app that leaves changes unread for 30 s loses its views, and gets new rows when it comes back. The user can change the time for each app.
 
 ## Appendix A: measurements and tests
 

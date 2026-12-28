@@ -186,16 +186,19 @@ pub fn empty_broker_state() -> BrokerState {
 pub const APP_MEMORY: std::ops::RangeInclusive<u64> = 64 << 20..=16 << 30;
 pub const APP_THREADS: std::ops::RangeInclusive<u32> = 8..=1024;
 pub const APP_WEIGHT: std::ops::RangeInclusive<u32> = 1..=100;
+/// From a second to a day.
+pub const APP_UNREAD_MS: std::ops::RangeInclusive<u32> = 1_000..=86_400_000;
 
 pub(crate) fn check_limits(limits: &AppLimits) -> Result<(), StateError> {
     if APP_MEMORY.contains(&limits.memory)
         && APP_THREADS.contains(&limits.threads)
         && APP_WEIGHT.contains(&limits.weight)
+        && APP_UNREAD_MS.contains(&limits.unread_ms)
     {
         Ok(())
     } else {
         Err(StateError::InvalidState(format!(
-            "{limits:?} is outside of {APP_MEMORY:?}, {APP_THREADS:?} and {APP_WEIGHT:?}"
+            "{limits:?} is outside of {APP_MEMORY:?}, {APP_THREADS:?}, {APP_WEIGHT:?} and {APP_UNREAD_MS:?}"
         )))
     }
 }

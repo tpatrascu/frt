@@ -2,7 +2,7 @@
 
 - **Specification:** [store](../specs/frt_store.md), sections 4, 5, 8 and 11, [IPC](../specs/frt_ipc.md), sections 5 and 6, and [UI](../specs/frt_ui.md#43-rules), section 4.3. This is step S2 of the [order of work](../specs/frt_store.md#12-order-of-work)
 - **Database:** always the latest `main` of fdb. The checks in section 2 were made at `c29dba3`
-- **Results:** are in [store_s2_results.md](store_s2_results.md). Phases A to E are built, and F has measured them. One thing is to be decided [before S3](store_s2_results.md#to-decide-before-s3): many apps that show the same data make each commit slower. [One random run hung](store_s2_results.md#solved-a-run-that-hung), because closing the store could miss to wake a thread. This is [fixed](#51-fix-before-b--the-hang-on-close)
+- **Results:** are in [store_s2_results.md](store_s2_results.md). Phases A to E are built, and F has measured them. Many apps that show the same data made each commit slower, so hidden ones now [lose their views](store_s2_results.md#decided-apps-that-take-nothing-lose-their-views) after a while. [One random run hung](store_s2_results.md#solved-a-run-that-hung), because closing the store could miss to wake a thread. This is [fixed](#51-fix-before-b--the-hang-on-close)
 - **Decided:** D1 to D7 as proposed, on 2026-12-26 ([section 4](#4-decisions-and-one-change-in-fdb))
 - **Database prerequisites available.** The [fdb update](improvements_for_fdb1_plan.md) includes [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents) for phase C and FI-21 for running app views
 

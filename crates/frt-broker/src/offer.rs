@@ -323,7 +323,7 @@ impl Offers {
                 }
             };
             let choice = &choices.databases[&db.name];
-            let grant = store_grant(Some(db), &choice.record())?;
+            let grant = store_grant(Some(db), &choice.record(), None)?;
             self.go_on()?;
             self.check(&schema, dir, m, db, grant)?;
         }

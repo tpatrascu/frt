@@ -248,8 +248,12 @@ pub struct Follower {
     told: Arc<AtomicUsize>,
     /// What `told` was after the last bundle.
     told_before: usize,
+    /// The same before the last bundle. What came with it can also have been the next notice.
+    told_early: usize,
     /// Of the package, as positions in [`FOLLOWED`].
     known: Vec<usize>,
+    /// The store can drop its views as soon as it leaves something unread.
+    rests: bool,
     lives: BTreeMap<LiveId, Live>,
     version: u64,
     /// Something may have changed for the app since the last bundle.
@@ -261,8 +265,9 @@ fn failed(what: &str) -> impl Fn(Answer) -> String {
 }
 
 impl Follower {
-    /// `known` are the live queries in the package of the app.
-    pub fn new(app: &App, known: Vec<usize>) -> Result<Self> {
+    /// `known` are the live queries in the package of the app. With `rests`, it does not need a
+    /// reason for new rows, if it was told of something.
+    pub fn new(app: &App, known: Vec<usize>, rests: bool) -> Result<Self> {
         let told = Arc::new(AtomicUsize::new(0));
         let telling = Arc::clone(&told);
         let group = app.open_group(move || {
@@ -272,7 +277,9 @@ impl Follower {
             group: group.map_err(failed("no group"))?,
             told,
             told_before: 0,
+            told_early: 0,
             known,
+            rests,
             lives: BTreeMap::new(),
             version: 0,
             is_touched: true,
@@ -418,6 +425,8 @@ impl Follower {
         }
         let bundle = self.group.take().map_err(failed("no bundle"))?;
         let is_told = self.told_at_last() != self.told_before;
+        let can_rest = self.rests && self.told_at_last() != self.told_early;
+        self.told_early = before;
         if bundle.version < self.version {
             return Err(format!("version {} after {}", bundle.version, self.version));
         }
@@ -434,6 +443,7 @@ impl Follower {
                     match live.wanted.take() {
                         Some(values) => live.shown = values,
                         None if is_new || live.may_begin_again => {}
+                        None if can_rest => counts.add("new rows after a rest"),
                         None => return Err(format!("{sql}: a snapshot for no reason")),
                     }
                     let rows = live.rows.insert(Rows::new());

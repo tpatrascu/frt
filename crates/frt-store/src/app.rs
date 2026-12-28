@@ -48,6 +48,7 @@ const STATEMENT_MEMORY_BYTES: u64 = 8 << 20;
 pub(crate) struct Shared {
     query_ms: AtomicU64,
     query_memory_bytes: AtomicU64,
+    unread_ms: AtomicU64,
     /// Another app can have the same number afterwards.
     removed: AtomicBool,
     changes: Mutex<Allowance>,
@@ -64,6 +65,7 @@ impl Shared {
         Self {
             query_ms: AtomicU64::new(limits.query_ms),
             query_memory_bytes: AtomicU64::new(limits.query_memory_bytes),
+            unread_ms: AtomicU64::new(limits.unread_ms),
             removed: AtomicBool::new(false),
             changes: Mutex::default(),
             has_group: AtomicBool::new(false),
@@ -82,6 +84,7 @@ impl Shared {
         self.query_ms.store(limits.query_ms, Ordering::Relaxed);
         self.query_memory_bytes
             .store(limits.query_memory_bytes, Ordering::Relaxed);
+        self.unread_ms.store(limits.unread_ms, Ordering::Relaxed);
     }
 
     /// Returns whether the app had none. It must be [closed](Self::close_group) then.
@@ -108,6 +111,11 @@ impl Shared {
 
     pub(crate) fn query_time(&self) -> Duration {
         Duration::from_millis(self.query_ms.load(Ordering::Relaxed))
+    }
+
+    /// How long changes can stay unread before the app loses its views.
+    pub(crate) fn unread_time(&self) -> Duration {
+        Duration::from_millis(self.unread_ms.load(Ordering::Relaxed))
     }
 }
 

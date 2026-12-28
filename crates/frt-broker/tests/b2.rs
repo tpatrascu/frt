@@ -5,7 +5,10 @@ mod common;
 
 use common::*;
 use frt_broker::{
-    Broker, Choices, Update, grants::now_unix_secs, proto::GrantUntil, state::StateStore,
+    Broker, Choices, Update,
+    grants::now_unix_secs,
+    proto::{AppLimits, GrantUntil},
+    state::StateStore,
 };
 use frt_package::{self as pkg, SigningKey, format_hex_32, format_publisher_key};
 use std::{
@@ -139,6 +142,50 @@ fn offers_preserve_choices_and_dropped_databases_lose_rights() {
     );
     assert!(b.store_apps(db).unwrap().is_empty());
     assert_eq!(b.store_stats(&format_hex_32(&db)).unwrap().total, 0);
+}
+
+/// The user can choose for each app how long its live queries keep their views unread.
+#[test]
+fn the_time_for_unread_changes_reaches_the_store() {
+    let home = Home::new("unread");
+    home.with_app();
+    let b = home.open();
+    let accept = |name, needs: &str| {
+        let offer = b.offer(home.pack(name, 1, needs, QUERY)).unwrap();
+        let db = offer.manifest().databases[0].target.id();
+        (b.accept(offer, Choices::default()).unwrap(), db)
+    };
+    let (app, db) = accept("Tasks", DEFINE);
+    let (other, _) = accept("Reports", &uses());
+    let times = |b: &Broker| -> Vec<_> {
+        let apps = b.store_apps(db).unwrap().into_iter();
+        let mut times: Vec<_> = apps.map(|a| (a.app_id, a.grant.unread_ms)).collect();
+        times.sort_unstable();
+        times
+    };
+    assert_eq!(times(&b), [(app, 30_000), (other, 30_000)]);
+    let hold = hold(&b, app, "tasks", 1);
+    until(|| b.open_channel_count() == 1);
+    let limits = |unread_ms| {
+        Some(AppLimits {
+            memory: 128 << 20,
+            threads: 24,
+            weight: 100,
+            unread_ms,
+        })
+    };
+    assert!(b.set_limits(app, limits(999)).is_err());
+    b.set_limits(app, limits(5_000)).unwrap();
+    assert_eq!(times(&b), [(app, 5_000), (other, 30_000)]);
+    // The app goes on with the channel that it has.
+    assert_eq!(b.open_channel_count(), 1);
+    b.close_app(hold).unwrap();
+    drop(b);
+
+    let b = home.open();
+    assert_eq!(times(&b), [(app, 5_000), (other, 30_000)]);
+    b.set_limits(app, None).unwrap();
+    assert_eq!(times(&b), [(app, 30_000), (other, 30_000)]);
 }
 
 #[test]

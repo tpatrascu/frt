@@ -337,7 +337,7 @@ The random runs changed rights 16,072 times, opened the store again 7,971 times,
 
 ### Does the design hold?
 
-**Yes for one app and for a few. Not for 16 apps that show the same data with 20 live queries each.** What to do about that has to be decided [before S3](#to-decide-before-s3).
+**Yes for one app and for a few. Not for 16 apps that show the same data with 20 live queries each.** Hidden ones now [lose their views](#decided-apps-that-take-nothing-lose-their-views).
 
 | The design has to change if | Result |
 | --- | --- |
@@ -429,18 +429,34 @@ With the disk, the medians for 100 totals are 5.2 to 5.4 ms with the list and 7.
 
 500 commits, one after the other, took 2.5 s. The app was told 127 times and took 127 bundles, at most one for each frame of 1/60 s. It had everything less than 0.2 ms after the last commit.
 
-### To decide before S3
+### Decided: apps that take nothing lose their views
 
-With 16 apps that all show the same data, each commit takes 7 to 9 ms longer. [Section 12 of the plan](store_s2_plan.md#12-main-risks) expected this and proposes a limit for all views together. **None of these ways is built:**
+With 16 apps that all show the same data, each commit took 7 to 9 ms longer. [Section 12 of the plan](store_s2_plan.md#12-main-risks) expected this. Decided on 2026-12-28, and built: **an app that leaves changes unread for 30 seconds loses its views. The user can set another time for each app,** from a second to a day.
 
-| Way | For | Against |
-| --- | --- | --- |
-| **Hidden apps lose their views after a while.** They get new rows when they come back, as after a change of rights | Small, and all in the store. Rarely are 16 apps visible at once. Opening again takes 2 to 3 ms for each query | Does not help 16 visible apps |
-| **fdb computes the views of a commit on several threads** | Helps in every case | A change in fdb. How much it helps with such small steps is not known |
-| **A limit for all views of the store together,** about 100 | Keeps the 8 ms for certain | An app is refused because of others, and can notice that they exist. That contradicts [section 4.2 of the spec](../specs/frt_store.md#42-one-view-for-many-parameters) |
-| **Accept it** | Nothing to do. Few apps stay below 8 ms, apart from the disk | With 16 such apps, a commit takes 13 to 15 ms with the disk, p99 18 to 22 |
+- **Hidden apps are frozen, so they take nothing.** The store does not need to know who is hidden. An app that may run in the background and takes its changes keeps its views.
+- **The store builds the views again** when the app takes its next bundle, and sends all rows instead of changes. Until then, the app shows its last picture.
+- **It does not count as a view that fdb gave up,** so a query does not end because of it.
+- **The bundle can wait longer now:** the time of a query for every four queries that are missing, because only four run at once. Before, it was the time of one query for all, and many slower queries would have ended with `Timeout` after each rest.
+- The time is in the grant of the store (`unread_ms`) and in the limits of an app in the broker. A new value counts at once.
 
-**I recommend the first,** and the second only if many visible apps turn out to be common.
+`Submit` for one row with 16 apps that take nothing, median and p99 in ms, measured with `rest` as the mode and half a second instead of 30:
+
+| Queries | With their views, without disk sync | Without views | With disk, with views | Without views |
+| --- | --- | --- | --- | --- |
+| Range | 10.0, p99 12.1 | **0.65, p99 6.8** | 14.3 to 14.8, p99 19 to 21 | **4.9, p99 17.6** |
+| List | 8.4, p99 13.9 | **0.65, p99 4.1** | 12.5, p99 17.8 | **5.0, p99 16.0** |
+
+- **That is as fast as with nothing open** (0.60 and 4.5 to 4.6 ms).
+- p99 with the disk says little here: it was as high with one app, while the disk was slow.
+- **An app has the rows of its 20 queries back after 10 to 23 ms.** The 40 MB of all views are free meanwhile.
+
+**Tested:** eight tests in `live_limit_tests.rs`, one in the broker, and three planted mistakes. One of them, a view that is opened again and again for an app that rests, was found only after I had added the last test. In 40 % of the random runs of `apps`, apps rest after 1 ms. 2,000 of these runs passed, with 990 results that came back after a rest. So did 1,000 runs of `live`, 2,000 of `twins`, 100 of `statements` and 20 of `crashes`, and all tests of the store, the broker and the app library.
+
+**What stays:**
+
+- 16 *visible* apps that show the same data still make a commit 7 to 9 ms longer. If that turns out to be common, fdb could compute the views of a commit on several threads.
+- A hidden app that no commit concerns is told nothing, so it keeps its views. They cost nothing if fdb can skip them, and 0.01 to 0.02 ms each if their queries have a range.
+- A query over a whole large table takes as long after a rest as when it was opened first.
 
 For developers, the measurement says something as well: **a query with `list = $1` is cheaper for others than one with a range,** if it needs a view of its own.
 

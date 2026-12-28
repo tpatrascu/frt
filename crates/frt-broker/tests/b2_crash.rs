@@ -57,6 +57,7 @@ const SCENARIOS: &[Scenario] = &[
                     memory: 128 << 20,
                     threads: 24,
                     weight: 37,
+                    unread_ms: 5_000,
                 }),
             )
             .unwrap()

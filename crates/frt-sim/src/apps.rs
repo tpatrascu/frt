@@ -299,6 +299,8 @@ struct Model<'a> {
     roles: [Option<Role>; 2],
     apps: Vec<ModelApp>,
     limits: ByteLimits,
+    /// An app that leaves something unread loses its views almost at once.
+    rests: bool,
 }
 
 fn member(schema: &Schema, space: u64) -> Member<'_> {
@@ -330,11 +332,20 @@ impl Clone for Model<'_> {
             roles: self.roles,
             apps: self.apps.clone(),
             limits: self.limits,
+            rests: self.rests,
         }
     }
 }
 
 impl Model<'_> {
+    fn grant(&self, rights: &Rights) -> Grant {
+        let mut grant = rights.grant(self.schema);
+        if self.rests {
+            grant.limits.unread_ms = 1;
+        }
+        grant
+    }
+
     /// The names of all indexes that some app wants.
     fn indexes(&self) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
@@ -904,7 +915,7 @@ pub struct Counts {
     happened: BTreeMap<&'static str, u64>,
 }
 
-const NAMES: [&str; 49] = [
+const NAMES: [&str; 50] = [
     "saved",
     "saved without an effect",
     "conflict: missing",
@@ -951,6 +962,7 @@ const NAMES: [&str; 49] = [
     "live queries after a crash",
     "first rows of a live query",
     "new rows of a live query",
+    "new rows after a rest",
     "changes of a live query",
     "told of a change",
     "not told of anything",
@@ -1257,6 +1269,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
         roles: [Some(Role::Writer), Some(Role::Owner)],
         apps: Vec::new(),
         limits,
+        rests: rng.percent(40),
     };
     let text = |err: frt_store::errors::Error| err.to_string();
     let pause = Duration::from_micros(*rng.pick(&[0, 300, 3_000]));
@@ -1303,9 +1316,9 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
         let known = followed::known(&rights);
         let (queries, live) = (queries_of(schema, &rights), followed::queries(&known));
         let package = package(&indexes, &queries, &live);
-        let app = store.install(id(number), &rights.grant(schema), package);
+        let app = store.install(id(number), &model.grant(&rights), package);
         let app = app.map_err(text)?;
-        followers.push(Follower::new(&app, known)?);
+        followers.push(Follower::new(&app, known, model.rests)?);
         apps.push(app);
         model.apps.push(ModelApp {
             rights,
@@ -1335,7 +1348,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
                 counts.add("rights changed");
                 done.push(format!("change the rights of {app} to {rights:?}"));
                 store
-                    .change_grant(id(app), &rights.grant(schema))
+                    .change_grant(id(app), &model.grant(&rights))
                     .map_err(text)?;
                 let state = &mut model.apps[app];
                 state.rights = rights;
@@ -1396,7 +1409,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
                 drop(followers.remove(app));
                 let opened = store.open_app(id(app), package(&indexes, &queries, &live));
                 apps[app] = opened.map_err(text)?;
-                followers.insert(app, Follower::new(&apps[app], known)?);
+                followers.insert(app, Follower::new(&apps[app], known, model.rests)?);
                 model.apps[app].indexes = indexes;
                 model.apps[app].queries = rights.tables.to_vec();
                 continue;
@@ -1418,7 +1431,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
                     let package = package(&state.indexes, &queries, &live);
                     let app = store.open_app(id(number), package).map_err(text)?;
                     state.queries = state.rights.tables.to_vec();
-                    followers.push(Follower::new(&app, known)?);
+                    followers.push(Follower::new(&app, known, model.rests)?);
                     apps.push(app);
                 }
                 version = 0;
@@ -1648,7 +1661,7 @@ impl Submission<'_> {
             let package = package(&model.apps[self.app].indexes, &[], &live);
             let app = (store.open_app(id(self.app), package)).map_err(|err| err.to_string())?;
             // It follows everything before it repeats the batch.
-            let mut follower = Follower::new(&app, known)?;
+            let mut follower = Follower::new(&app, known, model.rests)?;
             let now = if committed { &*model } else { &before };
             follower.add_all(rng, &rights, now.rows.tables())?;
             counts.add("live queries after a crash");

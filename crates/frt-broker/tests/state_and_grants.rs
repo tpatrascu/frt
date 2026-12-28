@@ -161,6 +161,7 @@ fn rich_sample_state() -> BrokerState {
                     memory: 64 << 20,
                     threads: 1024,
                     weight: 1,
+                    unread_ms: 5_000,
                 }),
             },
             AppRecord {
@@ -337,22 +338,25 @@ fn state_roundtrip_permissions_and_app_number_preservation() {
 
 #[test]
 fn limits_outside_of_the_range_are_neither_written_nor_read() {
-    let least = (64 << 20, 8, 1);
-    let most = (16 << 30, 1024, 100);
+    let least = (64 << 20, 8, 1, 1_000);
+    let most = (16 << 30, 1024, 100, 86_400_000);
     let outside = [
-        (least.0 - 1, 8, 1),
-        (least.0, 7, 1),
-        (least.0, 8, 0),
-        (most.0 + 1, 1024, 100),
-        (most.0, 1025, 100),
-        (most.0, 1024, 101),
+        (least.0 - 1, 8, 1, 1_000),
+        (least.0, 7, 1, 1_000),
+        (least.0, 8, 0, 1_000),
+        (least.0, 8, 1, 999),
+        (most.0 + 1, 1024, 100, most.3),
+        (most.0, 1025, 100, most.3),
+        (most.0, 1024, 101, most.3),
+        (most.0, 1024, 100, most.3 + 1),
     ];
     let mut state = rich_sample_state();
-    let mut check = |(memory, threads, weight)| {
+    let mut check = |(memory, threads, weight, unread_ms)| {
         state.apps[0].limits = Some(AppLimits {
             memory,
             threads,
             weight,
+            unread_ms,
         });
         encode_state_bytes(&state)
     };
@@ -364,7 +368,7 @@ fn limits_outside_of_the_range_are_neither_written_nor_read() {
     }
     // Writing refuses them, so change the bytes: the weight is the last byte in which these differ.
     let mut bytes = check(least).unwrap();
-    let other = check((least.0, least.1, 2)).unwrap();
+    let other = check((least.0, least.1, 2, least.3)).unwrap();
     let at = (0..bytes.len()).find(|&i| bytes[i] != other[i]).unwrap();
     bytes[at] = 101;
     let end = bytes.len() - 32;

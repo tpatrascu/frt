@@ -277,6 +277,8 @@ impl Store {
         self.own.change_grant(app, grant)?;
         if let Some(shared) = apps.get(&app) {
             shared.set_limits(&grant.limits);
+            // It may already wait for the end of the time that it had before.
+            self.follower.wake().wake();
         }
         self.housekeeping.update_indexes()
     }

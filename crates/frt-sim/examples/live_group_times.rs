@@ -1,7 +1,8 @@
 //! Live queries across a process boundary, including the time waiting for the disk.
 //!
 //! TMPDIR=/var/tmp cargo run --locked --release -p frt-sim --example live_group_times -- MODE ROWS [SAMPLES]
-//! MODE is open, change, writer, memory, totals or burst. Use an otherwise idle machine.
+//! MODE is open, change, writer, memory, rest, totals or burst. Use an otherwise idle machine.
+//! With rest, the apps take nothing until the store has dropped their views.
 //! The queries choose their page with a range of IDs. With `-by-list` after the mode, they choose the
 //! same rows with `list = $2`, so that fdb can skip the views that a commit does not concern.
 //! The parent owns the store. A child receives the real channels for every app. No control
@@ -22,7 +23,7 @@ use frt_store::app::{Package, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::bundle::{Change, LiveId};
 use frt_store::client::{Connection, Host, LiveGroup, connect};
-use frt_store::grant::{AppId, Grant, TableGrant};
+use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
 use frt_store::own::{Identity, Person, Role};
@@ -66,7 +67,13 @@ fn split(mode: &str) -> (&str, bool) {
     }
 }
 
-fn grant() -> Grant {
+const REST: Duration = Duration::from_millis(500);
+
+fn grant(rests: bool) -> Grant {
+    let mut limits = Limits::default();
+    if rests {
+        limits.unread_ms = REST.as_millis() as u64;
+    }
     let names = ["space", "id", "list", "title", "done", "votes"].map(String::from);
     Grant {
         spaces: Some(vec![1]),
@@ -83,7 +90,7 @@ fn grant() -> Grant {
                 ..TableGrant::default()
             },
         ],
-        limits: Default::default(),
+        limits,
     }
 }
 
@@ -161,13 +168,14 @@ fn run(mode: &str, rows: u64, samples: usize) -> Result<()> {
         "change" => &[(1, 1), (1, 100), (1, 20), (6, 1)],
         "writer" => &[(1, 0), (1, 10), (1, 100), (3, 100)],
         "memory" => &[(1, 20), (1, 0), (16, 20), (16, 0)],
+        "rest" => &[(1, 0), (16, 0)],
         "totals" => &[(1, 1), (1, 10), (1, 100)],
-        _ => return Err("expected open, change, writer, memory, totals or burst".into()),
+        _ => return Err("expected open, change, writer, memory, rest, totals or burst".into()),
     };
     let apps = (1..=cases.iter().map(|c| c.0).max().unwrap())
         .map(|id| {
             store
-                .install(AppId(id as u64), &grant(), package)
+                .install(AppId(id as u64), &grant(kind == "rest"), package)
                 .map(Arc::new)
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -215,7 +223,11 @@ fn run(mode: &str, rows: u64, samples: usize) -> Result<()> {
         }
         let evictions = db.stats().in_memory_views.evictions;
         for line in std::io::BufReader::new(process.stdout.take().unwrap()).lines() {
+            let line = line?;
             let stats = db.stats().in_memory_views;
+            if line == "resting" {
+                assert_eq!(stats.views, 0);
+            }
             let status = std::fs::read_to_string("/proc/self/status")?;
             let rss = status
                 .lines()
@@ -223,7 +235,7 @@ fn run(mode: &str, rows: u64, samples: usize) -> Result<()> {
                 .ok_or("no RSS")?;
             eprintln!(
                 "{} {rss}, {} views, {} B claimed, largest app {} B",
-                line?, stats.views, stats.claimed_bytes, stats.fullest_user_pool_bytes
+                line, stats.views, stats.claimed_bytes, stats.fullest_user_pool_bytes
             );
             control
                 .send_frame(FrameHeader::event(2, 0), &[], &[])
@@ -466,7 +478,7 @@ fn client(
         .map(|_| Client::new(&control, &driver, by_list))
         .collect::<Result<Vec<_>>>()?;
     let measure = |label: &str| -> Result<()> {
-        if mode == "memory" {
+        if matches!(mode, "memory" | "rest") {
             println!("{label}");
             receive(&control)?;
         }
@@ -478,7 +490,7 @@ fn client(
     }
     measure("before")?;
     for (at, app) in apps.iter_mut().enumerate() {
-        let usual = mode == "memory" || (mode == "change" && at > 0);
+        let usual = matches!(mode, "memory" | "rest") || (mode == "change" && at > 0);
         for i in 0..if usual { 20 } else { n } {
             let query = if usual {
                 i % 5
@@ -495,6 +507,16 @@ fn client(
     }
     let mut no = 0;
     let mut version = 0;
+    let usual_rows = matches!(mode, "memory" | "rest");
+    if mode == "rest" {
+        // One row in each list, so that every app is told.
+        for page in 0..4 {
+            no += 1;
+            apps[0].submit(session, no, false, page * PAGE)?;
+        }
+        thread::sleep(2 * REST);
+        measure("resting")?;
+    }
     for &bulk in if mode == "writer" {
         &[false, true][..]
     } else {
@@ -505,7 +527,7 @@ fn client(
         // Replacing entire pages may also require fresh snapshots after every write.
         for i in 0..if bulk { samples.min(50) } else { samples } {
             no += 1;
-            let id = if mode == "memory" {
+            let id = if usual_rows {
                 i as u64 % (4 * PAGE)
             } else {
                 i as u64 % PAGE
@@ -543,13 +565,17 @@ fn client(
         }
     }
     measure("after writes")?;
-    if mode == "memory" && n == 0 {
+    if usual_rows && n == 0 {
+        let mut returns = Vec::new();
         for app in &mut apps {
+            let begin = Instant::now();
             assert!(app.take(Expect::CatchUp)? >= version);
+            returns.push(begin.elapsed());
             assert!(!app.held.is_empty());
         }
         let resets: usize = apps.iter().map(|app| app.resets).sum();
         eprintln!("{resets} replacement snapshots on return");
+        report("return of an app", returns);
         measure("caught up")?;
     }
     Ok(())

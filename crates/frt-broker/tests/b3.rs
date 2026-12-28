@@ -1297,6 +1297,7 @@ fn limits_of_an_app_are_kept_and_enforced() {
             memory,
             threads,
             weight,
+            unread_ms: 30_000,
         })
     };
     let running = script(&b, app, &["hold"]);

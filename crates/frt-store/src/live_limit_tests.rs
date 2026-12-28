@@ -1,7 +1,7 @@
 //! Live queries when the rights change, when limits are reached and when fdb gives up a view.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -700,4 +700,202 @@ fn a_view_that_is_too_slow_ends_with_a_timeout() {
         }
     }
     assert_eq!(test.seen.ended, BTreeMap::from([(slow, Answer::Timeout)]));
+}
+
+fn unread_after(ms: u64) -> Grant {
+    let mut grant = reports();
+    grant.limits.unread_ms = ms;
+    grant
+}
+
+/// A list, a view for its values and one more, each with its rows.
+fn begin_unread(grant: &Grant) -> (Test, [LiveId; 3]) {
+    let live = [
+        "SELECT title FROM tasks",
+        "SELECT DISTINCT title FROM tasks",
+        "SELECT name FROM lists",
+    ];
+    let mut test = begin_with(grant, &queries(&live));
+    let ids = [0, 1, 2].map(|number| test.group.add(number, &[]).unwrap());
+    ids.iter().for_each(|id| test.seen.load(&test.group, *id));
+    test.wait_views(3);
+    (test, ids)
+}
+
+/// An app that takes nothing loses its views, and later gets all rows at once.
+#[test]
+fn unread_changes_cost_an_app_its_views() {
+    let (mut test, ids) = begin_unread(&unread_after(200));
+    // Nothing has changed, so nothing is unread, however long it takes.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(test.store.own().views().len(), 3);
+    let told = test.told();
+    test.insert(20, "New");
+    test.wait_told(told + 1);
+    test.wait_views(0);
+    // Nothing brings them back but the app.
+    test.insert(21, "Newer");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(test.store.own().views().len(), 0);
+    assert_eq!(test.told(), told + 1);
+    let snapshots = test.seen.snapshots.clone();
+    // Also those that have not changed, because nobody knows it.
+    assert_eq!(test.take(), 3);
+    for id in ids {
+        assert_eq!(test.seen.snapshots[&id], snapshots[&id] + 1);
+    }
+    for id in [ids[0], ids[1]] {
+        assert_eq!(test.seen.titles(id), ["New", "Newer", "Paint"]);
+    }
+    assert_eq!(test.seen.titles(ids[2]), ["Home"]);
+    assert_eq!(test.seen.ended, BTreeMap::new());
+    test.wait_views(3);
+    // From here on, only changes come again.
+    test.insert(22, "Newest");
+    assert_eq!(test.take(), 2);
+    assert_eq!(test.seen.titles(ids[0]).len(), 4);
+    assert_eq!(test.seen.snapshots[&ids[0]], snapshots[&ids[0]] + 1);
+}
+
+/// Resting often is no fault of a view, so it does not end the query as giving it up twice would.
+#[test]
+fn an_app_can_rest_as_often_as_it_wants() {
+    let (mut test, ids) = begin_unread(&unread_after(20));
+    for no in 0..5 {
+        test.insert(20 + no, &format!("New {no}"));
+        test.wait_views(0);
+        assert_eq!(test.take(), 3);
+        assert_eq!(test.seen.titles(ids[0]).len(), 2 + no as usize);
+        assert_eq!(test.seen.ended, BTreeMap::new());
+    }
+}
+
+/// An app that takes its bundles keeps its views, although each of them is older than the time.
+#[test]
+fn an_app_that_takes_everything_keeps_its_views() {
+    let (mut test, ids) = begin_unread(&unread_after(400));
+    let snapshots = test.seen.snapshots.clone();
+    let begin = Instant::now();
+    let mut no = 20;
+    while begin.elapsed() < Duration::from_millis(1_200) {
+        let told = test.told();
+        test.insert(no, "New");
+        test.wait_told(told + 1);
+        test.take();
+        no += 1;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(test.seen.snapshots, snapshots);
+    assert_eq!(test.seen.titles(ids[0]).len() as u64, no - 19);
+}
+
+/// The time counts from when the app was told, also if the user changes it meanwhile.
+#[test]
+fn the_time_for_unread_changes_can_change_meanwhile() {
+    let (mut test, ids) = begin_unread(&unread_after(80_000_000));
+    let told = test.told();
+    test.insert(20, "New");
+    test.wait_told(told + 1);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(test.store.own().views().len(), 3);
+    test.store.change_grant(APP, &unread_after(50)).unwrap();
+    test.wait_views(0);
+    assert_eq!(test.take(), 3);
+    assert_eq!(test.seen.titles(ids[0]), ["New", "Paint"]);
+    for ms in [0, 86_400_001] {
+        assert!(test.store.change_grant(APP, &unread_after(ms)).is_err());
+    }
+}
+
+/// What the app asks for while it takes nothing has to wait until it does.
+#[test]
+fn queries_of_an_app_that_rests_wait_for_it() {
+    let (mut test, ids) = begin_unread(&unread_after(50));
+    test.insert(20, "New");
+    test.wait_views(0);
+    let new = test.group.add(0, &[]).unwrap();
+    // Its view is opened, but nobody takes its rows either.
+    test.wait_views(1);
+    test.wait_views(0);
+    test.group.remove(ids[2]);
+    test.take();
+    test.seen.load(&test.group, new);
+    for id in [ids[0], ids[1], new] {
+        assert_eq!(test.seen.titles(id), ["New", "Paint"]);
+    }
+    assert_eq!(test.seen.ended, BTreeMap::new());
+    test.wait_views(2);
+}
+
+/// Rights that are lost while the app rests are not forgotten.
+#[test]
+fn an_app_that_rests_can_lose_its_rights() {
+    let (mut test, ids) = begin_unread(&unread_after(50));
+    test.insert(20, "New");
+    test.wait_views(0);
+    let mut less = unread_after(50);
+    less.tables.retain(|table| table.table != "lists");
+    less.tables[0].condition = Some("title = 'New'".into());
+    test.store.change_grant(APP, &less).unwrap();
+    test.take();
+    assert_eq!(test.seen.titles(ids[0]), ["New"]);
+    assert_eq!(test.seen.titles(ids[1]), ["New"]);
+    assert_eq!(test.seen.ended, BTreeMap::from([(ids[2], Answer::Revoked)]));
+}
+
+/// Only some queries can be read at once. If all of them together need longer than one query may, the
+/// bundle still waits for them.
+#[test]
+fn many_queries_can_come_back_together() {
+    const COUNT: u64 = 24;
+    let title = [ColumnType::Text { max_bytes: 100 }];
+    let live = [Query::new(
+        "SELECT DISTINCT title FROM tasks WHERE title <> $1",
+        &title,
+    )];
+    let mut grant = unread_after(50);
+    grant.limits.query_ms = 2_000;
+    let mut test = begin_with(&grant, &live);
+    let ids: Vec<_> = (0..COUNT)
+        .map(|no| test.group.add(0, &[text(&no.to_string())]).unwrap())
+        .collect();
+    ids.iter().for_each(|id| test.seen.load(&test.group, *id));
+    test.insert(20, "New");
+    test.wait_views(0);
+    *test.store.reader().hook.lock().unwrap() = Some(Box::new(|_, _| {
+        // The others wait meanwhile, and each query comes here a few times.
+        std::thread::sleep(Duration::from_millis(100));
+    }));
+    let begin = Instant::now();
+    test.take();
+    assert!(begin.elapsed() > Duration::from_millis(grant.limits.query_ms));
+    assert_eq!(test.seen.ended, BTreeMap::new());
+    for id in ids {
+        assert_eq!(test.seen.titles(id), ["New", "Paint"]);
+    }
+}
+
+/// The time can end while a view is being opened. That must not begin again and again.
+#[test]
+fn a_view_is_not_opened_for_an_app_that_rests() {
+    let (mut test, ids) = begin_unread(&unread_after(50));
+    test.insert(20, "New");
+    test.wait_views(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    *test.store.reader().hook.lock().unwrap() = Some(Box::new(move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(150));
+    }));
+    let new = test.group.add(1, &[]).unwrap();
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    test.wait_views(0);
+    *test.store.reader().hook.lock().unwrap() = None;
+    test.take();
+    test.seen.load(&test.group, new);
+    for id in [ids[0], ids[1], new] {
+        assert_eq!(test.seen.titles(id), ["New", "Paint"]);
+    }
+    assert_eq!(test.seen.ended, BTreeMap::new());
 }

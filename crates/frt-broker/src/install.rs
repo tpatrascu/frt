@@ -301,8 +301,8 @@ impl Broker {
             m.command(run, Call::SetRole { space, role })
         })
     }
-    /// Limits for all processes of an app, or `None` for the usual ones. The weight counts at once,
-    /// memory and threads from the next start.
+    /// Limits for all processes of an app, or `None` for the usual ones. The weight and the time for
+    /// unread changes count at once, memory and threads from the next start.
     pub fn set_limits(&self, app: AppId, limits: Option<AppLimits>) -> io::Result<()> {
         self.manage(move |m| m.set_limits(app, limits))
     }
@@ -520,7 +520,20 @@ impl Manager {
         let weight = limits_of(record).cpu_weight;
         // This also refuses values that are not allowed.
         self.save(state)?;
-        self.control.set_weight(app, weight)
+        self.control.set_weight(app, weight)?;
+        // A store that is not running learns it when it starts.
+        let used: Vec<_> = (self.state.grants.iter())
+            .filter(|grant| grant.holder == app)
+            .map(|grant| match grant.object {
+                GrantObject::Database(db) => db,
+            })
+            .collect();
+        for db in used {
+            if let Some(run) = self.control.serving(db)? {
+                self.reconcile(run, db, &self.state, Some(app))?;
+            }
+        }
+        Ok(())
     }
 
     fn revoke_stores(&mut self, outcome: &RevokeOutcome) -> io::Result<()> {
@@ -725,7 +738,8 @@ impl Manager {
             let choice = &choices.databases[&db.name];
             let previous = old.as_ref().and_then(|m| m.database_by_target(&db.target));
             // A derived grant cannot outlive the rights from which it was made.
-            if store_grant(previous, &g.choices)? != store_grant(Some(db), &choice.record())? {
+            let before = store_grant(previous, &g.choices, None)?;
+            if before != store_grant(Some(db), &choice.record(), None)? {
                 revoke.extend(
                     grants
                         .iter()

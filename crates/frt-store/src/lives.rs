@@ -198,6 +198,22 @@ impl Live {
         }
     }
 
+    /// The app takes nothing, and its sources are gone. Nothing is read before it asks again.
+    pub(crate) fn rest(&mut self) {
+        if let Some(Next {
+            step: Step::Waiting { asleep },
+            ..
+        }) = &mut self.next
+        {
+            *asleep = true;
+        }
+    }
+
+    /// Whether it still needs a job, or waits for one.
+    pub(crate) fn is_coming(&self) -> bool {
+        (self.next.as_ref()).is_some_and(|next| !matches!(next.step, Step::Ready { .. }))
+    }
+
     /// Its source is there, but has no rows. So they have to be read.
     pub(crate) fn opened(&mut self) {
         if let Some(next) = &mut self.next {

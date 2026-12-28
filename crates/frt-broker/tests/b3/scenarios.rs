@@ -764,6 +764,7 @@ fn hostile_apps_cannot_keep_running_or_disrupt_other_clients() {
             memory: 64 << 20,
             threads: 32,
             weight: 10,
+            unread_ms: 30_000,
         }),
     )
     .unwrap();

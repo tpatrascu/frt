@@ -43,6 +43,8 @@ const MAX_SESSIONS: usize = 32;
 
 /// No query needs longer, and it could not be open longer either.
 const MAX_QUERY_MS: u64 = 30_000;
+/// A day.
+const MAX_UNREAD_MS: u64 = 86_400_000;
 
 /// A person, the same on all devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -304,6 +306,11 @@ pub(crate) fn validate_grant(
     if grant.limits.query_ms == 0 || grant.limits.query_ms > MAX_QUERY_MS {
         return Err(Error::Grant(format!(
             "a query can have between 1 and {MAX_QUERY_MS} ms"
+        )));
+    }
+    if grant.limits.unread_ms == 0 || grant.limits.unread_ms > MAX_UNREAD_MS {
+        return Err(Error::Grant(format!(
+            "changes can stay unread for between 1 and {MAX_UNREAD_MS} ms"
         )));
     }
     Ok(())

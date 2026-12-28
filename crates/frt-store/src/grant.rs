@@ -63,6 +63,9 @@ pub struct Limits {
     pub query_ms: u64,
     pub query_memory_bytes: u64,
     pub indexes: u32,
+    /// How long the app can leave changes of its live queries unread before the store drops their
+    /// views. They come back with new rows once it takes the next bundle.
+    pub unread_ms: u64,
 }
 
 impl Default for Limits {
@@ -71,6 +74,7 @@ impl Default for Limits {
             query_ms: 2_000,
             query_memory_bytes: 64 << 20,
             indexes: 3,
+            unread_ms: 30_000,
         }
     }
 }
@@ -296,6 +300,7 @@ impl Grant {
         out.bytes(&self.limits.query_ms.to_le_bytes());
         out.bytes(&self.limits.query_memory_bytes.to_le_bytes());
         out.bytes(&self.limits.indexes.to_le_bytes());
+        out.bytes(&self.limits.unread_ms.to_le_bytes());
         out.0
     }
 
@@ -331,6 +336,7 @@ impl Grant {
             query_ms: u64::from_le_bytes(input.array()?),
             query_memory_bytes: u64::from_le_bytes(input.array()?),
             indexes: u32::from_le_bytes(input.array()?),
+            unread_ms: u64::from_le_bytes(input.array()?),
         };
         input.end()?;
         Ok(Self {
