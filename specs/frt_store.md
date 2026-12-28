@@ -9,7 +9,8 @@
 **Changed on 2026-12-28:** phase B of [S2](../plans/store_s2_results.md#b--rights-limits-and-views-that-are-given-up) is built. Sections 3, 5 and 8 say what happens to live queries when rights change, limits are reached and fdb gives up a view.
 **The same day,** phase C of [S2](../plans/store_s2_results.md#c--lists-without-a-view) is built. Section 4.2 says what lists share, and when they cannot.
 **The same day,** phase D of [S2](../plans/store_s2_results.md#d--regions-and-channels) is built. Section 5 says how rows reach another process, and section 8 what an app may hold.
-**Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
+**Also on 2026-12-28,** S2 was [tested](../plans/store_s2_results.md#e--prove-that-it-holds) and [measured](../plans/store_s2_results.md#f--measure-and-decide). Sections 2, 4.2 and 8 have the results.
+**Waiting on you:** what to do about [many apps that show the same data](../plans/store_s2_results.md#to-decide-before-s3). Your other decisions are in [section 13](#13-decided).
 
 ## 1. Summary
 
@@ -48,9 +49,9 @@ flowchart TB
 | `worker_threads` | 1 for apps, more for the store itself | One app must not occupy all cores |
 | `memory_limit_bytes` | 256 MiB | Below the limit of the process |
 | `in_memory_view_budget_bytes` | 256 MiB, shared by all apps, and at most 64 MiB for each | Live views have their own memory, on top of the line above. 20 usual queries of an app [need 3 MB](../plans/improvements_for_fdb2_results.md#memory-of-live-queries) ([4.2](#42-one-view-for-many-parameters)) |
-| `in_memory_view_user_budget_bytes` | 64 MiB, checked in S2 | All live views of an app share this pool. 100 views with 200 rows and a reader each used 15 MiB. An app that fills it loses only views of its own |
-| `in_memory_view_default_limit_step_ms` | 50, checked in S2 | The longest that one view may hold up a commit. An app cannot exceed it |
-| `in_memory_view_user_limit_step_ms` | 50, checked in S2 | The same for all views of an app together |
+| `in_memory_view_user_budget_bytes` | 64 MiB, [measured](../plans/store_s2_results.md#memory) | All live views of an app share this pool. 20 usual live queries need 2.5 MB, and 100 views with 200 rows and a reader each used 15 MiB. An app that fills it loses only views of its own |
+| `in_memory_view_default_limit_step_ms` | 50, [measured](../plans/store_s2_results.md#f--measure-and-decide) | The longest that one view may hold up a commit. No view reached it in the measurements. An app cannot exceed it |
+| `in_memory_view_user_limit_step_ms` | 50, as above | The same for all views of an app together |
 | `user_views_in_memory_only` | On | A durable view of an app could make the commits of everybody fail |
 | `max_database_bytes` | From the space that the user allows | Limit for all files of the database together |
 | `udf.enabled` | Off, unless the host sets `udfs_enabled` in `Settings` | Each database has its own setting. What decides it is still open, for example the manifest of the app that defines the database. fdb runs native functions in processes of its own, and the [sandbox](frt_sandbox.md) of the store allows it to start none. Apps cannot use them yet, because their queries are checked without them |
@@ -139,7 +140,9 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **Sharing.** Only live queries of the same app share a view, if they use the same registered query and bit-equal parameter values. Apps never share one. Memory and time are thus counted for whoever causes them, and no app can end the live queries of another or notice that it exists.
 
-**What a list costs** ([measured](../plans/store_s2_results.md#c--lists-without-a-view)): opening one with 200 rows takes about 2 ms, with 100,000 rows in the table and with ten million. Its source needs 128 KiB for its queue and nothing for rows. 100 open lists of one query slow down a commit as much as one.
+**What a list costs** ([measured](../plans/store_s2_results.md#opening-and-scrolling)): opening one with 200 rows takes 2.5 to 2.8 ms until the app has them, p99 below 9 ms, with 100,000 rows in the table and with ten million. Scrolling by a page takes about 2.2 ms. Its source needs 128 KiB for its queue and nothing for rows. 100 open lists of one query slow down a commit as much as one.
+
+**What a view costs** ([measured](../plans/store_s2_results.md#what-live-queries-cost-the-writer)): a total or a join opens in 2 to 3 ms. In a commit of one row, a view takes about 0.09 ms if the row concerns it. If not, fdb skips it, but only if the query has a condition like `list = $1`. With a range such as `id BETWEEN $1 AND $2`, it takes 0.01 to 0.02 ms each time. With 16 apps that all show the same data with 20 live queries each, a commit takes 7 to 9 ms longer. What to do about that is [not decided](../plans/store_s2_results.md#to-decide-before-s3).
 
 ### 4.3 Tables with ten million rows
 
@@ -354,7 +357,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Rows of one live query | 16 MiB in a snapshot | Store. A query with more ends with `TooLarge` |
 | Regions that an app holds | 64 MiB for its live queries, of which changes can use 48, and 16 MiB for one-off queries | Store, see [regions](frt_ipc.md#64-limits) |
 | Changes that wait for the app | 4 MiB for each live query, 16 MiB together | Store, see [5.1](#51-what-waits) |
-| Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
+| Memory of live views | 64 MiB, 25 times what [20 usual live queries](../plans/store_s2_results.md#memory) need | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | 50 ms, [checked](../plans/improvements_for_fdb2_results.md#commits-next-to-a-hostile-app) | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | The same in a commit with at least 2,000 changed rows of others | 100 ms for each view, 250 ms for all views of an app | [Sync](frt_sync.md). Never for a change of an app on this device, however large it is |
 | Rows per change batch | 2,000 | Store. With 10,000, others waited for up to 1.1 s. Changes from other devices can have 10,000 |
@@ -463,7 +466,7 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 | Step | Content | Done when |
 | --- | --- | --- |
 | **S1** ([plan](../plans/store_s1_plan.md)), built and [checked](../plans/store_s1_results.md#final-checks) | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
-| **S2** | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
+| **S2** ([plan](../plans/store_s2_plan.md)), built, [tested](../plans/store_s2_results.md#e--prove-that-it-holds) and [measured](../plans/store_s2_results.md#f--measure-and-decide) | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
 | **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |
 | **S5** | Large objects | A model of 20 GB opens on a computer with 16 GB of memory, only the parts in use are read, and an app cannot read one without the right to its row |

@@ -16,7 +16,7 @@
 | [3](#3-ask-the-session-for-its-version) | Read the snapshot version from the session | [Phase E done](../plans/improvements_for_fdb1_results.md#e--read-the-transaction-version-directly) |
 | [4](#4-queries-no-longer-one-batch-ahead) | Remove the extra batch | [Phase F done](../plans/improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works): second batch stays for end detection without extra credit |
 | [5](#5-a-failed-sync-can-lose-later-commits) | A failed sync of the disk must stop the store | **Done** with fdb `51f530f`: [change and test in the store](#the-change-in-the-store). [Partly written pages](#partly-written-pages) are repaired since `1b7c30a` |
-| [6](#6-live-queries-that-fdb-can-skip) | Measure that fdb skips live queries that a commit does not concern | New, for store S2. FI-26 is available |
+| [6](#6-live-queries-that-fdb-can-skip) | Measure that fdb skips live queries that a commit does not concern | **[Measured](../plans/store_s2_results.md#what-live-queries-cost-the-writer) in S2** |
 
 FI-21 now contains panics while computing views. [Store S2](../plans/store_s2_plan.md) can use this and FI-19. Its eviction handling needs to recognize `EvictionReason::Panicked` and keep the text private.
 

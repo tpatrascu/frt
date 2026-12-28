@@ -330,3 +330,123 @@ The random runs changed rights 16,072 times, opened the store again 7,971 times,
 | `--store fdb`, 500 runs of each of the four | Pass |
 | `closing` with 10,000 times, `failed_sync`, `same_as_store`, `memory` in a release build, and `fdb_facts` | Pass |
 | `hostile`, `idle` and the idle check of a minute in a release build, on a quiet computer | Pass. Next to an app with hostile live queries, the longest of 58 writes took 1.7 ms. The limit is 800 ms |
+
+## F — Measure and decide
+
+**Measured** on 2026-12-28 with fdb `ceda72d`, in two processes, with the disk sync on unless noted. `cargo run --release -p frt-sim --example live_group_times -- MODE ROWS`, with `-by-list` after the mode for queries with `list = …`. Each line has 500 samples, except for 50 commits of 2,000 rows. The tables with 100,000 rows were measured twice, and both runs are named if they differ. Only a desktop and an editor were open besides. **One sync of this disk alone** takes 3.2 ms, p99 mostly 6 to 7 ms.
+
+### Does the design hold?
+
+**Yes for one app and for a few. Not for 16 apps that show the same data with 20 live queries each.** What to do about that has to be decided [before S3](#to-decide-before-s3).
+
+| The design has to change if | Result |
+| --- | --- |
+| a change takes more than 8 ms p99 because of the store | **Not with up to six apps:** at most 6.4 ms are left without the disk, with the 100 live queries of five others, and 2.4 to 7.8 ms with one app. **With 16 apps, the commit alone needs 12 to 17 ms** |
+| 100 open lists slow down a commit by more than 1 ms | No, by 0.2 to 0.3 ms |
+| opening a list takes longer than 20 ms p99 | No, 3.0 to 8.4 ms, with any number of rows. The 22 ms of [FDB2 J](improvements_for_fdb2_results.md#opening-live-queries) are gone, because fdb no longer syncs files for a view in memory |
+| a limit does not hold | No, see [E](#verification-e). fdb gave up no view during the measurements |
+
+### A change comes back
+
+From `Submit` until the app has the bundle, median and p99 in ms:
+
+| Open live queries | 100,000 rows | 10 million | 100,000 without disk sync |
+| --- | --- | --- | --- |
+| One list | 5.0, p99 8.7 | 5.1, p99 8.3 | 0.8, p99 7.8 |
+| 100 lists | 4.8 to 5.2, p99 8.2 to 8.6 | 5.1, p99 8.7 | 0.9, p99 3.6 |
+| 20 totals | 5.6 to 6.1, p99 9.3 | 6.0, p99 9.6 | 1.3, p99 2.4 |
+| One list, and five other apps with 20 each | 9.9 to 10.0, p99 **13.8** | 9.4, p99 **13.5** | 3.6, p99 6.4 |
+
+- The queries choose their rows with a range of IDs here. With `list = …` instead, the last line is 8.5, p99 12.2 with the disk and 3.0, p99 5.5 without it.
+- The first three are better than the 10.26 to 12.23 ms that were [accepted in S1](store_s1_results.md#accepted-after-verification). **The last one is worse,** by about 1.5 ms, or as good with `list = …`.
+- Nearly all of it is the commit. The bundle comes 0.2 to 0.4 ms after it.
+- The p99 of 7.8 ms with one list and without disk sync comes from the first measurement after loading. With 100 lists right after it, it is 3.6 ms.
+
+### Opening and scrolling
+
+Until the app has the rows, median and p99 in ms. A list and a join have 200 rows:
+
+| | 100,000 rows | 1 million | 10 million |
+| --- | --- | --- | --- |
+| Open a list | 2.5 to 2.7, p99 3.0 to 8.4 | 2.5, p99 3.1 | 2.8, p99 4.9 |
+| Scroll it by a page | 2.0 to 2.2, p99 2.6 to 7.2 | 2.2, p99 2.6 | 2.3, p99 3.3 |
+| Open a total | 2.0, p99 2.5 to 3.8 | 2.0, p99 2.4 | 2.1, p99 2.6 |
+| Other values for a total | 2.0, p99 2.2 to 2.5 | 2.0, p99 2.4 | 2.1, p99 2.5 |
+| Open a join | 2.8, p99 3.5 to 3.8 | 3.0, p99 3.4 | 2.8, p99 3.2 |
+| Other values for a join | 2.7, p99 3.2 | 2.9, p99 3.2 | 2.8, p99 3.4 |
+
+### What live queries cost the writer
+
+Median and p99 of `Submit` in ms, with 100,000 rows:
+
+| Open lists | One row | Without disk sync | 2,000 rows | Without disk sync |
+| --- | --- | --- | --- | --- |
+| None | 4.5 to 4.6, p99 7.9 to 8.8 | 0.60, p99 0.9 | 117, p99 148 to 155 | 111, p99 128 |
+| 10 | 4.9, p99 8.4 | 0.68, p99 1.1 | 120 to 122, p99 142 to 152 | 115, p99 124 |
+| 100 | 4.7 to 4.9, p99 7.9 to 8.3 | 0.75, p99 1.2 | 121 to 124, p99 142 to 143 | 117, p99 124 |
+| 300 of three apps | 4.8 to 5.2, p99 7.9 to 8.6 | 0.65, p99 1.0 | 129 to 145, p99 141 to 178 | 119, p99 133 |
+
+A commit of 2,000 rows replaces the rows of all ten lists that it touches, because their changes are larger than they are themselves. That is [intended](../specs/frt_store.md#51-what-waits).
+
+**Views cost more than lists.** An app with 20 usual live queries needs 17 views: one for its lists, and one for each total, join, `DISTINCT` and `LIMIT`. What they cost depends on whether a commit concerns them.
+
+**If it does not, fdb can skip them** ([FI-26](../specs/improvements_for_fdb1.md#6-live-queries-that-fdb-can-skip)), but only with a condition like `list = 3`. `Submit` for one row, with open totals over different lists of one space, of which it concerns one. Median and p99 in ms, without disk sync:
+
+| Open totals | `list = $2` | `id BETWEEN $2 AND $3` |
+| --- | --- | --- |
+| 1 | 0.82, p99 1.2 | 0.78, p99 1.2 |
+| 10 | 0.78, p99 1.2 | 0.91, p99 1.3 |
+| 100 | 0.85, p99 1.3 | **2.24, p99 3.6** |
+
+With the disk, the medians for 100 totals are 5.2 to 5.4 ms with the list and 7.6 to 7.7 ms with the range. The disk was too slow at that time to say anything about p99: one sync alone took 15 to 17 ms. So a commit does not get slower with the number of the other totals, which was [still to be shown](../specs/improvements_for_fdb1.md#6-live-queries-that-fdb-can-skip).
+
+**If it does, each view adds about 0.09 ms.** Here, all apps show the same four lists, and each commit changes a row in one of them. With 16 apps, that concerns about 80 views. `Submit` for one row, median and p99 in ms:
+
+| Apps, their views | Range, with disk | Without | List, with disk | Without |
+| --- | --- | --- | --- | --- |
+| 1, 17 | 5.9 to 6.0, p99 9.5 to 9.6 | 1.3, p99 1.9 | 5.9, p99 9.4 | 1.1, p99 1.7 |
+| 16, 272 | 14.1 to 14.3, p99 21 to 22 | 9.6, p99 12.0 | 13.3, p99 19.0 | 7.9, p99 16.6 |
+| 16 that take nothing, 272 | 14.3 to 14.8, p99 19 to 21 | 10.0, p99 12.1 | 12.5, p99 17.8 | 8.4, p99 13.9 |
+
+- It makes no difference whether the apps take their bundles. The time goes into the commit.
+- A profile shows the writer thread at work for three quarters of the time. fdb computes one view after the other in it. The time is spread over many small steps, mostly memory for small batches, so there is no single thing to fix.
+
+### Memory
+
+| Apps with 20 live queries | Reserved for views | Process, after opening them | After 500 commits |
+| --- | --- | --- | --- |
+| 1 | 2.5 MB | +5 MB | +8 MB more |
+| 16 | 40 MB, the largest app 2.5 MB | +23 MB | +6 MB more |
+| 16 that take nothing | the same | +4 MB | +5 MB more, and +1 MB when they come back |
+
+- The process has 380 to 400 MB with nothing open, mostly the cache for pages of fdb.
+- The numbers for the process are too low for the later lines, because it uses again what the earlier ones have freed. The reserved bytes do not have this problem.
+- After 500 missed commits, an app got new rows for two of its 20 live queries and only the changes for the others.
+
+**The settings stay:** 64 MiB for an app are 25 times what 20 usual live queries need, and 256 MiB for all are six times what 16 such apps need. The time limit of 50 ms stays as well.
+
+### A burst
+
+500 commits, one after the other, took 2.5 s. The app was told 127 times and took 127 bundles, at most one for each frame of 1/60 s. It had everything less than 0.2 ms after the last commit.
+
+### To decide before S3
+
+With 16 apps that all show the same data, each commit takes 7 to 9 ms longer. [Section 12 of the plan](store_s2_plan.md#12-main-risks) expected this and proposes a limit for all views together. **None of these ways is built:**
+
+| Way | For | Against |
+| --- | --- | --- |
+| **Hidden apps lose their views after a while.** They get new rows when they come back, as after a change of rights | Small, and all in the store. Rarely are 16 apps visible at once. Opening again takes 2 to 3 ms for each query | Does not help 16 visible apps |
+| **fdb computes the views of a commit on several threads** | Helps in every case | A change in fdb. How much it helps with such small steps is not known |
+| **A limit for all views of the store together,** about 100 | Keeps the 8 ms for certain | An app is refused because of others, and can notice that they exist. That contradicts [section 4.2 of the spec](../specs/frt_store.md#42-one-view-for-many-parameters) |
+| **Accept it** | Nothing to do. Few apps stay below 8 ms, apart from the disk | With 16 such apps, a commit takes 13 to 15 ms with the disk, p99 18 to 22 |
+
+**I recommend the first,** and the second only if many visible apps turn out to be common.
+
+For developers, the measurement says something as well: **a query with `list = $1` is cheaper for others than one with a range,** if it needs a view of its own.
+
+### Not measured
+
+- 2,000 rows in one commit next to totals and joins of the same app. Here, only lists were open.
+- Many apps that show different data. From the totals above, they should cost little if their queries have a condition with `=`.
+- p99 of the totals with a disk as fast as for the other lines.
+- An idle computer without a desktop.
