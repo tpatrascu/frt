@@ -981,7 +981,8 @@ fn a_frozen_app_can_be_revoked_removed_closed_and_killed() {
 fn a_closed_app_can_save_but_not_stay() {
     let b = fixed(
         &[
-            &["--script", "saving never", "hold"],
+            // Not `hold`: the channel closes at the deadline too, so it could end before it is killed.
+            &["--script", "saving never", "spin"],
             &["--script", "saving close", "spin"],
             &["--script", "saving at-once", "spin"],
             &["--script", "saving exit", "spin"],
@@ -1004,7 +1005,8 @@ fn a_closed_app_can_save_but_not_stay() {
         assert!(expected.contains(&took), "{launch}: {took:?}");
         let exit = b.wait_exit(launch, Duration::ZERO).unwrap().unwrap();
         assert_eq!(exit.reason, ExitReason::Closed);
-        assert_eq!(exit.status.success(), launch == 4);
+        let status = exit.status;
+        assert_eq!(status.success(), launch == 4, "{launch}: {status:?}");
     }
 }
 
