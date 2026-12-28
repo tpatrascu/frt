@@ -2,10 +2,10 @@
 
 - **Specification:** [library for apps](../specs/frt_app.md), sections [2](../specs/frt_app.md#2-an-app) and [9](../specs/frt_app.md#9-testing-and-tools), and step A2 of its [order of work](../specs/frt_app.md#10-order-of-work). Packages: [broker](../specs/frt_broker.md#31-content)
 - **Depends on:** phases A to C: A1 and B2, which are built, so they **can begin now**. Phases D and E: [phase C of Y3](sync_y3_plan.md#7-c--the-store-signs-sends-and-receives). Phase F: [phase D of S2](store_s2_plan.md#8-d--regions-and-channels)
-- **Overlaps:** `frt-app` with A3. Phase B adds one kind of entry to `queries.sql`, which the broker and the store read
+- **Overlaps:** `frt-app` with A3. Phase A of Y3 renames `Person`, which a test of `frt-app` uses
 - **Results:** record them in `app_a2_results.md` in this directory
-- **Decided:** nothing yet. D1 to D9 are proposals ([section 4](#4-decisions)). D1 changes the name of a crate
-- **Waiting on you:** D1 to D9
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-28, D2 and D3 with changes
+- **Waiting on you:** nothing
 
 ## 1. Goal
 
@@ -50,13 +50,15 @@ A developer writes an app, tests it with two people who are not always connected
 
 So the linker answers the question. **It never lists too little.** A build that is not a release build lists too much, and `frt build` always makes a release build.
 
+**Queries must work like the setters.** With `#[used]`, as in the first trial, a query that nobody calls would add a need, for example one from a library. So [D2](#4-decisions) leaves it out. That this works for whole entries is not tried yet, see below.
+
 **In the code**
 
 | Fact | Consequence |
 | --- | --- |
 | A test with a real store takes about **37 ms**: open, install, write, compare, delete (16 tests in 0.6 s, one after the other, in memory) | 1,000 runs with two devices are about 75 s on one core, and 12 s on seven |
 | The adapter for the store in the same process builds one query per table that reads **all** columns. An app that may not read some of them cannot be installed | The query is built from the marks of the getters instead |
-| `queries.sql` has queries, statements and indexes, but no live queries. The store has a separate list for them (`Package.live`) | A new entry `-- live 0: …` |
+| `queries.sql` has queries, live queries (`-- live 0: …`, since phase D of S2), statements and indexes. The first three are numbered separately in each database | The build only writes them. [D3](#4-decisions) numbers in the same way |
 | Statements are found by their text while the app runs | `frt build` gives numbers, and the program gets them at its start ([D3](#4-decisions)) |
 | The installer has a check that runs in a sandbox (`StoreControl.Check`), and its checks are a library (`frt_store::app_schema`) | `frt build` uses the same function. What it accepts, the installer accepts |
 | `frt-package` packs and signs folders already. Only tests use it | Used here |
@@ -72,6 +74,7 @@ So the linker answers the question. **It never lists too little.** A build that 
 
 **Not checked**
 
+- Entries for queries without `#[used]`: whether the linker keeps exactly those that are used, and whether the program can still find its own list at its start. The symbols for the start and end of a section can keep all of it. Phase B begins with this.
 - Whether a run can be repeated exactly. A store has several threads. Phase E begins with this.
 - Marks with the linker `lld`. All trials used GNU `ld` 2.46.
 - How long `lto = "fat"` takes with a complete app, UI included.
@@ -169,13 +172,13 @@ fn two_people_claim_the_same_task(t: &mut Test) {
 
 ## 4. Decisions
 
-All proposed. Please accept or change them.
+**All accepted on 2026-12-28.** Two were changed: in D2, queries that nobody uses do not count, and D3 says exactly what is sorted.
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
 | **D1** | **A crate `frt` that apps depend on.** `frt-app` and `frt-ui` stay as they are inside | The spec writes `#[frt::app]` and `frt::Result`. One name, one version | Apps depend on three crates |
-| **D2** | **Needs come from the program,** through the marks. `frt.toml` can only make them narrower or give reasons | Nobody has to keep a list up to date, and the prompt shows what is true | The developer lists them, and the build compares. Correct too, but work after each change |
-| **D3** | **Queries and statements get their numbers from the sorted texts.** The program computes the same numbers at its start | Nothing has to be written into the finished program, so it can be compiled again with the same result | A step after linking that changes the program |
+| **D2** | **Needs come from the program,** through the marks. **A query counts only if the program can reach it,** like a setter. `queries.sql`, the needs and the numbers all use this same list. `frt.toml` can only make the needs narrower or give reasons | Nobody has to keep a list up to date, and the prompt shows what is true. A query that nobody calls asks for nothing | The developer lists them, and the build compares. Correct too, but work after each change |
+| **D3** | **Queries, live queries and statements get their numbers from their sorted texts,** separately for each kind and each database. With the same text, the types of the parameters decide. If these are the same too, it is one entry. The program computes the same numbers at its start | Nothing has to be written into the finished program, so it can be compiled again with the same result | A step after linking that changes the program |
 | **D4** | **The first device of a test is the home,** and a test can say `home = bob` | Otherwise the example has two right answers | Choose at random. Then `conflicts` can only be tested for both together |
 | **D5** | **Shuffling never contradicts the test.** It may delay, reorder between devices, repeat, break a connection for a moment, end and restart a store, and shift the clock. It never connects a device that the test has disconnected | A test says what must hold. Everything between the lines is free | Also change the order of the lines. Finds more, but most reports would be wrong |
 | **D6** | **`#[frt::test]` alone runs 20 orders,** `runs = 1000` or `FRT_RUNS=1000` more. The first one is always the simple one, without disturbances | A normal `cargo test` stays fast, and everybody gets some shuffling without asking | Only one, until somebody asks |
@@ -195,8 +198,9 @@ All proposed. Please accept or change them.
 
 ## 6. B — What a program needs
 
-1. **Items** (`.frt.items`, with `#[used]`): one entry per query, live query and SQL statement, with name, text, parameters, place in the source.
-2. **Marks** (`.frt.needs`, without it): each generated function refers to its own.
+1. **First: do entries work without `#[used]`?** The trial of [section 2](#2-what-was-checked-beforehand) again, with queries: used directly, in a closure, in a generic function, only in a library, and never. A release build must keep exactly those that are used, and the program must find the same list at its start. If not, decide how to go on before anything else is built on it.
+2. **Items** (`.frt.items`): one entry per query, live query and SQL statement, with name, text, parameters, place in the source. The code that runs a query refers to its entry.
+3. **Marks** (`.frt.needs`): each generated function refers to its own.
 
    | Function | Mark |
    | --- | --- |
@@ -206,16 +210,16 @@ All proposed. Please accept or change them.
    | `delete(id)` | Delete |
    | A live query, a query | Read its columns, also those in conditions. From the items |
 
-3. **`items.rs`** reads them with a small ELF reader. The program can come from a stranger's build, so the reader checks every length, like all our formats.
-4. **The query for reading one row** contains the key and only the columns that some command reads. `get` returns a row whose other columns cannot be asked for, because no code does.
-5. **`SELECT *` is refused** by the macros in queries of an app, if it is not already. A column that is added later would otherwise become a need by itself.
-6. The profile `frt-package` is release with `lto = "fat"`, one unit, `strip`. If the marks and the queries do not fit together, the build stops: that means another linker or profile.
+4. **`items.rs`** reads them with a small ELF reader. The program can come from a stranger's build, so the reader checks every length, like all our formats.
+5. **The query for reading one row** contains the key and only the columns that some command reads. `get` returns a row whose other columns cannot be asked for, because no code does.
+6. **`SELECT *` is refused** by the macros in queries of an app, if it is not already. A column that is added later would otherwise become a need by itself.
+7. The profile `frt-package` is release with `lto = "fat"`, one unit, `strip`. If the marks and the queries do not fit together, the build stops: that means another linker or profile.
 
-**Exit check.** For the app of the tests, the needs are exactly the list that I wrote by hand. In 50 variants with one more or one less setter, getter or query, exactly this need changes. The same program built twice in different folders gives the same list, and with D3 the same numbers.
+**Exit check.** For the app of the tests, the needs are exactly the list that I wrote by hand. In 50 variants with one more or one less setter, getter or query, exactly this need changes. A query that nobody calls, in the app or in a library, changes neither the needs nor `queries.sql`. Two queries with the same text and other parameter types get two numbers. The same program built twice in different folders gives the same list, and with D3 the same numbers.
 
 ## 7. C — Package, checks, signature
 
-1. **`-- live N: …`** in `queries.sql`, with the reader in `frt-broker/queries_file.rs`. If phase D of S2 is first, it is there already.
+1. **Write `queries.sql`,** with `-- live N: …` for live queries. The reader in `frt-broker/src/queries_file.rs` knows them since phase D of S2, and must read exactly what was written.
 2. **`frt.lock`** ([D9](#4-decisions)) and the report of what has changed, with the commands that need it.
 3. **Check** with the same function as the installer, with a grant that contains exactly the needs. An expensive query gives a warning ([store](../specs/frt_store.md#41-at-installation)).
 4. **Sign and write.** The version must be higher than that of the last package in the folder, or `--again`.
