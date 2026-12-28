@@ -222,7 +222,7 @@ fn check_parsed(
                 Settings::default().memory_limit_bytes,
                 |sql, params| {
                     let types: Vec<_> = params.iter().map(data_type).collect();
-                    match LocalQuery::new(&readable, &types, sql) {
+                    match LocalQuery::new(&readable, &types, sql, None) {
                         // One-off queries do not have to work as incremental views.
                         Ok(_) | Err(FdbError::ViewNotIncremental(_)) => Ok(()),
                         Err(err) => Err(err.to_string()),

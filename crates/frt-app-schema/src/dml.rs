@@ -141,7 +141,7 @@ impl<'a> Checker<'a> {
     /// Check all names and types of the query that the store will run.
     fn bind(&self, query: &str) -> Result<()> {
         let tables = self.schema.local_tables();
-        match LocalQuery::new(&tables, &self.statement.types(), query) {
+        match LocalQuery::new(&tables, &self.statement.types(), query, None) {
             // The store runs it once, so it need not work as a view. fdb only finds that out after
             // it has checked all names and types.
             Ok(_) | Err(FdbError::ViewNotIncremental(_)) => Ok(()),

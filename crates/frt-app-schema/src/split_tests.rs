@@ -165,7 +165,7 @@ fn a_parameter_cannot_become_a_position() {
         assert!(sql[column as usize - 1..].starts_with('$'), "{sql}: {err}");
     }
     // That is how fdb reads a number.
-    let is_right = |sql: &str| LocalQuery::new(&schema().local_tables(), &[], sql).is_ok();
+    let is_right = |sql: &str| LocalQuery::new(&schema().local_tables(), &[], sql, None).is_ok();
     assert!(is_right("SELECT id FROM tasks ORDER BY 1 LIMIT 5"));
     assert!(!is_right("SELECT id FROM tasks ORDER BY 7 LIMIT 5"));
     assert!(is_right("SELECT id FROM tasks ORDER BY (7) LIMIT 5"));
@@ -274,7 +274,7 @@ fn conditions_can_be_checked_after_the_query() {
             "SELECT {}, id, title FROM tasks WHERE NOT done",
             columns.join(", ")
         );
-        let source = LocalQuery::new(&tables, &[], &source).unwrap();
+        let source = LocalQuery::new(&tables, &[], &source, None).unwrap();
         let chosen = rows(&source, &[], |row| {
             let mut checks = conditions.iter().zip(row);
             checks

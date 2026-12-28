@@ -650,16 +650,15 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
             Err(failure) => return Err(failure),
         };
         lock(&call.output).version = Some(begun.version);
-        let (mut stream, mut next, mut after) = (begun.stream, begun.first, begun.second);
+        let (mut stream, mut next, mut more) = (begun.stream, begun.first, begun.more);
         while let Some(batch) = next {
             lock(&call.output).batch = Some(batch);
-            if after.is_none() {
+            if !more {
                 break;
             }
             Pause::new().await;
-            next = after;
-            after = match stream.next_batch().transpose() {
-                Ok(batch) => batch,
+            (next, more) = match next_and_more(&mut stream) {
+                Ok(found) => found,
                 Err(err) if is_outdated(&err) => {
                     call.app.forget(call.number, &begun.statement);
                     return Err(Failure::Interrupted);
@@ -676,19 +675,25 @@ struct Begun<'a> {
     statement: Arc<PreparedStatement>,
     stream: SqlBatchStream<'a>,
     first: Option<ExecBatch>,
-    second: Option<ExecBatch>,
+    /// Whether another batch follows.
+    more: bool,
 }
 
-/// Compute the first batch. Until then, everything can be repeated.
+/// The next batch, and whether another one follows it.
 ///
-/// The query stays one batch ahead of the receiver because `next_batch_with_eof` does not announce
-/// the end of every scan. If the remaining rows do not match, only the following call finds out, see
-/// `scans_do_not_announce_their_last_batch` in `fdb_facts`. A result whose final batch exhausts or
-/// exceeds the receiver's byte credit (`allowed <= 0`) therefore still finishes immediately
-/// without extra credit, closes its read transaction, and frees its open slot once the batch is
-/// popped. On multi-batch queries, fetching the next lookahead batch after resumption checks
-/// rights before delivering the previously computed batch, so no extra rows arrive after
-/// revocation.
+/// The query stays one batch ahead of the receiver, because a scan whose remaining rows do not match
+/// only finds its end by reading on, see `scans_do_not_announce_their_last_batch` in `fdb_facts`. A
+/// result whose final batch exhausts or exceeds the receiver's byte credit (`allowed <= 0`)
+/// therefore still finishes immediately without extra credit, closes its read transaction, and
+/// frees its open slot once the batch is popped. fdb keeps the batch that it has computed ahead,
+/// and checks the rights again when it hands it out, so no extra rows arrive after revocation.
+fn next_and_more(stream: &mut SqlBatchStream<'_>) -> fdb::Result<(Option<ExecBatch>, bool)> {
+    let batch = stream.next_batch().transpose()?;
+    let more = batch.is_some() && stream.look_ahead()?;
+    Ok((batch, more))
+}
+
+/// Compute the first batch, and whether another one follows. Until then, everything can be repeated.
 fn begin<'a>(
     call: &Call,
     session: &'a mut UserSession,
@@ -702,23 +707,19 @@ fn begin<'a>(
     let begun = (session.fdb)
         .execute_prepared_stream(&statement, &call.params)
         .and_then(|mut stream| {
-            let first = stream.next_batch().transpose()?;
-            let second = match first {
-                Some(_) => stream.next_batch().transpose()?,
-                None => None,
-            };
-            Ok((stream, first, second))
+            let (first, more) = next_and_more(&mut stream)?;
+            Ok((stream, first, more))
         });
     if begun.as_ref().is_err_and(is_outdated) {
         call.app.forget(call.number, &statement);
     }
-    let (stream, first, second) = begun?;
+    let (stream, first, more) = begun?;
     Ok(Begun {
         version,
         statement,
         stream,
         first,
-        second,
+        more,
     })
 }
 

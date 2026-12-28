@@ -137,6 +137,9 @@ fn class(err: &Fdb) -> Class {
         | Fdb::DuplicateRecursiveKey { .. }
         | Fdb::RecursionLimitExceeded { .. }
         | Fdb::ViewNotIncremental(_)
+        | Fdb::UdfFailed { .. }
+        | Fdb::InvalidFunction { .. }
+        | Fdb::UdfUnavailable { .. }
         | Fdb::LateEvent { .. } => Class::View,
 
         // We have checked the change and the rows before.
@@ -157,6 +160,9 @@ fn class(err: &Fdb) -> Class {
 
         // Nothing here reads a view.
         Fdb::ViewWithoutContents(_) => Class::Bug,
+
+        // Only stored views with native functions can be blocked, and nothing here creates those.
+        Fdb::ViewBlocked { .. } => Class::Bug,
 
         // The store works without a user.
         Fdb::UserNotFound(_)

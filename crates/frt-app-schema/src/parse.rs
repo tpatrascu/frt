@@ -60,7 +60,7 @@ impl Types {
             return Ok(*found);
         }
         // The function for this is not meant for others, but every cast uses it.
-        let query = LocalQuery::new(&[], &[], &format!("SELECT CAST(NULL AS {name})"))?;
+        let query = LocalQuery::new(&[], &[], &format!("SELECT CAST(NULL AS {name})"), None)?;
         let found = query.columns()[0].data_type;
         if found.is_list() {
             let text = format!("a column of a table cannot be an array ({name})");
@@ -73,7 +73,7 @@ impl Types {
 
 /// The value of a `DEFAULT`, as it would be stored in the column.
 fn default_value(expr: &Expr, ty: &ast::DataType) -> Result<Value> {
-    let query = LocalQuery::new(&[], &[], &format!("SELECT CAST({expr} AS {ty})"))?;
+    let query = LocalQuery::new(&[], &[], &format!("SELECT CAST({expr} AS {ty})"), None)?;
     let limits = LocalLimits::memory(1 << 20);
     let view = LocalView::create(&query, &[], limits, |_, _| Ok(()))?;
     let rows = view.rows().to_vec()?;
@@ -274,7 +274,7 @@ fn table(
         check_shared(&table)?;
     }
     // Names that fdb refuses, and whatever else a query over this table would find.
-    LocalQuery::new(&[table.local_table()], &[], "SELECT 1")?;
+    LocalQuery::new(&[table.local_table()], &[], "SELECT 1", None)?;
     Ok(table)
 }
 

@@ -53,6 +53,8 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
         | Fdb::IndexKeyTooLarge { .. }
         | Fdb::IngestRejected { .. }
         | Fdb::DuplicateRecursiveKey { .. }
+        | Fdb::UdfFailed { .. }
+        | Fdb::InvalidFunction { .. }
         | Fdb::ViewNotIncremental(_) => Answer::Invalid,
 
         Fdb::IngestConflict { .. } | Fdb::UniqueViolation { .. } => Answer::Conflict,
@@ -118,6 +120,9 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
         | Fdb::CommittedWithDegradedCdc { .. }
         | Fdb::LateEvent { .. }
         | Fdb::ViewWithoutContents(_)
+        // Native functions are off, or their processes cannot start. An app can change neither.
+        | Fdb::ViewBlocked { .. }
+        | Fdb::UdfUnavailable { .. }
         | Fdb::ReplicatedTableReadOnly { .. } => Answer::Internal,
 
         // Only live queries use slots, and nothing uses streams or subscriptions.

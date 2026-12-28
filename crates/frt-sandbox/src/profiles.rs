@@ -610,6 +610,13 @@ pub const STORE_EXTRA_ENTRIES: &[SyscallEntry] = &[
         "Flush database page and WAL data on durable commit (strace verified)",
     ),
     entry(
+        libc::SYS_sync_file_range,
+        "sync_file_range",
+        SyscallGroup::StoreFiles,
+        SyscallRule::Allow,
+        "Begin writing evicted and checkpointed database pages early; fdb stops writing if refused",
+    ),
+    entry(
         libc::SYS_rename,
         "rename",
         SyscallGroup::StoreFiles,

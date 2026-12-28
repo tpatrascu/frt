@@ -38,7 +38,7 @@ impl Shape {
             let named = Translated::new(&query.sql, &declared).map_err(|err| err.to_string())?;
             split(&named, tables).map_err(|err| err.to_string())?;
             let types: Vec<_> = query.params.iter().map(data_type).collect();
-            let bound = LocalQuery::new(tables, &types, &query.sql);
+            let bound = LocalQuery::new(tables, &types, &query.sql, None);
             let bound = bound.map_err(|err| err.to_string())?;
             if let Some(list) = (bound.columns().iter()).find(|column| column.data_type.is_list()) {
                 return Err(format!("the column '{}' is an array", list.name));
@@ -48,7 +48,8 @@ impl Shape {
             } else {
                 let sql = frt_app_schema::params::typed_sql(&query.sql, &types)
                     .map_err(|err| err.to_string())?;
-                let typed = LocalQuery::new(tables, &types, &sql).map_err(|err| err.to_string())?;
+                let typed =
+                    LocalQuery::new(tables, &types, &sql, None).map_err(|err| err.to_string())?;
                 let same_types = bound.columns().len() == typed.columns().len()
                     && (bound.columns().iter().zip(typed.columns()))
                         .all(|(before, after)| before.data_type == after.data_type);

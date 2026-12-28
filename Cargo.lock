@@ -579,7 +579,7 @@ dependencies = [
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#77c7afb9006ef8a19e6169724cd994e72c5b3f14"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -587,6 +587,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "fdb-query",
+ "fdb-udf-worker",
  "libc",
  "sqlparser",
 ]
@@ -594,7 +595,7 @@ dependencies = [
 [[package]]
 name = "fdb-query"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#77c7afb9006ef8a19e6169724cd994e72c5b3f14"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -606,6 +607,20 @@ dependencies = [
  "getrandom",
  "sqlparser",
  "stacker",
+]
+
+[[package]]
+name = "fdb-udf"
+version = "0.1.0"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
+
+[[package]]
+name = "fdb-udf-worker"
+version = "0.1.0"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
+dependencies = [
+ "fdb-udf",
+ "libc",
 ]
 
 [[package]]

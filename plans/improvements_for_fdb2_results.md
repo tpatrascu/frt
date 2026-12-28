@@ -275,6 +275,9 @@ Afterwards the views that did not fit are gone.
 `next_batch_with_eof` does not announce the end of every query. The plan asks
 to report such queries to fdb before removing the lookahead.
 
+**Since fdb `ceda72d`,** `look_ahead` of fdb does this instead of `Begun::second`,
+see [K](#k--update-to-fdb-ceda72d). The rest of this section is from before.
+
 The version without lookahead was built and tested. All five decision tests of
 [part 5](improvements_for_fdb1_results.md#f--remove-lookahead-only-if-the-reader-still-works)
 passed with it, three of which failed before FI-39. A new one failed:
@@ -298,8 +301,9 @@ could read on until it has the next match or the end. That is what the store
 does now, one call later. Lists of an app are often such scans. Scans that end
 with a match, point lookups, `LIMIT`, sorts, groups and joins announced it.
 
-`scans_do_not_announce_their_last_batch` in `fdb_facts` fails once fdb
-announces these too. Then the lookahead can go.
+`scans_do_not_announce_their_last_batch` in `fdb_facts` was meant to fail once
+fdb announces these too. fdb has added `look_ahead` instead, so the test now
+checks that this is right after every batch.
 
 ### Verification (H)
 
@@ -489,20 +493,63 @@ None of these ten runs had a refused batch. Both versions had a pause of 250 to
 - Not done: live bundles in the twin simulation. That belongs to
   [S2 E](store_s2_plan.md).
 
+## K — Update to fdb `ceda72d`
+
+On 2026-12-28, 21 commits after `77c7afb`. They contain the four proposals
+below and native functions, which are off unless `Settings::udfs_enabled` is set.
+
+- **The reader uses `look_ahead`.** fdb computes the next batch, keeps it, and
+  checks the rights again when it hands it out. `Begun` only remembers whether
+  another batch follows. As before, the first look ahead can be repeated.
+- **Native functions:** `LocalQuery::new` gets `None` for them everywhere. In
+  the store, `UdfFailed` and `InvalidFunction` are `Invalid`, `UdfUnavailable`
+  and `ViewBlocked` are `Internal`. In sync, the first three count as a failing
+  view, and `ViewBlocked` as a mistake in our code.
+- **The sandbox of the store has to allow `sync_file_range`.** fdb calls it if a
+  checkpoint finds more than 64 changed pages (2 MiB), and now also after evicting
+  1 MiB of them. Refused with `EPERM`, it accepts no more writes, and the store
+  closes. The checkpoint did that in `77c7afb` too, so this is not new, but the
+  self-test of the store was too small to notice. It now also writes and deletes
+  30,000 rows, failed without the call, and passes with it and without any refused
+  call. `strace` shows that all its 80 calls come from checkpoints, none from evictions.
+- **A join in `fdb_facts` was no longer too slow,** most likely because fdb leaves
+  out columns of `b` that nobody needs and then combines equal rows. With `b.id`
+  in the result it is given up after 50 ms, as before.
+- **`an_app_survives_twenty_dead_stores_and_saves_every_row_once` in `b3`** also
+  failed before the update: the app had saved its 300 rows after about 11 of the
+  20 kills. With 1,000 rows it passed 8 times in a row.
+
+### Verification (K)
+
+- Formatting and Clippy for all targets passed without warnings.
+- In a release build: library tests of sync (121), store (181), app (33), schema
+  (33), sandbox (19) and broker (10), the other tests of the app (41), `fdb_facts`
+  (14, and 4 measurements ignored), `failed_sync` (4), `same_as_store` (4),
+  `memory`, `hostile` (5) and `idle`.
+- With the real sandbox: `store_sandbox` (2), `store_host` (2), `layers` (6), `b1`
+  (6), `b2` (15), `b3` (40) and `state_and_grants` (16) of the broker, `escape` (7)
+  and `layers` (6) of `frt-escape`, and the tests of `frt-launch`.
+- `cargo test -p frt-broker` does not build `frt-launch`, which installs the filter.
+  After a change of the system calls, run `cargo build --release --workspace --bins`
+  first.
+- Not done: the simulations, `life` and `b2_crash` of the broker, the idle check of
+  a minute, and the measurements of J with this fdb.
+
 ## What remains
 
-For fdb. Nothing has been changed there. The proposals are in
-[part 7](../../fdb/specs/frt_improvements_7.md) of its improvements:
+For fdb: nothing. The four proposals in [part 7](../../fdb/specs/frt_improvements_7.md)
+of its improvements are answered. The numbers are from
+[its results](../../fdb/plans/frt_improvements_7_results.md):
 
-1. **Opening a view in memory syncs the disk four times,** through
-   `note_recording_armed_at` and `release_view`. That is nearly all of the 17 ms.
-2. **`l.id = t.list AND t.list = $2` does not limit `lists`.** Until fdb derives
-   `l.id = $2`, an app has to write it.
-3. **The checkpoint after an index build blocks all commits** while it syncs the
-   data file. Syncing it once more before taking the gate was tried, and is not
-   enough.
-4. **Filtered scans do not announce their last batch** (FI-39, see
-   [H](#h--the-last-batch-without-extra-credit)). So the store keeps reading one batch ahead.
+1. **Done: opening a view in memory syncs nothing.** With 10 million rows, the
+   median through the store went from about 20 to 3.5 ms.
+2. **Done: `l.id = t.list AND t.list = $2` limits `lists`.** Opening such a join in
+   fdb went from 212 to 2.6 ms. An app need not write `l.id = $2` any more.
+3. **Done, except for the disk: the checkpoint after an index build.** Its longest
+   commit went from about 600 to at most 18 ms. The build itself still had commits
+   of up to 0.5 s in two of three runs, when the disk was slow.
+4. **Done differently: `look_ahead`** instead of announcing the last batch of
+   filtered scans, see [K](#k--update-to-fdb-ceda72d).
 
 For FRT:
 

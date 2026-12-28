@@ -129,7 +129,7 @@ impl QueryInfo {
     /// The query for a [`LocalView`](fdb_query::local::LocalView). The macro has checked it, except
     /// that `query!` can have an `ORDER BY` without `LIMIT`, which fails here.
     pub fn bind(&self) -> fdb_query::error::Result<LocalQuery> {
-        LocalQuery::new(&self.source_tables(), self.params, self.sql)
+        LocalQuery::new(&self.source_tables(), self.params, self.sql, None)
     }
 
     /// Everything that the query names.

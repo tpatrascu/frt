@@ -930,9 +930,14 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
 // Phase E: Self-test & Reopen durability check
 // ============================================================================
 
+/// 30,000 rows of about 200 bytes.
+const LARGE_BATCHES: u64 = 15;
+const LARGE_BATCH_ROWS: u64 = 2_000;
+
 /// Run the full Phase E store exercise on `db_dir` with `sync_on_commit = true`:
 /// open -> create space -> install app -> insert/update/delete by key -> update by SQL ->
-/// registered queries -> background index build + VACUUM + checkpoint -> clean close.
+/// registered queries -> many more rows -> background index build + VACUUM +
+/// checkpoint -> clean close.
 pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
     let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, eager_settings())
         .map_err(|e| format!("Store::open failed: {e}"))?;
@@ -1065,7 +1070,44 @@ pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
         return Err(format!("expected 50 rows from query 0, got {total_rows}"));
     }
 
-    // 5. Wait for background housekeeping to build the index, run VACUUM, and checkpoint.
+    // 5. Insert and delete so many rows that a checkpoint finds more than 64 changed pages (2 MiB).
+    //    fdb then asks the system to begin writing them to the disk. If the sandbox refuses that,
+    //    fdb accepts no more writes.
+    let title = |i: u64| Value::Text(format!("{i:08}").repeat(24));
+    for (round, op) in [Op::Insert, Op::Delete].into_iter().enumerate() {
+        for part in 0..LARGE_BATCHES {
+            let first = 1_000 + part * LARGE_BATCH_ROWS;
+            let steps = (first..first + LARGE_BATCH_ROWS).map(|i| {
+                let set = match op {
+                    Op::Insert => vec![
+                        ("title".into(), title(i)),
+                        ("done".into(), Value::Bool(false)),
+                    ],
+                    _ => Vec::new(),
+                };
+                BatchStep::Row(RowStep {
+                    table: "tasks".into(),
+                    op,
+                    key: vec![Value::UInt64(SPACE_ID), Value::UInt64(i)],
+                    set,
+                    add: Vec::new(),
+                    expect: Vec::new(),
+                })
+            });
+            let steps = steps.collect();
+            let number = 7 + round as u64 * LARGE_BATCHES + part;
+            let sub = app
+                .submit(1, number, ChangeBatch { steps })
+                .map_err(|a| format!("large submit {number} failed: {a:?}"))?
+                .wait()
+                .map_err(|a| format!("large wait {number} failed: {a:?}"))?;
+            if !matches!(sub, Submitted::Committed { .. }) {
+                return Err(format!("large batch {number} not committed: {sub:?}"));
+            }
+        }
+    }
+
+    // 6. Wait for background housekeeping to build the index, run VACUUM, and checkpoint.
     let deadline = Instant::now() + Duration::from_secs(15);
     while !store.is_quiet() {
         if Instant::now() >= deadline {
@@ -1090,7 +1132,7 @@ pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
         return Err(format!("expected checkpoint to run, got {hk:?}"));
     }
 
-    // 6. Query again after index build, VACUUM, and checkpoint.
+    // 7. Query again after index build, VACUUM, and checkpoint.
     let total_after = count_query_rows(&app, 0, &[Value::UInt64(SPACE_ID)])?;
     if total_after != 50 {
         return Err(format!(

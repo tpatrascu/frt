@@ -150,7 +150,7 @@ impl Translated {
     /// Check all names and types of a query over these tables. It fails for whatever a view cannot
     /// contain, such as `ORDER BY` without `LIMIT`.
     pub fn bind(&self, tables: &[LocalTable]) -> fdb_query::error::Result<LocalQuery> {
-        LocalQuery::new(tables, &self.types(), &self.sql)
+        LocalQuery::new(tables, &self.types(), &self.sql, None)
     }
 
     /// Another text with the same parameters and some more. Positions in it say nothing about the text

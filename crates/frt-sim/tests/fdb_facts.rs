@@ -477,11 +477,9 @@ fn times_of_views_with_joins() {
     time_views("join", query, &[1, 5]);
 }
 
-/// Why the store computes a batch ahead. Without that, a query whose receiver has allowed just enough
-/// for the last batch would wait for more, and keep its version of the database until it times out.
-///
-/// If the second half fails, fdb has learned to announce the end of these too. Then
-/// `Begun::second` in the reader of the store can go.
+/// Why the store uses `look_ahead`, which is right for every query. With `next_batch_with_eof`, a query
+/// of the second half whose receiver has allowed just enough for the last batch would wait for more,
+/// and keep its version of the database until it times out.
 #[test]
 fn scans_do_not_announce_their_last_batch() {
     let dir = TempDir::new();
@@ -501,6 +499,17 @@ fn scans_do_not_announce_their_last_batch() {
         }
         announced
     };
+    let looks_ahead = |query: &str| {
+        let session = SqlSession::new(Arc::clone(&db));
+        let mut stream = session.execute_stream(query).unwrap();
+        let mut more = true;
+        while let Some(batch) = stream.next_batch() {
+            batch.unwrap();
+            assert!(more, "a batch after the last one: {query}");
+            more = stream.look_ahead().unwrap();
+        }
+        assert!(!more, "no batch after one was promised: {query}");
+    };
     for query in [
         "SELECT id FROM tasks",
         "SELECT id FROM tasks WHERE id = 5",
@@ -511,6 +520,7 @@ fn scans_do_not_announce_their_last_batch() {
         "SELECT a.id FROM tasks a JOIN tasks b ON a.id = b.id",
     ] {
         assert!(announced(query), "{query}");
+        looks_ahead(query);
     }
     for query in [
         "SELECT id FROM tasks WHERE id <= 4096",
@@ -518,6 +528,7 @@ fn scans_do_not_announce_their_last_batch() {
         "SELECT id FROM tasks UNION ALL SELECT id FROM tasks WHERE id + 0 < 0",
     ] {
         assert!(!announced(query), "{query}");
+        looks_ahead(query);
     }
 }
 
@@ -669,7 +680,8 @@ mod live {
         view(
             &mut app,
             "slow",
-            "SELECT a.id FROM tasks a JOIN tasks b ON a.votes + b.votes < 0",
+            // With `b.id`, because fdb would otherwise join only the different votes of `b`.
+            "SELECT a.id, b.id AS other FROM tasks a JOIN tasks b ON a.votes + b.votes < 0",
         )
         .unwrap();
         let open = |name| app.open_view_cdc_reader_with_snapshot(name).unwrap().0;

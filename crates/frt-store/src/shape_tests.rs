@@ -204,7 +204,7 @@ fn nulls_keep_the_declared_schema() {
                COALESCE($2, b) AS inferred, b + $6 AS widened FROM t";
     let types = COLUMNS.map(|(.., ty)| ty);
     let registered = shape(sql, &types).unwrap();
-    let declared = LocalQuery::new(&tables(), &types.map(|ty| data_type(&ty)), sql).unwrap();
+    let declared = LocalQuery::new(&tables(), &types.map(|ty| data_type(&ty)), sql, None).unwrap();
     for second in [Value::Null, Value::Int32(42)] {
         let mut values = vec![Value::Null; types.len()];
         values[1] = second.clone();
