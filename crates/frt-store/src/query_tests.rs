@@ -1427,3 +1427,27 @@ fn paused_large_query_respects_revocation_and_unrelated_changes() {
     paused.allow(u64::MAX);
     assert_eq!(rest(&mut paused), (vec![], Some(Answer::Busy)));
 }
+
+/// A live job still waiting when the store closes has no receiver to remove it later.
+#[test]
+fn closing_with_a_queued_live_query_releases_the_database() {
+    let dir = TempDir::new();
+    let store = open_quiet(&dir, Settings::default());
+    let package = Package {
+        queries: &queries(&[ENDLESS]),
+        live: &queries(&["SELECT id FROM tasks"]),
+        ..Package::default()
+    };
+    let app = store.install(GREEDY, &tasks(), package).unwrap();
+    // Occupy all four places with paused queries.
+    let paused: Vec<_> = (0..4).map(|_| app.query(0, &[], 1).unwrap()).collect();
+    soon(|| store.reader().states(GREEDY) == (4, 0));
+    let group = app.open_group(|| ()).unwrap();
+    group.add(0, &[]).unwrap();
+    soon(|| store.reader().states(GREEDY) == (4, 1));
+    let own = std::sync::Arc::downgrade(store.shared_own());
+    drop(store);
+    drop((group, paused, app));
+    assert!(own.upgrade().is_none());
+    drop(open_quiet(&dir, Settings::default()));
+}

@@ -248,3 +248,85 @@ The tests of the broker need current programs: `cargo build --workspace --bins` 
 | `--test live`, 1,240 runs in parts, seeds from 60000, 70000 and 71000 on | No failure, no writer race, no retry |
 | `--test apps --runs 500`, `statements 100`, `twins 300`, `crashes 20` with fdb | Pass |
 | `closing` with 10,000 times, `failed_sync`, `same_as_store`, `memory`, `hostile`, `idle`, the idle check of a minute, all in a release build, and `fdb_facts` | Pass |
+
+## E — Prove that it holds
+
+**Built** on 2026-12-28 with fdb `ceda72d`. The runs found two real mistakes in the store: a [database that would not reopen](#a-database-that-would-not-reopen) and a [query that ended although nothing was lost](#a-right-that-was-not-lost). Both are fixed.
+
+| Exit check | Result |
+| --- | --- |
+| 10,000 random runs without a failure | Yes, seeds 1 to 10,000 after the last fix. No writer race and no retry in 1.4 million commits |
+| 100,000 twin runs without a failure | Yes, seeds 1 to 100,000 after the last fix. 98,627 times, something hidden changed. In 830,176 comparisons without a visible change, both apps heard nothing |
+| All mistakes found, and nothing in an unaltered copy | Yes, [all 17](#planted-mistakes-e) |
+
+### What the runs check
+
+- Each seed of `--test live` now starts with three apps and 40 steps of the S1 simulation. The apps can wait before taking a bundle. A separate implementation of eleven queries filters the reference rows by the app's rights and computes the answers again. The test compares row counts including duplicates, parameter changes, revocations and notifications. It then runs the same seed with shared lists, separate views and a store in another process as in D.
+- In `--test twins` both apps follow the readable columns and counts by space. They open queries in the same order, one at a time. After each step the test compares the kinds of parts, query IDs and weighted rows, ignoring the version numbers. The visible rows also say whether to expect a notification. When the rows stay the same, taking a bundle checks that neither app received a notification or rows.
+- The hostile app changes a large list and holds every shared batch until refused. It then makes a view fail twice. A fresh installation asks for 100 joins and takes nothing. The other app follows ten lists and edits a common row ten times a second during the joins. Each write must finish within 800 ms and give all ten lists the expected changes without a new snapshot.
+
+### A database that would not reopen
+
+The random runs found a real failure on close. A queued job had no reader left to collect its result. The reader kept the job, the job kept the app and the app kept the reader. This kept the database locked across a restart. Closing the reader now removes abandoned jobs and streams and ends their calls outside the lock. A regression test pauses all four workers, queues a live query and checks that the database is released and reopens.
+
+A test helper also lost track of batches that arrived in the call releasing the previous ones. It now releases those in turn. The test for changed rights deliberately holds the old batch and verifies that the new snapshot uses another region and the old bytes stay intact.
+
+### A right that was not lost
+
+Seed 9699 of `--test live` ended a query with `Revoked`, although the app could still read all of its columns. It happened about once in 10,000 runs and not again with the same seed, because it depends on the order of the threads.
+
+**What happened:** a change of rights came after fdb had created the view and before the store opened its reader. fdb drops a view that was built with other rights. The reader then found no view with this name, and the store took that for a right that is gone. While the rights are still being changed, fdb refuses the reader with `AccessDenied` instead, which the store misunderstood in the same way.
+
+**The fix:** a view belongs to the app that reads it. So if fdb refuses it or does not find it, its rights are outdated, and this says nothing about the query.
+
+- A view that was just created is created again, at most three times. The last time, the rights cannot change meanwhile.
+- If the view was there before, the query gets another one. The other queries of that view do as well.
+- If the new rights do not allow the query, creating the view fails, and it still ends with `Revoked`.
+
+Three tests change the rights at exactly this moment: before the first reader, for a view with rows and for a list, before the next reader of a view that others already use, and with rights that no longer allow the query.
+
+Without the fix, the first two fail with `Revoked`. For a view that others already use, that only happened if the reader had answered before the thread for changes noticed the new rights, so the test holds that thread. The third one makes sure that a right that is really lost still ends the query.
+
+### Two tests that were wrong
+
+Both failed only next to many other busy processes. Neither was a mistake of the store.
+
+- `a_view_that_is_given_up_comes_back_once` measured the pause of 10 s from the moment at which the log knew of the failure. The pause begins a little later. If the thread was held up in between, the last query came too early and rightly got `Busy`, and the test waited for rows that could not come. With a delay added at this place, the old test always fails and the new one passes. The helper for loading rows now says at once if a query has ended.
+- `closing_leaves_nothing_behind` counted handles, threads and regions while both ends were still closing what the preparation had used. In all 27 failures, **less** was open at the end than at the beginning. It now begins to count when nothing has changed for 250 ms, and still wants exactly the same numbers. 300 runs with ten at a time passed.
+
+### Planted mistakes (E)
+
+Each [number in the plan](store_s2_plan.md#9-e--prove-that-it-holds) was enabled separately in a copy with its own build directory. All 17 were detected. The 15 distinct tests, including the additional regression for closing, passed together in an unmodified release build.
+
+| Mistake | Test that failed |
+| --- | --- |
+| 1, 7. A part runs ahead, or the next notification is lost | `a_commit_overtakes_take_between_two_sources` |
+| 2, 3, 6. Start collecting too late, count changes twice or notify too early | `changes_while_the_rows_are_read_count_once` |
+| 4. Lose a duplicate | `a_row_can_be_there_several_times` |
+| 5. Merge the two signs of zero | `what_adds_up_to_nothing_is_gone` |
+| 8. Keep changes across a change of rights | `a_change_of_rights_replaces_what_the_app_reads` |
+| 9. Reuse an old region across a change of rights | `new_rights_mean_new_regions` |
+| 10. Return an unreleased batch to the pool | `whoever_releases_nothing_loses_its_own_queries` |
+| 11. Swap parameters of the same type | `a_view_keeps_the_order_of_equal_typed_parameters` |
+| 12. Match two nulls | `a_null_condition_does_not_match_a_null_in_a_change` |
+| 13. Drop negative weights | `lists_with_other_values_share_a_source` |
+| 14. Disable logical delta buffering | `the_first_reader_does_not_make_the_writer_retry` counted one race and one retry even though the commit succeeded |
+| 15. Keep the last view | `equal_queries_share_a_view_that_goes_with_the_last_one` |
+| 16. Skip the pause | `a_view_that_is_given_up_comes_back_once` |
+| 17. Apply the first message of a split bundle alone | `a_bundle_can_need_several_messages` |
+| Leave the queued job on close | `closing_with_a_queued_live_query_releases_the_database` |
+
+### Verification (E)
+
+The random runs changed rights 16,072 times, opened the store again 7,971 times, and followed live queries after 5,423 crashes. The apps were told of a change 21,999 times, and 350,184 times rightly of nothing.
+
+| Check | Result |
+| --- | --- |
+| Formatting, Clippy for the whole workspace and all targets | No warnings |
+| Tests of the store library in a release build | 223 pass. A debug build next to the sweeps exceeded time limits in nine tests. These nine pass on their own |
+| Tests of all other crates in a release build | Pass. `hostile_syscall_flooder_is_stopped_while_honest_app_stays_under_5ms` needed 6 ms next to the sweeps, and passes three times in a row alone |
+| `--test apps --runs 500`, `statements 100`, `crashes 20` with fdb | Pass |
+| `--store memory --runs 100000` for `changes`, `device`, `world` and `old-copies` | Pass. This was [not complete](#checks-before-the-fix) in phase A. The last two ran in parts of 1,000, before the fix of this phase. It does not change what they use |
+| `--store fdb`, 500 runs of each of the four | Pass |
+| `closing` with 10,000 times, `failed_sync`, `same_as_store`, `memory` in a release build, and `fdb_facts` | Pass |
+| `hostile`, `idle` and the idle check of a minute in a release build, on a quiet computer | Pass. Next to an app with hostile live queries, the longest of 58 writes took 1.7 ms. The limit is 800 ms |

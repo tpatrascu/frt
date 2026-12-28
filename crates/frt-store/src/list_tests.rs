@@ -140,3 +140,17 @@ fn the_developer_learns_which_lists_have_no_index() {
     ];
     assert_eq!(install(2, &indexes), [3]);
 }
+
+#[test]
+fn a_null_condition_does_not_match_a_null_in_a_change() {
+    let query = Query::new(
+        "SELECT id FROM tasks WHERE due = $1",
+        &[ColumnType::Timestamp],
+    );
+    let mut test = begin_with(&reports(), &[query]);
+    let id = test.group.add(0, &[Value::Null]).unwrap();
+    test.seen.load(&test.group, id);
+    assert!(test.seen.rows[&id].is_empty());
+    test.insert(3, "No due date");
+    assert_eq!(test.take(), 0);
+}

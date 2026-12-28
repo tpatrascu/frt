@@ -81,7 +81,11 @@ impl Seen {
     }
 
     pub(crate) fn load(&mut self, group: &Group, live: LiveId) {
-        self.until(group, |seen| seen.rows.contains_key(&live));
+        self.until(group, |seen| {
+            // Without this, it would wait for rows that cannot come anymore.
+            assert_eq!(seen.ended.get(&live), None, "{live:?} has ended");
+            seen.rows.contains_key(&live)
+        });
     }
 
     pub(crate) fn titles(&self, live: LiveId) -> Vec<String> {
@@ -397,9 +401,15 @@ fn changes_while_the_rows_are_read_count_once() {
             let _ = goes.lock().unwrap().recv();
         }
     }));
+    let before = test.told();
     let two = test.group.add(TITLES, &[]).unwrap();
     for (id, title) in [(3, "Before"), (4, "After")] {
         stopped.recv_timeout(Duration::from_secs(20)).unwrap();
+        if id == 3 {
+            // The new query has no rows yet. Neither a part nor Changed can arrive.
+            assert_eq!(test.take(), 0);
+            assert_eq!(test.told(), before);
+        }
         test.insert(id, title);
         // Now the other query has it, and so the new one was offered it too.
         assert_eq!(test.take(), 1);
@@ -779,4 +789,115 @@ fn queries_come_and_go_while_others_write() {
             assert!(titles.len() >= 40, "{titles:?}");
         }
     }
+}
+
+/// A commit between two readers belongs to the next bundle, and needs its own notification.
+#[test]
+fn a_commit_overtakes_take_between_two_sources() {
+    let mut test = begin(&reports());
+    let all = test.group.add(TITLES, &[]).unwrap();
+    let some = test.group.add(BY_TITLE, &[text("Paint")]).unwrap();
+    test.seen.load(&test.group, all);
+    test.seen.load(&test.group, some);
+    let before = test.told();
+    test.insert(3, "Paint");
+    test.wait_told(before + 1);
+    let version = test.store.own().version();
+    let own = Arc::downgrade(test.store.shared_own());
+    let mut wake = Some(Arc::clone(test.store.follower().wake()));
+    *test.store.own().hook.lock().unwrap() = Some(Box::new(move |moment| {
+        if moment == crate::own::Moment::SourceRead
+            && let Some(wake) = wake.take()
+        {
+            own.upgrade()
+                .unwrap()
+                .run("INSERT INTO tasks (space, id, title) VALUES (7, 4, 'Paint')");
+            wake.wake();
+        }
+    }));
+    assert_eq!(test.take(), 2);
+    assert_eq!(test.seen.version, version);
+    for id in [all, some] {
+        assert_eq!(test.seen.rows[&id].values().sum::<i64>(), 2);
+    }
+    test.wait_told(before + 2);
+    assert_eq!(test.take(), 2);
+    assert_eq!(test.seen.version, test.store.own().version());
+    for id in [all, some] {
+        assert_eq!(test.seen.rows[&id].values().sum::<i64>(), 3);
+    }
+}
+
+/// A first reader opens after the transaction has written but before it commits. Even a
+/// successful retry would mean that buffering was off.
+#[test]
+fn the_first_reader_does_not_make_the_writer_retry() {
+    use crate::write_tests::{Test as Writer, batch, editor, insert};
+    use frt_sync::tx_fdb::Point;
+
+    let test = Writer::new(&editor());
+    let live = queries(&["SELECT title FROM tasks"]);
+    let app = test
+        .store
+        .install(
+            APP,
+            &reports(),
+            Package {
+                live: &live,
+                ..Package::default()
+            },
+        )
+        .unwrap();
+    let group = app.open_group(|| ()).unwrap();
+    let (written, wait) = channel();
+    let (resume, go) = channel();
+    let go = Mutex::new(Some(go));
+    test.store.set_write_hook(Some(Arc::new(move |point| {
+        if point == Point::Commit
+            && let Some(go) = go.lock().unwrap().take()
+        {
+            written.send(()).unwrap();
+            go.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        Ok(())
+    })));
+    let change = batch(vec![insert(3, &[("title", text("More"))])]);
+    let pending = test.app.submit(1, 1, change).unwrap();
+    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+    let id = group.add(0, &[]).unwrap();
+    let mut seen = Seen::default();
+    seen.load(&group, id);
+    assert_eq!(seen.titles(id), ["Paint"]);
+    resume.send(()).unwrap();
+    assert!(matches!(
+        pending.wait(),
+        Ok(crate::batch::Submitted::Committed { .. })
+    ));
+    assert_eq!(test.store.writer_races(), (0, 0));
+    seen.apply(group.take().unwrap());
+    assert_eq!(seen.titles(id), ["More", "Paint"]);
+}
+
+#[test]
+fn a_view_keeps_the_order_of_equal_typed_parameters() {
+    let query = Query::new(
+        "SELECT count(*) AS n FROM tasks WHERE id BETWEEN $1 AND $2",
+        &[ColumnType::UInt64, ColumnType::UInt64],
+    );
+    let mut test = begin_with(&reports(), &[query]);
+    let live = test
+        .group
+        .add(0, &[Value::UInt64(1), Value::UInt64(3)])
+        .unwrap();
+    test.seen.load(&test.group, live);
+    assert_eq!(
+        test.seen.rows[&live],
+        BTreeMap::from([(vec![Value::Int64(1)], 1)])
+    );
+    test.insert(3, "Last");
+    test.take();
+    assert_eq!(
+        test.seen.rows[&live],
+        BTreeMap::from([(vec![Value::Int64(2)], 1)])
+    );
 }

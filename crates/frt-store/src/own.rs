@@ -111,6 +111,8 @@ pub(crate) enum Moment {
     IndexesNoted,
     IndexCreated,
     IndexDropped,
+    #[cfg(test)]
+    SourceRead,
 }
 
 #[cfg(test)]
@@ -255,11 +257,28 @@ pub(crate) struct Own {
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<Hook>>,
     #[cfg(test)]
+    pub(crate) before_reader: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     pub(crate) mutation_hook: Mutex<Option<MutationHook>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// A view belongs to the app that reads it. So if it is refused or gone, the rights have changed
+/// since it was created, and fdb drops it. That says nothing about the query, which can perhaps have
+/// another view.
+fn view_is_outdated(err: fdb::Error, view: &str) -> fdb::Error {
+    match err {
+        fdb::Error::TableNotFound(name) if name == view => fdb::Error::RightsChanged(name),
+        // Not dropped yet.
+        fdb::Error::AccessDenied {
+            relation: Some(name),
+            ..
+        } if name == view => fdb::Error::RightsChanged(name),
+        err => err,
+    }
 }
 
 fn damaged(table: &str) -> Error {
@@ -364,6 +383,8 @@ impl Own {
             #[cfg(test)]
             hook: Mutex::new(None),
             #[cfg(test)]
+            before_reader: Mutex::new(None),
+            #[cfg(test)]
             mutation_hook: Mutex::new(mutation_hook),
         };
         own.check_cdc();
@@ -394,7 +415,7 @@ impl Own {
         self.store.db().memory_manager().used_bytes()
     }
 
-    fn at(&self, _moment: Moment) {
+    pub(crate) fn at(&self, _moment: Moment) {
         #[cfg(test)]
         if let Some(hook) = lock(&self.hook).as_mut() {
             hook(_moment);
@@ -469,7 +490,9 @@ impl Own {
         session: &SqlSession,
         name: &str,
     ) -> fdb::Result<(ViewReader, ViewRows)> {
-        session.open_view_cdc_reader_with_snapshot(name)
+        self.before_reader();
+        let opened = session.open_view_cdc_reader_with_snapshot(name);
+        opened.map_err(|err| view_is_outdated(err, name))
     }
 
     /// All changes of a view from now on. A transaction that begins later finds what was before.
@@ -478,7 +501,19 @@ impl Own {
         session: &SqlSession,
         name: &str,
     ) -> fdb::Result<ViewReader> {
-        session.open_view_cdc_reader(name)
+        self.before_reader();
+        let opened = session.open_view_cdc_reader(name);
+        opened.map_err(|err| view_is_outdated(err, name))
+    }
+
+    fn before_reader(&self) {
+        #[cfg(test)]
+        {
+            let hook = lock(&self.before_reader).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     /// Works also if fdb has given it up, or has dropped it itself.

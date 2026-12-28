@@ -5,6 +5,9 @@
 //!
 //! Meanwhile, the apps also ask for indexes, and the store cleans its files after pauses that are
 //! hardly longer than a batch. None of this may change an answer or a row.
+//!
+//! Each app also [follows](crate::followed) live queries. It must always have the rows that the
+//! simple version finds, and may only notice what concerns it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -39,6 +42,8 @@ use frt_sync::value::{Key, Row, Value};
 
 use crate::crash_copy::crash_copy;
 use crate::device::{Content, content, expect};
+use crate::followed::{self, Follower};
+use crate::live_link::PATIENCE;
 use crate::reference::{Reference, Tables};
 use crate::rng::Rng;
 use crate::run::difference;
@@ -806,7 +811,7 @@ pub fn random_indexes(rng: &mut Rng, schema: &Schema, rights: &Rights) -> Vec<In
 }
 
 /// Every table that an app reads, with the columns in the order of its grant.
-fn queries_of(schema: &Schema, rights: &Rights) -> Vec<Query> {
+pub fn queries_of(schema: &Schema, rights: &Rights) -> Vec<Query> {
     let query = |rights: &TableRights| {
         let table = schema.table(rights.table).unwrap();
         let sql = format!("SELECT {} FROM {}", rights.read.join(", "), table.name);
@@ -815,10 +820,11 @@ fn queries_of(schema: &Schema, rights: &Rights) -> Vec<Query> {
     rights.tables.iter().map(query).collect()
 }
 
-fn package<'a>(indexes: &'a [Index], queries: &'a [Query]) -> Package<'a> {
+fn package<'a>(indexes: &'a [Index], queries: &'a [Query], live: &'a [Query]) -> Package<'a> {
     Package {
         indexes,
         queries,
+        live,
         ..Package::default()
     }
 }
@@ -898,7 +904,7 @@ pub struct Counts {
     happened: BTreeMap<&'static str, u64>,
 }
 
-const NAMES: [&str; 37] = [
+const NAMES: [&str; 49] = [
     "saved",
     "saved without an effect",
     "conflict: missing",
@@ -936,16 +942,35 @@ const NAMES: [&str; 37] = [
     "failures of the device",
     "crashes before the commit",
     "crashes after the commit",
+    "store opened again",
+    "bundles",
+    "live queries added",
+    "live queries removed",
+    "live queries revoked",
+    "live queries with other values",
+    "live queries after a crash",
+    "first rows of a live query",
+    "new rows of a live query",
+    "changes of a live query",
+    "told of a change",
+    "not told of anything",
 ];
 
 impl Counts {
-    fn add(&mut self, name: &'static str) {
+    pub fn add(&mut self, name: &'static str) {
         self.add_all(name, 1);
     }
 
     fn add_all(&mut self, name: &'static str, count: u64) {
         assert!(NAMES.contains(&name), "{name}");
         *self.happened.entry(name).or_default() += count;
+    }
+
+    fn add_housekeeping(&mut self, store: &Store) {
+        let kept = store.housekeeping();
+        self.add_all("indexes created", kept.indexes_created);
+        self.add_all("tables cleaned", kept.vacuums);
+        self.add_all("checkpoints", kept.checkpoints);
     }
 
     pub fn all(&self) -> Vec<(&'static str, u64)> {
@@ -1087,6 +1112,7 @@ pub fn open_busy(
 
 /// Wait until housekeeping has nothing left to do.
 fn finish(store: &Store) -> Result {
+    expect("writer races and retries", &store.writer_races(), &(0, 0))?;
     let begin = Instant::now();
     while !store.is_quiet() {
         if begin.elapsed() > Duration::from_secs(30) {
@@ -1211,10 +1237,16 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     let mut rng = Rng::new(!seed);
     let count = 10 + rng.below(31);
     let steps = Seeded::some(&mut rng, count);
-    Seeded::play(steps, |steps| play(schema, seed, steps, counts))
+    Seeded::play(steps, |steps| play(schema, seed, steps, counts, false))
 }
 
-fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Result {
+/// The live runs always have three apps, each following rows before the first write.
+pub fn run_live(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
+    let steps = Seeded::some(&mut Rng::new(!seed), 40);
+    Seeded::play(steps, |steps| play(schema, seed, steps, counts, true))
+}
+
+fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three: bool) -> Result {
     let mut rng = Rng::new(seed);
     let dir = TempDir::new();
     let limits = ByteLimits::random(&mut rng, [1_500, 3_000]);
@@ -1228,7 +1260,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
     };
     let text = |err: frt_store::errors::Error| err.to_string();
     let pause = Duration::from_micros(*rng.pick(&[0, 300, 3_000]));
-    let store = open_busy(dir.path(), schema, limits, pause)?;
+    let mut store = open_busy(dir.path(), schema, limits, pause)?;
     for (position, space) in SPACES.into_iter().enumerate() {
         let home = if rng.percent(50) { ME.device } else { OTHER };
         store.create_space(space, home).map_err(text)?;
@@ -1255,11 +1287,12 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
             .map_err(|err| err.to_string())?;
     }
     let all = RIGHTS[0].grant(schema);
-    let observer = store
+    let mut observer = store
         .install(OBSERVER, &all, &observer_queries(schema))
         .map_err(text)?;
-    let mut apps = Vec::new();
-    for number in 0..1 + rng.below(3) {
+    let (mut apps, mut followers) = (Vec::new(), Vec::new());
+    let how_many = if three { 3 } else { 1 + rng.below(3) };
+    for number in 0..how_many {
         // The first one mostly can do everything, so that there are rows.
         let rights = if number == 0 && rng.percent(80) {
             RIGHTS[0]
@@ -1267,15 +1300,13 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
             *rng.pick(&RIGHTS)
         };
         let indexes = random_indexes(&mut rng, schema, &rights);
-        apps.push(
-            store
-                .install(
-                    id(number),
-                    &rights.grant(schema),
-                    package(&indexes, &queries_of(schema, &rights)),
-                )
-                .map_err(text)?,
-        );
+        let known = followed::known(&rights);
+        let (queries, live) = (queries_of(schema, &rights), followed::queries(&known));
+        let package = package(&indexes, &queries, &live);
+        let app = store.install(id(number), &rights.grant(schema), package);
+        let app = app.map_err(text)?;
+        followers.push(Follower::new(&app, known)?);
+        apps.push(app);
         model.apps.push(ModelApp {
             rights,
             used: 0,
@@ -1286,6 +1317,12 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
         });
     }
 
+    if three {
+        for (follower, state) in followers.iter_mut().zip(&model.apps) {
+            follower.step(&mut rng, &state.rights, model.rows.tables(), counts)?;
+            follower.settle(&state.rights, model.rows.tables(), counts)?;
+        }
+    }
     let mut done = Vec::new();
     let mut version = 0;
     for step in steps {
@@ -1309,6 +1346,9 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
                         table.name == index.table && index.columns.iter().all(read)
                     })
                 });
+                followers[app].rights_changed(&rights);
+                looks(&mut rng, &mut followers, &model, counts)
+                    .map_err(|err| format!("{}\nin the last of them: {err}", done.join("\n")))?;
                 continue;
             }
             4..8 => {
@@ -1342,6 +1382,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
                         },
                     )
                     .map_err(|err| err.to_string())?;
+                looks(&mut rng, &mut followers, &model, counts)?;
                 continue;
             }
             8..14 => {
@@ -1349,14 +1390,55 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
                 counts.add("indexes changed");
                 done.push(format!("change the indexes of {app} to {indexes:?}"));
                 let rights = model.apps[app].rights;
-                let queries = queries_of(schema, &rights);
-                let opened = store.open_app(id(app), package(&indexes, &queries));
+                let known = followed::known(&rights);
+                let (queries, live) = (queries_of(schema, &rights), followed::queries(&known));
+                // An app has only one group at a time.
+                drop(followers.remove(app));
+                let opened = store.open_app(id(app), package(&indexes, &queries, &live));
                 apps[app] = opened.map_err(text)?;
+                followers.insert(app, Follower::new(&apps[app], known)?);
                 model.apps[app].indexes = indexes;
                 model.apps[app].queries = rights.tables.to_vec();
                 continue;
             }
-            14..24 => {
+            14..16 => {
+                counts.add("store opened again");
+                done.push("open the store again".into());
+                expect("writer races and retries", &store.writer_races(), &(0, 0))?;
+                counts.add_housekeeping(&store);
+                followers.clear();
+                apps.clear();
+                drop((observer, store));
+                store = open_busy(dir.path(), schema, limits, pause)?;
+                observer = (store.open_app(OBSERVER, &observer_queries(schema))).map_err(text)?;
+                for (number, state) in model.apps.iter_mut().enumerate() {
+                    let known = followed::known(&state.rights);
+                    let queries = queries_of(schema, &state.rights);
+                    let live = followed::queries(&known);
+                    let package = package(&state.indexes, &queries, &live);
+                    let app = store.open_app(id(number), package).map_err(text)?;
+                    state.queries = state.rights.tables.to_vec();
+                    followers.push(Follower::new(&app, known)?);
+                    apps.push(app);
+                }
+                version = 0;
+                continue;
+            }
+            16..34 => {
+                let rights = model.apps[app].rights;
+                let tables = model.rows.tables();
+                let what = followers[app].step(&mut rng, &rights, tables, counts);
+                let what = what.map_err(|err| format!("{}\nthen {app}: {err}", done.join("\n")))?;
+                done.push(format!("{app} {what}"));
+                // Mostly, the next batch comes while its rows are read.
+                if rng.percent(30) {
+                    looks(&mut rng, &mut followers, &model, counts).map_err(|err| {
+                        format!("{}\nin the last of them: {err}", done.join("\n"))
+                    })?;
+                }
+                continue;
+            }
+            34..42 => {
                 let number = rng.below(model.apps[app].queries.len());
                 done.push(format!("query {number} of {app}"));
                 let (found, expected) = (ask(&apps[app], number, &[]), model.found(app, number));
@@ -1418,18 +1500,49 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts) -> Re
             let rows = observe(schema, &observer)?;
             expect("rows", &rows, model.rows.tables())
         })
+        .and_then(|()| looks(&mut rng, &mut followers, &model, counts))
         .map_err(|err| format!("{}\nin the last of them: {err}", done.join("\n")))?;
     }
-    let finished = finish(&store);
-    let kept = store.housekeeping();
-    counts.add_all("indexes created", kept.indexes_created);
-    counts.add_all("tables cleaned", kept.vacuums);
-    counts.add_all("checkpoints", kept.checkpoints);
+    let mut settled = Ok(());
+    for (follower, state) in followers.iter_mut().zip(&model.apps) {
+        let end = follower.settle(&state.rights, model.rows.tables(), counts);
+        settled = settled.and(end);
+    }
+    drop(followers);
+    let left = settled.and_then(|()| wait_for_no_view(&store));
+    let finished = left.and_then(|()| finish(&store));
+    counts.add_housekeeping(&store);
     drop((apps, observer, store));
     finished
         .and_then(|()| check_files(dir.path(), &model))
         .and_then(|()| check_indexes(dir.path(), &model))
         .map_err(|err| format!("{}\n{err}", done.join("\n")))
+}
+
+/// Some of the apps take a bundle. The others do it later.
+fn looks(rng: &mut Rng, followers: &mut [Follower], model: &Model, counts: &mut Counts) -> Result {
+    let tables = model.rows.tables();
+    for (number, (follower, state)) in followers.iter_mut().zip(&model.apps).enumerate() {
+        follower.committed(&state.rights, tables);
+        if rng.percent(60) {
+            let look = follower.look(&state.rights, tables, counts);
+            look.map_err(|err| format!("live queries of {number}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// A view goes with its last live query, but only soon after it.
+fn wait_for_no_view(store: &Store) -> Result {
+    let begin = Instant::now();
+    loop {
+        let left = store.run_unlimited(Box::new(|db| db.list_views().len()));
+        match left.ok_or("the store has closed")? {
+            0 => return Ok(()),
+            left if begin.elapsed() > PATIENCE => return Err(format!("{left} views are left")),
+            _ => std::thread::sleep(Duration::from_micros(200)),
+        }
+    }
 }
 
 struct Submission<'a> {
@@ -1529,16 +1642,25 @@ impl Submission<'_> {
                 check_files(copy.path(), &before)?;
             }
             let store = open_busy(copy.path(), model.schema, model.limits, Duration::ZERO)?;
-            let app = store
-                .open_app(id(self.app), package(&model.apps[self.app].indexes, &[]))
-                .map_err(|err| err.to_string())?;
+            let rights = model.apps[self.app].rights;
+            let known = followed::known(&rights);
+            let live = followed::queries(&known);
+            let package = package(&model.apps[self.app].indexes, &[], &live);
+            let app = (store.open_app(id(self.app), package)).map_err(|err| err.to_string())?;
+            // It follows everything before it repeats the batch.
+            let mut follower = Follower::new(&app, known)?;
+            let now = if committed { &*model } else { &before };
+            follower.add_all(rng, &rights, now.rows.tables())?;
+            counts.add("live queries after a crash");
             let fate = fate.as_ref().filter(|_| !committed);
             for repeat in 0..2 {
                 let answer = submit(&app, self.number, self.batch);
                 self.check(answer, fate.filter(|_| repeat == 0), &mut 0)
                     .map_err(|err| format!("after a crash, committed: {committed}: {err}"))?;
             }
-            let finished = finish(&store);
+            let settled = follower.settle(&rights, model.rows.tables(), counts);
+            drop(follower);
+            let finished = settled.and_then(|()| finish(&store));
             drop((app, store));
             finished
                 .and_then(|()| check_files(copy.path(), model))

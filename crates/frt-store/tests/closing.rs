@@ -65,6 +65,20 @@ fn used() -> [usize; 3] {
     ]
 }
 
+/// Both ends close handles and regions on threads of their own, a little after nobody can use them
+/// anymore. So wait until nothing has changed for a while.
+fn settled() -> [usize; 3] {
+    let (mut last, mut since) = (used(), Instant::now());
+    wait("handles and threads come and go", || {
+        let now = used();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        since.elapsed() > Duration::from_millis(250)
+    });
+    last
+}
+
 fn wait(what: &str, mut done: impl FnMut() -> bool) {
     let begin = Instant::now();
     while !done() {
@@ -207,7 +221,7 @@ fn check(times: usize) {
         wait("somebody still reads", || store.is_quiet());
     };
     settle();
-    let before = used();
+    let before = settled();
 
     let (done, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
     std::thread::scope(|scope| {
@@ -233,7 +247,15 @@ fn check(times: usize) {
         ended.into_iter().for_each(|end| end.unwrap());
     });
     settle();
-    wait("something is left", || used() == before);
+    let begin = Instant::now();
+    while used() != before {
+        let now = used();
+        assert!(
+            begin.elapsed() < PATIENCE,
+            "handles, threads and regions: {now:?} instead of {before:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     // Everybody can still have everything at once.
     for app in &apps {

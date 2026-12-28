@@ -401,22 +401,29 @@ impl Reader {
         let mut all = lock(&self.all);
         let mut tasks = Vec::new();
         let ids: Vec<_> = all.queries.keys().copied().collect();
+        let mut removed = Vec::new();
         for id in ids {
-            all.change(id, |query| {
+            let abandoned = all.change(id, |query| {
                 tasks.push((query.task.take(), query.open.take()));
                 if query.state != State::Over {
                     query.state = State::Over;
                     query.result = Some(Err(Answer::Closed));
                 }
                 query.changed.notify_all();
+                query.abandoned
             });
+            // No QueryRows will remove a job or a stream. Leaving it here would keep
+            // Reader -> Call -> Inner -> Reader and the database lock alive.
+            if abandoned == Some(true)
+                && let Some(query) = all.remove(id)
+            {
+                removed.push(query);
+            }
         }
-        let calls = all.queries.values().map(|query| Arc::clone(&query.call));
-        let calls: Vec<_> = calls.collect();
         drop(all);
         drop(tasks);
-        for call in calls {
-            call.end(Err(Answer::Closed));
+        for query in removed {
+            query.call.end(Err(Answer::Closed));
         }
     }
 

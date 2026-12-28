@@ -8,6 +8,7 @@ mod bytes;
 mod crash_copy;
 mod device;
 mod files;
+mod followed;
 mod hostile;
 mod ipc;
 mod ipc_fixtures;
@@ -55,7 +56,7 @@ enum Test {
     Statements,
     /// Two stores that an app must not be able to tell apart. Always with fdb.
     Twins,
-    /// Live queries of an app, compared with new queries. Always with fdb.
+    /// Live queries against fresh queries and a three-app reference model. Always with fdb.
     Live,
     /// Random and mutated inputs across all generated IPC decoders.
     IpcDecode,
@@ -226,7 +227,8 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::Apps => apps::run(&schema, seed, &mut apps),
             Test::Statements => statements::run(&wide, seed, &mut statements),
             Test::Twins => twins::run(&wide, seed, &mut twins),
-            Test::Live => live::run(&wide, seed, &mut live),
+            Test::Live => apps::run_live(&schema, seed, &mut apps)
+                .and_then(|()| live::run(&wide, seed, &mut live)),
             Test::IpcDecode => ipc::run_decode(seed, &mut ipc_decode),
             Test::IpcRuns => ipc_runs::run_protocol(seed, &mut ipc_runs),
             Test::AppTable => app_table::run(seed, &mut app_table),
@@ -251,7 +253,8 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Live => {
             let mut counts = live.all();
             counts.extend(live.writer_counts());
-            (live.steps, counts, live.too_rare())
+            counts.extend(apps.all());
+            (live.steps + apps.steps, counts, live.too_rare())
         }
         Test::IpcDecode => (ipc_decode.inputs, ipc_decode.all(), ipc_decode.too_rare()),
         Test::IpcRuns => (ipc_runs.steps, ipc_runs.all(), ipc_runs.too_rare()),

@@ -309,7 +309,8 @@ pub(crate) fn drop_view(app: Arc<Inner>, name: String, reply: Reply) -> Job {
 /// Do something in a session of the app, again if its rights have changed in between. The last time,
 /// they stay as they are.
 ///
-/// If it fails and `sql` cannot even be prepared anymore, the app has lost a right.
+/// If it fails and `sql` cannot even be prepared anymore, the app has lost a right. Without `sql`, it
+/// reads a view that was there before. If that is outdated, only another one helps.
 fn in_session<T>(
     app: &Inner,
     token: &CancelToken,
@@ -321,7 +322,7 @@ fn in_session<T>(
         Failed::With(answer(&err))
     })?;
     session.fdb.set_cancel_token(Some(token.clone()));
-    let mut result = Err(Answer::Revoked);
+    let mut result = Err(Failed::With(Answer::Revoked));
     for attempt in 0..=REPEATS {
         let last = attempt == REPEATS;
         let _unchanged = last.then(|| app.own.keep_rights());
@@ -332,12 +333,16 @@ fn in_session<T>(
                 break;
             }
             Err(err) if !last && is_outdated(&err) && !token.is_cancelled() => {}
+            Err(err) if sql.is_none() && is_outdated(&err) => {
+                result = Err(Failed::Outdated);
+                break;
+            }
             Err(err) => {
                 // Somebody who has cancelled it does not need a line in the log.
                 if !token.is_cancelled() {
                     app.write_log(&session, &err);
                 }
-                result = Err(match (answer(&err), sql) {
+                result = Err(Failed::With(match (answer(&err), sql) {
                     // It could be prepared when the app was installed.
                     (Answer::Denied | Answer::NotFound, _) => Answer::Revoked,
                     (Answer::Invalid, Some(sql)) => match session.fdb.prepare(sql) {
@@ -347,14 +352,14 @@ fn in_session<T>(
                         _ => Answer::Invalid,
                     },
                     (other, _) => other,
-                });
+                }));
                 break;
             }
         }
     }
     session.fdb.set_cancel_token(None);
     app.put_back(session);
-    result.map_err(Failed::With)
+    result
 }
 
 async fn read_view(

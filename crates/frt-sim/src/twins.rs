@@ -10,6 +10,7 @@
 //! otherwise. Then whatever is in the way is removed, and the same call must have the same answer.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use frt_store::answer::Answer;
@@ -17,9 +18,11 @@ use frt_store::app::{App, Package, Query};
 use frt_store::batch::{
     BatchStep, ChangeBatch, Conflict, ConflictKind, Previewed, Reject, RowStep, Submitted,
 };
+use frt_store::bundle::{Change as News, LiveId};
 use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
+use frt_store::live::Group;
 use frt_store::own::{Person, Role};
 use frt_store::store::Store;
 use frt_sync::change::{Change, Op, Step};
@@ -28,8 +31,9 @@ use frt_sync::value::{Key, Row, Value};
 
 use crate::apps::{
     ByteLimits, ME, OBSERVER, OTHER, RIGHTS, Rights, SPACES, ask, id, observe, observer_queries,
-    open_busy, random_batch,
+    open_busy, queries_of, random_batch,
 };
+use crate::live_link::{PATIENCE, Rows, add};
 use crate::reference::{Reference, Tables};
 use crate::rng::Rng;
 use crate::run::difference;
@@ -57,7 +61,7 @@ pub struct Counts {
     happened: BTreeMap<&'static str, u64>,
 }
 
-const NAMES: [&str; 23] = [
+const NAMES: [&str; 26] = [
     "query: rows",
     "query: no rows",
     "query: computing failed",
@@ -81,6 +85,9 @@ const NAMES: [&str; 23] = [
     "hidden rows changed",
     "other app changed",
     "store opened again",
+    "equal snapshots",
+    "equal changes",
+    "both silent",
 ];
 
 impl Counts {
@@ -137,10 +144,89 @@ fn disguised(schema: &Schema, kinds: &[Rights]) -> Schema {
     other.with_row_limit(schema.row_limit())
 }
 
+/// Compare one complete bundle, including the kinds and order of its parts. SQL does not
+/// promise any order of the rows within a part.
+#[derive(Debug, PartialEq)]
+enum Part {
+    Snapshot(LiveId, Rows),
+    Delta(LiveId, Rows),
+    Ended(LiveId, Answer),
+}
+
+struct Watch {
+    group: Group,
+    changed: Receiver<()>,
+}
+
+impl Watch {
+    fn open(twin: &Twin, rights: &Rights) -> Result<(Self, Vec<Part>)> {
+        let mut live = queries_of(&twin.schema, rights);
+        for table in rights.tables {
+            let name = &twin.schema.table(table.table).unwrap().name;
+            let sql = format!("SELECT space, count(*) AS n FROM {name} GROUP BY space");
+            live.push(Query::new(&sql, &[]));
+        }
+        let package = Package {
+            live: &live,
+            ..Package::default()
+        };
+        let app = twin.store().open_app(APP, package).map_err(text)?;
+        let (send, changed) = channel();
+        let group = app
+            .open_group(move || {
+                let _ = send.send(());
+            })
+            .map_err(|a| format!("{a:?}"))?;
+        let watch = Self { group, changed };
+        let mut snapshots = Vec::new();
+        // Open one at a time, so that scheduling cannot decide how many come together.
+        for number in 0..live.len() {
+            let id = watch.group.add(number, &[]).map_err(|a| format!("{a:?}"))?;
+            let parts = watch.take(true)?;
+            if !matches!(&parts[..], [Part::Snapshot(got, _)] if *got == id) {
+                return Err(format!("expected the snapshot of {id:?}, got {parts:?}"));
+            }
+            snapshots.extend(parts);
+        }
+        Ok((watch, snapshots))
+    }
+
+    fn take(&self, changed: bool) -> Result<Vec<Part>> {
+        if changed {
+            self.changed
+                .recv_timeout(PATIENCE)
+                .map_err(|_| "missing Changed")?;
+        }
+        // Take includes all commits before the call. A notification of any of them must
+        // therefore have arrived by the time it returns, even on the slower twin.
+        let bundle = self.group.take().map_err(|a| format!("take: {a:?}"))?;
+        if self.changed.try_recv().is_ok() {
+            return Err("unexpected Changed".into());
+        }
+        let mut parts = Vec::new();
+        for part in bundle.parts {
+            let mut rows = Rows::new();
+            parts.push(match part.change {
+                News::Snapshot(batches) => {
+                    batches.iter().try_for_each(|batch| add(&mut rows, batch))?;
+                    Part::Snapshot(part.live, rows)
+                }
+                News::Delta(batch) => {
+                    add(&mut rows, &batch)?;
+                    Part::Delta(part.live, rows)
+                }
+                News::Ended(answer) => Part::Ended(part.live, answer),
+            });
+        }
+        Ok(parts)
+    }
+}
+
 /// One of the two stores.
 struct Twin {
     schema: Schema,
     dir: TempDir,
+    watch: Option<Watch>,
     store: Option<Store>,
     limits: ByteLimits,
     pause: Duration,
@@ -159,6 +245,7 @@ impl Twin {
         let mut twin = Self {
             schema,
             dir: TempDir::new(),
+            watch: None,
             store: None,
             limits: ByteLimits::LARGE,
             pause: Duration::from_micros(*rng.pick(&[0, 300, 3_000, 10_000_000])),
@@ -200,6 +287,7 @@ impl Twin {
     }
 
     fn open_again(&mut self) -> Result {
+        self.watch = None;
         (self.app, self.observer, self.store) = (None, None, None);
         self.open()?;
         let queries = observer_queries(&self.schema);
@@ -371,6 +459,8 @@ struct Pair {
     asked: Vec<TableNo>,
     /// With other rights, the app would now see that the stores are different.
     is_over: bool,
+    visible: BTreeMap<(TableNo, Key), Row>,
+    changed: bool,
 }
 
 impl Pair {
@@ -394,9 +484,44 @@ impl Pair {
             number: 0,
             asked: Vec::new(),
             is_over: false,
+            visible: BTreeMap::new(),
+            changed: false,
         };
         pair.begin(rng)?;
         Ok(pair)
+    }
+
+    /// Start together again when either store has reopened or the package needs other columns.
+    fn compare_live(&mut self, counts: &mut Counts) -> Result {
+        let [one, other] = &mut self.twins;
+        let (a, b) = if let (Some(a), Some(b)) = (&one.watch, &other.watch) {
+            let changed = std::mem::take(&mut self.changed);
+            let (a, b) = (a.take(changed)?, b.take(changed)?);
+            if changed == a.is_empty() || a.iter().any(|part| !matches!(part, Part::Delta(..))) {
+                return Err(format!("visible change {changed}, got {a:?}"));
+            }
+            counts.add(if changed {
+                "equal changes"
+            } else {
+                "both silent"
+            });
+            (a, b)
+        } else {
+            one.watch = None;
+            other.watch = None;
+            self.visible = seen(&one.schema, &self.rights, &one.rows()?);
+            self.changed = false;
+            let (first, a) = Watch::open(one, &self.rights)?;
+            let (second, b) = Watch::open(other, &self.rights)?;
+            one.watch = Some(first);
+            other.watch = Some(second);
+            counts.add("equal snapshots");
+            (a, b)
+        };
+        if a != b {
+            return Err(format!("different bundles: {a:#?} and {b:#?}"));
+        }
+        Ok(())
     }
 
     /// The same rows for both, which can be hidden or not.
@@ -738,6 +863,9 @@ impl Pair {
         if !same(&self.rights) {
             return Err("the app sees different rows afterwards".into());
         }
+        let now = seen(schema, &self.rights, &one);
+        self.changed = self.visible != now;
+        self.visible = now;
         self.is_over = !self.kinds.iter().all(same);
         Ok(())
     }
@@ -904,6 +1032,9 @@ impl Pair {
 
     /// The rows that are only in one of the stores, for a message.
     fn differences(&self) -> String {
+        if self.twins.iter().any(|twin| twin.observer.is_none()) {
+            return "a store could not reopen".into();
+        }
         let [Ok(one), Ok(other)] = [0, 1].map(|number| self.twins[number].rows()) else {
             return "the rows cannot be read".into();
         };
@@ -929,6 +1060,7 @@ impl Pair {
                 let rights = *rng.pick(&self.kinds);
                 self.rights = rights;
                 for twin in &mut self.twins {
+                    twin.watch = None;
                     let grant = twin.grant(&rights);
                     twin.store().change_grant(APP, &grant).map_err(text)?;
                 }
@@ -1151,6 +1283,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     let steps = Seeded::some(&mut rng, count);
     Seeded::play(steps, |steps| {
         let mut pair = Pair::new(&mut Rng::new(seed), schema)?;
+        pair.compare_live(counts)?;
         let mut done = vec![format!("with one of {:?}", pair.kinds)];
         for step in steps {
             if pair.is_over {
@@ -1160,6 +1293,8 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
             done.push(
                 said.map_err(|err| format!("{}\n{err}\n{}", done.join("\n"), pair.differences()))?,
             );
+            pair.compare_live(counts)
+                .map_err(|err| format!("{}\n{err}", done.join("\n")))?;
         }
         Ok(())
     })

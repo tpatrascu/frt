@@ -486,6 +486,10 @@ impl Following {
                     }
                 }
             }
+            #[cfg(test)]
+            if self.take.is_some() {
+                self.app.own.at(crate::own::Moment::SourceRead);
+            }
         }
         self.lose(lost);
         self.version = goal;

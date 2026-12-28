@@ -815,3 +815,175 @@ fn a_hostile_app_does_not_stop_another_one_in_its_space() {
     let test = Test::new("space", 7, Settings::default().query_open_time);
     test.during(&ATTACKS, Duration::from_secs(40));
 }
+
+/// The other app follows ten overlapping lists. All ten must report exactly the edit just
+/// submitted, even while the first app exhausts its own limits.
+#[test]
+fn hostile_live_queries_do_not_interrupt_another_group() {
+    use frt_ipc::AppLoop;
+    use frt_store::bundle::Change;
+    use frt_store::client::{Host, connect};
+    use std::sync::mpsc::channel;
+
+    let test = Test::new("live", 7, Settings::default().query_open_time);
+    let list = Query::new(
+        "SELECT id, title FROM tasks WHERE space = 7 AND id <= $1",
+        &[ColumnType::UInt64],
+    );
+    let open = |id, live: &[Query]| {
+        test.store
+            .open_app(
+                id,
+                Package {
+                    live,
+                    ..Package::default()
+                },
+            )
+            .unwrap()
+    };
+    let modest = open(MODEST, std::slice::from_ref(&list));
+    let (wake, ready) = channel();
+    let modest = modest
+        .open_group(move || {
+            let _ = wake.send(());
+        })
+        .unwrap();
+    let take = || {
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        modest.take().unwrap().parts
+    };
+    let mut ids = Vec::new();
+    for n in 1..=10 {
+        let id = modest.add(0, &[Value::UInt64(n)]).unwrap();
+        let parts = take();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].live, id);
+        assert!(matches!(parts[0].change, Change::Snapshot(_)));
+        ids.push(id);
+    }
+    let mut longest = Duration::ZERO;
+    let mut turn = 0;
+    let mut edit = || {
+        turn += 1;
+        let title = format!("edit {turn}");
+        let took = test.write(vec![step(Op::Update, 7, 1, Some(&title))]);
+        longest = longest.max(took);
+        assert!(took < Duration::from_millis(800), "write took {took:?}");
+        let parts = take();
+        assert_eq!(parts.len(), ids.len());
+        for (part, id) in parts.iter().zip(&ids) {
+            assert_eq!(part.live, *id);
+            let Change::Delta(batch) = &part.change else {
+                panic!("unexpected change: {:?}", part.change);
+            };
+            let mut rows = Vec::new();
+            batch.append_rows(&mut rows).unwrap();
+            let weights = batch.weights_slice().unwrap();
+            assert_eq!(rows.len(), 2);
+            let added = weights.iter().position(|w| *w == 1).unwrap();
+            assert_eq!(weights[1 - added], -1);
+            assert_eq!(rows[added][1], fdb::Value::VarChar(title.clone()));
+        }
+    };
+    let host = Host::start().unwrap();
+    let driver = AppLoop::spawn(|| ()).unwrap();
+    let join = Query::new(
+        "SELECT a.id, b.title FROM tasks a JOIN tasks b ON a.id = b.id AND a.space = b.space WHERE a.id >= $1",
+        &[ColumnType::UInt64],
+    );
+    let fails = Query::new("SELECT 1 / (id - 30000) AS n FROM tasks", &[]);
+    let app = Arc::new(open(HOSTILE, &[list, fails]));
+    let (db, hostile) = connect(&driver, host.sockets(&app).unwrap());
+    // Change the range continually, without releasing any of the snapshots. A snapshot of
+    // almost the whole table takes over 2 MiB.
+    let range = hostile.add(0, &[Value::UInt64(ROWS)]).unwrap();
+    let mut held = 0;
+    'ranges: for n in 0..60 {
+        let start = Instant::now();
+        edit();
+        loop {
+            let parts = hostile.take(&[]).unwrap().parts;
+            if let Some(part) = parts.iter().find(|p| !matches!(p.change, Change::Delta(_))) {
+                assert_eq!(part.live, range);
+                match &part.change {
+                    Change::Snapshot(rows) => held += rows.len(),
+                    Change::Ended(Answer::TooLarge) => break 'ranges,
+                    other => panic!("{other:?}"),
+                }
+                hostile
+                    .change(range, &[Value::UInt64(ROWS - n - 1)])
+                    .unwrap();
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100).saturating_sub(start.elapsed()));
+    }
+    assert!(held > 10);
+    assert_eq!(
+        hostile.change(range, &[Value::UInt64(1)]),
+        Err(Answer::NotFound)
+    );
+    hostile.close();
+    db.close();
+    db.wait_closed();
+    let start = Instant::now();
+    while host.count() != 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // Two failures of the same view. Remove the offending row before asking for the reset.
+    let group = app.open_group(|| ()).unwrap();
+    let failing = group.add(1, &[]).unwrap();
+    let next = || {
+        let start = Instant::now();
+        loop {
+            if let Some(part) = group.take().unwrap().parts.pop() {
+                assert_eq!(part.live, failing);
+                return part.change;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    assert!(matches!(next(), Change::Snapshot(_)));
+    for round in 0..2 {
+        test.write(vec![step(Op::Insert, 7, 30_000, Some("bad"))]);
+        edit();
+        test.write(vec![step(Op::Delete, 7, 30_000, None)]);
+        match (round, next()) {
+            (0, Change::Snapshot(_)) | (1, Change::Ended(Answer::Invalid)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    drop(group);
+
+    // A separate installation has no pause from the failures above. Ask for 100 distinct
+    // expensive views, then never take a bundle.
+    let joins = test
+        .store
+        .install(
+            AppId(3),
+            &grant(),
+            Package {
+                live: &[join],
+                ..Package::default()
+            },
+        )
+        .unwrap();
+    let group = joins.open_group(|| ()).unwrap();
+    for n in 1..=100 {
+        group.add(0, &[Value::UInt64(n)]).unwrap();
+    }
+    assert_eq!(group.add(0, &[Value::UInt64(101)]), Err(Answer::Busy));
+    let start = Instant::now();
+    for n in 0..30 {
+        std::thread::sleep(
+            (start + Duration::from_millis(100 * n)).saturating_duration_since(Instant::now()),
+        );
+        edit();
+    }
+    println!("longest of {turn} writes under live load: {longest:?}");
+}

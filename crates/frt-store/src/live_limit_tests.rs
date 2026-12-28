@@ -13,7 +13,7 @@ use frt_sync::value::Value;
 
 use crate::answer::{Answer, answer};
 use crate::app::{Package, Query};
-use crate::bundle::{Bundle, Change};
+use crate::bundle::{Bundle, Change, LiveId};
 use crate::grant::{AppId, Grant};
 use crate::live_tests::{APP, Seen, Test, begin_in, begin_with, text};
 use crate::store::{Settings, Store};
@@ -75,6 +75,107 @@ impl Test {
             "INSERT INTO tasks (space, id, title) SELECT 7, n, '{long}' || CAST(n AS VARCHAR)
              FROM generate_series({from}, {to}) AS s (n)"
         ));
+    }
+}
+
+impl Test {
+    /// Change the rights when the next reader of a view is about to be opened.
+    fn change_before_reader(&self, grant: Grant) {
+        let own = Arc::downgrade(self.store.shared_own());
+        *self.store.own().before_reader.lock().unwrap() = Some(Box::new(move || {
+            own.upgrade().unwrap().change_grant(APP, &grant).unwrap();
+        }));
+    }
+
+    fn changed_before_reader(&self) -> bool {
+        self.store.own().before_reader.lock().unwrap().is_none()
+    }
+
+    fn until_known(&mut self, live: LiveId) {
+        self.seen.until(&self.group, |seen| {
+            seen.rows.contains_key(&live) || seen.ended.contains_key(&live)
+        });
+    }
+}
+
+const BY_TITLE: &str = "SELECT title, count(*) AS n FROM tasks GROUP BY title";
+
+/// fdb drops the view after it was created and before anybody reads it. The query is still allowed,
+/// with a view that has rows or as a list.
+#[test]
+fn a_view_can_be_gone_before_its_first_reader() {
+    for sql in [BY_TITLE, "SELECT title FROM tasks"] {
+        let mut test = begin_with(&with_condition("title = 'Paint'"), &queries(&[sql]));
+        test.change_before_reader(with_condition("title <> 'Secret'"));
+        let id = test.group.add(0, &[]).unwrap();
+        test.until_known(id);
+        assert!(test.changed_before_reader());
+        assert!(test.seen.ended.is_empty(), "{:?}", test.logged.take());
+        assert_eq!(test.seen.titles(id), ["Old", "Paint"]);
+        test.wait_views(1);
+    }
+}
+
+/// The same with a view that others already read. The thread for changes mostly notices it first, so
+/// it has to wait until the reader has failed.
+#[test]
+fn a_view_can_be_gone_before_its_next_reader() {
+    let grant = with_condition("title = 'Paint'");
+    let mut test = begin_with(&grant, &queries(&[BY_TITLE]));
+    let first = test.group.add(0, &[]).unwrap();
+    test.seen.load(&test.group, first);
+    let own = Arc::downgrade(test.store.shared_own());
+    let (arrived, wait) = channel();
+    let (go, held) = channel();
+    *test.store.own().before_reader.lock().unwrap() = Some(Box::new(move || {
+        arrived.send(()).unwrap();
+        held.recv_timeout(PATIENCE).unwrap();
+        let grant = with_condition("title <> 'Secret'");
+        own.upgrade().unwrap().change_grant(APP, &grant).unwrap();
+    }));
+    let second = test.group.add(0, &[]).unwrap();
+    wait.recv_timeout(PATIENCE).unwrap();
+    let follower = test.store.follower().hold.lock().unwrap();
+    go.send(()).unwrap();
+    let begin = Instant::now();
+    while test.store.reader().states(APP) != (0, 0) {
+        assert!(begin.elapsed() < PATIENCE, "the reader does not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(follower);
+    test.until_known(second);
+    test.take();
+    assert!(test.seen.ended.is_empty(), "{:?}", test.logged.take());
+    for live in [first, second] {
+        assert_eq!(test.seen.titles(live), ["Old", "Paint"]);
+    }
+    test.wait_views(1);
+}
+
+/// If the new rights do not allow the query, it still ends.
+#[test]
+fn a_view_that_is_gone_does_not_hide_a_lost_right() {
+    let mut grant = reports();
+    grant.tables[0].read = names(&["space", "id", "title", "done"]);
+    let grouped = "SELECT due, count(*) AS n FROM tasks GROUP BY due";
+    for (sql, is_shared) in [
+        ("SELECT due FROM tasks", false),
+        (grouped, false),
+        (grouped, true),
+    ] {
+        let mut test = begin_with(&reports(), &queries(&[sql]));
+        if is_shared {
+            let first = test.group.add(0, &[]).unwrap();
+            test.seen.load(&test.group, first);
+        }
+        test.change_before_reader(grant.clone());
+        let id = test.group.add(0, &[]).unwrap();
+        (test.seen).until(&test.group, |seen| seen.ended.contains_key(&id));
+        assert!(test.changed_before_reader());
+        test.take();
+        assert_eq!(test.seen.ended.len(), 1 + usize::from(is_shared));
+        assert!((test.seen.ended.values()).all(|answer| *answer == Answer::Revoked));
+        test.wait_views(0);
     }
 }
 
@@ -457,8 +558,9 @@ fn a_view_that_is_given_up_comes_back_once() {
     let again = test.group.add(0, &[]).unwrap();
     test.seen.load(&test.group, again);
     fail(&test);
-    let paused = Instant::now();
     test.take();
+    // Only now it is certain that the pause has begun. The log knows of the failure before.
+    let paused = Instant::now();
     let expected = [(again, Answer::Invalid), (other, Answer::Invalid)];
     assert_eq!(test.seen.ended, BTreeMap::from(expected));
     // Nor does another group. What needs no new view goes on.

@@ -108,15 +108,13 @@ impl Test {
 
     /// Take bundles and release them at once, until this is there.
     fn until(&self, seen: &mut Seen, done: impl Fn(&Seen) -> bool) {
+        let mut released = Vec::new();
         wait("it does not come", || {
-            let bundle = self.group.take(&[]).unwrap();
-            let batches = batches(&bundle);
+            let bundle = self.group.take(&released).unwrap();
+            released = batches(&bundle);
             seen.apply(plain(bundle));
-            self.group
-                .take(&batches)
-                .map(|b| seen.apply(plain(b)))
-                .unwrap();
-            done(seen)
+            // The call that releases a batch can itself bring another snapshot.
+            released.is_empty() && done(seen)
         });
     }
 }
@@ -493,8 +491,14 @@ fn new_rights_mean_new_regions() {
     let live = queries(&["SELECT title FROM tasks"]);
     let test = begin(&patient(), &["SELECT title FROM tasks"], &live);
     let titles = test.group.add(TITLES, &[]).unwrap();
+    // Keep the first snapshot. The next small snapshot would fit in the same region.
+    wait("no first snapshot", || test.group.told() > 0);
+    let held = test.group.take(&[]).unwrap();
+    let old = batches(&held);
+    assert_eq!(old.len(), 1);
+    let sum = checksum(received(&held).next().unwrap());
     let mut seen = Seen::default();
-    test.until(&mut seen, |seen| seen.rows.contains_key(&titles));
+    seen.apply(plain(held.clone()));
     assert_eq!(test.group.regions(), 1);
     ask_there(&test.database, TITLES, &[]).unwrap();
     assert_eq!(test.database.regions(), 1);
@@ -508,8 +512,9 @@ fn new_rights_mean_new_regions() {
         ask_there(&test.database, TITLES, &[]).unwrap(),
         vec![vec![text("New")]]
     );
-    // The old ones are gone, because nobody holds anything in them.
-    test.group.take(&[]).unwrap();
+    assert_eq!(test.group.regions(), 2);
+    assert_eq!(checksum(received(&held).next().unwrap()), sum);
+    test.group.take(&old).unwrap();
     assert_eq!(test.group.regions(), 1);
     assert_eq!(test.database.regions(), 1);
 }
