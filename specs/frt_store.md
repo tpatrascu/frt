@@ -50,6 +50,7 @@ flowchart TB
 | `in_memory_view_user_limit_step_ms` | 50, checked in S2 | The same for all views of an app together |
 | `user_views_in_memory_only` | On | A durable view of an app could make the commits of everybody fail |
 | `max_database_bytes` | From the space that the user allows | Limit for all files of the database together |
+| `udf.enabled` | Off, unless the host sets `udfs_enabled` in `Settings` | Each database has its own setting. What decides it is still open, for example the manifest of the app that defines the database. fdb runs native functions in processes of its own, and the [sandbox](frt_sandbox.md) of the store allows it to start none. Apps cannot use them yet, because their queries are checked without them |
 
 Tables whose names begin with `frt_` belong to the store. Apps have no rights to them, so to an app they do not exist. They are created together with the database, before any app gets rights, because all tables and views share one namespace.
 

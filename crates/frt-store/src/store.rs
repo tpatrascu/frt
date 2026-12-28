@@ -48,6 +48,10 @@ pub struct Settings {
     pub housekeeping_pause: Duration,
     /// After so many bytes in the log, the store does not wait for a pause to begin a new one.
     pub max_log_bytes: u64,
+    /// Whether the host can add native functions to the database, and whether those in it can run.
+    /// Off by default. fdb runs them in processes of its own, which the sandbox of the store does not
+    /// allow. This is not stored, so it counts until the database is closed.
+    pub udfs_enabled: bool,
     pub log: Log,
     #[cfg(test)]
     pub(crate) mutation_hook: Option<crate::own::MutationHook>,
@@ -74,6 +78,7 @@ impl Default for Settings {
             app_bytes: 1 << 30,
             housekeeping_pause: Duration::from_secs(10),
             max_log_bytes: 64 << 20,
+            udfs_enabled: false,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
             on_reopen: None,
             #[cfg(test)]
@@ -134,6 +139,7 @@ impl Store {
             max_database_bytes: settings.max_database_bytes,
             ..DbConfig::default()
         };
+        config.udf.enabled = settings.udfs_enabled;
         config.exec.memory_limit_bytes = settings.memory_limit_bytes;
         config.exec.in_memory_view_user_budget_bytes = VIEWS_BYTES;
         config.exec.in_memory_view_budget_bytes = settings.view_memory_limit_bytes;
@@ -392,5 +398,30 @@ impl Drop for Store {
         self.follower.close();
         // It also ends the deadlines, which the writer has used until now.
         self.reader.close();
+    }
+}
+
+#[test]
+fn native_functions_are_off_unless_enabled() {
+    use crate::test_store::{TempDir, open_with};
+    use fdb::{DataType, Error as Fdb, FunctionSpec};
+
+    let dir = TempDir::new();
+    let create = |settings| {
+        let store = open_with(dir.path(), &Default::default(), settings);
+        let function = FunctionSpec::new("twice", vec![DataType::Int64], DataType::Int64);
+        // An empty file is refused before fdb starts a process, but only if functions are enabled.
+        let created = store.run_unlimited(Box::new(move |db| db.create_function(&function, b"")));
+        created.unwrap().unwrap_err()
+    };
+    let enabled = || Settings {
+        udfs_enabled: true,
+        ..Settings::default()
+    };
+    for _ in 0..2 {
+        let err = create(Settings::default());
+        assert!(matches!(err, Fdb::UdfUnavailable { .. }), "{err:?}");
+        let err = create(enabled());
+        assert!(matches!(err, Fdb::InvalidFunction { .. }), "{err:?}");
     }
 }
