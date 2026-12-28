@@ -509,7 +509,8 @@ fn an_app_survives_twenty_dead_stores_and_saves_every_row_once() {
     let b = open_with(&home, times);
     let (app, db) = writer(&home, &b);
     let name = format_hex_32(&db);
-    let run = script(&b, app, &["save tasks tasks 7 1 300", "rows 0 300 7"]);
+    // Enough that saving takes longer than all kills. Between two of them, it saves about 30.
+    let run = script(&b, app, &["save tasks tasks 7 1 1000", "rows 0 1000 7"]);
     let pid = b.app_pid(run);
     let mut stores = Vec::new();
     for i in 0..20 {
@@ -524,7 +525,7 @@ fn an_app_survives_twenty_dead_stores_and_saves_every_row_once() {
         assert!(pid.is_some() && b.app_pid(run) == pid, "saved too fast");
     }
     let out = success(&b, run);
-    assert!(out.contains("saved 300, opened 21"), "{out:.200}");
+    assert!(out.contains("saved 1000, opened 21"), "{out:.200}");
     let status = b.store_status(db).unwrap();
     assert!(status.last_failure.unwrap().contains("Crashed"));
 }
