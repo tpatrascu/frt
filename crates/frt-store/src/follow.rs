@@ -8,19 +8,20 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
-use arrow_schema::SchemaRef;
-use fdb::ExecBatch;
-
-use crate::answer::{Answer, answer};
+use crate::answer::{Answer, answer, is_outdated};
 use crate::app::Inner;
 use crate::bundle::{Bundle, Change, LiveId, Part};
+use crate::grant::Rights;
 use crate::inbox::{Ended, Inbox, Reply, Taker, Wake};
+use crate::limits::Deadline;
 use crate::live::LiveKey;
+use crate::lives::{Live, MAX_ALL_WAITING_BYTES, MAX_READY_BYTES, Next, Step};
 use crate::own::Own;
 use crate::reader::{JobHandle, MAX_JOBS, Reader};
-use crate::source::{Changes, Done, Snapshot, drop_view, load_view, open_view};
-use crate::waiting::{Waiting, Weighted, batch_of};
+use crate::source::{Changes, Done, Failed, drop_view, load_view, open_view};
+use crate::waiting::batch_of;
 
 /// After reading so many changed rows of an app, it is the turn of the next one.
 const ROWS_PER_TURN: usize = 4096;
@@ -38,6 +39,9 @@ pub(crate) struct Follower {
     /// How many there are. Without any, nobody has to wake the thread.
     count: AtomicUsize,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The thread does nothing while somebody holds it.
+    #[cfg(test)]
+    pub(crate) hold: Mutex<()>,
 }
 
 impl Follower {
@@ -49,6 +53,8 @@ impl Follower {
             new: Mutex::new(Some(Vec::new())),
             count: AtomicUsize::new(0),
             thread: Mutex::new(None),
+            #[cfg(test)]
+            hold: Mutex::new(()),
         });
         let working = Arc::clone(&follower);
         let thread = std::thread::Builder::new()
@@ -91,6 +97,8 @@ impl Follower {
             jobs: BTreeMap::new(),
             unused: Vec::new(),
             take: None,
+            patience: None,
+            rights: None,
             closed: false,
         };
         let mut new = lock(&self.new);
@@ -117,6 +125,8 @@ impl Follower {
             if !unfinished {
                 self.wake.sleep();
             }
+            #[cfg(test)]
+            let _held = lock(&self.hold);
             // First, so that nothing that comes from now on is missed.
             let (woken, closed) = self.wake.take();
             if closed {
@@ -155,84 +165,21 @@ impl Follower {
     }
 }
 
-/// A live query.
-#[derive(Default)]
-struct Live {
-    /// What the app has.
-    now: Option<Now>,
-    /// Replaces `now` when the app takes it. Until then, `now` stays up to date: if the app wants
-    /// other values again, it never gets these rows, and could not tell them from the later ones.
-    next: Option<Next>,
-    /// The app does not know yet that it is over.
-    ended: Option<Answer>,
-}
-
-struct Now {
-    source: u64,
-    /// Later changes count.
-    from: u64,
-    schema: SchemaRef,
-    /// Changes since the last bundle, or since the snapshot.
-    waiting: Waiting,
-}
-
-struct Next {
-    key: Arc<LiveKey>,
-    /// Not there before it is the turn of this query.
-    source: Option<u64>,
-    /// Reads the rows of a source that was already there.
-    job: Option<u64>,
-    /// What has changed since the job was started, because nobody knows yet when it reads.
-    changes: Vec<(u64, Weighted)>,
-    /// Its rows, once they are there, and what follows them.
-    ready: Option<(Vec<ExecBatch>, Now)>,
-}
-
-impl Now {
-    fn add(&mut self, commit: u64, rows: &Weighted) {
-        if commit > self.from {
-            for (row, weight) in rows {
-                self.waiting.add(row, *weight);
-            }
-        }
-    }
-}
-
-impl Live {
-    fn uses(&self, source: u64) -> bool {
-        self.now.as_ref().is_some_and(|now| now.source == source)
-            || (self.next.as_ref()).is_some_and(|next| next.source == Some(source))
-    }
-
-    fn has_news(&self) -> bool {
-        self.ended.is_some()
-            || (self.next.as_ref()).is_some_and(|next| next.ready.is_some())
-            || (self.now.as_ref()).is_some_and(|now| !now.waiting.is_empty())
-    }
-
-    /// The new rows are there.
-    fn loaded(&mut self, source: u64, snapshot: Snapshot) {
-        let Some(next) = &mut self.next else {
-            return;
-        };
-        let mut now = Now {
-            source,
-            from: snapshot.at,
-            schema: snapshot.schema,
-            waiting: Waiting::default(),
-        };
-        for (commit, rows) in std::mem::take(&mut next.changes) {
-            now.add(commit, &rows);
-        }
-        next.job = None;
-        next.ready = Some((snapshot.rows, now));
-    }
-}
-
 struct Source {
     key: Arc<LiveKey>,
+    /// When the job began that creates its view.
+    opened: Instant,
     /// The name of the view and its changes, once it is there.
     view: Option<(String, Changes)>,
+}
+
+/// Why a source does not deliver anything anymore.
+enum Lost {
+    /// The app reads something else now, or it was too slow to follow.
+    Replaceable,
+    /// fdb has given up its view.
+    GivenUp(Answer),
+    Failed(Answer),
 }
 
 /// What a job does.
@@ -265,6 +212,10 @@ struct Following {
     /// Views that must be dropped.
     unused: Vec<String>,
     take: Option<Taker>,
+    /// When `take` gets an answer even if rows are missing. Set while it waits for them.
+    patience: Option<(Instant, Deadline)>,
+    /// The rights for which the sources were last asked for changes. `None` before the first bundle.
+    rights: Option<Arc<Rights>>,
     closed: bool,
 }
 
@@ -320,15 +271,17 @@ impl Following {
                 take(Err(Answer::Closed));
             }
             // Its views are still to be dropped, and what the jobs bring.
-            self.end_all(Answer::Closed);
+            self.end(|_| true, Answer::Closed);
             self.lives.clear();
+            self.patience = None;
         }
-        let finished = self.follow();
-        if finished {
-            self.answer();
-        }
-        self.start_jobs();
+        let finished = self.follow() && self.answer(own) && self.start_jobs();
         self.tell();
+        #[cfg(test)]
+        for (peak, bytes) in [Live::waiting_bytes, Live::ready_bytes].iter().enumerate() {
+            let bytes = self.lives.values().map(bytes).sum();
+            self.app.shared.peaks[peak].fetch_max(bytes, Ordering::Relaxed);
+        }
         finished
     }
 
@@ -343,29 +296,23 @@ impl Following {
 
     /// The key that a query should have now, or `None` if it should go.
     fn wish(&mut self, live: LiveId, key: Option<Arc<LiveKey>>) {
-        match key {
+        let job = match key {
             Some(key) => {
                 let query = self.lives.entry(live).or_default();
                 // One that is over stays so. The app learns it from the next bundle.
                 if query.ended.is_some() {
                     return;
                 }
-                let before = query.next.replace(Next {
-                    key,
-                    source: None,
-                    job: None,
-                    changes: Vec::new(),
-                    ready: None,
-                });
-                self.release(before.and_then(|next| next.job), None);
+                query.wish(key)
             }
             None => {
-                let Some(query) = self.lives.remove(&live) else {
+                let Some(mut query) = self.lives.remove(&live) else {
                     return;
                 };
-                self.release(query.next.and_then(|next| next.job), None);
+                query.end(Answer::Closed)
             }
-        }
+        };
+        self.release(job, None);
     }
 
     /// End a job that nobody needs anymore, and all sources without a query. A source that has
@@ -397,43 +344,31 @@ impl Following {
     }
 
     fn cancel(&mut self, job: u64) {
-        if let Some((what, handle)) = self.jobs.get_mut(&job) {
-            *what = What::Unwanted;
-            if let Some(handle) = handle.take() {
-                handle.cancel();
-            }
-        }
+        cancel(&mut self.jobs, job);
+    }
+
+    /// End some queries.
+    fn end(&mut self, which: impl Fn(&Live) -> bool, answer: Answer) {
+        let lives = self.lives.values_mut().filter(|query| which(query));
+        let jobs: Vec<_> = lives.filter_map(|query| query.end(answer)).collect();
+        jobs.into_iter().for_each(|job| self.cancel(job));
+        self.release(None, None);
     }
 
     /// Everything that uses this source is over.
     fn source_failed(&mut self, source: u64, answer: Answer) {
-        let mut jobs = Vec::new();
-        for query in self.lives.values_mut() {
-            if query.uses(source) {
-                jobs.extend(query.next.take().and_then(|next| next.job));
-                query.now = None;
-                query.ended = Some(answer);
-            }
-        }
-        jobs.into_iter().for_each(|job| self.cancel(job));
+        self.end(|query| query.uses(source), answer);
         self.release(None, Some(source));
     }
 
-    fn end_all(&mut self, answer: Answer) {
-        for query in self.lives.values_mut() {
-            *query = Live {
-                ended: Some(answer),
-                ..Live::default()
-            };
-        }
-        let jobs: Vec<_> = self
-            .jobs
-            .iter()
-            .filter(|(_, (what, _))| matches!(what, What::Load(_)))
-            .map(|(job, _)| *job)
+    /// Everything that uses this source needs another one.
+    fn source_lost(&mut self, source: u64) {
+        let lives = self.lives.values_mut();
+        let jobs: Vec<_> = lives
+            .filter_map(|query| query.source_is_lost(source))
             .collect();
         jobs.into_iter().for_each(|job| self.cancel(job));
-        self.release(None, None);
+        self.release(None, Some(source));
     }
 
     fn job_ended(&mut self, Ended { job, result }: Ended) {
@@ -446,26 +381,37 @@ impl Following {
                 };
                 open.view = Some((view.name, view.changes));
                 // Everybody who asked for the same meanwhile gets the same rows.
-                for query in self.lives.values_mut() {
-                    if (query.next.as_ref()).is_some_and(|next| next.source == Some(source)) {
+                let mut found = Vec::new();
+                for (&live, query) in &mut self.lives {
+                    if matches!(&query.next, Some(Next { source: Some(no), step: Step::Opening, .. }) if *no == source)
+                    {
                         query.loaded(source, snapshot.clone());
+                        found.push(live);
                     }
                 }
+                self.limit_ready(&found);
                 self.release(None, None);
             }
-            (Some(What::Open(source)), Err(answer)) => self.source_failed(source, answer),
+            (Some(What::Open(source)), Err(Failed::Outdated)) => self.source_lost(source),
+            (Some(What::Open(source)), Err(Failed::With(answer))) => {
+                self.source_failed(source, answer);
+            }
             (Some(What::Load(live)), result) => {
                 let Some(query) = self.lives.get_mut(&live) else {
                     return;
                 };
                 let source = query.next.as_ref().and_then(|next| next.source);
                 match (result, source) {
-                    (Ok(Done::Loaded(snapshot)), Some(source)) => query.loaded(source, snapshot),
-                    (Err(answer), _) => {
-                        *query = Live {
-                            ended: Some(answer),
-                            ..Live::default()
-                        };
+                    (Ok(Done::Loaded(snapshot)), Some(source)) => {
+                        query.loaded(source, snapshot);
+                        self.limit_ready(&[live]);
+                    }
+                    // Its source is lost as well, so it needs another one.
+                    (Err(Failed::Outdated), Some(source)) => {
+                        query.source_is_lost(source);
+                    }
+                    (Err(Failed::With(answer)), _) => {
+                        query.end(answer);
                     }
                     _ => {}
                 }
@@ -477,48 +423,138 @@ impl Following {
         }
     }
 
+    /// End queries of these if the rows that nobody has taken yet need too much memory.
+    fn limit_ready(&mut self, new: &[LiveId]) {
+        let mut bytes: usize = self.lives.values().map(Live::ready_bytes).sum();
+        for live in new.iter().rev() {
+            if bytes <= MAX_READY_BYTES {
+                return;
+            }
+            if let Some(query) = self.lives.get_mut(live) {
+                bytes -= query.ready_bytes();
+                query.end(Answer::TooLarge);
+            }
+        }
+    }
+
     /// Read up to the goal. Returns whether everything was read.
     fn follow(&mut self) -> bool {
         let Some(goal) = self.goal else {
             return true;
         };
         let mut left = ROWS_PER_TURN;
-        let mut failed = Vec::new();
+        let mut lost = Vec::new();
         for (&no, source) in &mut self.sources {
-            let Some((_, changes)) = &mut source.view else {
+            let Some((name, changes)) = &mut source.view else {
                 continue;
             };
             loop {
-                match changes.next(goal) {
+                let has_use = self.lives.values().any(|query| query.collects(no));
+                match changes.next(goal, has_use) {
                     Ok(Some((commit, rows))) => {
                         left = left.saturating_sub(rows.len().max(1));
-                        deliver(&mut self.lives, no, commit, &rows);
+                        let mut jobs = Vec::new();
+                        for query in self.lives.values_mut() {
+                            query.deliver(no, commit, &rows);
+                            jobs.extend(query.trim());
+                        }
+                        limit_all(&mut self.lives, &mut jobs);
+                        for job in jobs {
+                            cancel(&mut self.jobs, job);
+                        }
                         if left == 0 {
+                            // What is lost says so again.
                             return false;
                         }
                     }
                     Ok(None) => break,
                     Err(err) => {
-                        failed.push((no, err));
+                        lost.push((no, why_lost(&self.app, name, &err)));
                         break;
                     }
                 }
             }
         }
-        for (source, err) in failed {
-            self.app.write_text(&err.to_string());
-            self.source_failed(source, answer(&err));
-        }
+        self.lose(lost);
         self.version = goal;
         self.goal = None;
         true
     }
 
-    /// Give the app what has changed, if it waits for it.
-    fn answer(&mut self) {
-        if self.take.is_none() {
-            return;
+    /// These sources will deliver nothing more.
+    fn lose(&mut self, lost: Vec<(u64, Lost)>) {
+        let given_up = lost.iter().filter_map(|(no, why)| match why {
+            Lost::GivenUp(answer) => self.sources.get(no).map(|source| {
+                let view = (source.key.number, source.opened);
+                (*no, *answer, view)
+            }),
+            _ => None,
+        });
+        let given_up: Vec<_> = given_up.collect();
+        let views: Vec<_> = given_up.iter().map(|(.., view)| *view).collect();
+        // Together, because one commit can end several.
+        let again = (self.app.shared.given_up()).add(&views, Instant::now());
+        for ((no, answer, _), again) in given_up.into_iter().zip(again) {
+            if again {
+                self.source_failed(no, answer);
+            } else {
+                self.source_lost(no);
+            }
         }
+        for (no, why) in lost {
+            match why {
+                Lost::Replaceable => self.source_lost(no),
+                Lost::Failed(answer) => self.source_failed(no, answer),
+                Lost::GivenUp(_) => {}
+            }
+        }
+    }
+
+    /// Give the app what has changed, if it waits for it. Returns whether there is nothing more to
+    /// do before somebody wakes the thread.
+    fn answer(&mut self, own: &Own) -> bool {
+        if self.take.is_none() {
+            return true;
+        }
+        self.lives.values_mut().for_each(Live::wake);
+        if self.lives.values().any(Live::is_missing) {
+            let now = Instant::now();
+            let until = match &self.patience {
+                Some((until, _)) => *until,
+                None => {
+                    let until = now + self.app.shared.query_time();
+                    let wake = Arc::clone(self.inbox.wake());
+                    let deadline = (self.reader.deadlines()).at(until, move || wake.wake());
+                    self.patience = Some((until, deadline));
+                    until
+                }
+            };
+            if now < until {
+                return true;
+            }
+            self.end(Live::is_missing, Answer::Timeout);
+        }
+        // Once a change of the rights has returned, no bundle can have anything from before. The
+        // rights cannot change while this one is made and handed over.
+        let Some(all_rights) = own.try_keep_rights() else {
+            return true;
+        };
+        let rights = all_rights.get(&self.app.id);
+        let rights = rights.filter(|_| !self.app.shared.is_removed());
+        match rights {
+            None => {
+                self.end(|query| query.ended.is_none(), Answer::Revoked);
+                self.rights = None;
+            }
+            Some(rights) if !(self.rights.as_ref()).is_some_and(|old| Arc::ptr_eq(old, rights)) => {
+                // From here on, the sources know them. So ask them once more.
+                self.rights = Some(Arc::clone(rights));
+                self.goal = Some(own.version());
+                return false;
+            }
+            Some(_) => {}
+        }
+        self.patience = None;
         let mut parts = Vec::new();
         let mut ended = Vec::new();
         for (&live, query) in &mut self.lives {
@@ -528,8 +564,8 @@ impl Following {
                 ended.push(live);
                 continue;
             }
-            if let Some(next) = query.next.take_if(|next| next.ready.is_some())
-                && let Some((rows, now)) = next.ready
+            if let Some(next) = (query.next).take_if(|next| matches!(next.step, Step::Ready { .. }))
+                && let Step::Ready { rows, now, .. } = next.step
             {
                 query.now = Some(now);
                 add(Change::Snapshot(rows));
@@ -560,6 +596,7 @@ impl Following {
                 parts,
             }));
         }
+        true
     }
 
     fn tell(&mut self) {
@@ -570,17 +607,16 @@ impl Following {
     }
 
     /// Let the threads for queries do what is missing, as many things at once as an app can have
-    /// queries.
-    fn start_jobs(&mut self) {
+    /// queries. Returns whether everything went well. Otherwise, a query has ended.
+    fn start_jobs(&mut self) -> bool {
         while self.jobs.len() < MAX_JOBS
             && let Some(name) = self.unused.pop()
         {
             self.start(What::Drop, |app, reply| drop_view(app, name, reply));
         }
-        let waiting: Vec<_> = (self.lives.iter())
-            .filter(|(_, query)| (query.next.as_ref()).is_some_and(|next| next.source.is_none()))
-            .map(|(live, _)| *live)
-            .collect();
+        let waiting = (self.lives.iter()).filter(|(_, query)| query.can_start());
+        let waiting: Vec<_> = waiting.map(|(live, _)| *live).collect();
+        let mut all = true;
         for live in waiting {
             if self.jobs.len() >= MAX_JOBS {
                 break;
@@ -591,35 +627,49 @@ impl Following {
             let key = Arc::clone(&next.key);
             let found = self.sources.iter().find(|(_, source)| source.key == key);
             let found = found.map(|(no, source)| (*no, source.view.as_ref()));
-            let (source, job) = match found {
+            let (source, step) = match found {
                 // Its rows are for everybody who waits for it.
-                Some((no, None)) => (no, None),
+                Some((no, None)) => (no, Step::Opening),
                 Some((no, Some((name, _)))) => {
                     let name = name.clone();
                     let load = |app, reply| load_view(app, name, reply);
-                    (no, Some(self.start(What::Load(live), load)))
+                    let job = self.start(What::Load(live), load);
+                    let (changes, bytes) = (Vec::new(), 0);
+                    (
+                        no,
+                        Step::Loading {
+                            job,
+                            changes,
+                            bytes,
+                        },
+                    )
                 }
                 None => {
+                    let opened = Instant::now();
+                    if self.app.shared.given_up().is_paused(opened) {
+                        if let Some(query) = self.lives.get_mut(&live) {
+                            query.end(Answer::Busy);
+                        }
+                        all = false;
+                        continue;
+                    }
                     let no = self.number();
-                    self.sources.insert(
-                        no,
-                        Source {
-                            key: Arc::clone(&key),
-                            view: None,
-                        },
-                    );
+                    let source = Source {
+                        key: Arc::clone(&key),
+                        opened,
+                        view: None,
+                    };
+                    self.sources.insert(no, source);
                     self.start(What::Open(no), |app, reply| open_view(app, key, reply));
-                    (no, None)
+                    (no, Step::Opening)
                 }
             };
-            if let Some(next) = self
-                .lives
-                .get_mut(&live)
-                .and_then(|query| query.next.as_mut())
-            {
-                (next.source, next.job) = (Some(source), job);
+            let query = self.lives.get_mut(&live);
+            if let Some(next) = query.and_then(|query| query.next.as_mut()) {
+                (next.source, next.step) = (Some(source), step);
             }
         }
+        all
     }
 
     fn start(
@@ -639,20 +689,43 @@ impl Following {
     }
 }
 
-/// Give the changes of a source to its queries.
-fn deliver(lives: &mut BTreeMap<LiveId, Live>, source: u64, commit: u64, rows: &Weighted) {
-    for query in lives.values_mut() {
-        if let Some(now) = query.now.as_mut().filter(|now| now.source == source) {
-            now.add(commit, rows);
+fn cancel(jobs: &mut BTreeMap<u64, (What, Option<JobHandle>)>, job: u64) {
+    if let Some((what, handle)) = jobs.get_mut(&job) {
+        *what = What::Unwanted;
+        if let Some(handle) = handle.take() {
+            handle.cancel();
         }
-        let next = (query.next.as_mut()).filter(|next| next.source == Some(source));
-        match next {
-            Some(Next {
-                ready: Some((_, now)),
-                ..
-            }) => now.add(commit, rows),
-            Some(next) => next.changes.push((commit, rows.clone())),
-            None => {}
+    }
+}
+
+/// Drop changes until not too much waits for all queries together.
+fn limit_all(lives: &mut BTreeMap<LiveId, Live>, jobs: &mut Vec<u64>) {
+    let mut bytes: usize = lives.values().map(Live::waiting_bytes).sum();
+    while bytes > MAX_ALL_WAITING_BYTES
+        && let Some(largest) = lives.values_mut().max_by_key(|query| query.waiting_bytes())
+    {
+        bytes -= largest.waiting_bytes();
+        jobs.extend(largest.drop_waiting());
+        bytes += largest.waiting_bytes();
+    }
+}
+
+fn why_lost(app: &Inner, name: &str, err: &fdb::Error) -> Lost {
+    match err {
+        err if is_outdated(err) => Lost::Replaceable,
+        fdb::Error::UserNotFound(_) => Lost::Replaceable,
+        fdb::Error::CdcSlotExpired { .. } => {
+            app.write_text(&format!("the store was too slow: {err}"));
+            Lost::Replaceable
+        }
+        fdb::Error::ViewEvicted { .. } => {
+            let original = app.own.why_given_up(name);
+            app.write_text(&original.unwrap_or_else(|| err.to_string()));
+            Lost::GivenUp(answer(err))
+        }
+        err => {
+            app.write_text(&err.to_string());
+            Lost::Failed(answer(err))
         }
     }
 }

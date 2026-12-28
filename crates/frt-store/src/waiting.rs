@@ -59,6 +59,11 @@ impl Waiting {
         self.rows.is_empty()
     }
 
+    /// About the memory that it needs.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn take(&mut self) -> Weighted {
         self.bytes = 0;
         std::mem::take(&mut self.rows).into_iter().collect()

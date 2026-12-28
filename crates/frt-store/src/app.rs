@@ -21,7 +21,7 @@ use crate::errors::{Error, Result};
 use crate::follow::Follower;
 use crate::grant::{AppId, Limits, Rights};
 use crate::index::Index;
-use crate::limits::{Allowance, Deadlines, Rate};
+use crate::limits::{Allowance, Deadlines, GivenUp, Rate};
 use crate::live::{Group, LiveKey};
 use crate::own::{Own, TRYING};
 use crate::reader::{QueryRows, Reader};
@@ -48,6 +48,10 @@ pub(crate) struct Shared {
     changes: Mutex<Allowance>,
     /// Whether the app has a group of live queries.
     has_group: AtomicBool,
+    given_up: Mutex<GivenUp>,
+    /// The most bytes that ever waited for its live queries, and of rows that it had not taken.
+    #[cfg(test)]
+    pub(crate) peaks: [std::sync::atomic::AtomicUsize; 2],
 }
 
 impl Shared {
@@ -58,6 +62,9 @@ impl Shared {
             removed: AtomicBool::new(false),
             changes: Mutex::default(),
             has_group: AtomicBool::new(false),
+            given_up: Mutex::default(),
+            #[cfg(test)]
+            peaks: Default::default(),
         }
     }
 
@@ -79,6 +86,11 @@ impl Shared {
 
     pub(crate) fn close_group(&self) {
         self.has_group.store(false, Ordering::Release);
+    }
+
+    /// The live queries of the app whose views were given up.
+    pub(crate) fn given_up(&self) -> MutexGuard<'_, GivenUp> {
+        lock(&self.given_up)
     }
 
     pub(crate) fn remove(&self) {
@@ -348,6 +360,12 @@ impl App {
     #[cfg(test)]
     pub(crate) fn kept_statement(&self, number: usize) -> &Prepared {
         &self.inner.queries[number].1
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peaks(&self) -> [usize; 2] {
+        let peaks = &self.inner.shared.peaks;
+        [0, 1].map(|no| peaks[no].load(Ordering::Relaxed))
     }
 
     #[cfg(test)]

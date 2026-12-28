@@ -160,6 +160,45 @@ impl Allowance {
     }
 }
 
+/// If a view of the same live query is given up twice within this time, the query ends.
+const GIVEN_UP_AGAIN: Duration = Duration::from_secs(60);
+/// Then the app cannot open live queries for so long.
+const PAUSE: Duration = Duration::from_secs(10);
+
+/// The views of an app that fdb has given up, because they were too slow, too large or have failed.
+///
+/// Belongs to the app and not to its group, or the app could open another group to begin again.
+#[derive(Debug, Default)]
+pub(crate) struct GivenUp {
+    /// When it happened last, for each registered live query.
+    last: BTreeMap<usize, Instant>,
+    pause_until: Option<Instant>,
+}
+
+impl GivenUp {
+    /// These registered live queries have lost their view just now, which was opened at the given
+    /// time. Returns for each whether it was opened again after it had been given up.
+    ///
+    /// A commit can end several of them, also with the same number. Those count as one.
+    pub(crate) fn add(&mut self, views: &[(usize, Instant)], now: Instant) -> Vec<bool> {
+        let again: Vec<_> = (views.iter())
+            .map(|(number, opened)| {
+                (self.last.get(number))
+                    .is_some_and(|last| opened > last && now - *last < GIVEN_UP_AGAIN)
+            })
+            .collect();
+        (self.last).extend(views.iter().map(|(number, _)| (*number, now)));
+        if again.contains(&true) {
+            self.pause_until = Some(now + PAUSE);
+        }
+        again
+    }
+
+    pub(crate) fn is_paused(&self, now: Instant) -> bool {
+        self.pause_until.is_some_and(|until| now < until)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::channel;
@@ -202,6 +241,27 @@ mod tests {
         assert_eq!(count(350), 2);
         assert_eq!(count(400), 1);
         assert_eq!(count(60_000), 5);
+    }
+
+    #[test]
+    fn a_view_comes_back_once_in_a_minute() {
+        let begin = Instant::now();
+        let at = |seconds: u64| begin + Duration::from_secs(seconds);
+        let mut given_up = GivenUp::default();
+        // Three at once. Two of them have the same number.
+        let views = [(1, at(0)), (1, at(1)), (2, at(0))];
+        assert_eq!(given_up.add(&views, at(5)), [false; 3]);
+        assert!(!given_up.is_paused(at(5)));
+        // One that was open all the time, and one that was opened again.
+        assert_eq!(
+            given_up.add(&[(1, at(2)), (2, at(6))], at(10)),
+            [false, true]
+        );
+        assert!(given_up.is_paused(at(10)) && given_up.is_paused(at(19)));
+        assert!(!given_up.is_paused(at(20)));
+        assert_eq!(given_up.add(&[(2, at(21))], at(71)), [false]);
+        assert_eq!(given_up.add(&[(2, at(72))], at(130)), [true]);
+        assert!(!given_up.is_paused(at(140)));
     }
 
     #[test]

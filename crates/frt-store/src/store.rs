@@ -55,6 +55,9 @@ pub struct Settings {
     pub log: Log,
     #[cfg(test)]
     pub(crate) mutation_hook: Option<crate::own::MutationHook>,
+    /// Without optimization, views are too slow for some tests.
+    #[cfg(test)]
+    pub(crate) views_ms: u32,
     /// Called once on the writer thread when this database needs reopening, after the
     /// current job has finished and waiting jobs have been released. Only signal the host.
     /// Do not wait, call the store or drop it here. See [`Store::reopen_reason`].
@@ -83,6 +86,8 @@ impl Default for Settings {
             on_reopen: None,
             #[cfg(test)]
             mutation_hook: None,
+            #[cfg(test)]
+            views_ms: VIEWS_MS,
         }
     }
 }
@@ -143,8 +148,12 @@ impl Store {
         config.exec.memory_limit_bytes = settings.memory_limit_bytes;
         config.exec.in_memory_view_user_budget_bytes = VIEWS_BYTES;
         config.exec.in_memory_view_budget_bytes = settings.view_memory_limit_bytes;
-        config.exec.in_memory_view_user_limit_step_ms = VIEWS_MS;
-        config.exec.in_memory_view_default_limit_step_ms = VIEWS_MS;
+        #[cfg(not(test))]
+        let views_ms = VIEWS_MS;
+        #[cfg(test)]
+        let views_ms = settings.views_ms;
+        config.exec.in_memory_view_user_limit_step_ms = views_ms;
+        config.exec.in_memory_view_default_limit_step_ms = views_ms;
         // A durable view of an app could make the commits of everybody fail.
         config.exec.user_views_in_memory_only = true;
         let own = Arc::new(Own::open(
@@ -176,6 +185,7 @@ impl Store {
         let follower = Follower::start(Arc::clone(&own), Arc::clone(&reader));
         let follower = follower.inspect_err(|_| reader.close());
         let follower = follower.map_err(fdb::Error::from)?;
+        own.attach_follower(follower.wake());
         let writer = Writer::new(
             Arc::clone(&own),
             limits,

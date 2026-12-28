@@ -6,6 +6,7 @@
 **Changed on 2026-12-24:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 now, at commit `867cf71`. Sections 2, 3, 4.2, 4.3, 6.1, 8 and 11 say what the store no longer does itself. Nothing was measured again here.
 **Changed on 2026-12-26:** [4.1](#41-at-installation), [4.2](#42-one-view-for-many-parameters) and [5.1](#51-what-waits) follow the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
 **Changed on 2026-12-27:** phase A of [S2](../plans/store_s2_results.md) is built. Sections 2, 3, 4.1, 4.2 and 5 say how live queries work now. Lists still get a view each, and rows do not travel through regions yet.
+**Changed on 2026-12-28:** phase B of [S2](../plans/store_s2_results.md#b--rights-limits-and-views-that-are-given-up) is built. Sections 3, 5 and 8 say what happens to live queries when rights change, limits are reached and fdb gives up a view.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -73,7 +74,7 @@ An app gets one session per database. The store sets the app as its user, and th
 | May this **app** do that? | fdb | Rights from the grant on this device |
 | May this **person** do that? | Store | Role in `frt_members`, for the space of the batch |
 
-**When the right to read a table changes,** also to a larger one, fdb drops the materialized views that the app has created on it. Their readers fail with `RightsChanged`, and nothing more is delivered once the change has returned. The store starts new regions and creates what is still allowed again. If the app has lost something, it is told `Revoked`.
+**When the right to read a table changes,** also to a larger one, fdb drops the materialized views that the app has created on it. Their readers fail with `RightsChanged`, and nothing more is delivered once the change has returned. The store drops what already waits for these live queries. With the next bundle, each of them gets a new snapshot with the new rights, or `Ended(Revoked)`. While the store makes a bundle, the rights cannot change. All other live queries of the app go on.
 
 **Other apps are not affected,** because apps do not share views ([4.2](#42-one-view-for-many-parameters)). The store does not have to end live queries before it changes rights.
 
@@ -165,7 +166,7 @@ A changed row is two entries: the old one with `-1` and the new one with `+1`. A
 
 **Changes are merged by the whole row, not by a key.** That is also correct for rows that occur twice, for example in a join. Values are compared bit by bit, so that `-0.0` and `NaN` neither get lost nor stay for ever.
 
-If more than 4 MiB wait, or more rows than a new snapshot would have, the table is dropped and the query is marked for `Reset`. **A hidden app therefore costs a fixed amount of memory,** however long it is hidden.
+If more than 4 MiB wait, or more bytes than the last snapshot had, but at least 64 KiB, they are dropped. The same happens to the largest query if more than 16 MiB wait for all of them. The query then gets a new snapshot with the next bundle, and collects nothing until the app asks for it. **A hidden app therefore costs a fixed amount of memory,** however long it is hidden.
 
 ### 5.2 `Take`
 
@@ -181,6 +182,8 @@ If more than 4 MiB wait, or more rows than a new snapshot would have, the table 
 | `Ended(answer)` | The query is over. Its last rows stay valid for the version of the last bundle |
 
 A new live query starts with a snapshot and its changes from exactly the same commit (`open_view_cdc_reader_with_snapshot`). It joins the group with the first `Take` after that, and nobody waits for it.
+
+**`Take` waits only for queries that have lost their rows,** because of their rights, a limit or a view that was given up. That takes at most the time of a query. Whoever is not ready then ends with `Timeout`, and the others go on.
 
 **If an app asks for other values,** its old rows count until the bundle with the new snapshot, and stay up to date until then. That snapshot always has the values that the app has asked for last.
 
@@ -328,6 +331,8 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Threads per query | 1 | `worker_threads` |
 | Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
 | Live queries | 100 | Store |
+| Rows of one live query | 16 MiB in a snapshot, and 64 MiB of an app that it has not taken yet | Store. A query with more ends with `TooLarge` |
+| Changes that wait for the app | 4 MiB for each live query, 16 MiB together | Store, see [5.1](#51-what-waits) |
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | 50 ms, [checked](../plans/improvements_for_fdb2_results.md#commits-next-to-a-hostile-app) | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
 | The same in a commit with at least 2,000 changed rows of others | 100 ms for each view, 250 ms for all views of an app | [Sync](frt_sync.md). Never for a change of an app on this device, however large it is |
@@ -346,7 +351,16 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 
 **One is left:** queries that overlap all the time make the log grow without end.
 
-**When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on, but every live query on this view ends with `ViewEvicted`. The store writes the reason to its log and tells the app. It does not simply create the view again, because the same would probably happen again. Which error an app gets, and when it may try again, is still open ([S2](#12-order-of-work)).
+**When fdb gives up a view,** because it failed, took too long or the pool was full, the commit goes on. The store writes the reason to its log and creates the view again once by itself, when the app takes the next bundle. If the same registered query loses its view again within a minute, it ends:
+
+| The view | Answer |
+| --- | --- |
+| needs too much memory | `TooLarge` |
+| is too slow in a commit, or takes longer than a query to create | `Timeout` |
+| fails, for example with a division by zero | `Invalid` |
+| makes fdb panic | `Internal` |
+
+For 10 s after that, the app gets `Busy` for every live query that needs a new view. Removing the query or opening another group does not change that.
 
 **Large imports** need more time in a view than an ordinary change. For them, the store can raise the time limit for one transaction (`set_view_step_limit`).
 

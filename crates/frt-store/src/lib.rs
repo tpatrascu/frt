@@ -17,6 +17,7 @@ mod inbox;
 pub mod index;
 pub mod limits;
 pub mod live;
+mod lives;
 pub mod own;
 pub mod reader;
 pub mod schema;
@@ -35,6 +36,8 @@ mod crash_tests;
 mod follow_tests;
 #[cfg(test)]
 mod housekeeping_tests;
+#[cfg(test)]
+mod live_limit_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]

@@ -110,8 +110,44 @@ After the random runs, only one type in `source.rs` was put into a `Box`. The te
 ### Open for the next phases
 
 - **First:** the checks above that are missing.
-- **B:** A live query on a view that fdb has given up ends at once with its reason. The second attempt of D6 is missing. So are the limits for waiting changes and for snapshots.
-- **B:** After a change of rights that touches a live query, it ends with `Revoked`, also if it would still be allowed. Changes that already wait are still delivered.
+- **B:** second attempt of D6, limits, and changes of rights. **Done,** see [B](#b--rights-limits-and-views-that-are-given-up).
 - **B (resolved in FDB2 C):** The old fdb reservation held space for four apps. A fifth app received the wrong error.
 - **C:** Each list has a view of its own.
 - **E:** The random runs have one app. Three apps, twins and a hostile app follow there.
+
+## B — Rights, limits and views that are given up
+
+**Built** on 2026-12-28 with fdb `ceda72d`. A live query survives a change of rights, too many changes and one failure of its view. Each of them gives it a new `Snapshot`.
+
+| Exit check | Result |
+| --- | --- |
+| Every limit has a test that reaches it | Yes: 100 live queries, changes of one query and of all, rows of one snapshot, rows that are ready, memory of views, time of a view, pause |
+| Every reason of fdb has a test that reaches it | **Except `Panicked`.** I know no query that makes fdb panic. A test checks its answer only. `Failed`, `OutOfMemory` and `TooSlow` really happen in the tests |
+| 1,000 changes of rights during writes and `take` never deliver a hidden row or column | Yes. The test also searches the buffers of the batches |
+| Changing the rights of one app gives another one no `Snapshot` | Yes, checked in the same 1,000 changes |
+| An app that takes nothing stays within its limits after 100,000 commits, and is up to date with one bundle | Yes, in a release build. Less than 1 MiB waited. A debug build does 10,000, because reading 100,000 rows takes it longer than a query may |
+| A view that is always too slow comes back at most as often as D6 says | Yes, also if the app removes the query and adds it again, or opens another group |
+
+### Decided while building
+
+| Decision | Reason |
+| --- | --- |
+| **A query that has lost its rows reads new ones only when the app asks for a bundle** | A hidden app then costs nothing but its views. The next `take` waits for them, at most the time of a query. What is still missing then ends with `Timeout`, and the others go on |
+| **While a bundle is made, the rights cannot change.** The thread takes the lock of the rights only if it is free, and is woken when it becomes free | Once `change_grant` has returned, no bundle can have anything from before. The thread never waits for the lock |
+| If the rights have changed since the last bundle, the thread asks all readers once more | fdb says which of them have ended. The others keep their rows |
+| **Rows that are ready but not taken can need 64 MiB together.** A query whose rows do not fit ends with `TooLarge` | The plan had no limit for this, and 100 queries with 16 MiB each would be 1.6 GB. It is the size of the regions in phase D |
+| If more than 4 MiB of changes come three times while the rows are read, the query ends with `Busy` | Otherwise it could begin again for ever |
+| D6 counts for each registered query of the app, not for each live query | A new live query would otherwise begin with a clean record. The same commit can end several, which counts once |
+| During the pause of 10 s, a query that needs a new view ends with `Busy` | Waiting would hold up the bundle |
+
+### Verification (B)
+
+| Check | Result |
+| --- | --- |
+| Formatting, Clippy for the whole workspace and all targets | No warnings |
+| Tests of the library in a debug build | Pass. `a_receiver_that_never_reads_is_limited` was up to 13 ms over its limit of 600 ms next to other busy tests, and passes on its own. It has nothing to do with live queries |
+| `--test live`, 10,000 runs, seeds 10001 to 20000 in ten processes | No failure, no writer race, no retry |
+| `--test apps --runs 500`, `statements 100`, `twins 300`, `crashes 20` with fdb | Pass |
+| `failed_sync`, `same_as_store`, `memory`, `hostile`, `idle`, the idle check of a minute, all in a release build, and `fdb_facts` | Pass |
+
+The random runs do not change rights yet. That is part of phase E.

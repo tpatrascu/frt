@@ -11,7 +11,7 @@ use std::thread::Thread;
 use crate::answer::Answer;
 use crate::bundle::{Bundle, LiveId};
 use crate::live::LiveKey;
-use crate::source::Done;
+use crate::source::{Done, Failed};
 
 /// The live queries that an app can have.
 pub const MAX_LIVE: usize = 100;
@@ -74,7 +74,7 @@ impl Wake {
 /// A job that has ended.
 pub(crate) struct Ended {
     pub(crate) job: u64,
-    pub(crate) result: Result<Done, Answer>,
+    pub(crate) result: Result<Done, Failed>,
 }
 
 #[derive(Default)]
@@ -132,6 +132,10 @@ impl Inbox {
             state: Mutex::default(),
             wake,
         }
+    }
+
+    pub(crate) fn wake(&self) -> &Arc<Wake> {
+        &self.wake
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -276,8 +280,12 @@ impl Reply {
         }
     }
 
-    pub(crate) fn send(mut self, result: Result<Done, Answer>) -> Result<(), Answer> {
-        let answer = result.as_ref().map(|_| ()).map_err(|answer| *answer);
+    pub(crate) fn send(mut self, result: Result<Done, Failed>) -> Result<(), Answer> {
+        let answer = match result {
+            Ok(_) => Ok(()),
+            Err(Failed::Outdated) => Err(Answer::Revoked),
+            Err(Failed::With(answer)) => Err(answer),
+        };
         self.sent = true;
         let job = self.job;
         self.inbox.job_ended(Ended { job, result });
@@ -288,7 +296,7 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if !self.sent {
-            let (job, result) = (self.job, Err(Answer::Internal));
+            let (job, result) = (self.job, Err(Failed::With(Answer::Internal)));
             self.inbox.job_ended(Ended { job, result });
         }
     }

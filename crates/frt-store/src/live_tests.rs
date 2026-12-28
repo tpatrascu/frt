@@ -17,16 +17,18 @@ use crate::errors::Error;
 use crate::grant::{AppId, Grant};
 use crate::live::{Group, MAX_LIVE};
 use crate::store::Store;
-use crate::test_store::{TempDir, fill, open, queries, reports, rows};
+use crate::test_store::{Logged, TempDir, fill, open, open_logged, queries, reports, rows};
 use crate::waiting::rows_of;
 
-const APP: AppId = AppId(1);
+pub(crate) const APP: AppId = AppId(1);
 
 /// The rows of an app, kept up to date as the app would do it.
 #[derive(Default)]
-struct Seen {
-    rows: BTreeMap<LiveId, BTreeMap<Row, i64>>,
-    ended: BTreeMap<LiveId, Answer>,
+pub(crate) struct Seen {
+    pub(crate) rows: BTreeMap<LiveId, BTreeMap<Row, i64>>,
+    pub(crate) ended: BTreeMap<LiveId, Answer>,
+    /// How many snapshots each has got.
+    pub(crate) snapshots: BTreeMap<LiveId, usize>,
     version: u64,
 }
 
@@ -42,12 +44,13 @@ fn add(rows: &mut BTreeMap<Row, i64>, batch: &ExecBatch) {
 }
 
 impl Seen {
-    fn apply(&mut self, bundle: Bundle) {
+    pub(crate) fn apply(&mut self, bundle: Bundle) {
         assert!(bundle.version >= self.version);
         self.version = bundle.version;
         for part in bundle.parts {
             match part.change {
                 Change::Snapshot(batches) => {
+                    *self.snapshots.entry(part.live).or_default() += 1;
                     let rows = self.rows.entry(part.live).or_default();
                     rows.clear();
                     batches.iter().for_each(|batch| add(rows, batch));
@@ -65,7 +68,7 @@ impl Seen {
     }
 
     /// Take bundles until this is there.
-    fn until(&mut self, group: &Group, done: impl Fn(&Self) -> bool) {
+    pub(crate) fn until(&mut self, group: &Group, done: impl Fn(&Self) -> bool) {
         let begin = Instant::now();
         while !done(self) {
             assert!(
@@ -77,11 +80,11 @@ impl Seen {
         }
     }
 
-    fn load(&mut self, group: &Group, live: LiveId) {
+    pub(crate) fn load(&mut self, group: &Group, live: LiveId) {
         self.until(group, |seen| seen.rows.contains_key(&live));
     }
 
-    fn titles(&self, live: LiveId) -> Vec<String> {
+    pub(crate) fn titles(&self, live: LiveId) -> Vec<String> {
         let rows = self.rows[&live].iter();
         let titles = rows.flat_map(|(row, count)| match &row[..] {
             [Value::Text(title), ..] => vec![title.clone(); *count as usize],
@@ -91,13 +94,14 @@ impl Seen {
     }
 }
 
-struct Test {
-    store: Store,
-    app: App,
-    group: Group,
+pub(crate) struct Test {
+    pub(crate) store: Store,
+    pub(crate) app: App,
+    pub(crate) group: Group,
     /// How often `on_changed` was called.
     told: Arc<AtomicUsize>,
-    seen: Seen,
+    pub(crate) seen: Seen,
+    pub(crate) logged: Logged,
     _dir: TempDir,
 }
 
@@ -120,9 +124,20 @@ fn begin(grant: &Grant) -> Test {
     begin_with(grant, &live())
 }
 
-fn begin_with(grant: &Grant, live: &[Query]) -> Test {
+pub(crate) fn begin_with(grant: &Grant, live: &[Query]) -> Test {
     let dir = TempDir::new();
-    let store = open(dir.path());
+    let logged = Logged::default();
+    let store = open_logged(dir.path(), &logged);
+    begin_in(dir, store, logged, grant, live)
+}
+
+pub(crate) fn begin_in(
+    dir: TempDir,
+    store: Store,
+    logged: Logged,
+    grant: &Grant,
+    live: &[Query],
+) -> Test {
     fill(&store);
     let package = Package {
         live,
@@ -140,28 +155,29 @@ fn begin_with(grant: &Grant, live: &[Query]) -> Test {
         app,
         told,
         seen: Seen::default(),
+        logged,
         _dir: dir,
     }
 }
 
 impl Test {
     /// As the thread that writes would do it.
-    fn write(&self, sql: &str) {
+    pub(crate) fn write(&self, sql: &str) {
         self.store.own().run(sql);
         self.store.follower().committed();
     }
 
-    fn insert(&self, id: u64, title: &str) {
+    pub(crate) fn insert(&self, id: u64, title: &str) {
         self.write(&format!(
             "INSERT INTO tasks (space, id, title) VALUES (7, {id}, '{title}')"
         ));
     }
 
-    fn told(&self) -> usize {
+    pub(crate) fn told(&self) -> usize {
         self.told.load(Ordering::SeqCst)
     }
 
-    fn wait_told(&self, count: usize) {
+    pub(crate) fn wait_told(&self, count: usize) {
         let begin = Instant::now();
         while self.told() < count {
             assert!(begin.elapsed() < Duration::from_secs(20), "not told");
@@ -169,14 +185,14 @@ impl Test {
         }
     }
 
-    fn take(&mut self) -> usize {
+    pub(crate) fn take(&mut self) -> usize {
         let bundle = self.group.take().unwrap();
         let count = bundle.parts.len();
         self.seen.apply(bundle);
         count
     }
 
-    fn wait_views(&self, count: usize) {
+    pub(crate) fn wait_views(&self, count: usize) {
         let begin = Instant::now();
         while self.store.own().views().len() != count {
             let views = self.store.own().views();
@@ -186,7 +202,7 @@ impl Test {
     }
 }
 
-fn text(text: &str) -> Value {
+pub(crate) fn text(text: &str) -> Value {
     Value::Text(text.into())
 }
 
@@ -535,7 +551,13 @@ fn a_panic_ends_only_this_group() {
     let live = group.add(TITLES, &[]).unwrap();
     let begin = Instant::now();
     // Every call is answered, also while the thread meets the panic.
-    while !matches!(group.take(), Err(Answer::Internal)) {
+    loop {
+        match group.take() {
+            Err(answer) => break assert_eq!(answer, Answer::Internal),
+            // It came just in time for the rows, so the app was not told. Ask for others.
+            Ok(bundle) if !bundle.parts.is_empty() => drop(group.add(TITLES, &[])),
+            Ok(_) => {}
+        }
         assert!(begin.elapsed() < Duration::from_secs(20), "no panic");
         // Its rows must come while nobody takes them, or the app is not told.
         std::thread::sleep(Duration::from_millis(20));
@@ -583,7 +605,7 @@ fn an_app_with_a_query_that_nobody_can_follow_is_not_installed() {
 #[test]
 fn thirty_two_users_share_one_view_budget() {
     use crate::store::Settings;
-    use crate::test_store::{Logged, open_with};
+    use crate::test_store::open_with;
 
     let dir = TempDir::new();
     let settings = Settings {

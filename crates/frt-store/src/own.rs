@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, Weak};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, Weak,
+};
 
 use fdb::{
     Action, CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, RightsStatement,
@@ -24,6 +26,7 @@ use frt_sync::value::Value;
 use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
 use crate::grant::{AppId, Grant, Rights};
+use crate::inbox::Wake;
 use crate::index::{Index, Parts, is_ours};
 use crate::schema::StoreSchema;
 use crate::writer::Writer;
@@ -209,6 +212,23 @@ struct Dead {
     commits: u64,
 }
 
+/// Held while rights or roles change.
+struct Alone<'a> {
+    /// Only `None` while this is dropped.
+    rights: Option<RwLockWriteGuard<'a, AllRights>>,
+    follower: Option<&'a Arc<Wake>>,
+}
+
+impl Drop for Alone<'_> {
+    fn drop(&mut self) {
+        // First, or the thread could find it locked again.
+        self.rights = None;
+        if let Some(follower) = self.follower {
+            follower.wake();
+        }
+    }
+}
+
 /// The database without limits.
 pub(crate) struct Own {
     store: FdbStore,
@@ -219,6 +239,8 @@ pub(crate) struct Own {
     host: Mutex<SqlSession>,
     /// Held for writing while rights or roles change, see [`Own::keep_rights`].
     rights: RwLock<AllRights>,
+    /// The thread that follows changes. It does not wait while the rights change.
+    follower: OnceLock<Arc<Wake>>,
     /// Set only around write_with, so the writer knows where a panic happened.
     doubtful: AtomicBool,
     /// First cause wins for the lifetime of the open database.
@@ -331,6 +353,7 @@ impl Own {
             identity,
             host: Mutex::new(SqlSession::new(db)),
             rights: RwLock::default(),
+            follower: OnceLock::new(),
             doubtful: AtomicBool::new(false),
             must_reopen: OnceLock::new(),
             writer: OnceLock::new(),
@@ -450,6 +473,11 @@ impl Own {
         self.store.db().drop_view(name).map(|_| ())
     }
 
+    /// Why fdb has given up a view, with what its user must not know.
+    pub(crate) fn why_given_up(&self, name: &str) -> Option<String> {
+        self.store.db().get_view(name)?.last_error()
+    }
+
     /// All views, including any created by the host.
     #[cfg(test)]
     pub(crate) fn views(&self) -> Vec<String> {
@@ -527,6 +555,33 @@ impl Own {
         self.rights.read().unwrap_or_else(|err| err.into_inner())
     }
 
+    /// The same without waiting. If it is `None`, the thread that follows changes is woken as soon as
+    /// it is worth trying again.
+    pub(crate) fn try_keep_rights(&self) -> Option<RwLockReadGuard<'_, AllRights>> {
+        match self.rights.try_read() {
+            Ok(rights) => Some(rights),
+            Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
+    }
+
+    pub(crate) fn attach_follower(&self, wake: &Arc<Wake>) {
+        let _ = self.follower.set(Arc::clone(wake));
+    }
+
+    /// Nobody keeps the rights as they are while this exists.
+    fn change_alone(&self) -> Alone<'_> {
+        let rights = self.rights.write().unwrap_or_else(|err| err.into_inner());
+        self.alone(rights)
+    }
+
+    fn alone<'a>(&'a self, rights: RwLockWriteGuard<'a, AllRights>) -> Alone<'a> {
+        Alone {
+            rights: Some(rights),
+            follower: self.follower.get(),
+        }
+    }
+
     /// `new` are the rights of the app afterwards, and `change` gives them to its user.
     fn change_rights(
         &self,
@@ -534,12 +589,14 @@ impl Own {
         new: Option<Rights>,
         change: impl FnOnce(&Database) -> fdb::Result<()>,
     ) -> Result<()> {
-        let mut rights = self.rights.write().unwrap_or_else(|err| err.into_inner());
+        let mut alone = self.change_alone();
         self.written(Mutation::Rights, || change(self.store.db()))?;
-        match new {
-            Some(new) => rights.insert(app, Arc::new(new)),
-            None => rights.remove(&app),
-        };
+        if let Some(rights) = &mut alone.rights {
+            match new {
+                Some(new) => rights.insert(app, Arc::new(new)),
+                None => rights.remove(&app),
+            };
+        }
         Ok(())
     }
 
@@ -730,7 +787,7 @@ impl Own {
             fdb::Value::VarBytes(PersonKey::from_u64_id(person.0).0.into()),
         ];
         // A change that was allowed by the old role is saved before this returns, or never.
-        let _alone = self.rights.write().unwrap_or_else(|err| err.into_inner());
+        let _alone = self.change_alone();
         self.written(Mutation::Role, || match role {
             Some(role) => {
                 let row = [
@@ -869,9 +926,10 @@ impl Own {
     pub(crate) fn drop_index(&self, name: &str) -> fdb::Result<bool> {
         // Whoever keeps the rights has prepared something that must stay usable. Waiting for them
         // would hold up everybody who comes after.
-        let Ok(_alone) = self.rights.try_write() else {
+        let Ok(rights) = self.rights.try_write() else {
             return Ok(false);
         };
+        let _alone = self.alone(rights);
         match self.maintain(Mutation::DropIndex, || self.store.db().drop_index(name)) {
             Ok(()) | Err(fdb::Error::IndexNotFound(_)) => {}
             Err(fdb::Error::TransactionsActive(_)) => return Ok(false),

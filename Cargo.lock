@@ -863,6 +863,7 @@ dependencies = [
 name = "frt-store"
 version = "0.1.0"
 dependencies = [
+ "arrow-data",
  "arrow-schema",
  "fdb",
  "fdb-query",
