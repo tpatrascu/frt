@@ -95,6 +95,9 @@ optional  = true
 
 [rights]
 optional = ["3d", "notifications"]   # also possible: "jit", "background"
+
+[reasons]                            # what the publisher says about a need
+"delete tasks" = "Removes finished tasks when you press Clean up"
 ```
 
 An app that uses the database of another app names publisher, app and database:
@@ -119,6 +122,7 @@ needs = ["read tasks(space, id, title) where not archived"]
 - An optional item can add columns or kinds of changes, but never widen a condition.
 - **The broker does not understand conditions.** It passes them to the store, which checks them against the schema.
 - The manifest is a small part of TOML: tables, whole numbers, booleans, strings and lists of strings. Anything unknown is refused.
+- A reason is one line of at most 200 characters, about a need or a right of this manifest. It is only a quotation, so the prompt must not show it as a fact.
 - **Not available yet:** interfaces, connectors, own queries and all rights except `jit` and `background`. If an app needs one of them, the installation stops with the reason. Optional ones are shown as unavailable.
 - A package can define one database and use several others.
 

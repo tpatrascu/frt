@@ -56,10 +56,10 @@ pub use query::{
     Condition, KeyPart, LiveQuery, Query, QueryInfo, QueryKind, SingleQuery, Source, StagedColumns,
     Test, ViewQuery, WindowedQuery,
 };
-pub use row::{Column, ColumnMask, OrdValue, Row};
+pub use row::{Column, ColumnMask, OrdValue, Row, RowKeyId, ToRowKeyId};
 pub use source::{SourceReport, ViewSource};
 pub use stage::{Stage, TrackedRow};
-pub use staging::{Counter, NewValues, SavedRow, Staging, TableInfo, TableKey};
+pub use staging::{Counter, NewValues, SavedRow, Schema, Staging, TableInfo, TableKey};
 pub use table::LiveTable;
 pub use value::{FromColumn, Timestamp, ToValue};
 pub use views::{Input, LocalViewSet, Report, SourceId, Update, ViewId};
@@ -69,7 +69,7 @@ pub use window::{WindowRange, WindowRow, WindowValue, WindowedLiveTable};
 #[doc(hidden)]
 pub mod private {
     pub use arrow_array::{Array, RecordBatch};
-    pub use fdb_query::types::{DataType, Value};
+    pub use fdb_query::types::{DataType, OrdValue as OrdAny, Value};
 
     pub use crate::check::{has_column, has_key_in};
     pub use crate::staging::read;

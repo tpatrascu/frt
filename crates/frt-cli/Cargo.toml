@@ -1,0 +1,19 @@
+[package]
+name = "frt-cli"
+description = "The program `frt`: creates apps, and builds and signs their packages"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "frt"
+path = "src/main.rs"
+
+[dependencies]
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+bip39 = { version = "3.0.0", default-features = false, features = ["std"] }
+blake3 = "1.8.9"
+chacha20poly1305 = "0.11.0"
+frt-package.workspace = true
+getrandom = "0.4.4"
+libc = "0.2"

@@ -262,7 +262,7 @@ fn compare_columns(declaration: &Declaration) -> syn::Result<TokenStream> {
     let mut assertions = TokenStream::new();
     for from in &declaration.from {
         let query = &from.query;
-        let info = quote!(&<#query as ::frt_app::Query>::INFO);
+        let info = quote!(&<#query as ::__frt::Query>::INFO);
         let name = last_ident(query);
         let count = from.columns.len();
         let text = format!(
@@ -287,7 +287,7 @@ fn compare_columns(declaration: &Declaration) -> syn::Result<TokenStream> {
             );
             let column = column.constant();
             checks.push(quote_spanned! { field.name.span() =>
-                ::core::assert!(::frt_app::private::has_column(#info, #position, &#column), #text);
+                ::core::assert!(::__frt::private::has_column(#info, #position, &#column), #text);
             });
         }
         assertions.extend(quote_spanned! { name.span() =>
@@ -406,8 +406,8 @@ impl Checked<'_> {
                 );
                 self.assertions.extend(quote_spanned! { key.span =>
                     const _: () = ::core::assert!(
-                        ::frt_app::private::has_key_in(
-                            &<#query as ::frt_app::Query>::INFO,
+                        ::__frt::private::has_key_in(
+                            &<#query as ::__frt::Query>::INFO,
                             &[#(#columns),*],
                         ),
                         #text
@@ -513,7 +513,7 @@ impl Checked<'_> {
         let followed = match self.kind {
             Kind::Single => {
                 let name = &self.declaration.name;
-                quote!(impl ::frt_app::SingleQuery for #name {})
+                quote!(impl ::__frt::SingleQuery for #name {})
             }
             Kind::Live | Kind::View => self.followed(),
         };
@@ -561,7 +561,7 @@ impl Checked<'_> {
             #[doc = #doc]
             #[derive(Clone, Copy)]
             pub struct #row<'a> {
-                batch: &'a ::frt_app::private::RecordBatch,
+                batch: &'a ::__frt::private::RecordBatch,
                 row: usize,
             }
 
@@ -569,8 +569,8 @@ impl Checked<'_> {
             impl<'a> #row<'a> {
                 #(
                     pub fn #names(&self) -> #types {
-                        let column: &'a dyn ::frt_app::private::Array = self.batch.column(#positions);
-                        ::frt_app::FromColumn::from_array(column, self.row)
+                        let column: &'a dyn ::__frt::private::Array = self.batch.column(#positions);
+                        ::__frt::FromColumn::from_array(column, self.row)
                     }
                 )*
             }
@@ -610,19 +610,19 @@ impl Checked<'_> {
                 .as_deref()
                 .and_then(|field| ident(field, name.span()));
             let field = field.map(|field| quote!(.#field));
-            quote!(<#ty as ::frt_app::ToValue>::to_value(&self.#param #field))
+            quote!(<#ty as ::__frt::ToValue>::to_value(&self.#param #field))
         });
         quote! {
-            impl ::frt_app::Query for #name {
+            impl ::__frt::Query for #name {
                 type Item<'a> = #row<'a>;
 
-                const INFO: ::frt_app::QueryInfo = #info;
+                const INFO: ::__frt::QueryInfo = #info;
 
-                fn item(batch: &::frt_app::private::RecordBatch, row: usize) -> #row<'_> {
+                fn item(batch: &::__frt::private::RecordBatch, row: usize) -> #row<'_> {
                     #row { batch, row }
                 }
 
-                fn values(&self) -> ::std::vec::Vec<::frt_app::private::Value> {
+                fn values(&self) -> ::std::vec::Vec<::__frt::private::Value> {
                     ::std::vec![#(#values),*]
                 }
             }
@@ -652,7 +652,7 @@ impl Checked<'_> {
                 };
                 column.constant()
             });
-            quote!(::frt_app::Source { name: #name, columns: &[#(#columns),*] })
+            quote!(::__frt::Source { name: #name, columns: &[#(#columns),*] })
         });
         let columns = self.columns.iter().map(Column::constant);
         let Self { key, order, .. } = self;
@@ -664,7 +664,7 @@ impl Checked<'_> {
             Some(split) if split.extraction == Extraction::Filter => {
                 let conditions = split.conditions.iter().map(|condition| {
                     let (column, test) = (&condition.column, test(&condition.test));
-                    quote!(::frt_app::Condition { column: #column, test: ::frt_app::Test::#test })
+                    quote!(::__frt::Condition { column: #column, test: ::__frt::Test::#test })
                 });
                 quote!(::core::option::Option::Some(&[#(#conditions),*]))
             }
@@ -681,11 +681,11 @@ impl Checked<'_> {
                     None => quote!(::core::option::Option::None),
                 });
                 let key = key.iter().map(|part| match part {
-                    KeyPart::Column(no) => quote!(::frt_app::KeyPart::Column(#no)),
-                    KeyPart::Param(no) => quote!(::frt_app::KeyPart::Param(#no)),
+                    KeyPart::Column(no) => quote!(::__frt::KeyPart::Column(#no)),
+                    KeyPart::Param(no) => quote!(::__frt::KeyPart::Param(#no)),
                 });
                 quote! {
-                    ::core::option::Option::Some(::frt_app::StagedColumns {
+                    ::core::option::Option::Some(::__frt::StagedColumns {
                         table: #table,
                         columns: &[#(#columns),*],
                         key: &[#(#key),*],
@@ -695,9 +695,9 @@ impl Checked<'_> {
             None => quote!(::core::option::Option::None),
         };
         quote! {
-            ::frt_app::QueryInfo {
+            ::__frt::QueryInfo {
                 name: #name,
-                kind: ::frt_app::QueryKind::#kind,
+                kind: ::__frt::QueryKind::#kind,
                 sql: #sql,
                 params: &[#(#params),*],
                 sources: &[#(#sources),*],
@@ -724,12 +724,12 @@ impl Checked<'_> {
         let order = self.order.iter().map(|&no| self.columns[no].sorted());
         let order_positions = &self.order;
         let marker = match (self.kind, self.window) {
-            (Kind::View, _) => quote!(impl ::frt_app::ViewQuery for #name {}),
-            (_, None) => quote!(impl ::frt_app::LiveQuery for #name {}),
+            (Kind::View, _) => quote!(impl ::__frt::ViewQuery for #name {}),
+            (_, None) => quote!(impl ::__frt::LiveQuery for #name {}),
             (_, Some(window)) => {
                 let ty = self.columns[window].sorted();
                 quote! {
-                    impl ::frt_app::WindowRow for #name {
+                    impl ::__frt::WindowRow for #name {
                         type Window = #ty;
 
                         fn window_of(order: &Self::OrderKey) -> #ty {
@@ -737,14 +737,14 @@ impl Checked<'_> {
                         }
                     }
 
-                    impl ::frt_app::WindowedQuery for #name {
+                    impl ::__frt::WindowedQuery for #name {
                         fn values_in(
                             &self,
-                            range: ::frt_app::WindowRange<#ty>,
-                        ) -> ::std::vec::Vec<::frt_app::private::Value> {
-                            let mut values = ::frt_app::Query::values(self);
-                            values.push(::frt_app::ToValue::to_value(&range.low));
-                            values.push(::frt_app::ToValue::to_value(&range.high));
+                            range: ::__frt::WindowRange<#ty>,
+                        ) -> ::std::vec::Vec<::__frt::private::Value> {
+                            let mut values = ::__frt::Query::values(self);
+                            values.push(::__frt::ToValue::to_value(&range.low));
+                            values.push(::__frt::ToValue::to_value(&range.high));
                             values
                         }
                     }
@@ -758,30 +758,38 @@ impl Checked<'_> {
                 #(pub #names: #types,)*
             }
 
-            impl ::frt_app::Row for #name {
+            impl ::__frt::ToRowKeyId for #ident {
+                fn to_row_key_id(&self) -> ::__frt::RowKeyId {
+                    ::__frt::RowKeyId::Values(::std::vec![
+                        #(::__frt::private::OrdAny(::__frt::ToValue::to_value(&self.#names))),*
+                    ])
+                }
+            }
+
+            impl ::__frt::Row for #name {
                 type Key = #ident;
                 type OrderKey = (#(#order,)*);
                 type Borrowed<'a> = #row<'a>;
 
-                const COLUMNS: &'static [::frt_app::Column] = <Self as ::frt_app::Query>::INFO.columns;
+                const COLUMNS: &'static [::__frt::Column] = <Self as ::__frt::Query>::INFO.columns;
 
-                fn borrow(batch: &::frt_app::private::RecordBatch, row: usize) -> #row<'_> {
+                fn borrow(batch: &::__frt::private::RecordBatch, row: usize) -> #row<'_> {
                     #row { batch, row }
                 }
 
                 #[allow(unused_variables)]
-                fn key_at(batch: &::frt_app::private::RecordBatch, row: usize) -> #ident {
+                fn key_at(batch: &::__frt::private::RecordBatch, row: usize) -> #ident {
                     #ident {
-                        #(#names: ::frt_app::FromColumn::from_array(batch.column(#positions), row),)*
+                        #(#names: ::__frt::FromColumn::from_array(batch.column(#positions), row),)*
                     }
                 }
 
                 #[allow(unused_variables, clippy::unused_unit)]
                 fn order_key_at(
-                    batch: &::frt_app::private::RecordBatch,
+                    batch: &::__frt::private::RecordBatch,
                     row: usize,
                 ) -> Self::OrderKey {
-                    (#(::frt_app::FromColumn::from_array(batch.column(#order_positions), row),)*)
+                    (#(::__frt::FromColumn::from_array(batch.column(#order_positions), row),)*)
                 }
             }
 

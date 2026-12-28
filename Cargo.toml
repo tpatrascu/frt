@@ -1,9 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/frt",
     "crates/frt-app",
     "crates/frt-app-macros",
     "crates/frt-app-schema",
+    "crates/frt-cli",
+    "crates/frt-test",
     "crates/frt-sync",
     "crates/frt-store",
     "crates/frt-sim",
@@ -44,3 +47,8 @@ sqlparser = { version = "0.64", features = ["visitor"] }
 # The random runs should notice an overflow instead of continuing with a wrong number.
 [profile.release]
 overflow-checks = true
+
+# Otherwise a password takes seconds in tests.
+[profile.dev.package]
+argon2 = { opt-level = 3 }
+blake2 = { opt-level = 3 }

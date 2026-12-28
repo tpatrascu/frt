@@ -44,9 +44,12 @@ impl<C> BuildCx<C> {
     }
 }
 
+/// The finished widget tree of an element, for a [`MasonryHost`](crate::MasonryHost).
+pub type RootWidget = NewWidget<dyn Widget>;
+
 /// Build a retained Masonry widget tree and its flat [`BindingTable`] from a declarative root
 /// element. The description runs **once**.
-pub fn build_ui<C, E: Element<C>>(root: E) -> (NewWidget<dyn Widget>, BindingTable<C>) {
+pub fn build_ui<C, E: Element<C>>(root: E) -> (RootWidget, BindingTable<C>) {
     let mut cx = BuildCx::new();
     let widget = root.build(&mut cx);
     (widget, cx.into_table())

@@ -17,8 +17,20 @@ const TABLES: &str = "Tables";
 
 pub fn expand(path: &LitStr) -> syn::Result<TokenStream> {
     let loaded = load(Some(path))?;
-    let (tracking, types) = (loaded.tracking, all_types(&loaded.schema, path.span())?);
-    Ok(quote!(#tracking #types))
+    let types = all_types(&loaded.schema, path.span())?;
+    Ok(quote! {
+        /// The `schema.sql` of the app. A test makes its stores from it.
+        #[allow(dead_code)]
+        pub const SCHEMA: ::__frt::Schema = ::__frt::Schema {
+            path: #path,
+            text: ::core::include_str!(
+                ::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/", #path)
+            ),
+            tables: TABLES,
+        };
+
+        #types
+    })
 }
 
 /// `span` is the place for errors.
@@ -64,17 +76,17 @@ pub fn all_types(schema: &AppSchema, span: Span) -> syn::Result<TokenStream> {
     Ok(quote! {
         /// The tables of the app. A staging area has them if this trait is in scope.
         #[allow(dead_code, non_snake_case)]
-        pub trait #tables: ::frt_app::Staging {
+        pub trait #tables: ::__frt::Staging {
             #functions
         }
 
-        impl<S: ::frt_app::Staging> #tables for S {
+        impl<S: ::__frt::Staging> #tables for S {
             #implementations
         }
 
         /// All tables, for the installation of the app.
         #[allow(dead_code)]
-        pub const TABLES: &[::frt_app::TableInfo] = &[#(<#keys as ::frt_app::TableKey>::TABLE),*];
+        pub const TABLES: &[::__frt::TableInfo] = &[#(<#keys as ::__frt::TableKey>::TABLE),*];
 
         #types
     })
@@ -139,15 +151,15 @@ fn key(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStrea
             #(pub #field_names: #types,)*
         }
 
-        impl ::frt_app::TableKey for #ident {
-            const TABLE: ::frt_app::TableInfo = ::frt_app::TableInfo {
+        impl ::__frt::TableKey for #ident {
+            const TABLE: ::__frt::TableInfo = ::__frt::TableInfo {
                 name: #name,
                 columns: &[#(#columns),*],
                 key: &[#(#positions),*],
             };
 
-            fn values(&self) -> ::std::vec::Vec<::frt_app::private::Value> {
-                ::std::vec![#(::frt_app::ToValue::to_value(&self.#field_names)),*]
+            fn values(&self) -> ::std::vec::Vec<::__frt::private::Value> {
+                ::std::vec![#(::__frt::ToValue::to_value(&self.#field_names)),*]
             }
         }
     }
@@ -217,7 +229,7 @@ fn literal(value: &Value, nullable: bool) -> TokenStream {
             let bits = value.to_bits();
             quote!(f64::from_bits(#bits))
         }
-        Value::Timestamp(value) => quote!(::frt_app::Timestamp(#value)),
+        Value::Timestamp(value) => quote!(::__frt::Timestamp(#value)),
         Value::VarChar(value) => quote!(::std::string::String::from(#value)),
         Value::VarBytes(value) => quote!(::std::vec::Vec::<u8>::from([#(#value),*])),
         Value::List { .. } => unreachable!("no column of a table is an array"),
@@ -235,7 +247,7 @@ fn saved(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStr
         // The value lives as long as the borrow of `self`, which has no name in the rest.
         quote! {
             pub fn #name<'a>(&'a self) -> #ty {
-                ::frt_app::private::read(&self.0, #position)
+                ::__frt::private::read(&self.0, #position)
             }
         }
     });
@@ -249,7 +261,7 @@ fn saved(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStr
         pub struct #ident<R>(R);
 
         #[allow(dead_code, clippy::needless_lifetimes)]
-        impl<R: ::frt_app::SavedRow> #ident<R> {
+        impl<R: ::__frt::SavedRow> #ident<R> {
             #(#functions)*
         }
     }
@@ -263,7 +275,7 @@ fn change(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
         quote! {
             pub fn #name(&mut self, #argument) {
                 let value: #owned = #value;
-                self.0.set(#position, ::frt_app::ToValue::to_value(&value));
+                self.0.set(#position, ::__frt::ToValue::to_value(&value));
             }
         }
     });
@@ -274,7 +286,7 @@ fn change(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
     quote! {
         #[doc = #doc]
         #[derive(Debug, Clone, PartialEq, Default)]
-        pub struct #ident(::frt_app::NewValues);
+        pub struct #ident(::__frt::NewValues);
 
         #[allow(dead_code)]
         impl #ident {
@@ -318,7 +330,7 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
             #[derive(Debug, Clone, Copy)]
             #[allow(dead_code)]
             pub struct #counters {
-                #(pub #counter_names: ::frt_app::#types,)*
+                #(pub #counter_names: ::__frt::#types,)*
             }
         };
         let function = quote! {
@@ -327,15 +339,15 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
             pub fn add(
                 &mut self,
                 id: #key,
-                column: impl ::core::ops::FnOnce(&#counters) -> ::frt_app::#types,
+                column: impl ::core::ops::FnOnce(&#counters) -> ::__frt::#types,
                 amount: i64,
             ) -> ::core::result::Result<(), S::Error> {
                 let column = column(&#counters {
-                    #(#counter_names: ::frt_app::#types(#positions),)*
+                    #(#counter_names: ::__frt::#types(#positions),)*
                 });
                 self.staging.add(
-                    &<#key as ::frt_app::TableKey>::TABLE,
-                    ::frt_app::TableKey::values(&id),
+                    &<#key as ::__frt::TableKey>::TABLE,
+                    ::__frt::TableKey::values(&id),
                     column.0,
                     amount,
                 )
@@ -355,8 +367,8 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
                 let mut change = #change::default();
                 set(&mut change);
                 self.staging.update(
-                    &<#key as ::frt_app::TableKey>::TABLE,
-                    ::frt_app::TableKey::values(&id),
+                    &<#key as ::__frt::TableKey>::TABLE,
+                    ::__frt::TableKey::values(&id),
                     change.0,
                 )
             }
@@ -372,19 +384,19 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
         }
 
         #[allow(dead_code)]
-        impl<S: ::frt_app::Staging + ?Sized> #access<'_, S> {
+        impl<S: ::__frt::Staging + ?Sized> #access<'_, S> {
             /// The saved row, with staged changes on top. Fails if there is none.
             pub fn get(&mut self, id: #key) -> ::core::result::Result<#saved<S::Row>, S::Error> {
                 let row = self.staging.get(
-                    &<#key as ::frt_app::TableKey>::TABLE,
-                    ::frt_app::TableKey::values(&id),
+                    &<#key as ::__frt::TableKey>::TABLE,
+                    ::__frt::TableKey::values(&id),
                 )?;
                 ::core::result::Result::Ok(#saved(row))
             }
 
             pub fn insert(&mut self, row: #new) -> ::core::result::Result<(), S::Error> {
-                let values = ::std::vec![#(::frt_app::ToValue::to_value(&row.#field_names)),*];
-                self.staging.insert(&<#key as ::frt_app::TableKey>::TABLE, values)
+                let values = ::std::vec![#(::__frt::ToValue::to_value(&row.#field_names)),*];
+                self.staging.insert(&<#key as ::__frt::TableKey>::TABLE, values)
             }
 
             #update
@@ -393,8 +405,8 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
 
             pub fn delete(&mut self, id: #key) -> ::core::result::Result<(), S::Error> {
                 self.staging.delete(
-                    &<#key as ::frt_app::TableKey>::TABLE,
-                    ::frt_app::TableKey::values(&id),
+                    &<#key as ::__frt::TableKey>::TABLE,
+                    ::__frt::TableKey::values(&id),
                 )
             }
         }

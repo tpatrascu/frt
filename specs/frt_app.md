@@ -1,6 +1,6 @@
 # FRT: app library, V1
 
-**Status:** draft for discussion, 2026-12-23. Step A1 of the [order of work](#10-order-of-work) is implemented ([results](../plans/app_a1_results.md)), the rest is not.
+**Status:** draft for discussion, 2026-12-23. Of the [order of work](#10-order-of-work), step A1 is implemented ([results](../plans/app_a1_results.md)), and the beginning of A2 ([results](../plans/app_a2_results.md)). The rest is not.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 7 and 8. Everything visible is in the [UI document](frt_ui.md).
 **Based on:** measurements of the implemented parts ([appendix A](#appendix-a-measurements)).
 **Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
@@ -21,7 +21,7 @@ The library is a convenience, not a protection. A hostile app can leave it out a
 
 ```text
 tasks/
-  frt.toml             name, publisher, what it needs beyond its queries
+  frt.toml             name, version, reasons, and rights beyond the queries
   schema.sql           tables, with the algorithm for each (sync ordered, merge, ...)
   migrations/          one file per schema version, moves the rows of a space
   src/
@@ -40,7 +40,49 @@ fn tasks(app: &mut App) {
 }
 ```
 
+An app depends on one crate, `frt`. It passes on the library, its macros, and the elements as `frt::ui`. The app can give it another name in its `Cargo.toml`.
+
 `frt build` compiles the program, writes `queries.sql` and the list of needs, and signs the package.
+
+### 2.1 `frt.toml`
+
+```toml
+[app]
+name    = "Tasks"
+version = 14                          # whole numbers, only upward
+
+[database.tasks]
+defines = "schema.sql"                # or `uses = "ed25519:9f3c.../Tasks/tasks"` and `schema = "..."`
+
+[database.tasks.only]                 # narrower than the queries: a condition for reading
+tasks = "not archived"
+
+[rights]
+optional = ["notifications"]
+
+[reasons]                             # shown as a quotation in the prompt
+"delete tasks" = "Removes finished tasks when you press Clean up"
+```
+
+- **It never says what the app needs.** `frt build` finds that in the program. `frt.toml` can only narrow it, or give a reason.
+- The publisher is not in it either, because it follows from the key.
+- For the database of another app, `schema` is the path of a copy of its schema.
+- It has the same small part of TOML as the [manifest](frt_broker.md#31-content). Each error names the line and what would be right.
+
+### 2.2 The key of the publisher
+
+One key signs all apps of a publisher. It is in `~/.config/frt/publisher.key`, or in the folder of `XDG_CONFIG_HOME`. The first `frt build` creates it.
+
+| Command | Does |
+| --- | --- |
+| `frt key show` | Shows the public key, and whether there is a backup |
+| `frt key new --password` | Creates one that needs a password for each use |
+| `frt key backup` | Writes 24 words for paper |
+| `frt key restore` | Creates the key from the words |
+
+- **Without the key there are no more updates.** So no command ever replaces it, and `frt build` says once per week that there is no backup, until there is one.
+- A file that others can read, that belongs to somebody else, or that is a link is refused.
+- The key is in no output except that of `frt key backup`, in no error, and in no file of a project.
 
 **Threads.** The library starts three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
 
@@ -265,6 +307,7 @@ fn two_people_claim_the_same_task(t: &mut Test) {
 | Command | Does |
 | --- | --- |
 | `frt new`, `frt build`, `frt test` | Create, build and sign, test |
+| `frt key` | Shows, backs up and restores the [key of the publisher](#22-the-key-of-the-publisher) |
 | `frt run` | Starts the app in the real sandbox and restarts it when a file changes. State survives, because it is in tables |
 | `frt inspect` | Shows for a running app: live queries, waiting changes, cost of each commit, redrawn areas, refused system calls |
 | `frt check` | Compares the schema with the last published version, tests the migration on random data, and lists expensive queries |

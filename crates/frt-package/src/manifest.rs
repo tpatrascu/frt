@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use crate::index::MAX_MANIFEST_BYTES;
-use crate::path::SCHEMA_PATH;
+use crate::path::{MANIFEST_PATH, SCHEMA_PATH};
 use crate::verify::VerifiedHeader;
 use crate::{format_publisher_key, parse_publisher_key};
 
@@ -20,6 +20,9 @@ pub const MAX_DB_NAME_LEN: usize = 64;
 
 /// Maximum ASCII byte length of a table or column identifier in needs.
 pub const MAX_SQL_IDENT_LEN: usize = 64;
+
+/// Maximum number of characters in a reason of the developer.
+pub const MAX_REASON_CHARS: usize = 200;
 
 /// Maximum UTF-8 byte length of a `where` condition expression (matches `frt-store`).
 pub const MAX_CONDITION_BYTES: usize = 4_096;
@@ -54,9 +57,12 @@ pub enum ManifestErrorKind {
     PublisherMismatch,
 }
 
-/// Error returned while parsing or validating `manifest.toml`, always carrying a 1-indexed line.
+/// Error returned while parsing or validating `manifest.toml` or `frt.toml`, always carrying a
+/// 1-indexed line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestError {
+    /// `manifest.toml` or `frt.toml`.
+    pub file: &'static str,
     pub line: usize,
     pub kind: ManifestErrorKind,
     pub message: String,
@@ -65,16 +71,21 @@ pub struct ManifestError {
 impl ManifestError {
     pub(crate) fn new(line: usize, kind: ManifestErrorKind, message: impl Into<String>) -> Self {
         Self {
+            file: MANIFEST_PATH,
             line: line.max(1),
             kind,
             message: message.into(),
         }
     }
+
+    pub(crate) fn in_file(self, file: &'static str) -> Self {
+        Self { file, ..self }
+    }
 }
 
 impl fmt::Display for ManifestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "manifest.toml line {}: {}", self.line, self.message)
+        write!(f, "{} line {}: {}", self.file, self.line, self.message)
     }
 }
 
@@ -89,6 +100,16 @@ pub struct Manifest {
     pub wants: Vec<InterfaceDecl>,
     pub rights: RightsDecl,
     pub outside: Vec<OutsideDecl>,
+    /// Why the app needs something, in the words of its developer.
+    pub reasons: Vec<Reason>,
+}
+
+/// One line of `[reasons]`. The prompt shows the text as a quotation of the developer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reason {
+    /// A verb with a table, such as `delete tasks`, or a right, such as `notifications`.
+    pub need: String,
+    pub text: String,
 }
 
 /// `[app]` metadata identifying the package and its target runtime.
@@ -174,6 +195,19 @@ pub enum DatabaseNeed {
         table: String,
     },
     OwnQueries,
+}
+
+impl DatabaseNeed {
+    /// What a reason in `[reasons]` names: the verb with the table.
+    pub fn subject(&self) -> String {
+        match self {
+            Self::Read { table, .. } => format!("read {table}"),
+            Self::Insert { table, .. } => format!("insert {table}"),
+            Self::Update { table, .. } => format!("update {table}"),
+            Self::Delete { table } => format!("delete {table}"),
+            Self::OwnQueries => "own queries".into(),
+        }
+    }
 }
 
 impl fmt::Display for DatabaseNeed {
@@ -1052,7 +1086,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
             ),
         ));
     }
-    let doc = parse_toml_subset(text)?;
+    let doc = parse_toml_subset(text, false)?;
     build_manifest(doc)
 }
 
@@ -1061,13 +1095,13 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
 // ============================================================================
 
 #[derive(Debug, Clone)]
-struct Spanned<T> {
-    value: T,
-    line: usize,
+pub(crate) struct Spanned<T> {
+    pub value: T,
+    pub line: usize,
 }
 
 #[derive(Debug)]
-enum TomlValue {
+pub(crate) enum TomlValue {
     Str(String),
     Int(u64),
     Bool(bool),
@@ -1075,23 +1109,34 @@ enum TomlValue {
 }
 
 #[derive(Debug)]
-enum SectionHeader {
+pub(crate) enum SectionHeader {
     Standard {
         first: String,
         second: Option<String>,
+        /// Only in `frt.toml`.
+        third: Option<String>,
     },
     ArrayOfTables(String),
 }
 
 #[derive(Debug)]
-struct TomlSection {
-    header: SectionHeader,
-    line: usize,
-    entries: HashMap<String, Spanned<TomlValue>>,
+pub(crate) struct TomlSection {
+    pub header: SectionHeader,
+    pub line: usize,
+    pub entries: HashMap<String, Spanned<TomlValue>>,
 }
 
-struct TomlDoc {
-    sections: Vec<TomlSection>,
+pub(crate) struct TomlDoc {
+    pub sections: Vec<TomlSection>,
+}
+
+/// The section whose keys are needs, and therefore in quotes.
+pub(crate) const REASONS: &str = "reasons";
+
+impl SectionHeader {
+    fn is_reasons(&self) -> bool {
+        matches!(self, Self::Standard { first, second: None, .. } if first == REASONS)
+    }
 }
 
 struct TomlParser<'a> {
@@ -1099,15 +1144,18 @@ struct TomlParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: usize,
+    /// Whether `[database.<name>.only]` is possible.
+    has_third_level: bool,
 }
 
 impl<'a> TomlParser<'a> {
-    fn new(src: &'a str) -> Self {
+    fn new(src: &'a str, has_third_level: bool) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
             pos: 0,
             line: 1,
+            has_third_level,
         }
     }
 
@@ -1229,11 +1277,23 @@ impl<'a> TomlParser<'a> {
             let first = self.parse_bare_key("table header")?;
             let second = if self.peek() == Some(b'.') {
                 self.pos += 1;
-                let sub = self.parse_bare_key("two-level table header")?;
-                if self.peek() == Some(b'.') {
+                Some(self.parse_bare_key("two-level table header")?)
+            } else {
+                None
+            };
+            let third = if second.is_some() && self.peek() == Some(b'.') {
+                if !self.has_third_level {
                     return Err(self.err(
                         ManifestErrorKind::Syntax,
                         "table headers may have at most two levels ([database.<name>])",
+                    ));
+                }
+                self.pos += 1;
+                let sub = self.parse_bare_key("three-level table header")?;
+                if self.peek() == Some(b'.') {
+                    return Err(self.err(
+                        ManifestErrorKind::Syntax,
+                        "table headers may have at most three levels ([database.<name>.only])",
                     ));
                 }
                 Some(sub)
@@ -1249,7 +1309,11 @@ impl<'a> TomlParser<'a> {
             }
             self.pos += 1;
             self.finish_line()?;
-            Ok(SectionHeader::Standard { first, second })
+            Ok(SectionHeader::Standard {
+                first,
+                second,
+                third,
+            })
         }
     }
 
@@ -1523,7 +1587,7 @@ impl<'a> TomlParser<'a> {
 
     fn parse_doc(mut self) -> Result<TomlDoc, ManifestError> {
         let mut sections: Vec<TomlSection> = Vec::new();
-        let mut seen_standard: HashSet<(String, Option<String>)> = HashSet::new();
+        let mut seen_standard: HashSet<String> = HashSet::new();
 
         while self.pos < self.bytes.len() {
             self.skip_hws();
@@ -1539,17 +1603,23 @@ impl<'a> TomlParser<'a> {
                 Some(b'[') => {
                     let header_line = self.line;
                     let header = self.parse_header()?;
-                    if let SectionHeader::Standard { first, second } = &header {
-                        let key = (first.clone(), second.clone());
-                        if !seen_standard.insert(key) {
-                            let display = match second {
-                                Some(sub) => format!("[{first}.{sub}]"),
-                                None => format!("[{first}]"),
-                            };
+                    if let SectionHeader::Standard {
+                        first,
+                        second,
+                        third,
+                    } = &header
+                    {
+                        let parts = [Some(first), second.as_ref(), third.as_ref()];
+                        let parts: Vec<_> =
+                            parts.into_iter().flatten().map(String::as_str).collect();
+                        // No part contains a dot.
+                        let display = parts.join(".");
+                        let text = format!("duplicate table header [{display}]");
+                        if !seen_standard.insert(display) {
                             return Err(ManifestError::new(
                                 header_line,
                                 ManifestErrorKind::DuplicateTable,
-                                format!("duplicate table header {display}"),
+                                text,
                             ));
                         }
                     }
@@ -1559,12 +1629,18 @@ impl<'a> TomlParser<'a> {
                         entries: HashMap::new(),
                     });
                 }
-                Some(b'"' | b'\'') => {
-                    return Err(self.err(ManifestErrorKind::Syntax, "quoted keys are not allowed"));
-                }
-                Some(_) => {
+                Some(start) => {
                     let key_line = self.line;
-                    let key = self.parse_bare_key("key-value entry")?;
+                    let in_reasons = sections.last().is_some_and(|sec| sec.header.is_reasons());
+                    let key = match start {
+                        b'"' if in_reasons => self.parse_basic_string()?,
+                        b'"' | b'\'' => {
+                            return Err(
+                                self.err(ManifestErrorKind::Syntax, "quoted keys are not allowed")
+                            );
+                        }
+                        _ => self.parse_bare_key("key-value entry")?,
+                    };
                     self.skip_hws();
                     if self.peek() == Some(b'.') {
                         return Err(ManifestError::new(
@@ -1614,8 +1690,11 @@ impl<'a> TomlParser<'a> {
     }
 }
 
-fn parse_toml_subset(text: &str) -> Result<TomlDoc, ManifestError> {
-    TomlParser::new(text).parse_doc()
+pub(crate) fn parse_toml_subset(
+    text: &str,
+    has_third_level: bool,
+) -> Result<TomlDoc, ManifestError> {
+    TomlParser::new(text, has_third_level).parse_doc()
 }
 
 // ============================================================================
@@ -1629,13 +1708,15 @@ fn build_manifest(doc: TomlDoc) -> Result<Manifest, ManifestError> {
     let mut wants_sections: Vec<TomlSection> = Vec::new();
     let mut rights_section: Option<TomlSection> = None;
     let mut outside_sections: Vec<TomlSection> = Vec::new();
+    let mut reasons_section: Option<TomlSection> = None;
 
     for sec in doc.sections {
         match &sec.header {
-            SectionHeader::Standard { first, second } => {
+            SectionHeader::Standard { first, second, .. } => {
                 match (first.as_str(), second.as_deref()) {
                     ("app", None) => app_section = Some(sec),
                     ("rights", None) => rights_section = Some(sec),
+                    (REASONS, None) => reasons_section = Some(sec),
                     ("database", Some(name)) => {
                         validate_db_name(name, sec.line)?;
                         db_sections.push((name.to_owned(), sec));
@@ -1676,7 +1757,7 @@ fn build_manifest(doc: TomlDoc) -> Result<Manifest, ManifestError> {
                 "provides" => provides_sections.push(sec),
                 "wants" => wants_sections.push(sec),
                 "outside" => outside_sections.push(sec),
-                "app" | "rights" => {
+                "app" | "rights" | REASONS => {
                     return Err(ManifestError::new(
                         sec.line,
                         ManifestErrorKind::UnknownSection,
@@ -1736,6 +1817,25 @@ fn build_manifest(doc: TomlDoc) -> Result<Manifest, ManifestError> {
         None => RightsDecl::default(),
     };
     let outside = parse_outside_sections(outside_sections)?;
+    let mut reasons = Vec::new();
+    for reason in reasons_section.map_or(Ok(Vec::new()), parse_reasons_section)? {
+        let needs = databases
+            .iter()
+            .flat_map(|db| db.needs.iter().chain(&db.optional));
+        let mut subjects = needs.map(DatabaseNeed::subject);
+        let mut named_rights = rights.needs.iter().chain(&rights.optional);
+        let Reason { need, .. } = &reason.value;
+        if !subjects.any(|subject| subject == *need)
+            && !named_rights.any(|right| right.as_str() == need)
+        {
+            return Err(ManifestError::new(
+                reason.line,
+                ManifestErrorKind::InvalidValue,
+                format!("a reason for {need:?}, which the package does not need"),
+            ));
+        }
+        reasons.push(reason.value);
+    }
 
     Ok(Manifest {
         app,
@@ -1744,10 +1844,62 @@ fn build_manifest(doc: TomlDoc) -> Result<Manifest, ManifestError> {
         wants,
         rights,
         outside,
+        reasons,
     })
 }
 
-fn check_allowed_keys(
+/// `"delete tasks" = "Removes finished tasks when you press Clean up"`
+pub(crate) fn parse_reasons_section(
+    sec: TomlSection,
+) -> Result<Vec<Spanned<Reason>>, ManifestError> {
+    let mut reasons = Vec::new();
+    for (need, Spanned { value, line }) in sec.entries {
+        let wrong = |kind, text: String| Err(ManifestError::new(line, kind, text));
+        let known = match need.split_once(' ') {
+            Some((verb, table)) => {
+                matches!(verb, "read" | "insert" | "update" | "delete")
+                    && validate_sql_ident(table, "table", line).is_ok()
+                    || need == "own queries"
+            }
+            None => Right::parse(&need).is_some(),
+        };
+        if !known {
+            return wrong(
+                ManifestErrorKind::UnknownKey,
+                format!(
+                    "{need:?} is no need. Use a verb with a table, such as \"delete tasks\", or a \
+                     right, such as \"notifications\""
+                ),
+            );
+        }
+        let TomlValue::Str(text) = value else {
+            return wrong(
+                ManifestErrorKind::TypeMismatch,
+                format!("the reason for {need:?} must be a string"),
+            );
+        };
+        let count = text.chars().count();
+        let is_plain = |ch: char| !ch.is_control() && !is_bidi_or_format_char(ch);
+        if !(1..=MAX_REASON_CHARS).contains(&count)
+            || !text.chars().all(is_plain)
+            || text.trim() != text
+        {
+            return wrong(
+                ManifestErrorKind::InvalidValue,
+                format!(
+                    "the reason for {need:?} must be one line of 1 to {MAX_REASON_CHARS} \
+                     characters, without spaces around it"
+                ),
+            );
+        }
+        let value = Reason { need, text };
+        reasons.push(Spanned { value, line });
+    }
+    reasons.sort_by_key(|reason| reason.line);
+    Ok(reasons)
+}
+
+pub(crate) fn check_allowed_keys(
     sec: &TomlSection,
     section_label: &str,
     allowed: &[&str],
@@ -1767,7 +1919,7 @@ fn check_allowed_keys(
     Ok(())
 }
 
-fn take_req_str<'a>(
+pub(crate) fn take_req_str<'a>(
     sec: &'a TomlSection,
     section_label: &str,
     key: &str,
@@ -1789,7 +1941,7 @@ fn take_req_str<'a>(
     }
 }
 
-fn take_opt_str<'a>(
+pub(crate) fn take_opt_str<'a>(
     sec: &'a TomlSection,
     section_label: &str,
     key: &str,
@@ -1807,7 +1959,7 @@ fn take_opt_str<'a>(
     }
 }
 
-fn take_req_int(
+pub(crate) fn take_req_int(
     sec: &TomlSection,
     section_label: &str,
     key: &str,
@@ -1975,7 +2127,7 @@ fn parse_database_section(
     })
 }
 
-fn parse_interface_sections(
+pub(crate) fn parse_interface_sections(
     sections: Vec<TomlSection>,
     kind: &str,
 ) -> Result<Vec<InterfaceDecl>, ManifestError> {
@@ -2002,7 +2154,7 @@ fn parse_interface_sections(
     Ok(out)
 }
 
-fn parse_rights_section(sec: TomlSection) -> Result<RightsDecl, ManifestError> {
+pub(crate) fn parse_rights_section(sec: TomlSection) -> Result<RightsDecl, ManifestError> {
     check_allowed_keys(&sec, "[rights]", &["needs", "optional"])?;
     let raw_needs = take_opt_str_array(&sec, "[rights]", "needs")?;
     let raw_optional = take_opt_str_array(&sec, "[rights]", "optional")?;
@@ -2065,7 +2217,9 @@ fn parse_rights_section(sec: TomlSection) -> Result<RightsDecl, ManifestError> {
     Ok(RightsDecl { needs, optional })
 }
 
-fn parse_outside_sections(sections: Vec<TomlSection>) -> Result<Vec<OutsideDecl>, ManifestError> {
+pub(crate) fn parse_outside_sections(
+    sections: Vec<TomlSection>,
+) -> Result<Vec<OutsideDecl>, ManifestError> {
     let mut out = Vec::with_capacity(sections.len());
     let mut seen: HashSet<OutsideServer> = HashSet::new();
     for sec in sections {
@@ -2359,7 +2513,11 @@ fn parse_outside_server(s: &str, line: usize) -> Result<OutsideServer, ManifestE
 // Grammar of database needs
 // ============================================================================
 
-fn validate_sql_ident(ident: &str, what: &str, line: usize) -> Result<(), ManifestError> {
+pub(crate) fn validate_sql_ident(
+    ident: &str,
+    what: &str,
+    line: usize,
+) -> Result<(), ManifestError> {
     let bytes = ident.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_SQL_IDENT_LEN {
         return Err(ManifestError::new(

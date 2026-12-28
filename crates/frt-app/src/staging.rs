@@ -15,6 +15,16 @@ pub struct TableInfo {
     pub key: &'static [usize],
 }
 
+/// The tables of an app, from [`schema!`](crate::schema).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schema {
+    /// Where the file is in the folder of the app. All macros name it like this.
+    pub path: &'static str,
+    /// The content of the file.
+    pub text: &'static str,
+    pub tables: &'static [TableInfo],
+}
+
 /// The primary key of a table, such as `TaskId`. `schema!` writes it.
 pub trait TableKey {
     const TABLE: TableInfo;

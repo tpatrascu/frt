@@ -1,0 +1,11 @@
+[app]
+name    = "{{title}}"
+version = 1
+
+[database.tasks]
+defines = "schema.sql"
+
+# What the app needs is not written here. `frt build` finds it in the program.
+#
+# [reasons]
+# "delete tasks" = "Removes finished tasks when you press Clean up"

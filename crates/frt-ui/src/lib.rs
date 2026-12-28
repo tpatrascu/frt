@@ -15,7 +15,7 @@ pub use binding::{
 };
 pub use elements::{
     Badge, BuildCx, Button, Checkbox, Column, Element, External3D, External3DWidget, Label,
-    RawWidget, Row, TextInput, When, WhenSlot, build_ui,
+    RawWidget, RootWidget, Row, TextInput, When, WhenSlot, build_ui,
 };
 pub use frame::{
     CLICK_FRAME_HISTORY, CoalescingFrameSource, DEFAULT_BUNDLE_BUDGET, FrameDriver,

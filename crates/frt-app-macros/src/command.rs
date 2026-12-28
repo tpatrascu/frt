@@ -113,15 +113,15 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
             #(pub #names: #types,)*
         }
 
-        impl ::frt_app::Command for #ident {
-            const INFO: ::frt_app::CommandInfo = ::frt_app::CommandInfo {
+        impl ::__frt::Command for #ident {
+            const INFO: ::__frt::CommandInfo = ::__frt::CommandInfo {
                 name: #text,
-                done_when: ::frt_app::DoneWhen::#done_when,
+                done_when: ::__frt::DoneWhen::#done_when,
                 retry: #retry,
                 statements: &[#(#found),*],
             };
 
-            fn run(&self, tx: &mut ::frt_app::Stage) -> ::frt_app::Result {
+            fn run(&self, tx: &mut ::__frt::Stage) -> ::__frt::Result {
                 #name(tx #(, ::core::clone::Clone::clone(&self.#names))*)
             }
         }
@@ -282,14 +282,14 @@ impl Statements<'_> {
             .params
             .iter()
             .map(|param| data_type(param.data_type));
-        let constant = quote!(::frt_app::Statement { sql: #text, params: &[#(#types),*] });
+        let constant = quote!(::__frt::Statement { sql: #text, params: &[#(#types),*] });
         self.found.push(constant.clone());
         let values = values.iter().map(|typed| {
             // An error in the generated code shows at the value.
             let Typed {
                 rust, value, span, ..
             } = typed;
-            quote_spanned!(*span=> ::frt_app::ToValue::to_value(
+            quote_spanned!(*span=> ::__frt::ToValue::to_value(
                 ::core::convert::identity::<&#rust>(&(#value)),
             ))
         });

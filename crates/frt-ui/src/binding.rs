@@ -12,6 +12,8 @@ use masonry::widgets::{
 };
 use masonry_core::core::WidgetId;
 
+pub use frt_app::{RowKeyId, ToRowKeyId};
+
 use crate::host::{HostSignal, MasonryHost};
 use crate::render::DirtyRectTracker;
 
@@ -22,57 +24,6 @@ pub struct LiveQueryId(pub u32);
 /// Identifies a piece of transient UI frame state (hover, drag position, filter, selection).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FrameStateId(pub u32);
-
-/// Compact, comparable row-key token used to index per-row bindings without boxing every key.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum RowKeyId {
-    Unit,
-    I64(i64),
-    U64(u64),
-    Pair(u64, i64),
-    Text(String),
-}
-
-/// Convert a [`Row::Key`] into a [`RowKeyId`].
-pub trait ToRowKeyId {
-    fn to_row_key_id(&self) -> RowKeyId;
-}
-
-impl ToRowKeyId for () {
-    fn to_row_key_id(&self) -> RowKeyId {
-        RowKeyId::Unit
-    }
-}
-
-impl ToRowKeyId for i64 {
-    fn to_row_key_id(&self) -> RowKeyId {
-        RowKeyId::I64(*self)
-    }
-}
-
-impl ToRowKeyId for u64 {
-    fn to_row_key_id(&self) -> RowKeyId {
-        RowKeyId::U64(*self)
-    }
-}
-
-impl ToRowKeyId for (u64, i64) {
-    fn to_row_key_id(&self) -> RowKeyId {
-        RowKeyId::Pair(self.0, self.1)
-    }
-}
-
-impl ToRowKeyId for String {
-    fn to_row_key_id(&self) -> RowKeyId {
-        RowKeyId::Text(self.clone())
-    }
-}
-
-impl ToRowKeyId for RowKeyId {
-    fn to_row_key_id(&self) -> RowKeyId {
-        self.clone()
-    }
-}
 
 /// Transient frame-state value stored outside any [`LiveTable`].
 #[derive(Debug, Clone)]

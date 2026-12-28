@@ -1,0 +1,13 @@
+[package]
+name = "frt-test"
+description = "Tests of an app with real stores, without a window and without the broker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# Only for tests. It contains the store, so it must never be a part of a package.
+[dependencies]
+frt-app = { workspace = true, features = ["in-process-store"] }
+frt-app-schema.workspace = true
+frt-store.workspace = true
+frt-sync.workspace = true

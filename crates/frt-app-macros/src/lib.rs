@@ -1,11 +1,13 @@
-//! The macros of the app library. Use them through `frt_app`, which documents them.
+//! The macros of the app library. Use them through `frt`, or `frt_app`, which documents them.
 //!
 //! All of them read `schema.sql` next to the `Cargo.toml` of the app, and check everything with the
 //! parser and planner of fdb. They protect nothing. A hostile app can leave them out, so the store
 //! checks everything itself.
 
+mod app;
 mod command;
 mod input;
+mod library;
 mod names;
 mod query;
 mod schema;
@@ -58,11 +60,18 @@ pub fn command(options: TokenStream, function: TokenStream) -> TokenStream {
     finish(expand())
 }
 
+/// See `frt::app`.
+#[proc_macro_attribute]
+pub fn app(options: TokenStream, function: TokenStream) -> TokenStream {
+    finish(syn::parse(function).and_then(|function| app::expand(&options.into(), &function)))
+}
+
 fn single(input: TokenStream, kind: Kind) -> TokenStream {
     let parsed = syn::parse::<Single>(input);
     finish(parsed.and_then(|single| query::expand(&single.into_queries(kind))))
 }
 
 fn finish(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
-    result.unwrap_or_else(syn::Error::into_compile_error).into()
+    let tokens = result.unwrap_or_else(syn::Error::into_compile_error);
+    library::named(tokens, &library::name()).into()
 }

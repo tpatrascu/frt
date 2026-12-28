@@ -15,6 +15,7 @@ pub mod index;
 pub mod manifest;
 pub mod pack;
 pub mod path;
+pub mod project;
 pub mod unpack;
 pub mod verify;
 
@@ -32,11 +33,11 @@ pub use index::{
 pub use manifest::{
     AppMeta, DATABASE_ID_DOMAIN, DatabaseDecl, DatabaseNeed, DatabaseRef, DatabaseSource,
     InterfaceDecl, MAX_APP_NAME_CHARS, MAX_CONDITION_BYTES, MAX_DB_NAME_LEN,
-    MAX_INTERFACE_NAME_LEN, MAX_SERVER_URL_LEN, MAX_SQL_IDENT_LEN, Manifest, ManifestError,
-    ManifestErrorKind, NeedDelta, NeedVerb, NeedsChange, NeedsDiff, OutsideDecl, OutsideServer,
-    Right, RightsDecl, RuntimeSupport, SUPPORTED_RUNTIME_VERSION, TableGrant, UnsupportedItem,
-    compare_needs, parse_database_need, parse_database_ref, parse_manifest, parse_manifest_bytes,
-    validate_app_name, validate_db_name,
+    MAX_INTERFACE_NAME_LEN, MAX_REASON_CHARS, MAX_SERVER_URL_LEN, MAX_SQL_IDENT_LEN, Manifest,
+    ManifestError, ManifestErrorKind, NeedDelta, NeedVerb, NeedsChange, NeedsDiff, OutsideDecl,
+    OutsideServer, Reason, Right, RightsDecl, RuntimeSupport, SUPPORTED_RUNTIME_VERSION,
+    TableGrant, UnsupportedItem, compare_needs, parse_database_need, parse_database_ref,
+    parse_manifest, parse_manifest_bytes, validate_app_name, validate_db_name,
 };
 pub use pack::{
     PackedPackage, generate_signing_key, pack_dir, pack_dir_to_file, pack_dir_with_limits,
@@ -45,6 +46,9 @@ pub use pack::{
 pub use path::{
     BIN_APP_PATH, MANIFEST_PATH, MAX_PATH_BYTES, MAX_PATH_DEPTH, PathError, PathListError,
     QUERIES_PATH, SCHEMA_PATH, validate_entry_paths, validate_path, validate_source_dir_path,
+};
+pub use project::{
+    MAX_PROJECT_BYTES, Only, PROJECT_PATH, Project, ProjectDatabase, ProjectSource, parse_project,
 };
 pub use unpack::{
     CleanupReport, DEFAULT_MAX_OPEN_SYNC_FDS, InstalledPackage, READONLY_EXEC_MODE,

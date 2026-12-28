@@ -1,0 +1,18 @@
+[package]
+name = "{{name}}"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+frt = { path = "{{frt}}/crates/frt" }
+
+[dev-dependencies]
+frt-test = { path = "{{frt}}/crates/frt-test" }
+
+# `frt build` uses this one. It keeps only what the app can reach, so that the app asks for nothing
+# that it does not use.
+[profile.frt-package]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = true

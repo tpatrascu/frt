@@ -35,7 +35,7 @@ impl Column {
     pub fn sorted(&self) -> TokenStream {
         let ty = self.owned();
         match self.nullable || self.is_float() {
-            true => quote!(::frt_app::OrdValue<#ty>),
+            true => quote!(::__frt::OrdValue<#ty>),
             false => ty,
         }
     }
@@ -54,7 +54,7 @@ impl Column {
         let Self { name, nullable, .. } = self;
         let data_type = data_type(self.data_type);
         quote! {
-            ::frt_app::Column { name: #name, data_type: #data_type, nullable: #nullable }
+            ::__frt::Column { name: #name, data_type: #data_type, nullable: #nullable }
         }
     }
 }
@@ -79,7 +79,7 @@ fn owned(data_type: DataType) -> TokenStream {
         DataType::UInt64 => quote!(u64),
         DataType::Float32 => quote!(f32),
         DataType::Float64 => quote!(f64),
-        DataType::Timestamp => quote!(::frt_app::Timestamp),
+        DataType::Timestamp => quote!(::__frt::Timestamp),
         DataType::VarChar => quote!(::std::string::String),
         DataType::VarBytes => quote!(::std::vec::Vec<u8>),
         DataType::List { .. } => unreachable!("arrays are refused before"),
@@ -99,7 +99,7 @@ pub fn data_type(data_type: DataType) -> TokenStream {
         DataType::VarBytes => quote!(VarBytes),
         DataType::List { .. } => unreachable!("arrays are refused before"),
     };
-    quote!(::frt_app::private::DataType::#name)
+    quote!(::__frt::private::DataType::#name)
 }
 
 /// The types that a developer can write.
