@@ -34,8 +34,8 @@ use arrow_data::ArrayData;
 use arrow_schema::{ArrowError, DataType, SchemaRef, TimeUnit};
 
 use crate::region::{
-    BatchId, BatchWriter, NewRegion, REGION_ALIGN, RegionError, RegionId, RegionMap, RegionPool,
-    align_up,
+    BatchId, BatchWriter, Lane, NewRegion, REGION_ALIGN, RegionError, RegionId, RegionMap,
+    RegionPool, align_up,
 };
 use crate::wire::{Decoder, EncodeError, Encoder, Malformed};
 
@@ -241,6 +241,36 @@ fn data_type_tag(dt: &DataType) -> Result<u16, ArrowIpcError> {
         DataType::Struct(_) => 25,
         other => return Err(ArrowIpcError::UnsupportedType(other.clone())),
     })
+}
+
+/// The type of a column with this [`ColumnDesc::kind`], if the kind says everything about it. Times
+/// have no time zone.
+pub fn data_type_of(kind: u16) -> Option<DataType> {
+    let known = [
+        DataType::Null,
+        DataType::Boolean,
+        DataType::Int8,
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt8,
+        DataType::UInt16,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float32,
+        DataType::Float64,
+        DataType::Timestamp(TimeUnit::Second, None),
+        DataType::Timestamp(TimeUnit::Millisecond, None),
+        DataType::Timestamp(TimeUnit::Microsecond, None),
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+        DataType::Utf8,
+        DataType::LargeUtf8,
+        DataType::Binary,
+        DataType::LargeBinary,
+        DataType::Utf8View,
+        DataType::BinaryView,
+    ];
+    (known.into_iter()).find(|data_type| data_type_tag(data_type).is_ok_and(|tag| tag == kind))
 }
 
 // ---------------------------------------------------------------------------
@@ -1016,6 +1046,17 @@ pub fn pack_record_batch(
     batch: &RecordBatch,
     weights: Option<&[i64]>,
 ) -> Result<PackedBatch, ArrowIpcError> {
+    pack_record_batch_in(pool, None, schema_id, batch, weights)
+}
+
+/// The same for the next batch of a [`Lane`], if there is one.
+pub fn pack_record_batch_in(
+    pool: &mut RegionPool,
+    lane: Option<&mut Lane>,
+    schema_id: u32,
+    batch: &RecordBatch,
+    weights: Option<&[i64]>,
+) -> Result<PackedBatch, ArrowIpcError> {
     let rows = batch.num_rows();
     if let Some(w) = weights
         && w.len() != rows
@@ -1037,7 +1078,10 @@ pub fn pack_record_batch(
         plans.push(plan);
     }
 
-    let mut writer = pool.begin_batch(total_aligned)?;
+    let mut writer = match lane {
+        Some(lane) => pool.begin_batch_in(lane, total_aligned)?,
+        None => pool.begin_batch(total_aligned)?,
+    };
     let weights_ref = weights.map(|w| {
         let byte_len = std::mem::size_of_val(w);
         let (slice, dst) = writer.alloc_aligned(byte_len);

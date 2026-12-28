@@ -166,10 +166,11 @@ pub fn hold(b: &Broker, id: u64, name: &str, n: usize) -> u64 {
     script(b, id, &commands)
 }
 pub fn success(b: &Broker, id: u64) -> String {
-    let status = b
-        .wait_app(id, Duration::from_secs(8))
-        .unwrap()
-        .expect("app timed out");
+    success_within(b, id, Duration::from_secs(8))
+}
+
+pub fn success_within(b: &Broker, id: u64, time: Duration) -> String {
+    let status = b.wait_app(id, time).unwrap().expect("app timed out");
     let (out, err) = b.take_app_output(id);
     assert!(status.success(), "{status} {out} {err}");
     // AppLoop names its thread with PR_SET_NAME, as in the B1 fixture.

@@ -99,51 +99,15 @@ record BrokerState {
 }
 
 // ============================================================================
-// Runtime IPC interfaces (`Broker @2`, `StoreControl @1`, `Database @1`)
+// Runtime IPC interfaces (`Broker @1`, `StoreControl @1`). What an app says to a store is in
+// `crates/frt-store/interfaces/store.frt`.
 // ============================================================================
 
-union DbValue {
-    Null,
-    Bool(bool),
-    Int64(i64),
-    UInt64(u64),
-    Text(text),
-    Int32(i32),
-    Float32(f32),
-    Float64(f64),
-    Timestamp(i64),
-    Bytes(bytes),
-}
-
-record DbRow {
-    values: [DbValue],
-}
-
-record DbQueryReply {
-    version: u64,
-    rows: [DbRow],
-}
-
-record DbField {
-    column: text,
-    value: DbValue,
-}
-
-record DbRowStep {
-    table: text,
-    op: u8,
-    key: [DbValue],
-    set: [DbField],
-}
-
-union DbBatchStep {
-    Row(DbRowStep),
-    Sql(statement: u32, params: [DbValue]),
-}
-
 interface Broker @1 {
+    // Both channels go to the store itself. The first one is a `Database`, and the second one is the
+    // `LiveGroup` that belongs to it.
     // Unavailable: the app has the right, but its store does not start now. It can ask again.
-    RequestDatabase(name: text) -> Granted(channel: handle<channel>) | Denied | Unavailable
+    RequestDatabase(name: text) -> Granted(channel: handle<channel>, live: handle<channel>) | Denied | Unavailable
     // The app has saved what Suspend or Stop with this number asked for. The broker freezes or ends
     // it at once instead of at the deadline. An old number changes nothing.
     Ready(number: u64)
@@ -173,9 +137,11 @@ record AppGrant {
 // db_names lists the local database names declared in the manifest.
 // An unscoped queries.sql is valid only for a single declared database.
 interface StoreControl @1 {
+    // The store may not make channels, so the broker makes both. The one for live queries closes with
+    // the other one, and only that one has a number.
     // A store that must be opened again does not answer AddApp. When its channel closes, the broker
     // asks the next store.
-    AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>) -> Ok | Denied
+    AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
     Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
     Open(schema: handle<file>, device_key: bytes32) -> Ok | Refused(reason: text)
     CreateSpace(space: u64) -> Ok | Refused(reason: text)
@@ -188,9 +154,4 @@ interface StoreControl @1 {
     Remove(app_id: u64) -> Removed(channels: u32) | Refused(reason: text)
 
     event ChannelClosed(number: u64)
-}
-
-interface Database @1 {
-    Query(query_id: u32, params: [DbValue]) -> Rows(DbQueryReply) | Denied | Failed(reason: text) | Revoked
-    Submit(session: u64, seq: u64, steps: [DbBatchStep]) -> Committed(version: u64) | Conflict | Rejected(reason: text) | Denied | Revoked
 }

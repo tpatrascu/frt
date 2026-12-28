@@ -6,12 +6,17 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 fdb.workspace = true
 fdb-query.workspace = true
 frt-app-schema.workspace = true
+frt-ipc = { workspace = true, features = ["arrow"] }
 frt-sync.workspace = true
 sqlparser.workspace = true
+
+[build-dependencies]
+frt-ipc-gen.workspace = true
 
 [dev-dependencies]
 arrow-data = "60.2.0"

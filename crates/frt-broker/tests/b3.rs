@@ -524,7 +524,8 @@ fn an_app_survives_twenty_dead_stores_and_saves_every_row_once() {
         until(|| b.store_pid(&name).is_some_and(|new| new != store));
         assert!(pid.is_some() && b.app_pid(run) == pid, "saved too fast");
     }
-    let out = success(&b, run);
+    // Each row waits for the disk, and some disks need more than 10 ms for that.
+    let out = success_within(&b, run, Duration::from_secs(40));
     assert!(out.contains("saved 1000, opened 21"), "{out:.200}");
     let status = b.store_status(db).unwrap();
     assert!(status.last_failure.unwrap().contains("Crashed"));

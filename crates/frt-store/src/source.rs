@@ -16,6 +16,7 @@ use crate::app::{Inner, REPEATS, UserSession};
 use crate::inbox::Reply;
 use crate::live::LiveKey;
 use crate::reader::{Job, Pause};
+use crate::regions::{Collector, NoRoom, Place, Stored, bytes_of};
 use crate::waiting::{Weighted, rows_of};
 
 /// The most rows of a live query.
@@ -27,7 +28,7 @@ pub(crate) struct Snapshot {
     /// The commit after which they were like this.
     pub(crate) at: u64,
     pub(crate) schema: SchemaRef,
-    pub(crate) rows: Vec<ExecBatch>,
+    pub(crate) rows: Vec<Stored>,
     pub(crate) bytes: usize,
 }
 
@@ -114,16 +115,21 @@ fn remove(app: &Inner, name: &str) {
 }
 
 /// Create a view for a registered query, and read its rows.
-pub(crate) fn open_view(app: Arc<Inner>, key: Arc<LiveKey>, reply: Reply) -> Job {
+pub(crate) fn open_view(app: Arc<Inner>, key: Arc<LiveKey>, place: Place, reply: Reply) -> Job {
     Box::new(move |token| {
         Box::pin(async move {
-            let result = open(&app, &key, &token).await;
+            let result = open(&app, &key, &place, &token).await;
             reply.send(result)
         })
     })
 }
 
-async fn open(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Done, Failed> {
+async fn open(
+    app: &Inner,
+    key: &LiveKey,
+    place: &Place,
+    token: &CancelToken,
+) -> Result<Done, Failed> {
     let mut created = Created { app, name: None };
     let sql = app.source_sql(key);
     let (reader, rows) = in_session(app, token, Some(sql), |session| {
@@ -146,7 +152,7 @@ async fn open(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Done, F
         Ok((reader, Some(rows)))
     })?;
     let snapshot = match rows {
-        Some(rows) => Some(read_view(app, token, reader.position(), rows).await?),
+        Some(rows) => Some(read_view(app, place, token, reader.position(), rows).await?),
         None => None,
     };
     let opened = Box::new(Opened {
@@ -158,30 +164,30 @@ async fn open(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Done, F
 }
 
 /// Read the rows of a view that exists already.
-pub(crate) fn load_view(app: Arc<Inner>, name: String, reply: Reply) -> Job {
+pub(crate) fn load_view(app: Arc<Inner>, name: String, place: Place, reply: Reply) -> Job {
     Box::new(move |token| {
         Box::pin(async move {
-            let result = load(&app, &name, &token).await;
+            let result = load(&app, &name, &place, &token).await;
             reply.send(result)
         })
     })
 }
 
-async fn load(app: &Inner, name: &str, token: &CancelToken) -> Result<Done, Failed> {
+async fn load(app: &Inner, name: &str, place: &Place, token: &CancelToken) -> Result<Done, Failed> {
     let (reader, rows) = in_session(app, token, None, |session| {
         app.own.follow_view(&session.fdb, name)
     })?;
     let at = reader.position();
     drop(reader);
-    read_view(app, token, at, rows).await.map(Done::Loaded)
+    (read_view(app, place, token, at, rows).await).map(Done::Loaded)
 }
 
 /// Read the rows of a list from its table. Its source must be there already, so that no change is
 /// missing in between.
-pub(crate) fn load_list(app: Arc<Inner>, key: Arc<LiveKey>, reply: Reply) -> Job {
+pub(crate) fn load_list(app: Arc<Inner>, key: Arc<LiveKey>, place: Place, reply: Reply) -> Job {
     Box::new(move |token| {
         Box::pin(async move {
-            let result = query(&app, &key, &token).await;
+            let result = query(&app, &key, &place, &token).await;
             reply.send(result.map(Done::Loaded))
         })
     })
@@ -211,7 +217,28 @@ impl Broken {
     }
 }
 
-async fn query(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Snapshot, Failed> {
+impl From<NoRoom> for Broken {
+    fn from(why: NoRoom) -> Self {
+        match why {
+            NoRoom::Full | NoRoom::TooLarge => Self::with(Answer::TooLarge),
+            NoRoom::Outdated => Self {
+                failed: Failed::Outdated,
+                err: None,
+            },
+            NoRoom::Failed(reason) => Self {
+                failed: Failed::With(Answer::Internal),
+                err: Some(fdb::Error::SqlExec(reason)),
+            },
+        }
+    }
+}
+
+async fn query(
+    app: &Inner,
+    key: &LiveKey,
+    place: &Place,
+    token: &CancelToken,
+) -> Result<Snapshot, Failed> {
     let mut session = app.reading_session().map_err(|err| {
         app.write_text(&err.to_string());
         Failed::With(answer(&err))
@@ -220,7 +247,7 @@ async fn query(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Snapsh
     let mut attempt = 0;
     let result = loop {
         let last = attempt == REPEATS;
-        match query_once(app, &mut session, key, token, last).await {
+        match query_once(app, &mut session, key, place, token, last).await {
             Ok(snapshot) => break Ok(snapshot),
             Err(broken) if broken.failed == Failed::Outdated && !last && !token.is_cancelled() => {
                 attempt += 1;
@@ -246,6 +273,7 @@ async fn query_once(
     app: &Inner,
     session: &mut UserSession,
     key: &LiveKey,
+    place: &Place,
     token: &CancelToken,
     last: bool,
 ) -> Result<Snapshot, Broken> {
@@ -263,7 +291,8 @@ async fn query_once(
         (at, stream.map_err(failed)?)
     };
     let schema = stream.schema();
-    read_all(token, at, schema, || stream.next_batch().transpose()).await
+    let rows = Collector::new(app, place);
+    read_all(rows, token, at, schema, || stream.next_batch().transpose()).await
 }
 
 /// This can wait for others that change something in the database, so only a thread for queries may
@@ -328,24 +357,16 @@ fn in_session<T>(
     result.map_err(Failed::With)
 }
 
-/// What the values of a batch need, without memory that was only reserved.
-fn bytes_of(batch: &ExecBatch) -> usize {
-    let columns = batch.batch.columns().iter();
-    let bytes = columns.map(|column| {
-        let size = column.to_data().get_slice_memory_size();
-        size.unwrap_or_else(|_| column.get_array_memory_size())
-    });
-    bytes.sum()
-}
-
 async fn read_view(
     app: &Inner,
+    place: &Place,
     token: &CancelToken,
     at: u64,
     mut rows: ViewRows,
 ) -> Result<Snapshot, Failed> {
     let schema = Arc::clone(rows.schema());
-    let result = read_all(token, at, schema, || rows.next_batch()).await;
+    let collected = Collector::new(app, place);
+    let result = read_all(collected, token, at, schema, || rows.next_batch()).await;
     result.map_err(|Broken { failed, err }| {
         if let Some(err) = err.filter(|_| failed != Failed::Outdated) {
             app.write_text(&err.to_string());
@@ -355,12 +376,12 @@ async fn read_view(
 }
 
 async fn read_all(
+    mut rows: Collector<'_>,
     token: &CancelToken,
     at: u64,
     schema: SchemaRef,
     mut next: impl FnMut() -> fdb::Result<Option<ExecBatch>>,
 ) -> Result<Snapshot, Broken> {
-    let mut batches = Vec::new();
     let mut bytes = 0;
     loop {
         let next = next().map_err(|err| Broken::new(err, answer))?;
@@ -370,17 +391,18 @@ async fn read_all(
         let Some(batch) = next else {
             break;
         };
-        bytes += bytes_of(&batch);
+        let size = bytes_of(&batch);
+        bytes += size;
         if bytes > MAX_SNAPSHOT_BYTES {
             return Err(Broken::with(Answer::TooLarge));
         }
-        batches.push(batch);
+        rows.add(batch, size)?;
         Pause::new().await;
     }
     Ok(Snapshot {
         at,
         schema,
-        rows: batches,
+        rows: rows.finish()?,
         bytes,
     })
 }

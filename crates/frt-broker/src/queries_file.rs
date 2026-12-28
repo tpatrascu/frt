@@ -1,6 +1,6 @@
 //! V1 queries.sql. Only the store host reads SQL. A directive starts at column one,
-//! outside quoted strings and block comments. Query and statement numbers are local
-//! to a database. The item budgets apply to the entire file.
+//! outside quoted strings and block comments. Queries, live queries and statements are
+//! numbered separately in each database. The item budgets apply to the entire file.
 
 use std::collections::BTreeMap;
 
@@ -20,6 +20,7 @@ const MAX_PARAMS: usize = 64;
 #[derive(Default)]
 pub(crate) struct Queries {
     queries: Vec<Query>,
+    live: Vec<Query>,
     statements: Vec<Query>,
     indexes: Vec<Index>,
 }
@@ -28,9 +29,9 @@ impl Queries {
     pub fn package(&self) -> Package<'_> {
         Package {
             queries: &self.queries,
+            live: &self.live,
             statements: &self.statements,
             indexes: &self.indexes,
-            ..Package::default()
         }
     }
 }
@@ -142,7 +143,7 @@ pub(crate) fn parse(text: &str, name: &str, declared: &[String]) -> Result<Queri
         })
         .peekable();
     let mut current = (declared.len() == 1).then_some(name);
-    let (mut queries, mut statements) = (0, 0);
+    let (mut queries, mut live, mut statements) = (0, 0, 0);
     while let Some(line) = starts.next() {
         let header = text[lines[line]..lines[line + 1]].trim_end_matches(['\r', '\n']);
         let end = starts.peek().map_or(text.len(), |&next| lines[next]);
@@ -156,9 +157,10 @@ pub(crate) fn parse(text: &str, name: &str, declared: &[String]) -> Result<Queri
             .ok_or("invalid directive")?;
         if !body.trim().is_empty()
             && !directive.starts_with("query ")
+            && !directive.starts_with("live ")
             && !directive.starts_with("statement ")
         {
-            return Err("SQL without a query or statement header".into());
+            return Err("SQL without a query, live or statement header".into());
         }
         if line == 0 {
             continue;
@@ -179,6 +181,12 @@ pub(crate) fn parse(text: &str, name: &str, declared: &[String]) -> Result<Queri
                 return Err("too many queries".into());
             }
             item(&mut target.queries, args, body, true)?;
+        } else if let Some(args) = directive.strip_prefix("live ") {
+            live += 1;
+            if live > MAX_ITEMS {
+                return Err("too many live queries".into());
+            }
+            item(&mut target.live, args, body, true)?;
         } else if let Some(args) = directive.strip_prefix("statement ") {
             statements += 1;
             if statements > MAX_ITEMS {
@@ -202,7 +210,7 @@ mod tests {
     #[test]
     fn scopes_literals_types_and_limits() {
         let dbs = ["tasks".into(), "lists".into()];
-        let body = "-- query 0: bool,int32,int64,uint64,float32,float64,timestamp,text(12),bytes(2)\nSELECT 'a\n-- query 1:\nb';\n-- statement 0:\nDELETE FROM t;\n-- index t(a, b)";
+        let body = "-- query 0: bool,int32,int64,uint64,float32,float64,timestamp,text(12),bytes(2)\nSELECT 'a\n-- query 1:\nb';\n-- live 0: int64\nSELECT a FROM t WHERE b = $1;\n-- statement 0:\nDELETE FROM t;\n-- index t(a, b)";
         let text =
             format!("{HEADER}-- database lists\n-- query 0:\nSELECT 2;\n-- database tasks\n{body}");
         let got = parse(&text, "tasks", &dbs).unwrap();
@@ -210,6 +218,9 @@ mod tests {
         assert_eq!(got.queries[0].params.len(), 9);
         assert!(got.queries[0].sql.contains("-- query 1:"));
         assert_eq!(got.statements.len(), 1);
+        assert_eq!(got.live.len(), 1);
+        assert_eq!(got.live[0].params, [ColumnType::Int64]);
+        assert_eq!(got.package().live.len(), 1);
         assert_eq!(got.indexes, [Index::new("t", &["a", "b"])]);
         assert_eq!(
             parse(&text, "lists", &dbs).unwrap().queries[0].sql,
@@ -225,6 +236,8 @@ mod tests {
             "-- query 0:\nSELECT 1; SELECT 2",
             "-- query 0:\nSELECT 'abc\n-- query 1:\nSELECT 2",
             "-- statement 0:\nSELECT 1",
+            "-- live 1:\nSELECT 1",
+            "-- live 0:\nDELETE FROM t",
             "-- index t()",
             "-- database other",
             "-- query 0:",
@@ -234,7 +247,11 @@ mod tests {
         }
         assert!(one(&format!("-- query 0: {}bool\nSELECT 1", "bool,".repeat(64))).is_err());
         assert!(one(&format!("-- query 0:\nSELECT '{}'", "a".repeat(MAX_SQL))).is_err());
-        for (kind, sql) in [("query", "SELECT 1"), ("statement", "DELETE FROM t")] {
+        for (kind, sql) in [
+            ("query", "SELECT 1"),
+            ("live", "SELECT 1"),
+            ("statement", "DELETE FROM t"),
+        ] {
             let mut s = String::new();
             for n in 0..=MAX_ITEMS {
                 s += &format!("-- {kind} {n}:\n{sql};\n");
@@ -259,6 +276,7 @@ mod tests {
                 "",
                 "-- query 0:\nSELECT ",
                 "-- statement 0:\n",
+                "-- live 0:\nSELECT ",
                 "-- index ",
                 "-- query 0: ",
                 "-- database ",

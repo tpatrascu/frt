@@ -863,11 +863,14 @@ dependencies = [
 name = "frt-store"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "arrow-data",
  "arrow-schema",
  "fdb",
  "fdb-query",
  "frt-app-schema",
+ "frt-ipc",
+ "frt-ipc-gen",
  "frt-sync",
  "libc",
  "sqlparser",

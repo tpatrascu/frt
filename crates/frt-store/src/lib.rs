@@ -8,6 +8,7 @@ pub mod app;
 pub mod app_schema;
 pub mod batch;
 pub mod bundle;
+pub mod client;
 mod deep;
 pub mod errors;
 mod follow;
@@ -19,10 +20,14 @@ pub mod limits;
 mod lists;
 pub mod live;
 mod lives;
+mod message;
 pub mod own;
+pub mod proto;
 pub mod reader;
+mod regions;
 pub mod schema;
 mod seen;
+pub mod serve;
 mod shape;
 mod source;
 mod statement;
@@ -47,6 +52,8 @@ mod query_tests;
 mod reopen_tests;
 #[cfg(test)]
 mod rights_tests;
+#[cfg(test)]
+mod serve_tests;
 #[cfg(test)]
 mod statement_tests;
 #[cfg(test)]

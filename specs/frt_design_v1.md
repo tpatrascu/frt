@@ -383,23 +383,24 @@ A round trip takes about 8 µs back to back, and 25 to 35 µs (p99 below 0.2 ms)
 
 ```text
 interface Database {
-  Query(query_id, params) -> stream of BatchDesc
-  Select(sql, params) -> stream of BatchDesc      // only with the right to send own queries
-  OpenGroup(Viewer) -> LiveGroup                  // one per app and database
-  Submit(ChangeBatch) -> Committed(version) | Conflict(rows) | Rejected(reason)
+  Query(query, params) -> stream of BatchDesc
+  Select(sql, params) -> stream of BatchDesc      // only with the right to send own queries, not built
+  Release([BatchId])
+  Submit(session, number, steps) -> Committed(version) | Conflict(rows) | Rejected(reason)
+  Preview(steps) -> Changes(rows) | Conflict(rows) | Rejected(reason)
 }
-interface LiveGroup {               // all its live queries move forward together
-  Add(query_id, params) -> LiveId
-  Pause(LiveId); Remove(LiveId)
+interface LiveGroup {               // one per app and database. Its live queries move forward together
+  Add(query, params) -> LiveId
+  Change(LiveId, params); Remove(LiveId)
   Take(released: [BatchId]) -> Bundle   // everything since the last Take, merged
+  event Changed()                   // sent once, then silence until the next Take
 }
-interface Viewer {                  // implemented by the app
-  Region(id, handle, size)
-  Changed()                         // sent once, then silence until the next Take
-}
-Bundle { version, parts: [LiveId, Snapshot | Delta | Reset, BatchDesc] }
-                                    // Delta: signed rows. Reset: drop your copy, a snapshot follows
+// Both also send the app the regions with their rows: Region(id, handle, size), RegionGone(id)
+Bundle { version, parts: [LiveId, Snapshot | More | Delta | Ended(answer), BatchDesc], more }
+                                    // Snapshot: drop your copy. Delta: signed rows
 ```
+
+**The broker makes both channels** when the app asks for a database. At first, `Database` was to have a method that opens a `LiveGroup`. But then the store would have to make channels, which its [sandbox](frt_sandbox.md) forbids. The exact definition is in [`store.frt`](../crates/frt-store/interfaces/store.frt).
 
 ### 5.4 Messages between apps
 
@@ -423,7 +424,7 @@ The receiver must treat every message as hostile. The generated code checks type
 1. The store creates each region as a `memfd`, maps it writable, then seals it against resizing and new writable mappings (`F_SEAL_FUTURE_WRITE`). I tested this: another process cannot map it writable or write to it, and does see later writes by the store.
 2. A published batch never changes. New data goes to unused space.
 3. A region belongs to one app and one set of rights. If the rights change, the app gets a new region. Regions are never reused for another app.
-4. The app reports each batch it no longer needs, and the space is reused. The store never waits for an app. If an app holds too much, it gets `Reset` and later a new snapshot. A wrong report harms only the app itself.
+4. The app reports each batch it no longer needs, and the space is reused. The store never waits for an app. If an app holds too much, it gets a new snapshot instead of changes. A wrong report harms only the app itself.
 5. Wakeups come only from messages. Nobody polls shared memory.
 
 ### 6.2 Why not map fdb's buffer pool

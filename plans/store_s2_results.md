@@ -200,8 +200,51 @@ The random runs do not change rights yet. That is part of phase E.
 | The conditions of lists choose the same rows as fdb, for the seven types that are not floating-point numbers, with random and `NULL` values | Pass |
 | Tests of the library in a debug build | Pass |
 | `--test live`, seeds 1 to 150 and 5 times 150 later ones, then 3 times 170 from 20001 on | No failure, no writer race, no retry |
-| `--test apps --runs 500`, `statements 100`, `twins 300`, `crashes 20` with fdb | Pass |
+| `--test apps --runs 500`, `statements 100`, `crashes 20` with fdb | Pass |
+| `twins 300` | **Failed, and I overlooked it.** This table first said that it passed. The test expected `Busy` from a list while the memory for views is full, but a list needs no view since this phase. The store was right. The test uses a query with a view [since phase D](#verification-d) |
 | `failed_sync`, `same_as_store`, `memory`, `hostile`, `idle`, the idle check of a minute, all in a release build, and `fdb_facts` | Pass |
 | Tests of `frt-broker`, `frt-app` and `frt-app-schema` | Pass, **except `an_app_survives_twenty_dead_stores_and_saves_every_row_once`.** The app does not end within 8 s after the last kill. It fails in the same way before phase B (`6154291`), so live queries are not the cause. Not solved. Perhaps the disk is too slow for the rows that are left |
 
 The tests of the broker need current programs: `cargo build --workspace --bins` first. With an old `frt-launch`, the sandbox refused `sync_file_range`.
+
+## D — Regions and channels
+
+**Built** on 2026-12-28 with fdb `ceda72d`. An app reaches the store over two channels, and reads its rows in shared memory that it cannot write to. Installed apps can use it: the broker passes on both channels, and `queries.sql` can declare live queries.
+
+| Exit check | Result |
+| --- | --- |
+| The random runs of phase A pass between two processes | Yes, 1,240 runs. Each happens in three forms now: with shared lists, with a view for each list, and with the store in another process. The app gets the same in all of them. It also keeps batches for a while, and checks that they do not change until it releases them |
+| Another process cannot write to a region | Yes. Mapping it writable, changing the mapping later, writing, opening it again and changing its size all fail, and the seals cannot be changed. The store still writes there |
+| Closing the channel at any point leaves no view, reader, region or handle behind, after 10,000 times | Yes, with eight apps at once while another thread writes. Handles, threads and mapped regions of the process are the same as before. The store could clean all old rows, so nobody still reads them |
+| An app that releases nothing, too much, or the same batch twice only harms itself | Yes. Whoever releases nothing gets a new snapshot instead of changes, and then `TooLarge`. Its one-off queries wait and end with `Timeout`. Another app on the same store notices nothing |
+| An idle app and store do not wake up in 60 s with 100 live queries | Yes. Both ends of the channels were in the same process here |
+| `frt-escape` passes again | Yes. The rules of the sandbox did not have to change |
+
+### Decided while building (D)
+
+| Decision | Reason |
+| --- | --- |
+| **The broker makes both channels.** `RequestDatabase` returns them together, and `Database` has no method that opens a group | The sandbox of the store forbids `socketpair`, and I did not want to weaken it. The channel for live queries closes with the one of the database, so a revoked right still ends everything |
+| **Changes can use 48 of the 64 MiB** | A new snapshot has at most 16 MiB. So it always fits when changes do not |
+| If a change does not fit, the query of which the app holds most begins again, at most once in each bundle | So it ends. If its snapshot does not fit either, it ends with `TooLarge` |
+| **Rows are written only while the rights cannot change,** and only if they were read with the same rights | The app sees everything in a region at once. Otherwise it could read hidden rows that no message ever names |
+| One-off queries have 16 MiB of their own, and wait if these are full | They would otherwise take the room of the live queries. Nobody else waits for them |
+| **If the rights change while a one-off query runs, it ends with `Busy`** | Its rows may not be written anymore. The app asks again |
+| Whoever cancels a `Take` loses the group | The bundle in it would be missing for ever |
+| The rest of a bundle in several messages stays valid if the rights change in between | The app could read the rows since the first message |
+| `-- live N:` in `queries.sql` | Not in the plan. Without it, no installed app could follow anything |
+
+### Solved: twenty dead stores
+
+`an_app_survives_twenty_dead_stores_and_saves_every_row_once` failed since before phase B. The app is not stuck. It saves 1,000 rows one after the other, and each waits for the disk, which takes 3 to 40 ms here. The test allowed 8 s after the last kill. With more time, it ends after 14.5 s in total and has every row once. So only this test waits longer now.
+
+### Verification (D)
+
+| Check | Result |
+| --- | --- |
+| Formatting, Clippy for the whole workspace and all targets | No warnings |
+| Tests of all other crates in a debug build | Pass. **Next to other busy tests, six that measure time failed**: `a_receiver_that_never_reads_is_limited`, and in the broker `a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time`, `a_thousand_switches_end_as_asked_last`, `every_end_is_noticed_at_once_with_its_reason`, `a_date_ends_running_apps_and_counts_while_the_broker_is_down`, and the new `a_query_whose_rows_are_never_released_ends`, which has more time now. Each passes three times in a row alone |
+| Tests of `frt-sync` in a debug build, which this phase does not change | 118 of 121 had passed at the time of the commit, and the rest was still running. `portions_of_a_new_space_give_views_more_time` failed next to other busy tests, and passes twice in a row alone |
+| `--test live`, 1,240 runs in parts, seeds from 60000, 70000 and 71000 on | No failure, no writer race, no retry |
+| `--test apps --runs 500`, `statements 100`, `twins 300`, `crashes 20` with fdb | Pass |
+| `closing` with 10,000 times, `failed_sync`, `same_as_store`, `memory`, `hostile`, `idle`, the idle check of a minute, all in a release build, and `fdb_facts` | Pass |

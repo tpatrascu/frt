@@ -20,8 +20,8 @@ pub mod wire;
 
 #[cfg(feature = "arrow")]
 pub use arrow::{
-    ArrowIpcError, BatchDesc, BufferRef, ColumnDesc, PackedBatch, UnpackedBatch, pack_record_batch,
-    unpack_record_batch,
+    ArrowIpcError, BatchDesc, BufferRef, ColumnDesc, PackedBatch, UnpackedBatch, data_type_of,
+    pack_record_batch, pack_record_batch_in, unpack_record_batch,
 };
 pub use buffer::{
     BufferId, BufferPool, DEFAULT_MAX_BUFFER_POOL_BYTES, DEFAULT_MAX_BUFFERS, SealedBuffer,
@@ -43,7 +43,7 @@ pub use handle::{
     BufferFd, ChannelFd, FileFd, Handle, HandleError, HandleKind, HandleSet, RegionFd, StagingFd,
 };
 pub use region::{
-    BatchId, BatchWriter, BufferSlice, DEDICATED_THRESHOLD_BYTES, DEFAULT_REGION_BYTES,
+    BatchId, BatchWriter, BufferSlice, DEDICATED_THRESHOLD_BYTES, DEFAULT_REGION_BYTES, Lane,
     MAX_POOL_BYTES, MappedRegion, NewRegion, REGION_ALIGN, RegionError, RegionId, RegionMap,
     RegionPool, RegionSlice, align_up,
 };

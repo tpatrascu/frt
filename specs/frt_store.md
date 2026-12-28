@@ -8,6 +8,7 @@
 **Changed on 2026-12-27:** phase A of [S2](../plans/store_s2_results.md) is built. Sections 2, 3, 4.1, 4.2 and 5 say how live queries work now. Lists still get a view each, and rows do not travel through regions yet.
 **Changed on 2026-12-28:** phase B of [S2](../plans/store_s2_results.md#b--rights-limits-and-views-that-are-given-up) is built. Sections 3, 5 and 8 say what happens to live queries when rights change, limits are reached and fdb gives up a view.
 **The same day,** phase C of [S2](../plans/store_s2_results.md#c--lists-without-a-view) is built. Section 4.2 says what lists share, and when they cannot.
+**The same day,** phase D of [S2](../plans/store_s2_results.md#d--regions-and-channels) is built. Section 5 says how rows reach another process, and section 8 what an app may hold.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -177,8 +178,12 @@ If more than 4 MiB wait, or more bytes than the last snapshot had, but at least 
 
 1. Determine the version: the last commit. fdb guarantees that all readers have its changes by then.
 2. Read every reader up to this version.
-3. Write the waiting changes into a [region](frt_ipc.md#6-regions-from-the-store-to-the-app), or a snapshot where one is due.
+3. Write the waiting changes into a [region](frt_ipc.md#6-regions-from-the-store-to-the-app). Snapshots are already in one, because they are written there while they are read.
 4. Send the `Bundle`. `Changed` is allowed again.
+
+**All of it happens while the rights cannot change.** An app sees everything in its regions at once, also before a message tells it where. So rows are only written with the rights they were read with, and after a change of rights into new regions.
+
+A message has at most 64 KiB, and the description of 100 changed queries can need more. Then `more` is set, the app calls `Take` again, and applies all parts together after the last one. An app has one open `Take`. A second one gets `Busy`, and releases nothing. **Whoever gives up a `Take` loses the group,** because the bundle in it would be missing for ever.
 
 | Part of a bundle | Meaning |
 | --- | --- |
@@ -194,7 +199,17 @@ A new live query starts with a snapshot and its changes from exactly the same co
 
 `Changed` is sent only if something is really waiting. A commit that does not concern an app does not wake it.
 
-### 5.3 The thread that follows changes
+### 5.3 Channels and one-off queries
+
+An app has two channels for each database, `Database` and `LiveGroup` ([interface](../crates/frt-store/interfaces/store.frt)). The broker makes both, because the sandbox does not let the store do it. If the first one closes, the second one does too, with all live queries. If only the second one closes, just these end.
+
+The thread for the channels never waits. Whoever has an answer sends it itself: the writer, the thread that follows changes, or one for queries.
+
+**Rows of one-off queries also come in regions,** in parts of at most 1 MiB. The app allows a number of bytes for their descriptions. If the regions of the channel are full, the query waits until the app releases something, and ends with `Timeout` after the time that a query may be open. If the rights change while it is running, it ends with `Busy`. The app asks again, and learns with `Revoked` if it has lost something.
+
+If the store cannot say whether a batch was saved, it closes the channel. The app then asks the broker for a new one and sends the batch again with the same number.
+
+### 5.4 The thread that follows changes
 
 One thread serves the groups of all apps. After each commit, the writer wakes it without waiting for it. It owns everything about live queries, and others only leave it messages. So it needs no lock that the writer could wait for. It reads the apps in turns: after 4,096 changed rows of one, it is the turn of the next.
 
@@ -336,7 +351,8 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Threads per query | 1 | `worker_threads` |
 | Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
 | Live queries | 100 | Store |
-| Rows of one live query | 16 MiB in a snapshot, and 64 MiB of an app that it has not taken yet | Store. A query with more ends with `TooLarge` |
+| Rows of one live query | 16 MiB in a snapshot | Store. A query with more ends with `TooLarge` |
+| Regions that an app holds | 64 MiB for its live queries, of which changes can use 48, and 16 MiB for one-off queries | Store, see [regions](frt_ipc.md#64-limits) |
 | Changes that wait for the app | 4 MiB for each live query, 16 MiB together | Store, see [5.1](#51-what-waits) |
 | Memory of live views | 64 MiB | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |
 | Time of live views in a commit | 50 ms, [checked](../plans/improvements_for_fdb2_results.md#commits-next-to-a-hostile-app) | fdb, for each view and for all views of an app. A view that needs more is given up, and the commit goes on |
@@ -434,7 +450,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **End.** After some minutes without an app or messages. A last checkpoint makes the next start faster.
 
-**Crash.** Everything committed is there again. Live queries start with `Reset` and a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
+**Crash.** Everything committed is there again. Live queries start with a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 
 **Housekeeping** runs when the user is idle, in short steps between writes: `VACUUM`, checkpoints, deleting old log entries and objects, creating indexes that can wait. fdb does the first, the second and the creation of indexes in short steps ([FI-11](../../fdb/specs/frt_improvements.md#fi-11-maintenance-in-short-steps)), and [`vacuum_step`](../../fdb/docs/OPERATIONS.md#run-maintenance-checkpoint-vacuum-and-hint-sweeps) ends after a few pages, so the store need not split this work itself. Writes can still wait when the disk is slow: at 1,000,000 rows, the longest wait was below 10 ms in only some of the runs ([results](../../fdb/plans/frt_improvements_results.md)). A unique index also waits for open transactions, so it must not be created on the writer thread. At the checkpoint after building an index on ten million rows, commits [wait for up to 0.8 s](../plans/improvements_for_fdb2_results.md#writes-during-an-index-build), and longer on a slow disk. A batch that waits then can get `Timeout`. fdb can avoid this ([FI-41](../../fdb/specs/frt_improvements_7.md#fi-41-start-writeback-for-evicted-pages)).
 

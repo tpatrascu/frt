@@ -636,7 +636,8 @@ struct PendingDbGrant {
     db_id: DatabaseId,
     until: Instant,
     channel_number: ChannelNumber,
-    app_end: Option<Socket>,
+    /// For the database and its live queries.
+    app_ends: [Socket; 2],
 }
 
 impl StoreChEntry {
@@ -2218,15 +2219,19 @@ impl Loop {
         }
         let holder = self.apps.get(&app_run)?.launch.holder;
 
-        // Create a direct `service_to_app` channel (`SO_PASSRIGHTS = 0` on the store end!).
+        // Direct `service_to_app` channels (`SO_PASSRIGHTS = 0` on the store end!). The sandbox of the
+        // store does not let it make the second one itself.
         let (store_sock, app_sock) = ChannelPair::service_to_app().ok()?;
+        let (store_live, app_live) = ChannelPair::service_to_app().ok()?;
         let channel = ChannelFd::from_received(store_sock.into_owned_fd()).ok()?;
+        let live = ChannelFd::from_received(store_live.into_owned_fd()).ok()?;
         let channel_number = self.grants.next_channel_number();
         let call = StoreControlCall::AddApp {
             grant_id,
             number: channel_number,
             app_id: holder,
             channel,
+            live,
         };
         let (method, payload, handles) = call.encode(1).ok()?;
         let store = self.stores.get_mut(&index)?;
@@ -2242,7 +2247,7 @@ impl Loop {
                 db_id,
                 until,
                 channel_number,
-                app_end: Some(app_sock),
+                app_ends: [app_sock, app_live],
             },
         );
         let _ = flush_store_channel(self.ep, index, store);
@@ -2297,9 +2302,12 @@ impl Loop {
             return None;
         }
         let entry = self.apps.get_mut(&pending.app_run)?;
-        let channel = ChannelFd::from_received(pending.app_end?.into_owned_fd()).ok()?;
+        let ends = pending.app_ends;
+        let [channel, live] = ends.map(|end| ChannelFd::from_received(end.into_owned_fd()));
+        let (channel, live) = (channel.ok()?, live.ok()?);
         let ver = entry.state.negotiated_version().unwrap_or(1);
-        let reply = BrokerReply::RequestDatabase(BrokerRequestDatabaseReply::Granted { channel });
+        let reply =
+            BrokerReply::RequestDatabase(BrokerRequestDatabaseReply::Granted { channel, live });
         let (_method, bytes, handles) = reply.encode(ver).ok()?;
         if entry
             .state

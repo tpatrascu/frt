@@ -9,15 +9,23 @@ use std::process;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use frt_ipc::handle::Handle;
+use frt_ipc::handle::ChannelFd;
 use frt_ipc::{AppLoop, CallError, ChannelMode, Error as IpcError, Socket};
+use frt_store::answer::Answer;
+use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
+use frt_store::bundle::Change;
+use frt_store::client::{Connection, LiveGroup, connect};
+use frt_sync::change::Op;
+use frt_sync::value::{Row, Value};
 
+use frt_broker::proto::BrokerRequestDatabaseReply as RequestDatabaseReply;
 use frt_broker::proto::broker::{Client as BrokerClient, Event};
-use frt_broker::proto::database::Client as DbClient;
-use frt_broker::proto::{
-    BrokerRequestDatabaseReply as RequestDatabaseReply, DatabaseQueryReply as QueryReply,
-    DatabaseSubmitReply as SubmitReply, DbBatchStep, DbField, DbRowStep, DbValue,
-};
+
+/// The version and all rows of a query.
+type Found = Result<(u64, Vec<Row>), Answer>;
+
+/// A row, and how often it is there.
+type Counted = (Row, i64);
 
 fn connect_broker() -> (AppLoop, BrokerClient<frt_ipc::AppChannel>) {
     let fd = unsafe { OwnedFd::from_raw_fd(3) };
@@ -26,6 +34,24 @@ fn connect_broker() -> (AppLoop, BrokerClient<frt_ipc::AppChannel>) {
     let ch = app_loop.add_channel(sock, 1, ChannelMode::AppToService);
     assert_eq!(ch.wait_handshake(), Ok(1), "broker handshake failed");
     (app_loop, BrokerClient::new(ch))
+}
+
+/// Talk to the store over the channels that the broker has given to the app.
+fn connect_store(driver: &AppLoop, channel: ChannelFd, live: ChannelFd) -> (Connection, LiveGroup) {
+    let sockets = [channel, live].map(|channel| Socket::from_channel_fd(channel, false).unwrap());
+    connect(driver, sockets)
+}
+
+fn row(table: &str, op: Op, key: [u64; 2], set: Vec<(String, Value)>) -> ChangeBatch {
+    let steps = vec![BatchStep::Row(RowStep {
+        table: table.into(),
+        op,
+        key: key.map(Value::UInt64).to_vec(),
+        set,
+        add: vec![],
+        expect: vec![],
+    })];
+    ChangeBatch { steps }
 }
 
 fn run_request_denied(db_name: &str) {
@@ -47,8 +73,8 @@ fn run_db_roundtrip(db_name: &str, close_broker_first: bool) {
     let reply = broker
         .request_database(db_name.to_owned())
         .expect("RequestDatabase IPC failed");
-    let store_ch_fd = match reply {
-        RequestDatabaseReply::Granted { channel } => channel,
+    let (channel, live) = match reply {
+        RequestDatabaseReply::Granted { channel, live } => (channel, live),
         other => panic!("expected Granted for `{db_name}`, got {other:?}"),
     };
 
@@ -56,174 +82,129 @@ fn run_db_roundtrip(db_name: &str, close_broker_first: bool) {
         // Prove the app keeps talking directly to the store even after closing/ignoring the broker.
         broker.into_inner().close();
     }
-
-    let store_sock =
-        Socket::from_owned_fd(store_ch_fd.into_owned_fd(), false).expect("wrap store FD failed");
-    let store_ch = app_loop.add_channel(store_sock, 1, ChannelMode::AppToService);
-    assert_eq!(store_ch.wait_handshake(), Ok(1), "store handshake failed");
-    let db = DbClient::new(store_ch);
+    let (db, group) = connect_store(&app_loop, channel, live);
+    let text = |text: &str| Value::Text(text.into());
 
     // 1. Query all visible tasks (query 3): must see ONLY task 1 in space 7 (NOT archived task 2,
     //    NOT space-8 task 1, and ONLY 4 columns: space, id, title, done — NO price/archived!).
-    let q_tasks = db.query(3, Vec::new()).expect("Query(tasks) IPC failed");
-    let rows = match q_tasks {
-        QueryReply::Rows(r) => r.rows,
-        other => panic!("unexpected Query(tasks) reply: {other:?}"),
-    };
-    assert_eq!(
-        rows.len(),
-        1,
-        "hidden archived/other-space tasks leaked! got {rows:?}"
-    );
-    assert_eq!(rows[0].values.len(), 4, "hidden columns leaked!");
-    assert_eq!(rows[0].values[0], DbValue::UInt64(7));
-    assert_eq!(rows[0].values[1], DbValue::UInt64(1));
-    assert_eq!(rows[0].values[2], DbValue::Text("Visible task".into()));
-    assert_eq!(rows[0].values[3], DbValue::Bool(false));
+    let (_, rows) = db.all(3, &[]).expect("Query(tasks) failed");
+    let visible = vec![
+        Value::UInt64(7),
+        Value::UInt64(1),
+        text("Visible task"),
+        Value::Bool(false),
+    ];
+    assert_eq!(rows, [visible], "hidden tasks or columns leaked!");
 
     // 2. Query all visible lists (query 2): must see ONLY list 1 in space 7 without `secret`!
-    let q_lists = db.query(2, Vec::new()).expect("Query(lists) IPC failed");
-    let list_rows = match q_lists {
-        QueryReply::Rows(r) => r.rows,
-        other => panic!("unexpected Query(lists) reply: {other:?}"),
-    };
-    assert_eq!(
-        list_rows.len(),
-        1,
-        "hidden space-8 list leaked: {list_rows:?}"
-    );
-    assert_eq!(
-        list_rows[0].values,
-        vec![
-            DbValue::UInt64(7),
-            DbValue::UInt64(1),
-            DbValue::Text("Home".into()),
-        ]
-    );
+    let (_, lists) = db.all(2, &[]).expect("Query(lists) failed");
+    let home = vec![Value::UInt64(7), Value::UInt64(1), text("Home")];
+    assert_eq!(lists, [home], "hidden space-8 list leaked");
 
-    // 3. Trying to write hidden column `price` must be rejected by `frt-store`.
-    let bad_col = db
-        .submit(
-            42,
-            1,
-            vec![DbBatchStep::Row(DbRowStep {
-                table: "tasks".into(),
-                op: 1, // Update
-                key: vec![DbValue::UInt64(7), DbValue::UInt64(1)],
-                set: vec![DbField {
-                    column: "price".into(),
-                    value: DbValue::Int64(1),
-                }],
-            })],
-        )
-        .expect("Submit(bad col) IPC failed");
+    // 3. Follow the same tasks. The app sees the rows in memory that it cannot write to.
+    let live = group.add(0, &[]).expect("Add failed");
+    let mut seen: Vec<Counted> = Vec::new();
+    let mut held = Vec::new();
+    // Everything that comes until `done`.
+    let mut follow = |seen: &mut Vec<Counted>, done: &dyn Fn(&[Counted]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !done(seen) {
+            assert!(Instant::now() < deadline, "live rows {seen:?}");
+            let bundle = group.take(&std::mem::take(&mut held)).expect("Take failed");
+            for part in bundle.parts {
+                assert_eq!(part.live, live);
+                let batches = match part.change {
+                    Change::Snapshot(batches) => {
+                        seen.clear();
+                        batches
+                    }
+                    Change::Delta(batch) => vec![batch],
+                    Change::Ended(answer) => panic!("the live query has ended: {answer:?}"),
+                };
+                for batch in batches {
+                    let mut rows = Vec::new();
+                    batch.batch.append_rows(&mut rows).unwrap();
+                    let weights = batch.batch.weights_slice().map(<[i64]>::to_vec);
+                    for (no, row) in rows.into_iter().enumerate() {
+                        let row = frt_sync::tx_fdb::row_from_fdb(row).unwrap();
+                        let weight = weights.as_ref().map_or(1, |weights| weights[no]);
+                        match seen.iter_mut().find(|(known, _)| *known == row) {
+                            Some((_, count)) => *count += weight,
+                            None => seen.push((row, weight)),
+                        }
+                    }
+                    held.push(batch.id);
+                }
+                seen.retain(|(_, count)| *count != 0);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let task = |id, title: &str, done| (vec![Value::UInt64(id), text(title), Value::Bool(done)], 1);
+    follow(&mut seen, &|seen| !seen.is_empty());
+    assert_eq!(seen, [task(1, "Visible task", false)]);
+
+    // 4. Trying to write hidden column `price` must be rejected by `frt-store`.
+    let set = |column: &str, value| vec![(column.to_owned(), value)];
+    let price = row("tasks", Op::Update, [7, 1], set("price", Value::Int64(1)));
+    let bad_col = db.submit(42, 1, price).expect("Submit(bad col) failed");
     assert!(
-        matches!(bad_col, SubmitReply::Rejected { .. }),
+        matches!(bad_col, Submitted::Rejected(_)),
         "updating hidden column `price` must be Rejected, got {bad_col:?}"
     );
 
-    // 4. Trying to insert into hidden space 8 must be rejected by `frt-store`.
-    let bad_space = db
-        .submit(
-            42,
-            2,
-            vec![DbBatchStep::Row(DbRowStep {
-                table: "tasks".into(),
-                op: 0, // Insert
-                key: vec![DbValue::UInt64(8), DbValue::UInt64(99)],
-                set: vec![DbField {
-                    column: "title".into(),
-                    value: DbValue::Text("Intrusion".into()),
-                }],
-            })],
-        )
-        .expect("Submit(bad space) IPC failed");
+    // 5. Trying to insert into hidden space 8 must be rejected by `frt-store`.
+    let intrusion = row(
+        "tasks",
+        Op::Insert,
+        [8, 99],
+        set("title", text("Intrusion")),
+    );
+    let bad_space = db.submit(42, 2, intrusion);
+    let bad_space = bad_space.expect("Submit(bad space) failed");
     assert!(
-        matches!(bad_space, SubmitReply::Rejected { .. }),
+        matches!(bad_space, Submitted::Rejected(_)),
         "writing hidden space 8 must be Rejected, got {bad_space:?}"
     );
 
-    // 5. Trying to update hidden archived task (7, 2) must fail with Conflict (invisible to app).
-    let bad_archived = db
-        .submit(
-            42,
-            3,
-            vec![DbBatchStep::Row(DbRowStep {
-                table: "tasks".into(),
-                op: 1, // Update
-                key: vec![DbValue::UInt64(7), DbValue::UInt64(2)],
-                set: vec![DbField {
-                    column: "done".into(),
-                    value: DbValue::Bool(true),
-                }],
-            })],
-        )
-        .expect("Submit(archived) IPC failed");
+    // 6. Trying to update hidden archived task (7, 2) must fail with Conflict (invisible to app).
+    let archived = row("tasks", Op::Update, [7, 2], set("done", Value::Bool(true)));
+    let bad_archived = db.submit(42, 3, archived);
+    let bad_archived = bad_archived.expect("Submit(archived) failed");
     assert!(
-        matches!(bad_archived, SubmitReply::Conflict),
+        matches!(bad_archived, Submitted::Conflict(_)),
         "updating hidden archived row must return Conflict, got {bad_archived:?}"
     );
 
-    // 6. Legitimate insert by key + update by registered SQL commit and are visible on re-query.
-    let ins = db
-        .submit(
-            42,
-            4,
-            vec![DbBatchStep::Row(DbRowStep {
-                table: "tasks".into(),
-                op: 0, // Insert
-                key: vec![DbValue::UInt64(7), DbValue::UInt64(10)],
-                set: vec![
-                    DbField {
-                        column: "title".into(),
-                        value: DbValue::Text("Created by sandboxed app".into()),
-                    },
-                    DbField {
-                        column: "done".into(),
-                        value: DbValue::Bool(false),
-                    },
-                ],
-            })],
-        )
-        .expect("Submit(insert) IPC failed");
+    // 7. Legitimate insert by key + update by registered SQL commit and are visible on re-query,
+    //    and in the live rows.
+    let title = "Created by sandboxed app";
+    let mut columns = set("title", text(title));
+    columns.extend(set("done", Value::Bool(false)));
+    let ins = db.submit(42, 4, row("tasks", Op::Insert, [7, 10], columns));
+    let ins = ins.expect("Submit(insert) failed");
     assert!(
-        matches!(ins, SubmitReply::Committed { .. }),
+        matches!(ins, Submitted::Committed { .. }),
         "insert failed: {ins:?}"
     );
-
-    let sql_upd = db
-        .submit(
-            42,
-            5,
-            vec![DbBatchStep::Sql {
-                statement: 0,
-                params: vec![DbValue::Bool(true), DbValue::UInt64(7), DbValue::UInt64(10)],
-            }],
-        )
-        .expect("Submit(sql) IPC failed");
+    let steps = vec![BatchStep::Sql {
+        statement: 0,
+        params: vec![Value::Bool(true), Value::UInt64(7), Value::UInt64(10)],
+    }];
+    let sql_upd = db.submit(42, 5, ChangeBatch { steps });
+    let sql_upd = sql_upd.expect("Submit(sql) failed");
     assert!(
-        matches!(sql_upd, SubmitReply::Committed { .. }),
+        matches!(sql_upd, Submitted::Committed { .. }),
         "sql update failed: {sql_upd:?}"
     );
+    let (_, after) = db.all(0, &[Value::UInt64(7)]).expect("Query(after) failed");
+    assert_eq!(after.len(), 2);
+    let created = task(10, title, true);
+    assert_eq!(after[1], created.0);
+    follow(&mut seen, &|seen| seen.contains(&created));
+    assert_eq!(seen.len(), 2);
 
-    let q_after = db
-        .query(0, vec![DbValue::UInt64(7)])
-        .expect("Query(after) IPC failed");
-    let after_rows = match q_after {
-        QueryReply::Rows(r) => r.rows,
-        other => panic!("unexpected Query(after) reply: {other:?}"),
-    };
-    assert_eq!(after_rows.len(), 2);
-    assert_eq!(
-        after_rows[1].values,
-        vec![
-            DbValue::UInt64(10),
-            DbValue::Text("Created by sandboxed app".into()),
-            DbValue::Bool(true),
-        ]
-    );
-
-    db.into_inner().close();
+    db.close();
     app_loop.shutdown();
     println!("frt-b1-app [db-roundtrip]: OK");
 }
@@ -294,20 +275,16 @@ fn run_bench_noop() {
 
 fn run_bench_first_query(db_name: &str) {
     let (app_loop, broker) = connect_broker();
-    let store_ch_fd = match broker
+    let (channel, live) = match broker
         .request_database(db_name.to_owned())
         .expect("RequestDatabase failed")
     {
-        RequestDatabaseReply::Granted { channel } => channel,
+        RequestDatabaseReply::Granted { channel, live } => (channel, live),
         other => panic!("{other:?}"),
     };
-    let store_sock = Socket::from_owned_fd(store_ch_fd.into_owned_fd(), false).unwrap();
-    let store_ch = app_loop.add_channel(store_sock, 1, ChannelMode::AppToService);
-    assert_eq!(store_ch.wait_handshake(), Ok(1));
-    let db = DbClient::new(store_ch);
-    let reply = db.query(0, vec![DbValue::UInt64(7)]).expect("query failed");
-    assert!(matches!(reply, QueryReply::Rows(_)));
-    db.into_inner().close();
+    let (db, _live) = connect_store(&app_loop, channel, live);
+    db.all(0, &[Value::UInt64(7)]).expect("query failed");
+    db.close();
     broker.into_inner().close();
     app_loop.shutdown();
     println!("first-query-ok");
@@ -369,34 +346,32 @@ fn print_latencies(mut us: Vec<u64>) {
     );
 }
 
-fn script_value(text: &str) -> DbValue {
+fn script_value(text: &str) -> Value {
     if let Ok(flag) = text.parse() {
-        DbValue::Bool(flag)
+        Value::Bool(flag)
     } else if let Ok(number) = text.parse() {
-        DbValue::Int64(number)
+        Value::Int64(number)
     } else {
-        DbValue::Text(text.replace('_', " "))
+        Value::Text(text.replace('_', " "))
     }
 }
 
-/// Repeat the query until `done` accepts the reply. Other processes change the database meanwhile.
+/// Repeat the query until `done` accepts the result. Other processes change the database meanwhile.
 fn script_query(
-    db: &DbClient<frt_ipc::AppChannel>,
+    db: &Connection,
     query: &str,
     params: &[&str],
-    done: impl Fn(&QueryReply) -> bool,
-) -> QueryReply {
+    done: impl Fn(&Found) -> bool,
+) -> Found {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        let params = params
-            .iter()
-            .map(|p| DbValue::UInt64(p.parse().unwrap()))
-            .collect();
-        let reply = db.query(query.parse().unwrap(), params).unwrap();
-        if done(&reply) {
-            return reply;
+        let params = params.iter().map(|p| Value::UInt64(p.parse().unwrap()));
+        let found = db.all(query.parse().unwrap(), &params.collect::<Vec<_>>());
+        if done(&found) {
+            return found;
         }
-        assert!(Instant::now() < deadline, "last reply {reply:?}");
+        assert_ne!(found, Err(Answer::Closed));
+        assert!(Instant::now() < deadline, "last result {found:?}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -566,13 +541,10 @@ fn run_script(commands: &[String]) {
         match words.as_slice() {
             ["open", name] => {
                 let reply = broker.request_database((*name).to_owned()).unwrap();
-                let RequestDatabaseReply::Granted { channel } = reply else {
+                let RequestDatabaseReply::Granted { channel, live } = reply else {
                     panic!("expected a grant for {name}")
                 };
-                let sock = Socket::from_owned_fd(channel.into_owned_fd(), false).unwrap();
-                let db = driver.add_channel(sock, 1, ChannelMode::AppToService);
-                assert_eq!(db.wait_handshake(), Ok(1));
-                dbs.push(DbClient::new(db));
+                dbs.push(connect_store(&driver, channel, live).0);
             }
             ["denied", name] => {
                 let reply = broker.request_database((*name).to_owned());
@@ -587,37 +559,24 @@ fn run_script(commands: &[String]) {
                     dbs.last().unwrap(),
                     query,
                     params,
-                    |r| matches!(r, QueryReply::Rows(r) if r.rows.len() == count),
+                    |found| matches!(found, Ok((_, rows)) if rows.len() == count),
                 );
                 println!("{reply:?}");
             }
             ["cut", query, params @ ..] => {
-                script_query(dbs.last().unwrap(), query, params, |r| {
-                    matches!(r, QueryReply::Revoked)
-                });
+                // While the rights change, the answer can also be `Busy`.
+                let revoked = |found: &Found| *found == Err(Answer::Revoked);
+                let _ = script_query(dbs.last().unwrap(), query, params, revoked);
                 println!("cut {query}");
             }
             ["insert", table, space, id, fields @ ..] => {
-                let key = [space, id].map(|k| DbValue::UInt64(k.parse().unwrap()));
-                let row = DbRowStep {
-                    table: (*table).to_owned(),
-                    op: 0,
-                    key: key.to_vec(),
-                    set: fields
-                        .iter()
-                        .map(|f| f.split_once('=').unwrap())
-                        .map(|(column, value)| DbField {
-                            column: column.to_owned(),
-                            value: script_value(value),
-                        })
-                        .collect(),
-                };
+                let key = [space, id].map(|k| k.parse().unwrap());
+                let fields = fields.iter().map(|f| f.split_once('=').unwrap());
+                let set = fields.map(|(column, value)| (column.to_owned(), script_value(value)));
+                let batch = row(table, Op::Insert, key, set.collect());
                 seq += 1;
-                let db = dbs.last().unwrap();
-                let reply = db
-                    .submit(session, seq, vec![DbBatchStep::Row(row)])
-                    .unwrap();
-                assert!(matches!(reply, SubmitReply::Committed { .. }), "{reply:?}");
+                let reply = dbs.last().unwrap().submit(session, seq, batch).unwrap();
+                assert!(matches!(reply, Submitted::Committed { .. }), "{reply:?}");
             }
             ["event"] => {
                 let grant = events.iter().find_map(|(event, _)| revoked(event));
@@ -665,9 +624,8 @@ fn run_script(commands: &[String]) {
             ["time"] => println!("time {}", monotonic_ns()),
             ["closed"] => {
                 for db in dbs.drain(..) {
-                    let ch = db.into_inner();
-                    assert!(ch.recv_event().is_none());
-                    assert!(DbClient::new(ch).query(0, vec![]).is_err());
+                    db.wait_closed();
+                    assert_eq!(db.all(0, &[]), Err(Answer::Closed));
                 }
             }
             ["timeout", name] => {
@@ -692,33 +650,24 @@ fn run_script(commands: &[String]) {
                 let (mut opened, mut committed) = (0, 1);
                 for id in first..first + count.parse::<u64>().unwrap() {
                     seq += 1;
-                    let row = DbRowStep {
-                        table: (*table).to_owned(),
-                        op: 0,
-                        key: vec![DbValue::UInt64(space.parse().unwrap()), DbValue::UInt64(id)],
-                        set: vec![DbField {
-                            column: "title".into(),
-                            value: DbValue::Text(format!("Row {id}")),
-                        }],
-                    };
+                    let title = Value::Text(format!("Row {id}"));
+                    let key = [space.parse().unwrap(), id];
+                    let batch = row(table, Op::Insert, key, vec![("title".into(), title)]);
                     loop {
                         let open = db.get_or_insert_with(|| {
                             opened += 1;
                             let reply = broker.request_database((*name).to_owned()).unwrap();
-                            let RequestDatabaseReply::Granted { channel } = reply else {
+                            let RequestDatabaseReply::Granted { channel, live } = reply else {
                                 panic!("{name}: {reply:?}")
                             };
-                            let sock = Socket::from_owned_fd(channel.into_owned_fd(), false);
-                            let ch =
-                                driver.add_channel(sock.unwrap(), 1, ChannelMode::AppToService);
-                            DbClient::new(ch)
+                            connect_store(&driver, channel, live).0
                         });
                         // Only a lost channel leaves the result open. A second insert of the same
                         // row would be a conflict.
-                        match open.submit(session, seq, vec![DbBatchStep::Row(row.clone())]) {
-                            Ok(SubmitReply::Committed { .. }) => break,
-                            Ok(reply) => panic!("row {id}: {reply:?}"),
-                            Err(_) => db = None,
+                        match open.submit(session, seq, batch.clone()) {
+                            Ok(Submitted::Committed { .. }) => break,
+                            Err(Answer::Closed) => db = None,
+                            reply => panic!("row {id}: {reply:?}"),
                         }
                     }
                     if opened > committed {

@@ -14,12 +14,18 @@ use frt_broker::proto::store_control::{Call, Event, Reply};
 use frt_broker::proto::*;
 use frt_broker::store_host::demo_app_grant;
 use frt_ipc::{
-    AppChannel, AppLoop, ChannelFd, ChannelMode, ChannelPair, ChannelState, FileFd, Handle,
-    ProtocolEvent, RecvOutcome, Socket,
+    AppLoop, ChannelFd, ChannelMode, ChannelPair, ChannelState, FileFd, Handle, ProtocolEvent,
+    RecvOutcome, Socket,
 };
 use frt_sandbox::Limits;
 use frt_sandbox::listener::SeccompListener;
 use frt_sandbox::systemd::StdioMode;
+use frt_store::answer::Answer;
+use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
+use frt_store::bundle::Change;
+use frt_store::client::{Connection, LiveGroup, connect};
+use frt_sync::change::Op;
+use frt_sync::value::{Row, Value};
 
 const SCHEMA: &str = "
 CREATE TABLE tasks (
@@ -42,6 +48,8 @@ SELECT count(*) FROM tasks WHERE space = $1 AND done = $2;
 SELECT space, id, name FROM lists ORDER BY space, id;
 -- query 3:
 SELECT space, id, title, done FROM tasks ORDER BY space, id;
+-- live 0: uint64
+SELECT id, title FROM tasks WHERE id >= $1;
 -- statement 0: bool, uint64, uint64
 UPDATE tasks SET done = $1 WHERE space = $2 AND id = $3;
 -- index tasks(title)
@@ -85,8 +93,6 @@ impl Drop for Temp {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
-
-type Db = database::Client<AppChannel>;
 
 struct Control {
     socket: Socket,
@@ -157,29 +163,28 @@ impl Control {
         self.batch(vec![call]).pop().unwrap()
     }
 
-    fn attach(&mut self, driver: &AppLoop, app: u64, number: u64) -> Db {
+    fn attach(&mut self, driver: &AppLoop, app: u64, number: u64) -> (Connection, LiveGroup) {
         let (call, peer) = add(app, number);
         assert!(matches!(
             self.call(call),
             Reply::AddApp(StoreControlAddAppReply::Ok)
         ));
-        let channel = driver.add_channel(peer, 1, ChannelMode::AppToService);
-        assert_eq!(channel.wait_handshake(), Ok(1));
-        Db::new(channel)
+        connect(driver, peer)
     }
 }
 
-fn add(app_id: u64, number: u64) -> (Call, Socket) {
+fn add(app_id: u64, number: u64) -> (Call, [Socket; 2]) {
     let (host, peer) = ChannelPair::service_to_app().unwrap();
-    (
-        Call::AddApp {
-            app_id,
-            grant_id: app_id + 10,
-            number,
-            channel: ChannelFd::from_received(host.into_owned_fd()).unwrap(),
-        },
-        peer,
-    )
+    let (live_host, live_peer) = ChannelPair::service_to_app().unwrap();
+    let handle = |socket: Socket| ChannelFd::from_received(socket.into_owned_fd()).unwrap();
+    let call = Call::AddApp {
+        app_id,
+        grant_id: app_id + 10,
+        number,
+        channel: handle(host),
+        live: handle(live_host),
+    };
+    (call, [peer, live_peer])
 }
 
 fn exercise(
@@ -284,16 +289,35 @@ fn sandboxed_checks_without_a_database() {
     check(SCHEMA, &large, grant, false);
 }
 
-fn rows(app: &Db, query: u32, params: Vec<DbValue>) -> Vec<Vec<DbValue>> {
-    match app.query(query, params).unwrap() {
-        DatabaseQueryReply::Rows(r) => r.rows.into_iter().map(|r| r.values).collect(),
-        other => panic!("query {query}: {other:?}"),
-    }
+fn rows(app: &Connection, query: usize, params: Vec<Value>) -> Vec<Row> {
+    app.all(query, &params).unwrap().1
+}
+
+fn step(table: &str, op: Op, id: u64, set: Vec<(&str, Value)>) -> BatchStep {
+    BatchStep::Row(RowStep {
+        table: table.into(),
+        op,
+        key: vec![Value::UInt64(7), Value::UInt64(id)],
+        set: set
+            .into_iter()
+            .map(|(name, value)| (name.into(), value))
+            .collect(),
+        add: vec![],
+        expect: vec![],
+    })
+}
+
+fn committed(app: &Connection, number: u64, steps: Vec<BatchStep>) {
+    let answer = app.submit(1, number, ChangeBatch { steps });
+    assert!(
+        matches!(answer, Ok(Submitted::Committed { .. })),
+        "{answer:?}"
+    );
 }
 
 #[test]
 fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
-    use DbValue::{Bool, Text, UInt64 as U};
+    use Value::{Bool, Text, UInt64 as U};
     let files = Temp::new("live");
     let db = files.0.join("db");
     fs::create_dir(&db).unwrap();
@@ -349,8 +373,8 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             );
         }
         let driver = AppLoop::spawn(|| {}).unwrap();
-        let old = ctrl.attach(&driver, 1, 10);
-        let other = ctrl.attach(&driver, 2, 20);
+        let (old, group) = ctrl.attach(&driver, 1, 10);
+        let (other, _) = ctrl.attach(&driver, 2, 20);
         // A second app can populate rows and columns the first one cannot see.
         let mut seed = grant.clone();
         seed.tables[0].condition = None;
@@ -362,46 +386,17 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             ctrl.call(change(seed)),
             Reply::ChangeGrant(StoreControlChangeGrantReply::Ok)
         ));
-        let field = |name: &str, value| DbField {
-            column: name.into(),
-            value,
-        };
-        let archived = DbBatchStep::Row(DbRowStep {
-            table: "tasks".into(),
-            op: 0,
-            key: vec![U(7), U(2)],
-            set: vec![
-                field("title", Text("Secret".into())),
-                field("archived", Bool(true)),
-            ],
-        });
-        let home = DbBatchStep::Row(DbRowStep {
-            table: "lists".into(),
-            op: 0,
-            key: vec![U(7), U(1)],
-            set: vec![field("name", Text("Home".into()))],
-        });
-        assert!(matches!(
-            other.submit(1, 1, vec![archived, home]).unwrap(),
-            DatabaseSubmitReply::Committed { .. }
-        ));
+        let secret = vec![("title", Text("Secret".into())), ("archived", Bool(true))];
+        let archived = step("tasks", Op::Insert, 2, secret);
+        let home = vec![("name", Text("Home".into()))];
+        let home = step("lists", Op::Insert, 1, home);
+        committed(&other, 1, vec![archived, home]);
         assert!(matches!(
             ctrl.call(change(grant.clone())),
             Reply::ChangeGrant(StoreControlChangeGrantReply::Ok)
         ));
-        let insert = DbBatchStep::Row(DbRowStep {
-            table: "tasks".into(),
-            op: 0,
-            key: vec![U(7), U(1)],
-            set: vec![DbField {
-                column: "title".into(),
-                value: Text("Visible task".into()),
-            }],
-        });
-        assert!(matches!(
-            old.submit(1, 1, vec![insert]).unwrap(),
-            DatabaseSubmitReply::Committed { .. }
-        ));
+        let visible = vec![("title", Text("Visible task".into()))];
+        committed(&old, 1, vec![step("tasks", Op::Insert, 1, visible)]);
         let title = Text("Visible task".into());
         assert_eq!(
             rows(&old, 0, vec![U(7)]),
@@ -409,7 +404,7 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         );
         assert_eq!(
             rows(&old, 1, vec![U(7), Bool(false)]),
-            [vec![DbValue::Int64(1)]]
+            [vec![Value::Int64(1)]]
         );
         assert_eq!(
             rows(&old, 2, vec![]),
@@ -419,14 +414,29 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             rows(&old, 3, vec![]),
             [vec![U(7), U(1), title.clone(), Bool(false)]]
         );
-        let update = || DbBatchStep::Sql {
+        // The live query of the package, over shared memory. The archived row stays hidden here too.
+        let live = group.add(0, &[U(0)]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bundle = loop {
+            let bundle = group.take(&[]).unwrap();
+            if !bundle.parts.is_empty() {
+                break bundle;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(bundle.parts.len(), 1, "{bundle:?}");
+        let Change::Snapshot(first) = &bundle.parts[0].change else {
+            panic!("{bundle:?}")
+        };
+        assert_eq!(bundle.parts[0].live, live);
+        let count: usize = first.iter().map(|rows| rows.batch.num_rows()).sum();
+        assert_eq!(count, 1);
+        let update = || BatchStep::Sql {
             statement: 0,
             params: vec![Bool(true), U(7), U(1)],
         };
-        assert!(matches!(
-            old.submit(1, 2, vec![update()]).unwrap(),
-            DatabaseSubmitReply::Committed { .. }
-        ));
+        committed(&old, 2, vec![update()]);
         let v2 = "-- frt queries 1\n-- query 0:\nSELECT title FROM tasks;";
         assert!(matches!(
             ctrl.call(Call::OpenApp {
@@ -437,7 +447,7 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             }),
             Reply::OpenApp(StoreControlOpenAppReply::Ok)
         ));
-        let new = ctrl.attach(&driver, 1, 11);
+        let (new, _) = ctrl.attach(&driver, 1, 11);
         assert_eq!(rows(&new, 0, vec![]), [vec![title.clone()]]);
         assert_eq!(
             rows(&old, 0, vec![U(7)]),
@@ -455,16 +465,12 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             }),
             Reply::ChangeGrant(StoreControlChangeGrantReply::Ok)
         ));
-        assert_eq!(new.query(0, vec![]).unwrap(), DatabaseQueryReply::Revoked);
-        assert_eq!(
-            old.query(0, vec![U(7)]).unwrap(),
-            DatabaseQueryReply::Revoked
-        );
-        assert_eq!(
-            old.submit(1, 3, vec![update()]).unwrap(),
-            DatabaseSubmitReply::Revoked
-        );
-        let (third, peer) = add(1, 12);
+        assert_eq!(new.all(0, &[]), Err(Answer::Revoked));
+        assert_eq!(old.all(0, &[U(7)]), Err(Answer::Revoked));
+        let steps = vec![update()];
+        let answer = old.submit(1, 3, ChangeBatch { steps });
+        assert_eq!(answer, Err(Answer::Revoked));
+        let (third, peers) = add(1, 12);
         let replies = ctrl.batch(vec![third, Call::Remove { app_id: 1 }]);
         assert!(
             matches!(
@@ -478,17 +484,21 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         );
         ctrl.closed.sort_unstable();
         assert_eq!(ctrl.closed, [10, 11, 12]);
-        assert!(old.query(0, vec![U(7)]).is_err());
-        assert!(new.query(0, vec![]).is_err());
-        // Only a Hello may have been queued before the synchronous close.
-        assert!(matches!(peer.recv_frame().unwrap(), RecvOutcome::Frame(_)));
-        assert!(matches!(peer.recv_frame().unwrap(), RecvOutcome::Closed));
+        assert_eq!(old.all(0, &[U(7)]), Err(Answer::Closed));
+        assert_eq!(new.all(0, &[]), Err(Answer::Closed));
+        assert_eq!(group.add(0, &[U(0)]), Err(Answer::Closed));
+        // Only a Hello may have been queued before the synchronous close. The channel for live queries
+        // closes too.
+        for peer in peers {
+            assert!(matches!(peer.recv_frame().unwrap(), RecvOutcome::Frame(_)));
+            assert!(matches!(peer.recv_frame().unwrap(), RecvOutcome::Closed));
+        }
         assert!(matches!(
             ctrl.call(add(1, 13).0),
             Reply::AddApp(StoreControlAddAppReply::Denied)
         ));
         assert_eq!(rows(&other, 0, vec![U(7)]), [vec![U(1), title, Bool(true)]]);
-        other.into_inner().close();
+        other.close();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !ctrl.closed.contains(&20) {
             assert!(Instant::now() < deadline);

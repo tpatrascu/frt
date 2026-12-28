@@ -224,11 +224,13 @@ sequenceDiagram
    SELECT id, title, done FROM tasks WHERE space = $1 ORDER BY id;
    -- query 1:
    SELECT space, id, name FROM lists ORDER BY space, id;
+   -- live 0: uint64
+   SELECT id, title FROM tasks WHERE space = $1;
    -- statement 0: bool, uint64, uint64
    UPDATE tasks SET done = $1 WHERE space = $2 AND id = $3;
    -- index tasks(title)
    ```
-   `-- database <name>` scopes the queries, statements and indexes that follow (optional when the package declares only one database; required when it declares more than one). Numbers start at 0 per database and have no gaps. Parameter types cover all 9 `ColumnType`s (`bool`, `int32`, `int64`, `uint64`, `float32`, `float64`, `timestamp`, `text(N)`, `bytes(N)` with `N > 0`), with empty list after `:` for 0 parameters. Enforce caps (at most 1,000 queries, 1,000 statements, 64 parameters per query, 16 KiB per SQL item) and validate each body as one SQL statement so a `--` line inside a string literal cannot confuse parsing. Feed the parser seeded random input (100,000 cases).
+   `-- database <name>` scopes the queries, statements and indexes that follow (optional when the package declares only one database; required when it declares more than one). `-- live N:` is a query that the app can follow ([added with S2](store_s2_results.md#d--regions-and-channels)). Numbers start at 0 per database and kind, and have no gaps. Parameter types cover all 9 `ColumnType`s (`bool`, `int32`, `int64`, `uint64`, `float32`, `float64`, `timestamp`, `text(N)`, `bytes(N)` with `N > 0`), with empty list after `:` for 0 parameters. Enforce caps (at most 1,000 queries, 1,000 statements, 64 parameters per query, 16 KiB per SQL item) and validate each body as one SQL statement so a `--` line inside a string literal cannot confuse parsing. Feed the parser seeded random input (100,000 cases).
 2. **`frt-app-schema` and `store_schema`.**
    - Move `store_schema` out of the test into a fallible library function behind an optional `store` feature of `frt-app-schema` (or in `frt-store`), keeping `frt-app-schema`'s default dependencies (`fdb-query`, `sqlparser`) untouched so `frt-app-macros` never pulls in `fdb` or `frt-sync`. Handle all `ColumnType`s and `Value` defaults without panicking or clamping unbounded `VARCHAR` to `1_000`.
    - Add static checking against a grant in `frt-app-schema`:

@@ -3,15 +3,17 @@
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
+use frt_ipc::BatchId;
 use frt_sync::value::{Row, Value};
 
 use crate::answer::Answer;
 use crate::app::Inner;
 use crate::bundle::{Bundle, LiveId};
 use crate::follow::Follower;
-use crate::inbox::Inbox;
 pub use crate::inbox::MAX_LIVE;
+use crate::inbox::{Inbox, Taker};
 use crate::lists::Filter;
+use crate::regions::Place;
 
 /// Source identity within one group. Value compares floating point parameters by their bits.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,6 +53,7 @@ impl Group {
     pub(crate) fn open(
         app: &Arc<Inner>,
         follower: &Follower,
+        place: Place,
         on_changed: Box<dyn Fn() + Send>,
     ) -> Result<Self, Answer> {
         if app.shared.is_removed() {
@@ -64,7 +67,7 @@ impl Group {
             app: Arc::clone(app),
             inbox: Arc::new(Inbox::new(Arc::clone(follower.wake()))),
         };
-        follower.add(app, &group.inbox, on_changed)?;
+        follower.add(app, &group.inbox, place, on_changed)?;
         Ok(group)
     }
 
@@ -100,7 +103,18 @@ impl Group {
     /// The same without waiting. `taker` is called on the thread that all apps share, so it must
     /// only pass on what it gets.
     pub fn take_with(&self, taker: impl FnOnce(Result<Bundle, Answer>) + Send + 'static) {
-        self.inbox.take(Box::new(taker));
+        let taker = move |bundle: Result<Bundle<_>, _>| taker(bundle.map(Bundle::in_memory));
+        self.inbox.take(Vec::new(), Box::new(taker));
+    }
+
+    /// The same for an app that has released batches. If it gets `Busy`, they are still its own.
+    pub(crate) fn take_stored(&self, released: Vec<BatchId>, taker: Taker) {
+        self.inbox.take(released, taker);
+    }
+
+    /// Counts from the next bundle on.
+    pub(crate) fn release(&self, batches: Vec<BatchId>) {
+        self.inbox.release(batches);
     }
 }
 

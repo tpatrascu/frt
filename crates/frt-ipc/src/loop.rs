@@ -232,6 +232,11 @@ pub trait ServiceHandler: Send + 'static {
 
     fn on_timeout(&mut self, _channel: ChannelId, _call_id: u32, _ctx: &mut ServiceContext<'_>) {}
 
+    /// An item from [`ServiceHandle::send_stream_item`] could not be sent, because its call was over
+    /// when it was its turn, or had no credit. The client will never see it.
+    fn on_unsent(&mut self, _channel: ChannelId, _payload: Vec<u8>, _ctx: &mut ServiceContext<'_>) {
+    }
+
     fn on_closed(&mut self, _channel: ChannelId, _ctx: &mut ServiceContext<'_>) {}
 }
 
@@ -304,7 +309,7 @@ pub struct ServiceContext<'a> {
     poller: &'a Poller,
     channels: &'a mut HashMap<ChannelId, ServiceChannelEntry>,
     closed_queue: &'a mut Vec<ChannelId>,
-    shared: &'a ServiceShared,
+    shared: &'a Arc<ServiceShared>,
     config: ServiceConfig,
 }
 
@@ -343,6 +348,13 @@ impl<'a> ServiceContext<'a> {
                 epoll_out_armed: want_out,
             },
         );
+    }
+
+    /// For other threads that answer calls later.
+    pub fn handle(&self) -> ServiceHandle {
+        ServiceHandle {
+            shared: Arc::clone(self.shared),
+        }
     }
 
     pub fn negotiated_version(&self, channel: ChannelId) -> Option<u16> {
@@ -831,7 +843,10 @@ fn run_service_loop<H: ServiceHandler>(
                         handles,
                     } => {
                         let mut ctx = context!();
-                        let _ = ctx.send_stream_item(channel, call_id, &payload, handles);
+                        let sent = ctx.send_stream_item(channel, call_id, &payload, handles);
+                        if !matches!(sent, Ok(true)) {
+                            handler.on_unsent(channel, payload, &mut ctx);
+                        }
                     }
                     ServiceCmd::SendEvent {
                         channel,

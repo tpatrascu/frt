@@ -13,7 +13,6 @@ use frt_ipc::{
     ChannelId, ChannelMode, ChannelState, Error as IpcError, FileFd, IncomingCall, ProtocolEvent,
     RecvOutcome, ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, Socket,
 };
-use frt_store::answer::Answer;
 use frt_store::app::{App, Package, Query};
 use frt_store::app_schema::{check_package, store_schema};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
@@ -22,14 +21,14 @@ use frt_store::index::Index;
 use frt_store::limits::Rate;
 use frt_store::own::{Identity, Person, Role};
 use frt_store::schema::StoreSchema;
+use frt_store::serve::Channels;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
 use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
-use frt_sync::tx_fdb::{Defaults, row_from_fdb};
+use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
-use crate::proto::database::{Call as DbCall, Reply as DbReply};
 use crate::proto::store_control::{self, Call, Event, Reply};
 use crate::proto::*;
 use crate::queries_file::{self, Queries};
@@ -130,6 +129,10 @@ pub fn demo_queries() -> Vec<Query> {
             &[],
         ),
     ]
+}
+
+pub fn demo_live() -> Vec<Query> {
+    vec![Query::new("SELECT id, title, done FROM tasks", &[])]
 }
 
 pub fn demo_statements() -> Vec<Query> {
@@ -244,36 +247,6 @@ fn seed_demo_rows(store: &Store) -> Result<(), String> {
 // ============================================================================
 // Live IPC store and checker
 // ============================================================================
-
-fn from_db_value(v: &DbValue) -> Value {
-    match v {
-        DbValue::Null => Value::Null,
-        DbValue::Bool(b) => Value::Bool(*b),
-        DbValue::Int64(n) => Value::Int64(*n),
-        DbValue::UInt64(n) => Value::UInt64(*n),
-        DbValue::Text(s) => Value::Text(s.clone()),
-        DbValue::Int32(n) => Value::Int32(*n),
-        DbValue::Float32(n) => Value::Float32(*n),
-        DbValue::Float64(n) => Value::Float64(*n),
-        DbValue::Timestamp(n) => Value::Timestamp(*n),
-        DbValue::Bytes(b) => Value::Bytes(b.clone()),
-    }
-}
-
-fn to_db_value(v: &Value) -> DbValue {
-    match v {
-        Value::Null => DbValue::Null,
-        Value::Bool(b) => DbValue::Bool(*b),
-        Value::Int32(n) => DbValue::Int32(*n),
-        Value::Int64(n) => DbValue::Int64(*n),
-        Value::UInt64(n) => DbValue::UInt64(*n),
-        Value::Text(s) => DbValue::Text(s.clone()),
-        Value::Float32(f) => DbValue::Float32(*f),
-        Value::Float64(f) => DbValue::Float64(*f),
-        Value::Timestamp(t) => DbValue::Timestamp(*t),
-        Value::Bytes(b) => DbValue::Bytes(b.clone()),
-    }
-}
 
 impl From<&Grant> for StoreGrant {
     fn from(g: &Grant) -> Self {
@@ -448,17 +421,14 @@ struct OpenStore {
     identity: Identity,
 }
 
-struct AppChannel {
-    app: Arc<App>,
-    number: u64,
-}
-
 struct StoreService {
     dir: PathBuf,
     db: Option<OpenStore>,
     ctrl: Option<ChannelId>,
     current: HashMap<AppId, Arc<App>>,
-    channels: HashMap<ChannelId, AppChannel>,
+    channels: Channels,
+    /// The numbers that the broker knows the channels by. Those for live queries have none.
+    numbers: HashMap<ChannelId, u64>,
     end: EndSignal,
 }
 
@@ -534,7 +504,8 @@ impl StoreService {
     }
 
     fn closed(&mut self, channel: ChannelId, ctx: &mut ServiceContext<'_>) {
-        if let Some(AppChannel { number, .. }) = self.channels.remove(&channel)
+        self.channels.on_closed(channel, ctx);
+        if let Some(number) = self.numbers.remove(&channel)
             && let Some(ctrl) = self.ctrl
             && let Ok((id, bytes, handles)) = (Event::ChannelClosed { number }).encode(1)
         {
@@ -547,12 +518,7 @@ impl StoreService {
         // every version before replying, without waiting for deferred on_closed callbacks.
         let result = self.db()?.store.remove(app);
         self.current.remove(&app);
-        let ids: Vec<_> = self
-            .channels
-            .iter()
-            .filter(|(_, c)| c.app.id() == app)
-            .map(|(&id, _)| id)
-            .collect();
+        let ids = self.channels.of_app(app);
         for &id in &ids {
             ctx.close_channel(id);
             self.closed(id, ctx);
@@ -626,23 +592,22 @@ impl StoreService {
                 app_id,
                 number,
                 channel,
+                live,
                 ..
             } => {
                 // In B2 there is exactly one grant per app in this database.
                 let Some(app) = self.current.get(&AppId(app_id)) else {
                     return Reply::AddApp(StoreControlAddAppReply::Denied);
                 };
-                let Ok(socket) = Socket::from_channel_fd(channel, false) else {
+                let [Ok(channel), Ok(live)] =
+                    [channel, live].map(|channel| Socket::from_channel_fd(channel, true))
+                else {
                     return Reply::AddApp(StoreControlAddAppReply::Denied);
                 };
-                let id = ctx.add_channel(socket, ChannelMode::ServiceToApp);
-                self.channels.insert(
-                    id,
-                    AppChannel {
-                        app: Arc::clone(app),
-                        number,
-                    },
-                );
+                let [channel, live] = [channel, live]
+                    .map(|socket| ctx.add_channel(socket, ChannelMode::ServiceToApp));
+                self.channels.add(app, channel, live);
+                self.numbers.insert(channel, number);
                 Reply::AddApp(StoreControlAddAppReply::Ok)
             }
             Call::Remove { app_id } => Reply::Remove(match self.remove(AppId(app_id), ctx) {
@@ -652,156 +617,6 @@ impl StoreService {
                 },
             }),
         }
-    }
-
-    /// `None` if the store can no longer answer.
-    fn query(app: &App, number: u32, params: &[DbValue]) -> Option<DatabaseQueryReply> {
-        let failed = |answer| match answer {
-            Answer::Closed => None,
-            Answer::Revoked => Some(DatabaseQueryReply::Revoked),
-            Answer::Denied => Some(DatabaseQueryReply::Denied),
-            other => Some(DatabaseQueryReply::Failed {
-                reason: format!("{other:?}"),
-            }),
-        };
-        let values: Vec<_> = params.iter().map(from_db_value).collect();
-        let mut query = match app.query(number as usize, &values, u64::MAX) {
-            Ok(query) => query,
-            Err(answer) => return failed(answer),
-        };
-        // Database @1 has a single-frame reply. Stop the query as soon as the rows
-        // alone exceed it, instead of accumulating an unbounded result on the host.
-        let mut budget = frt_ipc::Encoder::new();
-        let mut rows = Vec::new();
-        while let Some(result) = query.next_batch() {
-            let batch = match result {
-                Ok(batch) => batch,
-                Err(answer) => return failed(answer),
-            };
-            let mut raw = Vec::new();
-            if batch.append_rows(&mut raw).is_err() {
-                return failed(Answer::Invalid);
-            }
-            for values in raw {
-                let Ok(values) = row_from_fdb(values) else {
-                    return failed(Answer::Invalid);
-                };
-                let row = DbRow {
-                    values: values.iter().map(to_db_value).collect(),
-                };
-                if row.encode_for(1, &mut budget).is_err() {
-                    return failed(Answer::TooLarge);
-                }
-                rows.push(row);
-            }
-        }
-        Some(DatabaseQueryReply::Rows(DbQueryReply {
-            version: query.version().unwrap_or(0),
-            rows,
-        }))
-    }
-
-    /// Returns `false` if the store can no longer answer. The channel must then close, which tells
-    /// the app that nobody knows whether its batch was saved. It sends it again with the same number.
-    fn handle_database(
-        channel: ChannelId,
-        app: &App,
-        call: IncomingCall,
-        ctx: &mut ServiceContext<'_>,
-    ) -> bool {
-        let decoded = match DbCall::decode(1, call.method, &call.payload, call.handles) {
-            Ok(c) => c,
-            Err(_) => {
-                let _ = ctx.reply_error(channel, call.call_id, IpcError::Invalid);
-                return true;
-            }
-        };
-        match decoded {
-            DbCall::Query { query_id, params } => {
-                let Some(reply) = Self::query(app, query_id, &params) else {
-                    return false;
-                };
-                if let Ok((_method, bytes, handles)) = DbReply::Query(reply).encode(1) {
-                    let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
-                } else {
-                    let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
-                }
-            }
-            DbCall::Submit {
-                session,
-                seq,
-                steps,
-            } => {
-                let mut batch_steps = Vec::with_capacity(steps.len());
-                let mut bad_op = false;
-                for s in steps {
-                    match s {
-                        DbBatchStep::Row(r) => {
-                            let op = match r.op {
-                                0 => Op::Insert,
-                                1 => Op::Update,
-                                2 => Op::Delete,
-                                _ => {
-                                    bad_op = true;
-                                    break;
-                                }
-                            };
-                            batch_steps.push(BatchStep::Row(RowStep {
-                                table: r.table,
-                                op,
-                                key: r.key.iter().map(from_db_value).collect(),
-                                set: r
-                                    .set
-                                    .iter()
-                                    .map(|f| (f.column.clone(), from_db_value(&f.value)))
-                                    .collect(),
-                                add: Vec::new(),
-                                expect: Vec::new(),
-                            }));
-                        }
-                        DbBatchStep::Sql { statement, params } => {
-                            batch_steps.push(BatchStep::Sql {
-                                statement: statement as usize,
-                                params: params.iter().map(from_db_value).collect(),
-                            });
-                        }
-                    }
-                }
-                let reply = if bad_op {
-                    DatabaseSubmitReply::Rejected {
-                        reason: "invalid op code".to_owned(),
-                    }
-                } else {
-                    match app.submit(session, seq, ChangeBatch { steps: batch_steps }) {
-                        Ok(pending) => match pending.wait() {
-                            Ok(Submitted::Committed { version }) => {
-                                DatabaseSubmitReply::Committed { version }
-                            }
-                            Ok(Submitted::Conflict(_)) => DatabaseSubmitReply::Conflict,
-                            Ok(Submitted::Rejected(rej)) => DatabaseSubmitReply::Rejected {
-                                reason: format!("{rej:?}"),
-                            },
-                            Err(Answer::Closed) => return false,
-                            Err(Answer::Revoked) => DatabaseSubmitReply::Revoked,
-                            Err(ans) => DatabaseSubmitReply::Rejected {
-                                reason: format!("{ans:?}"),
-                            },
-                        },
-                        Err(Answer::Closed) => return false,
-                        Err(Answer::Revoked) => DatabaseSubmitReply::Revoked,
-                        Err(ans) => DatabaseSubmitReply::Rejected {
-                            reason: format!("{ans:?}"),
-                        },
-                    }
-                };
-                if let Ok((_method, bytes, handles)) = DbReply::Submit(reply).encode(1) {
-                    let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
-                } else {
-                    let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
-                }
-            }
-        }
-        true
     }
 }
 
@@ -832,14 +647,34 @@ impl ServiceHandler for StoreService {
                     let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
                 }
             }
-        } else if let Some(entry) = self.channels.get(&channel) {
-            if !Self::handle_database(channel, &entry.app, call, ctx) {
-                ctx.close_channel(channel);
-                self.closed(channel, ctx);
-            }
+        } else if self.channels.has(channel) {
+            self.channels.on_call(channel, call, ctx);
         } else {
             let _ = ctx.reply_error(channel, call.call_id, IpcError::Denied);
         }
+    }
+
+    fn on_cancel(&mut self, channel: ChannelId, call: u32, ctx: &mut ServiceContext<'_>) {
+        self.channels.on_cancel(channel, call, ctx);
+    }
+
+    fn on_credit(
+        &mut self,
+        channel: ChannelId,
+        call: u32,
+        bytes: u32,
+        _: i64,
+        _: &mut ServiceContext<'_>,
+    ) {
+        self.channels.on_credit(channel, call, bytes);
+    }
+
+    fn on_timeout(&mut self, channel: ChannelId, call: u32, ctx: &mut ServiceContext<'_>) {
+        self.channels.on_timeout(channel, call, ctx);
+    }
+
+    fn on_unsent(&mut self, channel: ChannelId, payload: Vec<u8>, _: &mut ServiceContext<'_>) {
+        self.channels.on_unsent(channel, &payload);
     }
 
     fn on_closed(&mut self, channel: ChannelId, ctx: &mut ServiceContext<'_>) {
@@ -871,13 +706,14 @@ fn open_demo(db_dir: &Path, seed_demo: bool, end: &EndSignal) -> Result<(Store, 
     }
 
     let queries = demo_queries();
+    let live = demo_live();
     let statements = demo_statements();
     let indexes = demo_indexes();
     let pkg = Package {
         queries: &queries,
+        live: &live,
         statements: &statements,
         indexes: &indexes,
-        ..Package::default()
     };
 
     // Install or open the fixed B1 granted app (AppId 1).
@@ -904,7 +740,8 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
         db: None,
         ctrl: None,
         current: HashMap::new(),
-        channels: HashMap::new(),
+        channels: Channels::default(),
+        numbers: HashMap::new(),
         end: end.clone(),
     };
     if let Some(seed) = demo {
@@ -949,13 +786,14 @@ pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("set_role failed: {e}"))?;
 
     let queries = demo_queries();
+    let live = demo_live();
     let statements = demo_statements();
     let indexes = demo_indexes();
     let pkg = Package {
         queries: &queries,
+        live: &live,
         statements: &statements,
         indexes: &indexes,
-        ..Package::default()
     };
 
     let app = store
@@ -1154,13 +992,14 @@ pub fn run_reopen_check(db_dir: &Path) -> Result<(), String> {
     let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, eager_settings())
         .map_err(|e| format!("reopen Store::open failed: {e}"))?;
     let queries = demo_queries();
+    let live = demo_live();
     let statements = demo_statements();
     let indexes = demo_indexes();
     let pkg = Package {
         queries: &queries,
+        live: &live,
         statements: &statements,
         indexes: &indexes,
-        ..Package::default()
     };
     let app = store
         .open_app(DEMO_APP_ID, pkg)
@@ -1193,6 +1032,7 @@ fn count_query_rows(app: &App, query_no: usize, params: &[Value]) -> Result<usiz
 mod tests {
     use super::*;
     use frt_ipc::{AppLoop, ChannelFd, ChannelPair};
+    use frt_store::answer::Answer;
     use std::fs::{self, File};
     use std::sync::mpsc;
 
@@ -1238,7 +1078,8 @@ mod tests {
             }),
             ctrl: None,
             current: HashMap::from([(DEMO_APP_ID, Arc::clone(&app))]),
-            channels: HashMap::new(),
+            channels: Channels::default(),
+            numbers: HashMap::new(),
             end: end.clone(),
         };
         let service = ServiceLoop::spawn(ServiceConfig::new(1), handler).unwrap();
@@ -1249,9 +1090,11 @@ mod tests {
         assert_eq!(control.wait_handshake(), Ok(1));
         let control = store_control::Client::new(control);
         let add = move |number| {
-            let (host, _app) = ChannelPair::service_to_app().unwrap();
-            let channel = ChannelFd::from_received(host.into_owned_fd()).unwrap();
-            control.add_app(DEMO_APP_ID.0, 11, number, channel)
+            let [channel, live] = [(); 2].map(|()| {
+                let (host, _app) = ChannelPair::service_to_app().unwrap();
+                ChannelFd::from_received(host.into_owned_fd()).unwrap()
+            });
+            control.add_app(DEMO_APP_ID.0, 11, number, channel, live)
         };
         let first = add(1);
         assert!(

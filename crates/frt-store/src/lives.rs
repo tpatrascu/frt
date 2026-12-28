@@ -3,10 +3,11 @@
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use fdb::ExecBatch;
 
 use crate::answer::Answer;
+use crate::grant::Rights;
 use crate::live::LiveKey;
+use crate::regions::{NoRoom, Place, Stored};
 use crate::source::Snapshot;
 use crate::waiting::{Waiting, Weighted, memory_of};
 
@@ -37,9 +38,11 @@ pub(crate) struct Now {
     source: u64,
     /// Later changes count.
     from: u64,
-    pub(crate) schema: SchemaRef,
+    schema: SchemaRef,
     /// Changes since the last bundle, or since the snapshot.
-    pub(crate) waiting: Waiting,
+    waiting: Waiting,
+    /// Those of them that are in their place already. Then the bundle had to wait for rows.
+    pub(crate) packed: Vec<Stored>,
     /// The most bytes that can wait.
     limit: usize,
 }
@@ -69,7 +72,7 @@ pub(crate) enum Step {
     },
     /// The rows, and what follows them.
     Ready {
-        rows: Vec<ExecBatch>,
+        rows: Vec<Stored>,
         bytes: usize,
         now: Now,
     },
@@ -89,6 +92,16 @@ impl Now {
 
     fn is_full(&self) -> bool {
         self.waiting.bytes() > self.limit
+    }
+
+    /// Put the changes where the app can read them. If there is no room, nothing has happened.
+    fn pack(&mut self, place: &Place, rights: &Arc<Rights>, most: usize) -> Result<(), NoRoom> {
+        if !self.waiting.is_empty() {
+            let batch = self.waiting.batch(&self.schema).map_err(NoRoom::Failed)?;
+            self.packed.push(place.put(batch, rights, most)?);
+            self.waiting.clear();
+        }
+        Ok(())
     }
 }
 
@@ -152,7 +165,8 @@ impl Live {
 
     pub(crate) fn has_news(&self) -> bool {
         self.ended.is_some()
-            || (self.now.as_ref()).is_some_and(|now| !now.waiting.is_empty())
+            || (self.now.as_ref())
+                .is_some_and(|now| !now.waiting.is_empty() || !now.packed.is_empty())
             || self.next.as_ref().is_some_and(|next| {
                 matches!(
                     next.step,
@@ -202,6 +216,7 @@ impl Live {
             from: snapshot.at,
             schema: snapshot.schema,
             waiting: Waiting::default(),
+            packed: Vec::new(),
             limit: snapshot.bytes.clamp(MIN_WAITING_BYTES, MAX_WAITING_BYTES),
         };
         if let Step::Loading { changes, .. } = &mut next.step {
@@ -263,6 +278,42 @@ impl Live {
         match self.next.as_ref().map(|next| &next.step) {
             Some(Step::Ready { bytes, .. }) => *bytes,
             _ => 0,
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        (self.next.as_ref()).is_some_and(|next| matches!(next.step, Step::Ready { .. }))
+    }
+
+    /// Put the changes for the next bundle where the app can read them.
+    pub(crate) fn pack(
+        &mut self,
+        place: &Place,
+        rights: &Arc<Rights>,
+        most: usize,
+    ) -> Result<(), NoRoom> {
+        let now = match &mut self.next {
+            Some(Next {
+                step: Step::Ready { now, .. },
+                ..
+            }) => Some(now),
+            _ => self.now.as_mut(),
+        };
+        now.map_or(Ok(()), |now| now.pack(place, rights, most))
+    }
+
+    /// Whether new rows could replace what the app has.
+    pub(crate) fn can_start_again(&self) -> bool {
+        self.now.is_some() && !self.is_ready()
+    }
+
+    /// There is no room for its changes, so the app gets new rows instead. If these are already
+    /// there, nothing helps.
+    pub(crate) fn start_again(&mut self) {
+        if self.is_ready() {
+            self.end(Answer::TooLarge);
+        } else {
+            self.now_is_lost(true);
         }
     }
 

@@ -13,6 +13,7 @@ mod ipc;
 mod ipc_fixtures;
 mod ipc_runs;
 mod live;
+mod live_link;
 mod memory;
 mod reference;
 mod rng;
@@ -156,13 +157,25 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
 }
 
 fn main() -> ExitCode {
-    match options(std::env::args().skip(1)).and_then(|options| run_all(&options)) {
+    if std::env::args().nth(1).as_deref() == Some(live_link::SERVE) {
+        return end(live_link::serve(wide_schema()));
+    }
+    end(options(std::env::args().skip(1)).and_then(|options| run_all(&options)))
+}
+
+fn end(result: Result<(), String>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(text) => {
             eprintln!("{text}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// The small limit for rows would refuse most statements that change several.
+fn wide_schema() -> frt_sync::schema::Schema {
+    tables::schema().with_row_limit(1 << 20)
 }
 
 fn run_all(options: &Options) -> Result<(), String> {
@@ -197,8 +210,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut app_table = app_table::Counts::default();
     let mut app_views = app_views::Counts::default();
     let mut ui_runs = ui::Counts::default();
-    // The small limit for rows would refuse most statements that change several.
-    let wide = schema.clone().with_row_limit(1 << 20);
+    let wide = wide_schema();
     let old_copies = test == Test::OldCopies;
     for number in 0..options.runs {
         let seed = options.seed.wrapping_add(number);

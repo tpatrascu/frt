@@ -1,11 +1,14 @@
-//! An idle store uses no processor time. A test of its own, because it looks at the whole process.
+//! An idle store and its apps use no processor time. A test of its own, because it looks at the whole process.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use frt_ipc::AppLoop;
 use frt_store::app::{Package, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::bundle::Change;
+use frt_store::client::{Host, connect};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::own::{Identity, Person, Role};
@@ -67,7 +70,8 @@ fn used() -> (Duration, u64) {
     (Duration::from_nanos(time), sleeps)
 }
 
-/// With `lives` live queries, which the app has taken once.
+/// With `lives` live queries, which the app has taken once. The app is at the other end of channels,
+/// so its threads count too.
 fn check(time: Duration, lives: usize) {
     let name = format!("frt_idle_{}_{}_{lives}", std::process::id(), time.as_secs());
     let dir = TempDir(std::env::temp_dir().join(name));
@@ -101,8 +105,10 @@ fn check(time: Duration, lives: usize) {
         indexes: &[Index::new("tasks", &["n"])],
         ..Package::default()
     };
-    let app = store.install(AppId(1), &grant, package).unwrap();
-    let group = app.open_group(|| ()).unwrap();
+    let app = Arc::new(store.install(AppId(1), &grant, package).unwrap());
+    let host = Host::start().unwrap();
+    let driver = AppLoop::spawn(|| ()).unwrap();
+    let (database, group) = connect(&driver, host.sockets(&app).unwrap());
     for number in 0..lives {
         group.add(0, &[Value::UInt64(number as u64)]).unwrap();
     }
@@ -115,20 +121,20 @@ fn check(time: Duration, lives: usize) {
             add: vec![],
             expect: vec![],
         })];
-        let answer = app.submit(1, number, ChangeBatch { steps }).unwrap().wait();
+        let answer = database.submit(1, number, ChangeBatch { steps });
         assert!(
             matches!(answer, Ok(Submitted::Committed { .. })),
             "{answer:?}"
         );
-        let mut rows = app.query(0, &[], u64::MAX).unwrap();
-        while let Some(batch) = rows.next_batch() {
-            batch.unwrap();
+        let mut rows = database.query(0, &[]).unwrap();
+        while let Some(rows) = rows.next_batch().unwrap() {
+            database.release(&[rows.id]).unwrap();
         }
     }
     let begin = Instant::now();
     let mut there = 0;
     while there < lives {
-        let bundle = group.take().unwrap();
+        let bundle = group.take(&[]).unwrap();
         let snapshots =
             (bundle.parts.iter()).filter(|part| matches!(part.change, Change::Snapshot(_)));
         there += snapshots.count();

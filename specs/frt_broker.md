@@ -49,7 +49,7 @@ manifest.toml        name, publisher, version, needs
 bin/app              the program
 schema.sql           tables of the database it defines
 migrations/          how rows get from one schema version to the next
-queries.sql          registered queries and their indexes, written by the build tool
+queries.sql          registered queries, live queries and indexes, written by the build tool
 interfaces/          definitions of the interfaces it provides or wants
 assets/              icons, fonts, models
 ```
@@ -296,7 +296,7 @@ interface Broker {
 
 - **`Unavailable`** means that the app has the right, but the store did not start within 30 s or cannot open the database. The app may ask again. `Denied` means that it has no right.
 - **The number** of `Suspend` and `Stop` belongs in the answer `Ready`. A late answer to an older request does not count.
-- So far, `Request` exists only for databases, as `RequestDatabase(name)`. `Ready` and the four events exist. The other calls come with B4 and B5.
+- So far, `Request` exists only for databases, as `RequestDatabase(name)`. The app gets two channels to the store with it, one of them for [live queries](frt_store.md#53-channels-and-one-off-queries). `Ready` and the four events exist. The other calls come with B4 and B5.
 
 Stores, the UI service and the sync service have a second, larger interface: opening a database, reporting that a pane is hidden, or asking for a store to be started because a message has arrived. Apps cannot reach it.
 

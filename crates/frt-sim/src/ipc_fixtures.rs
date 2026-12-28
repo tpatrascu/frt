@@ -4,6 +4,11 @@ pub mod database {
     include!(concat!(env!("OUT_DIR"), "/ipc_database.rs"));
 }
 
+/// Not a fixture of the generator, but for the runs between two processes.
+pub mod control {
+    include!(concat!(env!("OUT_DIR"), "/ipc_control.rs"));
+}
+
 pub mod live_group {
     include!(concat!(env!("OUT_DIR"), "/ipc_live_group.rs"));
 }

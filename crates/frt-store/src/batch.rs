@@ -4,7 +4,7 @@
 //! A step can also be a registered SQL statement. It becomes the steps by key that do the same.
 
 use std::collections::BTreeSet;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, channel};
 
 use frt_sync::apply::Problem;
 use frt_sync::change::{Change, MAX_CHANGE_BYTES, Malformed, Op, Step};
@@ -184,12 +184,46 @@ pub enum Reject {
     Forgotten,
 }
 
-/// The answer to a batch on its way.
-pub struct Pending<T = Submitted> {
-    pub(crate) answer: Receiver<Result<T, Answer>>,
+/// Gives the answer to a batch to whoever waits for it, on the thread that writes. If the store ends
+/// before, the answer is `Closed`.
+pub(crate) struct Teller<T>(Option<Tell<T>>);
+
+pub(crate) type Tell<T> = Box<dyn FnOnce(Result<T, Answer>) + Send>;
+
+impl<T> Teller<T> {
+    pub(crate) fn new(tell: Tell<T>) -> Self {
+        Self(Some(tell))
+    }
+
+    pub(crate) fn tell(mut self, answer: Result<T, Answer>) {
+        if let Some(tell) = self.0.take() {
+            tell(answer);
+        }
+    }
 }
 
-impl<T> Pending<T> {
+impl<T> Drop for Teller<T> {
+    fn drop(&mut self) {
+        if let Some(tell) = self.0.take() {
+            tell(Err(Answer::Closed));
+        }
+    }
+}
+
+/// The answer to a batch on its way.
+pub struct Pending<T = Submitted> {
+    answer: Receiver<Result<T, Answer>>,
+}
+
+impl<T: Send + 'static> Pending<T> {
+    pub(crate) fn new() -> (Self, Tell<T>) {
+        let (sender, answer) = channel();
+        let tell = move |answer| {
+            let _ = sender.send(answer);
+        };
+        (Self { answer }, Box::new(tell))
+    }
+
     /// Wait until the store has looked at the batch.
     ///
     /// After `Closed`, nobody knows whether it was saved. Send it again with the same number.

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use fdb::{
     CancelToken, IngestRowsDelta, IngestTarget, PreparedStatement, SqlSession, StatementKind,
 };
+use frt_ipc::DEDICATED_THRESHOLD_BYTES;
 use frt_sync::schema::{ColumnType, Table, TableNo};
 use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
@@ -16,7 +17,9 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::answer::{Answer, is_outdated};
-use crate::batch::{BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep};
+use crate::batch::{
+    BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep, Submitted, Tell,
+};
 use crate::errors::{Error, Result};
 use crate::follow::Follower;
 use crate::grant::{AppId, Limits, Rights};
@@ -25,7 +28,8 @@ use crate::limits::{Allowance, Deadlines, GivenUp, Rate};
 use crate::lists::List;
 use crate::live::{Group, LiveKey};
 use crate::own::{Own, TRYING};
-use crate::reader::{QueryRows, Reader};
+use crate::reader::{QueryRows, Reader, Sink, StreamHandle};
+use crate::regions::Place;
 use crate::shape::{Shape, readable};
 use crate::statement::Statement;
 use crate::store::Log;
@@ -311,12 +315,38 @@ impl App {
         params: &[Value],
         bytes: u64,
     ) -> std::result::Result<QueryRows, Answer> {
+        let params = self.params(number, params)?;
+        Reader::start(&self.inner.reader, &self.inner, number, params, bytes)
+    }
+
+    /// The same for a `sink`, which gets rows in parts of a size that suits regions.
+    pub(crate) fn stream(
+        &self,
+        number: usize,
+        params: &[Value],
+        allowed: i64,
+        sink: Box<dyn Sink>,
+    ) -> std::result::Result<StreamHandle, Answer> {
+        let params = self.params(number, params)?;
+        let sink = (sink, DEDICATED_THRESHOLD_BYTES);
+        let reader = &self.inner.reader;
+        Reader::start_stream(reader, &self.inner, number, params, allowed, sink)
+    }
+
+    fn params(
+        &self,
+        number: usize,
+        params: &[Value],
+    ) -> std::result::Result<Vec<fdb::Value>, Answer> {
         let query = self.inner.query(number).ok_or(Answer::NotFound)?;
         if !query.accepts(params) {
             return Err(Answer::Invalid);
         }
-        let params = params.iter().map(to_fdb).collect();
-        Reader::start(&self.inner.reader, &self.inner, number, params, bytes)
+        Ok(params.iter().map(to_fdb).collect())
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
     }
 
     /// Follow registered live queries together. `Busy` if the app has a group already.
@@ -327,7 +357,15 @@ impl App {
         &self,
         on_changed: impl Fn() + Send + 'static,
     ) -> std::result::Result<Group, Answer> {
-        Group::open(&self.inner, &self.inner.follower, Box::new(on_changed))
+        self.open_group_in(Place::Memory, Box::new(on_changed))
+    }
+
+    pub(crate) fn open_group_in(
+        &self,
+        place: Place,
+        on_changed: Box<dyn Fn() + Send>,
+    ) -> std::result::Result<Group, Answer> {
+        Group::open(&self.inner, &self.inner.follower, place, on_changed)
     }
 
     /// Save a batch, or nothing of it.
@@ -343,14 +381,39 @@ impl App {
         number: u64,
         batch: ChangeBatch,
     ) -> std::result::Result<Pending, Answer> {
-        Writer::submit(&self.inner.writer, &self.inner, (session, number), batch)
+        let (pending, tell) = Pending::new();
+        self.submit_with(session, number, batch, tell)?;
+        Ok(pending)
+    }
+
+    /// The same without waiting. `tell` is called on the thread that writes, so it must only pass on
+    /// what it gets. It is not called if this fails.
+    pub(crate) fn submit_with(
+        &self,
+        session: u64,
+        number: u64,
+        batch: ChangeBatch,
+        tell: Tell<Submitted>,
+    ) -> std::result::Result<(), Answer> {
+        let order = (session, number);
+        Writer::submit(&self.inner.writer, &self.inner, order, batch, tell)
     }
 
     /// What a batch would do if it were submitted now. Looks at it after all waiting batches.
     ///
     /// Counts for the rate of the app, because everybody who wants to write waits for it.
     pub fn preview(&self, batch: ChangeBatch) -> std::result::Result<Pending<Previewed>, Answer> {
-        Writer::preview(&self.inner.writer, &self.inner, batch)
+        let (pending, tell) = Pending::new();
+        self.preview_with(batch, tell)?;
+        Ok(pending)
+    }
+
+    pub(crate) fn preview_with(
+        &self,
+        batch: ChangeBatch,
+        tell: Tell<Previewed>,
+    ) -> std::result::Result<(), Answer> {
+        Writer::preview(&self.inner.writer, &self.inner, batch, tell)
     }
 
     #[cfg(test)]

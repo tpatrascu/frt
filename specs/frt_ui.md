@@ -182,12 +182,13 @@ Live queries of one app on one database form a **group** that moves forward toge
 
 ```text
 interface LiveGroup {                         // one per app and database
-  Add(query_id, params) -> LiveId
-  Pause(LiveId); Remove(LiveId)
+  Add(query, params) -> LiveId
+  Change(LiveId, params); Remove(LiveId)
   Take(released: [BatchId]) -> Bundle         // everything since the last Take, merged
+  event Region(id, handle, size); event RegionGone(id)
+  event Changed()
 }
-interface Viewer { Region(id, handle, size); Changed() }   // implemented by the app
-Bundle { version, parts: [LiveId, Snapshot | Delta | Reset, BatchDesc] }
+Bundle { version, parts: [LiveId, Snapshot | More | Delta | Ended(answer), BatchDesc], more }
 ```
 
 ### 4.3 Rules

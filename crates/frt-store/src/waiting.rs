@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use arrow_schema::SchemaRef;
 use fdb::ExecBatch;
 use fdb::exec::batch::rows_to_record_batch;
 use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
@@ -64,9 +65,17 @@ impl Waiting {
         self.bytes
     }
 
-    pub(crate) fn take(&mut self) -> Weighted {
-        self.bytes = 0;
-        std::mem::take(&mut self.rows).into_iter().collect()
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn batch(&self, schema: &SchemaRef) -> Result<ExecBatch, String> {
+        let rows = self.rows.iter();
+        let (rows, weights): (Vec<_>, Vec<_>) = rows
+            .map(|(row, weight)| (row.iter().map(to_fdb).collect(), *weight))
+            .unzip();
+        let batch = rows_to_record_batch(schema, &rows).map_err(|err| err.to_string())?;
+        ExecBatch::with_weights(batch, weights.into()).map_err(|err| err.to_string())
     }
 }
 
@@ -82,18 +91,6 @@ pub(crate) fn rows_of(batch: &ExecBatch) -> Result<Weighted, String> {
         Ok((row, weights.map_or(1, |weights| weights[no])))
     });
     rows.collect()
-}
-
-pub(crate) fn batch_of(
-    schema: &arrow_schema::SchemaRef,
-    rows: Weighted,
-) -> Result<ExecBatch, String> {
-    let (rows, weights): (Vec<_>, Vec<_>) = rows
-        .into_iter()
-        .map(|(row, weight)| (row.iter().map(to_fdb).collect(), weight))
-        .unzip();
-    let batch = rows_to_record_batch(schema, &rows).map_err(|err| err.to_string())?;
-    ExecBatch::with_weights(batch, weights.into()).map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -115,7 +112,8 @@ mod tests {
         waiting.add(&double(f64::NAN), -2);
         waiting.add(&double(-0.0), 1);
         assert_eq!(waiting.bytes, memory_of(&double(0.0)));
-        assert_eq!(waiting.take(), [(double(0.0), 1)]);
+        assert_eq!(waiting.rows, BTreeMap::from([(double(0.0), 1)]));
+        waiting.clear();
         assert!(waiting.is_empty());
         assert_eq!(waiting.bytes, 0);
     }
@@ -127,6 +125,6 @@ mod tests {
         for weight in [1, 1, 1, -1] {
             waiting.add(&row, weight);
         }
-        assert_eq!(waiting.take(), [(row, 2)]);
+        assert_eq!(waiting.rows, BTreeMap::from([(row, 2)]));
     }
 }

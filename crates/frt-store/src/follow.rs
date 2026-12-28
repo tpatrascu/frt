@@ -20,8 +20,8 @@ use crate::live::LiveKey;
 use crate::lives::{Live, MAX_ALL_WAITING_BYTES, MAX_READY_BYTES, Next, Step};
 use crate::own::Own;
 use crate::reader::{JobHandle, MAX_JOBS, Reader};
+use crate::regions::{MAX_CHANGES_BYTES, MAX_LIVE_BYTES, NoRoom, Place};
 use crate::source::{Changes, Done, Failed, drop_view, load_list, load_view, open_view};
-use crate::waiting::batch_of;
 
 /// After reading so many changed rows of an app, it is the turn of the next one.
 const ROWS_PER_TURN: usize = 4096;
@@ -81,12 +81,14 @@ impl Follower {
         &self,
         app: &Arc<Inner>,
         inbox: &Arc<Inbox>,
+        place: Place,
         on_changed: Box<dyn Fn() + Send>,
     ) -> Result<(), Answer> {
         let group = Following {
             app: Arc::clone(app),
             reader: Arc::clone(&self.reader),
             inbox: Arc::clone(inbox),
+            place,
             on_changed,
             told: false,
             version: self.own.version(),
@@ -198,6 +200,8 @@ struct Following {
     app: Arc<Inner>,
     reader: Arc<Reader>,
     inbox: Arc<Inbox>,
+    /// Where rows go until the app has them.
+    place: Place,
     on_changed: Box<dyn Fn() + Send>,
     /// The app knows that there is something to take.
     told: bool,
@@ -253,8 +257,10 @@ impl Following {
         let is_new = woken || !news.is_empty();
         // Before anything else, so that it gets an answer also after a panic.
         if let Some(take) = news.take.take() {
-            self.take = Some(take);
+            self.take = Some(take.taker);
+            self.place.release(&take.released);
         }
+        self.place.release(&news.released);
         if is_new {
             // Whoever takes a bundle must get what was committed before. A message can also be there
             // already while its wake-up is still to come.
@@ -522,23 +528,8 @@ impl Following {
         if self.take.is_none() {
             return true;
         }
-        self.lives.values_mut().for_each(Live::wake);
-        if self.lives.values().any(Live::is_missing) {
-            let now = Instant::now();
-            let until = match &self.patience {
-                Some((until, _)) => *until,
-                None => {
-                    let until = now + self.app.shared.query_time();
-                    let wake = Arc::clone(self.inbox.wake());
-                    let deadline = (self.reader.deadlines()).at(until, move || wake.wake());
-                    self.patience = Some((until, deadline));
-                    until
-                }
-            };
-            if now < until {
-                return true;
-            }
-            self.end(Live::is_missing, Answer::Timeout);
+        if self.must_wait() {
+            return true;
         }
         // Once a change of the rights has returned, no bundle can have anything from before. The
         // rights cannot change while this one is made and handed over.
@@ -560,6 +551,12 @@ impl Following {
             }
             Some(_) => {}
         }
+        if let Some(rights) = rights {
+            self.put_changes(rights);
+            if self.must_wait() {
+                return true;
+            }
+        }
         self.patience = None;
         let mut parts = Vec::new();
         let mut ended = Vec::new();
@@ -576,19 +573,8 @@ impl Following {
                 query.now = Some(now);
                 add(Change::Snapshot(rows));
             }
-            let Some(now) = &mut query.now else {
-                continue;
-            };
-            if !now.waiting.is_empty() {
-                match batch_of(&now.schema, now.waiting.take()) {
-                    Ok(batch) => add(Change::Delta(batch)),
-                    Err(reason) => {
-                        self.app.write_text(&reason);
-                        add(Change::Ended(Answer::Internal));
-                        ended.push(live);
-                    }
-                }
-            }
+            let packed = query.now.iter_mut().flat_map(|now| now.packed.drain(..));
+            packed.map(Change::Delta).for_each(add);
         }
         for live in &ended {
             self.lives.remove(live);
@@ -605,6 +591,72 @@ impl Following {
         true
     }
 
+    /// Whether the app has to wait for rows. Not longer than a query may take.
+    fn must_wait(&mut self) -> bool {
+        self.lives.values_mut().for_each(Live::wake);
+        if !self.lives.values().any(Live::is_missing) {
+            return false;
+        }
+        let now = Instant::now();
+        let until = match &self.patience {
+            Some((until, _)) => *until,
+            None => {
+                let until = now + self.app.shared.query_time();
+                let wake = Arc::clone(self.inbox.wake());
+                let deadline = (self.reader.deadlines()).at(until, move || wake.wake());
+                self.patience = Some((until, deadline));
+                until
+            }
+        };
+        if now >= until {
+            self.end(Live::is_missing, Answer::Timeout);
+        }
+        now < until
+    }
+
+    /// Put all changes where the app can read them.
+    ///
+    /// If there is no room, the query of which the app holds most gets new rows. They replace its
+    /// old ones with all changes since, so they need less. Nobody waits until the app has released
+    /// those. A query whose new rows and changes do not fit either is over, so this ends: until the
+    /// next bundle, each query begins again at most once.
+    fn put_changes(&mut self, rights: &Arc<Rights>) {
+        let mut full = Vec::new();
+        let mut failed = Vec::new();
+        for (&live, query) in &mut self.lives {
+            match query.pack(&self.place, rights, MAX_CHANGES_BYTES) {
+                Ok(()) => {}
+                Err(NoRoom::Failed(reason)) => failed.push((live, reason)),
+                Err(_) => full.push(live),
+            }
+        }
+        for (live, reason) in failed {
+            self.app.write_text(&reason);
+            let query = self.lives.get_mut(&live);
+            let job = query.and_then(|query| query.end(Answer::Internal));
+            self.release(job, None);
+        }
+        if full.is_empty() {
+            return;
+        }
+        let held = self.place.held();
+        let able = (self.lives.iter_mut()).filter(|(_, query)| query.can_start_again());
+        let largest = able
+            .filter_map(|(live, query)| Some((held.get(&live.0)?, *live, query)))
+            .max_by_key(|(bytes, ..)| **bytes);
+        if let Some((_, _, query)) = largest {
+            query.start_again();
+        }
+        for live in full {
+            // The largest one has nothing left here.
+            if let Some(query) = self.lives.get_mut(&live)
+                && query.pack(&self.place, rights, MAX_LIVE_BYTES).is_err()
+            {
+                query.start_again();
+            }
+        }
+    }
+
     fn tell(&mut self) {
         if !self.told && !self.closed && self.lives.values().any(Live::has_news) {
             self.told = true;
@@ -618,7 +670,7 @@ impl Following {
         while self.jobs.len() < MAX_JOBS
             && let Some(name) = self.unused.pop()
         {
-            self.start(What::Drop, |app, reply| drop_view(app, name, reply));
+            self.start(What::Drop, |app, _, reply| drop_view(app, name, reply));
         }
         let waiting = (self.lives.iter()).filter(|(_, query)| query.can_start());
         let waiting: Vec<_> = waiting.map(|(live, _)| *live).collect();
@@ -641,9 +693,9 @@ impl Following {
                 Some((no, None)) => (no, Step::Opening),
                 Some((no, Some((name, _)))) => {
                     let name = name.clone();
-                    let job = self.start(What::Load(live), |app, reply| match key.list {
-                        Some(_) => load_list(app, key, reply),
-                        None => load_view(app, name, reply),
+                    let job = self.start(What::Load(live), |app, place, reply| match key.list {
+                        Some(_) => load_list(app, key, place, reply),
+                        None => load_view(app, name, place, reply),
                     });
                     let (changes, bytes) = (Vec::new(), 0);
                     (
@@ -671,7 +723,9 @@ impl Following {
                         view: None,
                     };
                     self.sources.insert(no, source);
-                    self.start(What::Open(no), |app, reply| open_view(app, key, reply));
+                    self.start(What::Open(no), |app, place, reply| {
+                        open_view(app, key, place, reply)
+                    });
                     (no, Step::Opening)
                 }
             };
@@ -686,11 +740,12 @@ impl Following {
     fn start(
         &mut self,
         what: What,
-        job: impl FnOnce(Arc<Inner>, Reply) -> crate::reader::Job,
+        job: impl FnOnce(Arc<Inner>, Place, Reply) -> crate::reader::Job,
     ) -> u64 {
         let number = self.number();
         let job = job(
             Arc::clone(&self.app),
+            self.place.clone(),
             Reply::new(Arc::clone(&self.inbox), number),
         );
         // Without a thread for it, the reply says so.

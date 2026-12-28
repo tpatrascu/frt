@@ -8,6 +8,8 @@
 //!   region has been released.
 //! - Batches larger than 1 MiB receive a dedicated page-rounded region returned immediately on
 //!   release.
+//! - The batches of one large snapshot go into a [`Lane`] of regions that hold nothing else, so
+//!   releasing the snapshot returns all of its memory.
 //! - Per-app memory is capped at 64 MiB (`RegionError::RegionFull`), so the store never waits on
 //!   an app. `retire_generation()` marks all existing regions non-reusable after rights changes.
 //! - Receiver (`RegionMap`) verifies `fstat` size and all four seals (`D4`) before mapping
@@ -146,6 +148,9 @@ struct PoolRegion {
     fd: OwnedFd,
     ptr: NonNull<u8>,
     size: usize,
+    /// What counts for the limit of the pool. Less than `size` once a [`Lane`] has ended, because
+    /// the kernel only provides pages that somebody has written.
+    counted: usize,
     cursor: usize,
     live_batches: HashSet<BatchId>,
     dedicated: bool,
@@ -208,6 +213,7 @@ impl PoolRegion {
             fd,
             ptr,
             size,
+            counted: size,
             cursor: 0,
             live_batches: HashSet::new(),
             dedicated,
@@ -244,6 +250,13 @@ impl Drop for PoolRegion {
     }
 }
 
+/// The regions of several batches that are released together, such as those of a snapshot. Nothing
+/// else is written into them. End it with [`RegionPool::close_lane`].
+#[derive(Debug, Default)]
+pub struct Lane {
+    region: Option<RegionId>,
+}
+
 /// Per-app shared-memory region pool owned by a store or service.
 pub struct RegionPool {
     next_region_id: u32,
@@ -255,6 +268,8 @@ pub struct RegionPool {
     active_region: Option<RegionId>,
     regions: HashMap<RegionId, PoolRegion>,
     batch_to_region: HashMap<BatchId, RegionId>,
+    /// Announced regions that made room for others.
+    gone: Vec<RegionId>,
 }
 
 impl Default for RegionPool {
@@ -289,6 +304,7 @@ impl RegionPool {
             active_region: None,
             regions: HashMap::new(),
             batch_to_region: HashMap::new(),
+            gone: Vec::new(),
         }
     }
 
@@ -298,6 +314,27 @@ impl RegionPool {
 
     pub fn max_total_bytes(&self) -> usize {
         self.max_total_bytes
+    }
+
+    /// Change the limit. Regions that exceed a lower one stay until they are released.
+    pub fn set_max_total_bytes(&mut self, bytes: usize) {
+        self.max_total_bytes = bytes;
+    }
+
+    /// Announced regions that were dropped to make room since the last call. Those that
+    /// [`Self::release`] and [`Self::retire_generation`] return are not among them.
+    pub fn take_gone(&mut self) -> Vec<RegionId> {
+        std::mem::take(&mut self.gone)
+    }
+
+    /// Another number for a batch, for somebody else who releases it on their own. Its region is
+    /// only reused after both.
+    pub fn share(&mut self, batch: BatchId) -> Option<BatchId> {
+        let region = *self.batch_to_region.get(&batch)?;
+        let id = self.alloc_batch_id();
+        (self.regions.get_mut(&region)?.live_batches).insert(id);
+        self.batch_to_region.insert(id, region);
+        Some(id)
     }
 
     pub fn region_count(&self) -> usize {
@@ -327,7 +364,7 @@ impl RegionPool {
         }
         let id = self.alloc_region_id();
         let region = PoolRegion::create(id, self.default_region_bytes, false, true)?;
-        self.total_bytes += region.size;
+        self.total_bytes += region.counted;
         self.regions.insert(id, region);
         Ok(())
     }
@@ -355,7 +392,7 @@ impl RegionPool {
                 }
                 let id = self.alloc_region_id();
                 let region = PoolRegion::create(id, size, true, false)?;
-                self.total_bytes += region.size;
+                self.total_bytes += region.counted;
                 self.regions.insert(id, region);
                 id
             } else {
@@ -374,6 +411,61 @@ impl RegionPool {
             limit: start + needed,
             committed: false,
         })
+    }
+
+    /// The same for the next batch of a [`Lane`].
+    pub fn begin_batch_in(
+        &mut self,
+        lane: &mut Lane,
+        total_aligned_bytes: usize,
+    ) -> Result<BatchWriter<'_>, RegionError> {
+        let needed = align_up(total_aligned_bytes, REGION_ALIGN);
+        if needed > self.max_total_bytes || (needed as u64) > MAX_REGION_BYTES {
+            return Err(RegionError::TooLarge);
+        }
+        let fits = |r: &&PoolRegion| !r.retired && r.available_from_cursor() >= needed;
+        let current = lane.region.and_then(|id| self.regions.get(&id));
+        let region_id = match current.filter(fits) {
+            Some(region) => region.id,
+            None => {
+                self.close_lane(lane);
+                let page = page_size();
+                let smallest = align_up(needed.max(page), page);
+                let usual = self.default_region_bytes.max(smallest);
+                self.reclaim_idle_to_fit(usual);
+                // Rather a smaller region than none.
+                let room = self.max_total_bytes.saturating_sub(self.total_bytes);
+                let size = usual.min(room / page * page);
+                if size < smallest {
+                    return Err(RegionError::RegionFull);
+                }
+                let id = self.alloc_region_id();
+                let region = PoolRegion::create(id, size, true, false)?;
+                self.total_bytes += region.counted;
+                self.regions.insert(id, region);
+                lane.region = Some(id);
+                id
+            }
+        };
+        let start = align_up(self.regions[&region_id].cursor, REGION_ALIGN);
+        Ok(BatchWriter {
+            pool: self,
+            region_id,
+            start,
+            pos: start,
+            limit: start + needed,
+            committed: false,
+        })
+    }
+
+    /// Nothing more comes. The rest of its last region was never written, so it does not count.
+    pub fn close_lane(&mut self, lane: &mut Lane) {
+        let region = lane.region.take().and_then(|id| self.regions.get_mut(&id));
+        if let Some(region) = region {
+            let used = align_up(region.cursor, page_size()).min(region.counted);
+            self.total_bytes -= region.counted - used;
+            region.counted = used;
+        }
     }
 
     /// Release completed batches reported by the app.
@@ -403,7 +495,7 @@ impl RegionPool {
                 false
             };
             if should_drop && let Some(removed) = self.regions.remove(&region_id) {
-                self.total_bytes -= removed.size;
+                self.total_bytes -= removed.counted;
                 if self.active_region == Some(region_id) {
                     self.active_region = None;
                 }
@@ -429,7 +521,7 @@ impl RegionPool {
                 false
             };
             if drop_now && let Some(removed) = self.regions.remove(&id) {
-                self.total_bytes -= removed.size;
+                self.total_bytes -= removed.counted;
                 dropped.push(id);
             }
         }
@@ -465,9 +557,12 @@ impl RegionPool {
                 break;
             }
             if let Some(removed) = self.regions.remove(&id) {
-                self.total_bytes -= removed.size;
+                self.total_bytes -= removed.counted;
                 if self.active_region == Some(id) {
                     self.active_region = None;
+                }
+                if removed.announced {
+                    self.gone.push(id);
                 }
             }
         }
@@ -516,7 +611,7 @@ impl RegionPool {
         }
         let id = self.alloc_region_id();
         let region = PoolRegion::create(id, self.default_region_bytes, false, false)?;
-        self.total_bytes += region.size;
+        self.total_bytes += region.counted;
         self.regions.insert(id, region);
         self.active_region = Some(id);
         Ok(id)
@@ -680,7 +775,7 @@ impl Drop for BatchWriter<'_> {
                 .get(&self.region_id)
                 .is_some_and(|r| r.dedicated && r.live_batches.is_empty());
             if drop_dedicated && let Some(removed) = self.pool.regions.remove(&self.region_id) {
-                self.pool.total_bytes -= removed.size;
+                self.pool.total_bytes -= removed.counted;
             }
         }
     }
@@ -933,6 +1028,49 @@ mod tests {
     use super::*;
     use crate::frame::FrameHeader;
     use crate::socket::{ChannelPair, RecvOutcome};
+
+    #[test]
+    fn a_lane_has_regions_of_its_own_and_counts_only_what_it_uses() {
+        const KIB: usize = 1024;
+        let mut pool = RegionPool::with_limits(64 * KIB, 32 * KIB, 256 * KIB);
+        let write = |pool: &mut RegionPool, lane: Option<&mut Lane>, bytes: usize| {
+            let mut writer = match lane {
+                Some(lane) => pool.begin_batch_in(lane, bytes)?,
+                None => pool.begin_batch(bytes)?,
+            };
+            let slice = writer.write_aligned(&vec![1; bytes]);
+            writer.finish().map(|(batch, _)| (batch, slice.region))
+        };
+        let (_, shared) = write(&mut pool, None, KIB).unwrap();
+        let mut lane = Lane::default();
+        let (one, first) = write(&mut pool, Some(&mut lane), 40 * KIB).unwrap();
+        let (two, same) = write(&mut pool, Some(&mut lane), 20 * KIB).unwrap();
+        let (three, second) = write(&mut pool, Some(&mut lane), 10 * KIB).unwrap();
+        assert!(first == same && first != second && first != shared && second != shared);
+        // The first one ended at 60 KiB, and the second one is still open.
+        assert_eq!(pool.total_bytes(), (64 + 60 + 64) * KIB);
+        pool.close_lane(&mut lane);
+        assert_eq!(pool.total_bytes(), (64 + 60 + 12) * KIB);
+        // Nobody else writes into them.
+        assert_eq!(write(&mut pool, None, KIB).unwrap().1, shared);
+
+        // Whoever shares a batch releases it too.
+        let again = pool.share(two).unwrap();
+        assert!(pool.release(&[one, two, two]).is_empty());
+        assert_eq!(pool.release(&[again]), [first]);
+        assert_eq!(pool.share(two), None);
+        assert_eq!(pool.release(&[three]), [second]);
+        assert_eq!(pool.total_bytes(), 64 * KIB);
+
+        // If there is little room, a region is smaller.
+        pool.set_max_total_bytes(100 * KIB);
+        let (_, small) = write(&mut pool, Some(&mut lane), 30 * KIB).unwrap();
+        assert_eq!(pool.total_bytes(), 100 * KIB);
+        let full = write(&mut pool, Some(&mut lane), 30 * KIB);
+        assert!(matches!(full, Err(RegionError::RegionFull)));
+        assert_eq!(pool.region_raw_bytes(small).unwrap().len(), 36 * KIB);
+        assert_eq!(pool.total_bytes(), 96 * KIB);
+    }
 
     #[test]
     fn region_reuses_without_new_fds_and_never_reuses_while_batch_live() {

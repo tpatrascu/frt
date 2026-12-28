@@ -4,135 +4,24 @@
 //! its rights must find the same rows. While the store reads the rows of one query, this program
 //! already writes the next changes, so both happen in any order.
 //!
-//! Each run happens twice, with lists that share sources without contents and with a view for each
-//! list. The app must get the same whenever it has everything.
+//! Each run happens three times: with lists that share sources without contents, with a view for each
+//! list, and with the store in another process. The app must get the same whenever it has everything.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use fdb::{Database, ExecBatch, SqlSession};
 use frt_store::answer::Answer;
-use frt_store::app::{App, Package, Query};
-use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::bundle::{Bundle, Change, LiveId};
-use frt_store::errors::Error;
-use frt_store::grant::AppId;
-use frt_store::live::Group;
-use frt_store::own::Role;
-use frt_store::schema::StoreSchema;
-use frt_store::store::{Settings, Store};
-use frt_sync::change::Op;
 use frt_sync::schema::{ColumnType, Schema};
-use frt_sync::tx_fdb::{row_from_fdb, to_fdb};
-use frt_sync::value::{Row, Value};
+use frt_sync::value::Value;
 
-use crate::apps::{ME, OTHER, RIGHTS, defaults};
+use crate::apps::RIGHTS;
+use crate::live_link::{
+    Here, Link, PATIENCE, QUERIES, Result, Rows, Setup, There, Write, add, wait_for_views,
+};
 use crate::rng::Rng;
-use crate::store::TempDir;
 
-type Result<T = ()> = std::result::Result<T, String>;
-
-/// Rows with the number of times that they are there.
-type Rows = BTreeMap<Row, i64>;
-
-const APP: AppId = AppId(1);
 const STEPS: usize = 40;
-/// Nothing in a run takes nearly as long.
-const PATIENCE: Duration = Duration::from_secs(10);
-
-const TEXT: ColumnType = ColumnType::Text { max_bytes: 200 };
-const INT: ColumnType = ColumnType::Int64;
-const DOUBLE: ColumnType = ColumnType::Float64;
-const ID: ColumnType = ColumnType::UInt64;
-
-/// Kind, text and types. Sums of `DOUBLE` are left out, because they depend on the order, and so do
-/// the rows of `LIMIT` if the order does not decide.
-const QUERIES: [(&str, &str, &[ColumnType]); 18] = [
-    (
-        "lists",
-        "SELECT space, id, title, votes FROM tasks WHERE votes >= $1",
-        &[INT],
-    ),
-    (
-        "lists",
-        "SELECT id, title FROM tasks WHERE space = $1 AND title = $2",
-        &[ID, TEXT],
-    ),
-    ("lists", "SELECT title FROM tasks", &[]),
-    (
-        "lists",
-        "SELECT id, done FROM tasks WHERE votes BETWEEN $1 AND $2",
-        &[INT, INT],
-    ),
-    (
-        "lists",
-        "SELECT code, small, text FROM samples WHERE small = $1",
-        &[ColumnType::Int32],
-    ),
-    (
-        "lists",
-        "SELECT double, single, bytes FROM samples WHERE double >= $1",
-        &[DOUBLE],
-    ),
-    (
-        "lists",
-        "SELECT double, time FROM samples WHERE double = $1 OR time < $2",
-        &[DOUBLE, ColumnType::Timestamp],
-    ),
-    (
-        "lists",
-        "SELECT single FROM samples WHERE NOT flag OR flag IS NOT DISTINCT FROM $1",
-        &[ColumnType::Bool],
-    ),
-    (
-        "totals",
-        "SELECT count(*) AS n, sum(votes) AS votes FROM tasks WHERE votes <> $1",
-        &[INT],
-    ),
-    (
-        "totals",
-        "SELECT title, count(*) AS n, max(votes) AS votes FROM tasks GROUP BY title",
-        &[],
-    ),
-    (
-        "totals",
-        "SELECT flag, count(small) AS n, sum(small) AS s FROM samples GROUP BY flag",
-        &[],
-    ),
-    (
-        "joins",
-        "SELECT l.name, t.title FROM lists l JOIN tasks t ON t.space = l.space AND t.list = l.id WHERE t.votes > $1",
-        &[INT],
-    ),
-    (
-        "joins",
-        "SELECT a.id AS a, b.id AS b FROM tasks a LEFT JOIN tasks b ON a.space = b.space AND a.title = b.title AND b.votes > $1",
-        &[INT],
-    ),
-    (
-        "joins",
-        "SELECT id FROM tasks t WHERE EXISTS (SELECT 1 FROM tasks o WHERE o.title = t.title AND o.id <> t.id)",
-        &[],
-    ),
-    ("DISTINCT", "SELECT DISTINCT title FROM tasks", &[]),
-    (
-        "DISTINCT",
-        "SELECT DISTINCT votes, title FROM tasks WHERE votes < $1",
-        &[INT],
-    ),
-    (
-        "LIMIT",
-        "SELECT space, id, title FROM tasks ORDER BY title DESC, space, id LIMIT $1",
-        &[INT],
-    ),
-    (
-        "LIMIT",
-        "SELECT space, code, small FROM samples ORDER BY small, space, code LIMIT 3",
-        &[],
-    ),
-];
 
 #[derive(Default)]
 pub struct Counts {
@@ -240,9 +129,6 @@ fn random_value(rng: &mut Rng, ty: &ColumnType) -> Value {
     }
 }
 
-/// SQL with its parameters.
-type Write = (String, Vec<Value>);
-
 /// One change of a row. The database must not know the others, so no index is unique.
 fn random_write(rng: &mut Rng, schema: &Schema) -> Write {
     let tables: Vec<_> = schema.tables().collect();
@@ -305,42 +191,6 @@ fn random_write(rng: &mut Rng, schema: &Schema) -> Write {
     }
 }
 
-/// All of it in one transaction, which must never fail.
-fn commit(db: &Arc<Database>, writes: &[Write]) -> Result {
-    let mut session = SqlSession::new(Arc::clone(db));
-    let failed = |err: fdb::Error| format!("a transaction of the host failed: {err}");
-    session.execute("BEGIN").map_err(failed)?;
-    for (sql, values) in writes {
-        let values: Vec<_> = values.iter().map(to_fdb).collect();
-        session
-            .execute_params(sql, &values)
-            .map_err(|err| format!("{sql}: {err}"))?;
-    }
-    session.execute("COMMIT").map_err(failed)?;
-    Ok(())
-}
-
-fn add(rows: &mut Rows, batch: &ExecBatch) -> Result {
-    let mut values = Vec::new();
-    batch
-        .append_rows(&mut values)
-        .map_err(|err| err.to_string())?;
-    let weights = batch.weights_slice();
-    for (no, row) in values.into_iter().enumerate() {
-        let row = row_from_fdb(row).map_err(|err| err.to_string())?;
-        let weight = weights.map_or(1, |weights| weights[no]);
-        if weight == 0 {
-            return Err(format!("the row {row:?} has changed by nothing"));
-        }
-        let count = rows.entry(row.clone()).or_default();
-        *count += weight;
-        if *count == 0 {
-            rows.remove(&row);
-        }
-    }
-    Ok(())
-}
-
 /// A live query, as the app knows it.
 struct Live {
     number: usize,
@@ -352,12 +202,8 @@ struct Live {
 }
 
 struct World<'a> {
-    store: &'a Store,
+    link: &'a mut dyn Link,
     schema: &'a Schema,
-    app: &'a App,
-    writer: App,
-    group: Group,
-    told: Arc<AtomicUsize>,
     /// What `told` was after the last bundle.
     told_before: usize,
     /// The positions in [`QUERIES`] of the queries of the app.
@@ -379,34 +225,6 @@ enum Recorded {
 }
 
 impl World<'_> {
-    fn write(&self, writes: Vec<Write>) -> Result {
-        let done = (self.store).run_unlimited(Box::new(move |db| commit(db, &writes)));
-        done.unwrap_or_else(|| Err("the store writes nothing anymore".into()))
-    }
-
-    /// Submit while the new view opens. Host SQL uses only keys 0 through 5.
-    fn submit(&self, number: u64) -> Result {
-        let row = RowStep {
-            table: "tasks".into(),
-            op: Op::Insert,
-            key: vec![Value::UInt64(1), Value::UInt64(100 + number)],
-            set: vec![("title".into(), Value::Text("submitted".into()))],
-            add: vec![],
-            expect: vec![],
-        };
-        let batch = ChangeBatch {
-            steps: vec![BatchStep::Row(row)],
-        };
-        let result = self
-            .writer
-            .submit(1, number, batch)
-            .and_then(|pending| pending.wait());
-        match result {
-            Ok(Submitted::Committed { .. }) => Ok(()),
-            other => Err(format!("writer submission {number}: {other:?}")),
-        }
-    }
-
     fn random_values(&self, rng: &mut Rng, number: usize) -> Vec<Value> {
         let (kind, _, types) = QUERIES[self.known[number]];
         let values = types.iter().map(|ty| match random_value(rng, ty) {
@@ -416,26 +234,15 @@ impl World<'_> {
         values.collect()
     }
 
-    fn ask(&self, live: &Live) -> Result<Rows> {
-        let failed = |answer: Answer| format!("a new query fails: {answer:?}");
-        let mut found = self.app.query(live.number, &live.shown, u64::MAX);
-        let found = found.as_mut().map_err(|answer| failed(*answer))?;
-        let mut rows = Rows::new();
-        while let Some(batch) = found.next_batch() {
-            add(&mut rows, &batch.map_err(failed)?)?;
-        }
-        Ok(rows)
-    }
-
     fn take(&mut self, counts: &mut Counts) -> Result<usize> {
-        let told = self.told.load(Ordering::SeqCst);
+        let told = self.link.told();
         if told > self.told_before + 1 {
             return Err("the app was told twice before a bundle".into());
         }
-        let bundle = self.group.take();
+        let bundle = self.link.take();
         // The store can tell of the next change already, but not of one that is in the bundle.
-        self.told_before = self.told.load(Ordering::SeqCst);
-        let bundle = bundle.map_err(|answer| format!("no bundle: {answer:?}"))?;
+        self.told_before = self.link.told();
+        let bundle = bundle?;
         self.last.clear();
         for part in &bundle.parts {
             if let Change::Delta(batch) = &part.change {
@@ -492,7 +299,7 @@ impl World<'_> {
             let Some(rows) = &live.rows else {
                 continue;
             };
-            let expected = self.ask(live)?;
+            let expected = self.link.ask(live.number, &live.shown)?;
             if *rows != expected {
                 let sql = QUERIES[self.known[live.number]].1;
                 return Err(format!(
@@ -548,18 +355,18 @@ impl World<'_> {
                 )
             })
             .collect();
-        wait_for_views(self.store, used.len())?;
-        let before = self.told.load(Ordering::SeqCst);
-        self.write(vec![random_write(rng, self.schema)])?;
+        wait_for_views(self.link, used.len())?;
+        let before = self.link.told();
+        self.link.write(vec![random_write(rng, self.schema)])?;
         counts.commits += 1;
         let mut changed = false;
         for live in self.lives.values() {
-            changed |= live.rows.as_ref() != Some(&self.ask(live)?);
+            changed |= live.rows.as_ref() != Some(&self.link.ask(live.number, &live.shown)?);
         }
         if changed {
             counts.told += 1;
             let begin = Instant::now();
-            while self.told.load(Ordering::SeqCst) == before {
+            while self.link.told() == before {
                 if begin.elapsed() > PATIENCE {
                     return Err("the app was not told of a change".into());
                 }
@@ -572,7 +379,7 @@ impl World<'_> {
         } else {
             counts.not_told += 1;
             let parts = self.take(counts)?;
-            let told = self.told.load(Ordering::SeqCst);
+            let told = self.link.told();
             if parts != 0 || told != before {
                 return Err("the app has noticed a commit that does not concern it".into());
             }
@@ -589,7 +396,7 @@ impl World<'_> {
         for sign in ['+', '-'] {
             // `NULL` stays, and the key does not change.
             let sql = format!("UPDATE {table} SET {column} = {column} {sign} {by}");
-            self.write(vec![(sql, Vec::new())])?;
+            self.link.write(vec![(sql, Vec::new())])?;
             counts.commits += 1;
         }
         if self.take(counts)? != 0 {
@@ -606,7 +413,7 @@ impl World<'_> {
         match rng.below(100) {
             0..=39 => {
                 let writes = 1 + rng.below(4);
-                self.write(
+                self.link.write(
                     (0..writes)
                         .map(|_| random_write(rng, self.schema))
                         .collect(),
@@ -627,7 +434,7 @@ impl World<'_> {
                         (other.number, values.clone())
                     }
                 };
-                let live = self.group.add(number, &shown).map_err(refused)?;
+                let live = self.link.add(number, &shown).map_err(refused)?;
                 *counts
                     .kinds
                     .entry(QUERIES[self.known[number]].0)
@@ -644,12 +451,12 @@ impl World<'_> {
                 if live.is_some() {
                     return Err("two queries have the same number".into());
                 }
-                self.submit(step as u64)?;
+                self.link.submit(step as u64)?;
                 counts.submissions += 1;
                 counts.commits += 1;
                 // While its rows are read.
                 for _ in 0..rng.below(6) {
-                    self.write(vec![random_write(rng, self.schema)])?;
+                    self.link.write(vec![random_write(rng, self.schema)])?;
                     counts.commits += 1;
                 }
             }
@@ -657,7 +464,7 @@ impl World<'_> {
                 let id = *rng.pick(&ids);
                 let number = self.lives[&id].number;
                 let values = self.random_values(rng, number);
-                self.group.change(id, &values).map_err(refused)?;
+                self.link.change(id, &values).map_err(refused)?;
                 let live = self.lives.get_mut(&id).unwrap();
                 counts.changed += 1;
                 if live.rows.is_none() {
@@ -667,10 +474,10 @@ impl World<'_> {
             }
             70..=75 if !ids.is_empty() => {
                 let id = *rng.pick(&ids);
-                self.group.remove(id);
+                self.link.remove(id);
                 self.lives.remove(&id);
                 counts.removed += 1;
-                if self.group.change(id, &[]) != Err(Answer::NotFound) {
+                if self.link.change(id, &[]) != Err(Answer::NotFound) {
                     return Err("a removed query can be changed".into());
                 }
             }
@@ -695,122 +502,83 @@ fn taken_out(query: usize) -> &'static [usize] {
 }
 
 pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
-    let shared = run_with(schema, seed, false, counts)?;
-    let views = run_with(schema, seed, true, counts)
-        .map_err(|err| format!("with a view for each list: {err}"))?;
-    match shared.iter().zip(&views).find(|(one, other)| one != other) {
-        Some((one, other)) => Err(format!(
-            "with shared sources: {one:#?}\nwith a view for each list: {other:#?}"
-        )),
-        None if shared.len() != views.len() => Err("the two runs are different".into()),
-        None => Ok(()),
+    let expected = run_with(schema, seed, Form::Shared, counts)?;
+    for form in [Form::Views, Form::Process] {
+        let found =
+            run_with(schema, seed, form, counts).map_err(|err| format!("{form:?}: {err}"))?;
+        match expected
+            .iter()
+            .zip(&found)
+            .find(|(one, other)| one != other)
+        {
+            Some((one, other)) => {
+                return Err(format!(
+                    "{:?}: {one:#?}\n{form:?}: {other:#?}",
+                    Form::Shared
+                ));
+            }
+            None if expected.len() != found.len() => {
+                return Err(format!("{form:?}: the run is different"));
+            }
+            None => {}
+        }
     }
+    Ok(())
 }
 
-fn run_with(
-    schema: &Schema,
-    seed: u64,
-    lists_as_views: bool,
-    counts: &mut Counts,
-) -> Result<Vec<Recorded>> {
+/// How the app reaches the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Lists share sources without contents.
+    Shared,
+    /// Each list has a view.
+    Views,
+    /// Like `Shared`, but the store is in another process.
+    Process,
+}
+
+fn run_with(schema: &Schema, seed: u64, form: Form, counts: &mut Counts) -> Result<Vec<Recorded>> {
     let mut rng = Rng::new(seed);
-    let dir = TempDir::new();
-    // The changes here are random and know nothing of unique indexes.
-    let tables = schema.tables().map(|(_, table)| table.clone()).collect();
-    let tables = Schema::new(tables, vec![]).map_err(|err| err.to_string())?;
-    let store_schema = StoreSchema::new(tables.clone(), defaults());
-    let settings = Settings {
+    let setup = Setup {
         query_threads: 1 + rng.below(4),
         housekeeping_pause: Duration::from_millis(rng.below(20) as u64),
-        lists_as_views,
-        log: Arc::new(|_, text| eprintln!("log: {text}")),
-        ..Settings::default()
+        lists_as_views: form == Form::Views,
+        rights: match rng.percent(50) {
+            true => 0,
+            false => rng.below(RIGHTS.len()),
+        },
     };
-    let store =
-        store_schema.and_then(|schema| Store::open_unsynced(dir.path(), schema, ME, settings));
-    let store = store.map_err(|err| err.to_string())?;
-    store
-        .create_space(1, OTHER)
-        .map_err(|err| err.to_string())?;
-    store
-        .set_role(1, ME.person, Some(Role::Writer))
-        .map_err(|err| err.to_string())?;
-    let writer = store
-        .install(AppId(2), &RIGHTS[0].grant(&tables), &[])
-        .map_err(|err| err.to_string())?;
-    let rights = if rng.percent(50) {
-        &RIGHTS[0]
-    } else {
-        rng.pick(&RIGHTS)
-    };
-    let grant = rights.grant(&tables);
-    let mut known: Vec<_> = (0..QUERIES.len()).collect();
-    let app = loop {
-        let queries: Vec<_> = (known.iter())
-            .map(|no| Query::new(QUERIES[*no].1, QUERIES[*no].2))
-            .collect();
-        let package = Package {
-            queries: &queries,
-            live: &queries,
-            ..Package::default()
-        };
-        match store.install(APP, &grant, package) {
-            // It needs something that the app may not read.
-            Err(Error::Live { number, .. } | Error::Query { number, .. }) => {
-                known.remove(number);
-            }
-            other => break other.map_err(|err| err.to_string())?,
+    let (mut link, known): (Box<dyn Link>, _) = match form {
+        Form::Shared | Form::Views => {
+            let (link, known) = Here::open(schema, &setup)?;
+            (Box::new(link), known)
+        }
+        Form::Process => {
+            let (link, known) = There::open(&setup, seed)?;
+            (Box::new(link), known)
         }
     };
-    let told = Arc::new(AtomicUsize::new(0));
-    let telling = Arc::clone(&told);
-    let on_changed = move || {
-        telling.fetch_add(1, Ordering::SeqCst);
-    };
-    let group = app.open_group(on_changed);
     let mut world = World {
-        store: &store,
-        schema: &tables,
-        app: &app,
-        writer,
-        group: group.map_err(|answer| format!("no group: {answer:?}"))?,
-        told,
+        link: &mut *link,
+        schema,
         told_before: 0,
         known,
         lives: BTreeMap::new(),
         version: 0,
-        lists_as_views,
+        lists_as_views: setup.lists_as_views,
         record: Vec::new(),
         last: Vec::new(),
     };
     let result = (1..=STEPS)
         .try_for_each(|step| world.step(step, &mut rng, counts))
         .and_then(|()| world.settle(counts));
-    let (races, retries) = store.writer_races();
+    let record = std::mem::take(&mut world.record);
+    let (races, retries) = link.close()?;
     counts.races += races;
     counts.retries += retries;
     if races != 0 || retries != 0 {
         return Err(format!("{races} writer races, {retries} retries"));
     }
     result?;
-    let record = std::mem::take(&mut world.record);
-    drop(world);
-    wait_for_views(&store, 0)?;
     Ok(record)
-}
-
-/// Views go with their last query, but only soon after it.
-fn wait_for_views(store: &Store, count: usize) -> Result {
-    let begin = Instant::now();
-    loop {
-        let views = store.run_unlimited(Box::new(|db| db.list_views()));
-        let views = views.ok_or("the store writes nothing anymore")?;
-        if views.len() == count {
-            return Ok(());
-        }
-        if begin.elapsed() > PATIENCE {
-            return Err(format!("there should be {count} views: {views:?}"));
-        }
-        std::thread::sleep(Duration::from_micros(200));
-    }
 }

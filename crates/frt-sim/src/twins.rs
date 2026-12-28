@@ -1029,7 +1029,8 @@ fn memory_pressure(schema: &Schema, mib: usize) -> Result {
     use frt_store::store::Settings;
     use std::sync::Arc;
 
-    const LIVE: &str = "SELECT id, note FROM tasks";
+    // Needs a view with all rows. A list would not.
+    const LIVE: &str = "SELECT DISTINCT id, note FROM tasks";
     const ROWS: usize = 2048;
     let dir = TempDir::new();
     let settings = Settings {
@@ -1115,8 +1116,12 @@ fn memory_pressure(schema: &Schema, mib: usize) -> Result {
         }
         Ok(bundle.parts.remove(0).change)
     };
-    if !matches!(snapshot()?, LiveChange::Ended(Answer::Busy)) {
-        return Err("global view pressure did not give Busy".into());
+    match snapshot()? {
+        LiveChange::Ended(Answer::Busy) => {}
+        LiveChange::Ended(answer) => {
+            return Err(format!("global view pressure gave {answer:?}, not Busy"));
+        }
+        _ => return Err("the view pool was full, but there are rows".into()),
     }
     store
         .run_unlimited(Box::new(move |db| {

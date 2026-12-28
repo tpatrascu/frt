@@ -311,6 +311,8 @@ SELECT count(*) FROM tasks WHERE space = $1 AND done = $2;
 SELECT space, id, name FROM lists ORDER BY space, id;
 -- query 3:
 SELECT space, id, title, done FROM tasks ORDER BY space, id;
+-- live 0:
+SELECT id, title, done FROM tasks;
 -- statement 0: bool, uint64, uint64
 UPDATE tasks SET done = $1 WHERE space = $2 AND id = $3;
 -- index tasks(title)

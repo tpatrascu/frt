@@ -236,7 +236,7 @@ The library handles most of it. These cases reach the app, and the compiler dema
 
 | Case | Library | App |
 | --- | --- | --- |
-| Too many changes waited (`Reset`) | Loads a snapshot, keeps scroll position and focus | Notices nothing |
+| Too many changes waited | Loads a snapshot, keeps scroll position and focus | Notices nothing |
 | Store ended | Connects again, repeats changes that had no answer | Notices nothing |
 | Right revoked | Empties the affected lists and explains why | Can offer something else |
 | Row deleted while it is displayed | Shows it in grey ([4.4](frt_ui.md#44-when-rows-move-under-the-pointer)) | |

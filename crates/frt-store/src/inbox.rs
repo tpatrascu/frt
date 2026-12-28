@@ -9,15 +9,25 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
 use crate::answer::Answer;
+use frt_ipc::BatchId;
+
 use crate::bundle::{Bundle, LiveId};
 use crate::live::LiveKey;
+use crate::regions::Stored;
 use crate::source::{Done, Failed};
 
 /// The live queries that an app can have.
 pub const MAX_LIVE: usize = 100;
 
 /// Called on the thread that follows changes, so it must only pass on what it gets.
-pub(crate) type Taker = Box<dyn FnOnce(Result<Bundle, Answer>) + Send>;
+pub(crate) type Taker = Box<dyn FnOnce(Result<Bundle<Stored>, Answer>) + Send>;
+
+/// The app asks for a bundle.
+pub(crate) struct Take {
+    /// Batches that it no longer uses.
+    pub(crate) released: Vec<BatchId>,
+    pub(crate) taker: Taker,
+}
 
 /// Somebody has woken the thread since it last looked.
 const WOKEN: u8 = 1;
@@ -85,7 +95,9 @@ struct State {
     /// The keys that queries should have now, or `None` if they should go. Only what has changed.
     wishes: BTreeMap<LiveId, Option<Arc<LiveKey>>>,
     ended: Vec<Ended>,
-    take: Option<Taker>,
+    take: Option<Take>,
+    /// Released by an app that takes the rest of a bundle.
+    released: Vec<BatchId>,
     /// From the call until its answer.
     taking: bool,
     /// The app does not need the group anymore, or it has failed.
@@ -111,7 +123,8 @@ impl State {
 pub(crate) struct News {
     pub(crate) wishes: BTreeMap<LiveId, Option<Arc<LiveKey>>>,
     pub(crate) ended: Vec<Ended>,
-    pub(crate) take: Option<Taker>,
+    pub(crate) take: Option<Take>,
+    pub(crate) released: Vec<BatchId>,
     pub(crate) closed: bool,
 }
 
@@ -191,7 +204,12 @@ impl Inbox {
         }
     }
 
-    pub(crate) fn take(&self, taker: Taker) {
+    /// Does not wake the thread, because nothing waits for it.
+    pub(crate) fn release(&self, batches: Vec<BatchId>) {
+        self.state().released.extend(batches);
+    }
+
+    pub(crate) fn take(&self, released: Vec<BatchId>, taker: Taker) {
         let mut state = self.state();
         let refused = if let Some(answer) = state.refusal() {
             answer
@@ -199,7 +217,7 @@ impl Inbox {
             Answer::Busy
         } else {
             state.taking = true;
-            state.take = Some(taker);
+            state.take = Some(Take { released, taker });
             drop(state);
             self.wake.wake();
             return;
@@ -229,7 +247,7 @@ impl Inbox {
     pub(crate) fn fail(&self) -> Option<Taker> {
         let mut state = self.state();
         (state.closed, state.failed) = (true, true);
-        state.take.take()
+        state.take.take().map(|take| take.taker)
     }
 
     pub(crate) fn news(&self) -> News {
@@ -238,6 +256,7 @@ impl Inbox {
             wishes: std::mem::take(&mut state.wishes),
             ended: std::mem::take(&mut state.ended),
             take: state.take.take(),
+            released: std::mem::take(&mut state.released),
             closed: state.closed,
         }
     }
@@ -250,7 +269,7 @@ impl Inbox {
         drop(state);
         drop(ended);
         if let Some(take) = take {
-            take(Err(Answer::Closed));
+            (take.taker)(Err(Answer::Closed));
         }
     }
 

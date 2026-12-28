@@ -24,8 +24,8 @@ use frt_sync::value::{Key, Row, row_bytes};
 use crate::answer::{Answer, answer, answer_to_preparing_again};
 use crate::app::{Checker, Failure, Inner};
 use crate::batch::{
-    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Pending,
-    Previewed, Reject, RowStep, Submitted, column_name, first_space, rejected, translate,
+    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Previewed,
+    Reject, RowStep, Submitted, Tell, Teller, column_name, first_space, rejected, translate,
 };
 use crate::follow::Follower;
 use crate::grant::Rights;
@@ -189,7 +189,8 @@ impl Writer {
         }
     }
 
-    fn add(&self, source: Source, limit: usize, job: Job) -> Result<(), Answer> {
+    /// The `job` is only made if there is room for it.
+    fn add(&self, source: Source, limit: usize, job: impl FnOnce() -> Job) -> Result<(), Answer> {
         let mut queues = lock(&self.queues);
         if queues.closing || self.own.must_reopen() {
             return Err(Answer::Closed);
@@ -198,7 +199,7 @@ impl Writer {
         if jobs.len() >= limit {
             return Err(Answer::Busy);
         }
-        jobs.push_back(job);
+        jobs.push_back(job());
         queues.turns.wait(source);
         drop(queues);
         self.work.notify_one();
@@ -226,7 +227,7 @@ impl Writer {
                 let _ = sender.send(job(&own));
             }
         });
-        self.add(source, usize::MAX, job)?;
+        self.add(source, usize::MAX, || job)?;
         Ok(receiver)
     }
 
@@ -235,33 +236,37 @@ impl Writer {
         app: &Arc<Inner>,
         (session, number): (u64, u64),
         batch: ChangeBatch,
-    ) -> Result<Pending, Answer> {
+        tell: Tell<Submitted>,
+    ) -> Result<(), Answer> {
         if number == 0 {
             return Err(Answer::Invalid);
         }
         let save = move |this: &Self, call: &mut Call<'_>, batch: &ChangeBatch| {
             this.save(call, (session, number), batch)
         };
-        Self::send(this, app, Source::App(app.id), batch, save)
+        Self::send(this, app, Source::App(app.id), batch, save, tell)
     }
 
     pub(crate) fn preview(
         this: &Arc<Self>,
         app: &Arc<Inner>,
         batch: ChangeBatch,
-    ) -> Result<Pending<Previewed>, Answer> {
+        tell: Tell<Previewed>,
+    ) -> Result<(), Answer> {
         let look = |this: &Self, call: &mut Call<'_>, batch: &ChangeBatch| this.look(call, batch);
-        Self::send(this, app, Source::Preview(app.id), batch, look)
+        Self::send(this, app, Source::Preview(app.id), batch, look, tell)
     }
 
-    /// Let the thread do something with a batch, once it is the turn of `source`.
+    /// Let the thread do something with a batch, once it is the turn of `source`. Nobody is told if
+    /// this fails.
     fn send<T: Outcome>(
         this: &Arc<Self>,
         app: &Arc<Inner>,
         source: Source,
         batch: ChangeBatch,
         work: impl Fn(&Self, &mut Call<'_>, &ChangeBatch) -> Result<T, Refusal> + Send + 'static,
-    ) -> Result<Pending<T>, Answer> {
+        tell: Tell<T>,
+    ) -> Result<(), Answer> {
         if this.own.must_reopen() {
             return Err(Answer::Closed);
         }
@@ -269,18 +274,16 @@ impl Writer {
             return Err(Answer::Revoked);
         }
         app.check_params(&batch)?;
-        let (sender, receiver) = channel();
-        let pending = Pending { answer: receiver };
         if batch.is_too_large() {
-            let _ = sender.send(Ok(T::rejected(Reject::TooLarge)));
-            return Ok(pending);
+            tell(Ok(T::rejected(Reject::TooLarge)));
+            return Ok(());
         }
         if !app.shared.takes_change(this.limits.batch_rate) {
             return Err(Answer::Busy);
         }
         let writer = Arc::clone(this);
         let app = Arc::clone(app);
-        let job = Box::new(move || {
+        let job = move |teller: Teller<T>| {
             let answer = catch_unwind(AssertUnwindSafe(|| {
                 writer.answer(&app, |call| work(&writer, call, &batch))
             }));
@@ -297,10 +300,12 @@ impl Writer {
                 app.write_text(&reason);
                 Err(answer)
             });
-            let _ = sender.send(answer);
-        });
-        this.add(source, MAX_WAITING, job)?;
-        Ok(pending)
+            teller.tell(answer);
+        };
+        this.add(source, MAX_WAITING, || {
+            let teller = Teller::new(tell);
+            Box::new(move || job(teller))
+        })
     }
 
     fn answer<T: Outcome>(

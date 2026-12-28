@@ -8,7 +8,7 @@ use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -17,9 +17,10 @@ use fdb::{CancelToken, ExecBatch, PreparedStatement, SqlBatchStream};
 
 use crate::answer::{Answer, answer, answer_to_preparing_again, is_outdated};
 use crate::app::{Inner, REPEATS, UserSession};
-use crate::grant::AppId;
+use crate::grant::{AppId, Rights};
 use crate::housekeeping::Housekeeping;
 use crate::limits::{Deadline, Deadlines};
+use crate::regions::divide;
 
 /// Queries of an app that can hold a version of the database or rows that nobody has read.
 const MAX_OPEN: usize = 4;
@@ -40,6 +41,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Output {
     version: Option<u64>,
     batch: Option<ExecBatch>,
+    /// With which the batch was read.
+    rights: Option<Arc<Rights>>,
+}
+
+/// Rows on their way to an app.
+pub(crate) struct Found {
+    pub(crate) version: u64,
+    /// With which they were read.
+    pub(crate) rights: Arc<Rights>,
+    pub(crate) batch: ExecBatch,
+}
+
+/// Why a [`Sink`] has not taken some rows.
+pub(crate) enum Refused {
+    /// The app has to release something first. Then the same rows come again.
+    Full(Box<Found>),
+    Failed(Answer),
+}
+
+/// Rows that wait for room, and the result of their query if it has computed everything.
+struct Held {
+    found: Found,
+    result: Option<Result<(), Answer>>,
+}
+
+/// Where the rows of a query go if there is no [`QueryRows`]. Called on the threads for queries, one
+/// call after the other. Nothing is called anymore once the app has ended the query.
+pub(crate) trait Sink: Send {
+    /// Returns how much of what the app has allowed this has used up.
+    fn rows(&mut self, found: Found) -> Result<u64, Refused>;
+
+    /// Nothing follows. The version is not known if the query has not begun.
+    fn end(&mut self, version: Option<u64>, result: Result<(), Answer>);
 }
 
 /// What a thread computes for a live query. Gets the token that ends it.
@@ -48,6 +82,9 @@ pub(crate) type Job = Box<dyn FnOnce(CancelToken) -> Task + Send>;
 enum What {
     /// A registered query, for a [`QueryRows`].
     Query,
+    /// The same for somebody who does not wait for it. Its batches are divided into parts of so many
+    /// bytes.
+    Stream(Mutex<Box<dyn Sink>>, usize),
     /// Reports its result itself. Taken by the thread that begins with it.
     Job(Mutex<Option<Job>>),
 }
@@ -60,7 +97,62 @@ struct Call {
     token: CancelToken,
     /// Nobody waits for the result, so its failure is not worth a line in the log.
     unwanted: AtomicBool,
+    held: Mutex<Option<Held>>,
+    /// The version of the rows, once a [`What::Stream`] knows it.
+    version: OnceLock<u64>,
+    /// The app has ended a [`What::Stream`], or its sink knows the end.
+    ended: AtomicBool,
     output: Mutex<Output>,
+}
+
+impl Call {
+    /// Those of the app now, if somebody has to compare them later.
+    fn rights(&self) -> Option<Arc<Rights>> {
+        let all = matches!(self.what, What::Stream(..)).then(|| self.app.own.keep_rights());
+        all.and_then(|all| all.get(&self.app.id).cloned())
+    }
+
+    /// What a stream has computed for its sink.
+    fn found(&self, output: &mut Output) -> Option<Found> {
+        if !matches!(self.what, What::Stream(..)) {
+            return None;
+        }
+        if let Some(version) = output.version {
+            let _ = self.version.set(version);
+        }
+        Some(Found {
+            version: self.version.get().copied()?,
+            batch: output.batch.take()?,
+            // Without them, the app is gone. The stream learns that itself.
+            rights: output.rights.take()?,
+        })
+    }
+
+    /// Give rows to the sink. Returns how much of what is allowed they use up.
+    fn pass_on(&self, found: Found) -> Result<i64, Refused> {
+        let What::Stream(sink, _) = &self.what else {
+            return Ok(0);
+        };
+        if self.ended.load(Ordering::Acquire) {
+            return Ok(0);
+        }
+        let used = catch_unwind(AssertUnwindSafe(|| lock(sink).rows(found)));
+        let used = used.unwrap_or_else(|_| {
+            self.app.write_text("panic while passing on rows");
+            Err(Refused::Failed(Answer::Internal))
+        })?;
+        Ok(i64::try_from(used).unwrap_or(i64::MAX))
+    }
+
+    /// Tell the sink of a stream, unless it knows it or the app does not care anymore.
+    fn end(&self, result: Result<(), Answer>) {
+        if let What::Stream(sink, _) = &self.what
+            && !self.ended.swap(true, Ordering::AcqRel)
+        {
+            let version = self.version.get().copied();
+            let _ = catch_unwind(AssertUnwindSafe(|| lock(sink).end(version, result)));
+        }
+    }
 }
 
 pub(crate) type Task = Pin<Box<dyn Future<Output = Result<(), Answer>> + Send>>;
@@ -91,6 +183,9 @@ struct Running {
     cancelled: bool,
     /// Nobody will read the rest.
     abandoned: bool,
+    /// Its rows have to wait until the app releases others, which it has done so often.
+    stuck: bool,
+    releases: u64,
     /// How many bytes the receiver still allows. The last batch can exceed it.
     allowed: i64,
     unread: VecDeque<(ExecBatch, usize)>,
@@ -102,7 +197,8 @@ struct Running {
 
 impl Running {
     fn can_go_on(&self) -> bool {
-        self.cancelled || (self.allowed > 0 && self.unread_bytes < MAX_UNREAD_BYTES)
+        let allowed = self.allowed > 0 && self.unread_bytes < MAX_UNREAD_BYTES;
+        self.cancelled || (allowed && !self.stuck)
     }
 
     /// Whether it can have a transaction.
@@ -315,8 +411,13 @@ impl Reader {
                 query.changed.notify_all();
             });
         }
+        let calls = all.queries.values().map(|query| Arc::clone(&query.call));
+        let calls: Vec<_> = calls.collect();
         drop(all);
         drop(tasks);
+        for call in calls {
+            call.end(Err(Answer::Closed));
+        }
     }
 
     pub(crate) fn start(
@@ -334,6 +435,23 @@ impl Reader {
             id,
             version: None,
             over: false,
+        })
+    }
+
+    /// The same for a `sink`. It may use up `allowed` in its own unit.
+    pub(crate) fn start_stream(
+        this: &Arc<Self>,
+        app: &Arc<Inner>,
+        number: usize,
+        params: Vec<fdb::Value>,
+        allowed: i64,
+        (sink, most): (Box<dyn Sink>, usize),
+    ) -> Result<StreamHandle, Answer> {
+        let what = What::Stream(Mutex::new(sink), most);
+        let id = this.add(app, what, (number, params), allowed)?;
+        Ok(StreamHandle {
+            reader: Arc::clone(this),
+            id,
         })
     }
 
@@ -360,6 +478,7 @@ impl Reader {
         allowed: i64,
     ) -> Result<u64, Answer> {
         let is_job = matches!(what, What::Job(_));
+        let is_read = matches!(what, What::Query);
         let mut all = lock(&self.all);
         if all.closing {
             return Err(Answer::Closed);
@@ -382,6 +501,9 @@ impl Reader {
                 params,
                 token: CancelToken::new(),
                 unwanted: AtomicBool::new(false),
+                held: Mutex::default(),
+                version: OnceLock::new(),
+                ended: AtomicBool::new(false),
                 output: Mutex::default(),
             }),
             state: State::Waiting,
@@ -389,8 +511,10 @@ impl Reader {
             time: app.shared.query_time(),
             open: None,
             cancelled: false,
-            // Nobody reads anything from a job, so it is forgotten once it is over.
-            abandoned: is_job,
+            // Nobody reads anything from the others, so they are forgotten once they are over.
+            abandoned: !is_read,
+            stuck: false,
+            releases: 0,
             allowed,
             unread: VecDeque::new(),
             unread_bytes: 0,
@@ -430,6 +554,31 @@ impl Reader {
         self.work.notify_one();
     }
 
+    fn allow(&self, id: u64, amount: u64) {
+        let amount = i64::try_from(amount).unwrap_or(i64::MAX);
+        lock(&self.all).change(id, |query| {
+            query.allowed = query.allowed.saturating_add(amount);
+        });
+        self.work.notify_one();
+    }
+
+    /// End a query whose result nobody wants anymore.
+    fn abandon(&self, id: u64) {
+        let mut all = lock(&self.all);
+        let running = all.change(id, |query| {
+            query.abandoned = true;
+            query.cancelled = true;
+            query.call.unwanted.store(true, Ordering::Relaxed);
+            query.call.ended.store(true, Ordering::Release);
+            query.call.token.cancel();
+            !matches!(query.state, State::Waiting | State::Over)
+        });
+        let removed = (running == Some(false)).then(|| all.remove(id));
+        drop(all);
+        drop(removed);
+        self.work.notify_one();
+    }
+
     /// What a thread does until the end.
     fn work(self: &Arc<Self>) {
         let mut all = lock(&self.all);
@@ -441,46 +590,66 @@ impl Reader {
             let chosen = all.change(id, |query| {
                 query.state = State::Running;
                 let task = query.task.take();
-                (Arc::clone(&query.call), task, query.time)
+                (Arc::clone(&query.call), task, query.time, query.releases)
             });
             // Whoever has started this query woke only one thread.
             if all.choose(self.threads).is_some() {
                 self.work.notify_one();
             }
-            let Some((call, task, time)) = chosen else {
+            let Some((call, task, time, releases)) = chosen else {
                 continue;
             };
             drop(all);
 
-            let (mut task, open) = match task {
-                Some(task) => (task, None),
+            let held = lock(&call.held).take();
+            let (mut task, mut open) = (task, None);
+            let (mut result, used, output, found) = match held {
+                Some(Held { found, result }) => {
+                    (result, Duration::ZERO, Output::default(), Some(found))
+                }
                 None => {
-                    let reader = Arc::downgrade(self);
-                    let end = move || {
-                        if let Some(reader) = Weak::upgrade(&reader) {
-                            reader.cancel(id);
+                    let mut running = task.take().unwrap_or_else(|| {
+                        open = Some(self.end_later(id));
+                        let job = match &call.what {
+                            What::Query | What::Stream(..) => None,
+                            What::Job(job) => lock(job).take(),
+                        };
+                        match job {
+                            Some(job) => job(call.token.clone()),
+                            None => Box::pin(run(Arc::clone(&call))),
                         }
-                    };
-                    let open = self.deadlines.at(Instant::now() + self.open_time, end);
-                    let job = match &call.what {
-                        What::Query => None,
-                        What::Job(job) => lock(job).take(),
-                    };
-                    let task = match job {
-                        Some(job) => job(call.token.clone()),
-                        None => Box::pin(run(Arc::clone(&call))),
-                    };
-                    (task, Some(open))
+                    });
+                    let (result, used) = self.compute(&call, &mut running, time);
+                    task = Some(running);
+                    let mut output = std::mem::take(&mut *lock(&call.output));
+                    let found = call.found(&mut output);
+                    (result, used, output, found)
                 }
             };
-            let (result, used) = self.compute(&call, &mut task, time);
-            let mut task = Some(task);
             if result.is_some() {
                 // Gives the version free before the receiver learns that the query is over.
-                let old = task.take();
-                let _ = catch_unwind(AssertUnwindSafe(|| drop(old)));
+                discard(&mut task);
             }
-            let output = std::mem::take(&mut *lock(&call.output));
+            let mut stuck = false;
+            let passed = found.map_or(Ok(0), |found| call.pass_on(found));
+            let taken = passed.unwrap_or_else(|refused| {
+                match refused {
+                    Refused::Full(found) if !call.token.is_cancelled() => {
+                        stuck = true;
+                        let result = result.take();
+                        *lock(&call.held) = Some(Held {
+                            found: *found,
+                            result,
+                        });
+                    }
+                    Refused::Full(_) => result = Some(Err(Answer::Timeout)),
+                    Refused::Failed(answer) => result = Some(Err(answer)),
+                }
+                0
+            });
+            if result.is_some() {
+                discard(&mut task);
+            }
 
             all = lock(&self.all);
             // Closing has cancelled it, and not a limit.
@@ -494,6 +663,9 @@ impl Reader {
             let abandoned = all.change(id, |query| {
                 query.time = query.time.saturating_sub(used);
                 query.version = query.version.or(output.version);
+                query.allowed = query.allowed.saturating_sub(taken);
+                // Unless the app has released something meanwhile.
+                query.stuck = stuck && query.releases == releases;
                 if let Some(batch) = output.batch {
                     let bytes = batch.batch.get_array_memory_size();
                     query.allowed =
@@ -515,13 +687,24 @@ impl Reader {
                 query.abandoned && query.state == State::Over
             });
             let removed = (abandoned == Some(true)).then(|| all.remove(id));
-            if finished.is_some() || removed.is_some() {
+            if let Some(result) = result {
                 // Rows that nobody has read can be large, and a deadline has a lock of its own.
                 drop(all);
                 drop((finished, removed));
+                call.end(result);
                 all = lock(&self.all);
             }
         }
+    }
+
+    /// Ends a query that is open for too long.
+    fn end_later(self: &Arc<Self>, id: u64) -> Deadline {
+        let reader = Arc::downgrade(self);
+        self.deadlines.at(Instant::now() + self.open_time, move || {
+            if let Some(reader) = Weak::upgrade(&reader) {
+                reader.cancel(id);
+            }
+        })
     }
 
     /// Compute the next batch. Returns the result if there is none, and the time used.
@@ -554,6 +737,12 @@ impl Reader {
         };
         (result, begin.elapsed())
     }
+}
+
+/// There can be a panic in it, if there was one before.
+fn discard(task: &mut Option<Task>) {
+    let old = task.take();
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(old)));
 }
 
 /// Lets the thread go. The query goes on when a thread polls it again.
@@ -634,6 +823,7 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
     session.set_limits(&call.app.shared)?;
     let mut attempt = 0;
     loop {
+        let mut rights = call.rights();
         let begun = {
             let last = attempt == REPEATS;
             let _unchanged = last.then(|| call.app.own.keep_rights());
@@ -649,14 +839,28 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
             }
             Err(failure) => return Err(failure),
         };
+        let put = |batch, rights: &Option<Arc<Rights>>| {
+            let mut output = lock(&call.output);
+            (output.batch, output.rights) = (batch, rights.clone());
+        };
         lock(&call.output).version = Some(begun.version);
         let (mut stream, mut next, mut more) = (begun.stream, begun.first, begun.more);
         while let Some(batch) = next {
-            lock(&call.output).batch = Some(batch);
+            let mut parts = match call.what {
+                What::Stream(_, most) => divide(batch, most),
+                _ => vec![batch],
+            };
+            let last = parts.pop();
+            for part in parts {
+                put(Some(part), &rights);
+                Pause::new().await;
+            }
+            put(last, &rights);
             if !more {
                 break;
             }
             Pause::new().await;
+            rights = call.rights();
             (next, more) = match next_and_more(&mut stream) {
                 Ok(found) => found,
                 Err(err) if is_outdated(&err) => {
@@ -751,6 +955,37 @@ impl JobHandle {
     }
 }
 
+/// A query whose rows go to a [`Sink`]. Dropping it ends the query.
+pub(crate) struct StreamHandle {
+    reader: Arc<Reader>,
+    id: u64,
+}
+
+impl StreamHandle {
+    pub(crate) fn allow(&self, amount: u64) {
+        self.reader.allow(self.id, amount);
+    }
+
+    /// The app has released something, so there may be room now.
+    pub(crate) fn released(&self) {
+        lock(&self.reader.all).change(self.id, |query| {
+            query.releases += 1;
+            query.stuck = false;
+        });
+        self.reader.work.notify_one();
+    }
+
+    pub(crate) fn is_over(&self) -> bool {
+        !lock(&self.reader.all).queries.contains_key(&self.id)
+    }
+}
+
+impl Drop for StreamHandle {
+    fn drop(&mut self) {
+        self.reader.abandon(self.id);
+    }
+}
+
 /// The rows of a query, as a stream of batches. Dropping it ends the query.
 pub struct QueryRows {
     reader: Arc<Reader>,
@@ -801,11 +1036,7 @@ impl QueryRows {
     /// Allow so many bytes more. The query pauses when all are used up. The last batch can exceed
     /// them, and the excess is taken from what is allowed next.
     pub fn allow(&self, bytes: u64) {
-        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-        lock(&self.reader.all).change(self.id, |query| {
-            query.allowed = query.allowed.saturating_add(bytes);
-        });
-        self.reader.work.notify_one();
+        self.reader.allow(self.id, bytes);
     }
 
     /// The commit whose rows the query shows, and no later one. Known as soon as
@@ -817,21 +1048,9 @@ impl QueryRows {
 
 impl Drop for QueryRows {
     fn drop(&mut self) {
-        if self.over {
-            return;
+        if !self.over {
+            self.reader.abandon(self.id);
         }
-        let mut all = lock(&self.reader.all);
-        let running = all.change(self.id, |query| {
-            query.abandoned = true;
-            query.cancelled = true;
-            query.call.unwanted.store(true, Ordering::Relaxed);
-            query.call.token.cancel();
-            !matches!(query.state, State::Waiting | State::Over)
-        });
-        let removed = (running == Some(false)).then(|| all.remove(self.id));
-        drop(all);
-        drop(removed);
-        self.reader.work.notify_one();
     }
 }
 
