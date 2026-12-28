@@ -6,14 +6,15 @@ use std::ops::ControlFlow;
 use fdb_query::local::LocalTable;
 use fdb_query::types::DataType;
 use sqlparser::ast::{
-    self, BinaryOperator, Distinct, Expr, GroupByExpr, InTarget, OrderBy, OrderByKind, Select,
-    SetExpr, Statement, TableFactor, ValueWithSpan, Visit, Visitor,
+    self, BinaryOperator, Distinct, Expr, GroupByExpr, Ident, InTarget, OrderBy, OrderByKind,
+    Select, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, ValueWithSpan, Visit,
+    VisitMut, Visitor, VisitorMut,
 };
 use sqlparser::tokenizer::Span;
 
 use crate::error::{Error, Result};
 use crate::params::Translated;
-use crate::sql::{name_of, parse_one, with_deep_stack, without_parentheses};
+use crate::sql::{check_complete, name_of, parse_one, with_deep_stack, without_parentheses};
 
 /// The functions of fdb that compute one value from several rows.
 pub(crate) const TOTALS: [&str; 24] = [
@@ -71,6 +72,21 @@ pub enum Test {
     GreaterOrEqual(usize),
 }
 
+/// The query that delivers the changes for all lists that differ only in the values of their
+/// [conditions](Split::conditions).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Followed {
+    /// The only table of the list.
+    pub table: String,
+    /// First a column for each condition, and then those of the list.
+    pub sql: String,
+    /// What the store checks in the first columns. Empty if the source is the list itself.
+    pub conditions: Vec<Condition>,
+    /// The parameters of the list that the source needs, as positions in [`Translated::params`].
+    /// The first one is `$1` in [`Self::sql`].
+    pub params: Vec<usize>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Extraction {
     /// A list: columns, expressions and `WHERE` over one table. The store follows it without the
@@ -117,6 +133,88 @@ pub fn split(query: &Translated, tables: &[LocalTable]) -> Result<Split> {
         })
     })
     .map_err(|err| query.original(err))
+}
+
+/// How the store follows a query with this [`split`]. `None` if it is not a [list](Extraction::Filter).
+///
+/// If something else in the query can fail for a row, such as a division, nothing is taken out.
+/// Otherwise a row of one list could end all others.
+pub fn followed(
+    query: &Translated,
+    split: &Split,
+    tables: &[LocalTable],
+) -> Result<Option<Followed>> {
+    if split.extraction != Extraction::Filter {
+        return Ok(None);
+    }
+    with_deep_stack(|| {
+        let mut statement = parse_one(&query.sql)?;
+        let found = match &statement {
+            Statement::Query(parsed) => list(parsed),
+            _ => None,
+        };
+        let Some((_, table)) = found else {
+            return Ok(None);
+        };
+        let whole = Followed {
+            table: table.clone(),
+            sql: query.sql.clone(),
+            conditions: Vec::new(),
+            params: (0..query.params.len()).collect(),
+        };
+        let Statement::Query(parsed) = &mut statement else {
+            return Ok(None);
+        };
+        let SetExpr::Select(select) = &mut *parsed.body else {
+            return Ok(None);
+        };
+        let mut rest = Vec::new();
+        for part in select.selection.iter().flat_map(connected_by_and) {
+            let taken = condition(part).is_some_and(|one| split.conditions.contains(&one));
+            if !taken {
+                rest.push(part.clone());
+            }
+        }
+        let mut failing = Failing {
+            table: tables.iter().find(|known| known.name() == table),
+            types: query.types(),
+        };
+        let can_fail = select.projection.visit(&mut failing).is_break()
+            || rest.visit(&mut failing).is_break()
+            || rest.iter().any(|part| failing.is_text(part));
+        if split.conditions.is_empty() || can_fail {
+            return Ok(Some(whole));
+        }
+        select.selection = (rest.into_iter())
+            .map(|part| Expr::Nested(Box::new(part)))
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: BinaryOperator::And,
+                right: Box::new(right),
+            });
+        // No name twice, whatever the list calls its columns.
+        let text = query.sql.to_ascii_lowercase();
+        let mut prefix = String::from("frt_");
+        while text.contains(&prefix) {
+            prefix.push('_');
+        }
+        let columns = split.conditions.iter().enumerate();
+        let columns = columns.map(|(no, condition)| SelectItem::ExprWithAlias {
+            expr: Expr::Identifier(Ident::with_quote('"', &condition.column)),
+            alias: Ident::new(format!("{prefix}{no}")),
+        });
+        select.projection.splice(0..0, columns.collect::<Vec<_>>());
+        let mut numbers = Renumbered(Vec::new());
+        let _ = select.visit(&mut numbers);
+        let sql = statement.to_string();
+        check_complete(&sql, &statement)?;
+        Ok(Some(Followed {
+            table,
+            sql,
+            conditions: split.conditions.clone(),
+            params: numbers.0,
+        }))
+    })
 }
 
 /// The query and the name of its table, if it is a list.
@@ -332,6 +430,125 @@ impl Visitor for MoreRows {
             if function.over.is_some() || TOTALS.contains(&name.trim_matches('"')) {
                 return ControlFlow::Break(());
             }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Finds what could fail for some rows. Everything that is not known counts.
+struct Failing<'a> {
+    table: Option<&'a LocalTable>,
+    types: Vec<DataType>,
+}
+
+impl Failing<'_> {
+    /// Whether these can be compared for every row. fdb reads a text as a number or a time if it is
+    /// compared with one, which fails for most texts.
+    fn are_comparable<'a>(&self, exprs: impl IntoIterator<Item = &'a Expr>) -> bool {
+        let (mut text, mut other) = (false, false);
+        for expr in exprs {
+            match self.is_text(expr) {
+                true => text = true,
+                // The same for every row.
+                false if is_text_or_null(expr) => {}
+                false => other = true,
+            }
+        }
+        !(text && other)
+    }
+
+    /// Whether it is a text that is not written in the query. An unknown column counts as one.
+    fn is_text(&self, expr: &Expr) -> bool {
+        let data_type = match (number(expr), column_of(expr)) {
+            (Some(no), _) => self.types.get(no).copied(),
+            (None, Some(name)) => {
+                let mut columns = self.table.iter().flat_map(|table| table.columns());
+                let column = columns.find(|column| column.name == name);
+                column.map(|column| column.data_type)
+            }
+            (None, None) => return false,
+        };
+        data_type.is_none_or(|ty| ty == DataType::VarChar)
+    }
+}
+
+fn is_text_or_null(expr: &Expr) -> bool {
+    use ast::Value::{EscapedStringLiteral, Null, SingleQuotedString};
+    match without_parentheses(expr) {
+        Expr::Value(value) => matches!(
+            value.value,
+            Null | SingleQuotedString(_) | EscapedStringLiteral(_)
+        ),
+        _ => false,
+    }
+}
+
+impl Visitor for Failing<'_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        use BinaryOperator::{And, Eq, Gt, GtEq, Lt, LtEq, NotEq, Or};
+        let is_safe = match expr {
+            Expr::BinaryOp {
+                left,
+                op: And | Or,
+                right,
+            } => !self.is_text(left) && !self.is_text(right),
+            Expr::BinaryOp {
+                left,
+                op: Eq | NotEq | Lt | LtEq | Gt | GtEq,
+                right,
+            }
+            | Expr::IsDistinctFrom(left, right)
+            | Expr::IsNotDistinctFrom(left, right) => self.are_comparable([&**left, &**right]),
+            Expr::In {
+                expr,
+                target: InTarget::List(list),
+                ..
+            } => self.are_comparable(list.iter().chain([&**expr])),
+            Expr::Between {
+                expr, low, high, ..
+            } => self.are_comparable([&**expr, &**low, &**high]),
+            Expr::UnaryOp {
+                op: UnaryOperator::Not,
+                expr,
+            }
+            | Expr::IsTrue(expr)
+            | Expr::IsNotTrue(expr)
+            | Expr::IsFalse(expr)
+            | Expr::IsNotFalse(expr)
+            | Expr::IsUnknown(expr)
+            | Expr::IsNotUnknown(expr) => !self.is_text(expr),
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::Nested(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_) => true,
+            _ => false,
+        };
+        if is_safe {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    }
+}
+
+/// Gives the parameters that are left new numbers, in the order of the text.
+struct Renumbered(Vec<usize>);
+
+impl VisitorMut for Renumbered {
+    type Break = ();
+
+    fn pre_visit_value(&mut self, value: &mut ValueWithSpan) -> ControlFlow<()> {
+        if let Some(old) = number_of(value) {
+            let known = self.0.iter().position(|no| *no == old);
+            let new = known.unwrap_or_else(|| {
+                self.0.push(old);
+                self.0.len() - 1
+            });
+            value.value = ast::Value::Placeholder(format!("${}", new + 1));
         }
         ControlFlow::Continue(())
     }

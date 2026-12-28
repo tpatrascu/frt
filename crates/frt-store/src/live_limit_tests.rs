@@ -346,8 +346,9 @@ fn a_result_that_is_too_large_ends_alone() {
     test.seen.load(&test.group, small);
     // 15 MB for each. Four fit into what can be ready, and a fifth one does not.
     test.insert_long(1_000, 150, 100_000);
+    // Lists would read their rows one after the other, so the app could take them in between.
     let held = test.store.follower().hold.lock().unwrap();
-    let lives = [0; 5].map(|no| test.group.add(no, &[]).unwrap());
+    let lives = [1; 5].map(|no| test.group.add(no, &[]).unwrap());
     drop(held);
     let group = &test.group;
     test.seen.until(group, |seen| {

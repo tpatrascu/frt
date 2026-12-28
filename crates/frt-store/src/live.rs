@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 
-use frt_sync::value::Value;
+use frt_sync::value::{Row, Value};
 
 use crate::answer::Answer;
 use crate::app::Inner;
@@ -11,12 +11,31 @@ use crate::bundle::{Bundle, LiveId};
 use crate::follow::Follower;
 use crate::inbox::Inbox;
 pub use crate::inbox::MAX_LIVE;
+use crate::lists::Filter;
 
 /// Source identity within one group. Value compares floating point parameters by their bits.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct LiveKey {
     pub(crate) number: usize,
     pub(crate) params: Vec<Value>,
+    /// If it is a list, which rows of its source belong to it.
+    pub(crate) list: Option<Filter>,
+    /// The values of the source. Lists that have the same share it.
+    pub(crate) source_params: Vec<Value>,
+}
+
+impl LiveKey {
+    pub(crate) fn shares_source(&self, other: &Self) -> bool {
+        self.number == other.number && self.source_params == other.source_params
+    }
+
+    /// What this query has of a row of its source.
+    pub(crate) fn choose<'a>(&self, row: &'a Row) -> Option<&'a [Value]> {
+        match &self.list {
+            Some(filter) => filter.choose(row),
+            None => Some(row),
+        }
+    }
 }
 
 /// All live queries of an app. Dropping it ends them.

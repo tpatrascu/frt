@@ -30,5 +30,5 @@ pub use key::Uniqueness;
 pub use params::{Param, ParamType, Positional, Translated};
 pub use query::{Rows, Source};
 pub use schema::{AppSchema, ColumnDef, Merge, SyncMode, TableDef};
-pub use split::{Condition, Extraction, Split, Test};
+pub use split::{Condition, Extraction, Followed, Split, Test};
 pub use staged::{KeyPart, Staged};

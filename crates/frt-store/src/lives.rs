@@ -76,10 +76,13 @@ pub(crate) enum Step {
 }
 
 impl Now {
+    /// Rows of its source.
     fn add(&mut self, commit: u64, rows: &Weighted) {
         if commit > self.from {
             for (row, weight) in rows {
-                self.waiting.add(row, *weight);
+                if let Some(row) = self.key.choose(row) {
+                    self.waiting.add(row, *weight);
+                }
             }
         }
     }
@@ -181,6 +184,13 @@ impl Live {
         }
     }
 
+    /// Its source is there, but has no rows. So they have to be read.
+    pub(crate) fn opened(&mut self) {
+        if let Some(next) = &mut self.next {
+            next.step = Step::Waiting { asleep: false };
+        }
+    }
+
     /// The new rows are there.
     pub(crate) fn loaded(&mut self, source: u64, snapshot: Snapshot) {
         let Some(next) = &mut self.next else {
@@ -213,11 +223,19 @@ impl Live {
             now.add(commit, rows);
         }
         let next = (self.next.as_mut()).filter(|next| next.source == Some(source));
-        match next.map(|next| &mut next.step) {
-            Some(Step::Ready { now, .. }) => now.add(commit, rows),
-            Some(Step::Loading { changes, bytes, .. }) => {
-                *bytes += rows.iter().map(|(row, _)| memory_of(row)).sum::<usize>();
-                changes.push((commit, rows.clone()));
+        let Some(Next { key, step, .. }) = next else {
+            return;
+        };
+        match step {
+            Step::Ready { now, .. } => now.add(commit, rows),
+            Step::Loading { changes, bytes, .. } => {
+                // With the columns in front, because all changes are compared in the end.
+                let chosen = rows.iter().filter(|(row, _)| key.choose(row).is_some());
+                let chosen: Weighted = chosen.cloned().collect();
+                if !chosen.is_empty() {
+                    *bytes += chosen.iter().map(|(row, _)| memory_of(row)).sum::<usize>();
+                    changes.push((commit, chosen));
+                }
             }
             _ => {}
         }

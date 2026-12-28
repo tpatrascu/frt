@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use fdb_query::local::{LocalLimits, LocalQuery, LocalView};
 use fdb_query::types::{DataType, Value};
 
-use super::{Condition, Extraction, Split, Test, split};
+use super::{Condition, Extraction, Followed, Split, Test, followed, split};
 use crate::error::Error;
 use crate::params::{Param, Translated};
 use crate::test_schema::{ID, INT, TEXT, key, schema, value};
@@ -282,5 +282,82 @@ fn conditions_can_be_checked_after_the_query() {
                 .then_some(conditions.len())
         });
         assert_eq!(chosen, wanted, "{text}");
+    }
+}
+
+fn followed_of(sql: &str) -> Option<Followed> {
+    let query = translated(sql);
+    let split = split_of(sql).unwrap();
+    let found = followed(&query, &split, &schema().local_tables()).unwrap()?;
+    // It is right, also without the values of the conditions.
+    let types = query.types();
+    let types: Vec<_> = found.params.iter().map(|no| types[*no]).collect();
+    if let Err(err) = LocalQuery::new(&schema().local_tables(), &types, &found.sql, None) {
+        panic!("{}: {err}", found.sql);
+    }
+    Some(found)
+}
+
+#[test]
+fn a_source_delivers_the_columns_of_the_conditions_first() {
+    let cases = [
+        (
+            "SELECT id, title FROM tasks WHERE space = $a AND list = $b AND NOT done",
+            "SELECT \"space\" AS frt_0, \"list\" AS frt_1, id, title FROM tasks WHERE (NOT done)",
+            vec![],
+        ),
+        // Without the last condition, there is no `WHERE`.
+        (
+            "SELECT * FROM tasks AS t WHERE ($n <= t.votes)",
+            "SELECT \"votes\" AS frt_0, * FROM tasks AS t",
+            vec![],
+        ),
+        // The other parameters get new numbers.
+        (
+            "SELECT id, $text AS x FROM tasks WHERE (done OR id = $b) AND list = $a
+             AND (title = $text OR votes < $n)",
+            "SELECT \"list\" AS frt_0, id, $1 AS x FROM tasks \
+             WHERE (done OR id = $2) AND (title = $1 OR votes < $3)",
+            vec![0, 1, 3],
+        ),
+        (
+            "SELECT id AS FRT_0, 'frt__' AS b FROM tasks WHERE list = $a",
+            "SELECT \"list\" AS frt___0, id AS FRT_0, 'frt__' AS b FROM tasks",
+            vec![],
+        ),
+    ];
+    for (sql, source, params) in cases {
+        let found = followed_of(sql).unwrap();
+        assert_eq!(found.sql, source);
+        assert_eq!(found.params, params, "{sql}");
+        assert_eq!(found.conditions, split_of(sql).unwrap().conditions);
+    }
+    assert_eq!(
+        followed_of("SELECT count(*) FROM tasks WHERE id = $a"),
+        None
+    );
+}
+
+/// A row of another list must not end this one.
+#[test]
+fn a_source_cannot_fail_for_other_lists() {
+    let cases = [
+        "SELECT 10 / votes AS n FROM tasks WHERE list = $a",
+        "SELECT votes + $n AS n FROM tasks WHERE list = $a",
+        "SELECT id FROM tasks WHERE list = $a AND 10 / votes > $n",
+        "SELECT CAST(title AS BIGINT) AS n FROM tasks WHERE list = $a",
+        "SELECT id FROM tasks WHERE list = $a AND abs(votes) = $n",
+        "SELECT id FROM tasks WHERE list = $a AND title LIKE $text",
+        // fdb reads the text as a time, for each row.
+        "SELECT id FROM tasks WHERE list = $a AND title = due",
+        "SELECT id FROM tasks WHERE list = $a AND due IN ('2026-01-01', $text)",
+        // Nothing to take out.
+        "SELECT id FROM tasks WHERE list <> $a",
+    ];
+    for sql in cases {
+        let found = followed_of(sql).unwrap();
+        assert_eq!(found.sql, translated(sql).sql);
+        assert_eq!(found.conditions, []);
+        assert_eq!(found.params.len(), translated(sql).params.len());
     }
 }

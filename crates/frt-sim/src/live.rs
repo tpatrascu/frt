@@ -3,6 +3,9 @@
 //! The app keeps its rows only with what the bundles contain. After each bundle, a new query with
 //! its rights must find the same rows. While the store reads the rows of one query, this program
 //! already writes the next changes, so both happen in any order.
+//!
+//! Each run happens twice, with lists that share sources without contents and with a view for each
+//! list. The app must get the same whenever it has everything.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -361,6 +364,18 @@ struct World<'a> {
     known: Vec<usize>,
     lives: BTreeMap<LiveId, Live>,
     version: u64,
+    lists_as_views: bool,
+    /// What the app had each time when nothing was missing, and the bundles after single commits.
+    record: Vec<Recorded>,
+    /// The changes in the last bundle.
+    last: Vec<(LiveId, Rows)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Recorded {
+    Rows(Vec<(LiveId, Rows)>),
+    /// The changes of each query.
+    Bundle(Vec<(LiveId, Rows)>),
 }
 
 impl World<'_> {
@@ -421,6 +436,14 @@ impl World<'_> {
         // The store can tell of the next change already, but not of one that is in the bundle.
         self.told_before = self.told.load(Ordering::SeqCst);
         let bundle = bundle.map_err(|answer| format!("no bundle: {answer:?}"))?;
+        self.last.clear();
+        for part in &bundle.parts {
+            if let Change::Delta(batch) = &part.change {
+                let mut rows = Rows::new();
+                add(&mut rows, batch)?;
+                self.last.push((part.live, rows));
+            }
+        }
         self.apply(bundle, counts)
     }
 
@@ -493,6 +516,9 @@ impl World<'_> {
             // At least once, for the commits before.
             self.take(counts)?;
             if self.is_settled() {
+                let rows = self.lives.iter();
+                let rows = rows.filter_map(|(id, live)| Some((*id, live.rows.clone()?)));
+                self.record.push(Recorded::Rows(rows.collect()));
                 return Ok(());
             }
             if begin.elapsed() > PATIENCE {
@@ -510,7 +536,17 @@ impl World<'_> {
         }
         // Only those that somebody uses.
         let used: BTreeSet<_> = (self.lives.values())
-            .map(|live| (live.number, &live.shown))
+            .map(|live| {
+                let in_source = |no: &usize| {
+                    self.lists_as_views || !taken_out(self.known[live.number]).contains(no)
+                };
+                let values = live.shown.iter().enumerate();
+                let values = values.filter(|(no, _)| in_source(no));
+                (
+                    live.number,
+                    values.map(|(_, value)| value).collect::<Vec<_>>(),
+                )
+            })
             .collect();
         wait_for_views(self.store, used.len())?;
         let before = self.told.load(Ordering::SeqCst);
@@ -532,6 +568,7 @@ impl World<'_> {
             if self.take(counts)? == 0 {
                 return Err("the app was told, but there is nothing".into());
             }
+            self.record.push(Recorded::Bundle(self.last.clone()));
         } else {
             counts.not_told += 1;
             let parts = self.take(counts)?;
@@ -647,7 +684,35 @@ impl World<'_> {
     }
 }
 
+/// The parameters of a query that the store compares itself, so that lists with other values share
+/// a source.
+fn taken_out(query: usize) -> &'static [usize] {
+    match query {
+        0 | 4 => &[0],
+        1 | 3 => &[0, 1],
+        _ => &[],
+    }
+}
+
 pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
+    let shared = run_with(schema, seed, false, counts)?;
+    let views = run_with(schema, seed, true, counts)
+        .map_err(|err| format!("with a view for each list: {err}"))?;
+    match shared.iter().zip(&views).find(|(one, other)| one != other) {
+        Some((one, other)) => Err(format!(
+            "with shared sources: {one:#?}\nwith a view for each list: {other:#?}"
+        )),
+        None if shared.len() != views.len() => Err("the two runs are different".into()),
+        None => Ok(()),
+    }
+}
+
+fn run_with(
+    schema: &Schema,
+    seed: u64,
+    lists_as_views: bool,
+    counts: &mut Counts,
+) -> Result<Vec<Recorded>> {
     let mut rng = Rng::new(seed);
     let dir = TempDir::new();
     // The changes here are random and know nothing of unique indexes.
@@ -657,6 +722,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     let settings = Settings {
         query_threads: 1 + rng.below(4),
         housekeeping_pause: Duration::from_millis(rng.below(20) as u64),
+        lists_as_views,
         log: Arc::new(|_, text| eprintln!("log: {text}")),
         ..Settings::default()
     };
@@ -713,6 +779,9 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         known,
         lives: BTreeMap::new(),
         version: 0,
+        lists_as_views,
+        record: Vec::new(),
+        last: Vec::new(),
     };
     let result = (1..=STEPS)
         .try_for_each(|step| world.step(step, &mut rng, counts))
@@ -724,8 +793,10 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         return Err(format!("{races} writer races, {retries} retries"));
     }
     result?;
+    let record = std::mem::take(&mut world.record);
     drop(world);
-    wait_for_views(&store, 0)
+    wait_for_views(&store, 0)?;
+    Ok(record)
 }
 
 /// Views go with their last query, but only soon after it.

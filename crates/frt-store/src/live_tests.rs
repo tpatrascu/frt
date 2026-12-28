@@ -663,7 +663,7 @@ fn opening_a_view_restores_query_only_access_even_on_error() {
     let mut session = own.session(APP, &[fdb::StatementKind::Query]).unwrap();
     let sql = "SELECT title FROM tasks WHERE title = $1";
     for params in [vec![text("Paint")], vec![]] {
-        let created = own.create_view(&mut session, sql, &params);
+        let created = own.create_view(&mut session, sql, &params, true);
         if params.is_empty() {
             assert!(created.is_err());
         } else {

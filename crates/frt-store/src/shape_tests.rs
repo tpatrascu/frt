@@ -305,6 +305,135 @@ fn a_view_and_a_query_bind_the_same_100_000_values() {
     });
 }
 
+/// The store finds the same rows as fdb for every condition that it takes out of a list.
+#[test]
+fn lists_choose_the_same_rows_as_fdb() {
+    let conditions: [(&str, usize); 8] = [
+        ("= $1", 1),
+        ("IN ($1, $2, $3)", 3),
+        ("BETWEEN $1 AND $2", 2),
+        ("< $1", 1),
+        ("<= $1", 1),
+        ("> $1", 1),
+        (">= $1", 1),
+        (">= $1 AND h = $2", 2),
+    ];
+    let columns = COLUMNS.iter().enumerate();
+    let columns = columns.filter(|(_, (_, ty, _))| !["REAL", "DOUBLE"].contains(ty));
+    std::thread::scope(|scope| {
+        for (position, (column, _, ty)) in columns {
+            scope.spawn(move || {
+                let dir = TempDir::new();
+                let (_db, mut session) = database(&dir);
+                let mut random = Random(position as u64);
+                let mut there = Vec::new();
+                for id in 0..60 {
+                    let values = COLUMNS.map(|(.., ty)| random.value(&ty));
+                    let mut row = vec![fdb::Value::Int64(id)];
+                    row.extend(values.iter().map(to_fdb));
+                    let insert = "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+                    session.execute_params(insert, &row).unwrap();
+                    there.push(values);
+                }
+                let run = |session: &mut SqlSession, sql: &str, values: &[Value]| {
+                    let values: Vec<_> = values.iter().map(to_fdb).collect();
+                    let found = session.execute_params(sql, &values).unwrap();
+                    let SqlResult::Query { rows, .. } = found else {
+                        panic!("no rows");
+                    };
+                    let rows = rows.into_iter().map(|row| row_from_fdb(row).unwrap());
+                    let mut rows: Vec<_> = rows.collect();
+                    rows.sort();
+                    rows
+                };
+                let mut found = 0;
+                for (text, count) in conditions {
+                    let sql =
+                        format!("SELECT h, a FROM t WHERE NOT (a IS NULL) AND {column} {text}");
+                    let mut types = vec![*ty; count];
+                    if text.contains('h') {
+                        types[1] = TEXT;
+                    }
+                    let shape = shape(&sql, &types).unwrap();
+                    let list = shape.list.unwrap();
+                    assert!(!list.followed.conditions.is_empty(), "{sql}");
+                    assert!(list.followed.params.is_empty());
+                    let source = run(&mut session, &list.followed.sql, &[]);
+                    for _ in 0..150 {
+                        // Mostly values that are there, so that something is equal.
+                        let row = random.below(there.len());
+                        let values = types.iter().enumerate().map(|(no, ty)| {
+                            let position = if *ty == TEXT && no == 1 { 7 } else { position };
+                            match random.below(4) {
+                                0 => random.value(ty),
+                                1 => there[random.below(there.len())][position].clone(),
+                                _ => there[row][position].clone(),
+                            }
+                        });
+                        let values: Vec<_> = values.collect();
+                        let expected = run(&mut session, &shape.query.sql, &values);
+                        let filter = list.filter(&values);
+                        let chosen = source.iter().filter_map(|row| filter.choose(row));
+                        let mut chosen: Vec<_> = chosen.map(<[Value]>::to_vec).collect();
+                        chosen.sort();
+                        assert_eq!(chosen, expected, "{sql} {values:?}");
+                        found += chosen.len();
+                    }
+                }
+                assert!(found > 1000, "{column}: {found}");
+            });
+        }
+    });
+}
+
+/// What stays in the source of all lists must not fail for the row of another one.
+#[test]
+fn shared_sources_never_fail_because_of_a_value() {
+    let dir = TempDir::new();
+    let (_db, mut session) = database(&dir);
+    let mut random = Random(5);
+    for id in 0..300 {
+        let mut row = vec![fdb::Value::Int64(id)];
+        row.extend(COLUMNS.map(|(.., ty)| to_fdb(&random.value(&ty))));
+        let insert = "INSERT INTO t VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)";
+        session.execute_params(insert, &row).unwrap();
+    }
+    let others = ["-1", "0.5", "18446744073709551615", "'a'", "NULL", "TRUE"];
+    let (mut shared, mut alone) = (0, 0);
+    for (one, ..) in COLUMNS {
+        for other in COLUMNS.iter().map(|(name, ..)| *name).chain(others) {
+            for compared in [
+                format!("{one} < {other}"),
+                format!("{other} = {one}"),
+                format!("{one} IS DISTINCT FROM {other}"),
+                format!("{one} IN ({other}, NULL)"),
+                format!("{one} BETWEEN {other} AND {other}"),
+                format!("({one} OR {other})"),
+                format!("NOT {one} AND {other} IS TRUE"),
+            ] {
+                let sql = format!("SELECT b FROM t WHERE c = $1 AND {compared}");
+                let Ok(shape) = shape(&sql, &[ColumnType::Int64]) else {
+                    continue;
+                };
+                let source = shape.list.unwrap().followed;
+                if source.conditions.is_empty() {
+                    alone += 1;
+                    continue;
+                }
+                shared += 1;
+                match session.execute(&source.sql) {
+                    Ok(_) => {}
+                    // That is so for each row, and not because of its values.
+                    Err(fdb::Error::SqlExec(text))
+                        if text.starts_with("cannot compare") || other == "'a'" => {}
+                    Err(err) => panic!("{}: {err}", source.sql),
+                }
+            }
+        }
+    }
+    assert!(shared > 200 && alone > 20, "{shared} {alone}");
+}
+
 #[test]
 fn only_what_fdb_can_follow_is_accepted() {
     let long = format!("SELECT a FROM t WHERE h = '{}'", "x".repeat(MAX_BYTES));

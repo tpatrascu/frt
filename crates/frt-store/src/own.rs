@@ -446,13 +446,17 @@ impl Own {
         session: &mut SqlSession,
         sql: &str,
         params: &[Value],
+        contents: bool,
     ) -> fdb::Result<String> {
         let name = format!(
             "frt_live_{}",
             self.views.fetch_add(1, Ordering::Relaxed) + 1
         );
         let values: Vec<_> = params.iter().map(to_fdb).collect();
-        let options = InMemoryViewOptions::default();
+        let options = InMemoryViewOptions {
+            contents,
+            ..InMemoryViewOptions::default()
+        };
         session.set_allowed(&[StatementKind::Schema]);
         let result = session.create_in_memory_view_params(&name, sql, &values, options);
         session.set_allowed(&[StatementKind::Query]);
@@ -466,6 +470,15 @@ impl Own {
         name: &str,
     ) -> fdb::Result<(ViewReader, ViewRows)> {
         session.open_view_cdc_reader_with_snapshot(name)
+    }
+
+    /// All changes of a view from now on. A transaction that begins later finds what was before.
+    pub(crate) fn follow_changes(
+        &self,
+        session: &SqlSession,
+        name: &str,
+    ) -> fdb::Result<ViewReader> {
+        session.open_view_cdc_reader(name)
     }
 
     /// Works also if fdb has given it up, or has dropped it itself.

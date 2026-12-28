@@ -7,6 +7,7 @@
 **Changed on 2026-12-26:** [4.1](#41-at-installation), [4.2](#42-one-view-for-many-parameters) and [5.1](#51-what-waits) follow the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb). The rest of that plan is not in here yet.
 **Changed on 2026-12-27:** phase A of [S2](../plans/store_s2_results.md) is built. Sections 2, 3, 4.1, 4.2 and 5 say how live queries work now. Lists still get a view each, and rows do not travel through regions yet.
 **Changed on 2026-12-28:** phase B of [S2](../plans/store_s2_results.md#b--rights-limits-and-views-that-are-given-up) is built. Sections 3, 5 and 8 say what happens to live queries when rights change, limits are reached and fdb gives up a view.
+**The same day,** phase C of [S2](../plans/store_s2_results.md#c--lists-without-a-view) is built. Section 4.2 says what lists share, and when they cannot.
 **Waiting on you:** nothing. Your decisions are in [section 13](#13-decided).
 
 ## 1. Summary
@@ -119,13 +120,17 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **What is taken out:** parts of `WHERE` that are connected by `AND` and compare a column with parameters: `=`, `IN`, `BETWEEN`, `<`, `<=`, `>` and `>=`. Column and parameter must have the same type, and not a floating-point one, because the store compares the values itself. `NULL` never matches. Anything else, such as `title ILIKE $3`, stays in the SQL as a parameter. Within one group, lists share a source only when their registration number and all remaining parameter bits match.
 
+**Nothing is taken out if the rest of the query can fail for a row,** such as a calculation, a cast, a function, `LIKE`, or a text that is compared with a time. The source would compute it for the rows of all lists, and a row of one list could then end the others. Such a list gets a source of its own, also without contents. Safe are columns, parameters, comparisons of equal types, `AND`, `OR`, `NOT`, `IN`, `BETWEEN` and `IS`.
+
+**An index makes lists fast.** It should begin with all columns that the list compares with `=` or `IN`, in any order, or with a column of a range if there are none. The key of the table counts too. At installation the store names the lists for which there is no such index. They work, but read more rows than they show.
+
 **Where parameters are allowed:** everywhere, also within a join. The only exception is a parameter that stands alone in `ORDER BY` or `DISTINCT ON`. Use a column or an expression there.
 
 **Values stay separate from SQL.** At installation the store annotates the placeholders with their declared types so even a projected `NULL` keeps its type. At open it passes the values to `create_in_memory_view_params`. The app's quotes and comments stay as written.
 
-**One empty view of the store on each shared table** stays as long as the store is open. Without any view on a table, creating the first one lets a transaction fail that has already written to it (`CdcConsumerRaced`). If that happens anyway, the writer repeats the batch, at most three times.
+**A transaction that has written before the first view on its table exists** can still commit. For this, the store sets `always_buffer_logical_deltas` when it opens the database. If fdb reports `CdcConsumerRaced` anyway, the writer repeats the batch, at most three times.
 
-**What a view costs.** Creating one read the whole table in the measurements: 18 ms with 100,000 rows, and 0.5 to 0.6 s with a million. One that takes more than 2 s ends with `Timeout`. Each view also makes commits a little slower. So values that change often, such as the text of a search, belong in a [view in the app](frt_app.md#45-views-in-the-app).
+**What a view costs,** for everything that is not a list. Creating one read the whole table in the measurements: 18 ms with 100,000 rows, and 0.5 to 0.6 s with a million. One that takes more than 2 s ends with `Timeout`. Each view also makes commits a little slower. So values that change often, such as the text of a search, belong in a [view in the app](frt_app.md#45-views-in-the-app).
 
 **One implementation.** The compiler of the app and the store split queries with the same function, `split` in `frt-app-schema`. The store calls it itself, because it cannot trust what an app says about its queries.
 
@@ -133,7 +138,7 @@ SELECT id, title FROM tasks WHERE space = 7 AND list = 3 AND NOT done
 
 **Sharing.** Only live queries of the same app share a view, if they use the same registered query and bit-equal parameter values. Apps never share one. Memory and time are thus counted for whoever causes them, and no app can end the live queries of another or notice that it exists.
 
-**Lists are not built like this yet.** fdb can follow a query without storing its result ([FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents)). Until [phase C](../plans/store_s2_plan.md#7-c--lists-without-a-view), a list also gets a view for each set of values.
+**What a list costs** ([measured](../plans/store_s2_results.md#c--lists-without-a-view)): opening one with 200 rows takes about 2 ms, with 100,000 rows in the table and with ten million. Its source needs 128 KiB for its queue and nothing for rows. 100 open lists of one query slow down a commit as much as one.
 
 ### 4.3 Tables with ten million rows
 

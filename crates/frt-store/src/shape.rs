@@ -2,13 +2,15 @@
 
 use fdb_query::local::{LocalQuery, LocalTable};
 use fdb_query::types::ColumnDef;
-use frt_app_schema::split::split;
+use frt_app_schema::params::typed_sql;
+use frt_app_schema::split::{followed, split};
 use frt_app_schema::{Param, ParamType, Translated};
 
 use crate::app::Query;
 use crate::app_schema::data_type;
 use crate::deep::with_deep_stack;
 use crate::grant::Rights;
+use crate::lists::List;
 use crate::schema::StoreSchema;
 
 /// The longest text of a live query, without its values.
@@ -20,6 +22,8 @@ type Refused<T> = Result<T, String>;
 #[derive(Debug, Clone)]
 pub(crate) struct Shape {
     pub(crate) query: Query,
+    /// `None` if it needs a view with all of its rows for each set of values.
+    pub(crate) list: Option<List>,
 }
 
 impl Shape {
@@ -36,7 +40,8 @@ impl Shape {
                 .map(|(no, ty)| Param::new(format!("{no}"), ParamType::Value(data_type(ty))))
                 .collect();
             let named = Translated::new(&query.sql, &declared).map_err(|err| err.to_string())?;
-            split(&named, tables).map_err(|err| err.to_string())?;
+            let parts = split(&named, tables).map_err(|err| err.to_string())?;
+            let found = followed(&named, &parts, tables).map_err(|err| err.to_string())?;
             let types: Vec<_> = query.params.iter().map(data_type).collect();
             let bound = LocalQuery::new(tables, &types, &query.sql, None);
             let bound = bound.map_err(|err| err.to_string())?;
@@ -46,8 +51,7 @@ impl Shape {
             let sql = if types.is_empty() {
                 query.sql.clone()
             } else {
-                let sql = frt_app_schema::params::typed_sql(&query.sql, &types)
-                    .map_err(|err| err.to_string())?;
+                let sql = typed_sql(&query.sql, &types).map_err(|err| err.to_string())?;
                 let typed =
                     LocalQuery::new(tables, &types, &sql, None).map_err(|err| err.to_string())?;
                 let same_types = bound.columns().len() == typed.columns().len()
@@ -58,11 +62,23 @@ impl Shape {
                 }
                 sql
             };
+            let list = found.map(|mut followed| {
+                let types: Vec<_> = followed.params.iter().map(|no| types[*no]).collect();
+                followed.sql = typed_sql(&followed.sql, &types).map_err(|err| err.to_string())?;
+                LocalQuery::new(tables, &types, &followed.sql, None)
+                    .map_err(|err| err.to_string())?;
+                Ok::<_, String>(List {
+                    table: followed.table.clone(),
+                    conditions: parts.conditions,
+                    followed,
+                })
+            });
             Ok(Self {
                 query: Query {
                     sql,
                     params: query.params.clone(),
                 },
+                list: list.transpose()?,
             })
         })
     }

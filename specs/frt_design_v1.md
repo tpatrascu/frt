@@ -607,7 +607,7 @@ The [UI document](frt_ui.md) describes this part in detail. In short:
 
 With `ROW_NUMBER()`, inserting at the top changes the number of every later row. The `order` index in `LiveTable` does the same job in O(log n). For lists the user can reorder, store a sort value between the two neighbours. **`LIMIT` views have become cheap.** With 20,000 rows, fdb now measured 0.03 ms if the changed row is outside the limit. Inside, it is 0.1 ms for `LIMIT 10`, 0.3 ms for `LIMIT 100` and up to 1 ms for `LIMIT 1000` ([results](../../fdb/plans/frt_improvements_results.md#7-f3--limit-views-and-merging)).
 
-**Large lists.** Up to some 10,000 rows, subscribe to everything. Above that, subscribe to a key range around the visible part. Scrolling must only change the range, never create a view. For this, the store needs [FI-19](#123-improvements-for-frt).
+**Large lists.** Up to some 10,000 rows, subscribe to everything. Above that, subscribe to a key range around the visible part. Scrolling must only change the range, never create a view. The store does this for every [list](frt_store.md#42-one-view-for-many-parameters).
 
 ### 9.4 Where DBSP runs
 
@@ -941,7 +941,7 @@ fdb has these since commit `867cf71` ([specification](../../fdb/specs/frt_improv
 | Change | For | When |
 | --- | --- | --- |
 | FI-13: a [crate](../../fdb/specs/crates.md) for SQL, execution and DBSP without storage. Built and checked since 2026-12-25 | DBSP in the app ([9.4](#94-where-dbsp-runs)) | Done, step 1 can use it |
-| [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents): follow a query without storing its result. Specified, not built | Lists in large tables ([9.4](#94-where-dbsp-runs)). Until then, each list needs a view of its own | Before phase C of [step S2](../plans/store_s2_plan.md#7-c--lists-without-a-view) of the store |
+| [FI-19](../../fdb/specs/frt_improvements_4.md#fi-19-a-view-without-contents): follow a query without storing its result. Built, and used by the store | Lists in large tables ([9.4](#94-where-dbsp-runs)) | Before phase C of [step S2](../plans/store_s2_plan.md#7-c--lists-without-a-view) of the store |
 | Write results directly into a region | Removes the last copy | Later, if a profile shows the need |
 
 No longer needed: `PREPARE`, a durability option per transaction and CPU limits per session. The design solves these outside fdb.

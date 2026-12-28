@@ -1,12 +1,15 @@
 //! What the rows of live queries come from, and the work of the threads for queries with it.
 //!
-//! A source is a view of fdb in the memory of the app. Live queries with the same key share one.
+//! A source is a view of fdb in the memory of the app. Live queries with the same key share one, and
+//! so do [lists](crate::lists) that differ only in what the store compares itself. The view of a list
+//! has no contents, so its rows come from an ordinary query.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use fdb::{CancelToken, ExecBatch, ViewReader, ViewRows};
+use frt_sync::tx_fdb::to_fdb;
 
 use crate::answer::{Answer, answer, answer_to_preparing_again, is_outdated};
 use crate::app::{Inner, REPEATS, UserSession};
@@ -36,8 +39,8 @@ pub(crate) struct Opened {
 
 /// What a job has to say.
 pub(crate) enum Done {
-    /// The snapshot is from the moment at which `changes` begins.
-    Opened(Box<Opened>, Snapshot),
+    /// The snapshot is from the moment at which `changes` begins. Lists have none.
+    Opened(Box<Opened>, Option<Snapshot>),
     Loaded(Snapshot),
     Dropped,
 }
@@ -122,18 +125,30 @@ pub(crate) fn open_view(app: Arc<Inner>, key: Arc<LiveKey>, reply: Reply) -> Job
 
 async fn open(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Done, Failed> {
     let mut created = Created { app, name: None };
-    let (reader, rows) = in_session(app, token, Some(app.live_sql(key)), |session| {
+    let sql = app.source_sql(key);
+    let (reader, rows) = in_session(app, token, Some(sql), |session| {
         // From an earlier attempt.
         if let Some(name) = created.name.take() {
             remove(app, &name);
         }
-        let name = app
-            .own
-            .create_view(&mut session.fdb, app.live_sql(key), &key.params)?;
+        let name = app.own.create_view(
+            &mut session.fdb,
+            sql,
+            &key.source_params,
+            key.list.is_none(),
+        )?;
         let name = created.name.insert(name);
-        app.own.follow_view(&session.fdb, name)
+        if key.list.is_some() {
+            let reader = app.own.follow_changes(&session.fdb, name)?;
+            return Ok((reader, None));
+        }
+        let (reader, rows) = app.own.follow_view(&session.fdb, name)?;
+        Ok((reader, Some(rows)))
     })?;
-    let snapshot = read_all(app, token, reader.position(), rows).await?;
+    let snapshot = match rows {
+        Some(rows) => Some(read_view(app, token, reader.position(), rows).await?),
+        None => None,
+    };
     let opened = Box::new(Opened {
         // The guard ends here. Whoever gets the name drops the view.
         name: created.name.take().unwrap_or_default(),
@@ -158,7 +173,97 @@ async fn load(app: &Inner, name: &str, token: &CancelToken) -> Result<Done, Fail
     })?;
     let at = reader.position();
     drop(reader);
-    read_all(app, token, at, rows).await.map(Done::Loaded)
+    read_view(app, token, at, rows).await.map(Done::Loaded)
+}
+
+/// Read the rows of a list from its table. Its source must be there already, so that no change is
+/// missing in between.
+pub(crate) fn load_list(app: Arc<Inner>, key: Arc<LiveKey>, reply: Reply) -> Job {
+    Box::new(move |token| {
+        Box::pin(async move {
+            let result = query(&app, &key, &token).await;
+            reply.send(result.map(Done::Loaded))
+        })
+    })
+}
+
+/// Why rows could not be read, and what the log should say.
+struct Broken {
+    failed: Failed,
+    err: Option<fdb::Error>,
+}
+
+impl Broken {
+    fn new(err: fdb::Error, answer: impl Fn(&fdb::Error) -> Answer) -> Self {
+        let failed = match is_outdated(&err) {
+            true => Failed::Outdated,
+            false => Failed::With(answer(&err)),
+        };
+        let err = Some(err);
+        Self { failed, err }
+    }
+
+    fn with(answer: Answer) -> Self {
+        Self {
+            failed: Failed::With(answer),
+            err: None,
+        }
+    }
+}
+
+async fn query(app: &Inner, key: &LiveKey, token: &CancelToken) -> Result<Snapshot, Failed> {
+    let mut session = app.reading_session().map_err(|err| {
+        app.write_text(&err.to_string());
+        Failed::With(answer(&err))
+    })?;
+    session.fdb.set_cancel_token(Some(token.clone()));
+    let mut attempt = 0;
+    let result = loop {
+        let last = attempt == REPEATS;
+        match query_once(app, &mut session, key, token, last).await {
+            Ok(snapshot) => break Ok(snapshot),
+            Err(broken) if broken.failed == Failed::Outdated && !last && !token.is_cancelled() => {
+                attempt += 1;
+            }
+            Err(Broken { failed, err }) => {
+                // Somebody who has cancelled it does not need a line in the log.
+                if let Some(err) = err.filter(|_| !token.is_cancelled()) {
+                    app.write_log(&session, &err);
+                }
+                break Err(failed);
+            }
+        }
+    };
+    session.fdb.set_cancel_token(None);
+    // Without the session, fdb ends the transaction itself.
+    if app.own.end_reading(&mut session.fdb).is_ok() {
+        app.put_back(session);
+    }
+    result
+}
+
+async fn query_once(
+    app: &Inner,
+    session: &mut UserSession,
+    key: &LiveKey,
+    token: &CancelToken,
+    last: bool,
+) -> Result<Snapshot, Broken> {
+    let failed = |err| Broken::new(err, answer);
+    let (at, mut stream) = {
+        let _unchanged = last.then(|| app.own.keep_rights());
+        session.set_limits(&app.shared).map_err(failed)?;
+        app.own.end_reading(&mut session.fdb).map_err(failed)?;
+        // It could be prepared when the app was installed.
+        let statement = session.fdb.prepare(app.live_sql(key));
+        let statement = statement.map_err(|err| Broken::new(err, answer_to_preparing_again))?;
+        let params: Vec<_> = key.params.iter().map(to_fdb).collect();
+        let at = app.own.start_reading(&mut session.fdb).map_err(failed)?;
+        let stream = session.fdb.execute_prepared_stream(&statement, &params);
+        (at, stream.map_err(failed)?)
+    };
+    let schema = stream.schema();
+    read_all(token, at, schema, || stream.next_batch().transpose()).await
 }
 
 /// This can wait for others that change something in the database, so only a thread for queries may
@@ -233,32 +338,41 @@ fn bytes_of(batch: &ExecBatch) -> usize {
     bytes.sum()
 }
 
-async fn read_all(
+async fn read_view(
     app: &Inner,
     token: &CancelToken,
     at: u64,
     mut rows: ViewRows,
 ) -> Result<Snapshot, Failed> {
     let schema = Arc::clone(rows.schema());
+    let result = read_all(token, at, schema, || rows.next_batch()).await;
+    result.map_err(|Broken { failed, err }| {
+        if let Some(err) = err.filter(|_| failed != Failed::Outdated) {
+            app.write_text(&err.to_string());
+        }
+        failed
+    })
+}
+
+async fn read_all(
+    token: &CancelToken,
+    at: u64,
+    schema: SchemaRef,
+    mut next: impl FnMut() -> fdb::Result<Option<ExecBatch>>,
+) -> Result<Snapshot, Broken> {
     let mut batches = Vec::new();
     let mut bytes = 0;
     loop {
-        let next = rows.next_batch().map_err(|err| {
-            if is_outdated(&err) {
-                return Failed::Outdated;
-            }
-            app.write_text(&err.to_string());
-            Failed::With(answer(&err))
-        })?;
+        let next = next().map_err(|err| Broken::new(err, answer))?;
         if token.is_cancelled() {
-            return Err(Failed::With(Answer::Timeout));
+            return Err(Broken::with(Answer::Timeout));
         }
         let Some(batch) = next else {
             break;
         };
         bytes += bytes_of(&batch);
         if bytes > MAX_SNAPSHOT_BYTES {
-            return Err(Failed::With(Answer::TooLarge));
+            return Err(Broken::with(Answer::TooLarge));
         }
         batches.push(batch);
         Pause::new().await;

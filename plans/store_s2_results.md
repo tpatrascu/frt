@@ -151,3 +151,57 @@ After the random runs, only one type in `source.rs` was put into a `Box`. The te
 | `failed_sync`, `same_as_store`, `memory`, `hostile`, `idle`, the idle check of a minute, all in a release build, and `fdb_facts` | Pass |
 
 The random runs do not change rights yet. That is part of phase E.
+
+## C — Lists without a view
+
+**Built** on 2026-12-28 with fdb `ceda72d`. Lists of an app that differ only in what the store compares itself share one source without contents. The rows of each list come from an ordinary query.
+
+| Exit check | Result |
+| --- | --- |
+| The random runs of phase A run with both kinds of sources and give the same bundles | Yes, 1,410 runs, each with both kinds. Compared are the rows whenever nothing is missing, and the bundle after each single commit that concerns the app. Bundles in between depend on the time and can differ |
+| Opening a list of 200 rows and moving its range take the same time with one and ten million rows as with 100,000 | Yes, see below. The difference is less than 1 ms |
+| A source needs no memory for rows | Yes, 0 bytes of rows. fdb reserves 128 KiB for the queue of each reader |
+| 100 open lists of one query slow down a commit as much as one | Yes |
+
+### Measurements (C)
+
+`cargo run --release -p frt-store --example live_times -- ROWS`. All files in memory, no disk sync, 200 rows in each list, an index on `(space, list)`. A desktop with some other programs open. Median and p99 in ms:
+
+| | 100,000 rows | 1 million | 10 million |
+| --- | --- | --- | --- |
+| Open the first list, with its source | 1.7, p99 7.9 | 2.1, p99 8.0 | 2.6, p99 6.4 |
+| Open one more list | 1.3, p99 5.1 | 1.8, p99 5.5 | 1.8, p99 7.0 |
+| Move a range | 1.2, p99 7.8 | 1.7, p99 6.7 | 1.6, p99 5.8 |
+| Commit of one row, without a list | 0.16 | 0.25 | 0.19 |
+| with 1 list | 0.26 | 0.23 | 0.20 |
+| with 10 lists | 0.25 | 0.22 | 0.26 |
+| with 99 lists | 0.21 | 0.21 | 0.25 |
+| Commit of 2,000 rows, without a list | 43 | 88 | 29 |
+| with 1 list | 46 | 101 | 43 |
+| with 99 lists | 52 | 108 | 44 |
+
+**Not explained:** 2,000 rows take longest with a million rows, also without a list. So it does not come from live queries. [Phase F](store_s2_plan.md#10-f--measure-and-decide) measures again, with disk sync and in two processes.
+
+### Decided while building (C)
+
+| Decision | Reason |
+| --- | --- |
+| **Nothing is taken out if the rest of the query can fail for a row** | The shared source computes the rest for the rows of all lists. With `1 / votes`, a row of one list would have ended all others. fdb also reads a text as a time if both are compared, which fails for most texts. A test found that |
+| **The source is opened first, and each list reads its rows in a job of its own** | A list that is too large or too slow then ends alone. It also makes sure that no change is missing between the rows and the source |
+| Changed rows that wait for the rows of a list are filtered at once | A list then only pays for its own changes |
+| `App::lists_without_index` returns the lists without a suitable index | Like `unchecked_statements`. The installer has to show it |
+| `Settings::lists_as_views` follows lists as before | Only for the comparison |
+
+### Verification (C)
+
+| Check | Result |
+| --- | --- |
+| Formatting, Clippy for the whole workspace and all targets | No warnings |
+| The conditions of lists choose the same rows as fdb, for the seven types that are not floating-point numbers, with random and `NULL` values | Pass |
+| Tests of the library in a debug build | Pass |
+| `--test live`, seeds 1 to 150 and 5 times 150 later ones, then 3 times 170 from 20001 on | No failure, no writer race, no retry |
+| `--test apps --runs 500`, `statements 100`, `twins 300`, `crashes 20` with fdb | Pass |
+| `failed_sync`, `same_as_store`, `memory`, `hostile`, `idle`, the idle check of a minute, all in a release build, and `fdb_facts` | Pass |
+| Tests of `frt-broker`, `frt-app` and `frt-app-schema` | Pass, **except `an_app_survives_twenty_dead_stores_and_saves_every_row_once`.** The app does not end within 8 s after the last kill. It fails in the same way before phase B (`6154291`), so live queries are not the cause. Not solved. Perhaps the disk is too slow for the rows that are left |
+
+The tests of the broker need current programs: `cargo build --workspace --bins` first. With an old `frt-launch`, the sandbox refused `sync_file_range`.

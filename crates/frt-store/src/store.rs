@@ -53,6 +53,9 @@ pub struct Settings {
     /// allow. This is not stored, so it counts until the database is closed.
     pub udfs_enabled: bool,
     pub log: Log,
+    /// Follow lists like all other live queries, with a view for each set of values that has all of
+    /// its rows. Only for tests that compare both ways.
+    pub lists_as_views: bool,
     #[cfg(test)]
     pub(crate) mutation_hook: Option<crate::own::MutationHook>,
     /// Without optimization, views are too slow for some tests.
@@ -84,6 +87,7 @@ impl Default for Settings {
             udfs_enabled: false,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
             on_reopen: None,
+            lists_as_views: false,
             #[cfg(test)]
             mutation_hook: None,
             #[cfg(test)]
@@ -105,6 +109,7 @@ pub struct Store {
     writer: Arc<Writer>,
     follower: Arc<Follower>,
     housekeeping: Arc<Housekeeping>,
+    lists_as_views: bool,
     log: Log,
 }
 
@@ -205,6 +210,7 @@ impl Store {
             own,
             apps: Mutex::new(BTreeMap::new()),
             housekeeping,
+            lists_as_views: settings.lists_as_views,
             log: settings.log,
         };
         Housekeeping::start(&store.housekeeping, Arc::clone(&store.writer))
@@ -257,7 +263,7 @@ impl Store {
             Arc::clone(&self.follower),
         );
         let package = package.into();
-        let opened = App::open(own, app, shared, package, threads, log)?;
+        let opened = App::open(own, app, shared, package, threads, self.lists_as_views, log)?;
         self.own.request_indexes(app, package.indexes)?;
         self.housekeeping.update_indexes()?;
         Ok(opened)

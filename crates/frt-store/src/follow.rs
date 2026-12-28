@@ -20,7 +20,7 @@ use crate::live::LiveKey;
 use crate::lives::{Live, MAX_ALL_WAITING_BYTES, MAX_READY_BYTES, Next, Step};
 use crate::own::Own;
 use crate::reader::{JobHandle, MAX_JOBS, Reader};
-use crate::source::{Changes, Done, Failed, drop_view, load_view, open_view};
+use crate::source::{Changes, Done, Failed, drop_view, load_list, load_view, open_view};
 use crate::waiting::batch_of;
 
 /// After reading so many changed rows of an app, it is the turn of the next one.
@@ -166,6 +166,7 @@ impl Follower {
 }
 
 struct Source {
+    /// Of the query that needed it first.
     key: Arc<LiveKey>,
     /// When the job began that creates its view.
     opened: Instant,
@@ -380,13 +381,18 @@ impl Following {
                     return;
                 };
                 open.view = Some((view.name, view.changes));
-                // Everybody who asked for the same meanwhile gets the same rows.
+                // Everybody who asked for the same meanwhile gets the same rows. Lists read their own.
                 let mut found = Vec::new();
                 for (&live, query) in &mut self.lives {
                     if matches!(&query.next, Some(Next { source: Some(no), step: Step::Opening, .. }) if *no == source)
                     {
-                        query.loaded(source, snapshot.clone());
-                        found.push(live);
+                        match &snapshot {
+                            Some(snapshot) => {
+                                query.loaded(source, snapshot.clone());
+                                found.push(live);
+                            }
+                            None => query.opened(),
+                        }
                     }
                 }
                 self.limit_ready(&found);
@@ -625,15 +631,20 @@ impl Following {
                 continue;
             };
             let key = Arc::clone(&next.key);
-            let found = self.sources.iter().find(|(_, source)| source.key == key);
+            let found = self
+                .sources
+                .iter()
+                .find(|(_, source)| source.key.shares_source(&key));
             let found = found.map(|(no, source)| (*no, source.view.as_ref()));
             let (source, step) = match found {
                 // Its rows are for everybody who waits for it.
                 Some((no, None)) => (no, Step::Opening),
                 Some((no, Some((name, _)))) => {
                     let name = name.clone();
-                    let load = |app, reply| load_view(app, name, reply);
-                    let job = self.start(What::Load(live), load);
+                    let job = self.start(What::Load(live), |app, reply| match key.list {
+                        Some(_) => load_list(app, key, reply),
+                        None => load_view(app, name, reply),
+                    });
                     let (changes, bytes) = (Vec::new(), 0);
                     (
                         no,

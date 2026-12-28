@@ -22,6 +22,7 @@ use crate::follow::Follower;
 use crate::grant::{AppId, Limits, Rights};
 use crate::index::Index;
 use crate::limits::{Allowance, Deadlines, GivenUp, Rate};
+use crate::lists::List;
 use crate::live::{Group, LiveKey};
 use crate::own::{Own, TRYING};
 use crate::reader::{QueryRows, Reader};
@@ -197,6 +198,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct App {
     inner: Arc<Inner>,
     unchecked: Vec<usize>,
+    slow_lists: Vec<usize>,
 }
 
 pub(crate) struct Inner {
@@ -225,6 +227,7 @@ impl App {
         shared: Arc<Shared>,
         package: Package<'_>,
         (reader, writer, follower): (Arc<Reader>, Arc<Writer>, Arc<Follower>),
+        lists_as_views: bool,
         log: Log,
     ) -> Result<Self> {
         let live = {
@@ -232,7 +235,12 @@ impl App {
             let rights = all_rights.get(&id).ok_or(Error::NotInstalled(id))?;
             let tables = readable(own.schema(), rights);
             let live = (package.live.iter().enumerate()).map(|(number, query)| {
-                Shape::new(query, &tables).map_err(|reason| Error::Live { number, reason })
+                let shape = Shape::new(query, &tables);
+                let mut shape = shape.map_err(|reason| Error::Live { number, reason })?;
+                if lists_as_views {
+                    shape.list = None;
+                }
+                Ok(shape)
             });
             live.collect::<Result<Vec<_>>>()?
         };
@@ -266,7 +274,11 @@ impl App {
             }
         }
         inner.put_back(session);
-        Ok(Self { inner, unchecked })
+        Ok(Self {
+            slow_lists: slow_lists(&inner, package.indexes),
+            inner,
+            unchecked,
+        })
     }
 
     /// The statements whose result depends on other rows than those that they change.
@@ -275,6 +287,14 @@ impl App {
     /// one checks whether it would be the same there.
     pub fn unchecked_statements(&self) -> &[usize] {
         &self.unchecked
+    }
+
+    /// The live lists that read more rows than they show, because neither the key of the table nor an
+    /// index of the package begins with the columns that they compare.
+    ///
+    /// The developer of the app should know them. They work, but open slowly in a large table.
+    pub fn lists_without_index(&self) -> &[usize] {
+        &self.slow_lists
     }
 
     pub fn id(&self) -> AppId {
@@ -374,6 +394,23 @@ impl App {
     }
 }
 
+fn slow_lists(app: &Inner, indexes: &[Index]) -> Vec<usize> {
+    let is_slow = |list: &List| {
+        let mut tables = app.own.schema().tables().tables();
+        let key = (tables.find(|(_, table)| table.name == list.table)).map(|(_, table)| {
+            let names = (table.key.iter()).filter_map(|no| table.column(*no));
+            names.map(|column| column.name.as_str()).collect()
+        });
+        let others = (indexes.iter()).filter(|index| index.table == list.table);
+        let others = others.map(|index| index.columns.iter().map(String::as_str).collect());
+        !list.has_index(key.into_iter().chain(others))
+    };
+    (app.live.iter().enumerate())
+        .filter(|(_, shape)| shape.list.as_ref().is_some_and(is_slow))
+        .map(|(number, _)| number)
+        .collect()
+}
+
 /// A session of fdb with the user of an app.
 pub(crate) struct UserSession {
     pub(crate) fdb: SqlSession,
@@ -421,15 +458,24 @@ impl Inner {
         if !shape.query.accepts(params) {
             return Err(Answer::Invalid);
         }
+        let list = shape.list.as_ref();
         Ok(Arc::new(LiveKey {
             number,
             params: params.to_vec(),
+            list: list.map(|list| list.filter(params)),
+            source_params: list.map_or_else(|| params.to_vec(), |list| list.source_params(params)),
         }))
     }
 
     /// Keys are checked against this immutable registration list before entering the group.
     pub(crate) fn live_sql(&self, key: &LiveKey) -> &str {
         &self.live[key.number].query.sql
+    }
+
+    /// The query whose changes its source delivers.
+    pub(crate) fn source_sql(&self, key: &LiveKey) -> &str {
+        let shape = &self.live[key.number];
+        (shape.list.as_ref()).map_or(&shape.query.sql, |list| &list.followed.sql)
     }
 
     /// A session for one query. [`Self::put_back`] keeps it for the next one.
@@ -505,13 +551,17 @@ impl Inner {
     /// Whether a live query also works in the database, and not only on its own.
     fn check_live(&self, session: &mut UserSession, number: usize) -> Result<()> {
         let _unchanged = self.own.keep_rights();
-        let sql = &self.live[number].query.sql;
-        let prepared = self.in_time(session, |session| session.fdb.prepare(sql));
+        let shape = &self.live[number];
+        let source = shape.list.as_ref().map(|list| &list.followed.sql);
+        let prepared = self.in_time(session, |session| {
+            session.fdb.prepare(&shape.query.sql)?;
+            source.map_or(Ok(()), |sql| session.fdb.prepare(sql).map(|_| ()))
+        });
         let error = |err: fdb::Error| Error::Live {
             number,
             reason: err.to_string(),
         };
-        prepared.map(|_| ()).map_err(error)
+        prepared.map_err(error)
     }
 
     /// Whether a statement works with the rights of the app. Returns whether it depends on other

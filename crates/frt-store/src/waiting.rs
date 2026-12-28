@@ -24,23 +24,23 @@ pub(crate) struct Waiting {
     bytes: usize,
 }
 
-pub(crate) fn memory_of(row: &Row) -> usize {
+pub(crate) fn memory_of(row: &[Value]) -> usize {
     let long = |value: &Value| match value {
         Value::Text(text) => text.len(),
         Value::Bytes(bytes) => bytes.len(),
         _ => 0,
     };
     let values: usize = row.iter().map(long).sum();
-    ENTRY_BYTES + size_of_val(&row[..]) + values
+    ENTRY_BYTES + size_of_val(row) + values
 }
 
 impl Waiting {
-    pub(crate) fn add(&mut self, row: &Row, weight: i64) {
+    pub(crate) fn add(&mut self, row: &[Value], weight: i64) {
         if weight == 0 {
             return;
         }
         // Most changed rows are new here, or go away again. Both need the row only once.
-        match self.rows.entry(row.clone()) {
+        match self.rows.entry(row.to_vec()) {
             Entry::Vacant(entry) => {
                 self.bytes += memory_of(row);
                 entry.insert(weight);
