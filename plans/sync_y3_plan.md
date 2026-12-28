@@ -5,7 +5,9 @@
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
 - **Results:** record them in `sync_y3_results.md` in this directory
-- **Waiting on you:** the [decisions](#4-decisions), above all D2, D7 and D10. Also the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)), and once `sudo` for the test network ([phase H](#12-h--prove-that-it-holds))
+- **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28
+- **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
+- **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)), and once `sudo` for the test network ([phase H](#12-h--prove-that-it-holds))
 
 ## 1. Goal
 
@@ -151,9 +153,64 @@ interface SpaceSync @1 {
 - **Nothing is collected without limit.** A store that answers `Busy` makes the service stop reading from that connection. QUIC then slows down the sender.
 - **`Partners`** lists for each space its current `space_tag`s and the contacts of its devices. The service connects only to these.
 
+### 3.1 What other plans can build on
+
+Enough to write the plans that depend on Y3 before it is built. **Fixed** means that Y3 delivers it in this form. Names of types can still change, the content cannot without correcting the plans in the table below.
+
+**Calls of the broker** ([phase F](#10-f--sandbox-and-broker)). Only services of the runtime can use them, never an app:
+
+```text
+Invite(space, role)            -> Invitation(text)              // valid for 7 days, works once
+Look(text)                     -> Preview { space name, members, size, app, schema fits? } | Refused
+Join(text)                     -> stream Progress { done, total } | WaitingForHome | Joined(space) | Refused
+Leave(space), RemoveMember(space, person)
+Members(space)                 -> [Member { person key, role, devices }]
+SpaceState(space)              -> SpaceState
+SetNetwork(announce, own address), SetPower(battery, visible)
+event MembersChanged(space), SpaceStateChanged(space)   @coalesce
+```
+
+- **`Members` works without a running store.** The store reports the list when it opens and after each change, and the broker keeps the last one.
+- **`Look` and `Join` are two steps,** so a prompt fits in between. For every invitation that cannot be used, `Refused` is the same.
+
+**State of a space:**
+
+```text
+SpaceState {
+  own_last, confirmed_through        // numbers of own changes. Everything up to there is final
+  blocked: [number]                  // will probably not apply
+  refused: [number]                  // final: did not apply
+  stopped: reason?
+  devices: [(device key, connected now?, last contact)]
+}
+```
+
+- **The answer to `Submit` also contains the number of the own change.** One batch changes one space, so an app finds its command in `confirmed_through`, `blocked` and `refused` by this number alone.
+- *Received* is not part of it. Y4 adds it per device.
+
+**Between devices:**
+
+- One iroh connection per pair of devices, `ALPN` `frt/sync/1`. Who is there is proven by the connection key and its `ConnectionCert`.
+- One stream per space and direction, snapshots on a stream of their own. Each message is a length and a `WireMessage`, at most `MAX_MESSAGE_BYTES`.
+- The messages of Y2, plus `Contacts`, `SnapshotRequest` and `SnapshotPart`. They name a space only by its `space_tag`, except when joining and in the notice of a removal. Any member's device may pass on what others have signed.
+- The service sees no contents, and `links.rs` alone decides whom to connect.
+
+**For tests:** two or more real stores in one process, connected by a queue, without broker, sandbox or network ([phase C](#7-c--the-store-signs-sends-and-receives)). The test decides about order, delay, loss, breaks and the clock.
+
+| Plan | Builds on | Has to decide itself |
+| --- | --- | --- |
+| **U2** | All calls and both events | How a person gets a name: members are only keys so far. Pairing a second device of the same person ([D10](#4-decisions)) |
+| **B4** | `Members` and `MembersChanged` as the audience of a space | What happens to existing grants when the audience grows |
+| **A2** | The stores with a queue, `refused` for `t.conflicts` | The interface of `t`, and how `t.shuffle()` chooses |
+| **A3** | `SpaceState` and the number from `Submit` | How the values of a refused change are kept and shown |
+| **Y4** | `links.rs`, `Have`, `Contacts`, the snapshot in parts | Choice of six partners, receipts, everything about absent devices |
+| **O1** | The connection, streams and messages. One function creates the endpoint, and a relay is entered there | How a server that is not a member proves who it is, and which envelopes it keeps. It should not depend on the contents of `Have`, which Y4 changes |
+
+**Not fixed,** so do not build on it: `SpaceSync`, `SyncControl` and `Signer`, all pauses and limits of `links.rs`, the table layouts, and the spool file.
+
 ## 4. Decisions
 
-Proposed. Nothing is built before you agree.
+**All accepted on 2026-12-28.**
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
@@ -201,7 +258,7 @@ Proposed. Nothing is built before you agree.
 5. **After each commit** the new `Have` goes out, for own changes at most every 50 ms, at once if an app of this database is visible.
 6. **Roles** come only from the log. `StoreControl.SetRole` becomes `Govern(space, op)`: the store names the next number, the broker signs, the store commits. If an own change took the number in between, it is repeated.
 7. **Errors:** a full disk or a database that must be reopened is a matter of this device and stops nobody else. `Stop` concerns one space. The others go on.
-8. **`space_state(space)`:** unconfirmed, blocked, refused in the end, stopped with its reason, last contact per device.
+8. **State of a space** as in [3.1](#31-what-other-plans-can-build-on), with an event when it changes. The answer to a batch contains the number of the own change. The store reports the members when it opens and when they change.
 
 **Exit check.** Two real stores in one test program, connected by a queue, pass the scenarios of Y1 and Y2. The 100,000 twin runs of S1 pass. While 10,000 foreign entries arrive, a batch of an app waits no longer than 150 ms (p99).
 
@@ -238,7 +295,7 @@ Proposed. Nothing is built before you agree.
 3. **Limits** from the spec: 256 MiB, 32 threads, weight 50.
 4. **Life:** the service runs while at least one space has a second device. `life.rs` gets it as a third kind of process, with the pauses after crashes that stores have.
 5. **`SyncControl`:** the service asks `Need(database)`, the broker starts the store and gives both a channel. A channel of the service does not count as use. The store ends after 2 minutes without an app **and** without a message.
-6. **Library calls** for later prompts: `invite`, `join`, `leave`, `remove_member`, `space_state`, `set_network(announce, own address)`, `set_power(battery, visible)`.
+6. **The calls and events of [3.1](#31-what-other-plans-can-build-on),** as a library for now. The broker keeps the last list of members of each space.
 7. The self-check at the start of the broker includes `--sync`, and still ends within 100 ms.
 
 **Exit check.** `frt-escape --sync` achieves nothing. App, store, broker and service synchronize two brokers on one computer, over loopback. Each process is killed 20 times during writes, and both copies are equal afterwards. A stopped store starts for a message, saves it and ends again. Revoking a grant and removing an app work as before.

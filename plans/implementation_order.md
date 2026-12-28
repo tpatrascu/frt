@@ -28,7 +28,7 @@ Master execution plan across all FRT components, following the milestones in the
 | Step | Milestone | Scope | Hard dependencies | Do not run in parallel with | Current state |
 | --- | --- | --- | --- | --- | --- |
 | **[S2](store_s2_plan.md)** | M1 | Live query groups, FI-19 lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | S1, fdb 5, B1–B3 | Y3 (Phases C, F) | Ready; D1–D7 accepted |
-| **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3 (recommended after **S2**) | S2, B4 (broker loop/proto) | Plan written; waiting on D1–D10 (esp. D2, D7, D10), `sudo`, k8s test def |
+| **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3 (recommended after **S2**) | S2, B4 (broker loop/proto) | Plan written; D1–D10 accepted. Waiting on `sudo`, k8s test def |
 | **Y4** | M2 | Receipts, absent devices, log shortening, `LtHash16` copy comparison, moving the home, 6-partner mesh (1,000 devices) | Y3 | S3b, Y5 | Not planned |
 | **A2** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | A1, S2, Y3, B2 | A3 | Not planned |
 | **U2** | M3 | UI service (`Profile::Ui`): Wayland windows/tabs/panes, subsurfaces, scrolling, popups, IME/clipboard/AccessKit, sync status, prompts UI, invite/pairing UI | U1, B3, S2, Y3 (for status/invites/pairing) | U3 | Not planned; coordinate prompt IPC with B4 |
@@ -114,7 +114,7 @@ flowchart TD
 - **Sequential path:** `S2` (Phases A -> B/C/D -> E -> F).
   - Inside `S2`, Phases **B** (rights/limits/evictions), **C** (FI-19 lists without a view), and **D** (regions + `store.frt` channels) do not depend on each other once Phase A lands.
 - **Safe parallel prep for M2 (optional):**
-  - Settle Y3's open decisions (D1–D10, especially D2, D7, D10) and define its Phase I Kubernetes test.
+  - Define Y3's Phase I Kubernetes test. Its decisions D1–D10 are accepted.
   - Run Y3's standalone, non-overlapping checks: Phase E.1 (iroh mDNS local discovery in network namespaces), Phase D (`frt-net/src/links.rs` pure state machine), or Phase B (`frt-sync` persisted key wraps & split snapshot).
   - **Do not** start Y3 Phases C or F until S2 is merged (shared edits in `writer.rs`, `store_host.rs`, `serve.rs`, and `broker.frt`).
 
