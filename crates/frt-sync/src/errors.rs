@@ -137,6 +137,8 @@ fn class(err: &Fdb) -> Class {
         | Fdb::DuplicateRecursiveKey { .. }
         | Fdb::RecursionLimitExceeded { .. }
         | Fdb::ViewNotIncremental(_)
+        // fdb handles it by filling the view again, so it should not get here.
+        | Fdb::TopKNeedsRows
         | Fdb::UdfFailed { .. }
         | Fdb::InvalidFunction { .. }
         | Fdb::UdfUnavailable { .. }

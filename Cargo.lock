@@ -579,7 +579,7 @@ dependencies = [
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ef91c6ec6c031aeb6c87b16074be932beb8c4178"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "fdb-query"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ef91c6ec6c031aeb6c87b16074be932beb8c4178"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -612,12 +612,12 @@ dependencies = [
 [[package]]
 name = "fdb-udf"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ef91c6ec6c031aeb6c87b16074be932beb8c4178"
 
 [[package]]
 name = "fdb-udf-worker"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#ceda72d82be1c133197eabcd76495cc16d0539ed"
+source = "git+file:///home/gigid/dev/fdb?branch=main#ef91c6ec6c031aeb6c87b16074be932beb8c4178"
 dependencies = [
  "fdb-udf",
  "libc",

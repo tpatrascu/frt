@@ -120,6 +120,8 @@ pub(crate) fn answer(err: &Fdb) -> Answer {
         | Fdb::CommittedWithDegradedCdc { .. }
         | Fdb::LateEvent { .. }
         | Fdb::ViewWithoutContents(_)
+        // fdb handles it by filling the view again, so it should not get here.
+        | Fdb::TopKNeedsRows
         // Native functions are off, or their processes cannot start. An app can change neither.
         | Fdb::ViewBlocked { .. }
         | Fdb::UdfUnavailable { .. }
