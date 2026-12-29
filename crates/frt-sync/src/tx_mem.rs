@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::apply::Refusal;
 use crate::contact::Contact;
 use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
 use crate::errors::{Error, Result};
@@ -43,7 +44,7 @@ pub struct MemTx<'a> {
     new_keys: BTreeMap<SpaceTag, EpochKey>,
     removals: BTreeMap<DeviceKey, RemovedNotice>,
     contacts: BTreeMap<DeviceKey, Contact>,
-    refused: BTreeSet<u64>,
+    refused: BTreeMap<u64, Option<Refusal>>,
 }
 
 impl<'a> MemTx<'a> {
@@ -69,12 +70,12 @@ impl<'a> MemTx<'a> {
             new_keys: BTreeMap::new(),
             removals: BTreeMap::new(),
             contacts: BTreeMap::new(),
-            refused: BTreeSet::new(),
+            refused: BTreeMap::new(),
         }
     }
 
-    /// The numbers of own changes that did not apply at their place in the log.
-    pub fn refused(&self) -> &BTreeSet<u64> {
+    /// The own changes that did not apply at their place in the log.
+    pub fn refused(&self) -> &BTreeMap<u64, Option<Refusal>> {
         &self.refused
     }
 

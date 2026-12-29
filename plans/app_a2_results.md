@@ -1,6 +1,6 @@
 # App library A2 results
 
-Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to C and F are described here. D, E, G and H are not implemented.
+Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to D and F are described here. E, G and H are not implemented.
 
 ## Phase A — Tool, new project, key
 
@@ -116,3 +116,26 @@ The package has 9.7 MB. Linking needs 1.8 GB of memory.
 - A store in the sandbox allows 500 ms for a batch. Without optimization and next to a compiler, that was once too short. The tests repeat a command after exactly this answer, because nothing was saved then.
 - **All checks as in phase A** pass: the tests of the whole workspace, `fmt`, `clippy`, the documentation, and 2,000 runs of `app-views`. The broker tests ran alone, also the one that measures time. `scope_and_bwrap` of `frt-launch` failed once next to a compiler and passed when it was repeated.
 - An app still contains neither the store nor the storage of fdb. Only tests do, so the check is `cargo tree -e normal,build`.
+
+## Phase D — Tests with two devices
+
+### Choices
+
+- **[`world.rs`](../crates/frt-test/src/world.rs) has a store for each device, a queue and one clock.** After each message and each command, it waits until the stores have nothing left to do. So the order of everything is known, and the real clock decides nothing.
+- **Time passes only when the test says so.** `settle` jumps to the next message or the next timer. The store tells when that is ([`next_sync_ms`](../crates/frt-store/src/store.rs)), so nothing is due any more when it returns.
+- **`two_devices` begins with a space that both already have,** because a test should not wait for a join that it is not about. `invite` is a real join: invitation, request, certificate, and a copy of all rows.
+- **The store now keeps why an own change was refused.** Before, only its number was there. The table `frt_refused` has a [column for the reason](../crates/frt-sync/src/apply.rs), so it is still known after a restart. `t.conflicts` makes words of it: "claim_task(…) did not count: 'owner' in 'tasks' has changed meanwhile". A3 can show the same.
+- **The test library finds the number of a change by comparing** the last own change of each space before and after a command. So `frt-app` stays as it is. A3 needs the number in `Saved`.
+- **`#[frt::test]`** finds the schema in `frt.toml`. With several databases, `database = tasks` says which one. `home = bob` works as planned.
+- **At the end of a test, everybody is connected** and started, and then all rows are compared. `may_end_different()` switches that off. `same_everywhere()` in the middle of a test fails if somebody is not connected, instead of passing without a comparison.
+- **`t.app::<Reports>(&ana)`** takes the needs as `frt build` writes them, or a whole `frt.lock`. The other app gets every query and command of the test program that its rights allow. Everything else fails with `Denied`, and the output names the missing right.
+- **`frt new` writes a third test,** with two people who claim the same task.
+- `device` now needs the name of a person, and `me` of a device is called `id`, as in the spec.
+
+### Verification
+
+- The example of the plan passes. The [other tests](../crates/frt-test/tests/two_devices.rs) are about each reason for a conflict, three people of whom one only reads, a role that is taken away while somebody writes without a connection, a person who is removed, a store that stops and starts, a person in several spaces, rules after every message, and two more apps with fewer rights, also after a restart.
+- 100 tests at the same time do not disturb each other. In all of them, the same happens at the same time.
+- `frt-test` is no part of `frt`, `frt-cli` or the broker (`cargo tree -e normal,build`).
+- **All tests of the workspace,** `fmt`, `clippy`, the tests of `frt-app` with a store in its process, and 2,000 runs of `app-views` pass. `frt-store`, `frt-sync` and `frt-sim` ran in a release build, all others in a debug build.
+- Six tests that measure time failed first, next to compilers and other tests, and passed when they ran again with less load: `fair_use` and `crash_200_kills` of `frt-server`, `no_limit_can_be_exceeded_alone` of `frt-store`, `portions_of_a_new_space_give_views_more_time` of `frt-sync`, and `memory_pressure_ends_the_apps_that_were_hidden_longest` and `real_frt_store_runs_in_store_sandbox_with_zero_refused_syscalls` of `frt-broker`. The last one failed twice in a row, and then passed three times on a quiet computer.

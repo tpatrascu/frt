@@ -14,6 +14,7 @@ use fdb::{
     Action, CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, RightsStatement,
     SqlResult, SqlSession, StatementKind, VacuumStep, ViewReader, ViewRows,
 };
+use frt_sync::apply::Refusal;
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{
     CryptoError, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, SpaceTag,
@@ -1511,7 +1512,7 @@ pub(crate) struct ExchangeTx<'a> {
 }
 
 impl ExchangeTx<'_> {
-    pub(crate) fn refused(&self) -> SyncResult<Vec<u64>> {
+    pub(crate) fn refused(&self) -> SyncResult<BTreeMap<u64, Option<Refusal>>> {
         self.tx.refused()
     }
 }

@@ -366,15 +366,34 @@ The library handles most of it. These cases reach the app, and the compiler dema
 
 ```rust
 #[frt::test]
-fn two_people_claim_the_same_task(t: &mut Test) {
-    let (ana, bob) = t.two_devices("Project X");
+fn two_people_claim_the_same_task(t: &mut Test) -> frt::Result<()> {
+    let (ana, bob) = t.two_devices("Project X");  // Ana's device is the home
+    let id = TaskId { space: ana.space, id: 1 };
+    ana.run(CreateTask { id, title: "Paint".into() })?;
+    t.settle();                                   // everything has arrived
+
     t.disconnect(&bob);
-    ana.run(ClaimTask { id: 1, me: ana.id });
-    bob.run(ClaimTask { id: 1, me: bob.id });
+    ana.run(ClaimTask { id, me: ana.id })?;
+    bob.run(ClaimTask { id, me: bob.id })?;
     t.connect(&bob);
     assert_eq!(t.conflicts(&bob).len(), 1);       // Ana was first
+    Ok(())
 }
 ```
+
+**Each device has a real store with real keys,** and the devices exchange the real messages. Only the network and the clock are simulated. Time passes only when the test says so, so without `settle` the other device still shows the older rows.
+
+| Call | Does |
+| --- | --- |
+| `device(person)`, `two_devices(space)`, `invite(space, person, role)` | A person has one device. `invite` is a real join with a copy of all rows |
+| `run`, `table`, `read` of a device | The same as in the app |
+| `disconnect`, `connect`, `stop`, `start`, `wait(time)`, `settle()` | What the test wants to happen. `settle` lets time pass until nothing is on its way and nobody waits for a certain moment |
+| `conflicts(device)` | The commands that finally did not count, with their values and the reason. It settles before |
+| `state(device)` | The [state of the space](frt_sync.md). It settles before |
+| `set_role`, `remove` | What the home decides about a member |
+| `always(rule)` | A rule that is checked after every message |
+| `same_everywhere()` | All devices have the same rows. This happens at the end of each test by itself, after everybody is connected, unless the test calls `may_end_different()` |
+| `app::<Reports>(&ana)` | Another app at the same store, with the needs that it names. So a developer notices a missing right |
 
 `t.shuffle()` repeats a test with other orders of messages, delays and crashes. Clicks and texts can be simulated through the element tree.
 

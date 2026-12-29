@@ -14,6 +14,7 @@ use fdb::{
     OrdValue, OwnedTransaction, RowId, TableId,
 };
 
+use crate::apply::Refusal;
 use crate::change::{decode_effect, encode_effect};
 use crate::contact::Contact;
 use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag, X25519Public};
@@ -294,7 +295,12 @@ impl FdbStore {
             refused: open_own(
                 &db,
                 "frt_refused",
-                &[("space", DataType::UInt64), ("number", DataType::UInt64)],
+                &[
+                    ("space", DataType::UInt64),
+                    ("number", DataType::UInt64),
+                    // Empty for a decision about members.
+                    ("reason", DataType::VarBytes),
+                ],
                 2,
             )?,
         };
@@ -845,13 +851,22 @@ impl<'a> FdbTx<'a> {
         }
     }
 
-    /// The numbers of own changes that did not apply at their place in the log (`frt_refused`).
-    pub fn refused(&self) -> Result<Vec<u64>> {
+    /// The own changes that did not apply at their place in the log (`frt_refused`), and why. A
+    /// decision about members has no reason.
+    pub fn refused(&self) -> Result<BTreeMap<u64, Option<Refusal>>> {
         let rows = self.own_rows(self.store.own.refused, 0, |_| true)?;
         (rows.iter())
-            .map(|row| match row[..] {
-                [_, fdb::Value::UInt64(number)] => Ok(number),
-                _ => Err(damaged("frt_refused")),
+            .map(|row| {
+                let found = match &row[..] {
+                    [_, fdb::Value::UInt64(number), fdb::Value::VarBytes(reason)] => {
+                        match &reason[..] {
+                            [] => Some((*number, None)),
+                            bytes => Refusal::decode(bytes).map(|found| (*number, Some(found))),
+                        }
+                    }
+                    _ => None,
+                };
+                found.ok_or_else(|| damaged("frt_refused"))
             })
             .collect()
     }
@@ -1241,9 +1256,10 @@ impl<'a> FdbTx<'a> {
                 None => self.delete_values(own.contacts, &key)?,
             }
         }
-        for &number in &records.refused {
+        for (&number, reason) in &records.refused {
             self.at(Point::Write)?;
-            let row = vec![UInt64(self.space), UInt64(number)];
+            let reason = reason.map_or(Vec::new(), |reason| reason.encode().into());
+            let row = vec![UInt64(self.space), UInt64(number), VarBytes(reason)];
             self.txn_mut().insert(own.refused.table, row)?;
         }
         Ok(())

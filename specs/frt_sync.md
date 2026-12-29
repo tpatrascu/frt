@@ -155,7 +155,7 @@ frt_epochs  (space, epoch, key, space_tag)                          -- retained 
 frt_invites (space, secret_hash, role, expires, used_by)            -- one-time invitations, usually for 7 days
 frt_new_keys (space, space_tag, key)                                -- keys of own removals that the home has not confirmed
 frt_removals (space, device, notice)                                -- what a removed device is told
-frt_refused (space, number)                                         -- own changes that finally did not apply
+frt_refused (space, number, reason)                                 -- own changes that finally did not apply
 frt_contacts (space, device, contact)                               -- where each device can be reached
 frt_receipt (space, device, log_number, seen)                       -- what other devices have saved (Y4)
 ```

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fdb::DbConfig;
+use frt_sync::apply::Refusal;
 use frt_sync::contact::Address;
 use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey};
 use frt_sync::decide::{Draft, Signed, Signer, Wish};
@@ -419,6 +420,19 @@ impl Store {
     #[doc(hidden)]
     pub fn sync_is_quiet(&self) -> bool {
         self.sync.is_quiet()
+    }
+
+    /// When [`Store::sync_now`] has something to do next, as unix time in milliseconds of this
+    /// device. Only for tests with [`Clock::Manual`], once [`Store::sync_is_quiet`].
+    #[doc(hidden)]
+    pub fn next_sync_ms(&self) -> Option<u64> {
+        self.sync.next_ms()
+    }
+
+    /// Why each own change in [`SpaceState::refused`] did not apply at its final place. A decision
+    /// about members has no reason. Waits for the thread that writes.
+    pub fn refusals(&self, space: u64) -> Result<BTreeMap<u64, Option<Refusal>>> {
+        Ok(self.sync.refusals(space)?)
     }
 
     /// `None` if there is no such space.

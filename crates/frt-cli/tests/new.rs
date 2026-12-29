@@ -26,7 +26,7 @@ fn a_new_app_works() {
     run(&mut cargo(&app), &checked, "").success();
     let tested = run(&mut cargo(&app), &["test", "--offline"], "").success();
     assert!(!tested.err.contains("warning"), "{}", tested.err);
-    assert!(tested.out.contains("2 passed"), "{}", tested.out);
+    assert!(tested.out.contains("3 passed"), "{}", tested.out);
 
     // Without the broker, it says where it belongs.
     let started = run(&mut cargo(&app), &["run", "--offline", "--quiet"], "");

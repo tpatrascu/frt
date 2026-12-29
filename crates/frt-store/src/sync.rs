@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use frt_sync::apply::Refusal;
 use frt_sync::contact::{Address, Contact};
 use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey, SpaceTag};
 use frt_sync::decide::{Admission, Decided, Draft, Signed, Signer, Wish, admission};
@@ -484,6 +485,21 @@ impl Exchange {
             })
             .collect();
         Some(state)
+    }
+
+    /// Why each own change in [`SpaceState::refused`] did not apply.
+    pub(crate) fn refusals(
+        self: &Arc<Self>,
+        space: u64,
+    ) -> SyncResult<BTreeMap<u64, Option<Refusal>>> {
+        self.run(move |sync| sync.own.exchange(space).refused())
+    }
+
+    /// Unix time in milliseconds of this device at which something is due, if anything is. With a
+    /// [`Clock::Manual`], somebody has to call [`Exchange::sync_now`] then.
+    pub(crate) fn next_ms(&self) -> Option<u64> {
+        let working = lock(&self.working);
+        working.spaces.values().filter_map(Space::next).min()
     }
 
     pub(crate) fn members(&self, space: u64) -> Option<Vec<Member>> {
@@ -1075,7 +1091,7 @@ impl Exchange {
             own_last: meta.next_number - 1,
             confirmed_through: tx.seen()?.get(&me).copied().unwrap_or(0),
             blocked: blocked.map(|own| own.number).collect(),
-            refused: tx.refused()?,
+            refused: tx.refused()?.into_keys().collect(),
             stopped: meta.stopped,
             removed_by: None,
             devices: Vec::new(),

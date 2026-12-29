@@ -12,6 +12,7 @@ mod names;
 mod query;
 mod schema;
 mod source;
+mod test;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -66,6 +67,13 @@ pub fn app(options: TokenStream, function: TokenStream) -> TokenStream {
     finish(syn::parse(function).and_then(|function| app::expand(&options.into(), &function)))
 }
 
+/// See `frt::test`.
+#[proc_macro_attribute]
+pub fn test(options: TokenStream, function: TokenStream) -> TokenStream {
+    let expand = || test::expand(&syn::parse(options)?, syn::parse(function)?);
+    finish(expand())
+}
+
 fn single(input: TokenStream, kind: Kind) -> TokenStream {
     let parsed = syn::parse::<Single>(input);
     finish(parsed.and_then(|single| query::expand(&single.into_queries(kind))))
@@ -73,5 +81,5 @@ fn single(input: TokenStream, kind: Kind) -> TokenStream {
 
 fn finish(result: syn::Result<proc_macro2::TokenStream>) -> TokenStream {
     let tokens = result.unwrap_or_else(syn::Error::into_compile_error);
-    library::named(tokens, &library::name()).into()
+    library::named(tokens).into()
 }

@@ -1366,8 +1366,12 @@ dependencies = [
 name = "frt-test"
 version = "0.1.0"
 dependencies = [
+ "fdb",
  "frt-app",
+ "frt-app-macros",
  "frt-app-schema",
+ "frt-items",
+ "frt-package",
  "frt-store",
  "frt-sync",
 ]

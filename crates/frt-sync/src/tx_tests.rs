@@ -1,7 +1,7 @@
 //! What both databases must do, and what can go wrong only in fdb.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,7 +182,7 @@ fn start() -> (Vec<RowChange>, Records) {
         contacts: [2, 3]
             .map(|n| (contact(n, 1).device(), Some(contact(n, 1))))
             .into(),
-        refused: BTreeSet::new(),
+        refused: BTreeMap::new(),
     };
     (rows, records)
 }
