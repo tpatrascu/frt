@@ -5,8 +5,8 @@
 - **Overlaps:** phases C and D change `frt-net`, `frt-sync` and the sandbox of the sync service, so not at the same time as Y4
 - **Database:** the latest `main` of `fdb`, on the server too
 - **Results:** record them in `server_o1_results.md` in this directory
-- **Decided:** nothing yet. D1 to D9 are proposals ([section 4](#4-decisions)). D2, D3 and D5 change what the spec says
-- **Waiting on you:** D1 to D9. For phase G a rented computer with a public address, and `sudo` for the test network, as in Y3
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says
+- **Waiting on you:** for phase G a rented computer with a public address, and `sudo` for the test network, as in Y3
 
 ## 1. Goal
 
@@ -142,6 +142,9 @@ sequenceDiagram
 A connection of its own (`ALPN frt/box/1`) from the device to the server. iroh proves both keys.
 
 ```text
+CreateAccount(account_key, contact?) -> Ok | Refused | LimitReached
+  // Only when open registration is enabled; per-IP rate limit and global cap apply
+
 Register(list)                       -> Ok | Refused | LimitReached
   // SpaceList { account, tag, number, keys: [connection key], replaces: tag? }, signed
 
@@ -160,7 +163,7 @@ event News(tag, stream, last)        @coalesce
 
 ## 4. Decisions
 
-All proposed. Please accept or change them.
+**All accepted on 2026-12-29.** Three were changed: D5 adds configurable open self-registration with tight limits, D8 evicts oldest numbered pieces instead of refusing new writes when full, and D9 logs connection metadata and IP addresses to disk with a 30-day default retention.
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
@@ -168,34 +171,34 @@ All proposed. Please accept or change them.
 | **D2** | **One relay for all registered devices.** Later one question per pair, if iroh accepts the change. I would offer it to them | A foreign device can knock, but only if it knows a secret key, and the door stays closed. A person can be in several teams | One relay per team. Works only for people who are in one team |
 | **D3** | **Our server tells each device its public address.** No second port, no certificate needed for it | "One program, one folder, one port" stays nearly true: one number, for UDP and TCP | iroh's way, with port 7842 and a certificate |
 | **D4** | **A certificate only for servers with a name.** With one, `Let's Encrypt` through iroh's relay. Without, `http` with the encryption that the devices have anyway | A computer in an office has no name | Always a certificate. Then nobody runs a server at home |
-| **D5** | **An account needs a code from whoever runs the server.** The key of the account is computed from that of the owner **and** that of the server | No open registration means nobody to defend against at first. Two servers cannot find out that they have the same customer | Open registration with small limits. Possible later, needs protection against thousands of accounts |
-| **D6** | **`GovOp::SetServer`** enters a server into a space: key, addresses, purpose. Only an owner can, and all members see it | As in the spec. A device contacts no server that is not in the log of one of its spaces, or in an invitation | |
+| **D5** | **Configurable registration: invite-only by default for self-hosted servers, with an open self-registration switch for hosted servers.** Open accounts get tight default limits, a per-IP signup rate limit, and a global cap. In both modes, the account key is computed from that of the owner **and** that of the server | Self-hosted boxes stay closed to strangers while a hosted service can allow open signup safely; two servers still cannot correlate the same customer | Always invite-only, or always open |
+| **D6** | **`GovOp::SetServer`** enters a space's server: key, addresses, purpose. Only an owner can, and all members see it | As in the spec. A device contacts no server that is not in the log of one of its spaces, or in an invitation | |
 | **D7** | **Mailbox first, then directly.** A device puts its messages there at once, and still connects to its partners | A change should not be lost because the lid is closed two seconds later | Only if somebody is offline. Saves traffic, and fails exactly when it matters |
-| **D8** | **Kept for at most 30 days** and 1 GB per space. If a device needs more, it comes back as in [Y4](sync_y4_plan.md) | The same number as for absent devices, so there is only one rule | |
-| **D9** | **The server stores no address and no contact in its log.** Addresses are only in memory. Numbers per account and day are kept for 30 days | What does not exist cannot be handed over | |
+| **D8** | **Kept for at most 30 days and 1 GB per space. At the 1 GB limit, evict the oldest numbered pieces (envelopes and log) first** while protecting latest-only metadata (contacts, receipts, name cards) and epoch-key wraps; per-device upload rate limits stop a hostile member from flushing the shelf. Devices that fall behind recover via [Y4](sync_y4_plan.md) | New edits keep flowing instead of wedging the mailbox when an offline device falls far behind; critical membership/key metadata stays intact | Return `Full` and refuse new pieces, or strict FIFO across all streams |
+| **D9** | **Connection metadata and IP addresses are logged to disk for abuse handling and debugging,** stored separately from the mailbox database and auto-pruned after **30 days by default (configurable)**. Per-account daily counters are kept for 30 days | Enables abuse investigation and operational debugging while bounding retention and keeping connection logs out of mailbox storage | Keep addresses only in memory, or keep logs indefinitely |
 
 ## 5. A — Mailbox without a network
 
 1. **`shelf.rs`:** streams, numbers, sizes, who has what. Input: a call and the time. Output: an answer and changes for the disk.
-2. **Deleting:** a piece goes when all keys on the list have said `Done`, or after 30 days. If a stream has lost its beginning, `List` says so with `first`, and the device knows that it needs another way.
+2. **Deleting and eviction:** a piece goes when all keys on the list have said `Done`, or after 30 days. When a space reaches its 1 GB quota (or the account's storage limit), the shelf evicts the oldest numbered pieces (envelopes and log) first while protecting latest-only streams (contacts, receipts, name cards) and per-device epoch-key wraps. If a stream has lost its beginning, `List` says so with `first`, and the device knows that it needs another way.
 3. **A new list for the same space** (`replaces`) moves nothing. The old tag stays readable for those who are on **both** lists, until they have collected their new key, at most 30 days. Whoever was removed gets `Unknown` for both, at once.
-4. **Limits per account:** bytes, spaces, keys per space (1,000), pieces per device and hour. Per piece `MAX_MESSAGE_BYTES`.
-5. **`Full`** refuses new pieces and never deletes older ones. The devices show it, and go on directly.
+4. **Limits per account:** bytes, spaces, keys per space (1,000), pieces and bytes per device and hour (so one hostile member cannot rapidly flush the shelf). Per piece `MAX_MESSAGE_BYTES`.
+5. **`Full`** is returned only if protected streams alone would exceed the quota (never evicting protected metadata or epoch-key wraps). Numbered streams evict their oldest pieces instead so new edits keep flowing.
 6. **Checks of messages** as in Y2: sizes before memory, no recursion, everything else refused.
 
-**Exit check.** 100,000 random runs with up to 20 devices: a piece is never deleted before all have it or 30 days are over, never readable for others, and the counted bytes are right. 1,000,000 damaged messages cause no crash.
+**Exit check.** 100,000 random runs with up to 20 devices: a piece is never deleted before all have it, 30 days are over, or the 1 GB quota evicts oldest numbered pieces; protected metadata and epoch-key wraps are never evicted; nothing is ever readable for others, and the counted bytes are right. 1,000,000 damaged messages cause no crash.
 
 ## 6. B — The server program
 
-1. **`disk.rs`:** three tables in fdb. `Ok` is sent only after the commit. Puts that arrive together share one.
+1. **`disk.rs`:** three tables in fdb for the mailbox, plus a separate on-disk connection/IP log auto-pruned after the configured retention window (30 days by default, [D9](#4-decisions)). `Ok` is sent only after the commit. Puts that arrive together share one.
 2. **First start:** creates the key of the server and shows a code: key, addresses, and a code for the first account. As text and as a QR code in the terminal.
-3. **`frt-server account new|list|limit|remove`.** Removing one shows what will be deleted and asks.
+3. **`frt-server account new|list|limit|remove`, plus `CreateAccount`:** invite-only by default (self-hosted); when `open_registration = true` (hosted), `CreateAccount` creates accounts with tight default limits subject to a per-IP signup rate limit and a global free-tier cap ([D5](#4-decisions)). Removing an account shows what will be deleted and asks.
 4. **Who may do what:** `Register` only with the signature of an account. All else only with a connection key that is on the list of this tag. The check is one function, used by every call.
 5. **Fair use:** traffic, requests and open connections per account with a bucket each. One account that uses all of its share does not slow down another by more than 10%.
 6. **Sandbox:** the program locks itself after its start with a new `Profile::Server`: its folder, UDP and TCP, no programs, no other files. `frt-escape --server` tests it.
 7. **Ends at any time.** Nothing is lost that was answered with `Ok`.
 
-**Exit check.** Three processes on one computer: server, Ana, Bob, with a small test client. The server is killed 200 times while pieces arrive. Afterwards, every confirmed piece is there. A text search over its folder for names, titles and keys of persons finds nothing.
+**Exit check.** Three processes on one computer: server, Ana, Bob, with a small test client. The server is killed 200 times while pieces arrive. Afterwards, every confirmed piece is there. A text search over its mailbox folder for names, titles and keys of persons finds nothing, and expired entries in the separate connection log are pruned automatically.
 
 ## 7. C — Devices use the mailbox
 
@@ -223,11 +226,11 @@ All proposed. Please accept or change them.
 ## 9. E — Operation
 
 1. **Three ways to install:** one program, a `systemd` service with `DynamicUser` and a folder of its own, and a container file. A page of documentation with a small computer at the office and a rented one.
-2. **Settings** in one file with six entries: folder, port, name, limits, contact, monitoring port. Everything else has a default.
+2. **Settings** in one file with eight entries: folder, port, name, limits, contact, monitoring port, registration mode (invite-only default / open registration with tight limits), and connection-log retention (30 days default). Everything else has a default.
 3. **Updating:** stop, replace, start. Devices reconnect after random pauses of up to 30 s, so not all at once.
 4. **Monitoring** on a local port in the usual text format (Prometheus): devices, spaces, bytes, oldest piece, refused calls. Numbers per account only as a number, never a name.
 5. **Backup:** not needed, and the documentation says why. If the disk is lost, a new server with a new key is entered, and the devices bring what is missing.
-6. **A page for users** about what a server can see: keys of devices, times, amounts, addresses, who shares a space with whom.
+6. **A page for users** about what a server can see and retain: keys of devices, times, amounts, IP addresses and connection metadata (logged to disk for the configured retention period, 30 days by default), and who shares a space with whom.
 
 **Exit check.** On an empty computer, or a new container, from the download to the first change that went through it in less than 10 minutes, only with the page of documentation. An update while 100 test devices are writing loses nothing.
 
@@ -244,7 +247,8 @@ All proposed. Please accept or change them.
    | Was removed and comes back with the old tag | `Unknown` |
    | Puts rubbish under numbers of others | Kept next to the right one, and ignored by all devices |
    | Says `Done` for others | Counts only for its own key |
-   | Fills the storage of its space | `Full` for this account only |
+   | Fills the storage of its space | Evicts only the oldest numbered pieces of this space; protected metadata and epoch-key wraps remain; per-device upload rate limits stop rapid flushing; other accounts unaffected |
+   | Floods open self-registration (`CreateAccount`) | Blocked by per-IP signup rate limit and global cap; returns `Refused` when invite-only |
    | 10,000 connections | Limit per address and account |
    | Uses the relay as a tunnel to a device of another account | Possible if both want it. Counts for both accounts |
    | Registers a list with foreign keys | They notice nothing. It only costs the account |
@@ -268,10 +272,11 @@ All proposed. Please accept or change them.
    | 12 | Accept an older list |
    | 13 | Show `Confirmed` because the server has it |
    | 14 | Contact a server for a space that has none |
-   | 15 | Put addresses into the log |
+   | 15 | Fail to prune expired IP connection logs, or write IPs into mailbox tables |
    | 16 | All devices bring the same piece |
+   | 17 | Evict protected metadata or epoch-key wraps instead of oldest numbered pieces at the 1 GB limit |
 
-**Exit check.** All runs and tests pass, all 16 mistakes are found, and the unchanged copy has none. The random runs of Y2 to Y4 still pass.
+**Exit check.** All runs and tests pass, all 17 mistakes are found, and the unchanged copy has none. The random runs of Y2 to Y4 still pass.
 
 ## 11. G — Measure and decide
 
@@ -289,7 +294,7 @@ On a small rented computer (2 processors, 4 GB) and two networks at different pl
 | Storage of a space with 1,000 devices, 10 changes per second, 30 days | More than its limit of 1 GB |
 | Wakeups of an idle laptop per minute with a server, on battery | More than twice as many as without |
 
-Then write `server_o1_results.md` and correct the specs: [servers](../specs/frt_server.md) (4: calls instead of `Have`, relay between teams, what Bob has. 9: ports), [synchronization](../specs/frt_sync.md) (`SetServer`, new epoch) and [sandbox](../specs/frt_sandbox.md#4-profiles).
+Then write `server_o1_results.md` and correct the specs: [servers](../specs/frt_server.md) (4: calls instead of `Have`, relay between teams, configurable open/invite registration, eviction of oldest numbered pieces, what Bob has. 9: ports, connection-log retention), [synchronization](../specs/frt_sync.md) (`SetServer`, new epoch) and [sandbox](../specs/frt_sandbox.md#4-profiles).
 
 ## 12. Checks for every phase
 
@@ -314,5 +319,5 @@ cargo run --locked --release -p frt-sim -- --test mailbox --runs 2000     # from
 | Direct connections fail with the address from our server | D | iroh's way with a certificate. Otherwise the relay, which costs traffic |
 | A new version of iroh changes the relay | Later | Fixed to one version, all of it in `relay.rs` and `node.rs` |
 | 386 packages on a computer that is reachable from everywhere | B | Sandbox, no secrets on the server except its own key, `cargo audit` before each release |
-| Whoever runs the server for many teams has legal duties (connection data, abuse) | Before offering it | [D9](#4-decisions) keeps little. The rest is not a technical question, so ask somebody who knows |
+| Whoever runs the server for many teams has legal duties (connection data, abuse) | Before offering it | [D9](#4-decisions) bounds disk connection-log retention (30 days default, configurable) and keeps it separate from mailbox data. The rest is not a technical question, so ask somebody who knows |
 | Encryption and hidden names of our own | F | The [review by a specialist](../specs/frt_sync.md#4-keys) includes the mailbox |
