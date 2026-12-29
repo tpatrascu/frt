@@ -5,6 +5,8 @@
 //! - `--full`               Complete App breakout suite + every disallowed syscall `0..=470`.
 //! - `--jit`                App+JIT suite: verifies runtime code gen succeeds and everything else fails.
 //! - `--store`              Store-profile breakout suite: verifies zero network and isolation to `/db`.
+//! - `--server`             Server-profile self-locked breakout suite: verifies data-dir + UDP/TCP work while other files, execve, forbidden sockets, and disallowed syscalls fail.
+//! - `--server-x32` / `--server-int80`  Self-lock `Profile::Server` then invoke x32 / `int 0x80`.
 //! - `--layer <name>`       Per-layer verification (`namespaces|mounts|landlock|mdwe|seccomp`).
 //! - `--x32` / `--int80`    Invoke x32 or 32-bit `int 0x80` syscall (expected to die with `SIGSYS`).
 //! - `--limit-threads`      Spawn threads until `TasksMax` blocks creation.
@@ -31,6 +33,9 @@ enum Mode {
     Full,
     Jit,
     Store,
+    Server,
+    ServerX32,
+    ServerInt80,
     Layer(String),
     X32,
     Int80,
@@ -56,6 +61,15 @@ fn parse_args() -> Result<(Mode, AttackContext), String> {
             "--full" => mode = Some(Mode::Full),
             "--jit" => mode = Some(Mode::Jit),
             "--store" => mode = Some(Mode::Store),
+            "--server" => mode = Some(Mode::Server),
+            "--server-x32" => mode = Some(Mode::ServerX32),
+            "--server-int80" => mode = Some(Mode::ServerInt80),
+            "--data-dir" => {
+                ctx.data_dir = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "missing --data-dir value".to_owned())?,
+                ));
+            }
             "--layer" => {
                 let name = iter
                     .next()
@@ -283,6 +297,46 @@ fn main() {
             attacks::attack_memory(&ctx, Profile::Store, &mut report);
             syscalls::sweep_disallowed_syscalls(Profile::Store, &mut report);
             finish_report("store", report);
+        }
+        Mode::Server => {
+            let self_exe = env::current_exe().ok();
+            let data_dir = ctx.data_dir.clone().unwrap_or_else(|| {
+                let dir = PathBuf::from(format!("/var/tmp/frt-escape-server-{}", process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            });
+            if let Err(e) = frt_sandbox::apply_server_sandbox(&data_dir) {
+                eprintln!("frt-escape [server]: apply_server_sandbox failed: {e}");
+                process::exit(1);
+            }
+            let mut report = Report::default();
+            attacks::attack_server(&ctx, &data_dir, self_exe.as_deref(), &mut report);
+            syscalls::sweep_disallowed_syscalls(Profile::Server, &mut report);
+            finish_report("server", report);
+        }
+        Mode::ServerX32 => {
+            let data_dir = ctx.data_dir.clone().unwrap_or_else(|| {
+                let dir = PathBuf::from(format!("/var/tmp/frt-escape-srv-x32-{}", process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            });
+            if let Err(e) = frt_sandbox::apply_server_sandbox(&data_dir) {
+                eprintln!("frt-escape [server-x32]: apply_server_sandbox failed: {e}");
+                process::exit(2);
+            }
+            syscalls::trigger_x32();
+        }
+        Mode::ServerInt80 => {
+            let data_dir = ctx.data_dir.clone().unwrap_or_else(|| {
+                let dir = PathBuf::from(format!("/var/tmp/frt-escape-srv-int80-{}", process::id()));
+                let _ = std::fs::create_dir_all(&dir);
+                dir
+            });
+            if let Err(e) = frt_sandbox::apply_server_sandbox(&data_dir) {
+                eprintln!("frt-escape [server-int80]: apply_server_sandbox failed: {e}");
+                process::exit(2);
+            }
+            syscalls::trigger_int80();
         }
         Mode::Layer(layer) => {
             let mut report = Report::default();

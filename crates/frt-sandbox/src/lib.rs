@@ -132,3 +132,48 @@ pub fn close_fd_range(first: u32, last: u32) -> io::Result<()> {
         Ok(())
     }
 }
+
+/// Lock the calling process into [`Profile::Server`] after startup.
+///
+/// Must be called while the server is still single-threaded (before starting `tokio` worker
+/// threads or opening `fdb` background threads) so every subsequently spawned thread inherits
+/// Landlock, `PR_SET_MDWE`, and the seccomp filter:
+/// 1. Disables core dumps (`RLIMIT_CORE = 1`, matching `frt-launch`).
+/// 2. Sets `PR_SET_NO_NEW_PRIVS`.
+/// 3. Applies Landlock ABI >= 6 restricting filesystem access exclusively to `data_dir` (read/write,
+///    zero `FS_EXECUTE`) and `/dev/null`, allowing UDP and TCP, and scoping abstract Unix sockets
+///    and external signals.
+/// 4. Enables `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)`.
+/// 5. Installs the standalone [`Profile::Server`] seccomp-BPF filter (`EPERM` default, x32/i386
+///    killed, `execve`/`execveat`/`fork`/`vfork`/`seccomp`/`ptrace`/`ioctl`/`io_uring`/
+///    `memfd_create`/`socket(AF_UNIX)` all refused).
+///
+/// Returns the enforced kernel Landlock ABI version.
+pub fn apply_server_sandbox(data_dir: &std::path::Path) -> io::Result<u32> {
+    let canonical = std::fs::canonicalize(data_dir)?;
+    if !canonical.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("server data_dir {} is not a directory", canonical.display()),
+        ));
+    }
+
+    // Disable core dumps (`core(5)` recommends 1 to also block pipe-to-program handlers).
+    let one = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &one) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EPERM) {
+            return Err(err);
+        }
+    }
+
+    set_no_new_privs()?;
+    let abi = landlock::apply(&LandlockConfig::for_server(&canonical))?;
+    apply_mdwe_for_profile(Profile::Server)?;
+    let filter = build_filter1(Profile::Server, DefaultAction::ErrnoEperm, false);
+    filter.install(0)?;
+    Ok(abi)
+}

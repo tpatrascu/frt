@@ -1,0 +1,1406 @@
+//! Single-writer batching mailbox engine combining `frt_box::Shelf`, `MailboxDisk`, and `ConnLog`.
+//!
+//! Guarantees:
+//! - **Single commit per concurrent batch:** `Put`s and other mutations arriving together are
+//!   drained from the channel and committed in ONE durable `fdb` transaction (`sync_on_commit`).
+//! - **Never reply before commit:** `Ok` (and every other response), coalesced `News` delivery,
+//!   and relay/connection evictions are emitted ONLY AFTER `MailboxDisk::commit_ops` succeeds.
+//! - **One authorization gate:** Every device call (`Hello`, `List`, `Put`, `Get`, `Done`) is
+//!   authorized exclusively through `Shelf::authorize` / `Shelf::authorize_tag`.
+//! - **Account-fair batching:** Queued requests are ordered round-robin across accounts when
+//!   forming a commit batch so one busy account cannot monopolize the writer.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use frt_box::{
+    AccountError, AccountKey, AccountLimits, AccountOrigin, AccountRecord, AccountSummary,
+    ConnectionKey, DiskOp, GetOutcome, HelloOutcome, ListOutcome, MAX_RETENTION_MS, NewsNotice,
+    PieceRecord, PutOutcome, RegistrationPolicy, Request, Response, Shelf, SpaceLimits,
+    SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
+};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::connlog::{ConnEvent, ConnEventKind, ConnLog, DailyAccountCounters};
+use crate::disk::{DiskError, MailboxDisk, MailboxReader};
+
+/// Maximum number of queued commands batched into a single `fdb` commit transaction.
+const MAX_BATCH_COMMANDS: usize = 64;
+/// Maximum combined piece payload bytes batched into a single `fdb` commit transaction.
+const MAX_BATCH_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Current wall-clock time in milliseconds since UNIX epoch.
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Debug, Clone)]
+struct CommittedTag {
+    space_id: u64,
+    account: AccountKey,
+    list_number: u64,
+    keys: BTreeSet<ConnectionKey>,
+    replaced_by: Option<SpaceTag>,
+    expires_at_ms: Option<u64>,
+    /// Per stream: piece_number -> distinct senders currently committed (no payload bytes stored).
+    streams: BTreeMap<StreamRef, BTreeMap<u64, BTreeSet<ConnectionKey>>>,
+}
+
+/// Read-only committed view updated atomically by `ShelfEngine` ONLY AFTER `fdb` commit succeeds.
+///
+/// Serves both transport fair-use attribution and fast non-blocking `Hello`/`List`/`Get` reads
+/// (paired with `MailboxReader`'s MVCC snapshot) without blocking on the writer's `fdatasync`.
+/// Whenever expiry or a superseded ancestor transition is required, read calls fall back to the
+/// mutable writer thread so all state transitions remain 100% exact.
+#[derive(Debug, Default, Clone)]
+pub struct AuthBindings {
+    accounts: BTreeMap<AccountKey, (AccountOrigin, SpaceLimits)>,
+    /// `tag -> CommittedTag` for non-retired tags only.
+    active_tags: BTreeMap<SpaceTag, CommittedTag>,
+    /// `space_id -> tags` (ordered oldest-to-newest by `list_number`) for superseded ancestor check.
+    space_tags: BTreeMap<u64, Vec<(u64, SpaceTag)>>,
+    /// `conn_key -> distinct authorizing accounts`.
+    key_accounts: BTreeMap<ConnectionKey, Vec<(AccountKey, AccountOrigin)>>,
+    /// Earliest timestamp (`ms`) when any committed piece or superseded tag expires.
+    earliest_expiry_ms: Option<u64>,
+    /// Piece timestamps tracked by `(stored_at_ms, tag, stream, number, sender)` for exact expiry.
+    piece_times: BTreeMap<(SpaceTag, StreamRef, u64, ConnectionKey), u64>,
+    piece_expiry_index: BTreeSet<(u64, SpaceTag, StreamRef, u64, ConnectionKey)>,
+}
+
+impl AuthBindings {
+    /// Look up the owning `(AccountKey, AccountOrigin)` iff `caller` is authorized on `tag`.
+    ///
+    /// Returns `None` identically for both unknown tags and foreign tags (never leaks existence).
+    pub fn authorized_account(
+        &self,
+        caller: ConnectionKey,
+        tag: SpaceTag,
+    ) -> Option<(AccountKey, AccountOrigin)> {
+        let entry = self.active_tags.get(&tag)?;
+        if !entry.keys.contains(&caller) {
+            return None;
+        }
+        let &(origin, _) = self.accounts.get(&entry.account)?;
+        Some((entry.account, origin))
+    }
+
+    /// Look up an existing account's origin (for `Register` fair-use attribution).
+    pub fn account_origin(&self, account: AccountKey) -> Option<AccountOrigin> {
+        self.accounts.get(&account).map(|&(o, _)| o)
+    }
+
+    /// Distinct accounts whose non-retired space tags authorize `key`.
+    pub fn accounts_for_key(&self, key: ConnectionKey) -> Vec<(AccountKey, AccountOrigin)> {
+        self.key_accounts.get(&key).cloned().unwrap_or_default()
+    }
+
+    /// Whether any committed piece or superseded tag has reached expiry at `now_ms`.
+    fn needs_expiry(&self, now_ms: u64) -> bool {
+        self.earliest_expiry_ms.is_some_and(|exp| now_ms >= exp)
+    }
+
+    /// Whether `caller` on `target_tag` still sits on any strictly older superseded tag of the
+    /// same logical space (requiring `transition_ancestors` on the writer thread).
+    fn has_ancestor_transition(&self, caller: ConnectionKey, target_tag: SpaceTag) -> bool {
+        let Some(target) = self.active_tags.get(&target_tag) else {
+            return false;
+        };
+        let Some(chain) = self.space_tags.get(&target.space_id) else {
+            return false;
+        };
+        for &(list_num, anc_tag) in chain {
+            if list_num >= target.list_number {
+                break;
+            }
+            if let Some(anc) = self.active_tags.get(&anc_tag)
+                && anc.replaced_by.is_some()
+                && anc.keys.contains(&caller)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn space_limits(&self, account: AccountKey) -> Option<SpaceLimits> {
+        self.accounts.get(&account).map(|&(_, limits)| limits)
+    }
+
+    fn list_ranges(
+        &self,
+        caller: ConnectionKey,
+        tag: SpaceTag,
+        have: &[(StreamRef, u64)],
+    ) -> Option<Vec<StreamRange>> {
+        let entry = self.active_tags.get(&tag)?;
+        if !entry.keys.contains(&caller) {
+            return None;
+        }
+        let have_map: BTreeMap<StreamRef, u64> = have.iter().copied().collect();
+        let mut ranges = Vec::new();
+        for (&stream_ref, nums) in &entry.streams {
+            if let StreamKind::ForDevice(target) = stream_ref.kind
+                && target != caller
+            {
+                continue;
+            }
+            let Some(&first) = nums.keys().next() else {
+                continue;
+            };
+            let &last = nums.keys().next_back().unwrap();
+            let caller_have = have_map.get(&stream_ref).copied().unwrap_or(0);
+            if last > caller_have {
+                ranges.push(StreamRange {
+                    stream: stream_ref,
+                    first,
+                    last,
+                });
+            }
+        }
+        Some(ranges)
+    }
+
+    fn apply_disk_ops(&mut self, ops: &[DiskOp]) {
+        let mut changed_keys = false;
+        for op in ops {
+            match op {
+                DiskOp::PutAccount(rec) => {
+                    self.accounts
+                        .insert(rec.key, (rec.origin, rec.limits.space_limits()));
+                    changed_keys = true;
+                }
+                DiskOp::DeleteAccount(key) => {
+                    self.accounts.remove(key);
+                    self.active_tags.retain(|_, t| t.account != *key);
+                    changed_keys = true;
+                }
+                DiskOp::PutSpace(rec) => {
+                    if rec.retired || rec.keys.is_empty() {
+                        self.active_tags.remove(&rec.tag);
+                    } else {
+                        let keys: BTreeSet<ConnectionKey> = rec.keys.iter().copied().collect();
+                        let existing_streams = self
+                            .active_tags
+                            .remove(&rec.tag)
+                            .map(|t| t.streams)
+                            .unwrap_or_default();
+                        self.active_tags.insert(
+                            rec.tag,
+                            CommittedTag {
+                                space_id: rec.space_id,
+                                account: rec.account,
+                                list_number: rec.list_number,
+                                keys,
+                                replaced_by: rec.replaced_by,
+                                expires_at_ms: rec.expires_at_ms,
+                                streams: existing_streams,
+                            },
+                        );
+                    }
+                    changed_keys = true;
+                }
+                DiskOp::DeleteSpace(tag) => {
+                    self.active_tags.remove(tag);
+                    changed_keys = true;
+                }
+                DiskOp::PutPiece(rec) => {
+                    if let Some(tag_entry) = self.active_tags.get_mut(&rec.tag) {
+                        tag_entry
+                            .streams
+                            .entry(rec.stream)
+                            .or_default()
+                            .entry(rec.number)
+                            .or_default()
+                            .insert(rec.sender);
+                    }
+                    let pk = (rec.tag, rec.stream, rec.number, rec.sender);
+                    if let Some(old_ts) = self.piece_times.insert(pk, rec.stored_at_ms) {
+                        self.piece_expiry_index
+                            .remove(&(old_ts, rec.tag, rec.stream, rec.number, rec.sender));
+                    }
+                    self.piece_expiry_index.insert((
+                        rec.stored_at_ms,
+                        rec.tag,
+                        rec.stream,
+                        rec.number,
+                        rec.sender,
+                    ));
+                }
+                DiskOp::UpdatePieceDone { .. } => {}
+                DiskOp::DeletePiece {
+                    tag,
+                    stream,
+                    number,
+                    sender,
+                } => {
+                    if let Some(tag_entry) = self.active_tags.get_mut(tag)
+                        && let Some(nums) = tag_entry.streams.get_mut(stream)
+                    {
+                        if let Some(senders) = nums.get_mut(number) {
+                            senders.remove(sender);
+                            if senders.is_empty() {
+                                nums.remove(number);
+                            }
+                        }
+                        if nums.is_empty() {
+                            tag_entry.streams.remove(stream);
+                        }
+                    }
+                    let pk = (*tag, *stream, *number, *sender);
+                    if let Some(old_ts) = self.piece_times.remove(&pk) {
+                        self.piece_expiry_index
+                            .remove(&(old_ts, *tag, *stream, *number, *sender));
+                    }
+                }
+            }
+        }
+        if changed_keys {
+            self.rebuild_derived_indexes();
+        }
+        self.recompute_earliest_expiry();
+    }
+
+    fn from_records(
+        accounts: &[AccountRecord],
+        spaces: &[SpaceRecord],
+        pieces: &[PieceRecord],
+    ) -> Self {
+        let mut out = Self::default();
+        for rec in accounts {
+            out.accounts
+                .insert(rec.key, (rec.origin, rec.limits.space_limits()));
+        }
+        for rec in spaces {
+            if !rec.retired && !rec.keys.is_empty() {
+                let keys: BTreeSet<ConnectionKey> = rec.keys.iter().copied().collect();
+                out.active_tags.insert(
+                    rec.tag,
+                    CommittedTag {
+                        space_id: rec.space_id,
+                        account: rec.account,
+                        list_number: rec.list_number,
+                        keys,
+                        replaced_by: rec.replaced_by,
+                        expires_at_ms: rec.expires_at_ms,
+                        streams: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+        for rec in pieces {
+            if let Some(tag_entry) = out.active_tags.get_mut(&rec.tag) {
+                tag_entry
+                    .streams
+                    .entry(rec.stream)
+                    .or_default()
+                    .entry(rec.number)
+                    .or_default()
+                    .insert(rec.sender);
+            }
+            let pk = (rec.tag, rec.stream, rec.number, rec.sender);
+            out.piece_times.insert(pk, rec.stored_at_ms);
+            out.piece_expiry_index.insert((
+                rec.stored_at_ms,
+                rec.tag,
+                rec.stream,
+                rec.number,
+                rec.sender,
+            ));
+        }
+        out.rebuild_derived_indexes();
+        out.recompute_earliest_expiry();
+        out
+    }
+
+    fn rebuild_derived_indexes(&mut self) {
+        let mut by_key: BTreeMap<ConnectionKey, BTreeSet<AccountKey>> = BTreeMap::new();
+        let mut by_space: BTreeMap<u64, Vec<(u64, SpaceTag)>> = BTreeMap::new();
+        for (&tag, entry) in &self.active_tags {
+            by_space
+                .entry(entry.space_id)
+                .or_default()
+                .push((entry.list_number, tag));
+            for &k in &entry.keys {
+                by_key.entry(k).or_default().insert(entry.account);
+            }
+        }
+        for chain in by_space.values_mut() {
+            chain.sort_by_key(|(n, _)| *n);
+        }
+        self.space_tags = by_space;
+
+        self.key_accounts.clear();
+        for (k, accts) in by_key {
+            let list: Vec<(AccountKey, AccountOrigin)> = accts
+                .into_iter()
+                .filter_map(|a| self.accounts.get(&a).map(|&(o, _)| (a, o)))
+                .collect();
+            if !list.is_empty() {
+                self.key_accounts.insert(k, list);
+            }
+        }
+    }
+
+    fn recompute_earliest_expiry(&mut self) {
+        let piece_exp = self
+            .piece_expiry_index
+            .first()
+            .map(|(ts, _, _, _, _)| ts.saturating_add(MAX_RETENTION_MS));
+        let tag_exp = self
+            .active_tags
+            .values()
+            .filter_map(|t| t.expires_at_ms)
+            .min();
+        self.earliest_expiry_ms = match (piece_exp, tag_exp) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// Callback sink for post-commit side effects (coalesced `News` delivery and key eviction).
+pub trait SideEffectSink: Send + Sync + 'static {
+    fn on_news(&self, notice: NewsNotice);
+    fn on_disconnect_keys(&self, keys: &[ConnectionKey]);
+}
+
+/// No-op sink for unit tests or offline CLI usage.
+pub struct NoopSink;
+
+impl SideEffectSink for NoopSink {
+    fn on_news(&self, _notice: NewsNotice) {}
+    fn on_disconnect_keys(&self, _keys: &[ConnectionKey]) {}
+}
+
+/// Snapshot of runtime engine and storage metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineStats {
+    pub total_commits: u64,
+    pub total_ops_committed: u64,
+    pub total_pieces: usize,
+    pub total_bytes_used: u64,
+    pub total_active_spaces: u32,
+    pub oldest_piece_ms: Option<u64>,
+    pub account_count: usize,
+}
+
+/// Output of one wire protocol call executed through [`ShelfEngine`].
+#[derive(Debug, Clone)]
+pub struct CallOutput {
+    pub response: Response,
+    /// Owning account iff the request was authorized (for outbound byte accounting).
+    pub account: Option<(AccountKey, AccountOrigin)>,
+    /// Outbound payload bytes (non-zero for `Get` responses carrying pieces).
+    pub outbound_bytes: u64,
+}
+
+enum EngineCmd {
+    Protocol {
+        caller: ConnectionKey,
+        peer_addr: SocketAddr,
+        request: Request,
+        wire_in_bytes: u64,
+        fair_key: Option<AccountKey>,
+        reply: oneshot::Sender<Result<CallOutput, String>>,
+    },
+    AddAccount {
+        key: AccountKey,
+        contact: Option<String>,
+        limits: AccountLimits,
+        reply: oneshot::Sender<Result<(), AccountError>>,
+    },
+    ListAccounts {
+        reply: oneshot::Sender<Vec<AccountSummary>>,
+    },
+    AccountSummary {
+        key: AccountKey,
+        reply: oneshot::Sender<Option<AccountSummary>>,
+    },
+    SetAccountLimits {
+        key: AccountKey,
+        limits: AccountLimits,
+        reply: oneshot::Sender<Result<(), AccountError>>,
+    },
+    RemoveAccount {
+        key: AccountKey,
+        reply: oneshot::Sender<Result<(), AccountError>>,
+    },
+    RecordConnEvent {
+        event: ConnEvent,
+    },
+    RecordRateLimited {
+        account: AccountKey,
+    },
+    RecordAccountDelta {
+        account: AccountKey,
+        delta: DailyAccountCounters,
+    },
+    Maintenance {
+        now_ms_override: Option<u64>,
+        reply: oneshot::Sender<Result<(usize, usize), String>>,
+    },
+    Stats {
+        reply: oneshot::Sender<EngineStats>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+/// Handle to the single-writer [`ShelfEngine`] thread plus lock-free MVCC read handle.
+#[derive(Clone)]
+pub struct ShelfEngine {
+    tx: mpsc::Sender<EngineCmd>,
+    bindings: Arc<RwLock<AuthBindings>>,
+    reader: MailboxReader,
+}
+
+/// Owns the engine worker thread so callers can join cleanly on shutdown.
+pub struct ShelfEngineHandle {
+    pub engine: ShelfEngine,
+    join: Option<JoinHandle<()>>,
+}
+
+impl ShelfEngineHandle {
+    /// Start the durable single-writer mailbox engine on a dedicated OS thread.
+    pub fn start(
+        disk: MailboxDisk,
+        mut connlog: ConnLog,
+        policy: RegistrationPolicy,
+        checkpoint_every_commits: u64,
+        sink: Arc<dyn SideEffectSink>,
+    ) -> Result<Self, DiskError> {
+        let (accounts, spaces, pieces) = disk.load_records()?;
+        let initial_bindings = AuthBindings::from_records(&accounts, &spaces, &pieces);
+        let shelf =
+            Shelf::from_records(policy, accounts, spaces, pieces).map_err(DiskError::Load)?;
+        // Prune any already-expired connection-log entries immediately on startup (D9).
+        let _ = connlog.prune(now_ms());
+        let reader = disk.reader();
+        let bindings = Arc::new(RwLock::new(initial_bindings));
+        let bindings_worker = Arc::clone(&bindings);
+
+        let (tx, rx) = mpsc::channel::<EngineCmd>(4_096);
+        let join = thread::Builder::new()
+            .name("frt-box-writer".into())
+            .spawn(move || {
+                run_writer_loop(
+                    rx,
+                    shelf,
+                    disk,
+                    connlog,
+                    policy,
+                    checkpoint_every_commits,
+                    bindings_worker,
+                    sink,
+                );
+            })
+            .expect("spawn frt-box-writer thread");
+
+        Ok(Self {
+            engine: ShelfEngine {
+                tx,
+                bindings,
+                reader,
+            },
+            join: Some(join),
+        })
+    }
+
+    /// Gracefully flush, checkpoint, prune expired connection logs, and join the writer thread.
+    pub async fn shutdown(mut self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .engine
+            .tx
+            .send(EngineCmd::Shutdown { reply: tx })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for ShelfEngineHandle {
+    fn drop(&mut self) {
+        if let Some(j) = self.join.take() {
+            let (tx, _rx) = oneshot::channel();
+            // Never call `blocking_send` inside Drop (it panics if dropped inside a tokio runtime).
+            // `try_send` signals graceful shutdown if capacity is available; otherwise the worker
+            // exits once all `ShelfEngine` senders drop.
+            let _ = self.engine.tx.try_send(EngineCmd::Shutdown { reply: tx });
+            if tokio::runtime::Handle::try_current().is_err() {
+                let _ = j.join();
+            }
+        }
+    }
+}
+
+impl ShelfEngine {
+    /// Shared read-only view of authorized `(caller, tag)` and `conn_key -> accounts` bindings
+    /// for fair-use attribution and open-connection caps.
+    pub fn bindings(&self) -> &Arc<RwLock<AuthBindings>> {
+        &self.bindings
+    }
+
+    /// Execute one decoded wire [`Request`] through the fast non-blocking MVCC read path (when
+    /// read-only and no expiry/ancestor transition is due) or through the batching writer thread
+    /// (replying ONLY AFTER any `DiskOp`s have durably committed to `fdb`).
+    pub async fn call(
+        &self,
+        caller: ConnectionKey,
+        peer_addr: SocketAddr,
+        request: Request,
+        wire_in_bytes: u64,
+        fair_key: Option<AccountKey>,
+    ) -> Result<CallOutput, String> {
+        if let Some(fast) = self.try_fast_readonly(caller, peer_addr, &request, wire_in_bytes)? {
+            return Ok(fast);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::Protocol {
+                caller,
+                peer_addr,
+                request,
+                wire_in_bytes,
+                fair_key,
+                reply,
+            })
+            .await
+            .map_err(|_| "mailbox engine shut down".to_owned())?;
+        rx.await
+            .map_err(|_| "mailbox engine dropped reply".to_owned())?
+    }
+
+    /// Serve read-only `Hello`, `List`, and `Get` calls directly from committed `AuthBindings` +
+    /// `fdb` MVCC snapshots without waiting on the writer thread's `fdatasync`.
+    ///
+    /// Returns `Ok(None)` if the call is a mutation or if expiry / superseded ancestor transition
+    /// is due, seamlessly falling back to the single writer thread.
+    fn try_fast_readonly(
+        &self,
+        caller: ConnectionKey,
+        peer_addr: SocketAddr,
+        request: &Request,
+        wire_in_bytes: u64,
+    ) -> Result<Option<CallOutput>, String> {
+        let ts = now_ms();
+        match request {
+            Request::Hello(req) => {
+                let guard = self.bindings.read().unwrap();
+                if guard.needs_expiry(ts) || guard.has_ancestor_transition(caller, req.tag) {
+                    return Ok(None);
+                }
+                let Some((acct, origin)) = guard.authorized_account(caller, req.tag) else {
+                    return Ok(Some(CallOutput {
+                        response: Response::Hello(HelloOutcome::Unknown),
+                        account: None,
+                        outbound_bytes: 0,
+                    }));
+                };
+                let Some(limits) = guard.space_limits(acct) else {
+                    return Ok(None);
+                };
+                drop(guard);
+                let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
+                    account: acct,
+                    delta: DailyAccountCounters {
+                        requests: 1,
+                        bytes_in: wire_in_bytes,
+                        ..Default::default()
+                    },
+                });
+                Ok(Some(CallOutput {
+                    response: Response::Hello(HelloOutcome::Welcome {
+                        your_addr: peer_addr,
+                        limits,
+                    }),
+                    account: Some((acct, origin)),
+                    outbound_bytes: 0,
+                }))
+            }
+            Request::List(req) => {
+                let guard = self.bindings.read().unwrap();
+                if guard.needs_expiry(ts) || guard.has_ancestor_transition(caller, req.tag) {
+                    return Ok(None);
+                }
+                let Some((acct, origin)) = guard.authorized_account(caller, req.tag) else {
+                    return Ok(Some(CallOutput {
+                        response: Response::List(ListOutcome::Unknown),
+                        account: None,
+                        outbound_bytes: 0,
+                    }));
+                };
+                let Some(ranges) = guard.list_ranges(caller, req.tag, &req.have) else {
+                    return Ok(Some(CallOutput {
+                        response: Response::List(ListOutcome::Unknown),
+                        account: None,
+                        outbound_bytes: 0,
+                    }));
+                };
+                drop(guard);
+                let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
+                    account: acct,
+                    delta: DailyAccountCounters {
+                        requests: 1,
+                        bytes_in: wire_in_bytes,
+                        ..Default::default()
+                    },
+                });
+                Ok(Some(CallOutput {
+                    response: Response::List(ListOutcome::Streams(ranges)),
+                    account: Some((acct, origin)),
+                    outbound_bytes: 0,
+                }))
+            }
+            Request::Get(req) => {
+                let auth = {
+                    let guard = self.bindings.read().unwrap();
+                    if guard.needs_expiry(ts) || guard.has_ancestor_transition(caller, req.tag) {
+                        return Ok(None);
+                    }
+                    guard.authorized_account(caller, req.tag)
+                };
+                let Some((acct, origin)) = auth else {
+                    return Ok(Some(CallOutput {
+                        response: Response::Get(GetOutcome::Unknown),
+                        account: None,
+                        outbound_bytes: 0,
+                    }));
+                };
+                if let StreamKind::ForDevice(target) = req.stream.kind
+                    && target != caller
+                {
+                    let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
+                        account: acct,
+                        delta: DailyAccountCounters {
+                            requests: 1,
+                            gets: 1,
+                            bytes_in: wire_in_bytes,
+                            ..Default::default()
+                        },
+                    });
+                    return Ok(Some(CallOutput {
+                        response: Response::Get(GetOutcome::Pieces(Vec::new())),
+                        account: Some((acct, origin)),
+                        outbound_bytes: 0,
+                    }));
+                }
+                let pieces = match self
+                    .reader
+                    .get_pieces_mvcc(req.tag, req.stream, req.from, req.max_bytes, ts)
+                    .map_err(|e| format!("mvcc get failed: {e}"))?
+                {
+                    Some(p) => p,
+                    None => return Ok(None),
+                };
+                let outbound_bytes: u64 = pieces.iter().map(|p| p.bytes.len() as u64).sum();
+                let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
+                    account: acct,
+                    delta: DailyAccountCounters {
+                        requests: 1,
+                        gets: 1,
+                        bytes_in: wire_in_bytes,
+                        bytes_out: outbound_bytes,
+                        ..Default::default()
+                    },
+                });
+                Ok(Some(CallOutput {
+                    response: Response::Get(GetOutcome::Pieces(pieces)),
+                    account: Some((acct, origin)),
+                    outbound_bytes,
+                }))
+            }
+            Request::CreateAccount(_)
+            | Request::Register(_)
+            | Request::Put(_)
+            | Request::Done(_) => Ok(None),
+        }
+    }
+
+    pub async fn add_account(
+        &self,
+        key: AccountKey,
+        contact: Option<String>,
+        limits: AccountLimits,
+    ) -> Result<(), AccountError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::AddAccount {
+                key,
+                contact,
+                limits,
+                reply,
+            })
+            .await
+            .map_err(|_| AccountError::NotFound)?;
+        rx.await.map_err(|_| AccountError::NotFound)?
+    }
+
+    pub async fn list_accounts(&self) -> Result<Vec<AccountSummary>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::ListAccounts { reply })
+            .await
+            .map_err(|_| "mailbox engine shut down".to_owned())?;
+        rx.await
+            .map_err(|_| "mailbox engine dropped reply".to_owned())
+    }
+
+    pub async fn account_summary(&self, key: AccountKey) -> Result<Option<AccountSummary>, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::AccountSummary { key, reply })
+            .await
+            .map_err(|_| "mailbox engine shut down".to_owned())?;
+        rx.await
+            .map_err(|_| "mailbox engine dropped reply".to_owned())
+    }
+
+    pub async fn set_account_limits(
+        &self,
+        key: AccountKey,
+        limits: AccountLimits,
+    ) -> Result<(), AccountError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::SetAccountLimits { key, limits, reply })
+            .await
+            .map_err(|_| AccountError::NotFound)?;
+        rx.await.map_err(|_| AccountError::NotFound)?
+    }
+
+    pub async fn remove_account(&self, key: AccountKey) -> Result<(), AccountError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::RemoveAccount { key, reply })
+            .await
+            .map_err(|_| AccountError::NotFound)?;
+        rx.await.map_err(|_| AccountError::NotFound)?
+    }
+
+    pub fn record_conn_event(&self, event: ConnEvent) {
+        let _ = self.tx.try_send(EngineCmd::RecordConnEvent { event });
+    }
+
+    pub fn record_rate_limited(&self, account: AccountKey) {
+        let _ = self.tx.try_send(EngineCmd::RecordRateLimited { account });
+    }
+
+    /// Trigger expiry of 30-day shelf items and pruning of expired connection logs + daily counters.
+    pub async fn run_maintenance(
+        &self,
+        now_ms_override: Option<u64>,
+    ) -> Result<(usize, usize), String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::Maintenance {
+                now_ms_override,
+                reply,
+            })
+            .await
+            .map_err(|_| "mailbox engine shut down".to_owned())?;
+        rx.await
+            .map_err(|_| "mailbox engine dropped reply".to_owned())?
+    }
+
+    pub async fn stats(&self) -> Result<EngineStats, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(EngineCmd::Stats { reply })
+            .await
+            .map_err(|_| "mailbox engine shut down".to_owned())?;
+        rx.await
+            .map_err(|_| "mailbox engine dropped reply".to_owned())
+    }
+}
+
+fn reload_bindings_from_disk(disk: &MailboxDisk) -> Result<AuthBindings, DiskError> {
+    let (accounts, spaces, pieces) = disk.load_records()?;
+    Ok(AuthBindings::from_records(&accounts, &spaces, &pieces))
+}
+
+struct PendingBatchReply {
+    send: Box<dyn FnOnce() + Send>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_writer_loop(
+    mut rx: mpsc::Receiver<EngineCmd>,
+    mut shelf: Shelf,
+    mut disk: MailboxDisk,
+    mut connlog: ConnLog,
+    policy: RegistrationPolicy,
+    checkpoint_every_commits: u64,
+    bindings: Arc<RwLock<AuthBindings>>,
+    sink: Arc<dyn SideEffectSink>,
+) {
+    let mut deferred: VecDeque<EngineCmd> = VecDeque::new();
+
+    loop {
+        let first = match deferred.pop_front() {
+            Some(cmd) => cmd,
+            None => match rx.blocking_recv() {
+                Some(cmd) => cmd,
+                None => break,
+            },
+        };
+
+        // Drain all currently queued commands so concurrent Puts share a single fdb transaction!
+        let mut raw_batch = Vec::with_capacity(MAX_BATCH_COMMANDS);
+        let mut batch_payload_bytes = cmd_payload_bytes(&first);
+        let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
+
+        if let EngineCmd::Shutdown { reply } = first {
+            shutdown_reply = Some(reply);
+        } else {
+            raw_batch.push(first);
+            while raw_batch.len() < MAX_BATCH_COMMANDS
+                && batch_payload_bytes < MAX_BATCH_PAYLOAD_BYTES
+            {
+                let next = match deferred.pop_front() {
+                    Some(c) => Some(c),
+                    None => rx.try_recv().ok(),
+                };
+                let Some(cmd) = next else {
+                    break;
+                };
+                if let EngineCmd::Shutdown { reply } = cmd {
+                    shutdown_reply = Some(reply);
+                    break;
+                }
+                let extra = cmd_payload_bytes(&cmd);
+                if !raw_batch.is_empty() && batch_payload_bytes + extra > MAX_BATCH_PAYLOAD_BYTES {
+                    deferred.push_back(cmd);
+                    break;
+                }
+                batch_payload_bytes += extra;
+                raw_batch.push(cmd);
+            }
+        }
+
+        // Round-robin interleave protocol calls across accounts so one account cannot starve others.
+        let ordered = interleave_fair(raw_batch);
+
+        let ts = now_ms();
+        let mut batch_disk_ops: Vec<DiskOp> = Vec::new();
+        let mut batch_disconnected: Vec<ConnectionKey> = Vec::new();
+        let mut batch_news: Vec<NewsNotice> = Vec::new();
+        let mut replies: Vec<PendingBatchReply> = Vec::with_capacity(ordered.len());
+        let mut error_senders: Vec<Box<dyn FnOnce(String) + Send>> = Vec::new();
+        let mut conn_events: Vec<ConnEvent> = Vec::new();
+
+        for cmd in ordered {
+            match cmd {
+                EngineCmd::Protocol {
+                    caller,
+                    peer_addr,
+                    request,
+                    wire_in_bytes,
+                    fair_key: _,
+                    reply,
+                } => {
+                    let (out, ops, discon, news, event_opt, acct_delta) =
+                        exec_protocol(&mut shelf, caller, peer_addr, request, wire_in_bytes, ts);
+                    batch_disk_ops.extend(ops);
+                    batch_disconnected.extend(discon);
+                    if let Some(n) = news {
+                        batch_news.push(n);
+                    }
+                    if let Some(ev) = event_opt {
+                        conn_events.push(ev);
+                    }
+                    if let Some((acct, delta)) = acct_delta {
+                        connlog.record_account_delta(ts, acct, &delta);
+                    }
+                    // Keep an error fallback closure only if needed; wrap reply in Arc<Mutex<Option>>
+                    // or handle cleanly via a small enum.
+                    let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
+                    let slot_err = Arc::clone(&slot);
+                    replies.push(PendingBatchReply {
+                        send: Box::new(move || {
+                            if let Some(tx) = slot.lock().unwrap().take() {
+                                let _ = tx.send(Ok(out));
+                            }
+                        }),
+                    });
+                    error_senders.push(Box::new(move |msg: String| {
+                        if let Some(tx) = slot_err.lock().unwrap().take() {
+                            let _ = tx.send(Err(msg));
+                        }
+                    }));
+                }
+                EngineCmd::AddAccount {
+                    key,
+                    contact,
+                    limits,
+                    reply,
+                } => match shelf.add_account(key, contact, limits, ts) {
+                    Ok(ops) => {
+                        batch_disk_ops.extend(ops);
+                        let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
+                        let slot_err = Arc::clone(&slot);
+                        replies.push(PendingBatchReply {
+                            send: Box::new(move || {
+                                if let Some(tx) = slot.lock().unwrap().take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }),
+                        });
+                        error_senders.push(Box::new(move |_| {
+                            if let Some(tx) = slot_err.lock().unwrap().take() {
+                                let _ = tx.send(Err(AccountError::InvalidLimits));
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        replies.push(PendingBatchReply {
+                            send: Box::new(move || {
+                                let _ = reply.send(Err(e));
+                            }),
+                        });
+                    }
+                },
+                EngineCmd::ListAccounts { reply } => {
+                    let list = shelf.list_accounts();
+                    replies.push(PendingBatchReply {
+                        send: Box::new(move || {
+                            let _ = reply.send(list);
+                        }),
+                    });
+                }
+                EngineCmd::AccountSummary { key, reply } => {
+                    let summary = shelf.account_summary(key);
+                    replies.push(PendingBatchReply {
+                        send: Box::new(move || {
+                            let _ = reply.send(summary);
+                        }),
+                    });
+                }
+                EngineCmd::SetAccountLimits { key, limits, reply } => {
+                    match shelf.set_account_limits(key, limits, ts) {
+                        Ok(res) => {
+                            batch_disk_ops.extend(res.disk_ops);
+                            batch_disconnected.extend(res.disconnected_keys);
+                            let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
+                            let slot_err = Arc::clone(&slot);
+                            replies.push(PendingBatchReply {
+                                send: Box::new(move || {
+                                    if let Some(tx) = slot.lock().unwrap().take() {
+                                        let _ = tx.send(Ok(()));
+                                    }
+                                }),
+                            });
+                            error_senders.push(Box::new(move |_| {
+                                if let Some(tx) = slot_err.lock().unwrap().take() {
+                                    let _ = tx.send(Err(AccountError::InvalidLimits));
+                                }
+                            }));
+                        }
+                        Err(e) => {
+                            replies.push(PendingBatchReply {
+                                send: Box::new(move || {
+                                    let _ = reply.send(Err(e));
+                                }),
+                            });
+                        }
+                    }
+                }
+                EngineCmd::RemoveAccount { key, reply } => match shelf.remove_account(key) {
+                    Ok(res) => {
+                        batch_disk_ops.extend(res.disk_ops);
+                        batch_disconnected.extend(res.disconnected_keys);
+                        let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
+                        let slot_err = Arc::clone(&slot);
+                        replies.push(PendingBatchReply {
+                            send: Box::new(move || {
+                                if let Some(tx) = slot.lock().unwrap().take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                            }),
+                        });
+                        error_senders.push(Box::new(move |_| {
+                            if let Some(tx) = slot_err.lock().unwrap().take() {
+                                let _ = tx.send(Err(AccountError::NotFound));
+                            }
+                        }));
+                    }
+                    Err(e) => {
+                        replies.push(PendingBatchReply {
+                            send: Box::new(move || {
+                                let _ = reply.send(Err(e));
+                            }),
+                        });
+                    }
+                },
+                EngineCmd::RecordConnEvent { event } => {
+                    conn_events.push(event);
+                }
+                EngineCmd::RecordRateLimited { account } => {
+                    connlog.record_account_delta(
+                        ts,
+                        account,
+                        &DailyAccountCounters {
+                            rate_limited: 1,
+                            ..Default::default()
+                        },
+                    );
+                }
+                EngineCmd::RecordAccountDelta { account, delta } => {
+                    connlog.record_account_delta(ts, account, &delta);
+                }
+                EngineCmd::Maintenance {
+                    now_ms_override,
+                    reply,
+                } => {
+                    let effective_now = now_ms_override.unwrap_or(ts);
+                    let exp = shelf.expire(effective_now);
+                    batch_disk_ops.extend(exp.disk_ops);
+                    batch_disconnected.extend(exp.disconnected_keys);
+                    let prune_res = connlog
+                        .prune(effective_now)
+                        .map_err(|e| format!("connlog prune failed: {e}"));
+                    replies.push(PendingBatchReply {
+                        send: Box::new(move || {
+                            let _ = reply.send(prune_res);
+                        }),
+                    });
+                }
+                EngineCmd::Stats { reply } => {
+                    let stats = EngineStats {
+                        total_commits: disk.total_commits(),
+                        total_ops_committed: disk.total_ops_committed(),
+                        total_pieces: shelf.total_pieces(),
+                        total_bytes_used: shelf.total_bytes_used(),
+                        total_active_spaces: shelf.total_active_spaces(),
+                        oldest_piece_ms: shelf.oldest_piece_ms(),
+                        account_count: shelf.list_accounts().len(),
+                    };
+                    replies.push(PendingBatchReply {
+                        send: Box::new(move || {
+                            let _ = reply.send(stats);
+                        }),
+                    });
+                }
+                EngineCmd::Shutdown { reply } => {
+                    shutdown_reply = Some(reply);
+                }
+            }
+        }
+
+        // COMMIT POINT: commit all DiskOps of the entire batch in ONE durable fdb transaction
+        // BEFORE sending a single `Ok`, `News`, or key eviction!
+        let commit_result = disk.commit_ops(&batch_disk_ops);
+
+        match commit_result {
+            Ok(_) => {
+                // Update committed read view right after durable commit.
+                if !batch_disk_ops.is_empty()
+                    && let Ok(mut guard) = bindings.write()
+                {
+                    guard.apply_disk_ops(&batch_disk_ops);
+                }
+
+                // Append connection-log events to the separate connlog directory (never mailbox/).
+                for ev in &conn_events {
+                    let _ = connlog.record_event(ev);
+                }
+
+                // Now it is safe to reply to every caller in the batch!
+                for r in replies {
+                    (r.send)();
+                }
+
+                // Emit coalesced News and disconnect removed keys AFTER durable commit.
+                for notice in batch_news {
+                    sink.on_news(notice);
+                }
+                if !batch_disconnected.is_empty() {
+                    batch_disconnected.sort_unstable();
+                    batch_disconnected.dedup();
+                    sink.on_disconnect_keys(&batch_disconnected);
+                }
+
+                // Periodically checkpoint fdb to bound WAL recovery time.
+                let _ = disk.maybe_checkpoint(checkpoint_every_commits);
+            }
+            Err(err) => {
+                let msg = format!("durable commit failed: {err}");
+                // Reload Shelf from fdb so memory stays 100% consistent with committed disk state!
+                if let Ok(reloaded) = disk.load_shelf(policy) {
+                    shelf = reloaded;
+                    if let Ok(rebuilt) = reload_bindings_from_disk(&disk)
+                        && let Ok(mut guard) = bindings.write()
+                    {
+                        *guard = rebuilt;
+                    }
+                }
+                for send_err in error_senders {
+                    send_err(msg.clone());
+                }
+            }
+        }
+
+        if let Some(reply) = shutdown_reply {
+            let _ = connlog.flush_daily();
+            let _ = connlog.prune(now_ms());
+            let _ = disk.checkpoint();
+            let _ = reply.send(());
+            break;
+        }
+    }
+}
+
+fn cmd_payload_bytes(cmd: &EngineCmd) -> usize {
+    match cmd {
+        EngineCmd::Protocol {
+            request: Request::Put(put),
+            ..
+        } => put.bytes.len(),
+        _ => 0,
+    }
+}
+
+/// Round-robin interleave protocol calls across distinct accounts within a drained batch so one
+/// account's burst cannot sit ahead of another account's calls.
+fn interleave_fair(batch: Vec<EngineCmd>) -> Vec<EngineCmd> {
+    if batch.len() <= 2 {
+        return batch;
+    }
+    let mut non_proto = Vec::new();
+    let mut by_acct: BTreeMap<Option<AccountKey>, VecDeque<EngineCmd>> = BTreeMap::new();
+    for cmd in batch {
+        match &cmd {
+            EngineCmd::Protocol { fair_key, .. } => {
+                by_acct.entry(*fair_key).or_default().push_back(cmd);
+            }
+            _ => non_proto.push(cmd),
+        }
+    }
+    let mut out =
+        Vec::with_capacity(non_proto.len() + by_acct.values().map(VecDeque::len).sum::<usize>());
+    out.extend(non_proto);
+    while !by_acct.is_empty() {
+        let keys: Vec<Option<AccountKey>> = by_acct.keys().copied().collect();
+        for k in keys {
+            if let Some(q) = by_acct.get_mut(&k)
+                && let Some(cmd) = q.pop_front()
+            {
+                out.push(cmd);
+            }
+            if by_acct.get(&k).is_some_and(VecDeque::is_empty) {
+                by_acct.remove(&k);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn exec_protocol(
+    shelf: &mut Shelf,
+    caller: ConnectionKey,
+    peer_addr: SocketAddr,
+    request: Request,
+    wire_in_bytes: u64,
+    ts: u64,
+) -> (
+    CallOutput,
+    Vec<DiskOp>,
+    Vec<ConnectionKey>,
+    Option<NewsNotice>,
+    Option<ConnEvent>,
+    Option<(AccountKey, DailyAccountCounters)>,
+) {
+    match request {
+        Request::CreateAccount(req) => {
+            let acct_key = req.account_key;
+            let res = shelf.create_account(req, peer_addr.ip(), ts);
+            let event = Some(ConnEvent {
+                ts_ms: ts,
+                kind: ConnEventKind::CreateAccount,
+                peer_addr,
+                conn_key: Some(caller),
+                account: Some(acct_key),
+                detail: format!("{:?}", res.outcome),
+            });
+            let out = CallOutput {
+                response: Response::CreateAccount(res.outcome),
+                account: None,
+                outbound_bytes: 0,
+            };
+            (out, res.disk_ops, res.disconnected_keys, None, event, None)
+        }
+        Request::Register(list) => {
+            let acct_key = list.account;
+            let origin = shelf.account_origin(acct_key);
+            let res = shelf.register(list, ts);
+            let event = Some(ConnEvent {
+                ts_ms: ts,
+                kind: ConnEventKind::Register,
+                peer_addr,
+                conn_key: Some(caller),
+                account: Some(acct_key),
+                detail: format!("{:?}", res.outcome),
+            });
+            let delta = origin.map(|_| {
+                let mut d = DailyAccountCounters {
+                    requests: 1,
+                    bytes_in: wire_in_bytes,
+                    ..Default::default()
+                };
+                if res.outcome != frt_box::RegisterOutcome::Ok {
+                    d.refused = 1;
+                }
+                (acct_key, d)
+            });
+            let out = CallOutput {
+                response: Response::Register(res.outcome),
+                account: origin.map(|o| (acct_key, o)),
+                outbound_bytes: 0,
+            };
+            (out, res.disk_ops, res.disconnected_keys, None, event, delta)
+        }
+        Request::Hello(req) => {
+            let auth = shelf
+                .authorize_tag(caller, req.tag)
+                .and_then(|a| shelf.account_origin(a).map(|o| (a, o)));
+            let res = shelf.hello(caller, req, peer_addr, ts);
+            let delta = auth.map(|(a, _)| {
+                (
+                    a,
+                    DailyAccountCounters {
+                        requests: 1,
+                        bytes_in: wire_in_bytes,
+                        ..Default::default()
+                    },
+                )
+            });
+            let out = CallOutput {
+                response: Response::Hello(res.outcome),
+                account: auth,
+                outbound_bytes: 0,
+            };
+            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+        }
+        Request::List(req) => {
+            let auth = shelf
+                .authorize_tag(caller, req.tag)
+                .and_then(|a| shelf.account_origin(a).map(|o| (a, o)));
+            let res = shelf.list(caller, req, ts);
+            let delta = auth.map(|(a, _)| {
+                (
+                    a,
+                    DailyAccountCounters {
+                        requests: 1,
+                        bytes_in: wire_in_bytes,
+                        ..Default::default()
+                    },
+                )
+            });
+            let out = CallOutput {
+                response: Response::List(res.outcome),
+                account: auth,
+                outbound_bytes: 0,
+            };
+            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+        }
+        Request::Put(req) => {
+            let auth = shelf
+                .authorize_tag(caller, req.tag)
+                .and_then(|a| shelf.account_origin(a).map(|o| (a, o)));
+            let res = shelf.put(caller, req, ts);
+            let delta = auth.map(|(a, _)| {
+                let mut d = DailyAccountCounters {
+                    requests: 1,
+                    puts: 1,
+                    bytes_in: wire_in_bytes,
+                    ..Default::default()
+                };
+                match res.outcome {
+                    PutOutcome::Ok => {}
+                    PutOutcome::RateLimited => d.rate_limited = 1,
+                    _ => d.refused = 1,
+                }
+                (a, d)
+            });
+            let out = CallOutput {
+                response: Response::Put(res.outcome),
+                account: auth,
+                outbound_bytes: 0,
+            };
+            (
+                out,
+                res.disk_ops,
+                res.disconnected_keys,
+                res.notify,
+                None,
+                delta,
+            )
+        }
+        Request::Get(req) => {
+            let auth = shelf
+                .authorize_tag(caller, req.tag)
+                .and_then(|a| shelf.account_origin(a).map(|o| (a, o)));
+            let res = shelf.get(caller, req, ts);
+            let outbound_bytes: u64 = match &res.outcome {
+                frt_box::GetOutcome::Pieces(pieces) => {
+                    pieces.iter().map(|p| p.bytes.len() as u64).sum()
+                }
+                frt_box::GetOutcome::Unknown => 0,
+            };
+            let delta = auth.map(|(a, _)| {
+                (
+                    a,
+                    DailyAccountCounters {
+                        requests: 1,
+                        gets: 1,
+                        bytes_in: wire_in_bytes,
+                        bytes_out: outbound_bytes,
+                        ..Default::default()
+                    },
+                )
+            });
+            let out = CallOutput {
+                response: Response::Get(res.outcome),
+                account: auth,
+                outbound_bytes,
+            };
+            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+        }
+        Request::Done(req) => {
+            let auth = shelf
+                .authorize_tag(caller, req.tag)
+                .and_then(|a| shelf.account_origin(a).map(|o| (a, o)));
+            let res = shelf.done(caller, req, ts);
+            let delta = auth.map(|(a, _)| {
+                (
+                    a,
+                    DailyAccountCounters {
+                        requests: 1,
+                        bytes_in: wire_in_bytes,
+                        ..Default::default()
+                    },
+                )
+            });
+            let out = CallOutput {
+                response: Response::Done(res.outcome),
+                account: auth,
+                outbound_bytes: 0,
+            };
+            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+        }
+    }
+}

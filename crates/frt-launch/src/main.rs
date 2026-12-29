@@ -84,9 +84,16 @@ fn parse_args() -> Result<LaunchArgs, String> {
                     .next()
                     .and_then(|v| v.into_string().ok())
                     .ok_or_else(|| "missing value for --profile".to_owned())?;
-                profile = Some(Profile::parse(&val).ok_or_else(|| {
+                let parsed = Profile::parse(&val).ok_or_else(|| {
                     format!("unknown profile `{val}` (expected app|app-jit|store)")
-                })?);
+                })?;
+                if parsed == Profile::Server {
+                    return Err(
+                        "profile `server` locks itself after start via apply_server_sandbox"
+                            .to_owned(),
+                    );
+                }
+                profile = Some(parsed);
             }
             "--max-keep-fd" => {
                 let val = iter

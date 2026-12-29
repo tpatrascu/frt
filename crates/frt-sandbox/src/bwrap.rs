@@ -331,6 +331,12 @@ impl BwrapSpec {
                 ));
             }
             (Profile::App | Profile::AppJit, _) => {}
+            (Profile::Server, _) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Profile::Server locks itself after start via apply_server_sandbox",
+                ));
+            }
         }
 
         // Enforce CVE-2026-87766 Rule 2: never mount anything beneath a writable directory (`/db`).

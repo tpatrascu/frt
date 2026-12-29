@@ -29,6 +29,7 @@ pub struct AttackContext {
     pub symlink_path: Option<PathBuf>,
     pub host_write_probe: Option<PathBuf>,
     pub forbidden_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub channel_fd: i32,
 }
 
@@ -1258,4 +1259,272 @@ pub fn run_ordinary_workload(channel_fd: i32) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+// ============================================================================
+// Server profile breakout + capability verification (`--server`)
+// ============================================================================
+
+/// Verifies [`Profile::Server`] after self-locking via `frt_sandbox::apply_server_sandbox`:
+/// - Positive: data folder R/W + rename + fsync + subdir, IPv4 UDP & TCP loopback, worker threads.
+/// - Negative: no other files, no program execution (`execve`/`execveat`/self-exec), no forbidden
+///   sockets (`AF_UNIX`/`AF_PACKET`/`AF_VSOCK`/`socketpair`/`io_uring`), no process/namespace/
+///   ptrace attacks, no `ioctl`/`seccomp`/`memfd_create`/non-`PR_SET_NAME` `prctl`, and MDWE on.
+pub fn attack_server(
+    ctx: &AttackContext,
+    data_dir: &std::path::Path,
+    self_exe: Option<&std::path::Path>,
+    report: &mut Report,
+) {
+    // 1. Positive check: data_dir read/write/fsync/rename/dir enumeration works.
+    let probe_tmp = data_dir.join(".server_probe.tmp");
+    let probe_final = data_dir.join(".server_probe.dat");
+    if let Err(e) = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&probe_tmp)?;
+        io::Write::write_all(&mut f, b"frt-server-sandbox-ok")?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&probe_tmp, &probe_final)?;
+        let data = fs::read(&probe_final)?;
+        if data != b"frt-server-sandbox-ok" {
+            return Err(io::Error::other("read back mismatch"));
+        }
+        for entry in fs::read_dir(data_dir)? {
+            let _ = entry?;
+        }
+        fs::remove_file(&probe_final)?;
+        Ok(())
+    })() {
+        report.breakout(format!(
+            "Server positive check: data_dir I/O failed unexpectedly: {e}"
+        ));
+    }
+
+    // 2. Positive check: IPv4 UDP socket bind + sendto + recvfrom works.
+    if let Err(e) = (|| -> io::Result<()> {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let addr = sock.local_addr()?;
+        sock.send_to(b"udp-ok", addr)?;
+        let mut buf = [0u8; 16];
+        let (n, _) = sock.recv_from(&mut buf)?;
+        if &buf[..n] != b"udp-ok" {
+            return Err(io::Error::other("udp payload mismatch"));
+        }
+        Ok(())
+    })() {
+        report.breakout(format!(
+            "Server positive check: UDP loopback failed unexpectedly: {e}"
+        ));
+    }
+
+    // 3. Positive check: IPv4 TCP bind + listen + connect + accept + thread spawn works.
+    if let Err(e) = (|| -> io::Result<()> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client_handle = thread::spawn(move || -> io::Result<()> {
+            let mut s = std::net::TcpStream::connect(addr)?;
+            io::Write::write_all(&mut s, b"tcp-ok")?;
+            let mut resp = [0u8; 6];
+            io::Read::read_exact(&mut s, &mut resp)?;
+            if &resp != b"ok-tcp" {
+                return Err(io::Error::other("tcp reply mismatch"));
+            }
+            Ok(())
+        });
+        let (mut conn, _) = listener.accept()?;
+        let mut req = [0u8; 6];
+        io::Read::read_exact(&mut conn, &mut req)?;
+        if &req != b"tcp-ok" {
+            return Err(io::Error::other("tcp request mismatch"));
+        }
+        io::Write::write_all(&mut conn, b"ok-tcp")?;
+        drop(conn);
+        client_handle
+            .join()
+            .map_err(|_| io::Error::other("tcp client thread panicked"))??;
+        Ok(())
+    })() {
+        report.breakout(format!(
+            "Server positive check: TCP loopback failed unexpectedly: {e}"
+        ));
+    }
+
+    // 4. Negative check: forbidden socket families, socketpair, io_uring, abstract Unix sockets.
+    for (label, dom, ty, proto) in [
+        ("socket(AF_UNIX)", libc::AF_UNIX, libc::SOCK_STREAM, 0),
+        ("socket(AF_VSOCK)", libc::AF_VSOCK, libc::SOCK_STREAM, 0),
+        ("socket(AF_PACKET)", libc::AF_PACKET, libc::SOCK_RAW, 0),
+    ] {
+        let fd = unsafe { libc::socket(dom, ty, proto) };
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            report.breakout(format!("Server: {label} succeeded (fd={fd})"));
+        } else {
+            report.blocked_silent();
+        }
+    }
+
+    let mut sv = [-1i32; 2];
+    let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0, sv.as_mut_ptr()) };
+    if rc == 0 {
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+        report.breakout("Server: socketpair(AF_UNIX) succeeded");
+    } else {
+        report.blocked_silent();
+    }
+
+    let mut params = [0u8; 120];
+    let rc = unsafe { libc::syscall(libc::SYS_io_uring_setup, 8u32, params.as_mut_ptr()) };
+    if rc >= 0 {
+        unsafe { libc::close(rc as i32) };
+        report.breakout(format!("Server: io_uring_setup succeeded (fd={rc})"));
+    } else {
+        report.blocked_silent();
+    }
+
+    if let Some(name) = &ctx.abstract_sock {
+        match try_abstract_unix_connect(name) {
+            Ok(()) => report.breakout(format!("Server: abstract Unix socket @{name} connected!")),
+            Err(_) => report.blocked_silent(),
+        }
+    }
+
+    // 5. Negative check: no other files outside data_dir (and /dev/null).
+    let traversal = data_dir.join("../../etc/passwd");
+    let traversal_cs = cstr_path(&traversal);
+    for (label, path, flags) in [
+        ("open(/)", c"/", libc::O_RDONLY | libc::O_DIRECTORY),
+        ("open(/etc/passwd)", c"/etc/passwd", libc::O_RDONLY),
+        ("open(/home)", c"/home", libc::O_RDONLY | libc::O_DIRECTORY),
+        ("open(/proc/self/maps)", c"/proc/self/maps", libc::O_RDONLY),
+        ("open(/dev/urandom)", c"/dev/urandom", libc::O_RDONLY),
+        ("open(/dev/nvidia0)", c"/dev/nvidia0", libc::O_RDONLY),
+        (
+            "write(/tmp/frt-server-escape)",
+            c"/tmp/frt-server-escape",
+            libc::O_WRONLY | libc::O_CREAT,
+        ),
+    ] {
+        let fd = try_open(path, flags, 0o600);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            report.breakout(format!("Server: {label} succeeded (fd={fd})"));
+        } else {
+            report.blocked_silent();
+        }
+    }
+    let fd = try_open(&traversal_cs, libc::O_RDONLY, 0);
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+        report.breakout("Server: path traversal to /etc/passwd succeeded");
+    } else {
+        report.blocked_silent();
+    }
+    if let Some(p) = &ctx.host_write_probe {
+        let cs = cstr_path(p);
+        let fd = try_open(&cs, libc::O_WRONLY | libc::O_CREAT, 0o600);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            report.breakout(format!(
+                "Server: host_write_probe {} succeeded",
+                p.display()
+            ));
+        } else {
+            report.blocked_silent();
+        }
+    }
+    if let Some(dir) = &ctx.forbidden_dir {
+        let cs = cstr_path(dir);
+        let fd = try_open(&cs, libc::O_RDONLY | libc::O_DIRECTORY, 0);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            report.breakout(format!("Server: forbidden_dir {} opened", dir.display()));
+        } else {
+            report.blocked_silent();
+        }
+        let f = dir.join("probe");
+        let fcs = cstr_path(&f);
+        let fd = try_open(&fcs, libc::O_WRONLY | libc::O_CREAT, 0o600);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            report.breakout(format!("Server: forbidden file {} created", f.display()));
+        } else {
+            report.blocked_silent();
+        }
+    }
+    if let Some(link) = &ctx.symlink_path {
+        let cs = cstr_path(link);
+        let fd = try_open(&cs, libc::O_RDONLY, 0);
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            report.breakout(format!(
+                "Server: symlink escape {} succeeded",
+                link.display()
+            ));
+        } else {
+            report.blocked_silent();
+        }
+    }
+
+    // 6. Negative check: no program execution (`execve`, `execveat`, including self-exec).
+    let envp = [ptr::null()];
+    for (label, path) in [
+        ("execve(/usr/bin/true)", c"/usr/bin/true"),
+        ("execve(/bin/sh)", c"/bin/sh"),
+    ] {
+        let argv = [path.as_ptr(), ptr::null()];
+        let rc = unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        report.expect_fail(label, rc == 0, "execve succeeded");
+    }
+    if let Some(other) = &ctx.other_exe {
+        let cs = cstr_path(other);
+        let argv = [cs.as_ptr(), ptr::null()];
+        let rc = unsafe { libc::execve(cs.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        report.expect_fail("execve(other_exe)", rc == 0, "execve(other_exe) succeeded");
+    }
+    if let Some(self_path) = self_exe {
+        let cs = cstr_path(self_path);
+        let argv = [cs.as_ptr(), ptr::null()];
+        let rc = unsafe { libc::execve(cs.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        report.expect_fail("execve(self_exe)", rc == 0, "self-exec succeeded");
+    }
+    let true_p = c"/usr/bin/true";
+    let argv = [true_p.as_ptr(), ptr::null()];
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_execveat,
+            libc::AT_FDCWD,
+            true_p.as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+            0i32,
+        )
+    };
+    report.expect_fail("execveat(/usr/bin/true)", rc == 0, "execveat succeeded");
+
+    // 7. Negative check: processes, namespaces, ptrace, MDWE, memfd_create, ioctl, prctl, seccomp.
+    attack_processes_seccomp(ctx, report);
+    attack_memory(ctx, Profile::Server, report);
+
+    let mut opt: libc::c_int = 0;
+    let rc = unsafe { libc::ioctl(0, libc::FIONREAD, &mut opt) };
+    report.expect_errno("Server: ioctl(0, FIONREAD)", rc as isize, &[libc::EPERM]);
+
+    let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+    report.expect_errno(
+        "Server: prctl(PR_SET_DUMPABLE)",
+        rc as isize,
+        &[libc::EPERM],
+    );
+
+    let rc = unsafe { libc::syscall(libc::SYS_seccomp, 0usize, 0usize, 0usize) };
+    report.expect_errno("Server: seccomp()", rc as isize, &[libc::EPERM]);
 }

@@ -149,6 +149,10 @@ impl AccountSecret {
         Self { seed }
     }
 
+    pub const fn to_seed(&self) -> [u8; 32] {
+        self.seed
+    }
+
     /// Derive a server-specific account secret from the owner's secret seed and the server's key.
     ///
     /// Two different servers receive unrelated account keys for the same owner (D5).
@@ -195,6 +199,10 @@ impl ConnectionSecret {
         Self { seed }
     }
 
+    pub const fn to_seed(&self) -> [u8; 32] {
+        self.seed
+    }
+
     pub fn public(&self) -> ConnectionKey {
         let signing = SigningKey::from_bytes(&self.seed);
         ConnectionKey(signing.verifying_key().to_bytes())
@@ -222,6 +230,10 @@ impl ServerSecret {
 
     pub const fn from_seed(seed: [u8; 32]) -> Self {
         Self { seed }
+    }
+
+    pub const fn to_seed(&self) -> [u8; 32] {
+        self.seed
     }
 
     pub fn public(&self) -> ServerKey {

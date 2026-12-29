@@ -232,5 +232,6 @@ pub use message::{
     PutRequest, RegisterOutcome, Request, Response, StreamRange,
 };
 pub use shelf::{
-    AccountSummary, CallResult, DiskOp, PieceRecord, PutResult, RegisterResult, Shelf, SpaceRecord,
+    AccountSummary, CallResult, DiskOp, NewsNotice, PieceRecord, PutResult, RegisterResult, Shelf,
+    ShelfLoadError, SpaceRecord,
 };

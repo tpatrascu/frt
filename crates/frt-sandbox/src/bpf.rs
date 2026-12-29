@@ -40,6 +40,8 @@ const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0_LO: u32 = 16;
 const OFF_ARG0_HI: u32 = 20;
+const OFF_ARG1_LO: u32 = 24;
+const OFF_ARG1_HI: u32 = 28;
 const OFF_ARG2_LO: u32 = 32;
 
 /// `AUDIT_ARCH_X86_64` from `<linux/audit.h>`.
@@ -367,6 +369,8 @@ pub fn build_filter1(
     let lbl_eacces = asm.new_label();
     let lbl_clone = asm.new_label();
     let lbl_prctl = asm.new_label();
+    let lbl_socket = asm.new_label();
+    let lbl_ioctl = asm.new_label();
     let lbl_mmap = asm.new_label();
     let lbl_mprotect = asm.new_label();
 
@@ -395,11 +399,23 @@ pub fn build_filter1(
     let has_prctl_set_name = entries
         .iter()
         .any(|e| e.rule == SyscallRule::PrctlSetNameOnly);
+    let has_socket_ip = entries
+        .iter()
+        .any(|e| e.rule == SyscallRule::SocketIpAndNetlink);
+    let has_ioctl_server = entries
+        .iter()
+        .any(|e| e.rule == SyscallRule::IoctlServerNet);
     if has_clone {
         asm.jeq_to(libc::SYS_clone as u32, lbl_clone);
     }
     if has_prctl_set_name {
         asm.jeq_to(libc::SYS_prctl as u32, lbl_prctl);
+    }
+    if has_socket_ip {
+        asm.jeq_to(libc::SYS_socket as u32, lbl_socket);
+    }
+    if has_ioctl_server {
+        asm.jeq_to(libc::SYS_ioctl as u32, lbl_ioctl);
     }
     if mdwe {
         asm.jeq_to(libc::SYS_mmap as u32, lbl_mmap);
@@ -416,6 +432,8 @@ pub fn build_filter1(
             SyscallRule::DenyInFilter2 => allow_filter2_bootstrap,
             SyscallRule::CloneThreadOnly
             | SyscallRule::PrctlSetNameOnly
+            | SyscallRule::SocketIpAndNetlink
+            | SyscallRule::IoctlServerNet
             | SyscallRule::ErrNo(_) => false,
         };
         if should_allow {
@@ -437,7 +455,7 @@ pub fn build_filter1(
         asm.ret(SECCOMP_RET_ALLOW);
     }
 
-    // 7b. `prctl` check (Store profile only): allow ONLY `PR_SET_NAME` (`arg0 == 15`).
+    // 7b. `prctl` check (Store & Server profiles): allow ONLY `PR_SET_NAME` (`arg0 == 15`).
     if has_prctl_set_name {
         asm.bind(lbl_prctl);
         asm.ld_w(OFF_ARG0_HI);
@@ -445,6 +463,30 @@ pub fn build_filter1(
         asm.ld_w(OFF_ARG0_LO);
         asm.jne_to(libc::PR_SET_NAME as u32, lbl_default);
         asm.ret(SECCOMP_RET_ALLOW);
+    }
+
+    // 7c. `socket` domain check (Server profile): allow ONLY AF_INET, AF_INET6, and AF_NETLINK.
+    if has_socket_ip {
+        asm.bind(lbl_socket);
+        asm.ld_w(OFF_ARG0_HI);
+        asm.jne_to(0, lbl_default);
+        asm.ld_w(OFF_ARG0_LO);
+        asm.jeq_to(libc::AF_INET as u32, lbl_allow);
+        asm.jeq_to(libc::AF_INET6 as u32, lbl_allow);
+        asm.jeq_to(libc::AF_NETLINK as u32, lbl_allow);
+        asm.ret(default_action.to_seccomp_ret());
+    }
+
+    // 7d. `ioctl` request check (Server profile): allow ONLY FIONBIO, SIOCGIFINDEX, SIOCGIFMTU.
+    if has_ioctl_server {
+        asm.bind(lbl_ioctl);
+        asm.ld_w(OFF_ARG1_HI);
+        asm.jne_to(0, lbl_default);
+        asm.ld_w(OFF_ARG1_LO);
+        asm.jeq_to(libc::FIONBIO as u32, lbl_allow);
+        asm.jeq_to(libc::SIOCGIFINDEX as u32, lbl_allow);
+        asm.jeq_to(libc::SIOCGIFMTU as u32, lbl_allow);
+        asm.ret(default_action.to_seccomp_ret());
     }
 
     // 8. MDWE checks on `mmap` and `mprotect` (only reachable when `mdwe` is true).
@@ -618,7 +660,12 @@ mod tests {
 
     #[test]
     fn non_x86_64_and_x32_are_killed_for_every_profile() {
-        for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+        for profile in [
+            Profile::App,
+            Profile::AppJit,
+            Profile::Store,
+            Profile::Server,
+        ] {
             let f1 = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
 
@@ -651,7 +698,12 @@ mod tests {
 
     #[test]
     fn stacked_filters_agree_with_profiles_across_0_to_500() {
-        for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+        for profile in [
+            Profile::App,
+            Profile::AppJit,
+            Profile::Store,
+            Profile::Server,
+        ] {
             let f1_boot = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
             let f1_standalone = build_filter1(profile, DefaultAction::ErrnoEperm, false);
@@ -701,6 +753,56 @@ mod tests {
                             eval_stack(&[&f1_boot, &f2], &bad_hi),
                             SECCOMP_RET_USER_NOTIF
                         );
+                    }
+                    Some(SyscallRule::SocketIpAndNetlink) => {
+                        // With arg0 == 0 (AF_UNSPEC) or AF_UNIX/AF_PACKET/AF_VSOCK, socket must be denied!
+                        assert_eq!(stacked_res, SECCOMP_RET_USER_NOTIF);
+                        assert_eq!(standalone_res, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
+                        for bad_dom in [libc::AF_UNIX, libc::AF_PACKET, libc::AF_VSOCK] {
+                            let bad = SeccompData::x86_64(nr, [bad_dom as u64, 0, 0, 0, 0, 0]);
+                            assert_eq!(eval_stack(&[&f1_boot, &f2], &bad), SECCOMP_RET_USER_NOTIF);
+                            assert_eq!(
+                                eval_filter(&f1_standalone, &bad),
+                                SECCOMP_RET_ERRNO | (libc::EPERM as u32)
+                            );
+                        }
+                        for ok_dom in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK] {
+                            let ok = SeccompData::x86_64(nr, [ok_dom as u64, 0, 0, 0, 0, 0]);
+                            assert_eq!(eval_stack(&[&f1_boot, &f2], &ok), SECCOMP_RET_ALLOW);
+                            assert_eq!(eval_filter(&f1_standalone, &ok), SECCOMP_RET_ALLOW);
+                            let bad_hi = SeccompData::x86_64(
+                                nr,
+                                [(1u64 << 32) | (ok_dom as u64), 0, 0, 0, 0, 0],
+                            );
+                            assert_eq!(
+                                eval_stack(&[&f1_boot, &f2], &bad_hi),
+                                SECCOMP_RET_USER_NOTIF
+                            );
+                        }
+                    }
+                    Some(SyscallRule::IoctlServerNet) => {
+                        // arg1 == 0, FIONREAD, TIOCSTI must be denied.
+                        assert_eq!(stacked_res, SECCOMP_RET_USER_NOTIF);
+                        assert_eq!(standalone_res, SECCOMP_RET_ERRNO | (libc::EPERM as u32));
+                        for bad_req in [libc::FIONREAD, libc::TIOCSTI] {
+                            let bad = SeccompData::x86_64(nr, [0, bad_req, 0, 0, 0, 0]);
+                            assert_eq!(eval_stack(&[&f1_boot, &f2], &bad), SECCOMP_RET_USER_NOTIF);
+                            assert_eq!(
+                                eval_filter(&f1_standalone, &bad),
+                                SECCOMP_RET_ERRNO | (libc::EPERM as u32)
+                            );
+                        }
+                        for ok_req in [libc::FIONBIO, libc::SIOCGIFINDEX, libc::SIOCGIFMTU] {
+                            let ok = SeccompData::x86_64(nr, [0, ok_req, 0, 0, 0, 0]);
+                            assert_eq!(eval_stack(&[&f1_boot, &f2], &ok), SECCOMP_RET_ALLOW);
+                            assert_eq!(eval_filter(&f1_standalone, &ok), SECCOMP_RET_ALLOW);
+                            let bad_hi =
+                                SeccompData::x86_64(nr, [0, (1u64 << 32) | ok_req, 0, 0, 0, 0]);
+                            assert_eq!(
+                                eval_stack(&[&f1_boot, &f2], &bad_hi),
+                                SECCOMP_RET_USER_NOTIF
+                            );
+                        }
                     }
                     Some(SyscallRule::ErrNo(errno)) => {
                         let exp = SECCOMP_RET_ERRNO | (errno as u32);
@@ -833,7 +935,7 @@ mod tests {
         let w = libc::PROT_WRITE as u64;
         let x = libc::PROT_EXEC as u64;
 
-        for profile in [Profile::App, Profile::Store] {
+        for profile in [Profile::App, Profile::Store, Profile::Server] {
             let f1 = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
 

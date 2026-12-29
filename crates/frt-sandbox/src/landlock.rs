@@ -98,11 +98,13 @@ struct LandlockPathBeneathAttr {
 pub struct LandlockConfig {
     pub profile: Profile,
     /// Target executable allowed `READ_FILE | EXECUTE` (e.g. `/app/bin/app`).
+    /// Ignored for [`Profile::Server`], which locks itself after startup and allows no program
+    /// execution anywhere.
     pub target_exe: PathBuf,
     /// Read-only directories allowed `READ_FILE | READ_DIR` (e.g. `/app`).
     pub read_only_dirs: Vec<PathBuf>,
-    /// Read-write directories allowed [`STORE_DB_DIR_RIGHTS`] (only used for [`Profile::Store`],
-    /// e.g. `/db`).
+    /// Read-write directories allowed [`STORE_DB_DIR_RIGHTS`] (used for [`Profile::Store`] and
+    /// [`Profile::Server`]).
     pub read_write_dirs: Vec<PathBuf>,
     /// Whether to include the standard system dynamic-loader paths (`/usr/lib`, `/usr/lib64`,
     /// `/etc/ld.so.cache`, `/dev/null`).
@@ -131,6 +133,19 @@ impl LandlockConfig {
             read_only_dirs: Vec::new(),
             read_write_dirs: vec![db_dir.into()],
             include_system_paths: true,
+        }
+    }
+
+    /// Standard self-locking configuration for `frt-server` restricted to its single data folder
+    /// (plus `/dev/null`), with zero `FS_EXECUTE` rights and UDP/TCP networking permitted.
+    #[must_use]
+    pub fn for_server(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            profile: Profile::Server,
+            target_exe: PathBuf::new(),
+            read_only_dirs: Vec::new(),
+            read_write_dirs: vec![data_dir.into()],
+            include_system_paths: false,
         }
     }
 }
@@ -244,15 +259,20 @@ pub fn apply(cfg: &LandlockConfig) -> io::Result<u32> {
         ));
     }
 
-    if !cfg.read_write_dirs.is_empty() && cfg.profile != Profile::Store {
+    if !cfg.read_write_dirs.is_empty() && !matches!(cfg.profile, Profile::Store | Profile::Server) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "read-write Landlock directories are only permitted for Profile::Store",
+            "read-write Landlock directories are only permitted for Profile::Store and Profile::Server",
         ));
     }
 
     let handled_fs = handled_fs_for_abi(abi);
-    let handled_net = handled_net_for_abi(abi);
+    // Profile::Server allows UDP and TCP networking (`O1 Phase B.6`).
+    let handled_net = if cfg.profile == Profile::Server {
+        0
+    } else {
+        handled_net_for_abi(abi)
+    };
     let scoped = scoped_for_abi(abi);
 
     let attr = LandlockRulesetAttr {
@@ -293,6 +313,12 @@ pub fn apply(cfg: &LandlockConfig) -> io::Result<u32> {
                 (FS_READ_FILE | FS_WRITE_FILE) & handled_fs,
             )?;
         }
+    } else if cfg.profile == Profile::Server && Path::new("/dev/null").exists() {
+        add_path_rule(
+            rfd,
+            Path::new("/dev/null"),
+            (FS_READ_FILE | FS_WRITE_FILE) & handled_fs,
+        )?;
     }
 
     for dir in &cfg.read_only_dirs {
@@ -303,7 +329,10 @@ pub fn apply(cfg: &LandlockConfig) -> io::Result<u32> {
     }
 
     // Target executable itself: READ_FILE | EXECUTE only (no directory flags).
-    add_path_rule(rfd, &cfg.target_exe, TARGET_EXE_RIGHTS & handled_fs)?;
+    // Profile::Server locks itself after start and permits zero program execution anywhere.
+    if cfg.profile != Profile::Server {
+        add_path_rule(rfd, &cfg.target_exe, TARGET_EXE_RIGHTS & handled_fs)?;
+    }
 
     crate::set_no_new_privs()?;
 

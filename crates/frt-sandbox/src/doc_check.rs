@@ -9,7 +9,12 @@ use crate::profiles::{
 
 #[test]
 fn all_profiles_have_unique_syscalls_and_non_empty_reasons() {
-    for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+    for profile in [
+        Profile::App,
+        Profile::AppJit,
+        Profile::Store,
+        Profile::Server,
+    ] {
         let entries = profile_entries(profile);
         let mut seen_nrs = HashSet::new();
         let mut seen_names = HashSet::new();
@@ -94,11 +99,53 @@ fn app_profile_matches_exact_54_unconditional_syscalls() {
             );
         }
     }
+
+    // Server must never unconditionally allow program execution, memfd_create, socketpair, ioctl,
+    // ptrace, namespaces, or unrestricted socket/prctl.
+    let server_entries = profile_entries(Profile::Server);
+    for nr in [
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        libc::SYS_fork,
+        libc::SYS_vfork,
+        libc::SYS_kill,
+        libc::SYS_ptrace,
+        libc::SYS_process_vm_readv,
+        libc::SYS_process_vm_writev,
+        libc::SYS_unshare,
+        libc::SYS_setns,
+        libc::SYS_mount,
+        libc::SYS_bpf,
+        libc::SYS_perf_event_open,
+        libc::SYS_io_uring_setup,
+        libc::SYS_pidfd_open,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_keyctl,
+        libc::SYS_userfaultfd,
+        libc::SYS_seccomp,
+        libc::SYS_ioctl,
+        libc::SYS_socketpair,
+        libc::SYS_memfd_create,
+        libc::SYS_socket,
+        libc::SYS_prctl,
+    ] {
+        assert!(
+            !server_entries
+                .iter()
+                .any(|e| e.nr == nr as u32 && e.rule == SyscallRule::Allow),
+            "forbidden or restricted syscall {nr} was unconditionally allowed in Profile::Server"
+        );
+    }
 }
 
 #[test]
 fn generated_profile_markdown_contains_every_entry() {
-    for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+    for profile in [
+        Profile::App,
+        Profile::AppJit,
+        Profile::Store,
+        Profile::Server,
+    ] {
         let md = render_profile_markdown(profile);
         assert!(md.contains(&format!("Profile `{}`", profile.as_str())));
         for e in profile_entries(profile) {

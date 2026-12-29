@@ -27,6 +27,11 @@ pub enum Profile {
     /// allows `sendmsg` and `memfd_create` for IPC shared-memory handles plus the minimal file I/O
     /// calls needed by `fdb` and `frt-store`.
     Store,
+    /// Standalone mailbox and relay server (`frt-server`): locks itself after startup to its data
+    /// directory plus UDP and TCP networking (`AF_INET`/`AF_INET6`/`AF_NETLINK` only), with no
+    /// program execution (`execve`/`execveat` denied), no other files, no Unix/packet sockets,
+    /// and `PR_SET_MDWE` enabled.
+    Server,
 }
 
 impl Profile {
@@ -35,7 +40,7 @@ impl Profile {
     #[must_use]
     pub const fn mdwe(self) -> bool {
         match self {
-            Self::App | Self::Store => true,
+            Self::App | Self::Store | Self::Server => true,
             Self::AppJit => false,
         }
     }
@@ -47,16 +52,18 @@ impl Profile {
             Self::App => "app",
             Self::AppJit => "app-jit",
             Self::Store => "store",
+            Self::Server => "server",
         }
     }
 
-    /// Parse a CLI profile name (`app`, `app-jit`, `store`).
+    /// Parse a CLI profile name (`app`, `app-jit`, `store`, `server`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "app" => Some(Self::App),
             "app-jit" => Some(Self::AppJit),
             "store" => Some(Self::Store),
+            "server" => Some(Self::Server),
             _ => None,
         }
     }
@@ -75,6 +82,7 @@ pub enum SyscallGroup {
     Other,
     Bootstrap,
     StoreFiles,
+    ServerNet,
 }
 
 impl SyscallGroup {
@@ -91,6 +99,7 @@ impl SyscallGroup {
             Self::Other => "Other",
             Self::Bootstrap => "Launcher bootstrap (blocked in Filter 2)",
             Self::StoreFiles => "Store database I/O and handle creation",
+            Self::ServerNet => "Server UDP and TCP networking",
         }
     }
 }
@@ -103,8 +112,15 @@ pub enum SyscallRule {
     /// Allowed only for thread creation (`CLONE_THREAD` set, high 32 bits zero, no forbidden flags).
     CloneThreadOnly,
     /// Allowed only for `prctl(PR_SET_NAME, ...)` (`arg0 == 15`); all other `prctl` operations
-    /// are rejected. Used by `Profile::Store` for `fdb`/`frt-store` worker thread names.
+    /// are rejected. Used by `Profile::Store` and `Profile::Server` for worker thread names.
     PrctlSetNameOnly,
+    /// Allowed only for `socket(domain, ...)` where `domain` is `AF_INET`, `AF_INET6`, or
+    /// `AF_NETLINK` (high 32 bits zero). Blocks `AF_UNIX`, `AF_PACKET`, `AF_VSOCK`, etc.
+    SocketIpAndNetlink,
+    /// Allowed only for `ioctl(fd, req, ...)` where `req` is `FIONBIO`, `SIOCGIFINDEX`, or
+    /// `SIOCGIFMTU` (high 32 bits zero) for non-blocking sockets and interface MTU queries in
+    /// `iroh`/`noq-udp`. All other `ioctl` commands (including device driver ioctls) are denied.
+    IoctlServerNet,
     /// Rejected in-kernel with a specific `errno` (e.g. `ENOSYS` for `clone3`).
     ErrNo(i32),
     /// Allowed temporarily in Filter 1 when handing off a `NEW_LISTENER` FD, then unconditionally
@@ -674,11 +690,131 @@ pub const STORE_EXTRA_ENTRIES: &[SyscallEntry] = &[
     ),
 ];
 
+/// Additional networking and event-loop system calls permitted for [`Profile::Server`] beyond
+/// [`Profile::App`] and [`STORE_EXTRA_ENTRIES`] (excluding `execve`, `seccomp`, and
+/// `memfd_create`).
+///
+/// `frt-server` locks itself after startup so no program execution (`execve`/`execveat`) is
+/// permitted, `socket` is restricted to `AF_INET`, `AF_INET6`, and `AF_NETLINK` (blocking
+/// `AF_UNIX`, `AF_PACKET`, `AF_VSOCK`, etc.), and Landlock restricts filesystem access strictly
+/// to the server's data folder and `/dev/null`.
+pub const SERVER_EXTRA_ENTRIES: &[SyscallEntry] = &[
+    entry(
+        libc::SYS_socket,
+        "socket",
+        SyscallGroup::ServerNet,
+        SyscallRule::SocketIpAndNetlink,
+        "Create IPv4/IPv6 UDP and TCP sockets plus netlink route sockets for iroh; blocks AF_UNIX/AF_PACKET/AF_VSOCK",
+    ),
+    entry(
+        libc::SYS_bind,
+        "bind",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Bind UDP QUIC and TCP relay/monitoring sockets",
+    ),
+    entry(
+        libc::SYS_listen,
+        "listen",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Listen on TCP sockets for relay and monitoring",
+    ),
+    entry(
+        libc::SYS_accept,
+        "accept",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Accept incoming TCP and pre-bound local admin connections",
+    ),
+    entry(
+        libc::SYS_accept4,
+        "accept4",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Accept incoming TCP and pre-bound local admin connections with SOCK_NONBLOCK/SOCK_CLOEXEC",
+    ),
+    entry(
+        libc::SYS_connect,
+        "connect",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Probe local route with UDP connect in iroh and connect TCP sockets when needed",
+    ),
+    entry(
+        libc::SYS_shutdown,
+        "shutdown",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Half-close TCP and admin sockets cleanly",
+    ),
+    entry(
+        libc::SYS_getsockname,
+        "getsockname",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Query bound local socket address and ephemeral port",
+    ),
+    entry(
+        libc::SYS_getpeername,
+        "getpeername",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Query connected peer socket address",
+    ),
+    entry(
+        libc::SYS_setsockopt,
+        "setsockopt",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Configure QUIC UDP ECN/GSO/GRO/PKTINFO/buffer sizes and TCP socket options",
+    ),
+    entry(
+        libc::SYS_getsockopt,
+        "getsockopt",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Query socket errors, buffer sizes, and QUIC UDP options",
+    ),
+    entry(
+        libc::SYS_sendmmsg,
+        "sendmmsg",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Batched UDP datagram sends in iroh/quinn-udp",
+    ),
+    entry(
+        libc::SYS_recvmmsg,
+        "recvmmsg",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Batched UDP datagram receives in iroh/quinn-udp",
+    ),
+    entry(
+        libc::SYS_epoll_pwait,
+        "epoll_pwait",
+        SyscallGroup::ServerNet,
+        SyscallRule::Allow,
+        "Wait on socket and timer readiness in tokio/mio",
+    ),
+    entry(
+        libc::SYS_ioctl,
+        "ioctl",
+        SyscallGroup::ServerNet,
+        SyscallRule::IoctlServerNet,
+        "Allow ONLY FIONBIO, SIOCGIFINDEX, and SIOCGIFMTU for non-blocking sockets and iroh MTU queries (strace verified)",
+    ),
+];
+
 /// Return the full ordered syscall table for `profile`.
 ///
 /// For [`Profile::Store`], `sendmsg` is upgraded from [`SyscallRule::DenyInFilter2`] to
 /// [`SyscallRule::Allow`] so the store can send shared-memory FDs to apps, while `seccomp` stays
 /// [`SyscallRule::DenyInFilter2`] so the store cannot install additional filters.
+///
+/// For [`Profile::Server`], the server locks itself after startup so `execve`, `seccomp`, and
+/// `memfd_create` are omitted entirely; database I/O calls from [`STORE_EXTRA_ENTRIES`] and
+/// restricted UDP/TCP networking calls from [`SERVER_EXTRA_ENTRIES`] are included.
 #[must_use]
 pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
     match profile {
@@ -693,6 +829,28 @@ pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
                 out.push(e);
             }
             out.extend_from_slice(STORE_EXTRA_ENTRIES);
+            out
+        }
+        Profile::Server => {
+            let mut out = Vec::with_capacity(
+                APP_ENTRIES.len() + STORE_EXTRA_ENTRIES.len() + SERVER_EXTRA_ENTRIES.len(),
+            );
+            for &e in APP_ENTRIES {
+                if e.nr == libc::SYS_sendmsg as u32
+                    || e.nr == libc::SYS_execve as u32
+                    || e.nr == libc::SYS_seccomp as u32
+                {
+                    continue;
+                }
+                out.push(e);
+            }
+            for &e in STORE_EXTRA_ENTRIES {
+                if e.nr == libc::SYS_memfd_create as u32 {
+                    continue;
+                }
+                out.push(e);
+            }
+            out.extend_from_slice(SERVER_EXTRA_ENTRIES);
             out
         }
     }
@@ -740,6 +898,11 @@ pub fn syscall_name(nr: u32) -> &'static str {
         }
     }
     for e in STORE_EXTRA_ENTRIES {
+        if e.nr == nr {
+            return e.name;
+        }
+    }
+    for e in SERVER_EXTRA_ENTRIES {
         if e.nr == nr {
             return e.name;
         }
@@ -823,6 +986,12 @@ pub fn render_profile_markdown(profile: Profile) -> String {
             SyscallRule::Allow => "Allow".to_owned(),
             SyscallRule::CloneThreadOnly => "Allow (CLONE_THREAD only)".to_owned(),
             SyscallRule::PrctlSetNameOnly => "Allow (PR_SET_NAME only)".to_owned(),
+            SyscallRule::SocketIpAndNetlink => {
+                "Allow (AF_INET/AF_INET6/AF_NETLINK only)".to_owned()
+            }
+            SyscallRule::IoctlServerNet => {
+                "Allow (FIONBIO/SIOCGIFINDEX/SIOCGIFMTU only)".to_owned()
+            }
             SyscallRule::ErrNo(errno) => format!("ErrNo({errno})"),
             SyscallRule::DenyInFilter2 => "Deny in Filter 2 (EPERM)".to_owned(),
         };

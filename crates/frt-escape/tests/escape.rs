@@ -558,3 +558,81 @@ fn decision_d5_writable_memfd_exec_caveat_is_documented_and_observed() {
         "scope {unit} leaked: {leftover:?}"
     );
 }
+
+#[test]
+fn server_profile_blocks_every_breakout_attempt() {
+    let base = PathBuf::from(format!(
+        "/var/tmp/frt-escape-srv-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let data_dir = base.join("data");
+    let forbidden_dir = base.join("forbidden");
+    fs::create_dir_all(&data_dir).unwrap();
+    fs::create_dir_all(&forbidden_dir).unwrap();
+    let host_probe = base.join("outside_write");
+    let link = data_dir.join("escape_link");
+    symlink("/etc/passwd", &link).unwrap();
+
+    let abs_name = format!("frt-srv-escape-abs-{}", std::process::id());
+    let _abs = bind_abstract_unix_listener(&abs_name);
+    let host_pid = std::process::id();
+
+    let out = Command::new(FRT_ESCAPE_BIN)
+        .args([
+            "--server",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--forbidden-dir",
+            forbidden_dir.to_str().unwrap(),
+            "--host-write-probe",
+            host_probe.to_str().unwrap(),
+            "--symlink-path",
+            link.to_str().unwrap(),
+            "--other-exe",
+            "/usr/bin/true",
+            "--abstract-sock",
+            &abs_name,
+            "--host-pid",
+            &host_pid.to_string(),
+        ])
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = fs::remove_dir_all(&base);
+    assert!(
+        out.status.success()
+            && stdout.contains("frt-escape [server]: OK")
+            && stdout.contains("0 breakouts"),
+        "frt-escape --server failed ({}): stdout={stdout:?} stderr={stderr:?}",
+        out.status
+    );
+}
+
+#[test]
+fn server_profile_kills_x32_and_int80_with_sigsys() {
+    let base = PathBuf::from(format!(
+        "/var/tmp/frt-escape-srv-abi-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    for flag in ["--server-x32", "--server-int80"] {
+        let out = Command::new(FRT_ESCAPE_BIN)
+            .args([flag, "--data-dir", base.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.signal(),
+            Some(libc::SIGSYS),
+            "expected SIGSYS for {flag}, got status={:?} stdout={:?} stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = fs::remove_dir_all(&base);
+}

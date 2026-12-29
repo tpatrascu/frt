@@ -1,0 +1,490 @@
+//! `iroh` QUIC server endpoint (`ALPN frt/box/1`), active connection registry, coalesced
+//! `News` push streams, and fair-use enforcement at the network boundary.
+//!
+//! Uses `iroh::endpoint::presets::Minimal` with `RelayMode::Disabled` and no address lookup so
+//! zero public iroh servers are ever contacted.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use frt_box::{
+    ALPN, AccountKey, AccountOrigin, ConnectionKey, News, NewsNotice, PutOutcome, Request,
+    Response, ServerSecret, SpaceTag, StreamRef,
+};
+use iroh::endpoint::{Connection, IncomingAddr, QuicTransportConfig, VarInt, presets};
+use iroh::{Endpoint, RelayMode, SecretKey};
+use tokio::sync::{Notify, watch};
+
+use crate::config::ServerConfig;
+use crate::connlog::{ConnEvent, ConnEventKind};
+use crate::engine::{ShelfEngine, SideEffectSink, now_ms};
+use crate::fair::{FairUse, IpAcceptError};
+use crate::wire;
+
+/// Maximum distinct `(SpaceTag, StreamRef)` coalesced `News` entries buffered per connection.
+const MAX_COALESCED_NEWS_PER_CONN: usize = 4_096;
+/// Maximum time a non-`Put` call will pace on its own async task when an account hits its bucket.
+const MAX_FAIR_PACE_WAIT: Duration = Duration::from_millis(250);
+
+/// Coalesced per-connection `News` queue (`(tag, stream) -> max last`).
+struct NewsQueue {
+    pending: Mutex<BTreeMap<(SpaceTag, StreamRef), u64>>,
+    notify: Notify,
+}
+
+impl NewsQueue {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(BTreeMap::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn push(&self, news: News) {
+        let mut guard = self.pending.lock().unwrap();
+        let key = (news.tag, news.stream);
+        if !guard.contains_key(&key) && guard.len() >= MAX_COALESCED_NEWS_PER_CONN {
+            // Bounded memory: drop the oldest key if a client never drains; `List` catches up.
+            if let Some(first_key) = guard.keys().next().copied() {
+                guard.remove(&first_key);
+            }
+        }
+        guard
+            .entry(key)
+            .and_modify(|last| {
+                if news.last > *last {
+                    *last = news.last;
+                }
+            })
+            .or_insert(news.last);
+        drop(guard);
+        self.notify.notify_one();
+    }
+
+    fn take_all(&self) -> Vec<News> {
+        let mut guard = self.pending.lock().unwrap();
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        let drained = std::mem::take(&mut *guard);
+        drained
+            .into_iter()
+            .map(|((tag, stream), last)| News { tag, stream, last })
+            .collect()
+    }
+}
+
+struct ActiveConn {
+    id: u64,
+    conn: Connection,
+    news: Arc<NewsQueue>,
+}
+
+/// Active connection registry implementing [`SideEffectSink`] for post-commit `News` and evictions.
+#[derive(Default)]
+pub struct ConnectionRegistry {
+    next_id: AtomicU64,
+    by_key: Mutex<HashMap<ConnectionKey, Vec<ActiveConn>>>,
+}
+
+impl ConnectionRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn insert(&self, key: ConnectionKey, conn: Connection) -> (u64, Arc<NewsQueue>) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let news = Arc::new(NewsQueue::new());
+        let mut guard = self.by_key.lock().unwrap();
+        let list = guard.entry(key).or_default();
+        // Bound simultaneous connections from the same device key to at most 4 (evict oldest).
+        if list.len() >= 4 {
+            let oldest = list.remove(0);
+            oldest.conn.close(VarInt::from_u32(4), b"replaced");
+        }
+        list.push(ActiveConn {
+            id,
+            conn,
+            news: Arc::clone(&news),
+        });
+        (id, news)
+    }
+
+    fn remove(&self, key: ConnectionKey, id: u64) {
+        let mut guard = self.by_key.lock().unwrap();
+        if let Some(list) = guard.get_mut(&key) {
+            list.retain(|c| c.id != id);
+            if list.is_empty() {
+                guard.remove(&key);
+            }
+        }
+    }
+
+    /// Number of currently active connections.
+    pub fn active_count(&self) -> usize {
+        self.by_key.lock().unwrap().values().map(Vec::len).sum()
+    }
+
+    /// Close all active connections on server shutdown.
+    pub fn close_all(&self) {
+        let mut guard = self.by_key.lock().unwrap();
+        for (_, list) in guard.drain() {
+            for active in list {
+                active.conn.close(VarInt::from_u32(0), b"shutdown");
+            }
+        }
+    }
+}
+
+impl SideEffectSink for ConnectionRegistry {
+    fn on_news(&self, notice: NewsNotice) {
+        let guard = self.by_key.lock().unwrap();
+        for recipient in &notice.recipients {
+            if let Some(list) = guard.get(recipient) {
+                for active in list {
+                    active.news.push(notice.event);
+                }
+            }
+        }
+    }
+
+    fn on_disconnect_keys(&self, keys: &[ConnectionKey]) {
+        let mut to_close = Vec::new();
+        {
+            let mut guard = self.by_key.lock().unwrap();
+            for key in keys {
+                if let Some(list) = guard.remove(key) {
+                    to_close.extend(list);
+                }
+            }
+        }
+        for active in to_close {
+            active.conn.close(VarInt::from_u32(3), b"removed");
+        }
+    }
+}
+
+/// Bind an `iroh` QUIC server [`Endpoint`] on `cfg.bind_addr()` using `ALPN frt/box/1`.
+///
+/// Never uses public iroh relays or address lookups (`presets::Minimal` + `RelayMode::Disabled`).
+pub async fn bind_endpoint(
+    secret: &ServerSecret,
+    cfg: &ServerConfig,
+) -> Result<(Endpoint, SocketAddr), String> {
+    let iroh_secret = SecretKey::from_bytes(&secret.to_seed());
+    let transport = QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(VarInt::from_u32(cfg.fair_use.max_concurrent_bidi_streams))
+        .max_concurrent_uni_streams(VarInt::from_u32(4))
+        .build();
+
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr(cfg.bind_addr())
+        .map_err(|e| format!("invalid bind address {}: {e}", cfg.bind_addr()))?
+        .relay_mode(RelayMode::Disabled)
+        .clear_address_lookup()
+        .secret_key(iroh_secret)
+        .alpns(vec![ALPN.to_vec()])
+        .transport_config(transport)
+        .bind()
+        .await
+        .map_err(|e| format!("failed to bind iroh endpoint on {}: {e}", cfg.bind_addr()))?;
+
+    let bound = endpoint
+        .bound_sockets()
+        .into_iter()
+        .next()
+        .ok_or_else(|| "iroh endpoint reported zero bound sockets".to_owned())?;
+    Ok((endpoint, bound))
+}
+
+/// Run the main accept loop until `shutdown` fires.
+pub async fn serve_endpoint(
+    endpoint: Endpoint,
+    engine: ShelfEngine,
+    fair: FairUse,
+    registry: Arc<ConnectionRegistry>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            incoming_opt = endpoint.accept() => {
+                let Some(incoming) = incoming_opt else {
+                    break;
+                };
+                let peer_addr = match incoming.remote_addr() {
+                    IncomingAddr::Ip(addr) => addr,
+                    _ => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                };
+                let ip_guard = match fair.try_accept_ip(peer_addr.ip()) {
+                    Ok(g) => g,
+                    Err(err) => {
+                        let kind = match err {
+                            IpAcceptError::RateLimited => ConnEventKind::RejectedRateLimit,
+                            IpAcceptError::IpCapReached | IpAcceptError::GlobalCapReached => {
+                                ConnEventKind::RejectedCap
+                            }
+                        };
+                        engine.record_conn_event(ConnEvent {
+                            ts_ms: now_ms(),
+                            kind,
+                            peer_addr,
+                            conn_key: None,
+                            account: None,
+                            detail: format!("{err:?}"),
+                        });
+                        incoming.refuse();
+                        continue;
+                    }
+                };
+
+                let engine_c = engine.clone();
+                let fair_c = fair.clone();
+                let registry_c = Arc::clone(&registry);
+                let shutdown_c = shutdown.clone();
+                tokio::spawn(async move {
+                    let _ip_guard = ip_guard;
+                    let Ok(conn) = incoming.await else {
+                        return;
+                    };
+                    handle_connection(conn, peer_addr, engine_c, fair_c, registry_c, shutdown_c).await;
+                });
+            }
+        }
+    }
+
+    registry.close_all();
+    endpoint.close().await;
+}
+
+async fn handle_connection(
+    conn: Connection,
+    initial_peer_addr: SocketAddr,
+    engine: ShelfEngine,
+    fair: FairUse,
+    registry: Arc<ConnectionRegistry>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let conn_key = ConnectionKey(*conn.remote_id().as_bytes());
+    let peer_addr = current_peer_addr(&conn, initial_peer_addr);
+
+    // Acquire per-account (or unregistered) open-connection cap.
+    let authorizing_accounts = {
+        let guard = engine.bindings().read().unwrap();
+        guard.accounts_for_key(conn_key)
+    };
+    let Some(_acct_conn_guard) = fair.try_acquire_account_conns(&authorizing_accounts) else {
+        engine.record_conn_event(ConnEvent {
+            ts_ms: now_ms(),
+            kind: ConnEventKind::RejectedCap,
+            peer_addr,
+            conn_key: Some(conn_key),
+            account: authorizing_accounts.first().map(|(a, _)| *a),
+            detail: "account_open_connections_cap".into(),
+        });
+        conn.close(VarInt::from_u32(2), b"connection limit");
+        return;
+    };
+
+    engine.record_conn_event(ConnEvent {
+        ts_ms: now_ms(),
+        kind: ConnEventKind::Connect,
+        peer_addr,
+        conn_key: Some(conn_key),
+        account: authorizing_accounts.first().map(|(a, _)| *a),
+        detail: "connected".into(),
+    });
+
+    let (reg_id, news_queue) = registry.insert(conn_key, conn.clone());
+
+    // Spawn coalesced `News` push task for this connection (opens uni-stream lazily on first News).
+    let news_conn = conn.clone();
+    let news_task = tokio::spawn(run_news_sender(news_conn, news_queue));
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    conn.close(VarInt::from_u32(0), b"shutdown");
+                    break;
+                }
+            }
+            bi = conn.accept_bi() => {
+                let Ok((send, recv)) = bi else {
+                    break;
+                };
+                let conn_c = conn.clone();
+                let engine_c = engine.clone();
+                let fair_c = fair.clone();
+                tokio::spawn(async move {
+                    let addr = current_peer_addr(&conn_c, peer_addr);
+                    handle_stream(send, recv, conn_key, addr, engine_c, fair_c).await;
+                });
+            }
+        }
+    }
+
+    news_task.abort();
+    registry.remove(conn_key, reg_id);
+
+    engine.record_conn_event(ConnEvent {
+        ts_ms: now_ms(),
+        kind: ConnEventKind::Disconnect,
+        peer_addr: current_peer_addr(&conn, peer_addr),
+        conn_key: Some(conn_key),
+        account: authorizing_accounts.first().map(|(a, _)| *a),
+        detail: "closed".into(),
+    });
+}
+
+async fn run_news_sender(conn: Connection, queue: Arc<NewsQueue>) {
+    let mut uni: Option<iroh::endpoint::SendStream> = None;
+    loop {
+        let batch = queue.take_all();
+        if batch.is_empty() {
+            queue.notify.notified().await;
+            continue;
+        }
+        if uni.is_none() {
+            match conn.open_uni().await {
+                Ok(s) => uni = Some(s),
+                Err(_) => return,
+            }
+        }
+        let stream = uni.as_mut().unwrap();
+        for news in batch {
+            if wire::write_news_frame(stream, &Response::News(news))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+async fn handle_stream(
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+    caller: ConnectionKey,
+    peer_addr: SocketAddr,
+    engine: ShelfEngine,
+    fair: FairUse,
+) {
+    let (request, wire_in_bytes) = match wire::read_request(&mut recv).await {
+        Ok(v) => v,
+        Err(_) => {
+            let _ = send.reset(VarInt::from_u32(1));
+            return;
+        }
+    };
+
+    // Determine fair-use account attribution using the engine's read-only authorized bindings
+    // (never leaks tag existence: unauthorized or foreign tags map to `None`, identical to missing).
+    let fair_acct: Option<(AccountKey, AccountOrigin)> = {
+        let guard = engine.bindings().read().unwrap();
+        match &request {
+            Request::CreateAccount(_) => None,
+            Request::Register(list) => guard
+                .account_origin(list.account)
+                .map(|o| (list.account, o)),
+            Request::Hello(r) => guard.authorized_account(caller, r.tag),
+            Request::List(r) => guard.authorized_account(caller, r.tag),
+            Request::Put(r) => guard.authorized_account(caller, r.tag),
+            Request::Get(r) => guard.authorized_account(caller, r.tag),
+            Request::Done(r) => guard.authorized_account(caller, r.tag),
+        }
+    };
+
+    let is_put = matches!(request, Request::Put(_));
+
+    // Enforce per-account request + inbound traffic buckets BEFORE touching the writer thread!
+    match fair_acct {
+        Some((acct, origin)) => {
+            if let Err(wait) = fair.try_take_account_request(acct, origin, wire_in_bytes) {
+                engine.record_rate_limited(acct);
+                if is_put {
+                    // Gently pace abusive Put flooders before replying RateLimited so a tight
+                    // retry loop cannot burn QUIC/TLS CPU on other accounts' cores.
+                    tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
+                    let _ =
+                        wire::write_response(&mut send, &Response::Put(PutOutcome::RateLimited))
+                            .await;
+                    return;
+                }
+                // Non-Put calls pace gently in their own async task without touching the writer.
+                tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
+                if fair
+                    .try_take_account_request(acct, origin, wire_in_bytes)
+                    .is_err()
+                {
+                    let _ = send.reset(VarInt::from_u32(5));
+                    return;
+                }
+            }
+        }
+        None => {
+            if let Err(wait) = fair.try_take_anon_request(peer_addr.ip()) {
+                tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
+                if fair.try_take_anon_request(peer_addr.ip()).is_err() {
+                    let _ = send.reset(VarInt::from_u32(5));
+                    return;
+                }
+            }
+        }
+    }
+
+    // Acquire per-account in-flight writer permit so no account can flood the writer queue while
+    // still allowing legitimate in-quota concurrent Puts to pipeline and share a group commit.
+    let _in_flight = fair.acquire_in_flight(fair_acct).await;
+
+    let output = match engine
+        .call(
+            caller,
+            peer_addr,
+            request,
+            wire_in_bytes,
+            fair_acct.map(|(a, _)| a),
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(_) => {
+            let _ = send.reset(VarInt::from_u32(6));
+            return;
+        }
+    };
+
+    // Debit outbound traffic bytes (e.g. `Get` pieces) against the owning account's traffic bucket.
+    if output.outbound_bytes > 0
+        && let Some((acct, origin)) = output.account
+    {
+        fair.debit_account_outbound_bytes(acct, origin, output.outbound_bytes);
+    }
+
+    let _ = wire::write_response(&mut send, &output.response).await;
+}
+
+fn current_peer_addr(conn: &Connection, fallback: SocketAddr) -> SocketAddr {
+    for path in conn.paths().iter() {
+        if path.is_selected()
+            && let iroh::TransportAddr::Ip(addr) = path.remote_addr()
+        {
+            return *addr;
+        }
+    }
+    for path in conn.paths().iter() {
+        if let iroh::TransportAddr::Ip(addr) = path.remote_addr() {
+            return *addr;
+        }
+    }
+    fallback
+}

@@ -737,6 +737,37 @@ impl Shelf {
             .collect()
     }
 
+    /// Whether `key` is a registered account.
+    pub fn has_account(&self, key: AccountKey) -> bool {
+        self.accounts.contains_key(&key)
+    }
+
+    /// How `key` was created (`Admin` or `OpenRegistration`), if it exists.
+    pub fn account_origin(&self, key: AccountKey) -> Option<AccountOrigin> {
+        self.accounts.get(&key).map(|a| a.record.origin)
+    }
+
+    /// Single authorization gate exposed read-only for transport fair-use and counter attribution.
+    ///
+    /// Returns the owning account iff `tag` exists, is not retired, and `caller` is on its list.
+    pub fn authorize_tag(&self, caller: ConnectionKey, tag: SpaceTag) -> Option<AccountKey> {
+        self.authorize(caller, tag)
+    }
+
+    /// Distinct accounts whose non-retired space tags currently authorize `key`.
+    pub fn accounts_for_key(&self, key: ConnectionKey) -> Vec<AccountKey> {
+        if !self.key_refcounts.contains_key(&key) {
+            return Vec::new();
+        }
+        let mut accounts = BTreeSet::new();
+        for entry in self.tags.values() {
+            if !entry.retired && entry.keys.contains(&key) {
+                accounts.insert(entry.account);
+            }
+        }
+        accounts.into_iter().collect()
+    }
+
     /// Whether `key` is currently registered on at least one active or superseded space tag.
     pub fn is_key_registered(&self, key: ConnectionKey) -> bool {
         self.key_refcounts.contains_key(&key)

@@ -1,0 +1,436 @@
+//! Server configuration: 8 operator settings with sensible defaults plus fair-use tuning.
+//!
+//! Reads a simple line-oriented `key = value` file (zero external parser dependencies) and
+//! supports CLI overrides.
+
+use std::fmt;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use frt_box::{AccountLimits, RegistrationPolicy, validate_contact};
+
+/// Default UDP/TCP port for `frt-server`.
+pub const DEFAULT_PORT: u16 = 4433;
+
+/// Default connection-log retention window: 30 days in seconds (D9).
+pub const DEFAULT_CONN_LOG_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Default per-account daily counter retention window: 30 days in seconds (D9).
+pub const DEFAULT_DAILY_COUNTER_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Per-account and per-IP fair-use limits (Phase B.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairUseConfig {
+    /// Sustained requests per second per standard (admin-created) account.
+    pub requests_per_sec: u32,
+    /// Burst requests permitted per standard account.
+    pub requests_burst: u32,
+    /// Sustained traffic bytes per second (inbound + outbound) per standard account.
+    pub bytes_per_sec: u64,
+    /// Burst traffic bytes permitted per standard account.
+    pub bytes_burst: u64,
+    /// Maximum concurrent open connections per standard account.
+    pub max_open_connections: u32,
+    /// Sustained requests per second per open-registration account (tighter, D5).
+    pub open_requests_per_sec: u32,
+    /// Burst requests per open-registration account.
+    pub open_requests_burst: u32,
+    /// Sustained traffic bytes per second per open-registration account.
+    pub open_bytes_per_sec: u64,
+    /// Burst traffic bytes per open-registration account.
+    pub open_bytes_burst: u64,
+    /// Maximum concurrent open connections per open-registration account.
+    pub open_max_open_connections: u32,
+    /// Maximum concurrent in-flight disk-engine requests per account (prevents queue monopolizing).
+    pub max_in_flight_per_account: usize,
+    /// Maximum new connections per second per client IP (IPv4 `/32` or IPv6 `/64`).
+    pub new_conns_per_ip_sec: u32,
+    /// Burst new connections per client IP.
+    pub new_conns_per_ip_burst: u32,
+    /// Maximum concurrent connections per client IP.
+    pub max_conns_per_ip: u32,
+    /// Maximum total concurrent connections server-wide.
+    pub max_total_connections: u32,
+    /// Maximum concurrent anonymous/unregistered connections (for `CreateAccount` / `Register`).
+    pub max_unregistered_connections: u32,
+    /// Maximum concurrent QUIC bidirectional streams per connection.
+    pub max_concurrent_bidi_streams: u32,
+}
+
+impl Default for FairUseConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_sec: 500,
+            requests_burst: 250,
+            bytes_per_sec: 20_000_000,
+            bytes_burst: 20_000_000,
+            max_open_connections: 256,
+            open_requests_per_sec: 100,
+            open_requests_burst: 60,
+            open_bytes_per_sec: 4_000_000,
+            open_bytes_burst: 8_000_000,
+            open_max_open_connections: 32,
+            max_in_flight_per_account: 16,
+            new_conns_per_ip_sec: 20,
+            new_conns_per_ip_burst: 40,
+            max_conns_per_ip: 128,
+            max_total_connections: 16_384,
+            max_unregistered_connections: 256,
+            max_concurrent_bidi_streams: 32,
+        }
+    }
+}
+
+/// Complete configuration for `frt-server`.
+///
+/// Covers all eight operator settings (folder, port, name, limits, contact, monitoring port,
+/// registration mode, connection-log retention) plus bind address and fair-use parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// Server data folder containing `server.key`, `mailbox/`, `connlog/`, and `admin.sock`.
+    pub data_dir: PathBuf,
+    /// Local IP address to bind the UDP/TCP sockets on.
+    pub bind_ip: IpAddr,
+    /// UDP port for the mailbox QUIC endpoint (0 picks an ephemeral port in tests).
+    pub port: u16,
+    /// Optional public DNS name (e.g. `box.example.com`).
+    pub name: Option<String>,
+    /// Optional explicit advertised addresses included in first-start setup codes.
+    pub advertised_addrs: Vec<String>,
+    /// Optional operator contact address (e.g. `ops@example.com`).
+    pub contact: Option<String>,
+    /// Optional local monitoring port (0 disables monitoring listener; wired in Phase E).
+    pub monitoring_port: u16,
+    /// Default limits for admin-created accounts (first start and `account new`).
+    pub default_limits: AccountLimits,
+    /// Invite-only (default) or open self-registration policy (D5).
+    pub registration: RegistrationPolicy,
+    /// Retention window for the separate on-disk connection/IP log in seconds (default: 30 days).
+    pub conn_log_retention_secs: u64,
+    /// Fair-use token buckets and connection caps.
+    pub fair_use: FairUseConfig,
+    /// Maximum commits between automatic `fdb` checkpoints (0 disables periodic checkpoints).
+    pub checkpoint_every_commits: u64,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::from("frt-server-data"),
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: DEFAULT_PORT,
+            name: None,
+            advertised_addrs: Vec::new(),
+            contact: None,
+            monitoring_port: 0,
+            default_limits: AccountLimits::default(),
+            registration: RegistrationPolicy::default(),
+            conn_log_retention_secs: DEFAULT_CONN_LOG_RETENTION_SECS,
+            fair_use: FairUseConfig::default(),
+            checkpoint_every_commits: 256,
+        }
+    }
+}
+
+impl ServerConfig {
+    /// Local socket address to bind the mailbox QUIC endpoint on.
+    pub fn bind_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind_ip, self.port)
+    }
+
+    /// Directory holding the three `fdb` mailbox tables (never stores IPs or connection logs).
+    pub fn mailbox_dir(&self) -> PathBuf {
+        self.data_dir.join("mailbox")
+    }
+
+    /// Separate directory holding auto-pruned connection/IP logs and 30-day daily counters (D9).
+    pub fn connlog_dir(&self) -> PathBuf {
+        self.data_dir.join("connlog")
+    }
+
+    /// Path to the server's persistent Ed25519 secret seed (`0600`).
+    pub fn server_key_path(&self) -> PathBuf {
+        self.data_dir.join("server.key")
+    }
+
+    /// Path to the local admin Unix socket (`0600`) for live `frt-server account ...` commands.
+    pub fn admin_socket_path(&self) -> PathBuf {
+        self.data_dir.join("admin.sock")
+    }
+
+    /// Connection-log retention window in milliseconds.
+    pub fn conn_log_retention_ms(&self) -> u64 {
+        self.conn_log_retention_secs.saturating_mul(1_000)
+    }
+
+    /// Validate all configured limits and optional strings.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.default_limits
+            .validate()
+            .map_err(|_| ConfigError::InvalidValue {
+                key: "limits".into(),
+                detail: "default account limits must be non-zero and within wire bounds".into(),
+            })?;
+        self.registration
+            .open_limits
+            .validate()
+            .map_err(|_| ConfigError::InvalidValue {
+                key: "open_limits".into(),
+                detail: "open-registration limits must be non-zero and within wire bounds".into(),
+            })?;
+        validate_contact(self.contact.as_deref()).map_err(|_| ConfigError::InvalidValue {
+            key: "contact".into(),
+            detail: "contact must be non-empty, <= 256 bytes, with no control characters".into(),
+        })?;
+        if let Some(name) = &self.name
+            && (name.is_empty() || name.len() > 253 || name.chars().any(char::is_control))
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "name".into(),
+                detail: "invalid server hostname".into(),
+            });
+        }
+        if self.fair_use.max_in_flight_per_account == 0
+            || self.fair_use.max_concurrent_bidi_streams == 0
+            || self.fair_use.max_total_connections == 0
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "fair_use".into(),
+                detail: "fair-use concurrency limits must be non-zero".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Parse configuration from a `key = value` text string on top of defaults.
+    pub fn parse_str(text: &str) -> Result<Self, ConfigError> {
+        let mut cfg = Self::default();
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = line.split_once('=') else {
+                return Err(ConfigError::Syntax {
+                    line: line_no,
+                    detail: "expected `key = value`".into(),
+                });
+            };
+            let key = raw_key.trim();
+            let val = unquote(raw_val.trim());
+            match key {
+                "folder" | "data_dir" => cfg.data_dir = PathBuf::from(val),
+                "bind_ip" | "bind" => {
+                    cfg.bind_ip = val.parse().map_err(|_| ConfigError::InvalidValue {
+                        key: key.into(),
+                        detail: format!("invalid IP address `{val}`"),
+                    })?;
+                }
+                "port" => cfg.port = parse_u16(key, &val)?,
+                "name" => {
+                    cfg.name = if val.is_empty() { None } else { Some(val) };
+                }
+                "advertised_addrs" => {
+                    cfg.advertised_addrs = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "contact" => {
+                    cfg.contact = if val.is_empty() { None } else { Some(val) };
+                }
+                "monitoring_port" => cfg.monitoring_port = parse_u16(key, &val)?,
+                "open_registration" => cfg.registration.open_registration = parse_bool(key, &val)?,
+                "max_open_accounts" => cfg.registration.max_open_accounts = parse_u32(key, &val)?,
+                "max_signups_per_ip_hour" => {
+                    cfg.registration.max_signups_per_ip_hour = parse_u32(key, &val)?;
+                }
+                "conn_log_retention_days" => {
+                    let days = parse_u64(key, &val)?;
+                    cfg.conn_log_retention_secs = days.saturating_mul(24 * 60 * 60);
+                }
+                "conn_log_retention_secs" => {
+                    cfg.conn_log_retention_secs = parse_u64(key, &val)?;
+                }
+                "max_account_bytes" => cfg.default_limits.max_bytes = parse_u64(key, &val)?,
+                "max_space_bytes" => cfg.default_limits.max_space_bytes = parse_u64(key, &val)?,
+                "max_spaces" => cfg.default_limits.max_spaces = parse_u32(key, &val)?,
+                "max_keys_per_space" => {
+                    cfg.default_limits.max_keys_per_space = parse_u32(key, &val)?;
+                }
+                "max_streams_per_space" => {
+                    cfg.default_limits.max_streams_per_space = parse_u32(key, &val)?;
+                }
+                "max_pieces_per_device_hour" => {
+                    cfg.default_limits.max_pieces_per_device_hour = parse_u32(key, &val)?;
+                }
+                "max_bytes_per_device_hour" => {
+                    cfg.default_limits.max_bytes_per_device_hour = parse_u64(key, &val)?;
+                }
+                "open_max_account_bytes" => {
+                    cfg.registration.open_limits.max_bytes = parse_u64(key, &val)?;
+                }
+                "open_max_space_bytes" => {
+                    cfg.registration.open_limits.max_space_bytes = parse_u64(key, &val)?;
+                }
+                "open_max_spaces" => {
+                    cfg.registration.open_limits.max_spaces = parse_u32(key, &val)?;
+                }
+                "fair_use_requests_per_sec" => {
+                    cfg.fair_use.requests_per_sec = parse_u32(key, &val)?;
+                }
+                "fair_use_requests_burst" => cfg.fair_use.requests_burst = parse_u32(key, &val)?,
+                "fair_use_bytes_per_sec" => cfg.fair_use.bytes_per_sec = parse_u64(key, &val)?,
+                "fair_use_bytes_burst" => cfg.fair_use.bytes_burst = parse_u64(key, &val)?,
+                "fair_use_max_open_connections" => {
+                    cfg.fair_use.max_open_connections = parse_u32(key, &val)?;
+                }
+                "fair_use_new_conns_per_ip_sec" => {
+                    cfg.fair_use.new_conns_per_ip_sec = parse_u32(key, &val)?;
+                }
+                "fair_use_max_conns_per_ip" => {
+                    cfg.fair_use.max_conns_per_ip = parse_u32(key, &val)?;
+                }
+                other => {
+                    return Err(ConfigError::UnknownKey {
+                        line: line_no,
+                        key: other.into(),
+                    });
+                }
+            }
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Load configuration from a file on disk.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Self::parse_str(&text)
+    }
+}
+
+fn unquote(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        raw[1..raw.len() - 1].to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn parse_u16(key: &str, val: &str) -> Result<u16, ConfigError> {
+    val.parse().map_err(|_| ConfigError::InvalidValue {
+        key: key.into(),
+        detail: format!("expected u16, got `{val}`"),
+    })
+}
+
+fn parse_u32(key: &str, val: &str) -> Result<u32, ConfigError> {
+    val.parse().map_err(|_| ConfigError::InvalidValue {
+        key: key.into(),
+        detail: format!("expected u32, got `{val}`"),
+    })
+}
+
+fn parse_u64(key: &str, val: &str) -> Result<u64, ConfigError> {
+    val.parse().map_err(|_| ConfigError::InvalidValue {
+        key: key.into(),
+        detail: format!("expected u64, got `{val}`"),
+    })
+}
+
+fn parse_bool(key: &str, val: &str) -> Result<bool, ConfigError> {
+    match val {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(ConfigError::InvalidValue {
+            key: key.into(),
+            detail: format!("expected boolean, got `{val}`"),
+        }),
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Syntax {
+        line: usize,
+        detail: String,
+    },
+    UnknownKey {
+        line: usize,
+        key: String,
+    },
+    InvalidValue {
+        key: String,
+        detail: String,
+    },
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Io { path, source } => {
+                write!(f, "failed to read config {}: {source}", path.display())
+            }
+            ConfigError::Syntax { line, detail } => {
+                write!(f, "config syntax error on line {line}: {detail}")
+            }
+            ConfigError::UnknownKey { line, key } => {
+                write!(f, "unknown config key `{key}` on line {line}")
+            }
+            ConfigError::InvalidValue { key, detail } => {
+                write!(f, "invalid config value for `{key}`: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_eight_operator_settings_and_rejects_unknown_keys() {
+        let text = r#"
+            # Sample server config
+            folder = "/var/lib/frt-box"
+            bind_ip = "127.0.0.1"
+            port = 5443
+            name = "box.example.com"
+            contact = "ops@example.com"
+            monitoring_port = 9101
+            open_registration = true
+            max_open_accounts = 500
+            max_signups_per_ip_hour = 3
+            conn_log_retention_days = 14
+            max_space_bytes = 500000000
+        "#;
+        let cfg = ServerConfig::parse_str(text).unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/frt-box"));
+        assert_eq!(cfg.bind_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(cfg.port, 5443);
+        assert_eq!(cfg.name.as_deref(), Some("box.example.com"));
+        assert_eq!(cfg.contact.as_deref(), Some("ops@example.com"));
+        assert_eq!(cfg.monitoring_port, 9101);
+        assert!(cfg.registration.open_registration);
+        assert_eq!(cfg.registration.max_open_accounts, 500);
+        assert_eq!(cfg.registration.max_signups_per_ip_hour, 3);
+        assert_eq!(cfg.conn_log_retention_secs, 14 * 86_400);
+        assert_eq!(cfg.default_limits.max_space_bytes, 500_000_000);
+
+        assert!(ServerConfig::parse_str("bogus_key = 1").is_err());
+    }
+}
