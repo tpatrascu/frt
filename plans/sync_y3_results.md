@@ -158,6 +158,75 @@ Giving a new key to 1,000 devices takes 235 ms and 262 KB.
 
 Not run: the tests that are ignored by default, which are mostly measurements.
 
+## D — Rules of the sync service
+
+**Built** on 2026-12-29, on the branch `sync-y3-phase-d`. The new crate `frt-net` decides whom to connect, when, what to pass on, and when to start a store. It has no network, no clock and no files: events and times go in, actions come out. Phase C was not needed for it, and is still open.
+
+| Exit check: 100,000 random runs against a slow, simple model | Result |
+| --- | --- |
+| No pause too short, no timer without a reason, no connection to a device that is not listed | Pass: 100,800 runs |
+| After the last failure, every pair that can reach each other is connected within the longest pause | Pass, **if both have a free place.** 73,140 pairs had to wait for one, because 30% of the runs allow only 1 to 3 connections. The time is not checked for these |
+
+The runs contain up to six computers with one or two databases each, and lost connections, walls, crashes of stores and of the service, new addresses, removals, strangers and hostile messages. At the end, connected devices that have each other's contact must have the same contents, whoever was removed must know it, every store must sleep, and an hour later nothing may have started again.
+
+### What there is now
+
+- **`links.rs`** with the eight rules. `Rules` contains all numbers, `Links` the state, and `Action` everything that the service has to do.
+- **`news.rs`** compares a message with the last `Have` of a store that sleeps.
+- **`frt-sim --test net`** with the random runs. It is part of `--test all` too.
+- **A limit for copies,** left over from B: a donor makes at most 5 per hour for the same device. A broken connection needs no new one.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| One partner may use as much memory as the largest message, instead of 4 MB | Otherwise the largest message that `frt-sync` allows could never arrive |
+| The longest pause of 15 minutes includes the random part | Then the plan's limit is really the longest |
+| A failure is forgotten after a connection of 60 s. News about a partner end its pause at most once a minute | Somebody who connects and fails at once, or announces all the time, would cause attempts without an end |
+| A message for a store that may not start yet waits, if that takes at most 10 s. Only during the longer pauses after crashes, it is dropped | See below. A store that opens says what it has, so nothing is lost |
+| After a crash, messages are not tried again | One of them may be the reason |
+| The service itself sends the notice of a removal | It then needs no store for that |
+| Whoever was accepted may speak before its contact is known, until the connection ends | It could not get its copy otherwise |
+
+### Found by the random runs
+
+| What happened | Now |
+| --- | --- |
+| Two stores that end soon started each other every 10 s, and never became equal: the message that started one of them was dropped, because it came a moment too early | It waits, and the store gets it |
+| A device was removed from one space, but shares another one. If its store was closed when it connected, it never heard of the removal | It is told when it uses a tag of the space that it was removed from |
+| Two devices with different epochs could stay connected and silent, because each dropped the unknown tag of the other | The store then says again what it has, at most once every 10 s |
+| The service stopped with an error if a store accepted a device for a space that was gone in the meantime | The device is refused |
+
+Most other failures were mistakes in the model or in the simulated network, not in the rules.
+
+### Open for the next phases
+
+- **C:** the store must hand over its last `Have` of each space when it ends in order, name the removed devices together with their notices, and keep `invited_until` until the contact of the joiner is known.
+- **E:** ending a connection must not lose what was sent before, or a removed device does not get its notice. The number of streams needs a limit.
+- **F:** the service must hear once from every store after it has started, since it saves nothing.
+- **G:** the side of the joiner is missing: connecting to the address in an invitation, looking before joining, and energy.
+- **A device whose contact the other side does not have is refused,** until a third one has passed the contact on. That is why C has to keep `invited_until` for so long.
+- **One device can still occupy the only copy of a donor** by asking for its parts slowly. The others wait.
+
+### Verification (D)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| Random runs of `links.rs` | 100,800 pass with `frt-sim --test net`, in nine parts with different seeds |
+| 16 planted mistakes, each in a copy of its own | All found, 15 of them by a unit test and 12 by random runs. The unchanged copy has none. They are 3, 4, 5, 10, 11, 12 and 14 of [phase H](sync_y3_plan.md#12-h--prove-that-it-holds), and nine for other rules of this phase |
+| Tests of `frt-net` (28), `frt-sync` (161), `frt-sim` (38) and `frt-store` (250) in a release build | Pass |
+| Tests of the other crates in a debug build | Pass, except for the one below |
+| Other random runs | 50,400 in memory, 500 with fdb and `sync-hostile` pass |
+
+**The first try found only 14 of the 16 mistakes.** Two tests were missing, and one that existed never reached one of its two cases, because all keys in it were larger than the own one. A removal that is told too late is rare in the random runs: it first failed at seed 10,576.
+
+`a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time` of the broker failed once next to other tests: 46 ms instead of at most 40 ms. Alone, it passes six times out of six. This phase changes nothing in the broker.
+
+`frt-store` and `frt-sync` were also tried in a debug build, next to other tests. There, tests with time limits failed as in A and B, and the rest was stopped after 560 s.
+
+Not run: the tests that are ignored by default, which are mostly measurements, and the examples in the documentation of the code.
+
 ## E, step 1 — Announcements in the local network
 
 **Built** on 2026-12-29 on the branch `sync-y3-e1`, before phases C and D, which it does not need. The rest of phase E is open.

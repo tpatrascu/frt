@@ -1321,6 +1321,7 @@ dependencies = [
  "frt-app",
  "frt-ipc",
  "frt-ipc-gen",
+ "frt-net",
  "frt-store",
  "frt-sync",
  "frt-ui",

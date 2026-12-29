@@ -11,9 +11,11 @@ use crate::exchange::Session;
 use crate::governance::Role;
 use crate::identity::{DeviceCert, INVITATION_SECS, JoinRequest, invitation};
 use crate::join::{NewInvitation, create_invitation, redeem_invitation, remove_device};
-use crate::message::{JoinResponse, Message, RemovedNotice, SnapshotPart};
+use crate::message::{JoinResponse, Message, RemovedNotice, SnapshotPart, SnapshotRequest};
 use crate::ordered::Member;
-use crate::snapshot::{Answer, COPY_IDLE_MS, SnapshotDonor, SnapshotReceiver, unfinished_joins};
+use crate::snapshot::{
+    Answer, COPY_IDLE_MS, MAX_COPIES_PER_HOUR, SnapshotDonor, SnapshotReceiver, unfinished_joins,
+};
 use crate::test_tables::{TASKS, insert, schema, task_key};
 use crate::tx::Tx as _;
 use crate::tx_fdb::FdbStore;
@@ -358,6 +360,46 @@ fn a_copy_is_deleted_an_hour_after_the_last_request() {
     assert!(next(&home, &mut donor, &mut to));
     assert_ne!(to.request().copy, id);
     finish(&home, &mut donor, to, &joiner);
+}
+
+#[test]
+fn a_device_gets_only_some_copies_within_an_hour() {
+    let home = Home::new();
+    let (first, second, mut donor) = (Joiner::new(), Joiner::new(), home.donor());
+    let to = first.receiver(1, &home.responses[0]);
+    let mut answer = |device: u8, request: &SnapshotRequest, now| {
+        let device = secret(device).public();
+        (donor.answer(&home.store, SPACE, device, request, now)).unwrap()
+    };
+    // Each time, it says that it has everything, and begins anew.
+    let mut get_all = |now| {
+        let Answer::Part(part) = answer(1, &to.request(), now) else {
+            return false;
+        };
+        let all = SnapshotRequest {
+            copy: Some(part.copy),
+            from: part.total,
+            ..to.request()
+        };
+        assert_eq!(answer(1, &all, now), Answer::Done);
+        true
+    };
+    for now in 0..MAX_COPIES_PER_HOUR as u64 {
+        assert!(get_all(now));
+    }
+    assert!(!get_all(10));
+    assert!(!get_all(60 * 60 * 1_000 - 1));
+    // An hour after the first one, there is room for one more.
+    assert!(get_all(60 * 60 * 1_000));
+    assert!(!get_all(60 * 60 * 1_000));
+    // Others are not affected.
+    let other = second.receiver(2, &home.responses[1]);
+    assert!(matches!(
+        answer(2, &other.request(), 60 * 60 * 1_000),
+        Answer::Part(_)
+    ));
+    to.give_up(&first.store).unwrap();
+    other.give_up(&second.store).unwrap();
 }
 
 #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "frt-net"
-description = "Finds the devices of other members and connects to them"
+description = "The sync service: finds the devices of other members, and decides which to connect, when, and what to pass on"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

@@ -12,6 +12,7 @@ fdb.workspace = true
 fdb-query.workspace = true
 frt-app.workspace = true
 frt-ipc = { workspace = true, features = ["arrow"] }
+frt-net.workspace = true
 frt-store.workspace = true
 frt-sync.workspace = true
 frt-ui.workspace = true

@@ -12,6 +12,7 @@
 //! Each frame in the file is `length (u32) | nonce | ciphertext`, encrypted with the epoch key and
 //! bound to its position.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -51,6 +52,12 @@ const MAX_FILE_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 /// The donor deletes a copy after so much time without a request.
 pub const COPY_IDLE_MS: u64 = 60 * 60 * 1_000;
+
+/// So many copies a device can get from a donor within an hour. Each one reads a whole space, and a
+/// member could ask again and again. A connection that breaks needs no new one.
+pub const MAX_COPIES_PER_HOUR: usize = 5;
+
+const HOUR_MS: u64 = 60 * 60 * 1_000;
 
 const DONOR_FILE: &str = "frt_copy";
 const DONOR_SLOT: &str = "frt_copy";
@@ -100,8 +107,9 @@ pub enum Answer {
     Done,
     /// Send nothing, or the notice of the removal if there is one.
     NotAMember,
-    /// Send nothing. Somebody else is getting a copy, or the joiner has the key of another epoch.
-    /// It asks again later, and if that does not help, it asks the owner for a new key.
+    /// Send nothing. Somebody else is getting a copy, the device has had too many of them, or it has
+    /// the key of another epoch. It asks again later, and if that does not help, it asks the owner
+    /// for a new key.
     NotNow,
 }
 
@@ -116,6 +124,8 @@ pub struct SnapshotDonor {
     copy: Option<Spool>,
     /// The last one that was finished, so that a repeated last request does not begin another.
     finished: Option<CopyId>,
+    /// The copies of the last hour: when, and for whom.
+    written: VecDeque<(u64, DeviceKey)>,
 }
 
 struct Spool {
@@ -141,6 +151,7 @@ impl SnapshotDonor {
             on_frame: None,
             copy: None,
             finished: None,
+            written: VecDeque::new(),
         })
     }
 
@@ -189,7 +200,13 @@ impl SnapshotDonor {
         let usable = (self.copy.as_ref()).is_some_and(|copy| copy.space_tag == request.space_tag);
         if !usable {
             self.close()?;
+            if self.had_too_many(device, now_ms) {
+                return Ok(Answer::NotNow);
+            }
             self.copy = self.write(store, space, device, request.space_tag, now_ms)?;
+            if self.copy.is_some() {
+                self.written.push_back((now_ms, device));
+            }
         }
         let Some(copy) = &mut self.copy else {
             return Ok(Answer::NotNow);
@@ -214,6 +231,15 @@ impl SnapshotDonor {
             total: copy.total,
             bytes,
         }))
+    }
+
+    fn had_too_many(&mut self, device: DeviceKey, now_ms: u64) -> bool {
+        let old = |&(at, _): &(u64, DeviceKey)| now_ms.saturating_sub(at) >= HOUR_MS;
+        while self.written.front().is_some_and(old) {
+            self.written.pop_front();
+        }
+        let own = self.written.iter().filter(|(_, other)| *other == device);
+        own.count() >= MAX_COPIES_PER_HOUR
     }
 
     /// Delete the copy if nobody has asked for it for an hour. Call it now and then.
