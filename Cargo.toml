@@ -19,6 +19,7 @@ members = [
     "crates/frt-package",
     "crates/frt-broker",
     "crates/frt-ui",
+    "crates/frt-box",
 ]
 
 [workspace.package]

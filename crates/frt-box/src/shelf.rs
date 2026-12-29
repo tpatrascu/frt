@@ -1,0 +1,3058 @@
+//! Pure mailbox shelf state machine: no clock, no disk I/O, no network.
+//!
+//! Every operation takes explicit inputs (caller identity, request, and `now_ms`) and returns an
+//! answer together with the exact [`DiskOp`] mutations to persist before replying, plus any
+//! disconnected keys (for relay eviction) or coalesced [`News`] notifications.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+
+use crate::account::{
+    AccountError, AccountLimits, AccountOrigin, AccountRecord, RegistrationPolicy, SpaceList,
+    validate_contact, validate_ed25519_public,
+};
+use crate::message::{
+    CreateAccountOutcome, CreateAccountRequest, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
+    HelloOutcome, HelloRequest, ListOutcome, ListRequest, News, Piece, PutOutcome, PutRequest,
+    RegisterOutcome, StreamRange,
+};
+use crate::{
+    AccountKey, ConnectionKey, HOUR_MS, MAX_GET_BYTES, MAX_GET_PIECES, MAX_MESSAGE_BYTES,
+    MAX_RETENTION_MS, MAX_SUPERSEDED_PER_SPACE, MAX_VARIANTS_PER_NUMBER, SpaceTag, StreamKind,
+    StreamRef,
+};
+
+/// Maximum per-IP signup buckets tracked simultaneously in memory.
+const MAX_IP_SIGNUP_BUCKETS: usize = 65_536;
+
+/// Persistent record of one space tag (active, superseded, or retired).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceRecord {
+    pub space_id: u64,
+    pub account: AccountKey,
+    pub tag: SpaceTag,
+    pub list_number: u64,
+    pub keys: Vec<ConnectionKey>,
+    pub replaced_by: Option<SpaceTag>,
+    pub expires_at_ms: Option<u64>,
+    pub retired: bool,
+}
+
+/// Persistent record of one stored piece variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PieceRecord {
+    pub tag: SpaceTag,
+    pub stream: StreamRef,
+    pub number: u64,
+    pub sender: ConnectionKey,
+    pub bytes: Vec<u8>,
+    pub stored_at_ms: u64,
+    pub insert_seq: u64,
+    pub done_by: Vec<ConnectionKey>,
+}
+
+/// Persistent mutation emitted by [`Shelf`] to be committed atomically by `disk.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskOp {
+    PutAccount(AccountRecord),
+    DeleteAccount(AccountKey),
+    PutSpace(SpaceRecord),
+    DeleteSpace(SpaceTag),
+    PutPiece(PieceRecord),
+    UpdatePieceDone {
+        tag: SpaceTag,
+        stream: StreamRef,
+        number: u64,
+        sender: ConnectionKey,
+        done_by: Vec<ConnectionKey>,
+    },
+    DeletePiece {
+        tag: SpaceTag,
+        stream: StreamRef,
+        number: u64,
+        sender: ConnectionKey,
+    },
+}
+
+/// Standard return value for shelf calls that may expire data or transition superseded tags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallResult<T> {
+    pub outcome: T,
+    pub disk_ops: Vec<DiskOp>,
+    /// Connection keys that are no longer registered on any space after this call.
+    pub disconnected_keys: Vec<ConnectionKey>,
+}
+
+/// Return value for [`Shelf::register`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisterResult {
+    pub outcome: RegisterOutcome,
+    pub disk_ops: Vec<DiskOp>,
+    /// Connection keys that are no longer registered on any space after this call.
+    pub disconnected_keys: Vec<ConnectionKey>,
+}
+
+/// Notification to forward to connected recipients after a successful [`Shelf::put`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsNotice {
+    pub event: News,
+    pub recipients: Vec<ConnectionKey>,
+}
+
+/// Return value for [`Shelf::put`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PutResult {
+    pub outcome: PutOutcome,
+    pub disk_ops: Vec<DiskOp>,
+    pub disconnected_keys: Vec<ConnectionKey>,
+    pub notify: Option<NewsNotice>,
+}
+
+/// Read-only summary of an account's current usage (for CLI `account list` / `remove`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSummary {
+    pub key: AccountKey,
+    pub contact: Option<String>,
+    pub limits: AccountLimits,
+    pub origin: AccountOrigin,
+    pub created_at_ms: u64,
+    pub active_spaces: u32,
+    pub bytes_used: u64,
+    pub numbered_bytes: u64,
+    pub protected_bytes: u64,
+}
+
+/// Errors when reconstructing a [`Shelf`] from persisted records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelfLoadError {
+    DuplicateAccount,
+    DuplicateSpaceTag,
+    UnknownAccount,
+    UnknownSpaceTag,
+    DuplicatePiece,
+    InvalidRecord,
+}
+
+impl fmt::Display for ShelfLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "failed to load mailbox shelf: {self:?}")
+    }
+}
+
+impl std::error::Error for ShelfLoadError {}
+
+/// Exact integer token bucket with refill measured per hour (`HOUR_MS` scaling, zero rounding loss).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HourlyBucket {
+    scaled_tokens: u128,
+    limit_per_hour: u64,
+    last_ms: u64,
+}
+
+impl HourlyBucket {
+    fn new(limit_per_hour: u64, now_ms: u64) -> Self {
+        let capacity = Self::capacity_for(limit_per_hour);
+        Self {
+            scaled_tokens: capacity,
+            limit_per_hour,
+            last_ms: now_ms,
+        }
+    }
+
+    fn capacity_for(limit_per_hour: u64) -> u128 {
+        u128::from(limit_per_hour) * u128::from(HOUR_MS)
+    }
+
+    fn refill(&mut self, limit_per_hour: u64, now_ms: u64) {
+        let capacity = Self::capacity_for(limit_per_hour);
+        if self.limit_per_hour != limit_per_hour {
+            self.limit_per_hour = limit_per_hour;
+            self.scaled_tokens = self.scaled_tokens.min(capacity);
+        }
+        if now_ms > self.last_ms {
+            let elapsed = u128::from(now_ms - self.last_ms);
+            let added = elapsed.saturating_mul(u128::from(limit_per_hour));
+            self.scaled_tokens = self.scaled_tokens.saturating_add(added).min(capacity);
+            self.last_ms = now_ms;
+        }
+    }
+
+    fn can_take(&mut self, amount: u64, limit_per_hour: u64, now_ms: u64) -> bool {
+        self.refill(limit_per_hour, now_ms);
+        let cost = u128::from(amount).saturating_mul(u128::from(HOUR_MS));
+        self.scaled_tokens >= cost
+    }
+
+    fn take(&mut self, amount: u64, limit_per_hour: u64, now_ms: u64) {
+        self.refill(limit_per_hour, now_ms);
+        let cost = u128::from(amount).saturating_mul(u128::from(HOUR_MS));
+        self.scaled_tokens = self.scaled_tokens.saturating_sub(cost);
+    }
+
+    fn is_full(&mut self, limit_per_hour: u64, now_ms: u64) -> bool {
+        self.refill(limit_per_hour, now_ms);
+        self.scaled_tokens >= Self::capacity_for(limit_per_hour)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeviceUploadBuckets {
+    pieces: HourlyBucket,
+    bytes: HourlyBucket,
+}
+
+impl DeviceUploadBuckets {
+    fn new(limits: AccountLimits, now_ms: u64) -> Self {
+        Self {
+            pieces: HourlyBucket::new(u64::from(limits.max_pieces_per_device_hour), now_ms),
+            bytes: HourlyBucket::new(limits.max_bytes_per_device_hour, now_ms),
+        }
+    }
+
+    fn can_take(&mut self, piece_bytes: u64, limits: AccountLimits, now_ms: u64) -> bool {
+        self.pieces
+            .can_take(1, u64::from(limits.max_pieces_per_device_hour), now_ms)
+            && self
+                .bytes
+                .can_take(piece_bytes, limits.max_bytes_per_device_hour, now_ms)
+    }
+
+    fn take(&mut self, piece_bytes: u64, limits: AccountLimits, now_ms: u64) {
+        self.pieces
+            .take(1, u64::from(limits.max_pieces_per_device_hour), now_ms);
+        self.bytes
+            .take(piece_bytes, limits.max_bytes_per_device_hour, now_ms);
+    }
+}
+
+/// Normalized IP bucket key: full `/32` for IPv4, `/64` network prefix for IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum IpBucketKey {
+    V4([u8; 4]),
+    V6Prefix([u8; 8]),
+}
+
+impl From<IpAddr> for IpBucketKey {
+    fn from(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(v4) => IpBucketKey::V4(v4.octets()),
+            IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&octets[..8]);
+                IpBucketKey::V6Prefix(prefix)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct PieceId {
+    tag: SpaceTag,
+    stream: StreamRef,
+    number: u64,
+    sender: ConnectionKey,
+}
+
+#[derive(Debug, Clone)]
+struct Variant {
+    sender: ConnectionKey,
+    bytes: Vec<u8>,
+    stored_at_ms: u64,
+    insert_seq: u64,
+    done_by: BTreeSet<ConnectionKey>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct StreamEntry {
+    /// Piece number -> variants sorted by `sender` (at most `MAX_VARIANTS_PER_NUMBER`).
+    pieces: BTreeMap<u64, Vec<Variant>>,
+}
+
+#[derive(Debug, Clone)]
+struct TagEntry {
+    space_id: u64,
+    account: AccountKey,
+    tag: SpaceTag,
+    list_number: u64,
+    keys: BTreeSet<ConnectionKey>,
+    replaced_by: Option<SpaceTag>,
+    expires_at_ms: Option<u64>,
+    retired: bool,
+    streams: BTreeMap<StreamRef, StreamEntry>,
+}
+
+impl TagEntry {
+    fn to_record(&self) -> SpaceRecord {
+        SpaceRecord {
+            space_id: self.space_id,
+            account: self.account,
+            tag: self.tag,
+            list_number: self.list_number,
+            keys: self.keys.iter().copied().collect(),
+            replaced_by: self.replaced_by,
+            expires_at_ms: self.expires_at_ms,
+            retired: self.retired,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogicalSpace {
+    account: AccountKey,
+    head_tag: SpaceTag,
+    active: bool,
+    /// Unexpired superseded tags ordered oldest-to-newest.
+    superseded_tags: Vec<SpaceTag>,
+    bytes_used: u64,
+    numbered_bytes: u64,
+    stream_count: u32,
+    /// Evictable (`StreamKind::Numbered`) pieces across all tags of this space.
+    evict_index: BTreeSet<(u64, u64, PieceId)>,
+    device_buckets: BTreeMap<ConnectionKey, DeviceUploadBuckets>,
+}
+
+#[derive(Debug, Clone)]
+struct AccountEntry {
+    record: AccountRecord,
+    active_spaces: u32,
+    bytes_used: u64,
+    numbered_bytes: u64,
+    /// Evictable (`StreamKind::Numbered`) pieces across all spaces of this account.
+    evict_index: BTreeSet<(u64, u64, PieceId)>,
+}
+
+/// Pure in-memory mailbox shelf enforcing authorization, quotas, eviction, expiry, and limits.
+#[derive(Debug, Clone)]
+pub struct Shelf {
+    policy: RegistrationPolicy,
+    next_space_id: u64,
+    next_insert_seq: u64,
+    accounts: BTreeMap<AccountKey, AccountEntry>,
+    open_account_count: u32,
+    spaces: BTreeMap<u64, LogicalSpace>,
+    tags: BTreeMap<SpaceTag, TagEntry>,
+    /// Global `(stored_at_ms, insert_seq, PieceId)` index for 30-day expiry.
+    expiry_index: BTreeSet<(u64, u64, PieceId)>,
+    /// Global `(expires_at_ms, SpaceTag)` index for superseded tag expiry.
+    tag_expiry_index: BTreeSet<(u64, SpaceTag)>,
+    /// Reference count of non-retired tags authorizing each connection key.
+    key_refcounts: BTreeMap<ConnectionKey, u32>,
+    /// Per-IP hourly signup buckets for `CreateAccount`.
+    ip_signup_buckets: BTreeMap<IpBucketKey, HourlyBucket>,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self::new(RegistrationPolicy::default())
+    }
+}
+
+impl Shelf {
+    pub fn new(policy: RegistrationPolicy) -> Self {
+        Self {
+            policy,
+            next_space_id: 1,
+            next_insert_seq: 1,
+            accounts: BTreeMap::new(),
+            open_account_count: 0,
+            spaces: BTreeMap::new(),
+            tags: BTreeMap::new(),
+            expiry_index: BTreeSet::new(),
+            tag_expiry_index: BTreeSet::new(),
+            key_refcounts: BTreeMap::new(),
+            ip_signup_buckets: BTreeMap::new(),
+        }
+    }
+
+    pub fn policy(&self) -> RegistrationPolicy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: RegistrationPolicy) {
+        self.policy = policy;
+    }
+
+    /// Reconstruct a [`Shelf`] from persisted `accounts`, `spaces`, and `pieces` records.
+    pub fn from_records(
+        policy: RegistrationPolicy,
+        accounts: Vec<AccountRecord>,
+        spaces: Vec<SpaceRecord>,
+        pieces: Vec<PieceRecord>,
+    ) -> Result<Self, ShelfLoadError> {
+        let mut shelf = Self::new(policy);
+
+        for rec in accounts {
+            if validate_ed25519_public(&rec.key.0).is_err()
+                || validate_contact(rec.contact.as_deref()).is_err()
+                || rec.limits.validate().is_err()
+            {
+                return Err(ShelfLoadError::InvalidRecord);
+            }
+            if shelf.accounts.contains_key(&rec.key) {
+                return Err(ShelfLoadError::DuplicateAccount);
+            }
+            if rec.origin == AccountOrigin::OpenRegistration {
+                shelf.open_account_count = shelf
+                    .open_account_count
+                    .checked_add(1)
+                    .ok_or(ShelfLoadError::InvalidRecord)?;
+            }
+            shelf.accounts.insert(
+                rec.key,
+                AccountEntry {
+                    record: rec,
+                    active_spaces: 0,
+                    bytes_used: 0,
+                    numbered_bytes: 0,
+                    evict_index: BTreeSet::new(),
+                },
+            );
+        }
+
+        let mut per_space_tags: BTreeMap<u64, Vec<SpaceRecord>> = BTreeMap::new();
+        for rec in spaces {
+            if rec.space_id == 0
+                || rec.list_number == 0
+                || rec.list_number == u64::MAX
+                || !shelf.accounts.contains_key(&rec.account)
+            {
+                return Err(ShelfLoadError::InvalidRecord);
+            }
+            if shelf.tags.contains_key(&rec.tag) {
+                return Err(ShelfLoadError::DuplicateSpaceTag);
+            }
+            shelf.next_space_id = shelf.next_space_id.max(rec.space_id.saturating_add(1));
+            per_space_tags.entry(rec.space_id).or_default().push(rec);
+        }
+
+        for (space_id, mut recs) in per_space_tags {
+            recs.sort_by_key(|r| r.list_number);
+            let account = recs[0].account;
+            if recs.iter().any(|r| r.account != account) {
+                return Err(ShelfLoadError::InvalidRecord);
+            }
+            let head_rec = recs
+                .iter()
+                .rev()
+                .find(|r| r.replaced_by.is_none())
+                .or_else(|| recs.last())
+                .ok_or(ShelfLoadError::InvalidRecord)?;
+            let head_tag = head_rec.tag;
+            let active = !head_rec.retired && head_rec.replaced_by.is_none();
+            let mut superseded_tags = Vec::new();
+
+            for rec in recs {
+                let mut keys = BTreeSet::new();
+                for k in rec.keys {
+                    if !keys.insert(k) {
+                        return Err(ShelfLoadError::InvalidRecord);
+                    }
+                }
+                if !rec.retired {
+                    for &k in &keys {
+                        *shelf.key_refcounts.entry(k).or_insert(0) += 1;
+                    }
+                    if rec.replaced_by.is_some() {
+                        superseded_tags.push(rec.tag);
+                        if let Some(exp) = rec.expires_at_ms {
+                            shelf.tag_expiry_index.insert((exp, rec.tag));
+                        }
+                    }
+                } else if !keys.is_empty() {
+                    return Err(ShelfLoadError::InvalidRecord);
+                }
+
+                let tag = rec.tag;
+                shelf.tags.insert(
+                    tag,
+                    TagEntry {
+                        space_id,
+                        account,
+                        tag,
+                        list_number: rec.list_number,
+                        keys,
+                        replaced_by: rec.replaced_by,
+                        expires_at_ms: rec.expires_at_ms,
+                        retired: rec.retired,
+                        streams: BTreeMap::new(),
+                    },
+                );
+            }
+
+            if active {
+                shelf.accounts.get_mut(&account).unwrap().active_spaces += 1;
+            }
+            shelf.spaces.insert(
+                space_id,
+                LogicalSpace {
+                    account,
+                    head_tag,
+                    active,
+                    superseded_tags,
+                    bytes_used: 0,
+                    numbered_bytes: 0,
+                    stream_count: 0,
+                    evict_index: BTreeSet::new(),
+                    device_buckets: BTreeMap::new(),
+                },
+            );
+        }
+
+        for rec in pieces {
+            if rec.number == 0
+                || rec.number == u64::MAX
+                || rec.bytes.is_empty()
+                || rec.bytes.len() > MAX_MESSAGE_BYTES
+                || rec.insert_seq == 0
+            {
+                return Err(ShelfLoadError::InvalidRecord);
+            }
+            let Some(tag_entry) = shelf.tags.get(&rec.tag) else {
+                return Err(ShelfLoadError::UnknownSpaceTag);
+            };
+            if tag_entry.retired {
+                return Err(ShelfLoadError::InvalidRecord);
+            }
+            let space_id = tag_entry.space_id;
+            let account = tag_entry.account;
+            let piece_len = rec.bytes.len() as u64;
+            let mut done_by = BTreeSet::new();
+            for k in rec.done_by {
+                done_by.insert(k);
+            }
+            let pid = PieceId {
+                tag: rec.tag,
+                stream: rec.stream,
+                number: rec.number,
+                sender: rec.sender,
+            };
+
+            let tag_entry = shelf.tags.get_mut(&rec.tag).unwrap();
+            let is_new_stream = !tag_entry.streams.contains_key(&rec.stream);
+            let stream_entry = tag_entry.streams.entry(rec.stream).or_default();
+            let variants = stream_entry.pieces.entry(rec.number).or_default();
+            if variants.iter().any(|v| v.sender == rec.sender)
+                || variants.len() >= MAX_VARIANTS_PER_NUMBER
+            {
+                return Err(ShelfLoadError::DuplicatePiece);
+            }
+            variants.push(Variant {
+                sender: rec.sender,
+                bytes: rec.bytes,
+                stored_at_ms: rec.stored_at_ms,
+                insert_seq: rec.insert_seq,
+                done_by,
+            });
+            variants.sort_by_key(|v| v.sender);
+
+            shelf.next_insert_seq = shelf.next_insert_seq.max(rec.insert_seq.saturating_add(1));
+            shelf
+                .expiry_index
+                .insert((rec.stored_at_ms, rec.insert_seq, pid));
+
+            let space = shelf.spaces.get_mut(&space_id).unwrap();
+            if is_new_stream {
+                space.stream_count += 1;
+            }
+            space.bytes_used += piece_len;
+            if rec.stream.kind == StreamKind::Numbered {
+                space.numbered_bytes += piece_len;
+                space
+                    .evict_index
+                    .insert((rec.stored_at_ms, rec.insert_seq, pid));
+            }
+
+            let acct = shelf.accounts.get_mut(&account).unwrap();
+            acct.bytes_used += piece_len;
+            if rec.stream.kind == StreamKind::Numbered {
+                acct.numbered_bytes += piece_len;
+                acct.evict_index
+                    .insert((rec.stored_at_ms, rec.insert_seq, pid));
+            }
+        }
+
+        Ok(shelf)
+    }
+
+    // -------------------------------------------------------------------------
+    // Admin / inspection API (used by `frt-server` CLI, relay, and monitoring)
+    // -------------------------------------------------------------------------
+
+    /// Create an account administratively (`frt-server account new`).
+    pub fn add_account(
+        &mut self,
+        key: AccountKey,
+        contact: Option<String>,
+        limits: AccountLimits,
+        now_ms: u64,
+    ) -> Result<Vec<DiskOp>, AccountError> {
+        validate_ed25519_public(&key.0).map_err(AccountError::InvalidKey)?;
+        validate_contact(contact.as_deref())?;
+        limits.validate()?;
+        if self.accounts.contains_key(&key) {
+            return Err(AccountError::AlreadyExists);
+        }
+        let record = AccountRecord {
+            key,
+            contact,
+            limits,
+            created_at_ms: now_ms,
+            origin: AccountOrigin::Admin,
+        };
+        self.accounts.insert(
+            key,
+            AccountEntry {
+                record: record.clone(),
+                active_spaces: 0,
+                bytes_used: 0,
+                numbered_bytes: 0,
+                evict_index: BTreeSet::new(),
+            },
+        );
+        Ok(vec![DiskOp::PutAccount(record)])
+    }
+
+    /// Update limits for an existing account (`frt-server account limit`).
+    ///
+    /// If the new limits are lower than current usage, oldest numbered pieces are evicted down to
+    /// the new space/account byte limits immediately; protected streams are never evicted.
+    pub fn set_account_limits(
+        &mut self,
+        key: AccountKey,
+        limits: AccountLimits,
+        now_ms: u64,
+    ) -> Result<CallResult<()>, AccountError> {
+        limits.validate()?;
+        if !self.accounts.contains_key(&key) {
+            return Err(AccountError::NotFound);
+        }
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        let record = {
+            let acct = self.accounts.get_mut(&key).unwrap();
+            acct.record.limits = limits;
+            acct.record.clone()
+        };
+        disk_ops.push(DiskOp::PutAccount(record));
+
+        let space_limit = limits.effective_space_bytes();
+        let account_limit = limits.max_bytes;
+        let space_ids: Vec<u64> = self
+            .spaces
+            .iter()
+            .filter(|(_, s)| s.account == key)
+            .map(|(&id, _)| id)
+            .collect();
+        for space_id in space_ids {
+            while self.spaces[&space_id].bytes_used > space_limit {
+                let Some(entry) = self.spaces[&space_id].evict_index.first().copied() else {
+                    break;
+                };
+                self.remove_variant(entry.2, &mut disk_ops);
+            }
+        }
+        while self.accounts[&key].bytes_used > account_limit {
+            let Some(entry) = self.accounts[&key].evict_index.first().copied() else {
+                break;
+            };
+            self.remove_variant(entry.2, &mut disk_ops);
+        }
+
+        Ok(CallResult {
+            outcome: (),
+            disk_ops,
+            disconnected_keys,
+        })
+    }
+
+    /// Delete an account and all of its spaces and pieces (`frt-server account remove`).
+    pub fn remove_account(&mut self, key: AccountKey) -> Result<CallResult<()>, AccountError> {
+        let Some(acct) = self.accounts.remove(&key) else {
+            return Err(AccountError::NotFound);
+        };
+        if acct.record.origin == AccountOrigin::OpenRegistration {
+            self.open_account_count -= 1;
+        }
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+
+        let tags_to_delete: Vec<SpaceTag> = self
+            .tags
+            .iter()
+            .filter(|(_, t)| t.account == key)
+            .map(|(&tag, _)| tag)
+            .collect();
+        for tag in tags_to_delete {
+            let piece_ids = self.collect_tag_piece_ids(tag);
+            for pid in piece_ids {
+                self.remove_variant_inner(pid, false, &mut disk_ops);
+            }
+            if let Some(tag_entry) = self.tags.remove(&tag) {
+                if !tag_entry.retired {
+                    if let Some(exp) = tag_entry.expires_at_ms {
+                        self.tag_expiry_index.remove(&(exp, tag));
+                    }
+                    for k in tag_entry.keys {
+                        self.dec_key_ref(k, &mut disconnected_keys);
+                    }
+                }
+                disk_ops.push(DiskOp::DeleteSpace(tag));
+            }
+        }
+        self.spaces.retain(|_, s| s.account != key);
+        disk_ops.push(DiskOp::DeleteAccount(key));
+
+        Ok(CallResult {
+            outcome: (),
+            disk_ops,
+            disconnected_keys,
+        })
+    }
+
+    /// Inspect one account's current summary.
+    pub fn account_summary(&self, key: AccountKey) -> Option<AccountSummary> {
+        let acct = self.accounts.get(&key)?;
+        Some(AccountSummary {
+            key,
+            contact: acct.record.contact.clone(),
+            limits: acct.record.limits,
+            origin: acct.record.origin,
+            created_at_ms: acct.record.created_at_ms,
+            active_spaces: acct.active_spaces,
+            bytes_used: acct.bytes_used,
+            numbered_bytes: acct.numbered_bytes,
+            protected_bytes: acct.bytes_used - acct.numbered_bytes,
+        })
+    }
+
+    /// Summaries of all accounts, ordered by account key.
+    pub fn list_accounts(&self) -> Vec<AccountSummary> {
+        self.accounts
+            .keys()
+            .filter_map(|&k| self.account_summary(k))
+            .collect()
+    }
+
+    /// Whether `key` is currently registered on at least one active or superseded space tag.
+    pub fn is_key_registered(&self, key: ConnectionKey) -> bool {
+        self.key_refcounts.contains_key(&key)
+    }
+
+    /// All connection keys currently registered on any space tag (for the relay allowlist).
+    pub fn all_registered_keys(&self) -> BTreeSet<ConnectionKey> {
+        self.key_refcounts.keys().copied().collect()
+    }
+
+    /// Total payload bytes currently stored across the entire shelf.
+    pub fn total_bytes_used(&self) -> u64 {
+        self.accounts.values().map(|a| a.bytes_used).sum()
+    }
+
+    /// Total payload bytes currently stored under one space tag's logical space.
+    pub fn space_bytes_used(&self, tag: SpaceTag) -> Option<u64> {
+        let tag_entry = self.tags.get(&tag)?;
+        let space = self.spaces.get(&tag_entry.space_id)?;
+        Some(space.bytes_used)
+    }
+
+    /// Oldest piece timestamp currently on the shelf (for monitoring).
+    pub fn oldest_piece_ms(&self) -> Option<u64> {
+        self.expiry_index.first().map(|(ts, _, _)| *ts)
+    }
+
+    /// Total number of stored piece variants currently on the shelf.
+    pub fn total_pieces(&self) -> usize {
+        self.expiry_index.len()
+    }
+
+    /// Total number of active logical spaces across all accounts.
+    pub fn total_active_spaces(&self) -> u32 {
+        self.accounts.values().map(|a| a.active_spaces).sum()
+    }
+
+    /// Explicitly expire pieces and superseded tags older than 30 days at `now_ms`.
+    pub fn expire(&mut self, now_ms: u64) -> CallResult<()> {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        CallResult {
+            outcome: (),
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Protocol calls (`CreateAccount`, `Register`, `Hello`, `List`, `Put`, `Get`, `Done`)
+    // -------------------------------------------------------------------------
+
+    /// Handle `CreateAccount(account_key, contact?)` under [`RegistrationPolicy`] (D5).
+    pub fn create_account(
+        &mut self,
+        req: CreateAccountRequest,
+        client_ip: IpAddr,
+        now_ms: u64,
+    ) -> CallResult<CreateAccountOutcome> {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        if !self.policy.open_registration {
+            return CallResult {
+                outcome: CreateAccountOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        if validate_ed25519_public(&req.account_key.0).is_err()
+            || validate_contact(req.contact.as_deref()).is_err()
+            || self.policy.open_limits.validate().is_err()
+            || self.accounts.contains_key(&req.account_key)
+        {
+            return CallResult {
+                outcome: CreateAccountOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        if self.open_account_count >= self.policy.max_open_accounts {
+            return CallResult {
+                outcome: CreateAccountOutcome::LimitReached,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+
+        let ip_limit = u64::from(self.policy.max_signups_per_ip_hour);
+        if ip_limit == 0 {
+            return CallResult {
+                outcome: CreateAccountOutcome::LimitReached,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        let ip_key = IpBucketKey::from(client_ip);
+        if self.ip_signup_buckets.len() >= MAX_IP_SIGNUP_BUCKETS
+            && !self.ip_signup_buckets.contains_key(&ip_key)
+        {
+            self.ip_signup_buckets
+                .retain(|_, b| !b.is_full(ip_limit, now_ms));
+            if self.ip_signup_buckets.len() >= MAX_IP_SIGNUP_BUCKETS
+                && let Some(oldest_key) = self.ip_signup_buckets.keys().next().copied()
+            {
+                self.ip_signup_buckets.remove(&oldest_key);
+            }
+        }
+        let bucket = self
+            .ip_signup_buckets
+            .entry(ip_key)
+            .or_insert_with(|| HourlyBucket::new(ip_limit, now_ms));
+        if !bucket.can_take(1, ip_limit, now_ms) {
+            return CallResult {
+                outcome: CreateAccountOutcome::LimitReached,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        bucket.take(1, ip_limit, now_ms);
+
+        let record = AccountRecord {
+            key: req.account_key,
+            contact: req.contact,
+            limits: self.policy.open_limits,
+            created_at_ms: now_ms,
+            origin: AccountOrigin::OpenRegistration,
+        };
+        self.open_account_count += 1;
+        self.accounts.insert(
+            req.account_key,
+            AccountEntry {
+                record: record.clone(),
+                active_spaces: 0,
+                bytes_used: 0,
+                numbered_bytes: 0,
+                evict_index: BTreeSet::new(),
+            },
+        );
+        disk_ops.push(DiskOp::PutAccount(record));
+        CallResult {
+            outcome: CreateAccountOutcome::Ok,
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    /// Handle `Register(list)`, verifying the account's signature, monotonic number, and limits.
+    pub fn register(&mut self, list: SpaceList, now_ms: u64) -> RegisterResult {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        if list.verify().is_err() {
+            return RegisterResult {
+                outcome: RegisterOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        let Some(acct) = self.accounts.get(&list.account) else {
+            return RegisterResult {
+                outcome: RegisterOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+            };
+        };
+        let limits = acct.record.limits;
+        if list.keys.len() > limits.max_keys_per_space as usize {
+            return RegisterResult {
+                outcome: RegisterOutcome::LimitReached,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+
+        let outcome = match list.replaces {
+            None => {
+                self.register_without_replace(list, limits, &mut disk_ops, &mut disconnected_keys)
+            }
+            Some(old_tag) => self.register_with_replace(
+                list,
+                old_tag,
+                now_ms,
+                &mut disk_ops,
+                &mut disconnected_keys,
+            ),
+        };
+
+        RegisterResult {
+            outcome,
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    /// Handle `Hello(tag)` from an authenticated device `caller`.
+    pub fn hello(
+        &mut self,
+        caller: ConnectionKey,
+        req: HelloRequest,
+        caller_addr: SocketAddr,
+        now_ms: u64,
+    ) -> CallResult<HelloOutcome> {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        let Some(account) = self.authorize(caller, req.tag) else {
+            return CallResult {
+                outcome: HelloOutcome::Unknown,
+                disk_ops,
+                disconnected_keys,
+            };
+        };
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+        let limits = self.accounts[&account].record.limits.space_limits();
+        CallResult {
+            outcome: HelloOutcome::Welcome {
+                your_addr: caller_addr,
+                limits,
+            },
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    /// Handle `List(tag, have)` from an authenticated device `caller`.
+    pub fn list(
+        &mut self,
+        caller: ConnectionKey,
+        req: ListRequest,
+        now_ms: u64,
+    ) -> CallResult<ListOutcome> {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        if self.authorize(caller, req.tag).is_none() {
+            return CallResult {
+                outcome: ListOutcome::Unknown,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+
+        let have_map: BTreeMap<StreamRef, u64> = req.have.into_iter().collect();
+        let tag_entry = &self.tags[&req.tag];
+        let mut ranges = Vec::new();
+        for (&stream_ref, stream_entry) in &tag_entry.streams {
+            if let StreamKind::ForDevice(target) = stream_ref.kind
+                && target != caller
+            {
+                continue;
+            }
+            let Some(&first) = stream_entry.pieces.keys().next() else {
+                continue;
+            };
+            let &last = stream_entry.pieces.keys().next_back().unwrap();
+            let caller_have = have_map.get(&stream_ref).copied().unwrap_or(0);
+            if last > caller_have {
+                ranges.push(StreamRange {
+                    stream: stream_ref,
+                    first,
+                    last,
+                });
+            }
+        }
+        CallResult {
+            outcome: ListOutcome::Streams(ranges),
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    /// Handle `Put(tag, stream, number, bytes)` from an authenticated device `caller`.
+    pub fn put(&mut self, caller: ConnectionKey, req: PutRequest, now_ms: u64) -> PutResult {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        let Some(account) = self.authorize(caller, req.tag) else {
+            return PutResult {
+                outcome: PutOutcome::Unknown,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        };
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+
+        let space_id = self.tags[&req.tag].space_id;
+        // Superseded tags are read-only while surviving devices collect their new key.
+        if self.tags[&req.tag].replaced_by.is_some() {
+            return PutResult {
+                outcome: PutOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        if req.number == 0 || req.number == u64::MAX || req.bytes.is_empty() {
+            return PutResult {
+                outcome: PutOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+        if req.bytes.len() > MAX_MESSAGE_BYTES {
+            return PutResult {
+                outcome: PutOutcome::TooLarge,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        let limits = self.accounts[&account].record.limits;
+        let space_limit = limits.effective_space_bytes();
+        let account_limit = limits.max_bytes;
+        let piece_len = req.bytes.len() as u64;
+        if piece_len > space_limit || piece_len > account_limit {
+            return PutResult {
+                outcome: PutOutcome::TooLarge,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        if let StreamKind::ForDevice(target) = req.stream.kind
+            && !self.tags[&req.tag].keys.contains(&target)
+        {
+            return PutResult {
+                outcome: PutOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        // Check for identical duplicate (idempotent retry / peer deduplication).
+        if let Some(existing_sender) =
+            self.find_identical_variant(req.tag, req.stream, req.number, &req.bytes)
+        {
+            self.mark_variant_done_by(
+                PieceId {
+                    tag: req.tag,
+                    stream: req.stream,
+                    number: req.number,
+                    sender: existing_sender,
+                },
+                caller,
+                &mut disk_ops,
+            );
+            return PutResult {
+                outcome: PutOutcome::Ok,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        // Check per-sender / variant-cap / Latest ordering rules.
+        let mut replace_latest: Option<(u64, u64)> = None;
+        let stream_exists = self.tags[&req.tag].streams.contains_key(&req.stream);
+        if let Some(stream_entry) = self.tags[&req.tag].streams.get(&req.stream) {
+            match req.stream.kind {
+                StreamKind::Latest => {
+                    let mut existing_for_caller = None;
+                    let mut distinct_senders = BTreeSet::new();
+                    for (&num, variants) in &stream_entry.pieces {
+                        for v in variants {
+                            distinct_senders.insert(v.sender);
+                            if v.sender == caller {
+                                existing_for_caller = Some((num, v.bytes.len() as u64));
+                            }
+                        }
+                    }
+                    if let Some((old_num, old_len)) = existing_for_caller {
+                        if req.number <= old_num {
+                            return PutResult {
+                                outcome: PutOutcome::Refused,
+                                disk_ops,
+                                disconnected_keys,
+                                notify: None,
+                            };
+                        }
+                        replace_latest = Some((old_num, old_len));
+                    } else if distinct_senders.len() >= MAX_VARIANTS_PER_NUMBER {
+                        return PutResult {
+                            outcome: PutOutcome::Refused,
+                            disk_ops,
+                            disconnected_keys,
+                            notify: None,
+                        };
+                    }
+                }
+                StreamKind::Numbered | StreamKind::ForDevice(_) => {
+                    if let Some(variants) = stream_entry.pieces.get(&req.number)
+                        && (variants.iter().any(|v| v.sender == caller)
+                            || variants.len() >= MAX_VARIANTS_PER_NUMBER)
+                    {
+                        return PutResult {
+                            outcome: PutOutcome::Refused,
+                            disk_ops,
+                            disconnected_keys,
+                            notify: None,
+                        };
+                    }
+                }
+            }
+        } else if self.spaces[&space_id].stream_count >= limits.max_streams_per_space {
+            return PutResult {
+                outcome: PutOutcome::Refused,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        // Enforce per-device hourly piece and byte limits before mutating state.
+        {
+            let space = self.spaces.get_mut(&space_id).unwrap();
+            let bucket = space
+                .device_buckets
+                .entry(caller)
+                .or_insert_with(|| DeviceUploadBuckets::new(limits, now_ms));
+            if !bucket.can_take(piece_len, limits, now_ms) {
+                return PutResult {
+                    outcome: PutOutcome::RateLimited,
+                    disk_ops,
+                    disconnected_keys,
+                    notify: None,
+                };
+            }
+        }
+
+        // Check if this piece is already satisfied by all required recipients (1-device space or
+        // `ForDevice(self)`).
+        let already_complete = match req.stream.kind {
+            StreamKind::ForDevice(target) => target == caller,
+            StreamKind::Numbered | StreamKind::Latest => {
+                let keys = &self.tags[&req.tag].keys;
+                keys.len() == 1 && keys.contains(&caller)
+            }
+        };
+        if already_complete {
+            let space = self.spaces.get_mut(&space_id).unwrap();
+            space
+                .device_buckets
+                .get_mut(&caller)
+                .unwrap()
+                .take(piece_len, limits, now_ms);
+            if let Some((old_num, _)) = replace_latest {
+                self.remove_variant(
+                    PieceId {
+                        tag: req.tag,
+                        stream: req.stream,
+                        number: old_num,
+                        sender: caller,
+                    },
+                    &mut disk_ops,
+                );
+            }
+            return PutResult {
+                outcome: PutOutcome::Ok,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        // Atomically check whether protected streams alone would exceed space or account quota.
+        let replaced_bytes = replace_latest.map_or(0, |(_, len)| len);
+        let space = &self.spaces[&space_id];
+        let acct = &self.accounts[&account];
+        let space_protected_after = (space.bytes_used - space.numbered_bytes) - replaced_bytes;
+        let account_protected_after = (acct.bytes_used - acct.numbered_bytes) - replaced_bytes;
+        if space_protected_after.saturating_add(piece_len) > space_limit
+            || account_protected_after.saturating_add(piece_len) > account_limit
+        {
+            return PutResult {
+                outcome: PutOutcome::Full,
+                disk_ops,
+                disconnected_keys,
+                notify: None,
+            };
+        }
+
+        // All checks passed: commit rate-limit debit, replace older Latest piece if any, evict
+        // oldest Numbered pieces as needed, and insert the new variant.
+        self.spaces
+            .get_mut(&space_id)
+            .unwrap()
+            .device_buckets
+            .get_mut(&caller)
+            .unwrap()
+            .take(piece_len, limits, now_ms);
+
+        if let Some((old_num, _)) = replace_latest {
+            self.remove_variant(
+                PieceId {
+                    tag: req.tag,
+                    stream: req.stream,
+                    number: old_num,
+                    sender: caller,
+                },
+                &mut disk_ops,
+            );
+        }
+
+        while self.spaces[&space_id].bytes_used.saturating_add(piece_len) > space_limit {
+            let victim = self.spaces[&space_id]
+                .evict_index
+                .first()
+                .copied()
+                .expect("space protected-quota check guarantees enough evictable bytes");
+            self.remove_variant(victim.2, &mut disk_ops);
+        }
+
+        while self.accounts[&account].bytes_used.saturating_add(piece_len) > account_limit {
+            let victim = self.accounts[&account]
+                .evict_index
+                .first()
+                .copied()
+                .expect("account protected-quota check guarantees enough evictable bytes");
+            self.remove_variant(victim.2, &mut disk_ops);
+        }
+
+        // If `stream_exists` was false, `stream_count` might have decreased due to eviction,
+        // so insertion always fits within `max_streams_per_space`.
+        let _ = stream_exists;
+        let insert_seq = self.next_insert_seq;
+        self.next_insert_seq = self.next_insert_seq.checked_add(1).expect("insert_seq");
+        let mut done_by = BTreeSet::new();
+        if !matches!(req.stream.kind, StreamKind::ForDevice(_)) {
+            done_by.insert(caller);
+        }
+        self.insert_variant(
+            req.tag,
+            req.stream,
+            req.number,
+            Variant {
+                sender: caller,
+                bytes: req.bytes,
+                stored_at_ms: now_ms,
+                insert_seq,
+                done_by,
+            },
+            &mut disk_ops,
+        );
+
+        let last = *self.tags[&req.tag].streams[&req.stream]
+            .pieces
+            .keys()
+            .next_back()
+            .unwrap();
+        let recipients = match req.stream.kind {
+            StreamKind::ForDevice(target) => vec![target],
+            StreamKind::Numbered | StreamKind::Latest => self.tags[&req.tag]
+                .keys
+                .iter()
+                .copied()
+                .filter(|&k| k != caller)
+                .collect(),
+        };
+
+        PutResult {
+            outcome: PutOutcome::Ok,
+            disk_ops,
+            disconnected_keys,
+            notify: Some(NewsNotice {
+                event: News {
+                    tag: req.tag,
+                    stream: req.stream,
+                    last,
+                },
+                recipients,
+            }),
+        }
+    }
+
+    /// Handle `Get(tag, stream, from, max_bytes)` from an authenticated device `caller`.
+    pub fn get(
+        &mut self,
+        caller: ConnectionKey,
+        req: GetRequest,
+        now_ms: u64,
+    ) -> CallResult<GetOutcome> {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        if self.authorize(caller, req.tag).is_none() {
+            return CallResult {
+                outcome: GetOutcome::Unknown,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+
+        if req.from == 0 || req.from == u64::MAX || req.max_bytes == 0 {
+            return CallResult {
+                outcome: GetOutcome::Pieces(Vec::new()),
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        if let StreamKind::ForDevice(target) = req.stream.kind
+            && target != caller
+        {
+            return CallResult {
+                outcome: GetOutcome::Pieces(Vec::new()),
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+
+        let budget = (req.max_bytes as usize).min(MAX_GET_BYTES);
+        let mut pieces = Vec::new();
+        let mut used = 0usize;
+        if let Some(stream_entry) = self.tags[&req.tag].streams.get(&req.stream) {
+            for (&number, variants) in stream_entry.pieces.range(req.from..) {
+                let group_bytes: usize = variants.iter().map(|v| v.bytes.len()).sum();
+                if used.saturating_add(group_bytes) > budget
+                    || pieces.len() + variants.len() > MAX_GET_PIECES
+                {
+                    break;
+                }
+                for v in variants {
+                    pieces.push(Piece {
+                        number,
+                        bytes: v.bytes.clone(),
+                    });
+                }
+                used += group_bytes;
+            }
+        }
+
+        CallResult {
+            outcome: GetOutcome::Pieces(pieces),
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    /// Handle `Done(tag, stream, number)` from an authenticated device `caller`.
+    ///
+    /// Marks `caller` as having received every currently stored variant in `stream` with piece
+    /// number `<= number`, deleting any variant once all required recipients have confirmed it.
+    pub fn done(
+        &mut self,
+        caller: ConnectionKey,
+        req: DoneRequest,
+        now_ms: u64,
+    ) -> CallResult<DoneOutcome> {
+        let mut disk_ops = Vec::new();
+        let mut disconnected_keys = Vec::new();
+        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+
+        if self.authorize(caller, req.tag).is_none() {
+            return CallResult {
+                outcome: DoneOutcome::Unknown,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+
+        if req.number == 0 || req.number == u64::MAX {
+            return CallResult {
+                outcome: DoneOutcome::Ok,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+        if let StreamKind::ForDevice(target) = req.stream.kind
+            && target != caller
+        {
+            return CallResult {
+                outcome: DoneOutcome::Ok,
+                disk_ops,
+                disconnected_keys,
+            };
+        }
+
+        let target_ids: Vec<PieceId> = self.tags[&req.tag]
+            .streams
+            .get(&req.stream)
+            .map(|stream_entry| {
+                stream_entry
+                    .pieces
+                    .range(..=req.number)
+                    .flat_map(|(&number, variants)| {
+                        variants.iter().map(move |v| PieceId {
+                            tag: req.tag,
+                            stream: req.stream,
+                            number,
+                            sender: v.sender,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for pid in target_ids {
+            self.mark_variant_done_by(pid, caller, &mut disk_ops);
+        }
+
+        CallResult {
+            outcome: DoneOutcome::Ok,
+            disk_ops,
+            disconnected_keys,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Internal authorization & state helpers
+    // -------------------------------------------------------------------------
+
+    /// Single authorization gate used by every device call (`Hello`, `List`, `Put`, `Get`, `Done`).
+    ///
+    /// Returns the owning account key iff `tag` exists, is not retired, and `caller` is on its
+    /// current key list. Foreign tags, unknown tags, retired tags, and removed devices all return
+    /// `None` identically so callers always receive `Unknown`.
+    fn authorize(&self, caller: ConnectionKey, tag: SpaceTag) -> Option<AccountKey> {
+        let entry = self.tags.get(&tag)?;
+        if entry.retired || !entry.keys.contains(&caller) {
+            return None;
+        }
+        Some(entry.account)
+    }
+
+    fn register_without_replace(
+        &mut self,
+        list: SpaceList,
+        limits: AccountLimits,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) -> RegisterOutcome {
+        if let Some(existing) = self.tags.get(&list.tag) {
+            if existing.account != list.account {
+                return RegisterOutcome::Refused;
+            }
+            if existing.replaced_by.is_some() {
+                return RegisterOutcome::Refused;
+            }
+            if list.number <= existing.list_number {
+                return RegisterOutcome::Refused;
+            }
+            let space_id = existing.space_id;
+            let was_retired = existing.retired;
+
+            if list.keys.is_empty() {
+                if was_retired {
+                    let tag_entry = self.tags.get_mut(&list.tag).unwrap();
+                    tag_entry.list_number = list.number;
+                    disk_ops.push(DiskOp::PutSpace(tag_entry.to_record()));
+                    return RegisterOutcome::Ok;
+                }
+                // Deleting an active space: delete all pieces on head and superseded tags,
+                // retire all tags of this space, and decrement `active_spaces`.
+                let tags_of_space: Vec<SpaceTag> = {
+                    let space = &self.spaces[&space_id];
+                    let mut all = space.superseded_tags.clone();
+                    all.push(list.tag);
+                    all
+                };
+                for tag in tags_of_space {
+                    let is_head = tag == list.tag;
+                    self.retire_tag(
+                        tag,
+                        if is_head { Some(list.number) } else { None },
+                        disk_ops,
+                        disconnected_keys,
+                    );
+                }
+                let space = self.spaces.get_mut(&space_id).unwrap();
+                space.active = false;
+                space.superseded_tags.clear();
+                space.device_buckets.clear();
+                self.accounts.get_mut(&list.account).unwrap().active_spaces -= 1;
+                return RegisterOutcome::Ok;
+            }
+
+            if was_retired {
+                if self.accounts[&list.account].active_spaces >= limits.max_spaces {
+                    return RegisterOutcome::LimitReached;
+                }
+                let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
+                for &k in &new_keys {
+                    self.inc_key_ref(k);
+                }
+                let record = {
+                    let tag_entry = self.tags.get_mut(&list.tag).unwrap();
+                    tag_entry.retired = false;
+                    tag_entry.list_number = list.number;
+                    tag_entry.keys = new_keys;
+                    tag_entry.to_record()
+                };
+                self.spaces.get_mut(&space_id).unwrap().active = true;
+                self.accounts.get_mut(&list.account).unwrap().active_spaces += 1;
+                disk_ops.push(DiskOp::PutSpace(record));
+                return RegisterOutcome::Ok;
+            }
+
+            // Updating an active space tag in place (same tag, higher list_number, non-empty keys).
+            let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
+            self.update_tag_keys(
+                list.tag,
+                list.number,
+                &new_keys,
+                disk_ops,
+                disconnected_keys,
+            );
+
+            // Intersect all superseded predecessor tags of this space with `new_keys` so removed
+            // devices lose access to predecessor tags immediately too.
+            let predecessors = self.spaces[&space_id].superseded_tags.clone();
+            for pred_tag in predecessors {
+                self.intersect_superseded_tag(pred_tag, &new_keys, disk_ops, disconnected_keys);
+            }
+            // Drop rate-limit buckets for devices no longer on the active head.
+            self.spaces
+                .get_mut(&space_id)
+                .unwrap()
+                .device_buckets
+                .retain(|k, _| new_keys.contains(k));
+
+            RegisterOutcome::Ok
+        } else {
+            // Brand new space tag.
+            if list.keys.is_empty() {
+                return RegisterOutcome::Refused;
+            }
+            if self.accounts[&list.account].active_spaces >= limits.max_spaces {
+                return RegisterOutcome::LimitReached;
+            }
+            let space_id = self.next_space_id;
+            self.next_space_id = self.next_space_id.checked_add(1).expect("space_id");
+            let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
+            for &k in &new_keys {
+                self.inc_key_ref(k);
+            }
+            let tag_entry = TagEntry {
+                space_id,
+                account: list.account,
+                tag: list.tag,
+                list_number: list.number,
+                keys: new_keys,
+                replaced_by: None,
+                expires_at_ms: None,
+                retired: false,
+                streams: BTreeMap::new(),
+            };
+            let record = tag_entry.to_record();
+            self.tags.insert(list.tag, tag_entry);
+            self.spaces.insert(
+                space_id,
+                LogicalSpace {
+                    account: list.account,
+                    head_tag: list.tag,
+                    active: true,
+                    superseded_tags: Vec::new(),
+                    bytes_used: 0,
+                    numbered_bytes: 0,
+                    stream_count: 0,
+                    evict_index: BTreeSet::new(),
+                    device_buckets: BTreeMap::new(),
+                },
+            );
+            self.accounts.get_mut(&list.account).unwrap().active_spaces += 1;
+            disk_ops.push(DiskOp::PutSpace(record));
+            RegisterOutcome::Ok
+        }
+    }
+
+    fn register_with_replace(
+        &mut self,
+        list: SpaceList,
+        old_tag: SpaceTag,
+        now_ms: u64,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) -> RegisterOutcome {
+        if list.keys.is_empty() {
+            return RegisterOutcome::Refused;
+        }
+        // New tag must never have been used before on any account.
+        if self.tags.contains_key(&list.tag) {
+            return RegisterOutcome::Refused;
+        }
+        let Some(old_entry) = self.tags.get(&old_tag) else {
+            return RegisterOutcome::Refused;
+        };
+        if old_entry.account != list.account
+            || old_entry.retired
+            || old_entry.replaced_by.is_some()
+            || list.number <= old_entry.list_number
+        {
+            return RegisterOutcome::Refused;
+        }
+        let space_id = old_entry.space_id;
+        if self.spaces[&space_id].superseded_tags.len() >= MAX_SUPERSEDED_PER_SPACE {
+            return RegisterOutcome::LimitReached;
+        }
+
+        let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
+
+        // Register the new active head tag first (incrementing key refcounts before removing
+        // keys from old tags so surviving keys never dip to refcount 0).
+        for &k in &new_keys {
+            self.inc_key_ref(k);
+        }
+        let new_tag_entry = TagEntry {
+            space_id,
+            account: list.account,
+            tag: list.tag,
+            list_number: list.number,
+            keys: new_keys.clone(),
+            replaced_by: None,
+            expires_at_ms: None,
+            retired: false,
+            streams: BTreeMap::new(),
+        };
+        let new_record = new_tag_entry.to_record();
+        self.tags.insert(list.tag, new_tag_entry);
+        disk_ops.push(DiskOp::PutSpace(new_record));
+
+        // Transition `old_tag` to superseded, keeping only the intersection of old and new keys.
+        let expires_at = now_ms.saturating_add(MAX_RETENTION_MS);
+        {
+            let old_mut = self.tags.get_mut(&old_tag).unwrap();
+            old_mut.replaced_by = Some(list.tag);
+            old_mut.expires_at_ms = Some(expires_at);
+        }
+        self.tag_expiry_index.insert((expires_at, old_tag));
+        self.spaces
+            .get_mut(&space_id)
+            .unwrap()
+            .superseded_tags
+            .push(old_tag);
+        self.spaces.get_mut(&space_id).unwrap().head_tag = list.tag;
+
+        // Intersect every superseded tag (including `old_tag`) with `new_keys`.
+        let predecessors = self.spaces[&space_id].superseded_tags.clone();
+        for pred_tag in predecessors {
+            self.intersect_superseded_tag(pred_tag, &new_keys, disk_ops, disconnected_keys);
+        }
+
+        self.spaces
+            .get_mut(&space_id)
+            .unwrap()
+            .device_buckets
+            .retain(|k, _| new_keys.contains(k));
+
+        RegisterOutcome::Ok
+    }
+
+    fn update_tag_keys(
+        &mut self,
+        tag: SpaceTag,
+        new_number: u64,
+        new_keys: &BTreeSet<ConnectionKey>,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) {
+        let old_keys = self.tags[&tag].keys.clone();
+        let added: Vec<ConnectionKey> = new_keys.difference(&old_keys).copied().collect();
+        let removed: Vec<ConnectionKey> = old_keys.difference(new_keys).copied().collect();
+
+        for k in added {
+            self.inc_key_ref(k);
+        }
+        let record = {
+            let entry = self.tags.get_mut(&tag).unwrap();
+            entry.list_number = new_number;
+            entry.keys = new_keys.clone();
+            entry.to_record()
+        };
+        for &k in &removed {
+            self.dec_key_ref(k, disconnected_keys);
+        }
+        disk_ops.push(DiskOp::PutSpace(record));
+
+        if !removed.is_empty() {
+            self.cleanup_after_removed_keys(tag, &removed, disk_ops);
+        }
+    }
+
+    fn intersect_superseded_tag(
+        &mut self,
+        tag: SpaceTag,
+        allowed: &BTreeSet<ConnectionKey>,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) {
+        let old_keys = self.tags[&tag].keys.clone();
+        let kept: BTreeSet<ConnectionKey> = old_keys.intersection(allowed).copied().collect();
+        let removed: Vec<ConnectionKey> = old_keys.difference(&kept).copied().collect();
+
+        if kept.is_empty() {
+            let space_id = self.tags[&tag].space_id;
+            self.retire_tag(tag, None, disk_ops, disconnected_keys);
+            self.spaces
+                .get_mut(&space_id)
+                .unwrap()
+                .superseded_tags
+                .retain(|&t| t != tag);
+            return;
+        }
+
+        let record = {
+            let entry = self.tags.get_mut(&tag).unwrap();
+            entry.keys = kept;
+            entry.to_record()
+        };
+        for &k in &removed {
+            self.dec_key_ref(k, disconnected_keys);
+        }
+        disk_ops.push(DiskOp::PutSpace(record));
+
+        if !removed.is_empty() {
+            self.cleanup_after_removed_keys(tag, &removed, disk_ops);
+        }
+    }
+
+    /// When `caller` performs any authorized call on `target_tag`, `caller` proves it possesses
+    /// the key for `target_tag` and therefore no longer needs any strictly older superseded tag.
+    fn transition_ancestors(
+        &mut self,
+        caller: ConnectionKey,
+        target_tag: SpaceTag,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) {
+        let space_id = self.tags[&target_tag].space_id;
+        let ancestors: Vec<SpaceTag> = {
+            let space = &self.spaces[&space_id];
+            if target_tag == space.head_tag {
+                space.superseded_tags.clone()
+            } else if let Some(pos) = space.superseded_tags.iter().position(|&t| t == target_tag) {
+                space.superseded_tags[..pos].to_vec()
+            } else {
+                Vec::new()
+            }
+        };
+
+        for anc in ancestors {
+            if !self.tags[&anc].keys.contains(&caller) {
+                continue;
+            }
+            let remaining_empty = {
+                let entry = self.tags.get_mut(&anc).unwrap();
+                entry.keys.remove(&caller);
+                entry.keys.is_empty()
+            };
+            self.dec_key_ref(caller, disconnected_keys);
+
+            if remaining_empty {
+                self.retire_tag(anc, None, disk_ops, disconnected_keys);
+                self.spaces
+                    .get_mut(&space_id)
+                    .unwrap()
+                    .superseded_tags
+                    .retain(|&t| t != anc);
+            } else {
+                let record = self.tags[&anc].to_record();
+                disk_ops.push(DiskOp::PutSpace(record));
+                self.cleanup_after_removed_keys(anc, &[caller], disk_ops);
+            }
+        }
+    }
+
+    /// Delete `ForDevice(k)` pieces for `removed` keys and delete any remaining pieces on `tag`
+    /// that now have `Done` from all remaining keys in `tag.keys`.
+    fn cleanup_after_removed_keys(
+        &mut self,
+        tag: SpaceTag,
+        removed: &[ConnectionKey],
+        disk_ops: &mut Vec<DiskOp>,
+    ) {
+        let removed_set: BTreeSet<ConnectionKey> = removed.iter().copied().collect();
+        let mut to_delete = Vec::new();
+        let mut to_update_done = Vec::new();
+
+        if let Some(tag_entry) = self.tags.get_mut(&tag) {
+            let current_keys = tag_entry.keys.clone();
+            for (&stream_ref, stream_entry) in &mut tag_entry.streams {
+                if let StreamKind::ForDevice(target) = stream_ref.kind {
+                    if removed_set.contains(&target) {
+                        for (&number, variants) in &stream_entry.pieces {
+                            for v in variants {
+                                to_delete.push(PieceId {
+                                    tag,
+                                    stream: stream_ref,
+                                    number,
+                                    sender: v.sender,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+                for (&number, variants) in &mut stream_entry.pieces {
+                    for v in variants.iter_mut() {
+                        let mut changed = false;
+                        for &rk in &removed_set {
+                            if v.done_by.remove(&rk) {
+                                changed = true;
+                            }
+                        }
+                        if current_keys.iter().all(|k| v.done_by.contains(k)) {
+                            to_delete.push(PieceId {
+                                tag,
+                                stream: stream_ref,
+                                number,
+                                sender: v.sender,
+                            });
+                        } else if changed {
+                            to_update_done.push((
+                                PieceId {
+                                    tag,
+                                    stream: stream_ref,
+                                    number,
+                                    sender: v.sender,
+                                },
+                                v.done_by.iter().copied().collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        for pid in to_delete {
+            self.remove_variant(pid, disk_ops);
+        }
+        for (pid, done_by) in to_update_done {
+            disk_ops.push(DiskOp::UpdatePieceDone {
+                tag: pid.tag,
+                stream: pid.stream,
+                number: pid.number,
+                sender: pid.sender,
+                done_by,
+            });
+        }
+    }
+
+    fn retire_tag(
+        &mut self,
+        tag: SpaceTag,
+        new_list_number: Option<u64>,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) {
+        let piece_ids = self.collect_tag_piece_ids(tag);
+        for pid in piece_ids {
+            self.remove_variant(pid, disk_ops);
+        }
+        let (old_keys, old_exp, record) = {
+            let entry = self.tags.get_mut(&tag).unwrap();
+            let old_keys: Vec<ConnectionKey> = entry.keys.iter().copied().collect();
+            let old_exp = entry.expires_at_ms.take();
+            entry.keys.clear();
+            entry.retired = true;
+            if let Some(n) = new_list_number {
+                entry.list_number = n;
+            }
+            (old_keys, old_exp, entry.to_record())
+        };
+        if let Some(exp) = old_exp {
+            self.tag_expiry_index.remove(&(exp, tag));
+        }
+        for k in old_keys {
+            self.dec_key_ref(k, disconnected_keys);
+        }
+        disk_ops.push(DiskOp::PutSpace(record));
+    }
+
+    fn expire_inner(
+        &mut self,
+        now_ms: u64,
+        disk_ops: &mut Vec<DiskOp>,
+        disconnected_keys: &mut Vec<ConnectionKey>,
+    ) {
+        // Expire pieces whose 30-day retention window has elapsed.
+        while let Some(&(stored_at_ms, insert_seq, pid)) = self.expiry_index.first() {
+            if now_ms < stored_at_ms.saturating_add(MAX_RETENTION_MS) {
+                break;
+            }
+            let _ = insert_seq;
+            self.remove_variant(pid, disk_ops);
+        }
+
+        // Expire superseded tags whose 30-day transition window has elapsed.
+        while let Some(&(expires_at_ms, tag)) = self.tag_expiry_index.first() {
+            if now_ms < expires_at_ms {
+                break;
+            }
+            self.tag_expiry_index.remove(&(expires_at_ms, tag));
+            if let Some(entry) = self.tags.get(&tag)
+                && !entry.retired
+            {
+                let space_id = entry.space_id;
+                self.retire_tag(tag, None, disk_ops, disconnected_keys);
+                self.spaces
+                    .get_mut(&space_id)
+                    .unwrap()
+                    .superseded_tags
+                    .retain(|&t| t != tag);
+            }
+        }
+    }
+
+    fn find_identical_variant(
+        &self,
+        tag: SpaceTag,
+        stream: StreamRef,
+        number: u64,
+        bytes: &[u8],
+    ) -> Option<ConnectionKey> {
+        let stream_entry = self.tags.get(&tag)?.streams.get(&stream)?;
+        let variants = stream_entry.pieces.get(&number)?;
+        variants
+            .iter()
+            .find(|v| v.bytes.as_slice() == bytes)
+            .map(|v| v.sender)
+    }
+
+    fn mark_variant_done_by(
+        &mut self,
+        pid: PieceId,
+        caller: ConnectionKey,
+        disk_ops: &mut Vec<DiskOp>,
+    ) {
+        if let StreamKind::ForDevice(target) = pid.stream.kind
+            && caller != target
+        {
+            return;
+        }
+        let (is_complete, updated_done_by) = {
+            let Some(tag_entry) = self.tags.get_mut(&pid.tag) else {
+                return;
+            };
+            let Some(stream_entry) = tag_entry.streams.get_mut(&pid.stream) else {
+                return;
+            };
+            let Some(variants) = stream_entry.pieces.get_mut(&pid.number) else {
+                return;
+            };
+            let Some(variant) = variants.iter_mut().find(|v| v.sender == pid.sender) else {
+                return;
+            };
+            let inserted = variant.done_by.insert(caller);
+            let complete = match pid.stream.kind {
+                StreamKind::ForDevice(target) => variant.done_by.contains(&target),
+                StreamKind::Numbered | StreamKind::Latest => {
+                    tag_entry.keys.iter().all(|k| variant.done_by.contains(k))
+                }
+            };
+            let updated = if !complete && inserted {
+                Some(variant.done_by.iter().copied().collect::<Vec<_>>())
+            } else {
+                None
+            };
+            (complete, updated)
+        };
+
+        if is_complete {
+            self.remove_variant(pid, disk_ops);
+        } else if let Some(done_by) = updated_done_by {
+            disk_ops.push(DiskOp::UpdatePieceDone {
+                tag: pid.tag,
+                stream: pid.stream,
+                number: pid.number,
+                sender: pid.sender,
+                done_by,
+            });
+        }
+    }
+
+    fn insert_variant(
+        &mut self,
+        tag: SpaceTag,
+        stream: StreamRef,
+        number: u64,
+        variant: Variant,
+        disk_ops: &mut Vec<DiskOp>,
+    ) {
+        let piece_len = variant.bytes.len() as u64;
+        let stored_at_ms = variant.stored_at_ms;
+        let insert_seq = variant.insert_seq;
+        let pid = PieceId {
+            tag,
+            stream,
+            number,
+            sender: variant.sender,
+        };
+        let record = PieceRecord {
+            tag,
+            stream,
+            number,
+            sender: variant.sender,
+            bytes: variant.bytes.clone(),
+            stored_at_ms,
+            insert_seq,
+            done_by: variant.done_by.iter().copied().collect(),
+        };
+
+        let tag_entry = self.tags.get_mut(&tag).unwrap();
+        let space_id = tag_entry.space_id;
+        let account = tag_entry.account;
+        let is_new_stream = !tag_entry.streams.contains_key(&stream);
+        let stream_entry = tag_entry.streams.entry(stream).or_default();
+        let variants = stream_entry.pieces.entry(number).or_default();
+        variants.push(variant);
+        variants.sort_by_key(|v| v.sender);
+
+        self.expiry_index.insert((stored_at_ms, insert_seq, pid));
+
+        let space = self.spaces.get_mut(&space_id).unwrap();
+        if is_new_stream {
+            space.stream_count += 1;
+        }
+        space.bytes_used += piece_len;
+        if stream.kind == StreamKind::Numbered {
+            space.numbered_bytes += piece_len;
+            space.evict_index.insert((stored_at_ms, insert_seq, pid));
+        }
+
+        let acct = self.accounts.get_mut(&account).unwrap();
+        acct.bytes_used += piece_len;
+        if stream.kind == StreamKind::Numbered {
+            acct.numbered_bytes += piece_len;
+            acct.evict_index.insert((stored_at_ms, insert_seq, pid));
+        }
+
+        disk_ops.push(DiskOp::PutPiece(record));
+    }
+
+    fn remove_variant(&mut self, pid: PieceId, disk_ops: &mut Vec<DiskOp>) {
+        self.remove_variant_inner(pid, true, disk_ops);
+    }
+
+    fn remove_variant_inner(
+        &mut self,
+        pid: PieceId,
+        update_account_and_space: bool,
+        disk_ops: &mut Vec<DiskOp>,
+    ) {
+        let (space_id, account, removed, stream_removed) = {
+            let Some(tag_entry) = self.tags.get_mut(&pid.tag) else {
+                return;
+            };
+            let space_id = tag_entry.space_id;
+            let account = tag_entry.account;
+            let Some(stream_entry) = tag_entry.streams.get_mut(&pid.stream) else {
+                return;
+            };
+            let Some(variants) = stream_entry.pieces.get_mut(&pid.number) else {
+                return;
+            };
+            let Some(pos) = variants.iter().position(|v| v.sender == pid.sender) else {
+                return;
+            };
+            let removed = variants.remove(pos);
+            if variants.is_empty() {
+                stream_entry.pieces.remove(&pid.number);
+            }
+            let stream_removed = if stream_entry.pieces.is_empty() {
+                tag_entry.streams.remove(&pid.stream);
+                true
+            } else {
+                false
+            };
+            (space_id, account, removed, stream_removed)
+        };
+
+        let piece_len = removed.bytes.len() as u64;
+        self.expiry_index
+            .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
+
+        if update_account_and_space {
+            if let Some(space) = self.spaces.get_mut(&space_id) {
+                if stream_removed {
+                    space.stream_count -= 1;
+                }
+                space.bytes_used -= piece_len;
+                if pid.stream.kind == StreamKind::Numbered {
+                    space.numbered_bytes -= piece_len;
+                    space
+                        .evict_index
+                        .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
+                }
+            }
+            if let Some(acct) = self.accounts.get_mut(&account) {
+                acct.bytes_used -= piece_len;
+                if pid.stream.kind == StreamKind::Numbered {
+                    acct.numbered_bytes -= piece_len;
+                    acct.evict_index
+                        .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
+                }
+            }
+        }
+
+        disk_ops.push(DiskOp::DeletePiece {
+            tag: pid.tag,
+            stream: pid.stream,
+            number: pid.number,
+            sender: pid.sender,
+        });
+    }
+
+    fn collect_tag_piece_ids(&self, tag: SpaceTag) -> Vec<PieceId> {
+        let Some(tag_entry) = self.tags.get(&tag) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (&stream, stream_entry) in &tag_entry.streams {
+            for (&number, variants) in &stream_entry.pieces {
+                for v in variants {
+                    out.push(PieceId {
+                        tag,
+                        stream,
+                        number,
+                        sender: v.sender,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn inc_key_ref(&mut self, key: ConnectionKey) {
+        *self.key_refcounts.entry(key).or_insert(0) += 1;
+    }
+
+    fn dec_key_ref(&mut self, key: ConnectionKey, disconnected_keys: &mut Vec<ConnectionKey>) {
+        if let Some(count) = self.key_refcounts.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.key_refcounts.remove(&key);
+                disconnected_keys.push(key);
+            }
+        }
+    }
+
+    /// Assert every internal counter, index, and refcount matches the stored state from scratch.
+    pub fn assert_invariants(&self) {
+        let mut expected_refcounts: BTreeMap<ConnectionKey, u32> = BTreeMap::new();
+        let mut expected_expiry: BTreeSet<(u64, u64, PieceId)> = BTreeSet::new();
+        let mut expected_tag_expiry: BTreeSet<(u64, SpaceTag)> = BTreeSet::new();
+        let mut expected_space_bytes: BTreeMap<u64, (u64, u64, u32)> = BTreeMap::new();
+        let mut expected_acct_bytes: BTreeMap<AccountKey, (u64, u64, u32)> = BTreeMap::new();
+
+        for (&acct_key, acct) in &self.accounts {
+            expected_acct_bytes.insert(acct_key, (0, 0, 0));
+            let _ = acct;
+        }
+        for &space_id in self.spaces.keys() {
+            expected_space_bytes.insert(space_id, (0, 0, 0));
+        }
+
+        for (&tag, tag_entry) in &self.tags {
+            assert_eq!(tag_entry.tag, tag);
+            if tag_entry.retired {
+                assert!(tag_entry.keys.is_empty());
+                assert!(tag_entry.streams.is_empty());
+                assert!(tag_entry.expires_at_ms.is_none());
+                continue;
+            }
+            for &k in &tag_entry.keys {
+                *expected_refcounts.entry(k).or_insert(0) += 1;
+            }
+            if tag_entry.replaced_by.is_some() {
+                let exp = tag_entry.expires_at_ms.expect("superseded tag has expiry");
+                expected_tag_expiry.insert((exp, tag));
+            }
+            let space_entry = expected_space_bytes.get_mut(&tag_entry.space_id).unwrap();
+            let acct_entry = expected_acct_bytes.get_mut(&tag_entry.account).unwrap();
+            for (&stream, stream_entry) in &tag_entry.streams {
+                assert!(!stream_entry.pieces.is_empty());
+                space_entry.2 += 1;
+                if stream.kind == StreamKind::Latest {
+                    let mut senders = BTreeSet::new();
+                    for variants in stream_entry.pieces.values() {
+                        for v in variants {
+                            assert!(senders.insert(v.sender));
+                        }
+                    }
+                    assert!(senders.len() <= MAX_VARIANTS_PER_NUMBER);
+                }
+                for (&number, variants) in &stream_entry.pieces {
+                    assert!(!variants.is_empty() && variants.len() <= MAX_VARIANTS_PER_NUMBER);
+                    for pair in variants.windows(2) {
+                        assert!(pair[0].sender < pair[1].sender);
+                    }
+                    for v in variants {
+                        let len = v.bytes.len() as u64;
+                        space_entry.0 += len;
+                        acct_entry.0 += len;
+                        if stream.kind == StreamKind::Numbered {
+                            space_entry.1 += len;
+                            acct_entry.1 += len;
+                        }
+                        expected_expiry.insert((
+                            v.stored_at_ms,
+                            v.insert_seq,
+                            PieceId {
+                                tag,
+                                stream,
+                                number,
+                                sender: v.sender,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        for (&space_id, space) in &self.spaces {
+            let (bytes, numbered, streams) = expected_space_bytes[&space_id];
+            assert_eq!(space.bytes_used, bytes, "space {space_id} bytes_used");
+            assert_eq!(
+                space.numbered_bytes, numbered,
+                "space {space_id} numbered_bytes"
+            );
+            assert_eq!(space.stream_count, streams, "space {space_id} stream_count");
+            if space.active {
+                expected_acct_bytes.get_mut(&space.account).unwrap().2 += 1;
+            }
+        }
+
+        let mut open_count = 0u32;
+        for (&acct_key, acct) in &self.accounts {
+            if acct.record.origin == AccountOrigin::OpenRegistration {
+                open_count += 1;
+            }
+            let (bytes, numbered, active_spaces) = expected_acct_bytes[&acct_key];
+            assert_eq!(acct.bytes_used, bytes, "account bytes_used");
+            assert_eq!(acct.numbered_bytes, numbered, "account numbered_bytes");
+            assert_eq!(acct.active_spaces, active_spaces, "account active_spaces");
+        }
+        assert_eq!(self.open_account_count, open_count);
+        assert_eq!(self.key_refcounts, expected_refcounts);
+        assert_eq!(self.expiry_index, expected_expiry);
+        assert_eq!(self.tag_expiry_index, expected_tag_expiry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use super::*;
+    use crate::StreamId;
+    use crate::account::{AccountSecret, ConnectionSecret};
+
+    fn addr(ip: [u8; 4]) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), 4433)
+    }
+
+    fn key(seed: u8) -> ConnectionKey {
+        ConnectionSecret::from_seed([seed; 32]).public()
+    }
+
+    fn acct(seed: u8) -> AccountSecret {
+        AccountSecret::from_seed([seed; 32])
+    }
+
+    fn setup_two_devices() -> (Shelf, AccountSecret, ConnectionKey, ConnectionKey, SpaceTag) {
+        let mut shelf = Shelf::default();
+        let account = acct(1);
+        let ana = key(10);
+        let bob = key(20);
+        let tag = SpaceTag([7; 32]);
+        shelf
+            .add_account(account.public(), None, AccountLimits::default(), 0)
+            .unwrap();
+        let list = SpaceList::sign(&account, tag, 1, vec![ana, bob], None).unwrap();
+        assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+        (shelf, account, ana, bob, tag)
+    }
+
+    #[test]
+    fn basic_put_list_get_done_and_delete() {
+        let (mut shelf, _, ana, bob, tag) = setup_two_devices();
+        let log = StreamRef::numbered(StreamId::derive(tag, "log", &[1]));
+
+        let put = shelf.put(
+            ana,
+            PutRequest {
+                tag,
+                stream: log,
+                number: 18,
+                bytes: b"cipher18".to_vec(),
+            },
+            100,
+        );
+        assert_eq!(put.outcome, PutOutcome::Ok);
+        assert_eq!(put.notify.unwrap().recipients, vec![bob]);
+        assert_eq!(shelf.total_bytes_used(), 8);
+
+        // Ana already has it, so List with have=0 still shows it (waiting for Bob), while List
+        // with have=18 hides it.
+        assert_eq!(
+            shelf
+                .list(bob, ListRequest { tag, have: vec![] }, 101)
+                .outcome,
+            ListOutcome::Streams(vec![StreamRange {
+                stream: log,
+                first: 18,
+                last: 18,
+            }])
+        );
+        assert_eq!(
+            shelf
+                .list(
+                    bob,
+                    ListRequest {
+                        tag,
+                        have: vec![(log, 18)]
+                    },
+                    101
+                )
+                .outcome,
+            ListOutcome::Streams(vec![])
+        );
+
+        let got = shelf.get(
+            bob,
+            GetRequest {
+                tag,
+                stream: log,
+                from: 18,
+                max_bytes: 1024,
+            },
+            102,
+        );
+        assert_eq!(
+            got.outcome,
+            GetOutcome::Pieces(vec![Piece {
+                number: 18,
+                bytes: b"cipher18".to_vec(),
+            }])
+        );
+
+        let done = shelf.done(
+            bob,
+            DoneRequest {
+                tag,
+                stream: log,
+                number: 18,
+            },
+            103,
+        );
+        assert_eq!(done.outcome, DoneOutcome::Ok);
+        assert_eq!(shelf.total_bytes_used(), 0);
+        assert_eq!(
+            shelf
+                .list(bob, ListRequest { tag, have: vec![] }, 104)
+                .outcome,
+            ListOutcome::Streams(vec![])
+        );
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn eviction_protects_latest_and_for_device_streams() {
+        let mut shelf = Shelf::default();
+        let account = acct(1);
+        let ana = key(10);
+        let bob = key(20);
+        let tag = SpaceTag([7; 32]);
+        let limits = AccountLimits {
+            max_bytes: 100,
+            max_space_bytes: 100,
+            ..AccountLimits::default()
+        };
+        shelf
+            .add_account(account.public(), None, limits, 0)
+            .unwrap();
+        let list = SpaceList::sign(&account, tag, 1, vec![ana, bob], None).unwrap();
+        assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+
+        let numbered = StreamRef::numbered(StreamId::derive(tag, "env", &[1]));
+        let latest = StreamRef::latest(StreamId::derive(tag, "contacts", &[1]));
+        let wrap = StreamRef::for_device(StreamId::derive(tag, "wrap", &[1]), bob);
+
+        // 40 bytes protected (`Latest`) + 20 bytes protected (`ForDevice`) = 60 bytes protected.
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: latest,
+                        number: 1,
+                        bytes: vec![1; 40],
+                    },
+                    10
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: wrap,
+                        number: 1,
+                        bytes: vec![2; 20],
+                    },
+                    20
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        // 40 bytes numbered fills the remaining quota to 100.
+        for n in 1..=4 {
+            assert_eq!(
+                shelf
+                    .put(
+                        ana,
+                        PutRequest {
+                            tag,
+                            stream: numbered,
+                            number: n,
+                            bytes: vec![n as u8; 10],
+                        },
+                        20 + n
+                    )
+                    .outcome,
+                PutOutcome::Ok
+            );
+        }
+        assert_eq!(shelf.total_bytes_used(), 100);
+
+        // Adding a 25-byte numbered piece evicts the oldest numbered pieces (1, 2, 3 = 30 bytes),
+        // keeping piece 4 and both protected streams untouched.
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: numbered,
+                        number: 5,
+                        bytes: vec![5; 25],
+                    },
+                    30
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(shelf.total_bytes_used(), 95);
+        // `List` reports `first = 4` so Bob sees pieces 1..=3 were evicted.
+        let listed = shelf
+            .list(bob, ListRequest { tag, have: vec![] }, 31)
+            .outcome;
+        let ListOutcome::Streams(ranges) = listed else {
+            panic!("expected streams");
+        };
+        assert_eq!(ranges.len(), 3);
+        let num_range = ranges.iter().find(|r| r.stream == numbered).unwrap();
+        assert_eq!((num_range.first, num_range.last), (4, 5));
+
+        // Adding 50 bytes of protected `ForDevice` would require 60 + 50 = 110 > 100 -> `Full`,
+        // without evicting numbered pieces 4 or 5!
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: wrap,
+                        number: 2,
+                        bytes: vec![9; 50],
+                    },
+                    40
+                )
+                .outcome,
+            PutOutcome::Full
+        );
+        assert_eq!(shelf.total_bytes_used(), 95);
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn replaces_cuts_removed_device_immediately_and_keeps_old_tag_for_survivors() {
+        let mut shelf = Shelf::default();
+        let account = acct(1);
+        let ana = key(10);
+        let bob = key(20);
+        let eva = key(30);
+        let tag1 = SpaceTag([1; 32]);
+        let tag2 = SpaceTag([2; 32]);
+
+        shelf
+            .add_account(account.public(), None, AccountLimits::default(), 0)
+            .unwrap();
+        let list1 = SpaceList::sign(&account, tag1, 1, vec![ana, bob, eva], None).unwrap();
+        assert_eq!(shelf.register(list1, 0).outcome, RegisterOutcome::Ok);
+
+        let log = StreamRef::numbered(StreamId::derive(tag1, "log", &[1]));
+        let wrap_eva = StreamRef::for_device(StreamId::derive(tag1, "wrap", &[30]), eva);
+        let wrap_bob = StreamRef::for_device(StreamId::derive(tag1, "wrap", &[20]), bob);
+
+        // Piece 1 done by Ana and Eva (only waiting on Bob).
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag: tag1,
+                        stream: log,
+                        number: 1,
+                        bytes: b"old-piece".to_vec(),
+                    },
+                    10
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .done(
+                    eva,
+                    DoneRequest {
+                        tag: tag1,
+                        stream: log,
+                        number: 1,
+                    },
+                    11
+                )
+                .outcome,
+            DoneOutcome::Ok
+        );
+        // Ana wraps epoch-2 key for Eva under tag1, plus a leftover wrap for Bob.
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag: tag1,
+                        stream: wrap_eva,
+                        number: 2,
+                        bytes: b"sealed-key-for-eva".to_vec(),
+                    },
+                    12
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag: tag1,
+                        stream: wrap_bob,
+                        number: 2,
+                        bytes: b"stale-bob".to_vec(),
+                    },
+                    13
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+
+        // Rotate to tag2 removing Bob.
+        let list2 = SpaceList::sign(&account, tag2, 2, vec![ana, eva], Some(tag1)).unwrap();
+        let reg = shelf.register(list2, 20);
+        assert_eq!(reg.outcome, RegisterOutcome::Ok);
+        assert_eq!(reg.disconnected_keys, vec![bob]);
+        assert!(!shelf.is_key_registered(bob));
+
+        // Piece 1 (only waiting on Bob) and wrap_bob were deleted immediately; wrap_eva remains.
+        assert_eq!(shelf.total_bytes_used(), b"sealed-key-for-eva".len() as u64);
+
+        // Bob gets Unknown on BOTH tags immediately.
+        assert_eq!(
+            shelf
+                .hello(bob, HelloRequest { tag: tag1 }, addr([1, 2, 3, 4]), 21)
+                .outcome,
+            HelloOutcome::Unknown
+        );
+        assert_eq!(
+            shelf
+                .hello(bob, HelloRequest { tag: tag2 }, addr([1, 2, 3, 4]), 21)
+                .outcome,
+            HelloOutcome::Unknown
+        );
+
+        // Eva (still on both) reads wrap_eva from tag1, says Done, then moves to tag2.
+        assert_eq!(
+            shelf
+                .get(
+                    eva,
+                    GetRequest {
+                        tag: tag1,
+                        stream: wrap_eva,
+                        from: 1,
+                        max_bytes: 1024,
+                    },
+                    25
+                )
+                .outcome,
+            GetOutcome::Pieces(vec![Piece {
+                number: 2,
+                bytes: b"sealed-key-for-eva".to_vec(),
+            }])
+        );
+        assert_eq!(
+            shelf
+                .done(
+                    eva,
+                    DoneRequest {
+                        tag: tag1,
+                        stream: wrap_eva,
+                        number: 2,
+                    },
+                    26
+                )
+                .outcome,
+            DoneOutcome::Ok
+        );
+        assert_eq!(shelf.total_bytes_used(), 0);
+
+        // Once Eva contacts tag2, Eva transitions off tag1 and tag1 becomes Unknown for Eva.
+        assert!(matches!(
+            shelf
+                .hello(eva, HelloRequest { tag: tag2 }, addr([1, 2, 3, 5]), 27)
+                .outcome,
+            HelloOutcome::Welcome { .. }
+        ));
+        assert_eq!(
+            shelf
+                .hello(eva, HelloRequest { tag: tag1 }, addr([1, 2, 3, 5]), 28)
+                .outcome,
+            HelloOutcome::Unknown
+        );
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn open_registration_respects_toggle_ip_rate_and_global_cap() {
+        let mut shelf = Shelf::new(RegistrationPolicy::default());
+        let a1 = acct(1).public();
+        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1));
+        let ip_same_64 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xffff, 0, 0, 99));
+
+        // Invite-only by default.
+        assert_eq!(
+            shelf
+                .create_account(
+                    CreateAccountRequest {
+                        account_key: a1,
+                        contact: None,
+                    },
+                    ip,
+                    0
+                )
+                .outcome,
+            CreateAccountOutcome::Refused
+        );
+
+        shelf.set_policy(RegistrationPolicy {
+            open_registration: true,
+            open_limits: AccountLimits::open_registration(),
+            max_open_accounts: 3,
+            max_signups_per_ip_hour: 2,
+        });
+
+        assert_eq!(
+            shelf
+                .create_account(
+                    CreateAccountRequest {
+                        account_key: a1,
+                        contact: Some("a1@example.com".into()),
+                    },
+                    ip,
+                    0
+                )
+                .outcome,
+            CreateAccountOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .create_account(
+                    CreateAccountRequest {
+                        account_key: acct(2).public(),
+                        contact: None,
+                    },
+                    ip_same_64,
+                    1_000
+                )
+                .outcome,
+            CreateAccountOutcome::Ok
+        );
+        // Third signup from the same IPv6 /64 within the hour hits the IP rate limit.
+        assert_eq!(
+            shelf
+                .create_account(
+                    CreateAccountRequest {
+                        account_key: acct(3).public(),
+                        contact: None,
+                    },
+                    ip_same_64,
+                    2_000
+                )
+                .outcome,
+            CreateAccountOutcome::LimitReached
+        );
+        // Another IP succeeds and hits the global cap of 3.
+        let other_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        assert_eq!(
+            shelf
+                .create_account(
+                    CreateAccountRequest {
+                        account_key: acct(3).public(),
+                        contact: None,
+                    },
+                    other_ip,
+                    2_000
+                )
+                .outcome,
+            CreateAccountOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .create_account(
+                    CreateAccountRequest {
+                        account_key: acct(4).public(),
+                        contact: None,
+                    },
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+                    2_000
+                )
+                .outcome,
+            CreateAccountOutcome::LimitReached
+        );
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn competing_variants_and_hostile_latest_cannot_block_honest_sender() {
+        let mut shelf = Shelf::default();
+        let account = acct(1);
+        let ana = key(10);
+        let bob = key(20);
+        let mallory = key(30);
+        let tag = SpaceTag([9; 32]);
+        shelf
+            .add_account(account.public(), None, AccountLimits::default(), 0)
+            .unwrap();
+        let list = SpaceList::sign(&account, tag, 1, vec![ana, bob, mallory], None).unwrap();
+        assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+
+        // Hostile member puts rubbish at numbered piece 5; Ana's real piece 5 is still accepted
+        // alongside it, while Mallory cannot grab a second slot at piece 5.
+        let env = StreamRef::numbered(StreamId::derive(tag, "env", &[10]));
+        assert_eq!(
+            shelf
+                .put(
+                    mallory,
+                    PutRequest {
+                        tag,
+                        stream: env,
+                        number: 5,
+                        bytes: b"rubbish".to_vec(),
+                    },
+                    10
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    mallory,
+                    PutRequest {
+                        tag,
+                        stream: env,
+                        number: 5,
+                        bytes: b"rubbish2".to_vec(),
+                    },
+                    11
+                )
+                .outcome,
+            PutOutcome::Refused
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: env,
+                        number: 5,
+                        bytes: b"real-envelope".to_vec(),
+                    },
+                    12
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        let GetOutcome::Pieces(got) = shelf
+            .get(
+                bob,
+                GetRequest {
+                    tag,
+                    stream: env,
+                    from: 5,
+                    max_bytes: 1024,
+                },
+                13,
+            )
+            .outcome
+        else {
+            panic!("expected pieces");
+        };
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().any(|p| p.bytes == b"real-envelope"));
+
+        // Hostile member puts u64::MAX - 1 into Ana's Latest stream; Ana's own updates still work!
+        let contacts = StreamRef::latest(StreamId::derive(tag, "contacts", &[10]));
+        assert_eq!(
+            shelf
+                .put(
+                    mallory,
+                    PutRequest {
+                        tag,
+                        stream: contacts,
+                        number: u64::MAX - 1,
+                        bytes: b"spoof".to_vec(),
+                    },
+                    20
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: contacts,
+                        number: 1,
+                        bytes: b"contact-v1".to_vec(),
+                    },
+                    21
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream: contacts,
+                        number: 2,
+                        bytes: b"contact-v2".to_vec(),
+                    },
+                    22
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        let GetOutcome::Pieces(got_contacts) = shelf
+            .get(
+                bob,
+                GetRequest {
+                    tag,
+                    stream: contacts,
+                    from: 1,
+                    max_bytes: 1024,
+                },
+                23,
+            )
+            .outcome
+        else {
+            panic!("expected contacts");
+        };
+        assert_eq!(got_contacts.len(), 2);
+        assert_eq!(got_contacts[0].number, 2);
+        assert_eq!(got_contacts[0].bytes, b"contact-v2");
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn thirty_day_expiry_and_hourly_rate_limits_hold() {
+        let mut shelf = Shelf::default();
+        let account = acct(1);
+        let ana = key(10);
+        let bob = key(20);
+        let tag = SpaceTag([3; 32]);
+        let limits = AccountLimits {
+            max_pieces_per_device_hour: 2,
+            max_bytes_per_device_hour: 100,
+            ..AccountLimits::default()
+        };
+        shelf
+            .add_account(account.public(), None, limits, 0)
+            .unwrap();
+        let list = SpaceList::sign(&account, tag, 1, vec![ana, bob], None).unwrap();
+        assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+
+        let stream = StreamRef::numbered(StreamId::derive(tag, "env", &[1]));
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream,
+                        number: 1,
+                        bytes: vec![1; 40],
+                    },
+                    1_000
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream,
+                        number: 2,
+                        bytes: vec![2; 40],
+                    },
+                    1_000
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+        // 3rd piece in the same hour is rate-limited.
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream,
+                        number: 3,
+                        bytes: vec![3; 10],
+                    },
+                    1_000
+                )
+                .outcome,
+            PutOutcome::RateLimited
+        );
+        // Half an hour later: 1 piece token refilled, 50 bytes refilled -> 30-byte piece succeeds!
+        assert_eq!(
+            shelf
+                .put(
+                    ana,
+                    PutRequest {
+                        tag,
+                        stream,
+                        number: 3,
+                        bytes: vec![3; 30],
+                    },
+                    1_000 + HOUR_MS / 2
+                )
+                .outcome,
+            PutOutcome::Ok
+        );
+
+        // Just before 30 days: pieces 1 and 2 are still present.
+        assert_eq!(
+            shelf
+                .list(
+                    bob,
+                    ListRequest { tag, have: vec![] },
+                    1_000 + MAX_RETENTION_MS - 1
+                )
+                .outcome,
+            ListOutcome::Streams(vec![StreamRange {
+                stream,
+                first: 1,
+                last: 3,
+            }])
+        );
+        // Exactly at 30 days after 1_000: pieces 1 and 2 expire, piece 3 remains.
+        assert_eq!(
+            shelf
+                .list(
+                    bob,
+                    ListRequest { tag, have: vec![] },
+                    1_000 + MAX_RETENTION_MS
+                )
+                .outcome,
+            ListOutcome::Streams(vec![StreamRange {
+                stream,
+                first: 3,
+                last: 3,
+            }])
+        );
+        assert_eq!(shelf.total_bytes_used(), 30);
+        shelf.assert_invariants();
+    }
+}
