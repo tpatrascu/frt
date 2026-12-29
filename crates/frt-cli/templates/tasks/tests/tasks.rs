@@ -1,6 +1,6 @@
 //! Each device has a real store, so this tests the same as the app does.
 
-use frt::{Command, CommandError, Query};
+use frt::CommandError;
 use frt_test::{Device, Test};
 
 use {{crate}}::commands::{ClaimTask, CompleteTask, CreateTask};
@@ -9,12 +9,7 @@ use {{crate}}::schema::{SCHEMA, TaskId};
 
 /// A device with one open task.
 fn device() -> (Device, TaskId) {
-    let mut test = Test::new(
-        SCHEMA,
-        &[OpenTasks::INFO, Finished::INFO],
-        &[CreateTask::INFO, CompleteTask::INFO, ClaimTask::INFO],
-    );
-    let device = test.device();
+    let device = Test::new(SCHEMA).device();
     let id = TaskId {
         space: device.space,
         id: 1,

@@ -62,7 +62,7 @@ mod queries {
         live_query! {
             Kinds(kind: KindId, since: Option<Timestamp>, bytes: Vec<u8>, real: f32, r#type: i32)
             -> KindRow { key: (double, name), order: (maybe, flag, real, type) }
-            = "SELECT * FROM kinds
+            = "SELECT name, type, small, real, double, at, bytes, maybe, flag FROM kinds
                WHERE (name <> $kind.name OR at > $since OR bytes = $bytes) AND real > $real
                AND type = $type"
         }
@@ -348,14 +348,11 @@ fn every_type_can_be_a_parameter_a_column_and_a_key() {
     assert_eq!(query.values(), values);
 
     let full = NewKind::new("full", 4, [1, 2]);
-    let empty = NewKind {
-        name: "empty".into(),
-        small: None,
-        double: Some(-0.0),
-        at: None,
-        maybe: None,
-        ..full.clone()
-    };
+    let empty = NewKind::new("empty", 4, [1, 2])
+        .small(None)
+        .double(Some(-0.0))
+        .at(None)
+        .maybe(None);
     let rows = [&empty, &full].map(|row| {
         let mut area = Area::default();
         area.kinds().insert(row.clone()).unwrap();
@@ -469,8 +466,12 @@ impl frt_app::Staging for Area {
         Ok(AreaRow { values, read })
     }
 
-    fn insert(&mut self, _: &'static frt_app::TableInfo, row: Vec<Value>) -> Result<(), String> {
-        self.inserted.push(row);
+    fn insert(
+        &mut self,
+        _: &'static frt_app::TableInfo,
+        row: frt_app::NewRow,
+    ) -> Result<(), String> {
+        self.inserted.push(row.values().to_vec());
         Ok(())
     }
 
@@ -512,10 +513,7 @@ impl frt_app::Staging for Area {
 fn rows_of_tables_are_read_and_changed_by_key() {
     let mut tx = Area::default();
     let id = TaskId { space: 1, id: 2 };
-    let new = NewTask {
-        due: Some(Timestamp(5)),
-        ..NewTask::new(1, 2, "Milk")
-    };
+    let new = NewTask::new(1, 2, "Milk").due(Some(Timestamp(5)));
     tx.tasks().insert(new).unwrap();
     let mut row = task(2, "Milk", 0.0);
     // `DEFAULT 2 + 3`
@@ -534,7 +532,7 @@ fn rows_of_tables_are_read_and_changed_by_key() {
             t.title("Butter");
         })
         .unwrap();
-    tx.tasks().add(id, |t| t.votes, -1).unwrap();
+    tx.tasks().add(id, |t| t.votes(), -1).unwrap();
     tx.lists().delete(LIST).unwrap();
     assert_eq!(
         tx.calls,

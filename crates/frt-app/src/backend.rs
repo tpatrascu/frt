@@ -13,7 +13,8 @@ use crate::staging::TableInfo;
 
 /// The connection to a store. Commands use it on their own thread, so it may wait.
 pub trait Backend: Send + Sync {
-    /// The saved row with a value for each column, or `None` if there is none.
+    /// The saved row with a value for each column, or `None` if there is none. A column that no
+    /// command of the app reads can be `NULL` instead.
     fn get(
         &self,
         table: &'static TableInfo,
@@ -48,7 +49,8 @@ pub struct RowStep {
     pub table: &'static TableInfo,
     /// A value for each column of the primary key.
     pub key: Vec<Value>,
-    /// An update without any value only checks what is expected.
+    /// An update without any value only checks what is expected. Of a new row, only the values
+    /// [that the app has given](crate::NewRow::given) are for the store.
     pub change: StagedRow,
     /// Values that the row must have before this step. Never a column of the key.
     pub expect: Vec<(usize, Value)>,

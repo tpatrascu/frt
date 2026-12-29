@@ -99,6 +99,12 @@ pub fn target() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("apps")
 }
 
+/// Where cargo has its downloads. `frt` runs without `HOME`, so it cannot find them itself.
+pub fn cargo_home() -> PathBuf {
+    let home = || PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cargo");
+    std::env::var_os("CARGO_HOME").map_or_else(home, PathBuf::from)
+}
+
 /// Create an app, with the same versions of everything as in this workspace.
 pub fn new_app(config: &Path, folder: &Path) {
     run(

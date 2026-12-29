@@ -11,6 +11,7 @@ members = [
     "crates/frt-store",
     "crates/frt-sim",
     "crates/frt-ipc",
+    "crates/frt-items",
     "crates/frt-ipc-gen",
     "crates/frt-sandbox",
     "crates/frt-launch",
@@ -30,6 +31,7 @@ frt-app = { path = "crates/frt-app" }
 frt-app-macros = { path = "crates/frt-app-macros" }
 frt-app-schema = { path = "crates/frt-app-schema" }
 frt-ipc = { path = "crates/frt-ipc" }
+frt-items = { path = "crates/frt-items" }
 frt-ipc-gen = { path = "crates/frt-ipc-gen" }
 frt-package = { path = "crates/frt-package" }
 frt-sandbox = { path = "crates/frt-sandbox" }

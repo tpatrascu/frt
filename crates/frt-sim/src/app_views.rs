@@ -15,7 +15,7 @@ use fdb::{Database, DbConfig, SqlResult, SqlSession};
 use fdb_query::exec::batch::ExecBatch;
 use fdb_query::types::{OrdValue, Value};
 use frt_app::{
-    Batch, BatchId, Change, ChangedRow, Input, LiveQuery, LocalViewSet, Report, SourceId,
+    Batch, BatchId, Change, ChangedRow, Input, LiveQuery, LocalViewSet, NewRow, Report, SourceId,
     StageOverlay, StagedRow, TableKey, Version, ViewError, ViewId, ViewQuery, ViewState, Worker,
 };
 
@@ -207,7 +207,7 @@ fn text(text: &str) -> Value {
 /// Do a change to a saved row, in the simplest way. `None` if the store would refuse it.
 fn after(row: Option<Values>, change: &StagedRow) -> Option<Option<Values>> {
     match (row, change) {
-        (None, StagedRow::Inserted(row)) => Some(Some(row.clone())),
+        (None, StagedRow::Inserted(row)) => Some(Some(row.values().to_vec())),
         (Some(_), StagedRow::Deleted) => Some(None),
         (Some(row), StagedRow::Updated { set, add }) => Some(Some(patched(row, set, add))),
         _ => None,
@@ -320,7 +320,9 @@ impl List {
                 continue;
             };
             match row {
-                StagedRow::Inserted(row) => _ = new.insert(id.clone(), row.clone()),
+                StagedRow::Inserted(row) => {
+                    new.insert(id.clone(), row.values().to_vec());
+                }
                 StagedRow::Deleted => {
                     new.remove(&id);
                     rows.remove(&key);
@@ -752,7 +754,7 @@ impl World {
         }
         let exists = row.is_some() != self.rng.percent(5);
         let change = if !exists {
-            StagedRow::Inserted(new)
+            StagedRow::Inserted(NewRow::complete(new))
         } else if self.rng.percent(25) {
             StagedRow::Deleted
         } else {

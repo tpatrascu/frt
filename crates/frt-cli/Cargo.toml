@@ -14,6 +14,9 @@ argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 bip39 = { version = "3.0.0", default-features = false, features = ["std"] }
 blake3 = "1.8.9"
 chacha20poly1305 = "0.11.0"
+frt-app-schema.workspace = true
+frt-items.workspace = true
 frt-package.workspace = true
 getrandom = "0.4.4"
 libc = "0.2"
+serde_json = "1.0"

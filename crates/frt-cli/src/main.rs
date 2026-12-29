@@ -3,6 +3,7 @@
 mod build;
 mod key;
 mod new;
+mod program;
 mod terminal;
 
 use std::process::ExitCode;

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use frt_app::store_backend::{StoreBackend, StorePackage};
 use frt_app::{
-    Backend, Bundle, Change, Command, CommandInfo, LiveQuery, LiveTable, QueryInfo, Result, Saved,
-    Schema, SingleQuery, execute,
+    Backend, Bundle, Change, Command, LiveQuery, LiveTable, Result, Saved, Schema, SingleQuery,
+    execute,
 };
 use frt_app_schema::AppSchema;
 use frt_store::app_schema::store_schema;
@@ -27,11 +27,12 @@ pub struct Test {
 }
 
 impl Test {
-    /// `schema!` makes the constant `SCHEMA`.
-    pub fn new(schema: Schema, queries: &[QueryInfo], commands: &[CommandInfo]) -> Self {
+    /// `schema!` makes the constant `SCHEMA`. The store gets all queries and statements that this
+    /// program contains.
+    pub fn new(schema: Schema) -> Self {
         Self {
             schema,
-            package: StorePackage::new(schema.tables, queries, commands),
+            package: StorePackage::of_program(schema.id),
             devices: 0,
         }
     }

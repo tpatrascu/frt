@@ -189,7 +189,7 @@ fn a_view_means_the_query_and_not_the_table_with_the_same_name() {
 fn tables_that_would_get_the_same_names_are_refused() {
     let types = |text: &str| {
         let schema = AppSchema::parse(text).unwrap();
-        let types = schema::all_types(&schema, Span::call_site());
+        let types = schema::all_types(&schema, "schema.sql", Span::call_site());
         types.map(|tokens| {
             syn::parse2::<syn::File>(tokens).unwrap();
         })

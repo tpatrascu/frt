@@ -13,7 +13,7 @@ use crate::backend::{
 use crate::bundle::Version;
 use crate::command::{CommandError, DoneWhen, Result};
 use crate::overlay::{RowId, StageOverlay, StagedRow, added, change};
-use crate::staging::{NewValues, SavedRow, Staging, TableInfo, TableKey};
+use crate::staging::{NewRow, NewValues, SavedRow, Staging, TableInfo, TableKey};
 
 /// Collects the changes of a [`command`](crate::command), or of a form that stays open for a while.
 ///
@@ -116,6 +116,8 @@ impl Stage {
     ///
     /// The app needs the right to update the table.
     pub fn expect_unchanged<K: TableKey>(&mut self, id: &K) -> Result {
+        K::mark_row();
+        K::mark_check();
         let key = id.values();
         self.saved(&K::TABLE, &key)?.is_checked = true;
         Ok(())
@@ -266,6 +268,26 @@ impl Stage {
         })
     }
 
+    /// A row that this area has inserted can only change in columns that it was given.
+    fn check_new(&self, table: &'static TableInfo, key: &[Value], column: usize) -> Result {
+        let row = row_ref(table, key);
+        let changes = self.steps.iter().rev().filter_map(|step| match step {
+            Staged::Row { table, key, change } => (row_ref(table, key) == row).then_some(change),
+            _ => None,
+        });
+        // Whatever came before a new row does not matter.
+        let mut changes = changes.skip_while(|change| matches!(change, StagedRow::Updated { .. }));
+        match changes.next() {
+            Some(StagedRow::Inserted(new)) if !new.is_given(column) => {
+                Err(CommandError::NotGiven {
+                    table: table.name,
+                    column: table.columns[column].name,
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Add a change of a row. It becomes one step with the last change of the same row, so that an
     /// area that is open for long does not grow with every input. The store checks everything at the
     /// end of a batch, so the order between rows makes no difference.
@@ -329,12 +351,12 @@ impl Staging for Stage {
             .rposition(|change| !matches!(change, StagedRow::Updated { .. }));
         let (mut row, rest) = match new {
             Some(at) => {
-                let StagedRow::Inserted(values) = &changes[at] else {
+                let StagedRow::Inserted(new) = &changes[at] else {
                     return Err(missing());
                 };
                 let row = TrackedRow {
-                    values: values.clone(),
-                    own: vec![true; values.len()],
+                    values: new.values().to_vec(),
+                    own: vec![true; new.values().len()],
                     noted: Arc::new([]),
                 };
                 (row, &changes[at + 1..])
@@ -361,8 +383,8 @@ impl Staging for Stage {
         Ok(row)
     }
 
-    fn insert(&mut self, table: &'static TableInfo, row: Vec<Value>) -> Result {
-        let key = table.key.iter().map(|&column| row[column].clone());
+    fn insert(&mut self, table: &'static TableInfo, row: NewRow) -> Result {
+        let key = table.key.iter().map(|&column| row.values()[column].clone());
         self.put(table, key.collect(), StagedRow::Inserted(row))
     }
 
@@ -370,6 +392,9 @@ impl Staging for Stage {
         let set = set.into_vec();
         if set.is_empty() {
             return Ok(());
+        }
+        for (column, _) in &set {
+            self.check_new(table, &key, *column)?;
         }
         let add = Vec::new();
         self.put(table, key, StagedRow::Updated { set, add })
@@ -382,11 +407,12 @@ impl Staging for Stage {
         column: usize,
         amount: i64,
     ) -> Result {
+        self.check_new(table, &key, column)?;
         // The store checks this too, but only for what does not become one step here.
         let last = self.last.get(&row_ref(table, &key));
         let can_add = match last.map(|&at| &self.steps[at]) {
             Some(Staged::Row { change, .. }) => match change {
-                StagedRow::Inserted(row) => added(&row[column], amount).is_some(),
+                StagedRow::Inserted(row) => added(&row.values()[column], amount).is_some(),
                 StagedRow::Updated { set, add } => {
                     let find = |(other, _): &&(usize, _)| *other == column;
                     match set.iter().find(|(other, _)| *other == column) {

@@ -319,19 +319,19 @@ const CASES: &[Case] = &[
         name: "adding_to_text",
         code: r#"schema!("schema.sql");
         pub fn add<S: Staging>(tx: &mut S, id: TaskId) -> Result<(), S::Error> {
-            tx.tasks().add(id, |t| t.title, 1)
+            tx.tasks().add(id, |t| t.title(), 1)
         }"#,
-        at: "title, 1)",
-        message: &["no field `title` on type `&TaskCounters`"],
+        at: "title(), 1)",
+        message: &["no method named `title` found for reference `&TaskCounters`"],
     },
     Case {
         name: "adding_to_a_key",
         code: r#"schema!("schema.sql");
         pub fn add<S: Staging>(tx: &mut S, id: TaskId) -> Result<(), S::Error> {
-            tx.tasks().add(id, |t| t.id, 1)
+            tx.tasks().add(id, |t| t.id(), 1)
         }"#,
-        at: "id, 1)",
-        message: &["no field `id` on type `&TaskCounters`"],
+        at: "id(), 1)",
+        message: &["no method named `id` found for reference `&TaskCounters`"],
     },
     Case {
         name: "statement_with_wrong_column",
@@ -342,6 +342,41 @@ const CASES: &[Case] = &[
         }"#,
         at: r#""UPDATE tasks SET finished"#,
         message: &["'tasks' has no column 'finished'"],
+    },
+    Case {
+        name: "statement_with_all_columns",
+        code: r#"schema!("schema.sql");
+        #[command]
+        fn copy(tx: &mut Stage, id: TaskId) -> Result<()> {
+            tx.sql("INSERT INTO lists SELECT * FROM lists WHERE id = $id.id")
+        }"#,
+        at: r#""INSERT INTO lists"#,
+        message: &["`*` is not possible here", "Name those that it needs"],
+    },
+    Case {
+        name: "query_with_all_columns",
+        code: r#"live_query! {
+            All() -> Row { key: (space, id) } = "SELECT t.* FROM tasks AS t"
+        }"#,
+        at: r#""SELECT t.*"#,
+        message: &["`*` is not possible here", "SELECT t.* FROM tasks AS t"],
+    },
+    Case {
+        name: "subquery_with_all_columns",
+        code: r#"live_query! {
+            All() -> Row { key: (space, id) }
+            = "SELECT space, id FROM (SELECT * FROM tasks) AS t"
+        }"#,
+        at: r#""SELECT space"#,
+        message: &["`*` is not possible here"],
+    },
+    Case {
+        name: "query_with_natural_join",
+        code: r#"query! {
+            All() -> Row = "SELECT title FROM tasks NATURAL JOIN lists"
+        }"#,
+        at: r#""SELECT title"#,
+        message: &["NATURAL JOIN depends on all columns"],
     },
     Case {
         name: "statement_that_reads",

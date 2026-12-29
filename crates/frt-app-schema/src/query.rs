@@ -6,8 +6,8 @@ use fdb_query::error::Error as FdbError;
 use fdb_query::local::{LocalQuery, LocalTable};
 use fdb_query::types::DataType;
 use sqlparser::ast::{
-    self, BinaryOperator, Expr, GroupByExpr, Ident, LimitClause, ObjectName, SetExpr, Statement,
-    Visit, Visitor,
+    self, BinaryOperator, Expr, GroupByExpr, Ident, JoinConstraint, JoinOperator, LimitClause,
+    ObjectName, SelectItem, SetExpr, Spanned, Statement, Visit, Visitor,
 };
 use sqlparser::tokenizer::Token;
 
@@ -85,6 +85,78 @@ pub fn reads(query: &Translated, sources: &[Source]) -> Result<Vec<String>> {
     let known = sources.iter().map(|source| source.table.name());
     let read = known.filter(|name| names.0.iter().any(|read| read == name));
     Ok(read.map(Into::into).collect())
+}
+
+/// Refuse `SELECT *`, also in a subquery, and `NATURAL JOIN`. With each new column of the table, the
+/// app would need the right to read more, although nothing in it has changed.
+pub fn check_named(sql: &Translated) -> Result<()> {
+    struct Look(Option<Error>);
+    impl Look {
+        fn body(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    let joins = select.from.iter().flat_map(|from| &from.joins);
+                    for join in joins {
+                        if let Some(JoinConstraint::Natural) = constraint(&join.join_operator) {
+                            let text = "NATURAL JOIN depends on all columns. Name them with USING";
+                            self.0 = Some(Error::at(join.span(), text));
+                        }
+                    }
+                    let mut items = select.projection.iter();
+                    let all = items.find(|item| {
+                        matches!(
+                            item,
+                            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+                        )
+                    });
+                    if let Some(item) = all {
+                        let text = "`*` is not possible here, because the app would ask for the \
+                                    right to read every column. Name those that it needs";
+                        self.0 = Some(Error::at(item.span(), text));
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.body(left);
+                    self.body(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Look {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            self.body(&query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    with_deep_stack(|| {
+        let mut look = Look(None);
+        let _ = parse_one(&sql.sql)?.visit(&mut look);
+        look.0.map_or(Ok(()), Err)
+    })
+    .map_err(|err| sql.original(err))
+}
+
+fn constraint(join: &JoinOperator) -> Option<&JoinConstraint> {
+    match join {
+        JoinOperator::Join(on)
+        | JoinOperator::Inner(on)
+        | JoinOperator::CrossJoin(on)
+        | JoinOperator::Left(on)
+        | JoinOperator::LeftOuter(on)
+        | JoinOperator::Right(on)
+        | JoinOperator::RightOuter(on)
+        | JoinOperator::FullOuter(on)
+        | JoinOperator::Semi(on)
+        | JoinOperator::LeftSemi(on)
+        | JoinOperator::RightSemi(on)
+        | JoinOperator::Anti(on)
+        | JoinOperator::LeftAnti(on)
+        | JoinOperator::RightAnti(on) => Some(on),
+        _ => None,
+    }
 }
 
 pub fn rows(query: &Translated) -> Result<Rows> {

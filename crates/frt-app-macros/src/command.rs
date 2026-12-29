@@ -1,11 +1,12 @@
 //! `#[command]`: the type with the data of a command, and checks of its SQL.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use fdb_query::types::DataType;
+use frt_app_schema::query::check_named;
 use frt_app_schema::{AppSchema, Param, ParamType, Translated, dml};
-use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote, quote_spanned};
+use proc_macro2::{Span, TokenStream, TokenTree};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
@@ -16,8 +17,8 @@ use syn::{
 };
 
 use crate::names::command_name;
-use crate::source::{load, sql_error};
-use crate::types::{data_type, param_type, rust_type, value_type};
+use crate::source::{line, load, sql_error};
+use crate::types::{data_type, item_type, param_type, rust_type, value_type};
 
 /// `done_when = Confirmed, retry, schema = "path"`
 #[derive(Default)]
@@ -75,8 +76,15 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
         let text = "a command needs a name with a letter, such as `complete_task`";
         return Err(syn::Error::new(name.span(), text));
     };
+    // Before the statements in it are replaced.
+    let calls = calls(function.block.to_token_stream());
+    let (call_names, call_lines): (Vec<_>, Vec<_>) = calls.into_iter().unzip();
+    let text = name.unraw().to_string();
+    let place = line(name.span());
     let mut statements = Statements {
         options,
+        command: text.clone(),
+        id: String::new(),
         stage,
         types: arguments.iter().cloned().collect(),
         schema: None,
@@ -98,7 +106,6 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
         .collect();
     let visibility = &function.vis;
     let (names, types): (Vec<_>, Vec<_>) = arguments.iter().cloned().unzip();
-    let text = name.unraw().to_string();
     let default = Ident::new("Saved", Span::call_site());
     let done_when = options.done_when.as_ref().unwrap_or(&default);
     let retry = options.retry.is_some();
@@ -122,10 +129,37 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
             };
 
             fn run(&self, tx: &mut ::__frt::Stage) -> ::__frt::Result {
+                ::__frt::__item!(::__frt::private::Item::Command {
+                    name: #text,
+                    file: ::core::file!(),
+                    line: #place,
+                    calls: &[#((#call_names, #call_lines)),*],
+                });
                 #name(tx #(, ::core::clone::Clone::clone(&self.#names))*)
             }
         }
     })
+}
+
+/// The functions that are called with a `.`, also in macros such as `ensure!`, and their first lines.
+/// They only explain in a report which command needs what.
+fn calls(tokens: TokenStream) -> BTreeMap<String, u32> {
+    fn look(tokens: TokenStream, found: &mut BTreeMap<String, u32>) {
+        let mut after_dot = false;
+        for token in tokens {
+            if let (true, TokenTree::Ident(name)) = (after_dot, &token) {
+                let name_text = name.unraw().to_string();
+                found.entry(name_text).or_insert(line(name.span()));
+            }
+            after_dot = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '.');
+            if let TokenTree::Group(group) = token {
+                look(group.stream(), found);
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    look(tokens, &mut found);
+    found
 }
 
 /// The name of the staging area, and the data of the command.
@@ -198,6 +232,10 @@ impl VisitMut for Lets<'_> {
 /// Checks each `tx.sql("...", ...)` and replaces it.
 struct Statements<'a> {
     options: &'a Options,
+    /// The name of the function.
+    command: String,
+    /// Of the schema.
+    id: String,
     stage: Ident,
     types: HashMap<Ident, Type>,
     /// Only read if there is any SQL.
@@ -243,6 +281,7 @@ impl Statements<'_> {
         }
         let loaded = load(self.options.schema.as_ref())?;
         self.tracking = loaded.tracking;
+        self.id = loaded.id;
         Ok(self.schema.insert(loaded.schema).clone())
     }
 
@@ -276,6 +315,7 @@ impl Statements<'_> {
                 (statement.map_err(in_sql)?, values)
             }
         };
+        check_named(&statement).map_err(in_sql)?;
         dml::check(&schema, &statement).map_err(in_sql)?;
         let text = &statement.sql;
         let types = statement
@@ -284,6 +324,19 @@ impl Statements<'_> {
             .map(|param| data_type(param.data_type));
         let constant = quote!(::__frt::Statement { sql: #text, params: &[#(#types),*] });
         self.found.push(constant.clone());
+        let types = statement.params.iter();
+        let types = types.map(|param| item_type(param.data_type));
+        let (id, command, line) = (&self.id, &self.command, line(sql.span()));
+        let item = quote! {
+            ::__frt::__item!(::__frt::private::Item::Statement {
+                schema: #id,
+                command: #command,
+                file: ::core::file!(),
+                line: #line,
+                sql: #text,
+                params: &[#(#types),*],
+            });
+        };
         let values = values.iter().map(|typed| {
             // An error in the generated code shows at the value.
             let Typed {
@@ -296,7 +349,10 @@ impl Statements<'_> {
         let stage = &self.stage;
         Ok(quote! {
             #stage.run_statement(
-                const { &#constant },
+                {
+                    #item
+                    const { &#constant }
+                },
                 ::std::vec![#(#values),*],
             )
         })

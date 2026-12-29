@@ -10,6 +10,7 @@ arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 fdb-query.workspace = true
 frt-app-macros.workspace = true
+frt-items.workspace = true
 frt-store = { workspace = true, optional = true }
 frt-sync = { workspace = true, optional = true }
 

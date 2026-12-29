@@ -5,7 +5,7 @@ use std::collections::btree_map::Entry;
 
 use fdb_query::types::{OrdValue, Value};
 
-use crate::staging::TableInfo;
+use crate::staging::{NewRow, TableInfo};
 
 /// The values of a primary key, in its order.
 pub(crate) type RowId = Vec<OrdValue>;
@@ -13,8 +13,7 @@ pub(crate) type RowId = Vec<OrdValue>;
 /// What a staging area will do to a row. Positions are those of the columns in the table.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StagedRow {
-    /// A new row, with a value for each column.
-    Inserted(Vec<Value>),
+    Inserted(NewRow),
     /// New values, and amounts to add to whole numbers. No column is in both.
     Updated {
         set: Vec<(usize, Value)>,
@@ -28,7 +27,7 @@ impl StagedRow {
     pub(crate) fn then(&mut self, next: Self) {
         match (&mut *self, next) {
             (Self::Inserted(row), Self::Updated { set, add }) => {
-                change(&set, &add, Some, row);
+                row.change(&set, &add);
             }
             (
                 Self::Updated { set, add },
@@ -169,7 +168,7 @@ mod tests {
             set: set.iter().map(|&(no, value)| (no, int(value))).collect(),
             add: add.to_vec(),
         };
-        let row = |values: [i64; 3]| Inserted(values.map(int).into());
+        let row = |values: [i64; 3]| Inserted(NewRow::complete(values.map(int).into()));
         let cases = [
             (
                 vec![updated(&[(1, 5)], &[]), updated(&[(1, 6)], &[])],

@@ -10,7 +10,7 @@ use fdb_query::types::Value;
 use frt_app::store_backend::{StoreBackend, StorePackage};
 use frt_app::{
     Backend, Bundle, ChangeBatch, Command, CommandError, CommandRunner, ConflictKind, DoneWhen,
-    LiveTable, LocalViewSet, Previewed, Query, Reason, Stage, StagedRow, Step, StoreError,
+    LiveTable, LocalViewSet, NewRow, Previewed, Reason, Stage, StagedRow, Step, StoreError,
     Submitted, TableInfo, Version, command, ensure, execute,
 };
 use frt_store::app::App;
@@ -72,7 +72,7 @@ fn claim_task(tx: &mut Stage, id: TaskId, me: u64) -> frt_app::Result<()> {
 
 #[command]
 fn vote(tx: &mut Stage, id: TaskId, votes: i64) -> frt_app::Result {
-    tx.tasks().add(id, |t| t.votes, votes)
+    tx.tasks().add(id, |t| t.votes(), votes)
 }
 
 #[command(schema = "tests/commands.sql")]
@@ -211,16 +211,9 @@ fn grant() -> Grant {
     }
 }
 
+/// Everything that is in this test, as an app would find it at its start.
 fn package() -> StorePackage {
-    let queries = [AllTasks::INFO, AllHistory::INFO];
-    let commands = [
-        CompleteTask::INFO,
-        ClaimTask::INFO,
-        Vote::INFO,
-        VoteInSql::INFO,
-        WriteHistory::INFO,
-    ];
-    StorePackage::new(TABLES, &queries, &commands)
+    StorePackage::of_program(SCHEMA.id)
 }
 
 /// A store with some tasks, and an app.
@@ -463,7 +456,7 @@ fn only_what_was_read_must_be_the_same() {
 #[test]
 fn adding_never_conflicts() {
     let world = World::new();
-    let other = world.other(|tx| tx.tasks().add(id(1), |t| t.votes, 10));
+    let other = world.other(|tx| tx.tasks().add(id(1), |t| t.votes(), 10));
     let (result, _) = world.run_while(
         Vote {
             id: id(1),
@@ -473,7 +466,7 @@ fn adding_never_conflicts() {
     );
     result.unwrap();
     assert_eq!(world.task(1).unwrap().3, 11);
-    let other = world.other(|tx| tx.tasks().add(id(1), |t| t.votes, 10));
+    let other = world.other(|tx| tx.tasks().add(id(1), |t| t.votes(), 10));
     let (result, _) = world.run_while(
         VoteInSql {
             id: id(1),
@@ -486,7 +479,7 @@ fn adding_never_conflicts() {
 
     // Whoever reads the value depends on it, also if the area has added to it before.
     let mut stage = world.stage();
-    stage.tasks().add(id(1), |t| t.votes, 1).unwrap();
+    stage.tasks().add(id(1), |t| t.votes(), 1).unwrap();
     assert_eq!(stage.tasks().get(id(1)).unwrap().votes(), 122);
     world
         .run(Vote {
@@ -617,7 +610,7 @@ fn an_area_shows_its_own_changes() {
     let world = World::new();
     let mut tx = world.stage();
     tx.tasks().update(id(1), |t| t.title("A")).unwrap();
-    tx.tasks().add(id(1), |t| t.votes, 2).unwrap();
+    tx.tasks().add(id(1), |t| t.votes(), 2).unwrap();
     let task = tx.tasks().get(id(1)).unwrap();
     assert_eq!((task.title(), task.votes(), task.done()), ("A", 2, false));
     tx.tasks().delete(id(1)).unwrap();
@@ -630,11 +623,12 @@ fn an_area_shows_its_own_changes() {
     assert_eq!(tx.tasks().delete(id(1)), Err(missing.clone()));
 
     // A row in place of the deleted one.
-    tx.tasks().insert(NewTask::new(SPACE, 1, "New")).unwrap();
-    tx.tasks().add(id(1), |t| t.votes, 7).unwrap();
+    let new = || NewTask::new(SPACE, 1, "New").votes(0);
+    tx.tasks().insert(new()).unwrap();
+    tx.tasks().add(id(1), |t| t.votes(), 7).unwrap();
     let task = tx.tasks().get(id(1)).unwrap();
     assert_eq!((task.title(), task.votes()), ("New", 7));
-    let again = tx.tasks().insert(NewTask::new(SPACE, 1, "New"));
+    let again = tx.tasks().insert(new());
     assert_eq!(again, Err(CommandError::Exists { table: "tasks" }));
     // Whoever takes it back still deletes the old one.
     tx.tasks().delete(id(1)).unwrap();
@@ -660,7 +654,7 @@ fn many_changes_of_a_row_are_one_step() {
             .update(id(1), |t| t.title("x".repeat(length)))
             .unwrap();
         form.tasks().update(id(2), |t| t.done(true)).unwrap();
-        form.tasks().add(id(1), |t| t.votes, 1).unwrap();
+        form.tasks().add(id(1), |t| t.votes(), 1).unwrap();
         // Without any value, there is nothing to change.
         form.tasks().update(id(3), |_| {}).unwrap();
     }
@@ -670,15 +664,18 @@ fn many_changes_of_a_row_are_one_step() {
         table: "tasks",
         column: "votes",
     };
-    assert_eq!(form.tasks().add(id(1), |t| t.votes, max), Err(full.clone()));
+    assert_eq!(
+        form.tasks().add(id(1), |t| t.votes(), max),
+        Err(full.clone())
+    );
     form.tasks().update(id(2), |t| t.votes(max)).unwrap();
-    assert_eq!(form.tasks().add(id(2), |t| t.votes, 1), Err(full));
+    assert_eq!(form.tasks().add(id(2), |t| t.votes(), 1), Err(full));
     form.commit().unwrap();
     assert_eq!(world.task(1), Some(("x".repeat(50), false, None, 50)));
     assert_eq!(world.task(2).unwrap().3, max);
 
     // What only the store can know.
-    form.tasks().add(id(2), |t| t.votes, 1).unwrap();
+    form.tasks().add(id(2), |t| t.votes(), 1).unwrap();
     let Err(CommandError::Rejected(rejected)) = form.commit() else {
         panic!("the sum is too large");
     };
@@ -710,7 +707,7 @@ fn a_row_that_is_only_read_is_checked_on_request() {
         tx.tasks()
             .update(id(no), |t| t.title(format!("{no}!")))
             .unwrap();
-        tx.tasks().add(id(no), |t| t.votes, 1).unwrap();
+        tx.tasks().add(id(no), |t| t.votes(), 1).unwrap();
         tx.commit().unwrap();
     };
     let read = |is_checked: bool| {
@@ -776,8 +773,17 @@ fn a_statement_does_not_disturb_what_was_read_before() {
     tx.commit().unwrap();
     let title = "10 before".to_owned();
     assert_eq!(world.task(2), Some((title, false, None, 20)));
-    // The other package does not have this statement.
-    let unknown = world.run(ReadAndVote { id: id(1) });
+    // A package without this statement.
+    let empty = StorePackage::new(&[], &[], &[]);
+    let app = world._store.open_app(AppId(1), empty.for_store()).unwrap();
+    let app: Arc<dyn Backend> = Arc::new(StoreBackend::new(app, empty, 3));
+    let unknown = execute(
+        &app,
+        &VoteInSql {
+            id: id(1),
+            votes: 1,
+        },
+    );
     assert_eq!(unknown, Err(CommandError::Store(StoreError::NotFound)));
 }
 
@@ -910,10 +916,9 @@ fn views_show_an_open_form_before_it_is_saved() {
     };
     assert_eq!(load(&mut set, None), 0);
     let mut form = world.stage();
-    form.tasks().add(id(1), |t| t.votes, 5).unwrap();
+    form.tasks().add(id(1), |t| t.votes(), 5).unwrap();
     form.tasks().update(id(2), |t| t.votes(10)).unwrap();
-    let mut new = NewTask::new(SPACE, 4, "Sing");
-    new.votes = 100;
+    let new = NewTask::new(SPACE, 4, "Sing").votes(100);
     form.tasks().insert(new).unwrap();
     assert_eq!(load(&mut set, Some(&form)), 115);
     world
@@ -928,7 +933,7 @@ fn views_show_an_open_form_before_it_is_saved() {
     assert!(form.overlay().is_empty());
     assert_eq!(load(&mut set, Some(&form)), 1_115);
     let one = StagedRow::Deleted;
-    assert_ne!(one, StagedRow::Inserted(vec![]));
+    assert_ne!(one, StagedRow::Inserted(NewRow::new(vec![])));
     assert!(set.version() > Version(0));
 }
 
@@ -945,9 +950,9 @@ fn the_store_says_why_it_refuses() {
     assert_eq!(rejected.to_string(), "a value is too long ('title')");
     tx.clear();
     // Two spaces.
-    tx.tasks().add(id(1), |t| t.votes, 1).unwrap();
+    tx.tasks().add(id(1), |t| t.votes(), 1).unwrap();
     tx.tasks()
-        .add(TaskId { space: 8, id: 1 }, |t| t.votes, 1)
+        .add(TaskId { space: 8, id: 1 }, |t| t.votes(), 1)
         .unwrap();
     let Err(CommandError::Rejected(rejected)) = tx.commit() else {
         panic!("a batch has one space");
@@ -956,4 +961,66 @@ fn the_store_says_why_it_refuses() {
     tx.clear();
     tx.tasks().insert(NewTask::new(SPACE, 1, "Again")).unwrap();
     assert_eq!(conflict(tx.commit()), ConflictKind::Exists);
+}
+
+/// The rights that `frt build` finds for these commands.
+#[test]
+fn a_new_row_needs_only_the_rights_for_its_values() {
+    #[command(schema = "tests/commands.sql")]
+    fn create_with_votes(tx: &mut Stage, id: TaskId, votes: i64) -> frt_app::Result {
+        tx.tasks()
+            .insert(NewTask::new(id.space, id.id, "Rest").votes(votes))?;
+        // What the row was given can still change.
+        tx.tasks().add(id, |t| t.votes(), 1)
+    }
+    #[command(schema = "tests/commands.sql")]
+    fn create_finished(tx: &mut Stage, id: TaskId) -> frt_app::Result {
+        tx.tasks().insert(NewTask::new(id.space, id.id, "Late"))?;
+        // Also if it is not the last change of this row anymore.
+        tx.sql("DELETE FROM history WHERE space = $id.space AND id = 0")?;
+        tx.tasks().update(id, |t| t.done(true))
+    }
+    let world = World::new();
+    let names = |names: &[&str]| names.iter().map(|&name| name.into()).collect::<Vec<_>>();
+    let mut rights = TableGrant {
+        table: "tasks".into(),
+        read: names(&["space", "id", "title", "votes"]),
+        insert: names(&["space", "id", "title", "votes"]),
+        update: names(&["votes"]),
+        delete: false,
+        condition: None,
+    };
+    let run = |app: u64, id: TaskId, rights: &TableGrant| {
+        let grant = Grant {
+            tables: vec![rights.clone()],
+            ..grant()
+        };
+        let package = StorePackage::new(&[], &[], &[]);
+        let app = world
+            ._store
+            .install(AppId(app), &grant, package.for_store());
+        let app: Arc<dyn Backend> = Arc::new(StoreBackend::new(app.unwrap(), package, 3));
+        execute(&app, &CreateWithVotes { id, votes: 4 })
+    };
+    run(2, id(8), &rights).unwrap();
+    assert_eq!(world.task(8), Some(("Rest".into(), false, None, 5)));
+    // One right less is not enough, so it is needed.
+    rights.insert.pop();
+    let refused = run(3, id(9), &rights).unwrap_err();
+    assert!(
+        matches!(&refused, CommandError::Rejected(rejected) if rejected.reason == Reason::Denied),
+        "{refused}"
+    );
+    assert_eq!(world.task(9), None);
+    // The store would refuse this too, but only without the right to insert `done`, which is not
+    // in the list of needs. So it fails for everybody, and every test finds it.
+    let late = world.run(CreateFinished { id: id(9) }).unwrap_err();
+    assert_eq!(
+        late,
+        CommandError::NotGiven {
+            table: "tasks",
+            column: "done"
+        }
+    );
+    assert_eq!(world.task(9), None);
 }

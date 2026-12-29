@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+frt-items.workspace = true
 blake3 = "1.8.9"
 ed25519-dalek = "3.0.0"
 frt-ipc.workspace = true

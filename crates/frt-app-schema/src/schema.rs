@@ -7,6 +7,11 @@ use crate::error::Result;
 use crate::params::ParamType;
 use crate::parse;
 
+/// The id of a `schema.sql`, which stands for its database in the [items](frt_items) of a program.
+pub fn schema_id(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex()[..32].to_owned()
+}
+
 /// All tables of an app, in the order of `schema.sql`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSchema {

@@ -98,7 +98,7 @@ fn rename(tx: &mut Stage, id: TaskId, title: String) -> frt_app::Result {
 
 #[command]
 fn vote(tx: &mut Stage, id: TaskId) -> frt_app::Result {
-    tx.tasks().add(id, |t| t.votes, 1)
+    tx.tasks().add(id, |t| t.votes(), 1)
 }
 
 #[command(schema = "examples/measure/app_times.sql")]

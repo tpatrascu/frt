@@ -5,7 +5,8 @@
 /// The path starts at the folder with `Cargo.toml`. For a table `tasks`, there are:
 ///
 /// - `TaskId`, the primary key, which can also be a parameter of a query,
-/// - `NewTask`, a row to insert. `NewTask::new` asks only for columns without a default,
+/// - `NewTask`, a row to insert. `NewTask::new` asks only for columns without a default, and a
+///   function for each other column sets it,
 /// - `tasks()` in the trait `Tables`, with `get`, `insert`, `update`, `add` and `delete`. Whoever
 ///   changes rows needs this trait in scope.
 ///
@@ -17,14 +18,14 @@
 ///
 /// fn copy_task<S: frt_app::Staging>(tx: &mut S, id: TaskId, copy: u64) -> Result<(), S::Error> {
 ///     let task = tx.tasks().get(id)?;
-///     tx.tasks().insert(NewTask {
-///         list: task.list(),
-///         ..NewTask::new(id.space, copy, task.title())
-///     })?;
+///     tx.tasks().insert(NewTask::new(id.space, copy, task.title()).list(task.list()))?;
 ///     tx.tasks().update(id, |t| t.done(true))?;
-///     tx.tasks().add(id, |t| t.votes, 1)
+///     tx.tasks().add(id, |t| t.votes(), 1)
 /// }
 /// ```
+///
+/// **These functions are also what the app asks for.** `frt build` finds the ones that the app can
+/// reach, and needs the right to read `list` and `title` here, but not `due`.
 ///
 /// A key cannot be changed:
 ///
@@ -84,6 +85,8 @@ pub use frt_app_macros::schema;
 ///
 /// type Events = frt_app::WindowedLiveTable<AllEvents>;
 /// ```
+///
+/// `SELECT *` is not possible, because the app has to ask for the right to read each column.
 ///
 /// Everything else does not compile:
 ///
@@ -174,7 +177,7 @@ pub use frt_app_macros::queries;
 /// fn postpone(tx: &mut Stage, id: TaskId, days: i64) -> frt_app::Result<()> {
 ///     let task = tx.tasks().get(id)?;
 ///     ensure!(!task.done(), "'{}' is done", task.title());
-///     tx.tasks().add(id, |t| t.votes, -1)?;
+///     tx.tasks().add(id, |t| t.votes(), -1)?;
 ///     tx.sql("UPDATE tasks SET pos = pos + $days WHERE space = $id.space AND id = $id.id")
 /// }
 ///

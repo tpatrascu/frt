@@ -811,6 +811,7 @@ dependencies = [
  "arrow-schema",
  "fdb-query",
  "frt-app-macros",
+ "frt-items",
  "frt-store",
  "frt-sync",
 ]
@@ -831,7 +832,9 @@ dependencies = [
 name = "frt-app-schema"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fdb-query",
+ "frt-items",
  "sqlparser",
 ]
 
@@ -861,9 +864,12 @@ dependencies = [
  "bip39",
  "blake3",
  "chacha20poly1305",
+ "frt-app-schema",
+ "frt-items",
  "frt-package",
  "getrandom",
  "libc",
+ "serde_json",
 ]
 
 [[package]]
@@ -893,6 +899,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "frt-items"
+version = "0.1.0"
+
+[[package]]
 name = "frt-launch"
 version = "0.1.0"
 dependencies = [
@@ -908,6 +918,7 @@ dependencies = [
  "ed25519-dalek",
  "frt-ipc",
  "frt-ipc-gen",
+ "frt-items",
  "getrandom",
  "libc",
 ]
@@ -1369,6 +1380,12 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "js-sys"
@@ -2033,6 +2050,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "serde_json"
+version = "1.0.157"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
+dependencies = [
+ "itoa",
+ "memchr",
+ "serde",
+ "serde_core",
+ "zmij",
 ]
 
 [[package]]
@@ -3005,6 +3035,12 @@ name = "zlib-rs"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e4ed0bf7436019eef56a2c8f4a7a7b420b63852ef94040b93a82877682feb14"
+
+[[package]]
+name = "zmij"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zune-core"

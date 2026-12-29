@@ -5,24 +5,26 @@ use std::collections::HashMap;
 use fdb_query::types::{DataType, Value};
 use frt_app_schema::{AppSchema, ColumnDef, TableDef};
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::{Ident, LitStr};
 
 use crate::names::{TableNames, ident};
 use crate::source::load;
-use crate::types::Column;
+use crate::types::{Column, item_type};
 
 /// The trait with a function for each table.
 const TABLES: &str = "Tables";
 
 pub fn expand(path: &LitStr) -> syn::Result<TokenStream> {
     let loaded = load(Some(path))?;
-    let types = all_types(&loaded.schema, path.span())?;
+    let types = all_types(&loaded.schema, &loaded.id, path.span())?;
+    let id = &loaded.id;
     Ok(quote! {
         /// The `schema.sql` of the app. A test makes its stores from it.
         #[allow(dead_code)]
         pub const SCHEMA: ::__frt::Schema = ::__frt::Schema {
             path: #path,
+            id: #id,
             text: ::core::include_str!(
                 ::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/", #path)
             ),
@@ -34,7 +36,7 @@ pub fn expand(path: &LitStr) -> syn::Result<TokenStream> {
 }
 
 /// `span` is the place for errors.
-pub fn all_types(schema: &AppSchema, span: Span) -> syn::Result<TokenStream> {
+pub fn all_types(schema: &AppSchema, id: &str, span: Span) -> syn::Result<TokenStream> {
     let error = |text: String| syn::Error::new(span, text);
     // Other errors would only show in the generated code.
     let mut used = HashMap::from([(TABLES.to_owned(), "the trait for all tables".to_owned())]);
@@ -69,7 +71,7 @@ pub fn all_types(schema: &AppSchema, span: Span) -> syn::Result<TokenStream> {
                 #access { staging: self }
             }
         });
-        types.extend(table_types(table, &names).map_err(error)?);
+        types.extend(table_types(id, table, &names).map_err(error)?);
         keys.push(names.key);
     }
     let tables = Ident::new(TABLES, Span::call_site());
@@ -101,7 +103,60 @@ struct Field<'a> {
     is_key: bool,
 }
 
-fn table_types(table: &TableDef, names: &TableNames) -> Result<TokenStream, String> {
+/// Says in the program what the code around it does with columns.
+struct Marks<'a> {
+    /// Of the schema.
+    id: &'a str,
+    table: &'a str,
+}
+
+impl Marks<'_> {
+    fn columns<'a>(
+        &self,
+        action: &str,
+        columns: impl IntoIterator<Item = &'a Field<'a>>,
+    ) -> TokenStream {
+        let Self { id, table } = self;
+        let action = Ident::new(action, Span::call_site());
+        let columns = columns.into_iter().map(|field| &field.def.name);
+        quote! {
+            ::__frt::__item!(::__frt::private::Item::Columns {
+                action: ::__frt::private::Action::#action,
+                schema: #id,
+                table: #table,
+                columns: &[#(#columns),*],
+            });
+        }
+    }
+
+    fn delete(&self) -> TokenStream {
+        let Self { id, table } = self;
+        quote! {
+            ::__frt::__item!(::__frt::private::Item::Delete { schema: #id, table: #table });
+        }
+    }
+
+    fn row(&self, def: &TableDef) -> TokenStream {
+        let Self { id, table } = self;
+        let names = def.columns.iter().map(|column| &column.name);
+        let types = def.columns.iter().map(|column| item_type(column.data_type));
+        let key = def.key.iter().map(|&no| no as u32);
+        quote! {
+            ::__frt::__item!(::__frt::private::Item::Row {
+                schema: #id,
+                table: #table,
+                columns: &[#((#names, #types)),*],
+                key: &[#(#key),*],
+            });
+        }
+    }
+}
+
+fn table_types(id: &str, table: &TableDef, names: &TableNames) -> Result<TokenStream, String> {
+    let marks = Marks {
+        id,
+        table: &table.name,
+    };
     let mut fields = Vec::new();
     for (position, def) in table.columns.iter().enumerate() {
         let name = ident(&def.name, Span::call_site()).ok_or_else(|| {
@@ -122,15 +177,21 @@ fn table_types(table: &TableDef, names: &TableNames) -> Result<TokenStream, Stri
             is_key: table.key.contains(&position),
         });
     }
-    let key = key(table, names, &fields);
-    let new = new(table, names, &fields);
-    let saved = saved(table, names, &fields);
-    let change = change(table, names, &fields);
-    let access = access(table, names, &fields);
+    let key = key(table, names, &fields, &marks);
+    let new = new(table, names, &fields, &marks)?;
+    let saved = saved(table, names, &fields, &marks);
+    let change = change(table, names, &fields, &marks);
+    let access = access(table, names, &fields, &marks);
     Ok(quote!(#key #new #saved #change #access))
 }
 
-fn key(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStream {
+fn key(
+    table: &TableDef,
+    names: &TableNames,
+    fields: &[Field<'_>],
+    marks: &Marks<'_>,
+) -> TokenStream {
+    let (row, check) = (marks.row(table), marks.columns("Update", []));
     let key: Vec<_> = table.key.iter().map(|&no| &fields[no]).collect();
     let columns = fields.iter().map(|field| field.column.constant());
     let (ident, name, positions) = (&names.key, &table.name, &table.key);
@@ -161,6 +222,14 @@ fn key(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStrea
             fn values(&self) -> ::std::vec::Vec<::__frt::private::Value> {
                 ::std::vec![#(::__frt::ToValue::to_value(&self.#field_names)),*]
             }
+
+            fn mark_row() {
+                #row
+            }
+
+            fn mark_check() {
+                #check
+            }
         }
     }
 }
@@ -177,76 +246,123 @@ fn argument(field: &Field<'_>) -> (TokenStream, TokenStream) {
     }
 }
 
-fn new(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStream {
+fn new(
+    table: &TableDef,
+    names: &TableNames,
+    fields: &[Field<'_>],
+    marks: &Marks<'_>,
+) -> Result<TokenStream, String> {
     let ident = &names.new;
-    let field_names: Vec<_> = fields.iter().map(|field| &field.name).collect();
-    let types = fields.iter().map(|field| field.column.owned());
-    let mut arguments = Vec::new();
-    let values: Vec<_> = (fields.iter())
-        .map(|field| {
-            let has_default = !field.is_key && (field.def.nullable || field.def.default.is_some());
-            if has_default {
-                let default = field.def.default.as_ref().unwrap_or(&Value::Null);
-                return literal(default, field.def.nullable);
+    let has_default =
+        |field: &&Field<'_>| !field.is_key && (field.def.nullable || field.def.default.is_some());
+    let defaults = fields.iter().map(|field| {
+        // The place of an argument gets its value afterwards.
+        let default = field.def.default.as_ref().filter(|_| !field.is_key);
+        literal(default.unwrap_or(&Value::Null))
+    });
+    let set = |field: &Field<'_>| {
+        let (position, owned) = (field.position, field.column.owned());
+        let (argument, value) = argument(field);
+        let set = quote! {
+            let value: #owned = #value;
+            row.set(#position, ::__frt::ToValue::to_value(&value));
+        };
+        (argument, set)
+    };
+    let required: Vec<_> = fields.iter().filter(|field| !has_default(field)).collect();
+    let (arguments, values): (Vec<_>, Vec<_>) = required.iter().map(|field| set(field)).unzip();
+    let required = marks.columns("Insert", required);
+    let mut functions = TokenStream::new();
+    for field in fields.iter().filter(has_default) {
+        let name = &field.name;
+        if name == "new" {
+            return Err(format!(
+                "the column 'new' in '{}' would get the same function as `{ident}::new`. Use \
+                 another name",
+                table.name
+            ));
+        }
+        let (argument, value) = set(field);
+        let mark = marks.columns("Insert", [field]);
+        functions.extend(quote! {
+            #[must_use]
+            pub fn #name(self, #argument) -> Self {
+                #mark
+                let mut row = self.0;
+                #value
+                Self(row)
             }
-            let (argument, value) = argument(field);
-            arguments.push(argument);
-            value
-        })
-        .collect();
-    let doc = format!("A new row for the table `{}`.", table.name);
-    quote! {
+        });
+    }
+    let doc = format!(
+        "A new row for the table `{}`. [`new`](Self::new) asks for the columns without a default, and \
+         each other function sets one of the others.",
+        table.name
+    );
+    Ok(quote! {
         #[doc = #doc]
         #[derive(Debug, Clone, PartialEq)]
-        pub struct #ident {
-            #(pub #field_names: #types,)*
-        }
+        pub struct #ident(::__frt::NewRow);
 
         #[allow(dead_code, clippy::too_many_arguments)]
         impl #ident {
             /// The other columns get their default from `schema.sql`, or `None`.
             pub fn new(#(#arguments),*) -> Self {
-                Self { #(#field_names: #values,)* }
+                #required
+                let mut row = ::__frt::NewRow::new(::std::vec![#(#defaults),*]);
+                #(#values)*
+                Self(row)
             }
+
+            #functions
         }
-    }
+    })
 }
 
-/// The value of a `DEFAULT` in Rust.
-fn literal(value: &Value, nullable: bool) -> TokenStream {
+/// The value of a `DEFAULT`.
+fn literal(value: &Value) -> TokenStream {
     let value = match value {
-        Value::Null => return quote!(::core::option::Option::None),
-        Value::Bool(value) => quote!(#value),
-        Value::Int32(value) => quote!(#value),
-        Value::Int64(value) => quote!(#value),
-        Value::UInt64(value) => quote!(#value),
+        Value::Null => quote!(Null),
+        Value::Bool(value) => quote!(Bool(#value)),
+        Value::Int32(value) => quote!(Int32(#value)),
+        Value::Int64(value) => quote!(Int64(#value)),
+        Value::UInt64(value) => quote!(UInt64(#value)),
         // Also infinite ones and `NaN`, which have no literal.
         Value::Float32(value) => {
             let bits = value.to_bits();
-            quote!(f32::from_bits(#bits))
+            quote!(Float32(f32::from_bits(#bits)))
         }
         Value::Float64(value) => {
             let bits = value.to_bits();
-            quote!(f64::from_bits(#bits))
+            quote!(Float64(f64::from_bits(#bits)))
         }
-        Value::Timestamp(value) => quote!(::__frt::Timestamp(#value)),
-        Value::VarChar(value) => quote!(::std::string::String::from(#value)),
-        Value::VarBytes(value) => quote!(::std::vec::Vec::<u8>::from([#(#value),*])),
+        Value::Timestamp(value) => quote!(Timestamp(#value)),
+        Value::VarChar(value) => quote!(VarChar(::core::convert::Into::into(#value))),
+        Value::VarBytes(value) => {
+            quote!(VarBytes(::core::convert::Into::into(
+                ::std::vec![#(#value),*]
+            )))
+        }
         Value::List { .. } => unreachable!("no column of a table is an array"),
     };
-    match nullable {
-        true => quote!(::core::option::Option::Some(#value)),
-        false => value,
-    }
+    quote!(::__frt::private::Value::#value)
 }
 
-fn saved(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStream {
+fn saved(
+    table: &TableDef,
+    names: &TableNames,
+    fields: &[Field<'_>],
+    marks: &Marks<'_>,
+) -> TokenStream {
     let ident = &names.saved;
     let functions = fields.iter().map(|field| {
         let (name, ty, position) = (&field.name, field.column.borrowed(), field.position);
+        // Whoever knows a row can read its key.
+        let mark = (!field.is_key).then(|| marks.columns("Read", [field]));
         // The value lives as long as the borrow of `self`, which has no name in the rest.
         quote! {
             pub fn #name<'a>(&'a self) -> #ty {
+                #mark
                 ::__frt::private::read(&self.0, #position)
             }
         }
@@ -267,13 +383,20 @@ fn saved(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStr
     }
 }
 
-fn change(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStream {
+fn change(
+    table: &TableDef,
+    names: &TableNames,
+    fields: &[Field<'_>],
+    marks: &Marks<'_>,
+) -> TokenStream {
     let ident = &names.change;
     let functions = fields.iter().filter(|field| !field.is_key).map(|field| {
         let (name, position, owned) = (&field.name, field.position, field.column.owned());
         let (argument, value) = argument(field);
+        let mark = marks.columns("Update", [field]);
         quote! {
             pub fn #name(&mut self, #argument) {
+                #mark
                 let value: #owned = #value;
                 self.0.set(#position, ::__frt::ToValue::to_value(&value));
             }
@@ -295,7 +418,12 @@ fn change(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
     }
 }
 
-fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenStream {
+fn access(
+    table: &TableDef,
+    names: &TableNames,
+    fields: &[Field<'_>],
+    marks: &Marks<'_>,
+) -> TokenStream {
     let TableNames {
         access,
         key,
@@ -305,7 +433,7 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
         counters,
         ..
     } = names;
-    let field_names = fields.iter().map(|field| &field.name);
+    let delete = marks.delete();
     // The store adds only to whole numbers, and never changes a key.
     let is_counter = |field: &&Field<'_>| {
         let is_whole = matches!(
@@ -315,22 +443,32 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
         is_whole && !field.is_key
     };
     let counted: Vec<_> = fields.iter().filter(is_counter).collect();
-    let counter_names: Vec<_> = counted.iter().map(|field| &field.name).collect();
-    let positions = counted.iter().map(|field| field.position);
+    let count = counted.iter().map(|field| {
+        let (name, position) = (&field.name, field.position);
+        let mark = marks.columns("Update", [*field]);
+        quote! {
+            pub fn #name(&self) -> ::__frt::Counter {
+                #mark
+                ::__frt::Counter(#position)
+            }
+        }
+    });
     let add = (!counted.is_empty()).then(|| {
         let doc = format!(
             "The columns of the table `{}` with whole numbers.",
             table.name
         );
-        let example = counter_names[0].to_string();
-        let example = format!("Add to a whole number, for example with `|t| t.{example}`. ");
-        let types = format_ident!("Counter");
+        let example = counted[0].name.to_string();
+        let example = format!("Add to a whole number, for example with `|t| t.{example}()`. ");
         let definition = quote! {
             #[doc = #doc]
             #[derive(Debug, Clone, Copy)]
             #[allow(dead_code)]
-            pub struct #counters {
-                #(pub #counter_names: ::__frt::#types,)*
+            pub struct #counters(());
+
+            #[allow(dead_code)]
+            impl #counters {
+                #(#count)*
             }
         };
         let function = quote! {
@@ -339,12 +477,10 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
             pub fn add(
                 &mut self,
                 id: #key,
-                column: impl ::core::ops::FnOnce(&#counters) -> ::__frt::#types,
+                column: impl ::core::ops::FnOnce(&#counters) -> ::__frt::Counter,
                 amount: i64,
             ) -> ::core::result::Result<(), S::Error> {
-                let column = column(&#counters {
-                    #(#counter_names: ::__frt::#types(#positions),)*
-                });
+                let column = column(&#counters(()));
                 self.staging.add(
                     &<#key as ::__frt::TableKey>::TABLE,
                     ::__frt::TableKey::values(&id),
@@ -387,6 +523,7 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
         impl<S: ::__frt::Staging + ?Sized> #access<'_, S> {
             /// The saved row, with staged changes on top. Fails if there is none.
             pub fn get(&mut self, id: #key) -> ::core::result::Result<#saved<S::Row>, S::Error> {
+                <#key as ::__frt::TableKey>::mark_row();
                 let row = self.staging.get(
                     &<#key as ::__frt::TableKey>::TABLE,
                     ::__frt::TableKey::values(&id),
@@ -395,8 +532,7 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
             }
 
             pub fn insert(&mut self, row: #new) -> ::core::result::Result<(), S::Error> {
-                let values = ::std::vec![#(::__frt::ToValue::to_value(&row.#field_names)),*];
-                self.staging.insert(&<#key as ::__frt::TableKey>::TABLE, values)
+                self.staging.insert(&<#key as ::__frt::TableKey>::TABLE, row.0)
             }
 
             #update
@@ -404,6 +540,7 @@ fn access(table: &TableDef, names: &TableNames, fields: &[Field<'_>]) -> TokenSt
             #add
 
             pub fn delete(&mut self, id: #key) -> ::core::result::Result<(), S::Error> {
+                #delete
                 self.staging.delete(
                     &<#key as ::__frt::TableKey>::TABLE,
                     ::__frt::TableKey::values(&id),

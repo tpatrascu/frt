@@ -42,7 +42,7 @@ fn tasks(app: &mut App) {
 
 An app depends on one crate, `frt`. It passes on the library, its macros, and the elements as `frt::ui`. The app can give it another name in its `Cargo.toml`.
 
-`frt build` compiles the program, writes `queries.sql` and the list of needs, and signs the package.
+`frt build` compiles the program and finds in it [what the app needs](#23-what-the-app-needs).
 
 ### 2.1 `frt.toml`
 
@@ -84,6 +84,27 @@ One key signs all apps of a publisher. It is in `~/.config/frt/publisher.key`, o
 - A file that others can read, that belongs to somebody else, or that is a link is refused.
 - The key is in no output except that of `frt key backup`, in no error, and in no file of a project.
 
+### 2.3 What the app needs
+
+`frt build` reads it from the finished program. Nobody writes it down.
+
+- **Whatever code uses, leaves a mark.** The macros put it next to the generated function: `task.title()` marks reading `title`, `t.title(…)` in `update` marks changing it. The linker removes code that nobody can reach, and its marks with it. So a query or a command that is not used, in the app or in a library, needs nothing.
+
+  | In the program | Need |
+  | --- | --- |
+  | `task.title()` on a row from `get` | Read `title` |
+  | `t.title(…)` in `update`, `t.votes()` in `add` | Update and read it |
+  | `NewTask::new(…)` and its setters | Insert and read these columns |
+  | `delete(id)` | Delete |
+  | `expect_unchanged(&id)` | Read the key. Some command must also update the table, or the build stops, because the store would refuse the check |
+  | A query or SQL statement | Its columns, also those in conditions, joins and `ORDER BY` |
+
+- **The key of a table** is part of reading it.
+- **`get` reads only the key and the columns that some command asks for.** The others cannot be asked for, because no code does.
+- **Queries have numbers.** Live queries, other queries and SQL statements are sorted by their text and then by the types of their parameters, separately for each database. The program finds the same numbers at its start, so nothing has to be written back into it. The same text with the same types is one entry.
+- **`frt build` decides about the linker, not the app:** it sets `lto = "fat"`, one unit and `strip` for the profile `frt-package`, whatever `Cargo.toml` says. The library contains a mark that nobody can reach. If it is still in the program, the linker has kept too much, and the build stops.
+- **Tests run without this profile.** Their program also has queries that nobody uses, and gets numbers for them too.
+
 **Threads.** The library starts three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
 
 ## 3. Queries
@@ -100,11 +121,13 @@ The macro asks fdb's parser at compile time, using `schema.sql`. Wrong names and
 
 - the type `TaskRow<'a>` with a function for each column. `title()` returns a `&str` into shared memory. A column that can be `NULL` returns an `Option`,
 - the type `OpenTasks` with the parameters, and `OpenTasksKey` with the columns of the key. `LiveTable<OpenTasks>` has the rows,
-- the entry in `queries.sql`, with the conditions the store may [take out](frt_store.md#42-one-view-for-many-parameters).
+- the entry in the [list of the program](#23-what-the-app-needs), with the conditions the store may [take out](frt_store.md#42-one-view-for-many-parameters).
 
 `query!` is the same without following changes, for a search or an export. Its result arrives as a stream.
 
 **Rules that the macro enforces:** a live query needs a key that is unique, as far as `schema.sql` shows it, and `ORDER BY` without `LIMIT` is refused, with a hint to use `order:` instead. The reason is in the [runtime design](frt_design_v1.md#93-drawing-and-widgets). A total has only one row, so its key can be empty: `key: ()`.
+
+**All columns have names.** `SELECT *`, `t.*` and `NATURAL JOIN` are refused, also in statements. Otherwise a column that is added later would become a need by itself. `count(*)` is possible.
 
 **Tables.** `schema!("schema.sql")` creates the types for keys, such as `ListId` for the table `lists`, and the functions of [commands](#5-commands). The macros for queries know these names too, because they read the same file. A macro cannot see what another one has created, so all queries that a [view in the app](#45-views-in-the-app) reads belong into one `queries! { ... }`, or the view lists their columns:
 
@@ -217,7 +240,9 @@ The store then checks them again within its transaction. So it does not matter i
 
 **`get` does not know what an SQL statement of the same area will do,** because only the store knows. Conditions for a row that a statement might change are checked before it.
 
-**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes, 1)`, or in SQL as `SET votes = votes + 1`. That never conflicts, while `t.votes(6)` means exactly 6. It is a function and not a field, so that setting a column to the value that it already has also counts as a change.
+**The app cannot confuse intent and effect:** adding is written as `tx.tasks().add(id, |t| t.votes(), 1)`, or in SQL as `SET votes = votes + 1`. That never conflicts, while `t.votes(6)` means exactly 6. It is a function and not a field, so that setting a column to the value that it already has also counts as a change.
+
+**A new row** is `NewTask::new(space, id, title)`, with the columns that the table demands. The others have setters: `NewTask::new(…).votes(3)`. Columns that are not set get the default of the table, and need no right. The same area can change the new row afterwards, but only in columns that it was given. The store sees one new row at the end, so a default that `update` changes would need the right to insert it, and no mark says that. The command gets an error then, in every test and not only in an installed app.
 
 **Staging over a longer time.** A form or an editor keeps its area open over many inputs and commits when the user confirms:
 

@@ -14,6 +14,7 @@ pub mod btree;
 pub mod bundle;
 pub mod command;
 pub mod local;
+pub mod marks;
 pub mod overlay;
 pub mod query;
 pub mod row;
@@ -51,6 +52,7 @@ pub use command::{
 };
 pub use local::{DEFAULT_MEMORY_BYTES, LocalViewTable, ViewError, ViewState};
 pub use macros::{command, live_query, local_view, queries, query, schema};
+pub use marks::Numbers;
 pub use overlay::{StageOverlay, StagedRow};
 pub use query::{
     Condition, KeyPart, LiveQuery, Query, QueryInfo, QueryKind, SingleQuery, Source, StagedColumns,
@@ -59,7 +61,7 @@ pub use query::{
 pub use row::{Column, ColumnMask, OrdValue, Row, RowKeyId, ToRowKeyId};
 pub use source::{SourceReport, ViewSource};
 pub use stage::{Stage, TrackedRow};
-pub use staging::{Counter, NewValues, SavedRow, Schema, Staging, TableInfo, TableKey};
+pub use staging::{Counter, NewRow, NewValues, SavedRow, Schema, Staging, TableInfo, TableKey};
 pub use table::LiveTable;
 pub use value::{FromColumn, Timestamp, ToValue};
 pub use views::{Input, LocalViewSet, Report, SourceId, Update, ViewId};
@@ -70,7 +72,9 @@ pub use window::{WindowRange, WindowRow, WindowValue, WindowedLiveTable};
 pub mod private {
     pub use arrow_array::{Array, RecordBatch};
     pub use fdb_query::types::{DataType, OrdValue as OrdAny, Value};
+    pub use frt_items::{Action, Item, Type};
 
     pub use crate::check::{has_column, has_key_in};
+    pub use crate::marks::refer;
     pub use crate::staging::read;
 }

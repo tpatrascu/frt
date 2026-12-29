@@ -81,6 +81,13 @@ pub enum CommandError {
         table: &'static str,
         column: &'static str,
     },
+    /// The command inserts a row and then changes a column that the row has only by default. The
+    /// store sees one new row with this value, so the app needs the right to insert it. The list of
+    /// needs has that only if the value is set on the new row.
+    NotGiven {
+        table: &'static str,
+        column: &'static str,
+    },
     /// Somebody has changed what the command has read or wants to change.
     Conflict(Conflict),
     Rejected(Rejected),
@@ -98,6 +105,11 @@ impl fmt::Display for CommandError {
             Self::CannotAdd { table, column } => {
                 write!(f, "cannot add to '{column}' in '{table}'")
             }
+            Self::NotGiven { table, column } => write!(
+                f,
+                "a new row in '{table}' gets its '{column}' before `insert`, and not with `update` \
+                 or `add`"
+            ),
             Self::Conflict(conflict) => conflict.fmt(f),
             Self::Rejected(rejected) => rejected.fmt(f),
             Self::Store(error) => error.fmt(f),

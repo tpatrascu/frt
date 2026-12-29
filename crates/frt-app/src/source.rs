@@ -290,7 +290,7 @@ impl<S: LiveQuery> ViewSource<S> {
             };
             let edit = match row {
                 StagedRow::Inserted(row) => {
-                    new.push(row.clone());
+                    new.push(row.values().to_vec());
                     // Until it is known whether it belongs into the list.
                     Edit::Is(None)
                 }

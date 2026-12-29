@@ -7,8 +7,8 @@ use arrow_array::cast::AsArray;
 use fdb_query::exec::batch::ExecBatch;
 use fdb_query::types::Value;
 use frt_app::{
-    Batch, BatchId, BundleError, Change, ChangedRow, Input, LocalViewSet, Query, Report, SourceId,
-    StageOverlay, StagedRow, TableKey, Version, ViewError, ViewId, ViewState, Worker,
+    Batch, BatchId, BundleError, Change, ChangedRow, Input, LocalViewSet, NewRow, Query, Report,
+    SourceId, StageOverlay, StagedRow, TableKey, Version, ViewError, ViewId, ViewState, Worker,
 };
 
 mod schema {
@@ -246,9 +246,15 @@ fn staged_changes_lie_on_top_of_the_saved_rows() {
             updated(&[(TITLE, text("Milk bread"))], &[(VOTES, 10)]),
         ),
         (id(1, 3), StagedRow::Deleted),
-        (id(1, 4), StagedRow::Inserted(task(1, 4, 7, "More milk", 5))),
+        (
+            id(1, 4),
+            StagedRow::Inserted(NewRow::complete(task(1, 4, 7, "More milk", 5))),
+        ),
         // Other lists, also with the same `id`.
-        (id(1, 5), StagedRow::Inserted(task(1, 5, 8, "Milk", 5))),
+        (
+            id(1, 5),
+            StagedRow::Inserted(NewRow::complete(task(1, 5, 8, "Milk", 5))),
+        ),
         (id(2, 1), StagedRow::Deleted),
         // Not there.
         (id(1, 6), updated(&[(TITLE, text("Milk"))], &[])),
@@ -445,7 +451,10 @@ fn a_reset_shows_the_old_rows_until_the_snapshot() {
 
     // Another list.
     app.change(5, snapshot::<Open>(&[open(5, "Milk", 5)]));
-    app.stage(&[(id(1, 9), StagedRow::Inserted(task(1, 9, 8, "Milk", 1)))]);
+    app.stage(&[(
+        id(1, 9),
+        StagedRow::Inserted(NewRow::complete(task(1, 9, 8, "Milk", 1))),
+    )]);
     app.shows(&[5], (1, Some(5)));
     let other = Open {
         list: ListId { space: 1, id: 8 },
@@ -461,7 +470,7 @@ fn new_parameters_compute_the_view_from_the_rows_in_memory() {
     let mut app = App::new();
     app.stage(&[(
         id(1, 4),
-        StagedRow::Inserted(task(1, 4, 7, "Breadcrumbs", 5)),
+        StagedRow::Inserted(NewRow::complete(task(1, 4, 7, "Breadcrumbs", 5))),
     )]);
     let bread = Found {
         text: "bread".into(),

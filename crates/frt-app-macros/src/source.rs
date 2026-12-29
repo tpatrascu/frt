@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use frt_app_schema::{AppSchema, Error};
+use frt_app_schema::{AppSchema, Error, schema_id};
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::LitStr;
@@ -11,6 +11,8 @@ use syn::LitStr;
 /// The schema of an app, and what makes the compiler run the macro again when it changes.
 pub struct Loaded {
     pub schema: Arc<AppSchema>,
+    /// In the program, this stands for the database.
+    pub id: String,
     pub tracking: TokenStream,
 }
 
@@ -37,6 +39,7 @@ pub fn load(path: Option<&LitStr>) -> syn::Result<Loaded> {
     })?;
     Ok(Loaded {
         schema,
+        id: schema_id(&text),
         tracking: quote! {
             const _: &[u8] = ::core::include_bytes!(
                 ::core::concat!(::core::env!("CARGO_MANIFEST_DIR"), "/", #name)
@@ -64,6 +67,11 @@ fn parse(text: &str) -> Result<Arc<AppSchema>, Error> {
 pub fn sql_error(sql: &LitStr, err: &Error) -> syn::Error {
     let excerpt = excerpt(&sql.value(), err.at);
     syn::Error::new(sql.span(), format!("{err}{excerpt}"))
+}
+
+/// The line of a name, for the items in the program.
+pub fn line(span: Span) -> u32 {
+    span.start().line.try_into().unwrap_or(u32::MAX)
 }
 
 fn excerpt(text: &str, at: Option<(u64, u64)>) -> String {

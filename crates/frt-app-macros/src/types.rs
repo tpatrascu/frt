@@ -102,6 +102,23 @@ pub fn data_type(data_type: DataType) -> TokenStream {
     quote!(::__frt::private::DataType::#name)
 }
 
+/// The same type in an item, see `frt_items`.
+pub fn item_type(data_type: DataType) -> TokenStream {
+    let name = match data_type {
+        DataType::Bool => quote!(Bool),
+        DataType::Int32 => quote!(Int32),
+        DataType::Int64 => quote!(Int64),
+        DataType::UInt64 => quote!(UInt64),
+        DataType::Float32 => quote!(Float32),
+        DataType::Float64 => quote!(Float64),
+        DataType::Timestamp => quote!(Timestamp),
+        DataType::VarChar => quote!(Text),
+        DataType::VarBytes => quote!(Bytes),
+        DataType::List { .. } => unreachable!("arrays are refused before"),
+    };
+    quote!(::__frt::private::Type::#name)
+}
+
 /// The types that a developer can write.
 const KNOWN: &str = "bool, i32, i64, u64, f32, f64, String, Vec<u8> and Timestamp";
 

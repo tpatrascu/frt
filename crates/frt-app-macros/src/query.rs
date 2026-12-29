@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use fdb_query::local::LocalTable;
 use fdb_query::types::{self, DataType};
-use frt_app_schema::query::{bind, in_window, is_only_sorted, reads, rows, with_limit};
+use frt_app_schema::query::{
+    bind, check_named, in_window, is_only_sorted, reads, rows, with_limit,
+};
 use frt_app_schema::split::split;
 use frt_app_schema::staged::staged;
 use frt_app_schema::{
@@ -18,8 +20,8 @@ use syn::{Ident, LitStr, Path};
 
 use crate::input::{Columns, Declaration, Kind, Queries};
 use crate::names::ident;
-use crate::source::{load, sql_error};
-use crate::types::{Column, data_type, is_optional, param_type, value_type};
+use crate::source::{line, load, sql_error};
+use crate::types::{Column, data_type, is_optional, item_type, param_type, value_type};
 
 /// Positions of columns are bits of a `ColumnMask`.
 const MAX_COLUMNS: usize = 128;
@@ -31,6 +33,7 @@ pub fn expand(queries: &Queries) -> syn::Result<TokenStream> {
     let mut result = loaded.tracking;
     let mut errors: Option<syn::Error> = None;
     let mut block = Block {
+        id: &loaded.id,
         schema: &loaded.schema,
         tables: loaded.schema.tables().iter().map(Source::from).collect(),
         results: Vec::new(),
@@ -77,6 +80,8 @@ fn table_name(query: &Ident) -> String {
 
 /// What is known while the queries are read from the first to the last.
 struct Block<'a> {
+    /// Of the schema.
+    id: &'a str,
     schema: &'a AppSchema,
     tables: Vec<Source>,
     /// Queries that a view can read.
@@ -88,6 +93,8 @@ struct Block<'a> {
 
 /// What the generated code is made of.
 struct Checked<'a> {
+    /// Of the schema.
+    id: &'a str,
     kind: Kind,
     declaration: &'a Declaration,
     query: Translated,
@@ -111,6 +118,9 @@ impl Block<'_> {
         let in_sql = |err: Error| sql_error(sql, &err);
         let params = self.params(declaration)?;
         let query = Translated::new(&sql.value(), &params).map_err(in_sql)?;
+        if kind != Kind::View {
+            check_named(&query).map_err(in_sql)?;
+        }
         let sources = self.sources(kind, declaration, &query)?;
 
         let to_check = match kind {
@@ -135,6 +145,7 @@ impl Block<'_> {
             .iter()
             .filter(|source| read.iter().any(|name| name == source.table.name()));
         let mut checked = Checked {
+            id: self.id,
             kind,
             declaration,
             query,
@@ -590,6 +601,7 @@ impl Checked<'_> {
             name, row, params, ..
         } = self.declaration;
         let info = self.info();
+        let item = self.item();
         let of_window = if self.window.is_some() { 2 } else { 0 };
         let own = &self.query.params[..self.query.params.len() - of_window];
         let values = own.iter().map(|value| {
@@ -623,9 +635,36 @@ impl Checked<'_> {
                 }
 
                 fn values(&self) -> ::std::vec::Vec<::__frt::private::Value> {
+                    #item
                     ::std::vec![#(#values),*]
                 }
             }
+        }
+    }
+
+    /// Whoever asks the store needs the values of the parameters. So this is in the function for them.
+    fn item(&self) -> TokenStream {
+        let is_live = match self.kind {
+            Kind::Live => true,
+            Kind::Single => false,
+            // The store does not know it.
+            Kind::View => return TokenStream::new(),
+        };
+        let Self { id, query, .. } = self;
+        let name = self.declaration.name.unraw().to_string();
+        let line = line(self.declaration.name.span());
+        let sql = &query.sql;
+        let params = query.params.iter().map(|param| item_type(param.data_type));
+        quote! {
+            ::__frt::__item!(::__frt::private::Item::Query {
+                is_live: #is_live,
+                schema: #id,
+                name: #name,
+                file: ::core::file!(),
+                line: #line,
+                sql: #sql,
+                params: &[#(#params),*],
+            });
         }
     }
 

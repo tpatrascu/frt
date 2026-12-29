@@ -88,6 +88,20 @@ impl Translated {
         }
     }
 
+    /// SQL that already has `$1`, `$2` and so on, as it is in a program.
+    pub fn numbered(sql: &str, types: &[DataType]) -> Self {
+        let params = types.iter().zip(1..).map(|(&data_type, no)| Positional {
+            param: i32::to_string(&no),
+            field: None,
+            data_type,
+        });
+        Self {
+            sql: sql.into(),
+            params: params.collect(),
+            replaced: Vec::new(),
+        }
+    }
+
     /// The same if some of the parameters can be missing in the text, as in a command, which can use
     /// them for something else.
     pub fn with_some_of(sql: &str, declared: &[Param]) -> Result<Self> {

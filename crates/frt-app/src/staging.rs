@@ -3,6 +3,7 @@
 
 use fdb_query::types::Value;
 
+use crate::overlay::change;
 use crate::row::Column;
 use crate::value::FromColumn;
 
@@ -18,8 +19,10 @@ pub struct TableInfo {
 /// The tables of an app, from [`schema!`](crate::schema).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Schema {
-    /// Where the file is in the folder of the app. All macros name it like this.
+    /// Where the file is in the folder of the app.
     pub path: &'static str,
+    /// Stands for the database, see [`Numbers::of_program`](crate::Numbers::of_program).
+    pub id: &'static str,
     /// The content of the file.
     pub text: &'static str,
     pub tables: &'static [TableInfo],
@@ -31,6 +34,14 @@ pub trait TableKey {
 
     /// A value for each column of the key.
     fn values(&self) -> Vec<Value>;
+
+    /// Says in the program that rows of the table are read by key, see [`marks`](crate::marks).
+    #[doc(hidden)]
+    fn mark_row();
+
+    /// Says in the program that rows of the table are compared with what was read.
+    #[doc(hidden)]
+    fn mark_check();
 }
 
 /// Collects changes of rows. All positions are those of the columns in the table.
@@ -42,8 +53,7 @@ pub trait Staging {
     fn get(&mut self, table: &'static TableInfo, key: Vec<Value>)
     -> Result<Self::Row, Self::Error>;
 
-    /// Add a row with a value for each column.
-    fn insert(&mut self, table: &'static TableInfo, row: Vec<Value>) -> Result<(), Self::Error>;
+    fn insert(&mut self, table: &'static TableInfo, row: NewRow) -> Result<(), Self::Error>;
 
     /// Give some columns new values.
     fn update(
@@ -80,6 +90,57 @@ pub fn read<'a, T: FromColumn<'a>>(row: &'a impl SavedRow, column: usize) -> T {
     let value = row.read(column);
     T::from_value(value)
         .unwrap_or_else(|| panic!("column {column} of the saved row has another type: {value:?}"))
+}
+
+/// A row to insert. It knows which values the app has given, because the store fills in the others
+/// itself, and the app needs no right for them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewRow {
+    values: Vec<Value>,
+    given: Vec<bool>,
+}
+
+impl NewRow {
+    /// A row with the default of each column.
+    pub fn new(defaults: Vec<Value>) -> Self {
+        Self {
+            given: vec![false; defaults.len()],
+            values: defaults,
+        }
+    }
+
+    /// A row of which every value is given.
+    pub fn complete(values: Vec<Value>) -> Self {
+        Self {
+            given: vec![true; values.len()],
+            values,
+        }
+    }
+
+    pub fn set(&mut self, column: usize, value: Value) {
+        self.values[column] = value;
+        self.given[column] = true;
+    }
+
+    /// The values of all columns.
+    pub fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// The columns that the app has given a value.
+    pub fn given(&self) -> impl Iterator<Item = (usize, &Value)> {
+        let values = self.values.iter().enumerate();
+        values.filter(|(column, _)| self.given[*column])
+    }
+
+    pub(crate) fn is_given(&self, column: usize) -> bool {
+        self.given[column]
+    }
+
+    /// Change the row after it was inserted.
+    pub(crate) fn change(&mut self, set: &[(usize, Value)], add: &[(usize, i64)]) {
+        change(set, add, Some, &mut self.values);
+    }
 }
 
 /// New values for some columns, sorted by their positions.

@@ -3,6 +3,8 @@
 use std::hint::black_box;
 use std::process::ExitCode;
 
+use frt_app::marks;
+
 use crate::connection;
 #[cfg(feature = "ui")]
 use crate::pane::{Build, Cx, Pane};
@@ -44,6 +46,8 @@ impl App {
 pub fn run(describe: fn(&mut App)) -> ExitCode {
     let mut app = App::default();
     describe(&mut app);
+    // The runtime knows each query by its number, which follows from this list.
+    marks::program();
     let ended = connection::until_closed();
     // The runtime does not open panes yet. `frt build` must still see that they can be opened, since
     // whatever nobody can call is left out of the program, together with its rights.

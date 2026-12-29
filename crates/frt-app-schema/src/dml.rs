@@ -4,6 +4,7 @@
 //! Rights are not known yet when an app is compiled, so the store can still refuse a statement
 //! because of them.
 
+use std::cell::RefCell;
 use std::fmt::Write;
 use std::ops::ControlFlow;
 
@@ -19,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::params::Translated;
 use crate::schema::{AppSchema, ColumnDef, TableDef};
 use crate::sql::{check_complete, name_of, parse_one, quoted, single_ident, with_deep_stack};
+use crate::used::{Meaning, Plan};
 
 /// The longest statement. Large lists of values belong into parameters.
 const MAX_BYTES: usize = 16 << 10;
@@ -31,6 +33,8 @@ pub struct Dml {
     pub kind: DmlKind,
     /// The table that it changes.
     pub table: String,
+    /// The columns that it sets. Empty for a `DELETE`.
+    pub columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,12 +46,25 @@ pub enum DmlKind {
 
 /// Check one `INSERT`, `UPDATE` or `DELETE`.
 pub fn check(schema: &AppSchema, statement: &Translated) -> Result<Dml> {
+    Ok(check_with_plans(schema, statement)?.0)
+}
+
+/// The plans of all queries that the store runs for the statement.
+pub(crate) fn meaning(schema: &AppSchema, statement: &Translated) -> Result<Meaning> {
+    Ok(check_with_plans(schema, statement)?.1)
+}
+
+fn check_with_plans(schema: &AppSchema, statement: &Translated) -> Result<(Dml, Meaning)> {
     if statement.sql.len() > MAX_BYTES {
         return refuse(format!("it is longer than {MAX_BYTES} bytes"));
     }
     with_deep_stack(|| {
-        let checker = Checker { schema, statement };
-        match &parse_one(&statement.sql)? {
+        let checker = Checker {
+            schema,
+            statement,
+            plans: RefCell::default(),
+        };
+        let dml = match &parse_one(&statement.sql)? {
             parsed @ ast::Statement::Update(update) => checker.update(update, parsed),
             parsed @ ast::Statement::Delete(delete) => checker.delete(delete, parsed),
             parsed @ ast::Statement::Insert(insert) => checker.insert(insert, parsed),
@@ -55,7 +72,8 @@ pub fn check(schema: &AppSchema, statement: &Translated) -> Result<Dml> {
                 refuse("WITH is not supported in a statement that changes rows")
             }
             _ => refuse("only INSERT, UPDATE and DELETE can change rows"),
-        }
+        }?;
+        Ok((dml, checker.plans.into_inner()))
     })
     .map_err(|err| statement.original(err))
 }
@@ -96,10 +114,14 @@ impl<'a> Target<'a> {
         format!("CAST({value} AS {ty})")
     }
 
-    fn checked(&self, kind: DmlKind) -> Dml {
+    fn checked(&self, kind: DmlKind, columns: &[usize]) -> Dml {
+        let names = columns
+            .iter()
+            .map(|&no| self.table.columns[no].name.clone());
         Dml {
             kind,
             table: self.table.name.clone(),
+            columns: names.collect(),
         }
     }
 }
@@ -107,6 +129,7 @@ impl<'a> Target<'a> {
 struct Checker<'a> {
     schema: &'a AppSchema,
     statement: &'a Translated,
+    plans: RefCell<Meaning>,
 }
 
 impl<'a> Checker<'a> {
@@ -141,12 +164,15 @@ impl<'a> Checker<'a> {
     /// Check all names and types of the query that the store will run.
     fn bind(&self, query: &str) -> Result<()> {
         let tables = self.schema.local_tables();
-        match LocalQuery::new(&tables, &self.statement.types(), query, None) {
+        let plan = match LocalQuery::new(&tables, &self.statement.types(), query, None) {
+            Ok(query) => Plan::Known(format!("{query:?}")),
             // The store runs it once, so it need not work as a view. fdb only finds that out after
             // it has checked all names and types.
-            Ok(_) | Err(FdbError::ViewNotIncremental(_)) => Ok(()),
-            Err(err) => Err(err.into()),
-        }
+            Err(FdbError::ViewNotIncremental(_)) => Plan::Unknown,
+            Err(err) => return Err(err.into()),
+        };
+        self.plans.borrow_mut().push(plan);
+        Ok(())
     }
 
     fn update(&self, update: &ast::Update, parsed: &ast::Statement) -> Result<Dml> {
@@ -177,7 +203,7 @@ impl<'a> Checker<'a> {
         let text = format!("UPDATE {} SET {}{condition}", target.text, list.join(", "));
         check_complete(&text, parsed)?;
         self.changed_rows(&target, select, &condition)?;
-        Ok(target.checked(DmlKind::Update))
+        Ok(target.checked(DmlKind::Update, &assigned))
     }
 
     fn delete(&self, delete: &ast::Delete, parsed: &ast::Statement) -> Result<Dml> {
@@ -198,7 +224,7 @@ impl<'a> Checker<'a> {
         let text = format!("DELETE FROM {}{condition}", target.text);
         check_complete(&text, parsed)?;
         self.changed_rows(&target, Vec::new(), &condition)?;
-        Ok(target.checked(DmlKind::Delete))
+        Ok(target.checked(DmlKind::Delete, &[]))
     }
 
     /// Check the query for the key and the new values of all rows that a statement changes.
@@ -268,7 +294,7 @@ impl<'a> Checker<'a> {
                 ))?;
             }
         }
-        Ok(target.checked(DmlKind::Insert))
+        Ok(target.checked(DmlKind::Insert, &columns))
     }
 }
 

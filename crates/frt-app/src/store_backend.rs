@@ -1,13 +1,14 @@
 //! A store in the same process, for tests from end to end. Real apps talk to the store through
 //! shared memory.
 //!
-//! The store has no call that reads one row, so the package gets one query for each table.
+//! The store has no call that reads one row, so the package has a query for each table that a command
+//! reads.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use fdb_query::exec::batch::ExecBatch;
 use fdb_query::types::{DataType, Value};
+use frt_items::{Database, Place, Query, Row, Sql, Type};
 use frt_store::answer::Answer;
 use frt_store::app::{App, Package, Query as StoreQuery};
 use frt_store::batch as store;
@@ -22,8 +23,9 @@ use crate::backend::{
 };
 use crate::bundle::{Batch, Change, Version};
 use crate::command::CommandInfo;
+use crate::marks::{Numbers, item_type};
 use crate::overlay::StagedRow;
-use crate::query::{Query, QueryInfo};
+use crate::query::{Query as AppQuery, QueryInfo, QueryKind};
 use crate::staging::TableInfo;
 
 /// The longest parameter. The store limits a whole batch to less.
@@ -34,92 +36,94 @@ const RESULT_BYTES: u64 = 1 << 20;
 /// What an app brings along when it is installed.
 #[derive(Debug, Clone, Default)]
 pub struct StorePackage {
-    /// First one for each table, then those of the app.
+    /// Those that run once, then the live ones, which also run once here.
     queries: Vec<StoreQuery>,
     statements: Vec<StoreQuery>,
     numbers: Numbers,
 }
 
-/// The store knows everything only by its position.
-#[derive(Debug, Clone, Default)]
-struct Numbers {
-    tables: HashMap<&'static str, usize>,
-    queries: HashMap<&'static str, usize>,
-    statements: HashMap<&'static str, usize>,
+fn store_queries(queries: &[Sql]) -> impl Iterator<Item = StoreQuery> {
+    queries.iter().map(|query| {
+        let params = query.params.iter().map(|ty| match ty {
+            Type::Bool => ColumnType::Bool,
+            Type::Int32 => ColumnType::Int32,
+            Type::Int64 => ColumnType::Int64,
+            Type::UInt64 => ColumnType::UInt64,
+            Type::Float32 => ColumnType::Float32,
+            Type::Float64 => ColumnType::Float64,
+            Type::Timestamp => ColumnType::Timestamp,
+            Type::Text => ColumnType::Text {
+                max_bytes: MAX_PARAM_BYTES,
+            },
+            Type::Bytes => ColumnType::Bytes {
+                max_bytes: MAX_PARAM_BYTES,
+            },
+        });
+        StoreQuery::new(&query.text, &params.collect::<Vec<_>>())
+    })
 }
 
-fn column_type(data_type: DataType) -> ColumnType {
-    let max_bytes = MAX_PARAM_BYTES;
-    match data_type {
-        DataType::Bool => ColumnType::Bool,
-        DataType::Int32 => ColumnType::Int32,
-        DataType::Int64 => ColumnType::Int64,
-        DataType::UInt64 => ColumnType::UInt64,
-        DataType::Float32 => ColumnType::Float32,
-        DataType::Float64 => ColumnType::Float64,
-        DataType::Timestamp => ColumnType::Timestamp,
-        DataType::VarChar => ColumnType::Text { max_bytes },
-        DataType::VarBytes => ColumnType::Bytes { max_bytes },
-        DataType::List { .. } => unreachable!("arrays are refused by the macros"),
+impl From<Numbers> for StorePackage {
+    fn from(numbers: Numbers) -> Self {
+        let all = numbers.all();
+        Self {
+            queries: store_queries(&all.queries)
+                .chain(store_queries(&all.live))
+                .collect(),
+            statements: store_queries(&all.statements).collect(),
+            numbers,
+        }
     }
 }
 
-fn store_query(sql: &str, params: &[DataType]) -> StoreQuery {
-    let params: Vec<_> = params.iter().map(|ty| column_type(*ty)).collect();
-    StoreQuery::new(sql, &params)
-}
-
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Finds a row by its key.
-fn lookup(table: &TableInfo) -> StoreQuery {
-    let columns = table.columns.iter().map(|column| quoted(column.name));
-    let columns = columns.collect::<Vec<_>>().join(", ");
-    let key = table.key.iter().map(|&no| &table.columns[no]);
-    let conditions = (key.clone().enumerate())
-        .map(|(no, column)| format!("{} = ${}", quoted(column.name), no + 1));
-    let conditions = conditions.collect::<Vec<_>>().join(" AND ");
-    let sql = format!(
-        "SELECT {columns} FROM {} WHERE {conditions}",
-        quoted(table.name)
-    );
-    store_query(
-        &sql,
-        &key.map(|column| column.data_type).collect::<Vec<_>>(),
-    )
-}
-
 impl StorePackage {
-    /// `tables` are those that commands read or change.
+    /// Everything that this program says about the database with this id. `schema!` has it in its
+    /// constant `SCHEMA`.
+    pub fn of_program(schema: &str) -> Self {
+        Numbers::of_program(schema).into()
+    }
+
+    /// Exactly these queries and statements. `tables` are those that commands read, with all columns.
     pub fn new(tables: &[TableInfo], queries: &[QueryInfo], commands: &[CommandInfo]) -> Self {
-        let mut package = Self::default();
+        let mut database = Database::default();
         for table in tables {
-            package
-                .numbers
-                .tables
-                .insert(table.name, package.queries.len());
-            package.queries.push(lookup(table));
+            let columns = table.columns.iter();
+            let names = columns.clone().map(|column| column.name.to_owned());
+            let row = Row {
+                columns: columns
+                    .map(|column| (column.name.to_owned(), item_type(column.data_type)))
+                    .collect(),
+                key: table.key.to_vec(),
+            };
+            database.rows.insert(table.name.into(), row);
+            let actions = database.tables.entry(table.name.into()).or_default();
+            actions.read.extend(names);
         }
-        for query in queries {
-            package
-                .numbers
-                .queries
-                .insert(query.sql, package.queries.len());
-            package.queries.push(store_query(query.sql, query.params));
+        let query = |name: &str, sql: &str, params: &[DataType]| Query {
+            sql: Sql {
+                text: sql.into(),
+                params: params.iter().map(|&ty| item_type(ty)).collect(),
+            },
+            name: name.into(),
+            place: Place {
+                file: String::new(),
+                line: 0,
+            },
+        };
+        for info in queries {
+            let list = match info.kind {
+                QueryKind::Live => &mut database.live,
+                QueryKind::Single | QueryKind::View => &mut database.queries,
+            };
+            list.insert(query(info.name, info.sql, info.params));
         }
-        for statement in commands.iter().flat_map(|command| command.statements) {
-            // Several commands can have the same one. The types of its values are the same too,
-            // because they follow from the columns.
-            let known = package.statements.len();
-            let number = package.numbers.statements.entry(statement.sql);
-            if *number.or_insert(known) == known {
-                let statement = store_query(statement.sql, statement.params);
-                package.statements.push(statement);
-            }
+        for command in commands {
+            let statements = command.statements.iter();
+            database.statements.extend(
+                statements.map(|statement| query(command.name, statement.sql, statement.params)),
+            );
         }
-        package
+        Numbers::from(database).into()
     }
 
     /// For [`Store::install`](frt_store::store::Store::install).
@@ -153,10 +157,16 @@ impl StoreBackend {
 
     /// Run a query once. Its result fits a [`LiveTable`](crate::LiveTable) or a
     /// [`LocalViewSet`](crate::LocalViewSet) as a snapshot.
-    pub fn snapshot<Q: Query>(&self, query: &Q) -> Result<(Version, Change), StoreError> {
-        let number = self.numbers.queries.get(Q::INFO.sql);
+    pub fn snapshot<Q: AppQuery>(&self, query: &Q) -> Result<(Version, Change), StoreError> {
+        let number = match Q::INFO.kind {
+            QueryKind::Live => {
+                let first = self.numbers.all().queries.len();
+                self.numbers.live(&Q::INFO).map(|number| first + number)
+            }
+            QueryKind::Single | QueryKind::View => self.numbers.query(&Q::INFO),
+        };
         let number = number.ok_or(StoreError::NotFound)?;
-        let (version, rows) = self.run(*number, query.values())?;
+        let (version, rows) = self.run(number, query.values())?;
         Ok((version, Change::Snapshot(rows)))
     }
 
@@ -180,9 +190,9 @@ impl StoreBackend {
             Ok(match step {
                 Step::Row(step) => row_step(step)?.into(),
                 Step::Sql(step) => {
-                    let number = self.numbers.statements.get(step.statement.sql);
+                    let number = self.numbers.statement(step.statement);
                     store::BatchStep::Sql {
-                        statement: *number.ok_or(StoreError::NotFound)?,
+                        statement: number.ok_or(StoreError::NotFound)?,
                         params: store_values(step.values.clone())?,
                     }
                 }
@@ -199,15 +209,20 @@ impl Backend for StoreBackend {
         table: &'static TableInfo,
         key: &[Value],
     ) -> Result<Option<Vec<Value>>, StoreError> {
-        let number = self.numbers.tables.get(table.name);
-        let number = number.ok_or(StoreError::NotFound)?;
-        let (_, batches) = self.run(*number, key.to_vec())?;
+        let (number, columns) = self.numbers.row(table.name).ok_or(StoreError::NotFound)?;
+        let (_, batches) = self.run(number, key.to_vec())?;
         let mut rows = Vec::new();
         for batch in batches {
             let read = batch.rows.append_rows(&mut rows);
             read.map_err(|_| StoreError::Internal)?;
         }
-        Ok(rows.pop())
+        Ok(rows.pop().map(|values: Vec<Value>| {
+            let mut row = vec![Value::Null; table.columns.len()];
+            for (column, value) in columns.into_iter().zip(values) {
+                row[column] = value;
+            }
+            row
+        }))
     }
 
     fn submit(&self, batch: &ChangeBatch) -> Result<Submitted, StoreError> {
@@ -256,9 +271,13 @@ fn row_step(step: &RowStep) -> Result<store::RowStep, StoreError> {
     };
     let (op, set, add) = match &step.change {
         StagedRow::Inserted(row) => {
-            let row = row.iter().cloned().enumerate();
-            let others = row.filter(|(column, _)| !step.table.key.contains(column));
-            (Op::Insert, named(&others.collect::<Vec<_>>())?, Vec::new())
+            let others = row
+                .given()
+                .filter(|(column, _)| !step.table.key.contains(column));
+            let others: Vec<_> = others
+                .map(|(column, value)| (column, value.clone()))
+                .collect();
+            (Op::Insert, named(&others)?, Vec::new())
         }
         StagedRow::Updated { set, add } => {
             let add = add.iter().map(|(column, amount)| (name(*column), *amount));
