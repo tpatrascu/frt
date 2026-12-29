@@ -1,0 +1,7 @@
+CREATE TABLE tasks (
+    space BIGINT UNSIGNED,
+    id    BIGINT UNSIGNED,
+    title VARCHAR(200) NOT NULL,
+    done  BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (space, id)
+);

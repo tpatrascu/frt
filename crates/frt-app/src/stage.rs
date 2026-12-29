@@ -4,16 +4,26 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use fdb_query::types::{OrdValue, Value};
 
 use crate::backend::{
-    Backend, ChangeBatch, Previewed, PreviewedRow, RowStep, SqlStep, Statement, Step, Submitted,
+    Backend, ChangeBatch, Previewed, PreviewedRow, RowStep, SqlStep, Statement, Step, StoreError,
+    Submitted,
 };
 use crate::bundle::Version;
 use crate::command::{CommandError, DoneWhen, Result};
 use crate::overlay::{RowId, StageOverlay, StagedRow, added, change};
 use crate::staging::{NewRow, NewValues, SavedRow, Staging, TableInfo, TableKey};
+
+/// The pauses of a command while the store is busy. Afterwards, it gives up.
+pub const BUSY_PAUSES: [Duration; 3] = [
+    Duration::from_millis(20),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+];
 
 /// Collects the changes of a [`command`](crate::command), or of a form that stays open for a while.
 ///
@@ -29,6 +39,8 @@ use crate::staging::{NewRow, NewValues, SavedRow, Staging, TableInfo, TableKey};
 /// compiled. Only the store knows what it does, so `get` returns rows without its effect.
 pub struct Stage {
     backend: Arc<dyn Backend>,
+    /// The pauses while the store is busy. A form has none, because its thread draws the screen.
+    pauses: &'static [Duration],
     command: &'static str,
     done_when: DoneWhen,
     steps: Vec<Staged>,
@@ -86,7 +98,10 @@ fn row_ref(table: &TableInfo, key: &[Value]) -> RowRef {
 
 impl Stage {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
-        Self::for_command(backend, "", DoneWhen::Saved)
+        Self {
+            pauses: &[],
+            ..Self::for_command(backend, "", DoneWhen::Saved)
+        }
     }
 
     pub(crate) fn for_command(
@@ -96,12 +111,27 @@ impl Stage {
     ) -> Self {
         Self {
             backend,
+            pauses: &BUSY_PAUSES,
             command,
             done_when,
             steps: Vec::new(),
             last: HashMap::new(),
             read: BTreeMap::new(),
         }
+    }
+
+    /// Ask the store, and again if it is busy. Then it has not done anything yet.
+    fn ask<T>(
+        &self,
+        call: impl Fn(&dyn Backend) -> std::result::Result<T, StoreError>,
+    ) -> std::result::Result<T, StoreError> {
+        for pause in self.pauses {
+            match call(&*self.backend) {
+                Err(StoreError::Busy) => thread::sleep(*pause),
+                result => return result,
+            }
+        }
+        call(&*self.backend)
     }
 
     /// Whether there is nothing to save.
@@ -201,7 +231,7 @@ impl Stage {
         if batch.steps.is_empty() {
             return Ok(None);
         }
-        match self.backend.submit(&batch)? {
+        match self.ask(|backend| backend.submit(&batch))? {
             Submitted::Saved(version) => {
                 self.clear();
                 Ok(Some(version))
@@ -217,7 +247,7 @@ impl Stage {
         if batch.steps.is_empty() {
             return Ok(Vec::new());
         }
-        match self.backend.preview(&batch)? {
+        match self.ask(|backend| backend.preview(&batch))? {
             Previewed::Changes(rows) => Ok(rows),
             Previewed::Conflict(conflict) => Err(CommandError::Conflict(conflict)),
             Previewed::Rejected(rejected) => Err(CommandError::Rejected(rejected)),
@@ -243,7 +273,7 @@ impl Stage {
     fn saved(&mut self, table: &'static TableInfo, key: &[Value]) -> Result<&mut ReadRow> {
         let row = row_ref(table, key);
         if !self.read.contains_key(&row) {
-            let saved = self.backend.get(table, key)?;
+            let saved = self.ask(|backend| backend.get(table, key))?;
             let saved = saved.ok_or(CommandError::Missing { table: table.name })?;
             let noted = table.columns.iter().map(|_| AtomicBool::new(false));
             self.read.insert(

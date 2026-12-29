@@ -32,8 +32,8 @@ pub use channel::{
     MAX_OUTBOUND_BYTES, MAX_OUTBOUND_HANDLES, ProtocolEvent,
 };
 pub use event_loop::{
-    AppChannel, AppLoop, AppStream, ChannelId, IncomingCall, IncomingEvent, ServiceConfig,
-    ServiceContext, ServiceHandle, ServiceHandler, ServiceLoop,
+    AppChannel, AppLoop, AppStream, ChannelId, IncomingCall, IncomingEvent, PendingCall,
+    ServiceConfig, ServiceContext, ServiceHandle, ServiceHandler, ServiceLoop,
 };
 pub use frame::{
     CallError, Error, FLAG_CANCELLED, FLAG_END, FLAG_ERROR, FrameHeader, FrameKind, HEADER_LEN,

@@ -1,28 +1,21 @@
-//! Commands from end to end, with a real store in the same process.
+//! Commands from end to end, with a real store. `FRT_STORE` says where that is, see [`stores`].
 #![cfg(feature = "in-process-store")]
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
 use fdb_query::types::Value;
-use frt_app::store_backend::{StoreBackend, StorePackage};
+use frt_app::store_backend::StorePackage;
 use frt_app::{
-    Backend, Bundle, ChangeBatch, Command, CommandError, CommandRunner, ConflictKind, DoneWhen,
-    LiveTable, LocalViewSet, NewRow, Previewed, Reason, Stage, StagedRow, Step, StoreError,
-    Submitted, TableInfo, Version, command, ensure, execute,
+    Backend, ChangeBatch, Command, CommandError, CommandRunner, ConflictKind, DoneWhen, LiveTable,
+    LocalViewSet, NewRow, Previewed, Reason, Stage, StagedRow, Step, StoreError, Submitted,
+    TableInfo, Version, command, ensure, execute,
 };
-use frt_store::app::App;
-use frt_store::grant::{AppId, Grant, Limits, TableGrant};
-use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
-use frt_store::schema::StoreSchema;
-use frt_store::store::{Settings, Store};
-use frt_sync::crypto::DeviceKey;
-use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo, UniqueIndex};
-use frt_sync::tx_fdb::Defaults;
-use frt_sync::value::Value as StoreValue;
+use frt_store::grant::{Grant, Limits, TableGrant};
+use stores::{Place, SPACE, TestApp, TestStore};
+
+mod stores;
 
 mod schema {
     frt_app::schema!("tests/commands.sql");
@@ -118,76 +111,6 @@ fn nothing(_tx: &mut Stage, text: String) -> frt_app::Result {
 
 const TABLES: &[TableInfo] = schema::TABLES;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("frt_app_{}_{number}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn numbers(columns: impl IntoIterator<Item = usize>) -> Vec<ColumnNo> {
-    let numbers = columns.into_iter().map(|no| ColumnNo(no as u16));
-    numbers.collect()
-}
-
-/// The same tables for the store. `frt build` will do this later.
-fn store_schema() -> StoreSchema {
-    let text = |max_bytes| ColumnType::Text { max_bytes };
-    let column = |name: &str, ty, nullable| Column {
-        name: name.into(),
-        ty,
-        nullable,
-        indexable: true,
-    };
-    let id = |name| column(name, ColumnType::UInt64, false);
-    let tasks = Table {
-        name: "tasks".into(),
-        columns: vec![
-            id("space"),
-            id("id"),
-            column("title", text(100), false),
-            column("done", ColumnType::Bool, false),
-            column("owner", ColumnType::UInt64, true),
-            column("votes", ColumnType::Int64, false),
-        ],
-        key: numbers([0, 1]),
-    };
-    let history = Table {
-        name: "history".into(),
-        columns: vec![
-            id("space"),
-            id("id"),
-            id("task"),
-            column("who", ColumnType::UInt64, true),
-            column("note", text(100), true),
-        ],
-        key: numbers([0, 1]),
-    };
-    let unique = UniqueIndex {
-        name: "tasks_title".into(),
-        table: TableNo(0),
-        columns: numbers([0, 2]),
-    };
-    let defaults = Defaults::from([
-        ((TableNo(0), ColumnNo(3)), StoreValue::Bool(false)),
-        ((TableNo(0), ColumnNo(5)), StoreValue::Int64(0)),
-    ]);
-    let schema = Schema::new(vec![tasks, history], vec![unique]).unwrap();
-    StoreSchema::new(schema, defaults).unwrap()
-}
-
 fn grant() -> Grant {
     let tables = TABLES.iter().map(|table| {
         let names = |with_key: bool| {
@@ -218,12 +141,9 @@ fn package() -> StorePackage {
 
 /// A store with some tasks, and an app.
 struct World {
-    app: Arc<StoreBackend>,
-    _store: Store,
-    _dir: TempDir,
+    app: TestApp,
+    store: TestStore,
 }
-
-const SPACE: u64 = 7;
 
 fn id(id: u64) -> TaskId {
     TaskId { space: SPACE, id }
@@ -231,31 +151,10 @@ fn id(id: u64) -> TaskId {
 
 impl World {
     fn new() -> Self {
-        let dir = TempDir::new();
-        let me = Identity {
-            device: DeviceKey::from_u64_id(1),
-            person: Person(1),
-        };
-        let settings = Settings {
-            batch_rate: Rate {
-                per_second: 100_000,
-                burst: 100_000,
-            },
-            ..Settings::default()
-        };
-        let store = Store::open_unsynced(&dir.0, store_schema(), me, settings).unwrap();
-        let package = package();
-        let app: App = store
-            .install(AppId(1), &grant(), package.for_store())
-            .unwrap();
-        store.create_space(SPACE, me.device).unwrap();
-        store
-            .set_role(SPACE, me.person, Some(Role::Writer))
-            .unwrap();
+        let store = TestStore::new(Place::chosen(), SCHEMA.text);
         let world = Self {
-            app: Arc::new(StoreBackend::new(app, package, 1)),
-            _store: store,
-            _dir: dir,
+            app: store.install(1, &grant(), package()),
+            store,
         };
         let mut stage = world.stage();
         for (no, title) in [(1, "Paint"), (2, "Clean"), (3, "Cook")] {
@@ -269,7 +168,7 @@ impl World {
     }
 
     fn backend(&self) -> Arc<dyn Backend> {
-        Arc::clone(&self.app) as _
+        Arc::clone(&self.app.backend)
     }
 
     fn stage(&self) -> Stage {
@@ -281,10 +180,7 @@ impl World {
     }
 
     fn table<Q: frt_app::LiveQuery>(&self, query: Q) -> LiveTable<Q> {
-        let (version, change) = self.app.snapshot(&query).unwrap();
-        let mut table = LiveTable::new();
-        table.apply_bundle(Bundle { version, change }).unwrap();
-        table
+        self.app.table(query)
     }
 
     /// Title, done, owner and votes.
@@ -748,11 +644,7 @@ fn a_statement_does_not_disturb_what_was_read_before() {
             .update(id, |t| t.title(format!("{before} before")))
     }
     let package = StorePackage::new(TABLES, &[], &[ReadAndVote::INFO]);
-    let app = world
-        ._store
-        .open_app(AppId(1), package.for_store())
-        .unwrap();
-    let app: Arc<dyn Backend> = Arc::new(StoreBackend::new(app, package, 2));
+    let app = world.store.install(2, &grant(), package).backend;
     execute(&app, &ReadAndVote { id: id(1) }).unwrap();
     assert_eq!(world.task(1), Some(("0 before".into(), false, None, 1)));
     let mut tx = Stage::new(Arc::clone(&app));
@@ -775,8 +667,7 @@ fn a_statement_does_not_disturb_what_was_read_before() {
     assert_eq!(world.task(2), Some((title, false, None, 20)));
     // A package without this statement.
     let empty = StorePackage::new(&[], &[], &[]);
-    let app = world._store.open_app(AppId(1), empty.for_store()).unwrap();
-    let app: Arc<dyn Backend> = Arc::new(StoreBackend::new(app, empty, 3));
+    let app = world.store.install(3, &grant(), empty).backend;
     let unknown = execute(
         &app,
         &VoteInSql {
@@ -905,7 +796,7 @@ fn views_show_an_open_form_before_it_is_saved() {
     let tasks = set.add_source(AllTasks { space: SPACE });
     let votes = set.add_view(Votes {}, &[(&tasks).into()]).unwrap();
     let load = |set: &mut LocalViewSet, staged: Option<&Stage>| {
-        let (version, change) = world.app.snapshot(&AllTasks { space: SPACE }).unwrap();
+        let (version, change) = world.app.snapshot(&AllTasks { space: SPACE });
         let mut update = set.update(version).unwrap();
         update.bundle(&tasks, change);
         if let Some(stage) = staged {
@@ -996,10 +887,7 @@ fn a_new_row_needs_only_the_rights_for_its_values() {
             ..grant()
         };
         let package = StorePackage::new(&[], &[], &[]);
-        let app = world
-            ._store
-            .install(AppId(app), &grant, package.for_store());
-        let app: Arc<dyn Backend> = Arc::new(StoreBackend::new(app.unwrap(), package, 3));
+        let app = world.store.install(app, &grant, package).backend;
         execute(&app, &CreateWithVotes { id, votes: 4 })
     };
     run(2, id(8), &rights).unwrap();

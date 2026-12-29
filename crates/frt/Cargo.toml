@@ -17,3 +17,15 @@ frt-ipc.workspace = true
 frt-ui = { workspace = true, optional = true }
 getrandom = "0.4.4"
 libc = "0.2"
+
+[build-dependencies]
+frt-ipc-gen.workspace = true
+
+[dev-dependencies]
+# Panes with a real store. An app contains none of this.
+frt-app = { workspace = true, features = ["in-process-store"] }
+frt-app-schema.workspace = true
+frt-broker.workspace = true
+frt-sandbox.workspace = true
+frt-store.workspace = true
+frt-sync.workspace = true

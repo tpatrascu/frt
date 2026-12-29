@@ -38,6 +38,8 @@ A message has at most **64 KiB** (65,536 bytes inclusive of the 16-byte header, 
 
 **Errors** are a fixed list: `Denied`, `NotFound`, `Invalid`, `Busy`, `Conflict`, `TooLarge`, `Timeout`, `Revoked`, `Closed`, `Internal`. They contain no free text about other apps or hidden data. A detailed reason goes to the log of the service.
 
+**A call does not have to wait.** `start_unary` sends it and returns a pending call. Its owner can wait for the reply later, for a limited time or not at all. A channel that closes wakes its owner in the same way as a new event, so an app notices the end of a service without asking.
+
 ## 3. Interface definitions
 
 ### 3.1 The language

@@ -946,6 +946,15 @@ impl<T> Waiter<T> {
             g = self.cv.wait(g).unwrap();
         }
     }
+
+    /// `None` if nothing comes in this time.
+    fn wait_for(&self, time: Duration) -> Option<T> {
+        let g = self.state.lock().unwrap();
+        let (mut g, _) = (self.cv)
+            .wait_timeout_while(g, time, |value| value.is_none())
+            .unwrap();
+        g.take()
+    }
 }
 
 type UnaryResult = Result<(Vec<u8>, HandleSet), CallError>;
@@ -1109,8 +1118,8 @@ pub struct AppLoop {
 }
 
 impl AppLoop {
-    /// Spawn the app channel thread. `on_wake` is invoked whenever an event arrives (e.g. to wake
-    /// the UI thread).
+    /// Spawn the app channel thread. `on_wake` is invoked whenever an event arrives, and when the
+    /// other side has closed a channel (e.g. to wake the UI thread).
     pub fn spawn(on_wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let poller = Poller::new()?;
         let shared = Arc::new(AppShared {
@@ -1219,21 +1228,21 @@ impl AppChannel {
     pub fn close(&self) {
         self.shared.push(AppCmd::CloseChannel(self.id));
     }
-}
 
-impl ClientTransport for AppChannel {
-    type Stream = AppStream;
-
-    fn negotiated_version(&self) -> u16 {
-        self.handshake.wait().unwrap_or(0)
+    /// Whether calls can no longer work. It does not wait for the handshake.
+    pub fn is_closed(&self) -> bool {
+        let g = self.entry.lock().unwrap();
+        g.socket.is_none() || g.state.is_closed()
     }
 
-    fn call_unary(
+    /// Send a call and return at once. The caller asks for the reply when it suits, so that a user
+    /// interface never waits longer than it wants to. Only the handshake must be over already.
+    pub fn start_unary(
         &self,
         method: u16,
         payload: Vec<u8>,
         handles: HandleSet,
-    ) -> Result<(Vec<u8>, HandleSet), CallError> {
+    ) -> Result<PendingCall, CallError> {
         if self.handshake.wait().is_err() {
             return Err(CallError::Service(Error::Closed));
         }
@@ -1279,7 +1288,41 @@ impl ClientTransport for AppChannel {
         if need_sync {
             self.shared.push(AppCmd::SyncChannel(self.id));
         }
-        waiter.wait()
+        Ok(PendingCall { waiter })
+    }
+}
+
+/// A call from [`AppChannel::start_unary`] whose reply may not be there yet. Dropping it does not
+/// cancel the call.
+pub struct PendingCall {
+    waiter: Arc<Waiter<UnaryResult>>,
+}
+
+impl PendingCall {
+    pub fn wait(self) -> Result<(Vec<u8>, HandleSet), CallError> {
+        self.waiter.wait()
+    }
+
+    /// The reply, if it comes in this time. It is returned only once.
+    pub fn wait_for(&mut self, time: Duration) -> Option<Result<(Vec<u8>, HandleSet), CallError>> {
+        self.waiter.wait_for(time)
+    }
+}
+
+impl ClientTransport for AppChannel {
+    type Stream = AppStream;
+
+    fn negotiated_version(&self) -> u16 {
+        self.handshake.wait().unwrap_or(0)
+    }
+
+    fn call_unary(
+        &self,
+        method: u16,
+        payload: Vec<u8>,
+        handles: HandleSet,
+    ) -> Result<(Vec<u8>, HandleSet), CallError> {
+        self.start_unary(method, payload, handles)?.wait()
     }
 
     fn call_stream(
@@ -1461,11 +1504,12 @@ fn close_app_channel(
     }
 }
 
+/// Returns whether this has closed the channel, because the other side is gone.
 fn flush_app_channel(
     poller: &Poller,
     channels: &mut HashMap<ChannelId, SharedAppEntry>,
     cid: ChannelId,
-) {
+) -> bool {
     let closed = if let Some(arc) = channels.get(&cid) {
         let mut g = arc.lock().unwrap();
         let AppChannelEntry {
@@ -1475,7 +1519,7 @@ fn flush_app_channel(
             ..
         } = &mut *g;
         let Some(sock) = socket.as_ref() else {
-            return;
+            return false;
         };
         if state.is_closed() || state.flush_to_socket(sock).is_err() || state.is_closed() {
             true
@@ -1493,6 +1537,7 @@ fn flush_app_channel(
     if closed {
         close_app_channel(poller, channels, cid, CloseReason::PeerClosed);
     }
+    closed
 }
 
 fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + Send>) {
@@ -1518,8 +1563,8 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
             let cid = ChannelId(ev.u64);
             let flags = ev.events as i32;
 
-            if (flags & libc::EPOLLOUT) != 0 {
-                flush_app_channel(&poller, &mut channels, cid);
+            if (flags & libc::EPOLLOUT) != 0 && flush_app_channel(&poller, &mut channels, cid) {
+                on_wake();
             }
 
             // Drain all readable frames BEFORE acting on EPOLLHUP / EPOLLRDHUP.
@@ -1641,10 +1686,12 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
 
             if let Some(reason) = close_reason {
                 close_app_channel(&poller, &mut channels, cid, reason);
+                on_wake();
             } else if peer_closed
                 || (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0
             {
                 close_app_channel(&poller, &mut channels, cid, CloseReason::PeerClosed);
+                on_wake();
             }
         }
 
@@ -1694,7 +1741,9 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                         }
                     }
                     AppCmd::SyncChannel(cid) => {
-                        flush_app_channel(&poller, &mut channels, cid);
+                        if flush_app_channel(&poller, &mut channels, cid) {
+                            on_wake();
+                        }
                     }
                     AppCmd::CloseChannel(cid) => {
                         close_app_channel(&poller, &mut channels, cid, CloseReason::LocalClose);
@@ -1871,6 +1920,16 @@ mod tests {
             CallError::Service(Error::Timeout)
         );
 
+        // The caller can also look for the reply whenever it wants, and gets it once.
+        let mut slow = ch.start_unary(1, vec![], HandleSet::new()).unwrap();
+        assert!(slow.wait_for(Duration::ZERO).is_none());
+        assert!(slow.wait_for(Duration::from_millis(1)).is_none());
+        let ended = slow.wait_for(Duration::from_secs(10)).unwrap();
+        assert_eq!(ended.unwrap_err(), CallError::Service(Error::Timeout));
+        assert!(slow.wait_for(Duration::ZERO).is_none());
+        let fast = ch.start_unary(0, b"later".to_vec(), HandleSet::new());
+        assert_eq!(fast.unwrap().wait().unwrap().0, b"later");
+
         // 5. Coalesced event wakes app and sends only once until re-armed
         ch.call_unary(4, vec![], HandleSet::new()).unwrap();
         let ev = ch.recv_event().expect("coalesced event");
@@ -1885,6 +1944,9 @@ mod tests {
         ch.call_unary(4, vec![], HandleSet::new()).unwrap();
         assert_eq!(ch.recv_event().unwrap().event_id, 7);
 
+        assert!(!ch.is_closed());
+        while woke.try_recv().is_ok() {}
+
         // 6. Final message sent immediately before close() MUST still be delivered!
         let (last, _) = ch.call_unary(3, vec![], HandleSet::new()).unwrap();
         assert_eq!(last, b"last-words");
@@ -1893,6 +1955,10 @@ mod tests {
             ch.call_unary(0, vec![], HandleSet::new()).unwrap_err(),
             CallError::Service(Error::Closed)
         );
+        // No event came, so only the end can have woken the app.
+        woke.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(ch.is_closed());
+        assert!(ch.start_unary(0, vec![], HandleSet::new()).is_err());
 
         app.shutdown();
         service.shutdown();

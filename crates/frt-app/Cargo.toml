@@ -10,9 +10,20 @@ arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 fdb-query.workspace = true
 frt-app-macros.workspace = true
+frt-ipc = { workspace = true, features = ["arrow"] }
 frt-items.workspace = true
 frt-store = { workspace = true, optional = true }
 frt-sync = { workspace = true, optional = true }
+
+[build-dependencies]
+frt-ipc-gen.workspace = true
+
+[dev-dependencies]
+# Some tests use a store in its real sandbox. An app contains none of this.
+frt-app-schema.workspace = true
+frt-broker.workspace = true
+frt-sandbox.workspace = true
+libc = "0.2"
 
 [features]
 # A store in the same process, only for tests. An app never contains the store.

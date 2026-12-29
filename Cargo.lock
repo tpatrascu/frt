@@ -797,7 +797,13 @@ version = "0.1.0"
 dependencies = [
  "frt-app",
  "frt-app-macros",
+ "frt-app-schema",
+ "frt-broker",
  "frt-ipc",
+ "frt-ipc-gen",
+ "frt-sandbox",
+ "frt-store",
+ "frt-sync",
  "frt-ui",
  "getrandom",
  "libc",
@@ -811,9 +817,15 @@ dependencies = [
  "arrow-schema",
  "fdb-query",
  "frt-app-macros",
+ "frt-app-schema",
+ "frt-broker",
+ "frt-ipc",
+ "frt-ipc-gen",
  "frt-items",
+ "frt-sandbox",
  "frt-store",
  "frt-sync",
+ "libc",
 ]
 
 [[package]]
@@ -868,6 +880,7 @@ dependencies = [
  "frt-broker",
  "frt-items",
  "frt-package",
+ "frt-sandbox",
  "frt-store",
  "frt-sync",
  "getrandom",

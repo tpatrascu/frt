@@ -12,12 +12,16 @@ pub mod backend;
 pub mod background;
 pub mod btree;
 pub mod bundle;
+pub mod channels;
 pub mod command;
+pub mod live;
 pub mod local;
 pub mod marks;
 pub mod overlay;
 pub mod query;
+pub mod remote;
 pub mod row;
+pub mod rows;
 pub mod source;
 pub mod stage;
 pub mod staging;
@@ -31,6 +35,7 @@ pub mod window;
 mod check;
 mod chunk;
 mod macros;
+mod message;
 
 #[cfg(test)]
 mod table_tests;
@@ -46,10 +51,12 @@ pub use backend::{
 pub use background::{Preparation, PreparedUpdate, Worker};
 pub use btree::CountedBTree;
 pub use bundle::{Batch, BatchId, Bundle, BundleError, Change, ChangeSummary, ChangedRow, Version};
+pub use channels::Channels;
 pub use command::{
     Command, CommandError, CommandInfo, CommandRunner, DoneWhen, MAX_RETRIES, Result, Saved,
     execute,
 };
+pub use live::{EndedQuery, LiveBundle, LiveKey, LivePart, LiveQueries, Taken};
 pub use local::{DEFAULT_MEMORY_BYTES, LocalViewTable, ViewError, ViewState};
 pub use macros::{command, live_query, local_view, queries, query, schema};
 pub use marks::Numbers;
@@ -58,9 +65,11 @@ pub use query::{
     Condition, KeyPart, LiveQuery, Query, QueryInfo, QueryKind, SingleQuery, Source, StagedColumns,
     Test, ViewQuery, WindowedQuery,
 };
+pub use remote::{Connector, NoStore, Remote};
 pub use row::{Column, ColumnMask, OrdValue, Row, RowKeyId, ToRowKeyId};
+pub use rows::{Rows, read};
 pub use source::{SourceReport, ViewSource};
-pub use stage::{Stage, TrackedRow};
+pub use stage::{BUSY_PAUSES, Stage, TrackedRow};
 pub use staging::{Counter, NewRow, NewValues, SavedRow, Schema, Staging, TableInfo, TableKey};
 pub use table::LiveTable;
 pub use value::{FromColumn, Timestamp, ToValue};

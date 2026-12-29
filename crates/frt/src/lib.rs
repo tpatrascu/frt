@@ -9,11 +9,13 @@
 mod action;
 mod app;
 mod connection;
+mod database;
 #[cfg(feature = "ui")]
 mod pane;
 
 pub use action::Action;
 pub use app::{App, run};
+pub use database::{Database, DatabaseInfo, Running};
 pub use frt_app::*;
 /// The start of an app: a function that says which panes there are. It becomes `main`.
 ///
@@ -28,7 +30,7 @@ pub use frt_app_macros::app;
 #[cfg(feature = "ui")]
 pub use frt_ui as ui;
 #[cfg(feature = "ui")]
-pub use pane::{Cx, Live, Pane};
+pub use pane::{Cx, Live, Pane, PaneRows};
 
 /// A new number for the key of a row. Two devices never choose the same, as far as anybody will
 /// notice.

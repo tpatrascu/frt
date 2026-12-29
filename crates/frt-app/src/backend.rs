@@ -6,9 +6,10 @@ use std::fmt;
 
 use fdb_query::types::{DataType, Value};
 
-use crate::bundle::Version;
+use crate::bundle::{Batch, Version};
 use crate::command::DoneWhen;
 use crate::overlay::StagedRow;
+use crate::query::QueryInfo;
 use crate::staging::TableInfo;
 
 /// The connection to a store. Commands use it on their own thread, so it may wait.
@@ -20,6 +21,17 @@ pub trait Backend: Send + Sync {
         table: &'static TableInfo,
         key: &[Value],
     ) -> Result<Option<Vec<Value>>, StoreError>;
+
+    /// The rows of a `query!`, in batches that need no release. See [`read`](crate::read()).
+    fn query(
+        &self,
+        query: &QueryInfo,
+        values: Vec<Value>,
+    ) -> Result<(Version, Vec<Batch>), StoreError> {
+        // Those that only stand in for a store in a test often have no rows.
+        _ = (query, values);
+        Err(StoreError::NotFound)
+    }
 
     /// Save everything or nothing.
     fn submit(&self, batch: &ChangeBatch) -> Result<Submitted, StoreError>;
@@ -174,6 +186,29 @@ pub enum StoreError {
     Closed,
     /// A problem of the store or the device.
     Internal,
+}
+
+impl TableInfo {
+    /// The row in the result of the query that reads one by its key. `columns` says where each of
+    /// its columns is in the table.
+    pub(crate) fn row(
+        &self,
+        columns: &[usize],
+        batches: &[Batch],
+    ) -> Result<Option<Vec<Value>>, StoreError> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            let read = batch.rows.append_rows(&mut rows);
+            read.map_err(|_| StoreError::Internal)?;
+        }
+        Ok(rows.pop().map(|values: Vec<Value>| {
+            let mut row = vec![Value::Null; self.columns.len()];
+            for (&column, value) in columns.iter().zip(values) {
+                row[column] = value;
+            }
+            row
+        }))
+    }
 }
 
 impl fmt::Display for Conflict {

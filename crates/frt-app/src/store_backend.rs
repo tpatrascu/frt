@@ -38,6 +38,7 @@ const RESULT_BYTES: u64 = 1 << 20;
 pub struct StorePackage {
     /// Those that run once, then the live ones, which also run once here.
     queries: Vec<StoreQuery>,
+    live: Vec<StoreQuery>,
     statements: Vec<StoreQuery>,
     numbers: Numbers,
 }
@@ -70,6 +71,7 @@ impl From<Numbers> for StorePackage {
             queries: store_queries(&all.queries)
                 .chain(store_queries(&all.live))
                 .collect(),
+            live: store_queries(&all.live).collect(),
             statements: store_queries(&all.statements).collect(),
             numbers,
         }
@@ -126,10 +128,16 @@ impl StorePackage {
         Numbers::from(database).into()
     }
 
+    /// For a [`Remote`](crate::Remote) to the store with this package.
+    pub fn numbers(&self) -> &Numbers {
+        &self.numbers
+    }
+
     /// For [`Store::install`](frt_store::store::Store::install).
     pub fn for_store(&self) -> Package<'_> {
         Package {
             queries: &self.queries,
+            live: &self.live,
             statements: &self.statements,
             ..Package::default()
         }
@@ -211,18 +219,16 @@ impl Backend for StoreBackend {
     ) -> Result<Option<Vec<Value>>, StoreError> {
         let (number, columns) = self.numbers.row(table.name).ok_or(StoreError::NotFound)?;
         let (_, batches) = self.run(number, key.to_vec())?;
-        let mut rows = Vec::new();
-        for batch in batches {
-            let read = batch.rows.append_rows(&mut rows);
-            read.map_err(|_| StoreError::Internal)?;
-        }
-        Ok(rows.pop().map(|values: Vec<Value>| {
-            let mut row = vec![Value::Null; table.columns.len()];
-            for (column, value) in columns.into_iter().zip(values) {
-                row[column] = value;
-            }
-            row
-        }))
+        table.row(&columns, &batches)
+    }
+
+    fn query(
+        &self,
+        query: &QueryInfo,
+        values: Vec<Value>,
+    ) -> Result<(Version, Vec<Batch>), StoreError> {
+        let number = self.numbers.query(query).ok_or(StoreError::NotFound)?;
+        self.run(number, values)
     }
 
     fn submit(&self, batch: &ChangeBatch) -> Result<Submitted, StoreError> {
@@ -267,7 +273,7 @@ fn row_step(step: &RowStep) -> Result<store::RowStep, StoreError> {
     let named = |columns: &[(usize, Value)]| {
         let (places, values): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
         let values = store_values(values)?;
-        Ok(places.into_iter().map(name).zip(values).collect())
+        Ok::<_, StoreError>(places.into_iter().map(name).zip(values).collect())
     };
     let (op, set, add) = match &step.change {
         StagedRow::Inserted(row) => {

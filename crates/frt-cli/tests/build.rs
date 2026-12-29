@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use common::{Ran, TempDir, cargo, files, frt_build, kept, new_app, package, run, write_small_app};
 use frt_broker::{AppPhase, Broker, BrokerPaths, Choices};
 use frt_package::parse_manifest;
+use frt_sandbox::systemd::StdioMode;
 
 fn build(config: &Path, app: &Path, options: &[&str]) -> Ran {
     let arguments = [&["build"], options].concat();
@@ -99,24 +100,8 @@ fn the_broker_starts_a_new_app_with_exactly_its_needs() {
         assert!(!names.contains(&tests), "{tests}");
     }
 
-    // A real broker, with a real sandbox.
     let home = folder.0.join("home");
-    std::fs::create_dir(&home).unwrap();
-    let programs = PathBuf::from(env!("CARGO_BIN_EXE_frt"));
-    let program = |name| {
-        let path = programs.with_file_name(name);
-        assert!(
-            path.exists(),
-            "build {name} first, for example with `cargo test --workspace`"
-        );
-        path
-    };
-    let paths = BrokerPaths::with_defaults(
-        program("frt-launch"),
-        program("frt-escape"),
-        program("frt-store-host"),
-    );
-    let broker = Broker::open(&home, paths).unwrap();
+    let broker = broker(&home);
     let offer = broker.offer(&path).unwrap();
     assert!(offer.new_publisher() && offer.unavailable().is_empty());
     assert_eq!(*offer.manifest(), manifest);
@@ -152,6 +137,26 @@ fn the_broker_starts_a_new_app_with_exactly_its_needs() {
     assert!(exit.is_none(), "{exit:?}");
     drop(broker);
     frt_package::remove_readonly_tree(&home).unwrap();
+}
+
+/// A real broker, with a real sandbox.
+fn broker(home: &Path) -> Broker {
+    std::fs::create_dir(home).unwrap();
+    let programs = PathBuf::from(env!("CARGO_BIN_EXE_frt"));
+    let program = |name| {
+        let path = programs.with_file_name(name);
+        assert!(
+            path.exists(),
+            "build {name} first, for example with `cargo test --workspace`"
+        );
+        path
+    };
+    let paths = BrokerPaths::with_defaults(
+        program("frt-launch"),
+        program("frt-escape"),
+        program("frt-store-host"),
+    );
+    Broker::open(home, paths).unwrap()
 }
 
 #[test]
@@ -249,4 +254,144 @@ fn the_same_source_gives_the_same_package() {
     let different =
         "  manifest.toml is different\n  bin/app is different\n  queries.sql is different";
     assert!(err.ends_with(different), "{err}");
+
+    // In a folder with everything compiled, this takes the least time.
+    it_changes_rows_in_its_sandbox(&folder.0, &config, app);
+}
+
+/// What the app does there. Its first argument says which part, and the second one is the space.
+const WORK: &str = r##"
+#[frt::app]
+fn small(app: &mut App) {
+    app.on_start(work);
+}
+
+fn work(app: &frt::Running) {
+    let arguments: Vec<String> = std::env::args().collect();
+    let space = arguments[2].parse().unwrap();
+    let tasks = app.database(&SCHEMA);
+    let create = |id: u64, title: &str| {
+        let (id, title) = (TaskId { space, id }, title.to_owned());
+        tasks.run(Create { id, title })
+    };
+    let mut live = tasks.take_live().unwrap();
+    assert!(tasks.take_live().is_none());
+    live.add(&OpenTasks { space }).unwrap();
+    let mut table = frt::LiveTable::<OpenTasks>::new();
+    let mut show = |count: usize| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while table.needs_snapshot() || table.len() != count {
+            assert!(std::time::Instant::now() < end, "{} rows", table.len());
+            let time = std::time::Duration::from_secs(1);
+            if let frt::Taken::Bundle(bundle) = live.next(&table.take_released(), time) {
+                for part in bundle.parts {
+                    let (version, change) = (bundle.version, part.change);
+                    table.apply_bundle(frt::Bundle { version, change }).unwrap();
+                }
+            }
+            assert!(live.take_ended().is_empty());
+        }
+        let titles = table.rows(0..3).map(|(_, row)| row.title().to_owned());
+        println!("{count}: {}", titles.collect::<Vec<_>>().join(", "));
+    };
+    match &*arguments[1] {
+        "first" => {
+            show(0);
+            create(1, "Paint").unwrap();
+            create(2, "Clean").unwrap();
+            show(2);
+            let again = create(2, "Clean").unwrap_err();
+            println!("{again}");
+            tasks.run(Finish { id: TaskId { space, id: 1 } }).unwrap();
+            show(1);
+        }
+        "stores end" => {
+            show(1);
+            for id in 10..210 {
+                create(id, "One of many").unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            show(201);
+        }
+        "stay" => return show(201),
+        "panic" => panic!("on purpose"),
+        other => panic!("{other}"),
+    }
+    std::process::exit(0);
+}
+"##;
+
+fn it_changes_rows_in_its_sandbox(folder: &Path, config: &Path, app: &Path) {
+    write_small_app(app);
+    let source = std::fs::read_to_string(app.join("src/main.rs")).unwrap();
+    let (commands, _) = source.split_once("#[frt::app]").unwrap();
+    let source = commands.replace("use frt::{Action, App, Query,", "use frt::{App,");
+    std::fs::write(app.join("src/main.rs"), source + WORK).unwrap();
+    let project =
+        "[app]\nname = \"Rows\"\nversion = 1\n\n[database.tasks]\ndefines = \"schema.sql\"\n";
+    std::fs::write(app.join("frt.toml"), project).unwrap();
+    build(config, app, &[]).success();
+
+    let home = folder.join("home");
+    let broker = broker(&home);
+    let offer = broker.offer(app.join("target/frt/rows-1.frt")).unwrap();
+    let id = broker.accept(offer, Choices::default()).unwrap();
+    let database = broker.state().unwrap().databases[0].id;
+    broker.create_space(database, 7).unwrap();
+    broker.set_role(database, 7, Some(1)).unwrap();
+    let start = |part: &str| {
+        let arguments = [part, "7"].map(Into::into).to_vec();
+        broker.start_app_with(id, arguments, StdioMode::Piped)
+    };
+    let finished = |launch: u64| {
+        let exit = broker.wait_exit(launch, Duration::from_secs(60)).unwrap();
+        if exit.is_none() {
+            // Its output ends together with it.
+            broker.close_app(launch).unwrap();
+        }
+        let (out, err) = broker.take_app_output(launch);
+        let exit = exit.unwrap_or_else(|| panic!("it does not end: {out}{err}"));
+        assert!(exit.status.success(), "{exit:?}\n{out}\n{err}");
+        out
+    };
+    assert_eq!(
+        finished(start("first").unwrap()),
+        "0: \n2: Paint, Clean\nthe row in 'tasks' exists already\n1: Clean\n"
+    );
+
+    // It only notices that some commands take longer.
+    let launch = start("stores end").unwrap();
+    let name: String = database.iter().map(|byte| format!("{byte:02x}")).collect();
+    let mut stores = Vec::new();
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(300));
+        let end = Instant::now() + Duration::from_secs(20);
+        let store = loop {
+            assert!(Instant::now() < end, "there is no new store");
+            let store = broker.store_pid(&name).filter(|pid| !stores.contains(pid));
+            if let Some(store) = store {
+                break store;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: it only sends a signal to a process that this test has started.
+        assert_eq!(unsafe { libc::kill(store as i32, libc::SIGKILL) }, 0);
+        stores.push(store);
+    }
+    let out = finished(launch);
+    assert_eq!(out, "1: Clean\n201: Clean, One of many, One of many\n");
+
+    // It must not stay without its work.
+    let launch = start("panic").unwrap();
+    let exit = broker.wait_exit(launch, Duration::from_secs(60)).unwrap();
+    assert_eq!(exit.expect("it still runs").status.code(), Some(101));
+
+    // An app without anything to do ends when the user closes it.
+    let launch = start("stay").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(broker.app_phase(launch).unwrap(), Some(AppPhase::Running));
+    broker.close_app(launch).unwrap();
+    assert_eq!(finished(launch), "201: Clean, One of many, One of many\n");
+    drop(broker);
+    frt_package::remove_readonly_tree(&home).unwrap();
 }

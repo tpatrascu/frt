@@ -132,7 +132,26 @@ $ frt build
 - **The package contains** the program, `schema.sql`, the queries, and everything in `assets/`, `interfaces/` and `migrations/`, except files whose name begins with a dot. Links are refused.
 - **Hints are not errors:** an app without a test, `delete` without a reason in `frt.toml`, a program above 30 MB, and an [expensive live query](frt_store.md#41-at-installation).
 
-**Threads.** The library starts three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
+### 2.5 Threads and the connection to the store
+
+**Threads.** The library has three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
+
+- **The UI thread never waits for the store.** It takes the changes that have arrived. If there are none yet, it draws without them and is woken later. Connecting happens on a thread that exists only as long as there is no connection.
+- **Work at the start** has a thread of its own: `app.on_start(|running| …)`. `running.database(&SCHEMA)` is the database with these tables. It runs commands, reads a `query!` once, and gives out the live queries. If this work panics, the app ends.
+- **`read` copies the rows** of a `query!`. Only live queries use the shared memory in place.
+- When the runtime stops the app, commands that were already started are still saved, within the time that the runtime gives.
+
+**The app asks the broker for a database** by its name in `frt.toml`, when it first uses it. `#[frt::app]` reads the names when the app is compiled.
+
+**If the store ends:**
+
+1. The library asks the broker for new channels, at once and then with pauses of 1 to 60 seconds.
+2. A command that had no answer is sent again with the same number, so it is saved once. After three stores have ended during the same command, it fails with `Closed`. A store that ends while it is starting counts as well.
+3. Each `LiveTable` keeps its rows until the first bundle of the new store, which replaces them.
+
+If the broker answers that the right is gone, the lists are emptied and the app gets the reason. If the broker itself has ended, the app ends.
+
+**If the store is busy,** a command waits 20, 50 and 100 ms, and then fails with `Busy`. A form that is open in the user interface does not wait: it gets the answer at once.
 
 ## 3. Queries
 
@@ -333,7 +352,8 @@ The library handles most of it. These cases reach the app, and the compiler dema
 | Case | Library | App |
 | --- | --- | --- |
 | Too many changes waited | Loads a snapshot, keeps scroll position and focus | Notices nothing |
-| Store ended | Connects again, repeats changes that had no answer | Notices nothing |
+| Store ended | [Connects again](#25-threads-and-the-connection-to-the-store), repeats changes that had no answer | Notices nothing |
+| Store busy | A command tries again for 170 ms | Gets `Busy` afterwards |
 | Right revoked | Empties the affected lists and explains why | Can offer something else |
 | Row deleted while it is displayed | Shows it in grey ([4.4](frt_ui.md#44-when-rows-move-under-the-pointer)) | |
 | Reference leads nowhere | `Option` in the row type | Must decide what to show |

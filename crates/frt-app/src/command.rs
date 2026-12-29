@@ -6,6 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use crate::backend::{Backend, Conflict, Rejected, Statement, StoreError};
 use crate::bundle::Version;
@@ -221,7 +222,16 @@ impl CommandRunner {
         _ = jobs.send(Box::new(job));
     }
 
-    /// Run a command and wait for its result, for tests and tools.
+    /// Wait until all commands that were given to it so far are done, but at most for this time.
+    /// Returns whether they are.
+    pub fn finish(&self, time: Duration) -> bool {
+        let (sender, done) = channel();
+        let jobs = self.jobs.as_ref().expect("only dropping takes it");
+        _ = jobs.send(Box::new(move |_| _ = sender.send(())));
+        done.recv_timeout(time).is_ok()
+    }
+
+    /// Run a command and wait for its result. The user interface uses [`run`](CommandRunner::run).
     pub fn run_and_wait<C: Command>(&self, command: C) -> Result<Saved> {
         let (sender, result) = channel();
         self.run(command, move |result| _ = sender.send(result));

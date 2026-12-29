@@ -1,10 +1,13 @@
 //! A pane: elements that show the rows of live queries, and start commands.
 
+use std::time::Duration;
+
 use frt_app::private::Value;
-use frt_app::{LiveQuery, QueryInfo};
+use frt_app::{BatchId, Bundle, LiveKey, LiveQueries, LiveQuery, QueryInfo, StoreError, Taken};
 use frt_ui::{
-    BindingTable, CpuLayerRenderer, FrameDriver, HostConfig, KeyedList, KeyedListConfig,
-    LiveQueryId, MasonryHost, RawWidget, RootWidget, RowSlotBuilder, ToRowKeyId,
+    BindingTable, CpuLayerRenderer, FrameDriver, FrameSource, GroupBundle, GroupBundlePart,
+    HostConfig, KeyedList, KeyedListConfig, LiveQueryId, MasonryHost, RawWidget, RootWidget,
+    RowSlotBuilder, TakeOutcome, ToRowKeyId,
 };
 
 use crate::Action;
@@ -95,6 +98,18 @@ impl Pane {
         &self.cx.live
     }
 
+    /// Follow its queries, for [`FrameDriver::on_frame`].
+    pub fn follow(&self, mut queries: LiveQueries) -> Result<PaneRows, StoreError> {
+        let keys = self.live().iter().map(|live| {
+            let key = queries.add_values(&live.query, live.params.clone())?;
+            Ok((key, live.id))
+        });
+        Ok(PaneRows {
+            keys: keys.collect::<Result<_, StoreError>>()?,
+            queries,
+        })
+    }
+
     /// Lay it out for a window. The driver takes the rows, and draws.
     pub fn into_driver(
         self,
@@ -107,5 +122,51 @@ impl Pane {
             register(&mut driver);
         }
         driver
+    }
+}
+
+/// The rows of a pane. Each frame takes what has changed since the last one, and never waits for the
+/// store longer than its budget.
+#[derive(Debug)]
+pub struct PaneRows {
+    queries: LiveQueries,
+    keys: Vec<(LiveKey, LiveQueryId)>,
+}
+
+impl PaneRows {
+    fn id(&self, key: LiveKey) -> Option<LiveQueryId> {
+        let mut keys = self.keys.iter();
+        keys.find(|(known, _)| *known == key).map(|(_, id)| *id)
+    }
+
+    /// Queries that show nothing new anymore, and why. The pane tells the user.
+    pub fn take_ended(&mut self) -> Vec<(LiveQueryId, StoreError)> {
+        let ended = self.queries.take_ended();
+        let ended = ended.into_iter();
+        ended
+            .filter_map(|ended| Some((self.id(ended.key)?, ended.why)))
+            .collect()
+    }
+}
+
+impl FrameSource for PaneRows {
+    fn take(&mut self, released: &[BatchId], deadline: Duration) -> TakeOutcome {
+        let bundle = match self.queries.take(released, deadline) {
+            Taken::Nothing => return TakeOutcome::NoChanges,
+            Taken::Later => return TakeOutcome::TimedOut,
+            Taken::Bundle(bundle) => bundle,
+        };
+        let version = bundle.version;
+        let parts = bundle.parts.into_iter().filter_map(|part| {
+            let change = part.change;
+            Some(GroupBundlePart {
+                query_id: self.id(part.key)?,
+                bundle: Bundle { version, change },
+            })
+        });
+        TakeOutcome::Ready(GroupBundle {
+            version,
+            parts: parts.collect(),
+        })
     }
 }

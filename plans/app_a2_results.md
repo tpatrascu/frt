@@ -1,6 +1,6 @@
 # App library A2 results
 
-Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to C are described here. D to H are not implemented.
+Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to C and F are described here. D, E, G and H are not implemented.
 
 ## Phase A — Tool, new project, key
 
@@ -84,3 +84,35 @@ The app of `frt new`, with nothing else running, on 16 cores:
 The package has 9.7 MB. Linking needs 1.8 GB of memory.
 
 **Almost all of the 113 s is one thread that optimizes the whole program,** including the user interface. The needs are only exact because of that, so it cannot simply be switched off. For a package this is acceptable. For `frt run` in A4 it is not: a restart after each change needs the ordinary profile, and could take the needs from the last `frt build`. The tests of this phase use a lower optimization, which changes no needs.
+
+## Phase F — The channel to the store
+
+### Choices
+
+- **[`Remote`](../crates/frt-app/src/remote.rs) is the `Backend` of an installed app.** It reads rows, submits, previews and queries over the `Database` channel. [`LiveQueries`](../crates/frt-app/src/live.rs) is the group of live queries over the `LiveGroup` channel. The app and the store generate their code from the same `store.frt`, so an app contains nothing of the store.
+- **A live query never waits.** `take` returns a bundle, or that there is nothing, or that something is on its way. For that, `frt-ipc` has calls whose reply is [picked up later](../specs/frt_ipc.md#2-channels), and a channel that closes wakes its owner.
+- **A batch keeps its number when it is sent again.** A store that has saved it already answers with the same version. If three stores end during one command, it fails with `Closed`. If the right is gone after the batch was sent, the answer is also `Closed` and not `Denied`, because it may have been saved.
+- **A link is given up as soon as one call says that the store has ended.** Before, all three tries could go to the same dead store, because the socket closes a moment later. The random runs found this.
+- **The number of the link is part of each batch number in the app.** Two stores use the same numbers for different memory. A table that lets go of an old batch must not free a new one.
+- **`Busy` waits only in commands.** A form in the user interface gets the answer at once, because its thread must not sleep.
+- **`#[frt::app]` reads the names of the databases from `frt.toml`** when the app is compiled, and the compiler runs it again when the file changes. It is only a small reader. `frt build` still checks the file strictly.
+- **`App::on_start` and `Running` are new.** Until the UI service of U2 exists, this is how an app does something in the sandbox. `Pane::follow` connects a pane with live queries, and a [test](../crates/frt/tests/pane.rs) draws it without a window.
+- **A store that ends while it is starting is only one of three tries.** The broker refuses the waiting requests then, although it starts another store. **If the work of `on_start` panics, the app ends.** The first run in the real sandbox showed both: a command failed because of one unlucky moment, and then the app stayed without its work.
+- **Corrected from phase A:** the app ended at any event of the broker, also when it was only told that a right is gone. Now it ends when the broker says so, or when the broker is gone.
+
+### Different from the plan
+
+- **`frt-b1-app` still exists.** The tests of the broker need it for things that `frt` does not let an app do: wrong messages, floods of calls, and numbers of queries that do not exist. Y3 also changes these tests at the moment. An app that is written with `frt` is now tested [next to it](../crates/frt-cli/tests/build.rs). What remains is to move those broker tests that do nothing unusual.
+- **The library asks for a new store itself,** with pauses of 1 to 60 seconds. The broker has no event for it.
+
+### Verification
+
+- **All 17 tests with a store pass in three ways:** in the process of the test, behind channels, and with the store in its real sandbox (`FRT_STORE=process`). The plan has 16. One was added in phase B.
+- **[Random runs](../crates/frt-app/tests/remote.rs)** do the same 150 steps with a store that is called directly and with one behind channels, which is killed now and then. Results, previews, conflicts and the rows of all live queries are equal. 57 repeats with other seeds pass, while a compiler used the other processors.
+- Commands go on while the store is killed 15 times. The row has exactly one vote for each command that was reported as saved.
+- A store that follows a script answers late, in another order, or not at all. Each call of the user interface returns within 100 ms, although it is a debug build.
+- **[An app from `frt build`](../crates/frt-cli/tests/build.rs)** runs in the real sandbox of the broker: it inserts and changes rows, gets the error for a row that exists, and sees its live query change. A second start inserts 200 rows while its store is killed three times. All 200 are there once. A third one sees them, and ends when the user closes it.
+- **Nine planted mistakes** are each noticed by a test, for example a new number for a batch that is sent again, or memory that is never given back. Two of them needed a new test first.
+- A store in the sandbox allows 500 ms for a batch. Without optimization and next to a compiler, that was once too short. The tests repeat a command after exactly this answer, because nothing was saved then.
+- **All checks as in phase A** pass: the tests of the whole workspace, `fmt`, `clippy`, the documentation, and 2,000 runs of `app-views`. The broker tests ran alone, also the one that measures time. `scope_and_bwrap` of `frt-launch` failed once next to a compiler and passed when it was repeated.
+- An app still contains neither the store nor the storage of fdb. Only tests do, so the check is `cargo tree -e normal,build`.
