@@ -100,3 +100,42 @@ More than the exit check asks for:
 | `the_user_interface_never_waits` of `frt-app` | Exceeded its time limit next to other work. Passed three times out of three alone |
 | `memory` of `frt-store` | `/tmp` was full. Passed with enough space |
 | `frt-app-macros` | The script that ran the programs did not name the folder of the compiler's library. All 11 passed with it |
+
+## C — Layers and frames
+
+New in `frt-shell`: `clock.rs`, which says when a picture will be seen, and `tests/frames.rs`. Layers, parents, colours, cutting off and the checks were already there since phase A. Our own compositor has a fixed rhythm now, with any time between two pictures, and says when each was seen.
+
+| Exit check | Result |
+| --- | --- |
+| 20 layers change all at once, 10,000 times. No picture shows two states | Passed: 4 apps with 2,500 states each, and every picture of the compositor is looked at |
+| An app that needs 200 ms per frame does not slow down the pane next to it | Passed: in six runs, the fast one used at least 281 of 282 refreshes |
+| A single changed row reaches the screen in the next frame | Passed: 0 of 80 rows came later, in every run. The changes come at any moment between two refreshes |
+
+More than the exit check asks for:
+
+- **`Frame` says the right time:** 81 to 90 of 99 pictures were seen exactly when it was promised, at most 3 of them later, the others earlier.
+- **An app that asks for frames and draws nothing** causes no work after the first answer.
+- **On GNOME, with the locked UI service,** a layer that changes 200 times with a pause before each, and 200 times without one:
+
+| Milliseconds: median, 95%, longest | With pauses | Without a pause |
+| --- | --- | --- |
+| The app waits for `Frame` | 1.4, 3.0, 5.1 | 1.3, 2.7, 4.7 |
+| From the change until it is seen | 3.3, 7.3, 58.1 | 15.4, 16.6, 19.0 |
+| Seen earlier than promised | 9.4, 17.3, 18.3 | 0.0, 1.2, 3.2 |
+
+The error after a pause comes from this desktop and not from our clock. Without a screen it has no rhythm while it rests, and draws at once: the pictures are then spread evenly between two refreshes. **What a real screen does there is measured in phase J.**
+
+| Decided while building | Why |
+| --- | --- |
+| **An app that has nothing on its way gets `Frame` at once.** The desktop is only asked when a commit is on its way | Before, it had to wait for the desktop first, and then its picture came one refresh later than possible. With this mistake planted, the test finds 80 of 80 rows late, and 0 of 80 without it |
+| A picture counts as reachable until a quarter of a refresh before it is seen | The desktop puts it together a few milliseconds earlier |
+| `Why::InUse` is gone: an app may draw into a buffer that is still visible | It spoils only its own picture, and checking it would need a lock for each buffer |
+
+**Open:** a window on two screens with different scales. The desktop decides which scale it gets (`wp_fractional_scale_v1`), and the desktop without a screen was only tested with one.
+
+**Tests of the whole workspace,** in a copy of this phase outside of the repository: 98 test programs, the desktop tests on GNOME (4 in `frt`, 2 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning, 2,000 `ui-runs`, 20,000 `shell` runs. **97 programs pass, and one does not:**
+
+| Test | What happened |
+| --- | --- |
+| `no_limit_can_be_exceeded_alone`, in `hostile` of `frt-store` | **Fails:** its longest write took 848 to 914 ms in six runs, five of them alone, and the limit is 800 ms. This phase does not change `frt-store`, and it is the same program file that passed in phase B with 798 ms. Next to it, the desktop of the computer used two to three processors all the time. **The limit is too close to what the store needs, and that is open** |
+| 32 other programs | Failed at the first attempt and passed when they were repeated. For most of them `/tmp` was full. `a_receiver_that_never_reads_is_limited` of `frt-store` had taken 530 ms next to other work |

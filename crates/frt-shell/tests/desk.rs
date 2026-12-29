@@ -298,6 +298,83 @@ fn an_app_draws_through_the_locked_service() {
     let seen = colors(&[(30, 92), (120, 132), (180, 132)]);
     assert_eq!(seen, ["00ff00", "ff8000", "00ff00"]);
 
+    // Something changes, first now and then, at any moment, and then without a pause. The app hears at
+    // once that it may draw.
+    let now = || {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: it writes only into `now`.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+        now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
+    };
+    // For each change: until the app may draw, until it is seen, how much later that was promised, and
+    // when it was seen.
+    let change = |step: u32| {
+        let start = now();
+        client.request_frame().unwrap();
+        let (frame, promised) = loop {
+            if let pane::Event::Frame {
+                number,
+                shown_at_ns,
+            } = started.event()
+            {
+                break (number, shown_at_ns);
+            }
+        };
+        let wait = (now() - start) as f64 / 1e6;
+        let color = Content::Color {
+            rgba: 0xff00_0000 | step,
+        };
+        let dot = layer(3, Some(1), rect(0.0, 0.0, 20.0, 20.0), color);
+        client.commit(frame, vec![dot], vec![]).unwrap();
+        let at = loop {
+            if let pane::Event::Shown { number, at_ns } = started.event()
+                && number == frame
+            {
+                break at_ns;
+            }
+        };
+        let delay = (at as f64 - start as f64) / 1e6;
+        (wait, delay, (promised as f64 - at as f64) / 1e6, at)
+    };
+    let print = |what: &str, mut all: Vec<f64>| {
+        all.sort_unstable_by(f64::total_cmp);
+        let at = |share: usize| all[(all.len() - 1) * share / 100];
+        let (low, half, high, last) = (at(0), at(50), at(95), at(100));
+        println!("{what}: {low:.1}, {half:.1}, {high:.1}, {last:.1} ms");
+        (half, high)
+    };
+    let refresh = 1e3 / 60.0;
+    for (name, has_pause) in [("with pauses", true), ("without a pause", false)] {
+        let all: Vec<_> = (0..200u32)
+            .map(|step| {
+                if has_pause {
+                    let pause = 40_000 + u64::from(step) * 777 % 16_667;
+                    thread::sleep(Duration::from_micros(pause));
+                }
+                change(step + if has_pause { 0 } else { 200 })
+            })
+            .collect();
+        println!("{name}");
+        let (_, wait) = print("  wait for a frame", all.iter().map(|at| at.0).collect());
+        let (_, delay) = print("  change to screen", all.iter().map(|at| at.1).collect());
+        let (error, _) = print("  promised too late", all.iter().map(|at| at.2).collect());
+        // How far from a whole number of refreshes after the one before.
+        let beside = |pair: &[(f64, f64, f64, u64)]| {
+            let passed = (pair[1].3 - pair[0].3) as f64 / 1e6 / refresh;
+            (passed - passed.round()).abs() * refresh
+        };
+        print("  beside the rhythm", all.windows(2).map(beside).collect());
+        assert!(wait < 5.0, "an app waits for its frame");
+        assert!(delay < 40.0, "a change is seen too late");
+        // Without a screen, a desktop that has rested draws at once, and nobody can foresee that.
+        assert!(has_pause || error.abs() < 1.0, "a wrong time was promised");
+    }
+    let gone = client.commit(0, vec![], vec![3]).unwrap();
+    assert_eq!(gone, PaneCommitReply::Ok);
+
     // A mistake changes nothing, and is explained.
     let bad = layer(
         3,

@@ -72,6 +72,8 @@ pub(crate) struct Open {
     pub shown: Newest<(u64, u64)>,
     /// The app wants to draw.
     pub wants_frame: bool,
+    /// It has drawn already, or does so now, for the picture that the desktop puts together next.
+    pub has_frame: bool,
     /// Commits of its window that are not on the screen yet, with the frame of the app in them.
     pub on_the_way: Vec<(u64, u64)>,
     /// The last frame that the app has drawn, if its window has not committed it yet.
@@ -570,13 +572,16 @@ impl Service {
                     .values_mut()
                     .filter(|it| it.window == Some(window));
                 for open in here {
-                    if std::mem::take(&mut open.wants_frame) {
-                        let number = open.pane.ask();
-                        open.frame.set((number, 0));
-                    }
+                    open.has_frame = false;
                 }
             }
-            DeskEvent::Shown { commit, at_ns, .. } => {
+            DeskEvent::Shown {
+                commit,
+                at_ns,
+                refresh_ns,
+                ..
+            } => {
+                screen.clock.seen(at_ns, refresh_ns);
                 let here = self
                     .panes
                     .values_mut()
@@ -733,6 +738,7 @@ impl Open {
             frame: Newest::default(),
             shown: Newest::default(),
             wants_frame: false,
+            has_frame: false,
             on_the_way: Vec::new(),
             to_show: None,
             waits_for: HashSet::new(),

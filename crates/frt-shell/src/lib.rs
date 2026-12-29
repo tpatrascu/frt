@@ -5,6 +5,7 @@
 
 mod ask;
 pub mod chrome;
+pub mod clock;
 pub mod desk;
 pub mod fonts;
 mod input;

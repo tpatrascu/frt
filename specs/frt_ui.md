@@ -178,6 +178,8 @@ sequenceDiagram
     Note over A: Sleep
 ```
 
+An app that has not just drawn gets its frame at once, and what it draws is in the next picture. Only one that has something on its way waits until the desktop takes that. So a change after a pause is not one refresh late.
+
 The app takes the changes at the **start of the frame**, not when they arrive. A burst of 500 commits costs one message, one bundle and one drawing, and the window still shows the newest state.
 
 Live queries of one app on one database form a **group** that moves forward together. This changes the interface of the [runtime design](frt_design_v1.md#53-the-transport), which I have updated:

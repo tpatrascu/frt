@@ -13,7 +13,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use user::User;
 use wayland_protocols::wp::fractional_scale::v1::server::{
@@ -165,8 +165,34 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
     pub window: usize,
+    /// The refresh of the screen that shows it, unless a later one takes its place before.
+    pub refresh: u64,
+    /// Something in it was drawn again, and not only moved or filled with a colour.
+    pub is_drawn: bool,
     /// Counted from the corner of the window, without its margin.
     pub parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screenshot {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<[u8; 4]>,
+}
+
+impl Screenshot {
+    /// Left, top, width and height of whatever is different. Both have the same size.
+    pub fn difference(&self, other: &Self) -> Option<[i32; 4]> {
+        assert_eq!((self.width, self.height), (other.width, other.height));
+        let pixels = self.pixels.iter().zip(&other.pixels).enumerate();
+        let places = pixels.filter(|(_, (a, b))| a != b);
+        let places = places.map(|(at, _)| (at as i32 % self.width, at as i32 / self.width));
+        let edges = places.fold(None, |edges: Option<[i32; 4]>, (x, y)| {
+            let [left, top, right, bottom] = edges.unwrap_or([x, y, x, y]);
+            Some([left.min(x), top.min(y), right.max(x), bottom.max(y)])
+        });
+        edges.map(|[left, top, right, bottom]| [left, top, right - left + 1, bottom - top + 1])
+    }
 }
 
 #[derive(Default)]
@@ -188,7 +214,10 @@ pub struct Desktop {
     kept: HashMap<ObjectId, WlBuffer>,
     scales: Vec<WpFractionalScaleV1>,
     serial: u32,
-    ticks: u64,
+    is_drawn: bool,
+    pub ticks: u64,
+    /// How often the screen shows a new picture. Otherwise, it does as soon as there is one.
+    pub refresh: Option<Duration>,
     client: Option<Client>,
     pub user: User,
     /// What the client has asked of windows, with their numbers.
@@ -200,6 +229,14 @@ impl Desktop {
     pub fn with_size(size: (i32, i32)) -> Self {
         Self {
             size: Some(size),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_refresh(size: Option<(i32, i32)>, refresh: Duration) -> Self {
+        Self {
+            size,
+            refresh: Some(refresh),
             ..Self::default()
         }
     }
@@ -330,6 +367,65 @@ impl Desktop {
         }
     }
 
+    /// Every pixel of a window, with one pixel for each point.
+    pub fn screenshot(&self, number: usize) -> Screenshot {
+        let window = &self.windows[&number];
+        let [x, y, width, height] = window.inside;
+        let mut picture = Screenshot {
+            width,
+            height,
+            pixels: vec![[0; 4]; (width * height) as usize],
+        };
+        if let Some(surface) = &window.surface {
+            self.draw(surface, (-x, -y), &mut picture);
+        }
+        picture
+    }
+
+    fn draw(&self, id: &ObjectId, at: (i32, i32), picture: &mut Screenshot) {
+        let Some((shown, buffer)) = self
+            .surfaces
+            .get(id)
+            .and_then(|it| Some((&it.shown, it.shown.buffer.as_ref()?)))
+        else {
+            return;
+        };
+        if let Some(memory) = self.buffers.get(&buffer.id()) {
+            let mut bytes = vec![0; (memory.stride * memory.size.1) as usize];
+            if let Some(file) = &*memory.pool.lock().unwrap() {
+                file.read_exact_at(&mut bytes, memory.offset as u64)
+                    .unwrap();
+            }
+            let all = [0.0, 0.0, memory.size.0.into(), memory.size.1.into()];
+            let source = shown.source.unwrap_or(all);
+            let (width, height) = shown
+                .destination
+                .unwrap_or((source[2] as i32, source[3] as i32));
+            let ys = 0.max(-at.1)..height.min(picture.height - at.1);
+            for y in ys {
+                let from_y = source[1] + (f64::from(y) + 0.5) * source[3] / f64::from(height);
+                for x in 0.max(-at.0)..width.min(picture.width - at.0) {
+                    let from_x = source[0] + (f64::from(x) + 0.5) * source[2] / f64::from(width);
+                    let from = from_y as usize * memory.stride as usize + from_x as usize * 4;
+                    let color: [u8; 4] = bytes[from..from + 4].try_into().unwrap();
+                    let to = &mut picture.pixels[((at.1 + y) * picture.width + at.0 + x) as usize];
+                    let is_over = memory.has_alpha && !shown.is_opaque;
+                    *to = match color[3] {
+                        255 => color,
+                        _ if !is_over => [color[0], color[1], color[2], 255],
+                        alpha => std::array::from_fn(|i| {
+                            let below = u32::from(to[i]) * (255 - u32::from(alpha)) / 255;
+                            color[i].saturating_add(below as u8)
+                        }),
+                    };
+                }
+            }
+        }
+        for (child, (x, y)) in &shown.children {
+            self.draw(child, (at.0 + x, at.1 + y), picture);
+        }
+    }
+
     fn check_state(&mut self, id: &ObjectId) {
         let Some(surface) = self.surfaces.get(id) else {
             return;
@@ -424,6 +520,8 @@ impl Desktop {
         self.parts(id, (-x, -y), &mut parts);
         self.pictures.push(Picture {
             window: number,
+            refresh: self.ticks + 1,
+            is_drawn: std::mem::take(&mut self.is_drawn),
             parts,
         });
     }
@@ -437,6 +535,9 @@ impl Desktop {
         let mut new = None;
         if let Some(ready) = surface.ready.take() {
             surface.is_new |= ready.has_new_buffer || ready.has_damage;
+            let memory = ready.buffer.as_ref();
+            let memory = memory.and_then(|it| self.buffers.get(&it.id()));
+            self.is_drawn |= ready.has_damage && memory.is_some_and(|it| it.size != (1, 1));
             if ready.has_new_buffer {
                 new.clone_from(&ready.buffer);
             }
@@ -461,7 +562,8 @@ impl Desktop {
     /// The screen shows the next picture.
     fn tick(&mut self) {
         self.ticks += 1;
-        let nanoseconds = self.ticks * 16_666_667;
+        let nanoseconds = now_ns();
+        let refresh = self.refresh.unwrap_or(Duration::from_millis(2));
         let mut changed = Vec::new();
         for surface in self.surfaces.values_mut() {
             // On a quiet screen, GNOME answers only for what has changed.
@@ -472,7 +574,7 @@ impl Desktop {
                     let rest = (nanoseconds % 1_000_000_000) as u32;
                     let kind = wp_presentation_feedback::Kind::empty();
                     let (high, low) = ((seconds >> 32) as u32, seconds as u32);
-                    feedback.presented(high, low, rest, 16_666_667, 0, 0, kind);
+                    feedback.presented(high, low, rest, refresh.as_nanos() as u32, 0, 0, kind);
                 }
             }
         }
@@ -480,6 +582,17 @@ impl Desktop {
             callback.done((nanoseconds / 1_000_000) as u32);
         }
     }
+}
+
+/// By the clock that the client is told to use.
+pub fn now_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes only into `now`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64
 }
 
 /// Runs on a thread of its own until it is dropped.
@@ -528,6 +641,8 @@ impl Compositor {
         let thread = thread::spawn(move || {
             let client = display.handle().insert_client(own, Arc::new(Nothing));
             seen.desktop().client = Some(client.unwrap());
+            let refresh = seen.desktop().refresh;
+            let mut next = Instant::now();
             while !end.load(Ordering::SeqCst) {
                 let mut wait = libc::pollfd {
                     fd: display.as_fd().as_raw_fd(),
@@ -535,9 +650,17 @@ impl Compositor {
                     revents: 0,
                 };
                 // SAFETY: there is one entry, and it lives until the call returns.
-                unsafe { libc::poll(&mut wait, 1, 2) };
+                unsafe { libc::poll(&mut wait, 1, 1) };
                 display.dispatch_clients(&mut seen).unwrap();
-                seen.desktop().tick();
+                if next <= Instant::now() {
+                    seen.desktop().tick();
+                    let now = Instant::now();
+                    let refresh = refresh.unwrap_or_default();
+                    // A test may have held it up. It does not catch up, so there is always a whole
+                    // refresh between two pictures.
+                    let is_late = now - next > refresh / 8;
+                    next = if is_late { now } else { next } + refresh;
+                }
                 display.flush_clients().unwrap();
             }
         });

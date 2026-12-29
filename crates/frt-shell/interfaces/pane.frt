@@ -61,8 +61,6 @@ union Why {
     Circle(layer: LayerId),
     OutsideOfBuffer(layer: LayerId),
     WrongSize(layer: LayerId),
-    // The buffer is still shown. The app waits for Released.
-    InUse(layer: LayerId),
     WrongFrame,
 }
 
@@ -131,7 +129,7 @@ record FontInfo {
 }
 
 interface Pane @1 {
-    // One Frame follows, when it is time to draw.
+    // One Frame follows: at once, or if the app has just drawn, when the desktop takes the next picture.
     RequestFrame()
     NewBuffer(width: u32, height: u32) -> Buffer(id: BufferId, area: handle<staging>) | TooLarge
     FreeBuffer(id: BufferId)
@@ -153,6 +151,7 @@ interface Pane @1 {
     AccessTree(buffer: BufferId, length: u32)
 
     event Configure(width: f32, height: f32, scale: f32, dark: bool) @coalesce
+    // It will probably be seen at this time, or zero if nobody knows. The time is that of Shown.
     event Frame(number: FrameId, shown_at_ns: u64) @coalesce
     event Shown(number: FrameId, at_ns: u64) @coalesce
     event Released(buffer: BufferId)

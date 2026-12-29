@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use frt_ui::LayerBuffer;
 
 use crate::chrome::{self, BACKGROUND, Named, Part, Spot, Strip};
+use crate::clock::Clock;
 use crate::desk::{BufferKey, Pointer, SurfaceId, WindowId, WindowState};
 use crate::layout::{Arranged, PaneNo, Placed, Rect, WindowNo};
 use crate::pane::Size;
@@ -44,6 +45,7 @@ pub(crate) struct Screen {
     pub id: WindowId,
     pub state: WindowState,
     pub scale: f64,
+    pub clock: Clock,
     /// Its size when it is neither maximized nor in fullscreen.
     pub floating: (i32, i32),
     is_configured: bool,
@@ -78,6 +80,7 @@ impl Screen {
             id,
             state: WindowState::default(),
             scale: 1.0,
+            clock: Clock::default(),
             floating: size,
             is_configured: false,
             needs_commit: false,
@@ -238,6 +241,7 @@ impl Service {
         }
         // Nobody will tell when they were seen.
         open.on_the_way.clear();
+        open.has_frame = false;
     }
 
     fn update_window(&mut self, number: WindowNo, now: Instant) -> io::Result<()> {
@@ -377,14 +381,27 @@ impl Service {
             has_changed = true;
         }
 
-        let visible = |it: &Placed| self.panes.get(&it.pane);
-        let wants_frame = places
-            .panes
-            .iter()
-            .filter_map(visible)
-            .any(|it| it.wants_frame);
+        // An app that has not drawn for the next picture yet begins at once, so that whatever has
+        // changed is in it. All others wait until the desktop has taken it.
+        let mut has_to_wait = false;
+        for it in &places.panes {
+            let Some(open) = self.panes.get_mut(&it.pane) else {
+                continue;
+            };
+            has_to_wait |= open.to_show.is_some();
+            if !open.wants_frame {
+                continue;
+            }
+            if open.has_frame || screen.state.is_hidden {
+                has_to_wait = true;
+                continue;
+            }
+            (open.wants_frame, open.has_frame) = (false, true);
+            let seen_at = self.desk.now().map_or(0, |now| screen.clock.next(now));
+            open.frame.set((open.pane.ask(), seen_at));
+        }
         // The desktop answers only to a commit.
-        if wants_frame && self.desk.want_frame(id) {
+        if has_to_wait && self.desk.want_frame(id) {
             has_changed = true;
         }
         if has_changed && let Some(commit) = self.desk.commit(id) {

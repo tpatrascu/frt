@@ -185,6 +185,8 @@ pub enum DeskEvent {
         window: WindowId,
         commit: u64,
         at_ns: u64,
+        /// From one picture to the next. Zero if the desktop does not say.
+        refresh_ns: u32,
     },
     /// The desktop does not read the buffer anymore.
     Released(BufferKey),
@@ -411,9 +413,15 @@ impl Desk {
         self.heard.events.pop_front()
     }
 
-    /// The clock that the times of [`DeskEvent::Shown`] belong to, as for `clock_gettime`.
-    pub fn clock(&self) -> Option<u32> {
-        self.heard.clock
+    /// The time in nanoseconds, by the clock that the times of [`DeskEvent::Shown`] belong to.
+    pub fn now(&self) -> Option<u64> {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: it writes only into `now`, and refuses a clock that does not exist.
+        let done = unsafe { libc::clock_gettime(self.heard.clock? as i32, &mut now) };
+        (done == 0).then(|| now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64)
     }
 
     // --- Windows
@@ -1266,6 +1274,7 @@ impl Dispatch<WpPresentationFeedback, (WindowId, u64)> for Heard {
             tv_sec_hi,
             tv_sec_lo,
             tv_nsec,
+            refresh,
             ..
         } = event
         {
@@ -1277,6 +1286,7 @@ impl Dispatch<WpPresentationFeedback, (WindowId, u64)> for Heard {
                 window,
                 commit,
                 at_ns,
+                refresh_ns: refresh,
             });
         }
     }

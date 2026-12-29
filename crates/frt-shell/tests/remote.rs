@@ -6,13 +6,9 @@ use std::os::fd::AsFd;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
-use arrow_array::{Array, Int64Array, RecordBatch, StringViewArray};
-use arrow_schema::{Field, Schema};
+use arrow_array::Int64Array;
 use fdb_query::exec::batch::ExecBatch;
-use fdb_query::types::DataType;
-use frt_app::{Batch, Bundle, Column, ColumnMask, OrdValue, Row, Version};
+use frt_app::{Batch, Bundle, Version};
 use frt_ipc::handle::{Handle, STAGING_REQUIRED_SEALS, add_seals, create_memfd};
 use frt_ipc::{
     AppChannel, AppLoop, ChannelId, ChannelMode, ChannelPair, Error, IncomingCall, ServiceConfig,
@@ -22,91 +18,12 @@ use frt_shell::pane::{Outcome, Pane, Size};
 use frt_shell::place::arrange;
 use frt_shell::proto::pane::{self as wire, Event};
 use frt_shell::proto::{Content, Layer, PaneCommitReply, PaneNewBufferReply};
-use frt_ui::{
-    BACKGROUND_COLOR, CoalescingFrameSource, Column as UiColumn, CpuLayerRenderer, External3D,
-    FrameDriver, GroupBundlePart, HostConfig, KeyedList, KeyedListConfig, Label, LiveQueryId,
-    MasonryHost, PANE_VERSION, RawWidget, RemotePane, build_ui,
-};
+use frt_ui::{CoalescingFrameSource, PANE_VERSION, RemotePane};
+use tasks::{Random, driver, part, rows};
 
-const QUERY: LiveQueryId = LiveQueryId(1);
+mod tasks;
+
 const LONG: Duration = Duration::from_secs(10);
-
-enum Task {}
-
-#[derive(Clone, Copy)]
-struct TaskRow<'a> {
-    title: &'a str,
-}
-
-impl Row for Task {
-    type Key = i64;
-    type OrderKey = OrdValue<i64>;
-    type Borrowed<'a> = TaskRow<'a>;
-
-    const COLUMNS: &'static [Column] = &[
-        Column {
-            name: "id",
-            data_type: DataType::Int64,
-            nullable: false,
-        },
-        Column {
-            name: "title",
-            data_type: DataType::VarChar,
-            nullable: false,
-        },
-    ];
-
-    fn borrow(batch: &RecordBatch, row: usize) -> TaskRow<'_> {
-        TaskRow {
-            title: batch.column(1).as_string_view().value(row),
-        }
-    }
-
-    fn key_at(batch: &RecordBatch, row: usize) -> i64 {
-        batch.column(0).as_primitive::<Int64Type>().value(row)
-    }
-
-    fn order_key_at(batch: &RecordBatch, row: usize) -> OrdValue<i64> {
-        OrdValue(Self::key_at(batch, row))
-    }
-}
-
-fn rows<'a>(rows: impl IntoIterator<Item = (i64, &'a str)>) -> RecordBatch {
-    let (ids, titles): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-    let columns: Vec<Arc<dyn Array>> = vec![
-        Arc::new(Int64Array::from(ids)),
-        Arc::new(titles.into_iter().map(Some).collect::<StringViewArray>()),
-    ];
-    let fields = Task::COLUMNS.iter();
-    let fields = fields.map(|at| Field::new(at.name, at.data_type.to_arrow_type(), at.nullable));
-    let schema = Schema::new(fields.collect::<Vec<_>>());
-    RecordBatch::try_new(Arc::new(schema), columns).unwrap()
-}
-
-fn driver(size: (u32, u32)) -> FrameDriver<()> {
-    let config = KeyedListConfig::new(24.0, 320.0, 200.0);
-    let (list, widget) = KeyedList::<Task, ()>::new(QUERY, config, |row| {
-        row.label(ColumnMask::of(1), |task| Arc::from(task.title));
-    });
-    let root = UiColumn::<()>::new()
-        .gap(0.0)
-        .child(Label::new("Tasks"))
-        .child(External3D::new(1, 80.0, 40.0))
-        .flex_child(RawWidget(widget), 1.0);
-    let (root, bindings) = build_ui(root);
-    let font = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
-    let fonts: Vec<Vec<u8>> = font.into_iter().collect();
-    let host = MasonryHost::new(root, HostConfig::new(size.0, size.1, fonts));
-    let renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
-    let mut driver = FrameDriver::new(host, bindings, renderer);
-    driver.register_list::<Task>(list);
-    driver
-}
-
-fn part(bundle: Bundle) -> Vec<GroupBundlePart> {
-    let query_id = QUERY;
-    vec![GroupBundlePart { query_id, bundle }]
-}
 
 /// What the UI service knows about the pane.
 #[derive(Default)]
@@ -333,18 +250,6 @@ fn settle(
         }
         assert!(Instant::now() < end, "the pane does not settle");
         _ = woken.recv_timeout(Duration::from_millis(100));
-    }
-}
-
-/// Numbers that look random, and are the same each time.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, end: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % end
     }
 }
 
