@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 frt-sync.workspace = true
 getrandom = "0.4.4"
+# Changes its version only on purpose. Without its usual features, or it would talk to the router.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
+libc = "0.2"
 n0-watcher = "1"
 # Comes with iroh anyway, and must stay the version that iroh uses.
 netwatch = "0.20.3"
@@ -15,5 +18,4 @@ socket2 = { version = "0.6.7", features = ["all"] }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
 
 [dev-dependencies]
-iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
-tokio = { version = "1", features = ["rt-multi-thread", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }

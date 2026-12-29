@@ -365,3 +365,75 @@ In the three cases, the package sent no packet at all. It uses the interface of 
 | Tests of `frt-sync` | 160 pass in a release build |
 
 Not run: the tests of the other crates and the random runs. The only change outside of `frt-net` is a new constant in `crypto.rs`.
+
+## E, steps 2 to 6 — Connections with iroh
+
+**Built** on 2026-12-29 on the branch `worktree-sync-y3-phase-e`, after phases C and D.
+
+| Exit check | Result |
+| --- | --- |
+| 10,000 messages of 100 bytes to 4.5 MB while connections break at random | Each arrives complete and in order, or not at all: with 24 breaks, 70 messages were lost |
+| After killing one side, the other notices within 15 s | 9.1 s after `kill -9` in a test network. 13.0 s if its process hangs. The settings allow 14 s |
+| A partner that reads nothing costs at most its 4 MB | **More in one direction.** What it sends costs at most 4.5 MB, plus 2 MB in QUIC. What it does not read costs at most 9 MB, plus 2 MB in QUIC, and then the connection ends. Other partners do not notice |
+
+**Why 9 MB:** the largest message has 4.5 MB. With room for only one, the next small change would already end the connection while a large one is on its way. For all partners together, at most 64 MB wait.
+
+### What there is now
+
+- **`endpoint.rs`** is the only place that creates an endpoint for the sync service, with the settings of the plan. It also gets a resolver that knows no names, because iroh would otherwise read the servers for names of the computer. Tests check the settings, the source code of all crates and the features of iroh. The [mailbox](../crates/frt-server/src/node.rs) has an endpoint of its own, because it is another program on a server. It must not contain `presets::N0` either.
+- **`node.rs`** does what `links.rs` decides. One task has all state, and everything that waits for the network has a task of its own.
+- **`wire.rs`** has the streams of [D4](sync_y3_plan.md#4-decisions): one for each space and direction, up to six, and one for copies. Memory for a message is reserved only when the rules have agreed to its length.
+- **`addresses.rs`** has the own addresses. `Event::Addresses` comes when they were stable for 5 s. Temporary IPv6 addresses are only used if there is no other one.
+- **`wake.rs`** notices sleep, see below.
+- **`tests/net/node.sh`** tests nine cases with two whole nodes in network namespaces, in 50 s. It needs root and removes everything at the end.
+
+### Decided while building
+
+- **A farewell before closing.** QUIC throws away what the other side has not read yet when a connection is closed. So a notice of removal could get lost. The side that closes first says that nothing follows, and waits up to 5 s until the other one has read it.
+- **Silence of 9 s, and a sign of life every 5 s.** The first one without an answer starts the time again, so 14 s pass at most. With 14 s of silence, it took 18 s.
+- **Sleep is noticed with a timer of the kernel,** because `netwatch` compares with a clock that stands still during sleep on Linux. After 9 s of sleep or more, all connections begin again at once.
+- **At most 64 strangers prove their key at the same time.** From 16 on, they first have to show that they are at the address they claim.
+
+### Found by the tests
+
+- **iroh forgets the interface of every address, also when it begins a connection.** Phase E, step 1 knew this only for answers. Without a remedy, the first packet left from the port for all other addresses, the next one from the port for link-local ones, and the connection opened without a single message arriving. Trying only to connect did not show this.
+- **The remedy has a gap:** with several interfaces, iroh begins all link-local connections at the first one. Answers work at all of them. Interfaces that have nothing but link-local addresses come first, because the devices at others are reachable with IPv4. **Two devices do not find a way only if** both have several networks with nothing but link-local addresses, and the one they share is the first for neither.
+- **Connections begin again within 1.3 to 3.5 s** after moving to another network. A cable that is unplugged for 5 s ends none.
+- **A new link-local address ends all connections for about a second,** because iroh cannot add a socket later. This happens when a network cable or Wi-Fi is connected, and up to 2 s after the start of the computer.
+
+### What iroh does that we do not want
+
+**It looks for more ways between two computers, and this cannot be switched off** in 1.7.0: the setting `max_remote_nat_traversal_addresses` ignores values below 8. I read the following in its code and did not measure it:
+
+- Whoever connects learns all addresses of this computer, including those of Docker. Strangers do too, before the rules send them away.
+- A partner can name addresses to which this computer then sends a few small packets, also some that `Address` forbids.
+
+In the test network, packets only went to the other device. A relay (O1) needs this function. Without one, iroh would have to allow 0.
+
+### Open for the next phases
+
+- **F:** the sandbox has to allow `timerfd_create`, `timerfd_settime`, `getrandom` and the settings for multicast.
+- **F:** save the port in `sync/` and pass it as `Settings::port`, so that contacts stay valid. After it was opened again, `Event::Addresses` has the port of now, and `Node::port` that of the start.
+- **F:** pass `Event::Addresses` to `Store::set_reachable`, and `SyncEvent::Partners` and `Message` to `Node`.
+- **G:** `Event::Refused` is the answer to a request to join that was not accepted.
+- **Not checked:** real sleep, real Wi-Fi, and firewalls. Sleep is tested by calling `Node::slept`, and its detection with invented times.
+
+### Verification (E, steps 2 to 6)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| Tests of `frt-net` | 61 pass in a debug build, in about a minute. They use only loopback |
+| `tests/net/node.sh`, `tests/net/announce.sh` | Pass |
+| 13 planted mistakes, each in a copy | All found, and the unchanged copy has none |
+| 60,000 random runs of `links.rs` (`--test net`) | Pass |
+| 50,000 random runs in memory of each kind: `changes`, `device`, `world`, `old-copies` | Pass |
+| 500 random runs with fdb of each kind, and `sync-hostile` | Pass |
+| Tests of `frt-store` (270) and `frt-sim` (54) in a release build | Pass |
+| Tests of all other crates in a debug build | Pass, except for the one below |
+
+**The first try found only 12 of the 13 mistakes.** Nothing checked that a message is forgotten if its database is removed before the store has taken it. The code was right, and now a test checks it.
+
+`the_broker_starts_a_new_app_with_exactly_its_needs` of `frt-cli` fails if the build folder is inside the repository, as in [phase C](#verification-c). It passes with the build folder outside.
+
+Not run: the tests that are ignored by default, and `frt-store` in a debug build, where its time limits are known to be too short.

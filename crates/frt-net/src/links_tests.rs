@@ -63,6 +63,14 @@ fn voice(number: u8) -> Voice {
     }
 }
 
+fn send(link: LinkId, message: Arc<WireMessage>) -> Action {
+    Action::Send {
+        link,
+        about: (DB, SPACE),
+        message,
+    }
+}
+
 fn wire(from: u8, message: Message) -> WireMessage {
     WireMessage::sign(&DeviceSecret::from_seed([from; 32]), message)
 }
@@ -452,7 +460,7 @@ fn the_service_speaks_for_a_store_that_sleeps() {
     let (link, _) = dials(&actions)[0];
     let message = Arc::new(wire(0, have(5)));
     let actions = links.connected(link, 2 * MINUTE + 5 * SECOND);
-    assert_eq!(actions, [Action::Send { link, message }]);
+    assert_eq!(actions, [send(link, message)]);
 }
 
 #[test]
@@ -639,7 +647,7 @@ fn whoever_is_accepted_can_speak_before_its_contact_is_known() {
     receive(&mut links, link, &join_request(9, SPACE), 0);
     let message = join_response(JoinStatus::Accepted);
     let actions = links.answered(voice(9), Arc::clone(&message), 1);
-    let expected = [Action::Send { link, message }, Action::Reached(voice(9))];
+    let expected = [send(link, message), Action::Reached(voice(9))];
     assert_eq!(actions, expected);
     assert_eq!(links.next_due(), None);
     let ask = Message::SnapshotRequest(SnapshotRequest {
@@ -712,16 +720,16 @@ fn whoever_was_removed_from_one_space_can_be_told_later() {
     let (without, message) = without_the_first(&[]);
     links.set_space(DB, SPACE, without, SECOND);
     // The first notice was lost, because its store could not take it.
-    let send = Action::Send { link, message };
+    let reminder = send(link, message);
     let late = wire(1, have(1));
     let actions = receive(&mut links, link, &late, 20 * SECOND);
-    assert_eq!(actions.iter().filter(|a| **a == send).count(), 1);
+    assert_eq!(actions.iter().filter(|a| **a == reminder).count(), 1);
     assert!(!(actions.iter()).any(|action| matches!(action, Action::Deliver { .. })));
     // Not with every message.
     let actions = receive(&mut links, link, &late, 21 * SECOND);
-    assert!(!actions.contains(&send));
+    assert!(!actions.contains(&reminder));
     let actions = receive(&mut links, link, &late, 31 * SECOND);
-    assert!(actions.contains(&send));
+    assert!(actions.contains(&reminder));
 }
 
 #[test]
@@ -733,10 +741,7 @@ fn whoever_was_removed_gets_only_the_notice() {
     }
     let link_of = |number| ids.iter().find(|(_, to)| *to == key(number)).unwrap().0;
     let (without, notice) = without_the_first(&[2]);
-    let send = |link| Action::Send {
-        link,
-        message: Arc::clone(&notice),
-    };
+    let send = |link| send(link, Arc::clone(&notice));
     let link = link_of(1);
     let actions = links.set_space(DB, SPACE, without, SECOND);
     let expected = [send(link), Action::Lost(voice(1)), Action::Close(link)];

@@ -4,7 +4,7 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to D are done, and step 1 of phase E. Members can remove their own devices since phase B
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to E are done. Members can remove their own devices since phase B
 - **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
 - **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)). `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29
@@ -281,11 +281,11 @@ SpaceState {
 ## 9. E — iroh
 
 1. **First: announcements.** Two programs in two network namespaces, with the settings of [D7](#4-decisions). If they do not find each other, or not with a longer interval, we write this small part ourselves: one signed UDP packet to a multicast address. Decide that before anything else is built on it. **Done: [we write it ourselves](sync_y3_results.md#e-step-1--announcements-in-the-local-network),** because iroh's package finds nobody without a default route.
-2. `node.rs`: `presets::Minimal`, `RelayMode::Disabled`, own `ALPN` (`frt/sync/1`), one more socket for each link-local IPv6 address, no `portmapper`, no report about the network, no proxy from the environment.
-3. **Only one function creates the endpoint.** A test checks its settings, and that `presets::N0` and the name `iroh.link` do not occur in our code. Another checks the enabled features with `cargo tree`.
-4. Announcements: every 1 s for the first 30 s after a start or a change of network, then every 30 s. **Done in step 1.** After sleep, call `Announcer::restart`.
-5. Addresses of the own contact: those of the interfaces, without Docker and other virtual ones, plus one that the user has entered. A new `Contact` only after they were stable for 5 s.
-6. Streams as in [D4](#4-decisions): length, then the message. A length above `MAX_MESSAGE_BYTES` ends the connection before memory is reserved.
+2. `node.rs`: `presets::Minimal`, `RelayMode::Disabled`, own `ALPN` (`frt/sync/1`), one more socket for each link-local IPv6 address, no `portmapper`, no report about the network, no proxy from the environment. **Done.** What iroh still does by itself, and which link-local addresses cannot be reached, is in the [results](sync_y3_results.md#e-steps-2-to-6--connections-with-iroh).
+3. **Only one function creates the endpoint.** A test checks its settings, and that `presets::N0` and the name `iroh.link` do not occur in our code. Another checks the enabled features with `cargo tree`. **Done.** The mailbox (`frt-server`) has its own endpoint, with the same preset.
+4. Announcements: every 1 s for the first 30 s after a start or a change of network, then every 30 s. **Done,** also after sleep.
+5. Addresses of the own contact: those of the interfaces, without Docker and other virtual ones, plus one that the user has entered. A new `Contact` only after they were stable for 5 s. **Done:** the node reports them, and phase F gives them to the stores.
+6. Streams as in [D4](#4-decisions): length, then the message. A length above `MAX_MESSAGE_BYTES` ends the connection before memory is reserved. **Done.**
 
 **Exit check.** Two endpoints exchange 10,000 messages of 100 bytes to 4.5 MB while connections break at random. Each arrives complete and in order, or not at all. After killing one side, the other notices within 15 s. A partner that reads nothing costs at most its 4 MB.
 

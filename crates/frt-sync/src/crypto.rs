@@ -418,6 +418,10 @@ impl ConnectionSecret {
         Self { seed }
     }
 
+    pub fn to_seed(&self) -> [u8; 32] {
+        self.seed
+    }
+
     pub fn public(&self) -> ConnectionKey {
         let sk = SigningKey::from_bytes(&self.seed);
         ConnectionKey(sk.verifying_key().to_bytes())

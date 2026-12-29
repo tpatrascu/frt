@@ -10,13 +10,12 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use frt_net::announce::{Announcer, Event, Ports, Scope};
+use frt_net::announce::{Announcer, Event, Scope};
+use frt_net::endpoint::{self, ALPN, LinkLocal};
 use frt_sync::crypto::{ConnectionKey, ConnectionSecret};
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, PublicKey, TransportAddr};
+use netwatch::interfaces::{IpNet, State};
 use tokio::sync::mpsc;
-
-const ALPN: &[u8] = b"frt/announce-test/1";
 
 fn secret(number: u8) -> ConnectionSecret {
     ConnectionSecret::from_seed([number; 32])
@@ -33,14 +32,9 @@ async fn connect(
         .connect(address, ALPN)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let (mut send, mut receive) = connection.open_bi().await.map_err(|e| e.to_string())?;
-    send.write_all(b"hello").await.map_err(|e| e.to_string())?;
-    send.finish().map_err(|e| e.to_string())?;
-    let answer = receive.read_to_end(5).await.map_err(|e| e.to_string())?;
+    // Whoever answers has proven its key.
     connection.close(0u32.into(), b"");
-    (answer == b"hello")
-        .then_some(())
-        .ok_or_else(|| "another answer".into())
+    Ok(())
 }
 
 #[tokio::main]
@@ -54,34 +48,33 @@ async fn main() {
     };
     let names: HashMap<_, _> = known.iter().map(|n| (secret(*n).public(), *n)).collect();
 
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Disabled)
-        .secret_key(SecretKey::from_bytes(&[*own; 32]))
-        .alpns(vec![ALPN.to_vec()])
-        .bind()
-        .await
-        .expect("cannot open a port");
-    let port = |v4| {
-        let sockets = endpoint.bound_sockets();
-        let socket = sockets.iter().find(|socket| socket.is_ipv4() == v4);
-        socket.map(SocketAddr::port)
-    };
-    let ports = Ports {
-        v4: port(true),
-        v6: port(false),
-    };
+    let state = State::new().await;
+    let interfaces = state.interfaces.values().filter(|i| i.is_up());
+    let link_local = interfaces
+        .flat_map(|i| i.addrs())
+        .filter_map(|net| match net {
+            IpNet::V6 {
+                net,
+                scope_id,
+                flags,
+            } if net.addr().is_unicast_link_local() && !flags.tentative => Some(LinkLocal {
+                address: net.addr(),
+                interface: scope_id,
+            }),
+            _ => None,
+        });
+    let link_local: Vec<_> = link_local.collect();
+    let opened = endpoint::open(&secret(*own), None, &link_local, Scope::LocalNetworks).await;
+    let opened = opened.expect("cannot open a port");
+    let (endpoint, ports) = (opened.endpoint.clone(), opened.ports());
 
     let accepting = endpoint.clone();
     tokio::spawn(async move {
         while let Some(incoming) = accepting.accept().await {
             tokio::spawn(async move {
-                let connection = incoming.await.ok()?;
-                let (mut send, mut receive) = connection.accept_bi().await.ok()?;
-                let hello = receive.read_to_end(5).await.ok()?;
-                send.write_all(&hello).await.ok()?;
-                send.finish().ok()?;
-                connection.closed().await;
-                Some(())
+                if let Ok(connection) = incoming.await {
+                    connection.closed().await;
+                }
             });
         }
     });

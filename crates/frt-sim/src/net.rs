@@ -625,7 +625,7 @@ impl World {
                     self.close_end(conn, side);
                 }
             }
-            Action::Send { link, message } => {
+            Action::Send { link, message, .. } => {
                 let (conn, side) = self.computers[c].ends[&link];
                 if matches!(message.message, Message::RemovedNotice(_)) {
                     self.counts.notices += 1;

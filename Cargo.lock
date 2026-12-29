@@ -1268,6 +1268,7 @@ dependencies = [
  "frt-sync",
  "getrandom 0.4.4",
  "iroh",
+ "libc",
  "n0-watcher",
  "netwatch",
  "socket2",

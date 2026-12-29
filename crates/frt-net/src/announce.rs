@@ -232,7 +232,7 @@ impl Network {
 
 /// Containers, virtual machines and tunnels. There are no devices of other people behind them, or
 /// not in a local network.
-fn is_virtual(interface: &str) -> bool {
+pub(crate) fn is_virtual(interface: &str) -> bool {
     const PREFIXES: [&str; 13] = [
         "docker",
         "br-",
@@ -301,7 +301,8 @@ fn networks(state: &State, scope: Scope) -> BTreeSet<Network> {
     found
 }
 
-/// The ports at which this device accepts connections.
+/// The ports at which this device accepts connections: at IPv4 addresses, and at link-local IPv6
+/// addresses, which have sockets of their own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ports {
     pub v4: Option<u16>,

@@ -1,6 +1,6 @@
 # FRT: synchronization, V1
 
-**Status:** draft for discussion, 2026-12-23. Steps Y1 and Y2 are built and verified; network transport (Y3) and later steps are not yet implemented.
+**Status:** draft for discussion, 2026-12-23. Steps Y1 and Y2 are built and verified. Y3 (network transport) is [in progress](../plans/sync_y3_results.md); later steps are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), section 11.
 **Based on:** measurements with fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)). The facts that ordered changes rely on were checked again at `7017bb2` ([plan](../plans/sync_two_stores_plan.md#2-what-was-checked-beforehand)). Step Y1 is built and measured with fdb `8366dba` ([results](../plans/sync_two_stores_results.md)). Step Y2 is built and measured with fdb `c29dba3b` and verified at `40fd52cf` ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)).
 **Waiting on you:** nothing. Your decisions are in [section 14](#14-decided).

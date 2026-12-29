@@ -15,7 +15,7 @@
 //!
 //! Times are milliseconds of any clock that only goes forward.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 
 use frt_sync::contact::{Address, Contact, MAX_ADDRESSES};
@@ -203,6 +203,8 @@ pub enum Action {
     Close(LinkId),
     Send {
         link: LinkId,
+        /// What it is about. Messages about the same space keep their order.
+        about: (DatabaseId, u64),
         message: Arc<WireMessage>,
     },
     /// The answer to a request to join. It is always the same, whatever the reason.
@@ -525,8 +527,11 @@ impl Links {
                 let is_guest = self.links[&link].guests.contains(&voice);
                 let listed = self.peers.get(&self.links[&link].peer);
                 if is_guest || listed.is_some_and(|peer| peer.listed.contains(&voice)) {
-                    let message = Arc::clone(&removed.notice);
-                    out.push(Action::Send { link, message });
+                    out.push(Action::Send {
+                        link,
+                        about: (database, number),
+                        message: Arc::clone(&removed.notice),
+                    });
                 }
             }
         }
@@ -595,8 +600,11 @@ impl Links {
             // Not the message of the store, or its size and signature could tell the reason.
             out.push(Action::Refuse(id));
         } else {
-            let message = response;
-            out.push(Action::Send { link: id, message });
+            out.push(Action::Send {
+                link: id,
+                about: (to.database, to.space),
+                message: response,
+            });
         }
         if status == JoinStatus::Accepted {
             link.guests.insert(to);
@@ -779,6 +787,19 @@ impl Links {
     pub fn link_to(&self, voice: Voice) -> Option<LinkId> {
         let speaks = |&&link: &&LinkId| self.voices(link).contains(&voice);
         self.open.values().find(speaks).copied()
+    }
+
+    /// Whether a store may still need the bytes of a message that is complete.
+    #[must_use]
+    pub fn holds(&self, message: MessageId) -> bool {
+        let incoming = self.messages.get(&message);
+        incoming.is_some_and(|incoming| matches!(incoming.progress, Progress::Held(_)))
+    }
+
+    /// Whom an announcement can be about.
+    #[must_use]
+    pub fn known(&self) -> HashSet<ConnectionKey> {
+        self.peers.keys().copied().collect()
     }
 
     /// Received bytes that no store has taken yet, with those that are still on their way.
@@ -972,13 +993,17 @@ impl Links {
         link.state = LinkState::Open { since: now };
         self.open.insert(key, id);
 
-        for removed in (self.databases.values())
-            .flat_map(|database| database.spaces.values())
-            .flat_map(|space| &space.removed)
-            .filter(|removed| removed.connection == Some(key))
-        {
-            let message = Arc::clone(&removed.notice);
-            out.push(Action::Send { link: id, message });
+        for (&database, entry) in &self.databases {
+            for (&space, content) in &entry.spaces {
+                let removed = content.removed.iter();
+                for removed in removed.filter(|removed| removed.connection == Some(key)) {
+                    out.push(Action::Send {
+                        link: id,
+                        about: (database, space),
+                        message: Arc::clone(&removed.notice),
+                    });
+                }
+            }
         }
         if let Some(peer) = self.peers.get_mut(&key) {
             peer.last_contact = Some(now);
@@ -1024,8 +1049,11 @@ impl Links {
             }
             if let Some(have) = database.haves.get(&voice.space) {
                 if said.insert((voice.database, voice.space)) {
-                    let message = Arc::clone(have);
-                    out.push(Action::Send { link: id, message });
+                    out.push(Action::Send {
+                        link: id,
+                        about: (voice.database, voice.space),
+                        message: Arc::clone(have),
+                    });
                 }
             } else {
                 let _ = self.want(voice.database, Cause::Device(voice.device), now, out);
@@ -1384,7 +1412,11 @@ impl Links {
         }
         for (voice, message) in notices {
             if self.corrects(id, voice, now) {
-                out.push(Action::Send { link: id, message });
+                out.push(Action::Send {
+                    link: id,
+                    about: (voice.database, voice.space),
+                    message,
+                });
             }
         }
     }
