@@ -19,6 +19,8 @@ pub const MAX_COMMITS_PER_SECOND: u32 = 200;
 /// A pane that is refused more often than this in a second is stopped.
 pub const MAX_REFUSED_PER_SECOND: u32 = 100;
 
+/// Each one is a file and a mapping.
+pub const MAX_BUFFERS: usize = 256;
 const BYTES_PER_PIXEL: u64 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,7 +112,7 @@ impl Pane {
             return None;
         }
         let used: u64 = self.buffers.values().map(|size| size.bytes()).sum();
-        if used + size.bytes() > MAX_BUFFER_BYTES {
+        if used + size.bytes() > MAX_BUFFER_BYTES || self.buffers.len() >= MAX_BUFFERS {
             return None;
         }
         let id = self.next_buffer;
@@ -127,6 +129,11 @@ impl Pane {
             return false;
         }
         self.buffers.remove(&id).is_some()
+    }
+
+    /// The last frame that the app was asked to draw.
+    pub fn asked(&self) -> u64 {
+        self.asked
     }
 
     /// The number of the next frame that the app may draw.

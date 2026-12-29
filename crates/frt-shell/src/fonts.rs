@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use frt_ipc::FileFd;
 use frt_ipc::handle::Handle;
+use frt_ui::Font;
 
 use crate::proto::{FontInfo, FontPurpose};
 
@@ -112,6 +113,15 @@ impl Fonts {
 
     pub fn list(&self) -> Vec<FontInfo> {
         self.found.iter().map(|(info, _)| info.clone()).collect()
+    }
+
+    /// For what the service draws itself: the font for text, then all that may have other letters.
+    pub fn own(&self) -> Vec<Font> {
+        let has_letters = |(info, _): &&(FontInfo, File)| info.purpose != FontPurpose::Code;
+        let fonts = self.found.iter().filter(has_letters);
+        fonts
+            .filter_map(|(info, file)| Font::mapped(file, info.size).ok())
+            .collect()
     }
 
     pub fn file(&self, id: u32) -> Option<FileFd> {

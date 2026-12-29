@@ -12,6 +12,8 @@ Found while building. None of it is in the protocol.
 | **A surface that is completely covered is left out,** and GNOME then never answers for it. An app that fills its pane covers the surface of its window | Each window has one transparent pixel in front of everything. Frames, times and the changed pixel all go through it |
 | Shared memory is copied at once. A buffer comes back about 2 ms after the commit | One buffer per layer is enough. The app waits for `Released` before it draws again |
 | It begins with an overview in which no window has the focus | The tests close it first |
+| Showing the same buffer in another surface releases it once more | Only what the app itself has shown goes back to it as `Released` |
+| Pictures of a window contain its transparent margin | The tests count from there |
 
 `tests/desk` needs a desktop that takes red as the first byte (`ABGR8888`), as GNOME does. There is **no fallback** for others: the UI service says what is missing and does not start.
 
@@ -50,4 +52,51 @@ More than the exit check asks for:
 | `hostile` of `frt-store` | One write took 817 ms, which is over its limit, with four tests at once. Passed twice with `--test-threads=1` (longest 729 ms), as it is meant to run |
 | `memory_pressure_ends_the_apps_that_were_hidden_longest` of the broker | Timed out next to other programs. Passed three times out of three alone |
 | `scope_and_bwrap` of `frt-launch`, `new` of `frt-cli` | Two programs at once got in each other's way: one saw the scope of another, one lost a file in the shared build folder. Both passed alone |
-| `the_broker_starts_a_new_app_with_exactly_its_needs` of `frt-cli` | **Still fails in this worktree.** The [known mistake](sync_y3_results.md) is corrected: the workspace excludes `target`. But the worktree is inside the main checkout, and `cargo` then finds the `Cargo.toml` of that one |
+| `the_broker_starts_a_new_app_with_exactly_its_needs` of `frt-cli` | **Still fails in this worktree.** The [known mistake](sync_y3_results.md) is corrected: the workspace excludes `target`, and in a copy of this commit outside of the repository, the test passes. But the worktree is inside the main checkout, and `cargo` then finds the `Cargo.toml` of that one |
+
+## B — Windows, tabs and panes
+
+New in `frt-shell`: `layout.rs`, `chrome.rs`, `still.rs` and `stored.rs`, which know no desktop, `screen.rs`, which brings the desktop to what they say, `input.rs` and `ask.rs`. In `frt-ui`: `paint.rs`, which draws tabs, titles and lines without a widget tree. In `frt-sim`: `--test shell`.
+
+| Exit check | Result |
+| --- | --- |
+| 100,000 random sequences of operations on the layout | Passed: 4,000,000 steps. Nothing overlaps, nothing is lost, one focus. Storing and reading a window is part of it |
+| Three windows on GNOME, a tab is moved between them ten times. The app gets no `Suspend` and draws only when its size changes | Passed (`frt/tests/desk.rs`), with a pointer that drags the tab out and drops it in the other row. **The app does not even wake up** |
+
+More than the exit check asks for:
+
+- **The same on our own compositor,** and also: a pane next to another one, borders, fullscreen with its banner, starting from the page, windows of the day before, the small picture. The compositor has a user with a pointer now, and shows what is in a surface only when each surface around it was committed in the right order.
+- **On GNOME with the real broker:** FRT opens without an app, a click starts one, and the next day its window is there again.
+
+**Found by these tests, and corrected:**
+
+| Mistake | What it would have caused |
+| --- | --- |
+| A tab that waited for its new window counted as hidden | A `Suspend` with each drag |
+| A size that changes and changes back while an app is busy was sent twice | The app does nothing about a size that it has, so it would never have heard of the next one |
+| When a pane moved, `Released` went to the app for a buffer that we had shown again | The app could draw into a buffer that is still read |
+| A pane went away with its app | When the broker ended, an empty layout was stored. After a crash, the app came back in another place |
+| A pixel stretched over kilometres has a visible part of size 0 | The desktop ends the connection for that, so one app could have closed all windows |
+
+| Decided while building | Why |
+| --- | --- |
+| **A new size counts at once,** without the 100 ms of the plan. The old picture is cut, or the background is seen next to it | With the wait, all panes of a window would follow the slowest app |
+| **Only the user closes a pane.** If its app ends, it stays, with "is not running" and "Start it" | See above |
+| An app that is started from a page takes its place. One that is started from outside gets a new window | Nothing jumps |
+| A pane that covers the screen is chosen by the user, with a button or a double click on its title | The right for an app that asks for it comes with the prompts (phase F) |
+| Around each window is a transparent margin of 8 points | There the user takes its edges. GNOME offers nothing for windows without its title bar |
+| If the broker cannot say what the layout was, nothing is stored either | An error must not delete it |
+| At most 256 buffers for each pane | Each one is a file and a mapping |
+| New: `Redraw` for apps, `Opened` for the UI service, `Broker::open_ui` | For buffers that were given back, and for opening FRT without an app |
+
+**Open:** the numbers of members and the spaces in the titles, and "Join a space" on the page, need names ([phase B of Y4](sync_y4_plan.md)) and come with phase G. The line at the bottom is empty until then.
+
+**Tests of the whole workspace,** in a copy of this phase outside of the repository: 97 test programs, the desktop tests on GNOME (4 in `frt`, 2 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning, 2,000 `ui-runs`, 20,000 `shell` runs. 92 programs passed at the first attempt, and the other five when they were repeated. This phase changes none of their crates:
+
+| Test | What happened |
+| --- | --- |
+| `hostile` of `frt-store` | One write took 896 ms, which is over its limit. Alone, all 6 passed (longest 798 ms). It is close to the limit even then |
+| `portions_of_a_new_space_give_views_more_time` of `frt-sync` | Exceeded its limit of 100 ms, and once more next to a build. Passed three times out of three alone. [Known since Y3](sync_y3_results.md) |
+| `the_user_interface_never_waits` of `frt-app` | Exceeded its time limit next to other work. Passed three times out of three alone |
+| `memory` of `frt-store` | `/tmp` was full. Passed with enough space |
+| `frt-app-macros` | The script that ran the programs did not name the folder of the compiler's library. All 11 passed with it |

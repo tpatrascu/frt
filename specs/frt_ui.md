@@ -60,6 +60,7 @@ A window works like a modern terminal: it has tabs, and each tab can be split in
 +--------------- 3 changes only on this device -------------+
 ```
 
+- **The row of tabs is the title bar of the window.** Its empty part moves the window, and the buttons to minimize, maximize and close are at its right end. GNOME draws no title bars for others, and a second row would only take space.
 - **The UI service is the "terminal".** It draws tabs, borders, the title of each pane and the synchronization status, and it decides sizes. An app only knows the size of its own pane, not which other panes exist.
 - **One pane has the focus** and gets the keyboard. The UI service marks it. Shortcuts for tabs and panes never reach an app, so no app can block or imitate them.
 - **An app can ask for another pane**, for example for details. The user or the current layout decides where it goes. The same app can run in several panes.
@@ -67,9 +68,10 @@ A window works like a modern terminal: it has tabs, and each tab can be split in
   - All windows belong to the same UI service. There is one focus for all, and connected panes work across windows.
   - Each window has its own frame clock, since screens can differ. If an app has panes in two windows, both draw from the same `LiveTable`s, so they are at most one frame apart. Within a window, a frame still shows one version.
   - The desktop decides where a window appears. Under Wayland, a program cannot place its own windows, so the runtime remembers the content and size of a window, but not its position.
-- **Hidden tabs cost almost nothing.** The app is frozen and its GPU process ends after a while. The last picture is kept, so the pane is visible at once when the tab returns, and a moment later up to date.
+- **Hidden tabs cost almost nothing.** The app is frozen and its GPU process ends after a while. The last picture is kept, after five minutes only with half its width and height, so the pane is visible at once when the tab returns, and a moment later up to date.
 - **Panes can work together** like programs connected by a pipe: a click in the task list selects the object in the 3D view. This uses the [channels between apps](frt_design_v1.md#54-messages-between-apps), and the user makes the connection.
-- **The layout is stored by the broker**, next to the grants. The UI service still needs no database.
+- **The layout is stored by the broker**, next to the grants, at most once in a second. The UI service still needs no database. Windows come back when the user opens FRT, or when one of their apps starts. Apps that are not running say so in their pane, with a button that starts them.
+- **Only the user closes a pane.** If an app ends, crashes or is stopped, its pane stays, says so, and offers to start it again.
 
 Only visible panes draw, so usually two to six apps at a time. That also limits how many GPU processes are active.
 
@@ -463,7 +465,7 @@ So viewers and charts decide the design, and games use the same path. Compatibil
 | **Popups and menus** | The UI service places them, attached to their window, and closes them when the focus leaves | An app must not cover other windows |
 | **Mouse pointer** | Chosen from a list of standard shapes | A fake pointer image could mislead clicks |
 | **Fonts** | Read-only memory from the UI service. The app can bring its own, which only it reads | No access to files |
-| **Fullscreen** | Needs its own right. When it begins, the UI service shows the name of the app | An app could imitate the desktop |
+| **Fullscreen** | The user chooses it for any pane, in its title. An app that asks for it needs its own right. For 3 s, and whenever the pointer is at the upper edge, the UI service shows the name of the app and the way back | An app could imitate the desktop |
 | **Prompts, synchronization status** | Drawn by the UI service, outside the area of the app | An app could fake them otherwise |
 
 ## 8. Order of work

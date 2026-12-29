@@ -156,6 +156,9 @@ interface Pane @1 {
     event Frame(number: FrameId, shown_at_ns: u64) @coalesce
     event Shown(number: FrameId, at_ns: u64) @coalesce
     event Released(buffer: BufferId)
+    // Nobody has seen the pane for long, and all of its buffers are empty now. The next commit has
+    // everything in it.
+    event Redraw() @coalesce
     // The user has moved a layer. The app draws the rows between these two places next.
     event Scrolled(layer: LayerId, offset: f32, wanted_from: f32, wanted_to: f32) @coalesce
 

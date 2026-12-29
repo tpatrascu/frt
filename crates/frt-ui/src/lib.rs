@@ -6,6 +6,8 @@ pub mod frame;
 pub mod host;
 pub mod layer;
 pub mod list;
+mod mapped;
+pub mod paint;
 pub mod remote;
 pub mod render;
 
@@ -34,6 +36,7 @@ pub use list::{
     RowTextHandler, RowToggleHandler, ScrollAnchor,
 };
 pub use masonry::theme::BACKGROUND_COLOR;
+pub use paint::{Mark, MarkPainter};
 pub use parley::GenericFamily;
 pub use remote::{PANE_VERSION, PaneError, RemotePane};
 pub use render::{

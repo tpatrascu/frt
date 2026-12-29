@@ -48,7 +48,7 @@ fn main() -> ExitCode {
         let connection = AppLoop::spawn(move || wake.wake()).expect("a thread can be started");
         let broker = connection.add_channel(broker, VERSION, ChannelMode::AppToService);
         broker_loop = Some(connection);
-        Service::new(desk, fonts, broker, handle, ended)
+        Service::new(desk, fonts, broker, handle, ended).expect("a thread can be started")
     });
     if let Err(err) = served {
         eprintln!("frt-shell: {err}");

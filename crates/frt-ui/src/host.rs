@@ -2,6 +2,8 @@
 
 use std::any::TypeId;
 use std::cell::RefCell;
+use std::io;
+use std::os::fd::AsFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +26,8 @@ use masonry_core::imaging::Painter;
 use masonry_core::kurbo::{Axis, Point, Rect, Size};
 use masonry_core::layout::{LenReq, Length};
 use masonry_core::properties::Dimensions;
+
+use crate::mapped::Mapped;
 
 /// Configuration for creating a headless [`MasonryHost`].
 #[derive(Debug, Clone)]
@@ -81,6 +85,15 @@ pub struct Font(Blob<u8>);
 impl Font {
     pub fn new(bytes: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
         Self(Blob::new(Arc::new(bytes)))
+    }
+
+    /// Of a file with this many bytes. Everybody who maps it shares its memory.
+    pub fn mapped(file: impl AsFd, length: u64) -> io::Result<Self> {
+        Ok(Self::new(Mapped::new(file.as_fd(), length)?))
+    }
+
+    pub(crate) fn blob(self) -> Blob<u8> {
+        self.0
     }
 }
 

@@ -9,11 +9,12 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desktop::{colors, eval, wakeups};
+use desktop::{button, colors, eval, place, point, wakeups, windows};
+
 use frt_broker::life::AppPhase;
 use frt_broker::process::ExitReason;
 use frt_broker::shell::UiPaths;
-use frt_broker::{Broker, BrokerPaths, Choices};
+use frt_broker::{AppEvent, Broker, BrokerPaths, Choices};
 use frt_package::{self as package, SigningKey, format_publisher_key};
 use frt_sandbox::systemd::StdioMode;
 
@@ -24,6 +25,8 @@ const LONG: Duration = Duration::from_secs(10);
 /// The library's own background, and the place of a picture from the graphics card.
 const BACKGROUND: &str = "1d1d1d";
 const PICTURE: &str = "303030";
+/// Of the content of a pane that is alone in its window. Pictures have the margin of 8 points as well.
+const CORNER: (usize, usize) = (10, 72);
 
 /// Something that `tests/desk/run.sh` has built. This test is in `target/debug/build/...` or
 /// `target/debug/deps`.
@@ -44,7 +47,23 @@ impl Home {
     }
 
     fn open(&self, desktop: &Path) -> Broker {
-        self.open_with(program("frt-shell"), desktop)
+        let Some(log) = env::var_os("FRT_TEST_WAYLAND_LOG") else {
+            return self.open_with(program("frt-shell"), desktop);
+        };
+        // For whoever wants to read what the UI service and the desktop say to each other.
+        let commands = format!(
+            "export WAYLAND_DEBUG=1\nexec '{}' 2>> '{}'",
+            program("frt-shell").display(),
+            Path::new(&log).display()
+        );
+        self.open_with(self.script(&commands), desktop)
+    }
+
+    fn script(&self, commands: &str) -> PathBuf {
+        let script = self.0.join("shell");
+        fs::write(&script, format!("#!/bin/sh\n{commands}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        script
     }
 
     fn open_with(&self, shell_bin: PathBuf, desktop: &Path) -> Broker {
@@ -60,7 +79,7 @@ impl Home {
         Broker::open(self.0.join("home"), paths).unwrap()
     }
 
-    fn install(&self, broker: &Broker) -> u64 {
+    fn install(&self, broker: &Broker, name: &str) -> u64 {
         let app = program("examples/desk_app");
         let small = self.0.join("app");
         let strip = Command::new("strip")
@@ -71,7 +90,7 @@ impl Home {
         let key = SigningKey::from_bytes(&[12; 32]);
         let publisher = format_publisher_key(&key.verifying_key().to_bytes());
         let manifest = format!(
-            "[app]\nname = \"Hello\"\npublisher = \"{publisher}\"\nversion = 1\nruntime = 1\n"
+            "[app]\nname = \"{name}\"\npublisher = \"{publisher}\"\nversion = 1\nruntime = 1\n"
         );
         let program = fs::read(small).unwrap();
         let entries = [
@@ -96,20 +115,27 @@ impl Drop for Home {
 fn until(what: &str, mut is_done: impl FnMut() -> bool) {
     let end = Instant::now() + LONG;
     while !is_done() {
-        assert!(Instant::now() < end, "{what}");
+        assert!(Instant::now() < end, "{what}: {:?}", windows());
         thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn windows() -> String {
-    eval("global.get_window_actors().map(it => it.meta_window.title).join()")
+fn titles() -> Vec<String> {
+    windows().into_iter().map(|(title, _)| title).collect()
+}
+
+fn is_open(title: &str) -> bool {
+    titles().iter().any(|it| it == title)
 }
 
 /// The pane is drawn: its background, and the picture below the text.
 fn until_drawn() {
-    until("no window opens", || windows().contains("Hello"));
+    until("no window opens", || is_open("Hello"));
     until("the pane is not drawn", || {
-        colors(&[(4, 4), (100, 100)]) == [BACKGROUND, PICTURE]
+        colors(&[
+            (CORNER.0 + 4, CORNER.1 + 4),
+            (CORNER.0 + 100, CORNER.1 + 100),
+        ]) == [BACKGROUND, PICTURE]
     });
 }
 
@@ -128,7 +154,7 @@ fn a_locked_app_shows_its_pane_and_survives_the_ui_service() {
     let desktop = env::var_os("FRT_TEST_DESKTOP").expect("start this with tests/desk/run.sh");
     let home = Home::new("app");
     let broker = home.open(Path::new(&desktop));
-    let app = home.install(&broker);
+    let app = home.install(&broker, "Hello");
     assert_eq!(broker.ui_pid(), None, "nobody needs it yet");
     let launch = broker
         .start_app_with(app, vec![], StdioMode::Piped)
@@ -169,7 +195,7 @@ fn a_locked_app_shows_its_pane_and_survives_the_ui_service() {
     let output = broker.take_app_output(launch);
     assert_eq!(exit.reason, ExitReason::Closed, "{output:?}");
     assert_eq!(output, (String::new(), String::new()));
-    until("the window stays", || !windows().contains("Hello"));
+    until("the window stays", || !is_open("Hello"));
     broker.shutdown();
 }
 
@@ -178,16 +204,14 @@ fn a_locked_app_shows_its_pane_and_survives_the_ui_service() {
 fn without_a_desktop_apps_run_and_nobody_tries_again() {
     let home = Home::new("none");
     // Notes each start, however short it is.
-    let (starts, script) = (home.0.join("starts"), home.0.join("shell"));
-    let text = format!(
-        "#!/bin/sh\necho started >> '{}'\nexec '{}'\n",
+    let starts = home.0.join("starts");
+    let script = home.script(&format!(
+        "echo started >> '{}'\nexec '{}'",
         starts.display(),
         program("frt-shell").display()
-    );
-    fs::write(&script, text).unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    ));
     let broker = home.open_with(script, &home.0.join("no-desktop"));
-    let app = home.install(&broker);
+    let app = home.install(&broker, "Hello");
     let launch = broker
         .start_app_with(app, vec![], StdioMode::Piped)
         .unwrap();
@@ -199,5 +223,145 @@ fn without_a_desktop_apps_run_and_nobody_tries_again() {
     assert_eq!(count(), 1, "it was started again");
     let phase = broker.app_phase(launch).unwrap();
     assert_ne!(phase, Some(AppPhase::Stopped));
+    broker.shutdown();
+}
+
+/// The exit check of phase B.
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn a_tab_moves_between_three_windows_and_its_app_does_not_notice() {
+    const PLACES: [(&str, (i32, i32)); 3] =
+        [("One", (0, 40)), ("Two", (960, 40)), ("Three", (480, 700))];
+    let desktop = env::var_os("FRT_TEST_DESKTOP").expect("start this with tests/desk/run.sh");
+    // The desktop has a pointer from now on, as if the mouse had been there before the windows.
+    point((960, 1_070));
+    let home = Home::new("tabs");
+    let broker = home.open(Path::new(&desktop));
+    let mut launches = Vec::new();
+    for (name, _) in PLACES {
+        let app = home.install(&broker, name);
+        launches.push(broker.start_app(app).unwrap());
+        until("no window opens", || is_open(name));
+    }
+    let [moved, ..] = launches[..] else {
+        unreachable!()
+    };
+    // Tabs can only be seen and hit outside of the overview.
+    colors(&[(4, 4)]);
+    for (name, at) in PLACES {
+        place(name, at);
+        until("a window does not move", || {
+            let all = windows();
+            all.iter()
+                .any(|(title, [x, y, ..])| title == name && (*x, *y) == at)
+        });
+    }
+    thread::sleep(Duration::from_secs(1));
+    let phase = |launch| broker.app_phase(launch).unwrap();
+    assert!(
+        launches
+            .iter()
+            .all(|&launch| phase(launch) == Some(AppPhase::Running))
+    );
+    let mut events = broker.events();
+    let inner = innermost(broker.app_pid(moved).unwrap());
+    let mut before = 0;
+
+    // Its tab is the first one in its own window, and then the second one in each other.
+    const TAB: i32 = 60;
+    let (mut from, mut x) = (PLACES[0].1, TAB);
+    for step in 0..11 {
+        if step == 1 {
+            // Its first frame was drawn in the overview, and is only confirmed when it is seen again.
+            before = wakeups(inner);
+        }
+        let to = PLACES[1 + step % 2].1;
+        let start = (from.0 + x, from.1 + 18);
+        point(start);
+        thread::sleep(Duration::from_millis(50));
+        button(true);
+        // The hand does not jump.
+        for (x, y) in [(10, 30), (20, 90), (30, 140)] {
+            point((start.0 + x, start.1 + y));
+            thread::sleep(Duration::from_millis(30));
+        }
+        until("the tab gets no window of its own", || is_open("One"));
+        thread::sleep(Duration::from_millis(200));
+        // Behind the only tab there.
+        let end = (to.0 + 230, to.1 + 18);
+        for part in 1..=5 {
+            let way = |from: i32, to: i32| from + (to - from) * part / 5;
+            point((way(start.0 + 30, end.0), way(start.1 + 140, end.1)));
+            thread::sleep(Duration::from_millis(30));
+        }
+        button(false);
+        // The other one is behind it, so its window has the name of the moved one.
+        until(&format!("step {step}: the tab does not arrive"), || {
+            let all = windows();
+            all.len() == 2
+                && all
+                    .iter()
+                    .any(|(title, [x, y, ..])| title == "One" && (*x, *y) == to)
+        });
+        (from, x) = (to, end.0 - to.0);
+    }
+
+    let after = wakeups(inner);
+    while let Ok(event) = events.try_recv() {
+        let AppEvent::Changed { launch, status } = event else {
+            panic!("events were lost")
+        };
+        assert_ne!(launch, moved, "the moved app became {status:?}");
+    }
+    // It has not drawn anything, and was not even told about it.
+    assert_eq!(after, before, "the moved app has woken up");
+    broker.shutdown();
+}
+
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn an_app_is_started_from_the_page_and_its_window_comes_back() {
+    let desktop = env::var_os("FRT_TEST_DESKTOP").expect("start this with tests/desk/run.sh");
+    point((960, 1_070));
+    let home = Home::new("page");
+    let broker = home.open(Path::new(&desktop));
+    let app = home.install(&broker, "Hello");
+    assert!(broker.open_ui());
+    until("there is no page", || is_open("New tab"));
+    // Its second line is the only app. The pointer hits it when the names have arrived.
+    let content = |line: i32| {
+        let (_, [x, y, width, _]) = windows().into_iter().next().unwrap();
+        (x + width / 2, y + 64 + 24 + 34 * line + 17)
+    };
+    colors(&[(4, 4)]);
+    let running = || broker.app_statuses().unwrap().len();
+    until("the app does not start", || {
+        point(content(1));
+        thread::sleep(Duration::from_millis(100));
+        button(true);
+        button(false);
+        thread::sleep(Duration::from_millis(200));
+        running() == 1
+    });
+    until_drawn();
+    assert_eq!(windows().len(), 1, "it has another window");
+    // The layout is stored at most once in a second.
+    thread::sleep(Duration::from_millis(1_500));
+    broker.shutdown();
+    until("the window stays", || windows().is_empty());
+
+    let broker = home.open(Path::new(&desktop));
+    assert!(broker.open_ui());
+    until("the window does not come back", || is_open("Hello"));
+    assert_eq!(
+        broker.app_statuses().unwrap().len(),
+        0,
+        "nobody has started it"
+    );
+    // Its pane says so, and offers to start it.
+    colors(&[(4, 4)]);
+    broker.start_app(app).unwrap();
+    until_drawn();
+    assert_eq!(windows().len(), 1, "it has another window");
     broker.shutdown();
 }

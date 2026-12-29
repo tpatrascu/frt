@@ -1,0 +1,742 @@
+//! Brings the desktop to what the [`Layout`](crate::layout::Layout) and the panes say.
+//!
+//! It compares with what the desktop has already, so nothing is sent twice, and a window in which
+//! nothing has changed is left alone. Each window changes all at once.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::mem;
+use std::time::{Duration, Instant};
+
+use frt_ui::LayerBuffer;
+
+use crate::chrome::{self, BACKGROUND, Named, Part, Spot, Strip};
+use crate::desk::{BufferKey, Pointer, SurfaceId, WindowId, WindowState};
+use crate::layout::{Arranged, PaneNo, Placed, Rect, WindowNo};
+use crate::pane::Size;
+use crate::place::{Area, Shown, arrange};
+use crate::proto::{Content, PixelRect};
+use crate::service::{Open, Service, Shape, Still};
+use crate::still::{Source, reduce};
+
+/// How long a pane that covers the screen shows whose it is.
+const BANNER_TIME: Duration = Duration::from_secs(3);
+/// Half red, green and blue: it is multiplied by its opacity.
+const TARGET_COLOR: u32 = 0x8075_5031;
+
+/// A strip as the desktop has it.
+struct Painted {
+    strip: Strip,
+    scale: f64,
+    buffer: u64,
+}
+
+/// A buffer of ours. They are used again, because tabs and titles keep their size mostly.
+struct Own {
+    size: Size,
+    /// The desktop may still read it.
+    is_used: bool,
+}
+
+/// A window of the layout on the desktop.
+pub(crate) struct Screen {
+    pub id: WindowId,
+    pub state: WindowState,
+    pub scale: f64,
+    /// Its size when it is neither maximized nor in fullscreen.
+    pub floating: (i32, i32),
+    is_configured: bool,
+    /// The desktop waits for a commit, for example after a new size.
+    needs_commit: bool,
+    title: String,
+    min_size: (i32, i32),
+    /// Size, edges.
+    body: Option<((i32, i32), bool)>,
+    strips: HashMap<Part, Painted>,
+    buffers: HashMap<u64, Own>,
+    frames: HashMap<PaneNo, (Rect, u32)>,
+    contents: HashMap<PaneNo, Rect>,
+    target: Option<Rect>,
+    order: Vec<SurfaceId>,
+    /// Whether the desktop was asked for fullscreen, and whether it has done that.
+    asked_full: bool,
+    was_full: bool,
+    pub banner_until: Option<Instant>,
+    /// The pointer is at the upper edge, where the banner comes back.
+    pub wants_banner: bool,
+    pub places: Arranged,
+    pub hover: Spot,
+    pub pointer: Option<(f64, f64)>,
+    pub press: Option<crate::input::Press>,
+    pub last_click: Option<(Spot, u32)>,
+}
+
+impl Screen {
+    fn new(id: WindowId, size: (i32, i32)) -> Self {
+        Self {
+            id,
+            state: WindowState::default(),
+            scale: 1.0,
+            floating: size,
+            is_configured: false,
+            needs_commit: false,
+            title: String::new(),
+            min_size: (0, 0),
+            body: None,
+            strips: HashMap::new(),
+            buffers: HashMap::new(),
+            frames: HashMap::new(),
+            contents: HashMap::new(),
+            target: None,
+            order: Vec::new(),
+            asked_full: false,
+            was_full: false,
+            banner_until: None,
+            wants_banner: false,
+            places: Arranged::default(),
+            hover: Spot::Nothing,
+            pointer: None,
+            press: None,
+            last_click: None,
+        }
+    }
+
+    pub fn on_configure(&mut self, state: WindowState) {
+        self.state = state;
+        self.is_configured = true;
+        // The desktop waits for an answer to each of them.
+        self.needs_commit = true;
+    }
+
+    /// The desktop has ended the fullscreen that we had asked for.
+    pub fn has_left_fullscreen(&mut self) -> bool {
+        let has_left = self.asked_full && self.was_full && !self.state.is_fullscreen;
+        self.was_full = self.state.is_fullscreen;
+        if has_left {
+            self.asked_full = false;
+        }
+        has_left
+    }
+
+    pub fn released(&mut self, buffer: u64) {
+        if let Some(own) = self.buffers.get_mut(&buffer) {
+            own.is_used = false;
+        }
+    }
+
+    /// Whether this buffer may be needed again.
+    pub fn shows(&self, buffer: u64) -> bool {
+        self.buffers.contains_key(&buffer)
+    }
+
+    pub fn next_time(&self) -> Option<Instant> {
+        self.banner_until
+    }
+}
+
+fn whole(place: Rect, source: (f64, f64)) -> Shown {
+    Shown {
+        place: Area {
+            x: place.x,
+            y: place.y,
+            width: place.width,
+            height: place.height,
+        },
+        source: Area {
+            x: 0.0,
+            y: 0.0,
+            width: source.0,
+            height: source.1,
+        },
+    }
+}
+
+impl Service {
+    pub(crate) fn named(&self, pane: PaneNo) -> Named<'_> {
+        if let Some(open) = self.panes.get(&pane) {
+            return Named {
+                name: &open.slot.name,
+                page: None,
+            };
+        }
+        let page = self.pages.get(&pane);
+        Named {
+            name: page.map_or("", |page| &page.name),
+            page: page.map(|page| (&page.lines[..], page.first)),
+        }
+    }
+
+    /// Bring all windows up to date.
+    pub(crate) fn update(&mut self, now: Instant) -> io::Result<()> {
+        // Windows that nobody needs anymore. Their panes are gone, or move to another one.
+        let gone = self.screens.keys();
+        let gone: Vec<_> = gone
+            .filter(|number| self.layout.window(**number).is_none())
+            .copied()
+            .collect();
+        for number in gone {
+            let id = self.screens[&number].id;
+            self.detach_all(|_, open| open.window == Some(id));
+            if let Some(screen) = self.screens.remove(&number) {
+                self.desk.close_window(id);
+                for buffer in screen.buffers.into_keys() {
+                    self.desk.remove_buffer(BufferKey::Own(buffer));
+                }
+            }
+        }
+        self.open_screens()?;
+        let numbers: Vec<_> = self.layout.windows().keys().copied().collect();
+        // A surface cannot move to another window, so each pane leaves the old one first.
+        let mut homes = HashMap::new();
+        for (number, window) in self.layout.windows() {
+            let id = self.screens[number].id;
+            let panes = window.arrange().panes.into_iter();
+            homes.extend(panes.map(|it| (it.pane, id)));
+        }
+        self.detach_all(|pane, open| {
+            open.window.is_some() && open.window != homes.get(pane).copied()
+        });
+        numbers
+            .into_iter()
+            .try_for_each(|number| self.update_window(number, now))
+    }
+
+    /// Open each new window. The desktop shows it when it has said how large it is.
+    pub(crate) fn open_screens(&mut self) -> io::Result<()> {
+        for (&number, window) in self.layout.windows() {
+            if let Entry::Vacant(new) = self.screens.entry(number) {
+                new.insert(Screen::new(self.desk.open_window("FRT")?, window.size));
+            }
+        }
+        Ok(())
+    }
+
+    fn detach_all(&mut self, is_it: impl Fn(&PaneNo, &Open) -> bool) {
+        let mut panes = mem::take(&mut self.panes);
+        for (&number, open) in &mut panes {
+            if is_it(&number, open) {
+                self.detach(number, open);
+            }
+        }
+        self.panes = panes;
+    }
+
+    /// The desktop shows the pane no longer. The app does not notice.
+    pub(crate) fn detach(&mut self, number: PaneNo, open: &mut Open) {
+        let Some(window) = open.window.take() else {
+            return;
+        };
+        for (layer, _) in open.layers.drain(..) {
+            self.desk.remove_surface(SurfaceId::Layer(number, layer));
+        }
+        self.desk.remove_surface(SurfaceId::Still(number));
+        self.desk.remove_surface(SurfaceId::Pane(number));
+        for screen in self.screens.values_mut().filter(|it| it.id == window) {
+            screen.contents.remove(&number);
+            screen.needs_commit = true;
+        }
+        // Nobody will tell when they were seen.
+        open.on_the_way.clear();
+    }
+
+    fn update_window(&mut self, number: WindowNo, now: Instant) -> io::Result<()> {
+        let (Some(window), Some(mut screen)) = (
+            self.layout.window(number).cloned(),
+            self.screens.remove(&number),
+        ) else {
+            return Ok(());
+        };
+        let done = self.update_screen(number, &window, &mut screen, now);
+        self.screens.insert(number, screen);
+        done
+    }
+
+    fn update_screen(
+        &mut self,
+        number: WindowNo,
+        window: &crate::layout::Window,
+        screen: &mut Screen,
+        now: Instant,
+    ) -> io::Result<()> {
+        let id = screen.id;
+        let title = self.named(window.active_tab().focus).name.to_owned();
+        if title != screen.title {
+            self.desk.set_title(id, &title);
+            screen.title = title;
+        }
+        let min_size = window.min_size();
+        if min_size != screen.min_size {
+            self.desk.set_min_size(id, min_size);
+            screen.min_size = min_size;
+            screen.needs_commit = true;
+        }
+        let is_full = window.fullscreen.is_some();
+        if is_full != screen.asked_full {
+            self.desk.set_fullscreen(id, is_full);
+            screen.asked_full = is_full;
+            screen.banner_until = is_full.then_some(now + BANNER_TIME);
+        }
+        if !screen.is_configured {
+            return Ok(());
+        }
+        let mut has_changed = mem::take(&mut screen.needs_commit);
+        let body = (window.size, screen.state.has_edges());
+        if screen.body != Some(body) {
+            self.desk.set_window(id, body.0, body.1, BACKGROUND)?;
+            screen.body = Some(body);
+            has_changed = true;
+        }
+        screen.places = window.arrange();
+        let places = screen.places.clone();
+        if let Some(at) = screen.pointer {
+            // What is below the pointer may have changed without the pointer.
+            screen.hover = chrome::spot(&places, |pane| self.named(pane), at);
+        }
+
+        let mut order = Vec::new();
+        // The frames, behind everything.
+        let focus = window.active_tab().focus;
+        let mut frames = HashMap::new();
+        if !is_full {
+            for it in &places.panes {
+                let has_focus = screen.state.is_active && it.pane == focus;
+                let color = if has_focus {
+                    chrome::FOCUS_COLOR
+                } else {
+                    chrome::FRAME_COLOR
+                };
+                frames.insert(it.pane, (it.area, color));
+            }
+        }
+        for pane in screen.frames.keys().filter(|it| !frames.contains_key(it)) {
+            self.desk.remove_surface(SurfaceId::Frame(*pane));
+            has_changed = true;
+        }
+        for (&pane, frame) in &frames {
+            let surface = SurfaceId::Frame(pane);
+            if screen.frames.get(&pane) != Some(frame) {
+                self.desk
+                    .fill(surface, id, Some(whole(frame.0, (1.0, 1.0))), frame.1)?;
+                has_changed = true;
+            }
+            order.push(surface);
+        }
+        screen.frames = frames;
+
+        // The apps.
+        for it in &places.panes {
+            if let Some(mut open) = self.panes.remove(&it.pane) {
+                let changed = self.update_pane(it, &mut open, screen);
+                self.panes.insert(it.pane, open);
+                has_changed |= changed?;
+                order.push(SurfaceId::Pane(it.pane));
+            }
+        }
+
+        // What we draw ourselves.
+        let mut strips = chrome::strips(
+            window,
+            &places,
+            |pane| self.named(pane),
+            "",
+            screen.state.is_active,
+            &screen.hover,
+        );
+        if screen.banner_until.is_some_and(|until| until <= now) {
+            screen.banner_until = None;
+        }
+        if let Some(pane) = window.fullscreen
+            && (screen.banner_until.is_some() || screen.wants_banner)
+        {
+            strips.push(chrome::banner(
+                window.size,
+                self.named(pane).name,
+                &screen.hover,
+            ));
+        }
+        has_changed |= self.update_strips(strips, screen, &mut order)?;
+
+        // Where something would go that is dragged.
+        let drag = self.drag.as_ref().and_then(|drag| drag.target);
+        let target = drag.filter(|(window, _)| *window == number);
+        let target = target.and_then(|(_, target)| chrome::target_area(&places, target));
+        if target != screen.target {
+            let shown = target.map(|area| whole(area, (1.0, 1.0)));
+            self.desk
+                .fill(SurfaceId::Target(id), id, shown, TARGET_COLOR)?;
+            screen.target = target;
+            has_changed = true;
+        }
+        if self.desk.has_surface(SurfaceId::Target(id)) {
+            order.push(SurfaceId::Target(id));
+        }
+        if order != screen.order {
+            self.desk.stack(&order);
+            screen.order = order;
+            has_changed = true;
+        }
+
+        let visible = |it: &Placed| self.panes.get(&it.pane);
+        let wants_frame = places
+            .panes
+            .iter()
+            .filter_map(visible)
+            .any(|it| it.wants_frame);
+        // The desktop answers only to a commit.
+        if wants_frame && self.desk.want_frame(id) {
+            has_changed = true;
+        }
+        if has_changed && let Some(commit) = self.desk.commit(id) {
+            for it in &places.panes {
+                if let Some(open) = self.panes.get_mut(&it.pane)
+                    && let Some(frame) = open.to_show.take()
+                {
+                    open.on_the_way.push((commit, frame));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether something of it has changed.
+    fn update_pane(
+        &mut self,
+        at: &Placed,
+        open: &mut Open,
+        screen: &mut Screen,
+    ) -> io::Result<bool> {
+        let (number, window, place) = (at.pane, screen.id, at.content);
+        let shape = Shape {
+            size: (place.width.max(1), place.height.max(1)),
+            scale: screen.scale,
+        };
+        if open.shape != Some(shape) {
+            open.shape = Some(shape);
+            open.configure.set(shape);
+        }
+        let surface = SurfaceId::Pane(number);
+        let mut has_changed = false;
+        if open.window != Some(window) {
+            open.window = Some(window);
+            has_changed = true;
+        }
+        if screen.contents.insert(number, place) != Some(place) {
+            self.desk
+                .fill(surface, window, Some(whole(place, (1.0, 1.0))), BACKGROUND)?;
+            has_changed = true;
+        }
+        if let Some(still) = &open.still {
+            if open.to_show.is_none_or(|frame| frame <= still.asked) {
+                has_changed |= self.show_still(number, still, open, place)?;
+                return Ok(has_changed);
+            }
+            // The app has drawn everything again.
+            self.desk.remove_surface(SurfaceId::Still(number));
+            self.desk.remove_buffer(still.key);
+            open.still = None;
+        }
+
+        let layers = open.pane.layers();
+        let arranged = arrange(layers, shape.size);
+        let is_there: HashSet<_> = arranged.iter().map(|(layer, _)| *layer).collect();
+        for (layer, _) in &open.layers {
+            if !is_there.contains(layer) {
+                self.desk.remove_surface(SurfaceId::Layer(number, *layer));
+                has_changed = true;
+            }
+        }
+        let before: HashMap<_, _> = open.layers.iter().copied().collect();
+        let mut has_new = false;
+        // The desktop never gets these, so it will not release them.
+        let mut unseen = Vec::new();
+        for (id, shown) in &arranged {
+            let layer_surface = SurfaceId::Layer(number, *id);
+            let old = before.get(id);
+            let areas = open.changed.remove(id);
+            if old == Some(shown) && areas.is_none() {
+                continue;
+            }
+            has_changed = true;
+            let is_new = old.is_none();
+            if is_new {
+                self.desk.add_surface(layer_surface, window, Some(surface));
+                has_new = true;
+            }
+            let has_new_content = areas.is_some();
+            let mut areas = areas.unwrap_or_default();
+            let picture = match &layers[id].content {
+                Content::Color { rgba } => crate::desk::Picture::Color(*rgba),
+                Content::Pixels {
+                    buffer,
+                    source,
+                    opaque,
+                    ..
+                } => {
+                    if is_new || old == Some(&None) {
+                        // This surface has nothing of it yet.
+                        areas = vec![source.clone()];
+                    }
+                    if shown.is_none() && has_new_content {
+                        unseen.push(*buffer);
+                    }
+                    crate::desk::Picture::Buffer {
+                        key: BufferKey::Layer(number, *buffer),
+                        opaque: *opaque,
+                    }
+                }
+            };
+            let area = |area: &PixelRect| Area {
+                x: area.x,
+                y: area.y,
+                width: area.width,
+                height: area.height,
+            };
+            let areas: Vec<_> = areas.iter().map(area).collect();
+            self.desk.show(layer_surface, *shown, picture, &areas)?;
+        }
+        open.changed.clear();
+        unseen.into_iter().for_each(|buffer| open.release(buffer));
+        let is_same_order = open
+            .layers
+            .iter()
+            .map(|(id, _)| id)
+            .eq(arranged.iter().map(|(id, _)| id));
+        if has_new || !is_same_order {
+            let order = arranged.iter().map(|(id, _)| SurfaceId::Layer(number, *id));
+            self.desk.stack(&order.collect::<Vec<_>>());
+            has_changed = true;
+        }
+        open.layers = arranged;
+        Ok(has_changed || open.to_show.is_some())
+    }
+
+    fn update_strips(
+        &mut self,
+        strips: Vec<Strip>,
+        screen: &mut Screen,
+        order: &mut Vec<SurfaceId>,
+    ) -> io::Result<bool> {
+        let window = screen.id;
+        let mut has_changed = false;
+        let parts: HashSet<_> = strips.iter().map(|strip| strip.part).collect();
+        screen.strips.retain(|part, _| {
+            let stays = parts.contains(part);
+            if !stays {
+                self.desk.remove_surface(SurfaceId::Own(window, *part));
+                has_changed = true;
+            }
+            stays
+        });
+        for strip in strips {
+            let surface = SurfaceId::Own(window, strip.part);
+            order.push(surface);
+            let old = screen.strips.get(&strip.part);
+            let scale = screen.scale;
+            let is_same_picture = old.is_some_and(|old| {
+                let size = |place: &Rect| (place.width, place.height);
+                old.strip.marks == strip.marks
+                    && old.scale == scale
+                    && size(&old.strip.place) == size(&strip.place)
+            });
+            if is_same_picture && old.is_some_and(|old| old.strip.place == strip.place) {
+                continue;
+            }
+            has_changed = true;
+            let buffer = match old {
+                Some(old) if is_same_picture => old.buffer,
+                _ => self.paint(&strip, scale, &mut screen.buffers)?,
+            };
+            let size = screen.buffers[&buffer].size;
+            if !self.desk.has_surface(surface) {
+                self.desk.add_surface(surface, window, None);
+            }
+            let shown = whole(strip.place, (size.width.into(), size.height.into()));
+            let all = Area {
+                x: 0,
+                y: 0,
+                width: size.width,
+                height: size.height,
+            };
+            let picture = crate::desk::Picture::Buffer {
+                key: BufferKey::Own(buffer),
+                opaque: strip.part != Part::Banner,
+            };
+            self.desk.show(surface, Some(shown), picture, &[all])?;
+            if let Some(own) = screen.buffers.get_mut(&buffer) {
+                own.is_used = true;
+            }
+            let painted = Painted {
+                strip,
+                scale,
+                buffer,
+            };
+            screen.strips.insert(painted.strip.part, painted);
+        }
+        if has_changed {
+            let shown: HashSet<_> = screen.strips.values().map(|it| it.buffer).collect();
+            let sizes: HashSet<_> = screen
+                .strips
+                .values()
+                .map(|it| (it.strip.place.width, it.strip.place.height))
+                .collect();
+            // One spare buffer for each size that is still in use, so that hovering makes no new ones.
+            let mut spare = HashSet::new();
+            screen.buffers.retain(|number, own| {
+                let points = |pixels: u32| (f64::from(pixels) / screen.scale).round() as i32;
+                let size = (points(own.size.width), points(own.size.height));
+                let stays = shown.contains(number)
+                    || own.is_used
+                    || (sizes.contains(&size) && spare.insert(size));
+                if !stays {
+                    self.desk.remove_buffer(BufferKey::Own(*number));
+                }
+                stays
+            });
+        }
+        Ok(has_changed)
+    }
+
+    /// Paint a strip into a buffer that nobody reads. Returns its number.
+    fn paint(
+        &mut self,
+        strip: &Strip,
+        scale: f64,
+        buffers: &mut HashMap<u64, Own>,
+    ) -> io::Result<u64> {
+        let pixels = |points: i32| (f64::from(points) * scale).round().max(1.0) as u32;
+        let size = Size {
+            width: pixels(strip.place.width),
+            height: pixels(strip.place.height),
+        };
+        let free = buffers
+            .iter()
+            .find(|(_, own)| !own.is_used && own.size == size);
+        let number = match free {
+            Some((&number, _)) => number,
+            None => self.new_own_buffer(size)?,
+        };
+        let key = BufferKey::Own(number);
+        let memory = vec![0; size.bytes() as usize];
+        let mut picture = LayerBuffer::shared(size.width, size.height, Box::new(memory))
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let painted = self.painter.paint(&strip.marks, scale, &mut picture);
+        painted.map_err(|err| io::Error::other(err.to_string()))?;
+        let pixels = self.desk.pixels_mut(key).ok_or(io::ErrorKind::NotFound)?;
+        pixels.copy_from_slice(picture.pixels());
+        buffers.insert(
+            number,
+            Own {
+                size,
+                is_used: false,
+            },
+        );
+        Ok(number)
+    }
+
+    fn new_own_buffer(&mut self, size: Size) -> io::Result<u64> {
+        self.next_buffer += 1;
+        let key = BufferKey::Own(self.next_buffer);
+        self.desk.add_buffer(key, size)?;
+        Ok(self.next_buffer)
+    }
+
+    // --- Panes that nobody has seen for long
+
+    /// Keep a small picture of a hidden pane, and give the memory of its buffers back.
+    pub(crate) fn reduce(&mut self, number: PaneNo) -> io::Result<()> {
+        let Some(open) = self.panes.get(&number) else {
+            return Ok(());
+        };
+        let Some(shape) = open.shape else {
+            return Ok(());
+        };
+        let side = |points: i32| (f64::from(points) * shape.scale / 2.0).ceil().max(1.0) as u32;
+        let size = Size {
+            width: side(shape.size.0),
+            height: side(shape.size.1),
+        };
+        let layers = open.pane.layers();
+        let source = |id: &u32| match &layers[id].content {
+            Content::Color { rgba } => Some(Source::Color(*rgba)),
+            Content::Pixels { buffer, .. } => {
+                let (memory, size) = self.desk.pixels(BufferKey::Layer(number, *buffer))?;
+                Some(Source::Pixels { memory, size })
+            }
+        };
+        let seen = arrange(layers, shape.size);
+        let seen = seen
+            .iter()
+            .filter_map(|(id, shown)| Some(((*shown)?, source(id)?)));
+        let picture = reduce(shape.size, size, BACKGROUND, &seen.collect::<Vec<_>>());
+        let key = BufferKey::Own(self.new_own_buffer(size)?);
+        if let Some(pixels) = self.desk.pixels_mut(key) {
+            pixels.copy_from_slice(&picture);
+        }
+        let Some(open) = self.panes.get_mut(&number) else {
+            return Ok(());
+        };
+        for buffer in open.pane.buffers() {
+            self.desk.empty_buffer(BufferKey::Layer(number, buffer))?;
+        }
+        open.still = Some(Still {
+            key,
+            size,
+            points: shape.size,
+            asked: open.pane.asked(),
+        });
+        open.redraw = true;
+        open.to_show = None;
+        Ok(())
+    }
+
+    /// The small picture, as large as the pane was. If it has another size now, it is cut.
+    fn show_still(
+        &mut self,
+        number: PaneNo,
+        still: &Still,
+        open: &Open,
+        place: Rect,
+    ) -> io::Result<bool> {
+        let surface = SurfaceId::Still(number);
+        if self.desk.has_surface(surface) {
+            return Ok(false);
+        }
+        let Some(window) = open.window else {
+            return Ok(false);
+        };
+        let width = still.points.0.min(place.width);
+        let height = still.points.1.min(place.height);
+        let part =
+            |seen: i32, all: i32, pixels: u32| f64::from(pixels) * f64::from(seen) / f64::from(all);
+        let source = (
+            part(width, still.points.0, still.size.width),
+            part(height, still.points.1, still.size.height),
+        );
+        let shown = whole(Rect::new(0, 0, width, height), source);
+        let all = Area {
+            x: 0,
+            y: 0,
+            width: still.size.width,
+            height: still.size.height,
+        };
+        self.desk
+            .add_surface(surface, window, Some(SurfaceId::Pane(number)));
+        let picture = crate::desk::Picture::Buffer {
+            key: still.key,
+            opaque: true,
+        };
+        self.desk.show(surface, Some(shown), picture, &[all])?;
+        Ok(true)
+    }
+
+    pub(crate) fn pointer_for(spot: &Spot) -> Pointer {
+        use crate::layout::Direction;
+        match spot {
+            Spot::Border(_, Direction::Across) => Pointer::Across,
+            Spot::Border(_, Direction::Down) => Pointer::Down,
+            Spot::Edge(edge) => Pointer::Edge(*edge),
+            _ => Pointer::Arrow,
+        }
+    }
+}

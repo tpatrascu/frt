@@ -1,218 +1,200 @@
 //! Connects the apps, the desktop and the broker. All of it happens on one thread, in one loop.
+//!
+//! Whatever happens changes the [`Layout`] or a pane. Afterwards, [`crate::screen`] brings the desktop
+//! to what they say, all at once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::RawFd;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use frt_ipc::handle::Handle;
 use frt_ipc::{
-    AppChannel, ChannelId, ChannelMode, Error, HandleSet, IncomingCall, ServiceContext,
-    ServiceHandle, ServiceHandler, Socket, Wait,
+    AppChannel, ChannelId, ChannelMode, Error, IncomingCall, ServiceContext, ServiceHandle,
+    ServiceHandler, Socket, Wait,
 };
+use frt_ui::paint::MarkPainter;
 
-use crate::desk::{BufferKey, Desk, DeskError, DeskEvent, Picture, SurfaceId, WindowId};
+use crate::ask::{Answer, Broker, Question};
+use crate::chrome::{Line, clean};
+use crate::desk::{BufferKey, Desk, DeskError, DeskEvent, WindowId};
 use crate::fonts::Fonts;
+use crate::layout::{Layout, Node, PaneNo, Place, WindowNo};
 use crate::newest::Newest;
-use crate::pane::{Changes, Outcome, Pane, Size};
-use crate::place::{Area, cut};
+use crate::pane::{Outcome, Pane, Size};
+use crate::place::Shown;
 use crate::proto::pane::{self as wire, Event, Server};
 use crate::proto::{
     Content, Cursor, FontInfo, Layer, PaneCommitReply, PaneCopyReply, PaneFontReply,
     PaneNewBufferReply, PanePopupReply, PixelRect, Purpose, Rect,
 };
-use crate::shell_proto::shell::Event as BrokerEvent;
+use crate::screen::Screen;
+use crate::shell_proto::shell::{Call, Event as BrokerEvent};
+use crate::shell_proto::{AppInfo, AppName};
+use crate::stored::{MAX_CLOSED, Slot, Stored, StoredWindow};
 
 /// Of both interfaces.
 pub const VERSION: u16 = 1;
-/// Until the user has moved or resized the window, and the desktop does not care.
-const FIRST_SIZE: (u32, u32) = (960, 640);
-/// Behind everything that the app shows.
-const BACKGROUND: u32 = 0xff20_2020;
+/// Until the user has chosen another one.
+pub(crate) const FIRST_SIZE: (i32, i32) = (960, 640);
+/// The layout is stored at most this often.
+const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// Then the large buffers of a pane that nobody sees are given back.
+const HIDDEN_LONG: Duration = Duration::from_secs(5 * 60);
+/// Panes of our own, above all numbers that the broker uses.
+const FIRST_PAGE: u64 = 1 << 32;
 
 /// The size of a pane in points, and how many pixels a point has.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Shape {
-    size: (u32, u32),
-    scale: f64,
+pub(crate) struct Shape {
+    pub size: (i32, i32),
+    pub scale: f64,
 }
 
-struct Open {
-    /// The number that the broker knows it by, and that all of its surfaces and buffers begin with.
-    number: u64,
-    /// The app that it belongs to, for `SetVisible` and `SetFocus`.
-    #[expect(dead_code, reason = "phase B")]
-    launch: u64,
-    pane: Pane,
-    window: WindowId,
-    shape: Shape,
-    is_configured: bool,
-    configure: Newest<Shape>,
-    frame: Newest<(u64, u64)>,
-    shown: Newest<(u64, u64)>,
+/// The last picture of a pane, while its buffers are empty.
+pub(crate) struct Still {
+    pub key: BufferKey,
+    pub size: Size,
+    pub points: (i32, i32),
+    /// An app that was asked for a later frame than this has drawn everything again.
+    pub asked: u64,
+}
+
+/// A pane that shows an app.
+pub(crate) struct Open {
+    pub channel: ChannelId,
+    pub launch: u64,
+    pub slot: Slot,
+    pub pane: Pane,
+    pub shape: Option<Shape>,
+    pub configure: Newest<Shape>,
+    pub frame: Newest<(u64, u64)>,
+    pub shown: Newest<(u64, u64)>,
     /// The app wants to draw.
-    wants_frame: bool,
-    /// Commits of the window that are not on the screen yet, with the frame of the app in them.
-    on_the_way: Vec<(u64, u64)>,
-    /// Buffers of the last commit that the desktop will not release, because it never got them.
-    unseen: Vec<u32>,
+    pub wants_frame: bool,
+    /// Commits of its window that are not on the screen yet, with the frame of the app in them.
+    pub on_the_way: Vec<(u64, u64)>,
+    /// The last frame that the app has drawn, if its window has not committed it yet.
+    pub to_show: Option<u64>,
+    /// Buffers that the app has shown and not got back. When a pane moves, we show its buffers again,
+    /// and the app must not hear of that.
+    pub waits_for: HashSet<u32>,
+    /// Buffers that go back to the app now.
+    pub released: Vec<u32>,
+    /// Layers that the app has changed, and where.
+    pub changed: HashMap<u32, Vec<PixelRect>>,
+    /// What the desktop has of each layer, from behind to the front.
+    pub layers: Vec<(u32, Option<Shown>)>,
+    /// The window in which the desktop has it.
+    pub window: Option<WindowId>,
+    pub hidden_since: Option<Instant>,
+    pub still: Option<Still>,
+    /// The app has to draw everything again.
+    pub redraw: bool,
     /// The app was stopped.
-    is_closed: bool,
+    pub is_closed: bool,
 }
 
-/// Numbers of the app are its own, so those for the desktop also contain the pane.
-fn for_desk(pane: u64, id: u32) -> u64 {
-    pane << 32 | u64::from(id)
+/// What a line of a page does.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Act {
+    Nothing,
+    Start(AppName),
+    /// Of a pane that has the app already.
+    Go(PaneNo),
+    /// A window that was closed.
+    Reopen(usize),
 }
 
-impl Open {
-    fn surface(&self, layer: u32) -> SurfaceId {
-        SurfaceId(for_desk(self.number, layer))
-    }
-
-    fn buffer(&self, id: u32) -> BufferKey {
-        BufferKey(for_desk(self.number, id))
-    }
-
-    /// Bring the surfaces to what the app has just described. Returns the buffers that the desktop
-    /// does not get, because nothing of them is visible.
-    fn draw(
-        &self,
-        desk: &mut Desk,
-        before: &HashMap<u32, Layer>,
-        changes: &Changes,
-    ) -> io::Result<Vec<u32>> {
-        let layers = self.pane.layers();
-        for id in &changes.removed {
-            if !layers.contains_key(id) {
-                desk.remove_surface(self.surface(*id));
-            }
-        }
-        // A surface cannot get another parent, so it begins again, with everything in it.
-        let mut again = HashSet::new();
-        let mut changed_areas: HashMap<u32, &[PixelRect]> = HashMap::new();
-        let mut to_stack = HashSet::new();
-        for layer in &changes.changed {
-            let old = before.get(&layer.id);
-            if old.is_none_or(|old| old.parent != layer.parent) {
-                again.insert(layer.id);
-            }
-            if old.is_none_or(|old| old.order != layer.order) || again.contains(&layer.id) {
-                to_stack.insert(layer.parent);
-            }
-            if let Content::Pixels { changed, .. } = &layer.content {
-                changed_areas.insert(layer.id, changed);
-            }
-        }
-        let from_above = from_above(layers);
-        for id in &from_above {
-            let parent = layers[id].parent;
-            if parent.is_some_and(|parent| again.contains(&parent)) {
-                again.insert(*id);
-                to_stack.insert(parent);
-            }
-            if again.contains(id) {
-                let above = parent.map(|parent| self.surface(parent));
-                desk.add_surface(self.surface(*id), self.window, above);
-            }
-        }
-        for parent in to_stack {
-            let children = layers.values().filter(|layer| layer.parent == parent);
-            let mut children: Vec<_> = children.map(|layer| (layer.order, layer.id)).collect();
-            children.sort_unstable();
-            let children: Vec<_> = children.iter().map(|&(_, id)| self.surface(id)).collect();
-            desk.stack(&children);
-        }
-        // From the inside out: what a surface shows counts when the one above it is committed.
-        let changed: HashSet<_> = changes.changed.iter().map(|layer| layer.id).collect();
-        let mut unseen = Vec::new();
-        for id in from_above.iter().rev() {
-            if changed.contains(id) || again.contains(id) {
-                let areas = changed_areas.get(id).copied().unwrap_or_default();
-                let is_visible = self.show(desk, &layers[id], areas)?;
-                if !is_visible && let Content::Pixels { buffer, .. } = &layers[id].content {
-                    unseen.push(*buffer);
-                }
-            }
-        }
-        Ok(unseen)
-    }
-
-    fn show(&self, desk: &mut Desk, layer: &Layer, changed: &[PixelRect]) -> io::Result<bool> {
-        const ONE: PixelRect = PixelRect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        };
-        let (source, picture) = match &layer.content {
-            Content::Color { rgba } => (&ONE, Picture::Color(*rgba)),
-            Content::Pixels {
-                buffer,
-                source,
-                opaque,
-                ..
-            } => {
-                let key = self.buffer(*buffer);
-                let opaque = *opaque;
-                (source, Picture::Buffer { key, opaque })
-            }
-        };
-        let areas = changed.iter().map(|area| Area {
-            x: area.x,
-            y: area.y,
-            width: area.width,
-            height: area.height,
-        });
-        let areas: Vec<_> = areas.collect();
-        let shown = cut(&layer.position, layer.clip.as_ref(), source);
-        desk.show(self.surface(layer.id), shown, picture, &areas)?;
-        Ok(shown.is_some())
-    }
-}
-
-/// Each layer after its parent.
-fn from_above(layers: &HashMap<u32, Layer>) -> Vec<u32> {
-    let depth = |layer: &Layer| {
-        let mut depth = 0;
-        let mut at = layer.parent;
-        while let Some(parent) = at {
-            depth += 1;
-            at = layers[&parent].parent;
-        }
-        depth
-    };
-    let mut all: Vec<_> = layers.values().map(|at| (depth(at), at.id)).collect();
-    all.sort_unstable();
-    all.into_iter().map(|(_, id)| id).collect()
+/// A pane that we draw ourselves.
+pub(crate) struct Page {
+    pub name: String,
+    /// The app that was here, and is not running.
+    pub slot: Option<Slot>,
+    /// The app that the user has started here.
+    pub starts: Option<u64>,
+    /// Why the app is not running, if there is something to say.
+    pub message: Option<String>,
+    pub lines: Vec<Line>,
+    pub acts: Vec<Act>,
+    /// The first line that is visible, and what the wheel has moved beyond it, in lines.
+    pub first: usize,
+    pub wheel: f64,
 }
 
 pub struct Service {
-    desk: Desk,
+    pub(crate) desk: Desk,
     fonts: Fonts,
-    broker: AppChannel,
+    events: AppChannel,
+    broker: Broker,
     handle: ServiceHandle,
-    panes: HashMap<ChannelId, Open>,
     /// Why the loop has ended, if it was not the broker.
     ended: std::sync::mpsc::Sender<DeskError>,
+    pub(crate) painter: MarkPainter,
+    pub(crate) layout: Layout,
+    pub(crate) screens: HashMap<WindowNo, Screen>,
+    pub(crate) panes: HashMap<PaneNo, Open>,
+    pub(crate) pages: HashMap<PaneNo, Page>,
+    channels: HashMap<ChannelId, PaneNo>,
+    next_page: u64,
+    pub(crate) next_buffer: u64,
+    apps: Vec<AppInfo>,
+    /// Windows from before that nobody has opened again yet. `None` until the broker has said.
+    waiting: Option<Vec<StoredWindow>>,
+    closed: Vec<StoredWindow>,
+    saved: Vec<u8>,
+    can_save: bool,
+    save_at: Option<Instant>,
+    last_save: Option<Instant>,
+    /// What the broker knows.
+    visible: BTreeSet<u64>,
+    focus: Option<u64>,
+    pub(crate) drag: Option<crate::input::Dragged>,
+    rest_after: Duration,
 }
 
 impl Service {
     pub fn new(
         desk: Desk,
         fonts: Fonts,
-        broker: AppChannel,
+        events: AppChannel,
         handle: ServiceHandle,
         ended: std::sync::mpsc::Sender<DeskError>,
-    ) -> Self {
-        Self {
+    ) -> io::Result<Self> {
+        let broker = Broker::new(events.clone(), handle.clone())?;
+        broker.ask(Question::Layout);
+        Ok(Self {
+            painter: MarkPainter::new(fonts.own()),
             desk,
             fonts,
+            events,
             broker,
             handle,
-            panes: HashMap::new(),
             ended,
-        }
+            layout: Layout::default(),
+            screens: HashMap::new(),
+            panes: HashMap::new(),
+            pages: HashMap::new(),
+            channels: HashMap::new(),
+            next_page: FIRST_PAGE,
+            next_buffer: 0,
+            apps: Vec::new(),
+            waiting: None,
+            closed: Vec::new(),
+            saved: Vec::new(),
+            can_save: false,
+            save_at: None,
+            last_save: None,
+            visible: BTreeSet::new(),
+            focus: None,
+            drag: None,
+            rest_after: HIDDEN_LONG,
+        })
+    }
+
+    /// Give the buffers of a pane back when nobody has seen it for this long. Five minutes otherwise.
+    pub fn rest_after(&mut self, hidden: Duration) {
+        self.rest_after = hidden;
     }
 
     fn end(&mut self, why: DeskError) {
@@ -220,10 +202,7 @@ impl Service {
         self.handle.stop();
     }
 
-    /// Calls to the broker have no result that matters here, and must not make the user wait.
-    fn tell_broker(&self, method: u16, payload: Vec<u8>) {
-        _ = self.broker.start_unary(method, payload, HandleSet::new());
-    }
+    // --- What the broker says
 
     fn on_broker(&mut self, event: BrokerEvent, ctx: &mut ServiceContext<'_>) {
         match event {
@@ -231,165 +210,584 @@ impl Service {
                 pane,
                 launch,
                 app,
+                kind,
                 channel,
-                ..
             } => {
-                // Its numbers and ours share 64 bits.
                 let Ok(socket) = Socket::from_owned_fd(channel.into_owned_fd(), true) else {
                     return;
                 };
-                if pane > u64::from(u32::MAX) {
+                if pane >= FIRST_PAGE || self.panes.contains_key(&PaneNo(pane)) {
                     return;
                 }
-                let Ok(window) = self.desk.open_window(&app.text) else {
-                    // The app sees that its channel is closed.
-                    return;
+                let number = PaneNo(pane);
+                let slot = Slot {
+                    app: app.id,
+                    kind,
+                    name: clean(&app.text),
                 };
+                self.place(number, &slot);
                 let id = ctx.add_channel(socket, ChannelMode::ServiceToApp);
-                let open = Open {
-                    number: pane,
-                    launch,
-                    pane: Pane::default(),
-                    window,
-                    shape: Shape {
-                        size: FIRST_SIZE,
-                        scale: 1.0,
-                    },
-                    is_configured: false,
-                    configure: Newest::default(),
-                    frame: Newest::default(),
-                    shown: Newest::default(),
-                    wants_frame: false,
-                    on_the_way: Vec::new(),
-                    unseen: Vec::new(),
-                    is_closed: false,
-                };
-                self.panes.insert(id, open);
+                self.channels.insert(id, number);
+                self.panes.insert(number, Open::new(id, launch, slot));
+                self.write_pages();
             }
             BrokerEvent::PaneGone { pane } => {
-                let gone = self.panes.iter().find(|(_, open)| open.number == pane);
-                if let Some((&id, _)) = gone {
-                    ctx.close_channel(id);
+                if let Some(open) = self.panes.get(&PaneNo(pane)) {
+                    ctx.close_channel(open.channel);
                 }
             }
+            BrokerEvent::Opened => self.show_all(),
             BrokerEvent::PromptsChanged | BrokerEvent::StatusChanged => {}
         }
     }
 
-    fn on_desk(&mut self, event: DeskEvent, ctx: &mut ServiceContext<'_>) -> io::Result<()> {
+    /// Find the place for a pane: where the user has started it, where it was before, or a new window.
+    fn place(&mut self, pane: PaneNo, slot: &Slot) {
+        let is_it = |page: &Page| {
+            page.starts == Some(slot.app)
+                || page
+                    .slot
+                    .as_ref()
+                    .is_some_and(|it| it.app == slot.app && it.kind == slot.kind)
+        };
+        let has = |window: &StoredWindow| {
+            let mut slots = window.slots().into_iter();
+            slots.any(|it| it.app == slot.app && it.kind == slot.kind)
+        };
+        if !self.pages.values().any(is_it)
+            && let Some(waiting) = &mut self.waiting
+            && let Some(at) = waiting.iter().position(has)
+        {
+            let window = waiting.remove(at);
+            self.restore(&window);
+        }
+        let mut pages: Vec<_> = self.pages.iter().filter(|(_, page)| is_it(page)).collect();
+        // The one that was started now, before one that has waited since the last time.
+        pages.sort_unstable_by_key(|(number, page)| (page.starts.is_none(), *number));
+        if let Some(page) = pages.first().map(|(page, _)| **page)
+            && self.layout.exchange(page, pane)
+        {
+            self.pages.remove(&page);
+            return;
+        }
+        let only = |window: &StoredWindow| window.slots().len() == 1 && has(window);
+        let size = match self.closed.iter().position(only) {
+            Some(at) => self.closed.remove(at).size,
+            None => FIRST_SIZE,
+        };
+        _ = self.layout.open(pane, Place::NewWindow, size);
+    }
+
+    /// Open a window as it was. Its apps wait until the user starts them, or they come by themselves.
+    fn restore(&mut self, window: &StoredWindow) {
+        let mut tabs = Vec::new();
+        for tab in &window.tabs {
+            tabs.extend(tab.filter_map(&mut |slot| Some(self.add_page(Some(slot.clone())))));
+        }
+        self.layout.restore(window.size, tabs, window.active);
+    }
+
+    /// The user has opened FRT again.
+    fn show_all(&mut self) {
+        for window in self.waiting.take().unwrap_or_default() {
+            self.restore(&window);
+        }
+        self.waiting = Some(Vec::new());
+        if self.layout.windows().is_empty() {
+            self.open_page(Place::NewWindow);
+        }
+    }
+
+    fn on_answer(&mut self, answer: Answer) {
+        match answer {
+            Answer::Layout(bytes) => {
+                // What cannot be read must not be replaced either.
+                self.can_save = bytes.is_some();
+                let bytes = bytes.unwrap_or_default();
+                let stored = Stored::decode(&bytes);
+                self.saved = bytes;
+                self.waiting = Some(stored.open);
+                self.closed = stored.closed;
+            }
+            Answer::Apps(apps) => {
+                self.apps = apps;
+                self.write_pages();
+            }
+            Answer::Refused(app, reason) => {
+                for page in self.pages.values_mut() {
+                    if page.starts == Some(app) {
+                        page.starts = None;
+                        page.message = Some(format!("It did not start: {}", clean(&reason)));
+                    }
+                }
+                self.write_pages();
+            }
+        }
+    }
+
+    // --- Pages
+
+    fn add_page(&mut self, slot: Option<Slot>) -> PaneNo {
+        let number = PaneNo(self.next_page);
+        self.next_page += 1;
+        let page = Page {
+            name: slot
+                .as_ref()
+                .map_or("New tab".into(), |slot| slot.name.clone()),
+            slot,
+            starts: None,
+            message: None,
+            lines: Vec::new(),
+            acts: Vec::new(),
+            first: 0,
+            wheel: 0.0,
+        };
+        self.pages.insert(number, page);
+        self.write_pages();
+        number
+    }
+
+    /// A page on which the user chooses an app.
+    pub(crate) fn open_page(&mut self, place: Place) {
+        let page = self.add_page(None);
+        let opened = self.layout.open(page, place, FIRST_SIZE);
+        if opened.is_err() {
+            self.pages.remove(&page);
+            return;
+        }
+        self.broker.ask(Question::Apps);
+    }
+
+    /// Bring what is on all pages up to date.
+    fn write_pages(&mut self) {
+        let of_app = |app: u64| {
+            let mut panes = self.panes.iter().filter(|(_, open)| open.slot.app == app);
+            panes.next().map(|(&number, _)| number)
+        };
+        for page in self.pages.values_mut() {
+            let mut lines = Vec::new();
+            let mut acts = Vec::new();
+            let mut add = |text: &str, note: &str, act: Act| {
+                lines.push(Line {
+                    text: text.into(),
+                    note: note.into(),
+                    is_button: act != Act::Nothing,
+                });
+                acts.push(act);
+            };
+            if let Some(message) = &page.message {
+                add(message, "", Act::Nothing);
+            }
+            let note = |app| {
+                if page.starts == Some(app) {
+                    "is starting"
+                } else {
+                    ""
+                }
+            };
+            if let Some(slot) = &page.slot {
+                add(&slot.name, "is not running", Act::Nothing);
+                let app = AppName {
+                    id: slot.app,
+                    text: slot.name.clone(),
+                    by: crate::shell_proto::NamedBy::Itself,
+                };
+                add("Start it", note(slot.app), Act::Start(app));
+            } else {
+                add("Apps", "", Act::Nothing);
+                if self.apps.is_empty() {
+                    add("None is installed", "", Act::Nothing);
+                }
+                for app in &self.apps {
+                    let name = clean(&app.app.text);
+                    match of_app(app.app.id) {
+                        Some(pane) => add(&name, "is open", Act::Go(pane)),
+                        None => add(&name, note(app.app.id), Act::Start(app.app.clone())),
+                    }
+                }
+                if !self.closed.is_empty() {
+                    add("Closed windows", "", Act::Nothing);
+                }
+                for (at, window) in self.closed.iter().enumerate() {
+                    let names: Vec<_> = window.slots().into_iter().map(|it| it.name).collect();
+                    add(&names.join(", "), "", Act::Reopen(at));
+                }
+            }
+            (page.lines, page.acts) = (lines, acts);
+            page.first = page.first.min(page.lines.len().saturating_sub(1));
+        }
+    }
+
+    pub(crate) fn click_line(&mut self, pane: PaneNo, line: usize) {
+        let Some(page) = self.pages.get_mut(&pane) else {
+            return;
+        };
+        match page.acts.get(line).cloned() {
+            Some(Act::Start(app)) if page.starts.is_none() => {
+                page.starts = Some(app.id);
+                page.message = None;
+                if page.slot.is_none() {
+                    page.name = clean(&app.text);
+                }
+                self.broker.ask(Question::Start(app.id));
+            }
+            Some(Act::Go(other)) => {
+                self.close_pane(pane);
+                self.layout.focus_pane(other);
+            }
+            Some(Act::Reopen(at)) if at < self.closed.len() => {
+                let window = self.closed.remove(at);
+                self.close_pane(pane);
+                self.restore(&window);
+            }
+            _ => {}
+        }
+        self.write_pages();
+    }
+
+    // --- Closing
+
+    /// The user has closed a pane.
+    pub(crate) fn close_pane(&mut self, pane: PaneNo) {
+        self.layout.close(pane);
+        self.pages.remove(&pane);
+        if let Some(open) = self.panes.get_mut(&pane)
+            && !open.is_closed
+        {
+            open.is_closed = true;
+            self.broker.tell(Call::PaneClosed { pane: pane.0 });
+        }
+    }
+
+    pub(crate) fn close_window(&mut self, window: WindowNo) {
+        let Some(old) = self.layout.window(window) else {
+            return;
+        };
+        let panes: Vec<_> = old.tabs.iter().flat_map(|tab| tab.root.panes()).collect();
+        if let Some(stored) = self.stored(window) {
+            self.closed.insert(0, stored);
+            self.closed.truncate(MAX_CLOSED);
+        }
+        for pane in panes {
+            self.close_pane(pane);
+        }
+        self.write_pages();
+    }
+
+    // --- The layout, for the next time
+
+    fn stored(&self, window: WindowNo) -> Option<StoredWindow> {
+        let old = self.layout.window(window)?;
+        let mut slot = |pane: &PaneNo| match self.panes.get(pane) {
+            Some(open) => Some(open.slot.clone()),
+            None => self.pages.get(pane)?.slot.clone(),
+        };
+        let mut tabs: Vec<Node<Slot>> = Vec::new();
+        let mut active = 0;
+        for (at, tab) in old.tabs.iter().enumerate() {
+            if at == old.active {
+                active = tabs.len();
+            }
+            tabs.extend(tab.root.filter_map(&mut slot));
+        }
+        let size = self.screens.get(&window).map_or(old.size, |it| it.floating);
+        (!tabs.is_empty()).then(|| StoredWindow {
+            size,
+            active: active.min(tabs.len() - 1),
+            tabs,
+        })
+    }
+
+    fn save(&mut self, now: Instant) {
+        // Nothing is stored before it is known what was there.
+        let Some(waiting) = self.waiting.as_ref().filter(|_| self.can_save) else {
+            return;
+        };
+        let open = self.layout.windows().keys();
+        let open = open.filter_map(|&window| self.stored(window));
+        let bytes = Stored {
+            open: open.chain(waiting.iter().cloned()).collect(),
+            closed: self.closed.clone(),
+        }
+        .encode();
+        if bytes == self.saved {
+            self.save_at = None;
+            return;
+        }
+        let at = *self.save_at.get_or_insert_with(|| {
+            let next = self.last_save.map(|last| last + SAVE_EVERY);
+            next.map_or(now, |next| next.max(now))
+        });
+        if at <= now {
+            self.save_at = None;
+            self.last_save = Some(now);
+            self.saved.clone_from(&bytes);
+            self.broker.tell(Call::SetLayout { layout: bytes });
+        }
+    }
+
+    // --- The loop
+
+    fn on_desk(&mut self, event: DeskEvent) {
         let window = match event {
             DeskEvent::Configure { window, .. }
             | DeskEvent::Scale { window, .. }
             | DeskEvent::Close(window)
             | DeskEvent::Frame(window)
-            | DeskEvent::Shown { window, .. } => window,
-            DeskEvent::Released(key) => {
-                let (pane, buffer) = (key.0 >> 32, key.0 as u32);
-                let mut panes = self.panes.iter();
-                let found = panes.find(|(_, open)| open.number == pane);
-                if let Some((&id, open)) = found
-                    && open.pane.buffer(buffer).is_some()
-                {
-                    send(ctx, id, Event::Released { buffer });
-                }
-                return Ok(());
-            }
+            | DeskEvent::Shown { window, .. }
+            | DeskEvent::Pointer(window, _) => window,
+            DeskEvent::Released(key) => return self.released(key),
+            DeskEvent::Drag(event) => return self.on_drag(event),
         };
-        let mut panes = self.panes.iter_mut();
-        let Some((&id, open)) = panes.find(|(_, open)| open.window == window) else {
-            return Ok(());
+        let mut screens = self.screens.iter_mut();
+        let Some((&number, screen)) = screens.find(|(_, screen)| screen.id == window) else {
+            return;
         };
         match event {
-            DeskEvent::Configure { size, .. } => {
-                let shape = Shape {
-                    size: size.unwrap_or(open.shape.size),
-                    ..open.shape
-                };
-                if !open.is_configured || shape != open.shape {
-                    open.is_configured = true;
-                    open.shape = shape;
-                    open.configure.set(shape);
-                    self.desk.set_window(window, shape.size, BACKGROUND)?;
+            DeskEvent::Configure { size, state, .. } => {
+                screen.on_configure(state);
+                if let Some((width, height)) = size {
+                    let size = (width as i32, height as i32);
+                    self.layout.resize(number, size);
+                    if state.has_edges() {
+                        screen.floating = size;
+                    }
+                } else if state.has_edges() {
+                    self.layout.resize(number, screen.floating);
                 }
-                // The desktop waits for an answer to each of them.
-                self.desk.commit(window);
+                if screen.has_left_fullscreen() {
+                    self.layout.leave_fullscreen(number);
+                }
+                if state.is_active {
+                    self.layout.activate(number);
+                }
             }
-            DeskEvent::Scale { scale, .. } => {
-                if scale != open.shape.scale {
-                    open.shape.scale = scale;
-                    if open.is_configured {
-                        open.configure.set(open.shape);
+            DeskEvent::Scale { scale, .. } => screen.scale = scale,
+            DeskEvent::Frame(_) => {
+                self.desk.frame_came(window);
+                let here = self
+                    .panes
+                    .values_mut()
+                    .filter(|it| it.window == Some(window));
+                for open in here {
+                    if std::mem::take(&mut open.wants_frame) {
+                        let number = open.pane.ask();
+                        open.frame.set((number, 0));
                     }
                 }
             }
-            DeskEvent::Frame(_) => {
-                self.desk.frame_came(window);
-                if open.wants_frame {
-                    open.wants_frame = false;
-                    let number = open.pane.ask();
-                    open.frame.set((number, 0));
-                }
-            }
             DeskEvent::Shown { commit, at_ns, .. } => {
-                // Those before it were replaced before anybody saw them.
-                let seen = open
-                    .on_the_way
-                    .iter()
-                    .filter(|(number, _)| *number <= commit);
-                if let Some(frame) = seen.map(|(_, frame)| *frame).max() {
-                    open.shown.set((frame, at_ns));
+                let here = self
+                    .panes
+                    .values_mut()
+                    .filter(|it| it.window == Some(window));
+                for open in here {
+                    // Those before it were replaced before anybody saw them.
+                    let seen = open
+                        .on_the_way
+                        .iter()
+                        .filter(|(number, _)| *number <= commit);
+                    if let Some(frame) = seen.map(|(_, frame)| *frame).max() {
+                        open.shown.set((frame, at_ns));
+                    }
+                    open.on_the_way.retain(|(number, _)| *number > commit);
                 }
-                open.on_the_way.retain(|(number, _)| *number > commit);
             }
-            DeskEvent::Close(_) => {
-                let payload = crate::shell_proto::shell::Call::PaneClosed { pane: open.number };
-                if let Ok((method, payload, _)) = payload.encode(VERSION) {
-                    self.tell_broker(method, payload);
-                }
-                ctx.close_channel(id);
-            }
-            DeskEvent::Released(_) => {}
+            DeskEvent::Close(_) => self.close_window(number),
+            DeskEvent::Pointer(_, event) => self.on_pointer(number, event),
+            DeskEvent::Released(_) | DeskEvent::Drag(_) => {}
         }
-        Ok(())
+    }
+
+    fn released(&mut self, key: BufferKey) {
+        match key {
+            BufferKey::Layer(pane, buffer) => {
+                if let Some(open) = self.panes.get_mut(&pane) {
+                    open.release(buffer);
+                }
+            }
+            BufferKey::Own(number) => {
+                for screen in self.screens.values_mut() {
+                    screen.released(number);
+                }
+                // One that was replaced is not needed anymore.
+                let is_shown = self.screens.values().any(|screen| screen.shows(number))
+                    || self
+                        .panes
+                        .values()
+                        .any(|open| open.still.as_ref().is_some_and(|it| it.key == key));
+                if !is_shown {
+                    self.desk.remove_buffer(key);
+                }
+            }
+            BufferKey::Color => {}
+        }
+    }
+
+    /// Tell the broker which apps are visible, and which one has the focus.
+    fn tell_who_is_seen(&mut self, now: Instant) {
+        let mut visible = BTreeSet::new();
+        // The layout decides, and not what the desktop shows already. A tab that moves to a new window
+        // is nowhere until that one has its size, and its app must not hear of it.
+        let mut seen = HashSet::new();
+        for (number, window) in self.layout.windows() {
+            let screen = self.screens.get(number);
+            if !screen.is_some_and(|screen| screen.state.is_hidden) {
+                seen.extend(window.arrange().panes.into_iter().map(|it| it.pane));
+            }
+        }
+        for (number, open) in &mut self.panes {
+            if seen.contains(number) {
+                open.hidden_since = None;
+                visible.insert(open.launch);
+            } else {
+                open.hidden_since.get_or_insert(now);
+            }
+        }
+        let launches: BTreeSet<_> = self.panes.values().map(|open| open.launch).collect();
+        for &launch in visible.difference(&self.visible) {
+            self.broker.tell(Call::SetVisible {
+                launch,
+                visible: true,
+            });
+        }
+        for &launch in self.visible.difference(&visible) {
+            if launches.contains(&launch) {
+                self.broker.tell(Call::SetVisible {
+                    launch,
+                    visible: false,
+                });
+            }
+        }
+        self.visible = visible;
+        let current = self.layout.current().and_then(|it| self.screens.get(&it));
+        let has_keys = current.is_some_and(|screen| screen.state.is_active);
+        let focus = self.layout.focus().filter(|_| has_keys);
+        let focus = focus.and_then(|pane| Some(self.panes.get(&pane)?.launch));
+        if focus != self.focus {
+            self.focus = focus;
+            self.broker.tell(Call::SetFocus { launch: focus });
+        }
     }
 
     /// Everything that can be done now. Returns whether the desktop has to take more later.
     fn work(&mut self, ctx: &mut ServiceContext<'_>) -> Result<bool, DeskError> {
-        while let Some(event) = self.broker.try_recv_event() {
+        let lost = |err: io::Error| DeskError::Lost(err.to_string());
+        while let Some(answer) = self.broker.answer() {
+            self.on_answer(answer);
+        }
+        // Without the layout, it is not known where a pane belongs.
+        while self.waiting.is_some()
+            && let Some(event) = self.events.try_recv_event()
+        {
             let event = BrokerEvent::decode(VERSION, event.event_id, &event.payload, event.handles);
             if let Ok(event) = event {
                 self.on_broker(event, ctx);
             }
         }
         while let Some(event) = self.desk.next_event() {
-            let done = self.on_desk(event, ctx);
-            done.map_err(|err| DeskError::Lost(err.to_string()))?;
+            self.on_desk(event);
         }
-        for (&id, open) in &mut self.panes {
-            if let Some(shape) = open.configure.take() {
-                let event = Event::Configure {
-                    width: shape.size.0 as f32,
-                    height: shape.size.1 as f32,
-                    scale: shape.scale as f32,
-                    dark: true,
-                };
-                send(ctx, id, event);
-            }
-            if let Some((number, shown_at_ns)) = open.frame.take() {
-                let event = Event::Frame {
-                    number,
-                    shown_at_ns,
-                };
-                send(ctx, id, event);
-            }
-            for buffer in open.unseen.drain(..) {
-                send(ctx, id, Event::Released { buffer });
-            }
-            if let Some((number, at_ns)) = open.shown.take() {
-                send(ctx, id, Event::Shown { number, at_ns });
-            }
+        let now = Instant::now();
+        self.update(now).map_err(lost)?;
+        self.tell_who_is_seen(now);
+        self.rest(now).map_err(lost)?;
+        self.save(now);
+        let closed: Vec<_> = self.panes.values().filter(|open| open.is_closed).collect();
+        for open in closed {
+            ctx.close_channel(open.channel);
+        }
+        for open in self.panes.values_mut() {
+            open.say(ctx);
         }
         self.desk.flush()
+    }
+
+    /// Reduce the pictures of panes that were hidden for long.
+    fn rest(&mut self, now: Instant) -> io::Result<()> {
+        let rests = self.rest_after;
+        let is_long = |open: &Open| open.rests_at(rests).is_some_and(|at| at <= now);
+        let long = self.panes.iter().filter(|(_, open)| is_long(open));
+        let long: Vec<_> = long.map(|(&pane, _)| pane).collect();
+        long.into_iter().try_for_each(|pane| self.reduce(pane))
+    }
+
+    /// When something has to be done, even if nothing happens.
+    fn next_time(&self) -> Option<Instant> {
+        let rests = self.panes.values();
+        let rests = rests.filter_map(|open| open.rests_at(self.rest_after));
+        let screens = self.screens.values().filter_map(Screen::next_time);
+        rests.chain(screens).chain(self.save_at).min()
+    }
+}
+
+impl Open {
+    fn new(channel: ChannelId, launch: u64, slot: Slot) -> Self {
+        Self {
+            channel,
+            launch,
+            slot,
+            pane: Pane::default(),
+            shape: None,
+            configure: Newest::default(),
+            frame: Newest::default(),
+            shown: Newest::default(),
+            wants_frame: false,
+            on_the_way: Vec::new(),
+            to_show: None,
+            waits_for: HashSet::new(),
+            released: Vec::new(),
+            changed: HashMap::new(),
+            layers: Vec::new(),
+            window: None,
+            hidden_since: None,
+            still: None,
+            redraw: false,
+            is_closed: false,
+        }
+    }
+
+    /// Nobody reads this buffer anymore.
+    pub fn release(&mut self, buffer: u32) {
+        if self.waits_for.remove(&buffer) {
+            self.released.push(buffer);
+        }
+    }
+
+    fn rests_at(&self, after: Duration) -> Option<Instant> {
+        let is_empty = self.still.is_some() || self.pane.layers().is_empty();
+        let since = self.hidden_since.filter(|_| !is_empty)?;
+        Some(since + after)
+    }
+
+    /// Send the app whatever is new for it.
+    fn say(&mut self, ctx: &mut ServiceContext<'_>) {
+        let id = self.channel;
+        if let Some(shape) = self.configure.take() {
+            let event = Event::Configure {
+                width: shape.size.0 as f32,
+                height: shape.size.1 as f32,
+                scale: shape.scale as f32,
+                dark: true,
+            };
+            send(ctx, id, event);
+        }
+        if std::mem::take(&mut self.redraw) {
+            send(ctx, id, Event::Redraw);
+        }
+        if let Some((number, shown_at_ns)) = self.frame.take() {
+            let event = Event::Frame {
+                number,
+                shown_at_ns,
+            };
+            send(ctx, id, event);
+        }
+        for buffer in self.released.drain(..) {
+            send(ctx, id, Event::Released { buffer });
+        }
+        if let Some((number, at_ns)) = self.shown.take() {
+            send(ctx, id, Event::Shown { number, at_ns });
+        }
     }
 }
 
@@ -403,7 +801,9 @@ fn send(ctx: &mut ServiceContext<'_>, id: ChannelId, event: Event) {
 
 impl ServiceHandler for Service {
     fn on_call(&mut self, channel: ChannelId, call: IncomingCall, ctx: &mut ServiceContext<'_>) {
-        let Some(open) = self.panes.get_mut(&channel) else {
+        let number = self.channels.get(&channel).copied();
+        let Some((number, open)) = number.and_then(|it| Some((it, self.panes.get_mut(&it)?)))
+        else {
             ctx.close_channel(channel);
             return;
         };
@@ -411,6 +811,7 @@ impl ServiceHandler for Service {
         open.frame.reacted();
         open.shown.reacted();
         let mut app = App {
+            number,
             open,
             desk: &mut self.desk,
             fonts: &self.fonts,
@@ -423,7 +824,6 @@ impl ServiceHandler for Service {
             call.handles,
             &mut |_, _| Err(Error::Internal),
         );
-        let is_closed = open.is_closed;
         _ = match done {
             Ok(Ok((payload, handles))) => ctx
                 .reply_final(channel, call.call_id, &payload, handles)
@@ -434,18 +834,32 @@ impl ServiceHandler for Service {
                 Ok(())
             }
         };
-        if is_closed {
-            ctx.close_channel(channel);
-        }
     }
 
     fn on_closed(&mut self, channel: ChannelId, _: &mut ServiceContext<'_>) {
-        if let Some(open) = self.panes.remove(&channel) {
-            self.desk.close_window(open.window);
+        let Some(number) = self.channels.remove(&channel) else {
+            return;
+        };
+        if let Some(mut open) = self.panes.remove(&number) {
+            if self.layout.find(number).is_some() {
+                // The user has not closed it, so it keeps its place, and the app comes back to it.
+                let page = self.add_page(Some(open.slot.clone()));
+                self.layout.exchange(number, page);
+                if open.is_closed
+                    && let Some(page) = self.pages.get_mut(&page)
+                {
+                    page.message = Some("It was stopped, because it did what no app may do".into());
+                }
+            }
+            self.detach(number, &mut open);
             for buffer in open.pane.buffers() {
-                self.desk.remove_buffer(open.buffer(buffer));
+                self.desk.remove_buffer(BufferKey::Layer(number, buffer));
+            }
+            if let Some(still) = &open.still {
+                self.desk.remove_buffer(still.key);
             }
         }
+        self.write_pages();
     }
 
     fn watched(&self) -> Option<RawFd> {
@@ -459,13 +873,13 @@ impl ServiceHandler for Service {
     }
 
     fn before_wait(&mut self, ctx: &mut ServiceContext<'_>) -> Wait {
-        if self.broker.is_closed() {
+        if self.events.is_closed() {
             // Without the broker, no app is left either.
             self.handle.stop();
         }
         match self.work(ctx) {
             Ok(to_write) => Wait {
-                until: None,
+                until: self.next_time(),
                 to_write,
             },
             Err(why) => {
@@ -478,6 +892,7 @@ impl ServiceHandler for Service {
 
 /// One app that calls.
 struct App<'a> {
+    number: PaneNo,
     open: &'a mut Open,
     desk: &'a mut Desk,
     fonts: &'a Fonts,
@@ -485,10 +900,8 @@ struct App<'a> {
 
 impl Server for App<'_> {
     fn request_frame(&mut self) -> Result<(), Error> {
+        // A pane that nobody sees gets its frame when it is visible again.
         self.open.wants_frame = true;
-        self.desk.want_frame(self.open.window);
-        // The desktop answers only to a commit.
-        self.desk.commit(self.open.window);
         Ok(())
     }
 
@@ -497,7 +910,9 @@ impl Server for App<'_> {
         let Some(id) = self.open.pane.add_buffer(size) else {
             return Ok(PaneNewBufferReply::TooLarge);
         };
-        let area = self.desk.add_buffer(self.open.buffer(id), size);
+        let area = self
+            .desk
+            .add_buffer(BufferKey::Layer(self.number, id), size);
         let area = area.map_err(|_| {
             self.open.pane.free_buffer(id);
             Error::Internal
@@ -509,7 +924,8 @@ impl Server for App<'_> {
         if !self.open.pane.free_buffer(id) {
             return Err(Error::Invalid);
         }
-        self.desk.remove_buffer(self.open.buffer(id));
+        self.open.waits_for.remove(&id);
+        self.desk.remove_buffer(BufferKey::Layer(self.number, id));
         Ok(())
     }
 
@@ -520,7 +936,6 @@ impl Server for App<'_> {
         removed: Vec<u32>,
     ) -> Result<PaneCommitReply, Error> {
         let open = &mut *self.open;
-        let before = open.pane.layers().clone();
         let changes = match open.pane.commit(frame, changed, removed, Instant::now()) {
             Outcome::Shown(changes) => changes,
             Outcome::Refused(why) => return Ok(PaneCommitReply::Refused { why }),
@@ -529,11 +944,17 @@ impl Server for App<'_> {
                 return Err(Error::Closed);
             }
         };
-        let drawn = open.draw(self.desk, &before, &changes);
-        open.unseen.extend(drawn.map_err(|_| Error::Internal)?);
-        if let Some(number) = self.desk.commit(open.window) {
-            open.on_the_way.push((number, frame));
+        for layer in changes.changed {
+            let areas = open.changed.entry(layer.id).or_default();
+            if let Content::Pixels {
+                buffer, changed, ..
+            } = layer.content
+            {
+                areas.extend(changed);
+                open.waits_for.insert(buffer);
+            }
         }
+        open.to_show = Some(frame);
         Ok(PaneCommitReply::Ok)
     }
 

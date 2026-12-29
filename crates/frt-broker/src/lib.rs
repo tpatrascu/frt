@@ -321,6 +321,12 @@ impl Broker {
         self.processes.lock().unwrap().store(name)?.pid()
     }
 
+    /// The user has opened FRT. The windows from the last time come back, or one with a page on which an
+    /// app can be chosen. Returns false if this broker has no UI service.
+    pub fn open_ui(&self) -> bool {
+        self.ui.as_ref().map(|ui| ui.ui.show()).is_some()
+    }
+
     /// The process of the UI service. `None` while it does not run.
     #[must_use]
     pub fn ui_pid(&self) -> Option<u32> {

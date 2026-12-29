@@ -18,8 +18,9 @@ use frt_ipc::{
     ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, WritableStaging,
 };
 use frt_shell::desk::{BufferKey, Desk, DeskEvent, Picture, SurfaceId, WindowId};
+use frt_shell::layout::PaneNo;
 use frt_shell::pane::Size;
-use frt_shell::place::cut;
+use frt_shell::place::{Area, Shown};
 use frt_shell::proto::{
     Content, Layer, PaneCommitReply, PaneNewBufferReply, PixelRect, Rect, Why, pane,
 };
@@ -88,14 +89,14 @@ fn a_window_shows_a_buffer_and_a_colour_where_they_belong() {
     until(&mut desk, |event| {
         matches!(event, DeskEvent::Configure { window: at, .. } if at == window).then_some(())
     });
-    desk.set_window(window, (400, 300), GREY).unwrap();
+    desk.set_window(window, (400, 300), false, GREY).unwrap();
 
     // The left half of the buffer is red, and the right half is blue.
     let size = Size {
         width: 100,
         height: 100,
     };
-    let key = BufferKey(1);
+    let key = BufferKey::Own(1);
     let area = desk.add_buffer(key, size).unwrap();
     let mut pixels = WritableStaging::from_fd(area, size.bytes()).unwrap();
     for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -105,22 +106,34 @@ fn a_window_shows_a_buffer_and_a_colour_where_they_belong() {
             [0, 0, 0xff, 0xff]
         };
     }
-    let all = PixelRect {
-        x: 0,
-        y: 0,
-        width: 100,
-        height: 100,
-    };
-    let (buffer, color) = (SurfaceId(1), SurfaceId(2));
+    let (buffer, color) = (
+        SurfaceId::Layer(PaneNo(1), 1),
+        SurfaceId::Layer(PaneNo(1), 2),
+    );
     desk.add_surface(buffer, window, None);
     desk.add_surface(color, window, None);
     desk.stack(&[buffer, color]);
     // Cut at the right, so that only half of the blue part is left.
-    let clip = rect(0.0, 0.0, 175.0, 300.0);
-    let shown = cut(&rect(100.0, 100.0, 100.0, 100.0), Some(&clip), &all);
+    let shown = |x, y, width, height, pixels: (f64, f64)| {
+        Some(Shown {
+            place: Area {
+                x,
+                y,
+                width,
+                height,
+            },
+            source: Area {
+                x: 0.0,
+                y: 0.0,
+                width: pixels.0,
+                height: pixels.1,
+            },
+        })
+    };
     let picture = Picture::Buffer { key, opaque: true };
-    desk.show(buffer, shown, picture, &[]).unwrap();
-    let green = cut(&rect(100.0, 150.0, 20.0, 20.0), None, &all);
+    let half = shown(100, 100, 75, 100, (75.0, 100.0));
+    desk.show(buffer, half, picture, &[]).unwrap();
+    let green = shown(100, 150, 20, 20, (1.0, 1.0));
     desk.show(color, green, Picture::Color(0xff00_ff00), &[])
         .unwrap();
     show_now(&mut desk, window);
@@ -282,7 +295,7 @@ fn an_app_draws_through_the_locked_service() {
             break;
         }
     }
-    let seen = colors(&[(20, 20), (110, 60), (170, 60)]);
+    let seen = colors(&[(30, 92), (120, 132), (180, 132)]);
     assert_eq!(seen, ["00ff00", "ff8000", "00ff00"]);
 
     // A mistake changes nothing, and is explained.

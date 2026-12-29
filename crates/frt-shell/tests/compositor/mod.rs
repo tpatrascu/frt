@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use user::User;
 use wayland_protocols::wp::fractional_scale::v1::server::{
     wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
     wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -50,6 +51,26 @@ use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
 };
 
+/// What a client asks of one kind of object.
+macro_rules! asked {
+    ($name:ty, $data:ty, |$seen:ident, $it:ident, $request:ident, $known:ident, $init:ident| $body:block) => {
+        impl Dispatch<$name, $data> for Seen {
+            #[allow(unused_variables)]
+            fn request(
+                $seen: &mut Self,
+                _: &Client,
+                $it: &$name,
+                $request: <$name as Resource>::Request,
+                $known: &$data,
+                _: &DisplayHandle,
+                $init: &mut DataInit<'_, Self>,
+            ) $body
+        }
+    };
+}
+
+pub mod user;
+
 #[derive(Debug, Clone, Default)]
 struct State {
     /// `None` shows nothing.
@@ -57,25 +78,44 @@ struct State {
     source: Option<[f64; 4]>,
     destination: Option<(i32, i32)>,
     is_opaque: bool,
+    /// From behind to the front, each with its corner.
+    children: Vec<(ObjectId, (i32, i32))>,
+    has_new_buffer: bool,
+    has_damage: bool,
 }
 
+impl State {
+    /// What the next one starts from.
+    fn go_on(&mut self) -> Self {
+        let next = Self {
+            has_new_buffer: false,
+            has_damage: false,
+            ..self.clone()
+        };
+        std::mem::replace(self, next)
+    }
+
+    /// A newer one takes its place before anybody has seen it.
+    fn follow(&mut self, newer: Self) {
+        let (buffer, damage) = (self.has_new_buffer, self.has_damage);
+        *self = newer;
+        self.has_new_buffer |= buffer;
+        self.has_damage |= damage;
+    }
+}
+
+/// The state of a surface goes through four hands. The client commits it, the surface that it is in is
+/// committed as well, and only the commit of the window shows it.
 #[derive(Default)]
 struct Surface {
     resource: Option<WlSurface>,
     parent: Option<ObjectId>,
-    position: (i32, i32),
-    /// From behind to the front.
-    children: Vec<ObjectId>,
-    /// What the client has asked for since its last commit.
     pending: State,
-    has_new_buffer: bool,
-    has_damage: bool,
-    /// Committed, but the parent has not.
-    cached: State,
-    has_cached_buffer: bool,
-    /// Whether something of it is new in the next picture, so that a desktop draws it.
-    is_new: bool,
+    cached: Option<State>,
+    ready: Option<State>,
     shown: State,
+    /// Something of it is new in the last picture, so that a desktop draws it.
+    is_new: bool,
     callbacks: Vec<WlCallback>,
     feedback: Vec<WpPresentationFeedback>,
 }
@@ -86,6 +126,10 @@ struct Window {
     shell: Option<XdgSurface>,
     toplevel: Option<XdgToplevel>,
     title: String,
+    /// Left, top, width, height, without the margin.
+    inside: [i32; 4],
+    min_size: (i32, i32),
+    state: Vec<xdg_toplevel::State>,
     sent: Vec<u32>,
     is_acked: bool,
     has_first_commit: bool,
@@ -121,6 +165,7 @@ pub struct Part {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Picture {
     pub window: usize,
+    /// Counted from the corner of the window, without its margin.
     pub parts: Vec<Part>,
 }
 
@@ -144,7 +189,10 @@ pub struct Desktop {
     scales: Vec<WpFractionalScaleV1>,
     serial: u32,
     ticks: u64,
-    client: Option<ClientId>,
+    client: Option<Client>,
+    pub user: User,
+    /// What the client has asked of windows, with their numbers.
+    pub asked: Vec<(usize, String)>,
 }
 
 impl Desktop {
@@ -153,6 +201,25 @@ impl Desktop {
         Self {
             size: Some(size),
             ..Self::default()
+        }
+    }
+
+    fn ask(&mut self, window: usize, what: impl Into<String>) {
+        self.asked.push((window, what.into()));
+    }
+
+    /// It has no place anymore, which counts at once.
+    fn forget(&mut self, id: &ObjectId) {
+        for surface in self.surfaces.values_mut() {
+            let states = [
+                Some(&mut surface.pending),
+                surface.cached.as_mut(),
+                surface.ready.as_mut(),
+                Some(&mut surface.shown),
+            ];
+            for state in states.into_iter().flatten() {
+                state.children.retain(|(child, _)| child != id);
+            }
         }
     }
 
@@ -167,11 +234,39 @@ impl Desktop {
             && let (Some(shell), Some(toplevel)) = (&window.shell, &window.toplevel)
         {
             let (width, height) = size.unwrap_or((0, 0));
-            let active = (xdg_toplevel::State::Activated as u32).to_ne_bytes();
-            toplevel.configure(width, height, active.to_vec());
+            let states = window.state.iter();
+            let states = states.flat_map(|&state| (state as u32).to_ne_bytes());
+            toplevel.configure(width, height, states.collect());
             shell.configure(serial);
             window.sent.push(serial);
         }
+    }
+
+    /// The desktop shows a window in another way.
+    pub fn set_state(
+        &mut self,
+        number: usize,
+        state: Vec<xdg_toplevel::State>,
+        size: Option<(i32, i32)>,
+    ) {
+        if let Some(window) = self.windows.get_mut(&number) {
+            window.state = state;
+        }
+        self.configure(number, size);
+    }
+
+    pub fn min_size(&self, number: usize) -> (i32, i32) {
+        self.windows[&number].min_size
+    }
+
+    pub fn numbers(&self) -> Vec<usize> {
+        self.windows.keys().copied().collect()
+    }
+
+    /// What a window shows now.
+    pub fn last(&self, number: usize) -> Option<&Picture> {
+        let mut pictures = self.pictures.iter().rev();
+        pictures.find(|picture| picture.window == number)
     }
 
     /// The user changes the size of a window.
@@ -230,11 +325,8 @@ impl Desktop {
                 color,
             });
         }
-        for child in &surface.children {
-            if let Some(inner) = self.surfaces.get(child) {
-                let (x, y) = inner.position;
-                self.parts(child, (at.0 + x, at.1 + y), parts);
-            }
+        for (child, (x, y)) in &surface.shown.children {
+            self.parts(child, (at.0 + x, at.1 + y), parts);
         }
     }
 
@@ -242,8 +334,8 @@ impl Desktop {
         let Some(surface) = self.surfaces.get(id) else {
             return;
         };
-        let (state, is_new) = (surface.pending.clone(), surface.has_new_buffer);
-        let has_damage = surface.has_damage;
+        let state = surface.pending.clone();
+        let (is_new, has_damage) = (state.has_new_buffer, state.has_damage);
         let mut mistakes = Vec::new();
         if let Some(buffer) = &state.buffer {
             match self.buffers.get(&buffer.id()) {
@@ -282,11 +374,24 @@ impl Desktop {
             return;
         };
         let has_buffer = surface.pending.buffer.is_some();
-        surface.has_cached_buffer |= surface.has_new_buffer;
-        surface.is_new |= surface.has_new_buffer || surface.has_damage;
-        surface.cached = surface.pending.clone();
-        (surface.has_new_buffer, surface.has_damage) = (false, false);
+        let state = surface.pending.go_on();
+        let children: Vec<_> = state.children.iter().map(|(id, _)| id.clone()).collect();
+        match &mut surface.cached {
+            Some(cached) => cached.follow(state),
+            None => surface.cached = Some(state),
+        }
         let is_inside = surface.parent.is_some();
+        // What those in it have committed before counts with this.
+        for child in children {
+            if let Some(inner) = self.surfaces.get_mut(&child)
+                && let Some(cached) = inner.cached.take()
+            {
+                match &mut inner.ready {
+                    Some(ready) => ready.follow(cached),
+                    None => inner.ready = Some(cached),
+                }
+            }
+        }
         if is_inside {
             return;
         }
@@ -299,6 +404,7 @@ impl Desktop {
         let entry = self.windows.get_mut(&number).expect("it was found");
         if !entry.has_first_commit {
             entry.has_first_commit = true;
+            entry.state = vec![xdg_toplevel::State::Activated];
             let size = self.size;
             if has_buffer {
                 self.mistake("a window shows something in its first commit");
@@ -306,12 +412,16 @@ impl Desktop {
             self.configure(number, size);
             return;
         }
-        if has_buffer && !entry.is_acked {
+        let ([x, y, ..], is_acked) = (entry.inside, entry.is_acked);
+        if has_buffer && !is_acked {
             self.mistake("a window shows something before it knows its size");
+        }
+        if let Some(surface) = self.surfaces.get_mut(id) {
+            surface.ready = surface.cached.take();
         }
         self.apply(id);
         let mut parts = Vec::new();
-        self.parts(id, (0, 0), &mut parts);
+        self.parts(id, (-x, -y), &mut parts);
         self.pictures.push(Picture {
             window: number,
             parts,
@@ -323,13 +433,19 @@ impl Desktop {
         let Some(surface) = self.surfaces.get_mut(id) else {
             return;
         };
-        let old = std::mem::replace(&mut surface.shown, surface.cached.clone());
-        let is_new = std::mem::take(&mut surface.has_cached_buffer);
-        let new = surface.shown.buffer.clone();
-        let children = surface.children.clone();
-        if is_new && let Some(new) = new {
+        let mut old = None;
+        let mut new = None;
+        if let Some(ready) = surface.ready.take() {
+            surface.is_new |= ready.has_new_buffer || ready.has_damage;
+            if ready.has_new_buffer {
+                new.clone_from(&ready.buffer);
+            }
+            old = std::mem::replace(&mut surface.shown, ready).buffer;
+        }
+        let children = surface.shown.children.clone();
+        if let Some(new) = new {
             if self.keeps_buffers {
-                if let Some(old) = old.buffer.filter(|old| *old != new) {
+                if let Some(old) = old.filter(|old| *old != new) {
                     old.release();
                 }
                 self.kept.insert(id.clone(), new);
@@ -337,7 +453,7 @@ impl Desktop {
                 new.release();
             }
         }
-        for child in children {
+        for (child, _) in children {
             self.apply(&child);
         }
     }
@@ -381,7 +497,7 @@ impl ClientData for Nothing {
 }
 
 /// Dispatching needs a type of its own, and tests look at the state meanwhile.
-struct Seen(Arc<Mutex<Desktop>>);
+pub struct Seen(Arc<Mutex<Desktop>>);
 
 impl Seen {
     fn desktop(&self) -> MutexGuard<'_, Desktop> {
@@ -401,6 +517,7 @@ impl Compositor {
         handle.create_global::<Seen, XdgWmBase, ()>(6, ());
         handle.create_global::<Seen, WpViewporter, ()>(1, ());
         handle.create_global::<Seen, WpPresentation, ()>(1, ());
+        user::create_globals(&handle);
         if desktop.scale.is_some() {
             handle.create_global::<Seen, WpFractionalScaleManagerV1, ()>(1, ());
         }
@@ -410,7 +527,7 @@ impl Compositor {
         let end = Arc::clone(&is_over);
         let thread = thread::spawn(move || {
             let client = display.handle().insert_client(own, Arc::new(Nothing));
-            seen.desktop().client = Some(client.unwrap().id());
+            seen.desktop().client = Some(client.unwrap());
             while !end.load(Ordering::SeqCst) {
                 let mut wait = libc::pollfd {
                     fd: display.as_fd().as_raw_fd(),
@@ -513,24 +630,6 @@ impl GlobalDispatch<WpPresentation, ()> for Seen {
     }
 }
 
-/// What a client asks of one kind of object.
-macro_rules! asked {
-    ($name:ty, $data:ty, |$seen:ident, $it:ident, $request:ident, $known:ident, $init:ident| $body:block) => {
-        impl Dispatch<$name, $data> for Seen {
-            #[allow(unused_variables)]
-            fn request(
-                $seen: &mut Self,
-                _: &Client,
-                $it: &$name,
-                $request: <$name as Resource>::Request,
-                $known: &$data,
-                _: &DisplayHandle,
-                $init: &mut DataInit<'_, Self>,
-            ) $body
-        }
-    };
-}
-
 asked!(WlCompositor, (), |seen, it, request, known, init| {
     match request {
         wl_compositor::Request::CreateSurface { id } => {
@@ -567,23 +666,21 @@ asked!(WlSurface, (), |seen, it, request, known, init| {
             desktop.mistake("a surface goes before its place");
         }
         desktop.surfaces.remove(&id);
-        for surface in desktop.surfaces.values_mut() {
-            surface.children.retain(|child| *child != id);
-        }
+        desktop.forget(&id);
         return;
     }
     let surface = desktop.surfaces.get_mut(&id).expect("it exists");
     match request {
         wl_surface::Request::Attach { buffer, x, y } => {
             surface.pending.buffer = buffer;
-            surface.has_new_buffer = true;
+            surface.pending.has_new_buffer = true;
             if (x, y) != (0, 0) {
                 desktop.mistake("a buffer is shown at a place");
             }
         }
         wl_surface::Request::Damage { width, height, .. }
         | wl_surface::Request::DamageBuffer { width, height, .. } => {
-            surface.has_damage = true;
+            surface.pending.has_damage = true;
             if width <= 0 || height <= 0 {
                 desktop.mistake("something without a size has changed");
             }
@@ -621,7 +718,7 @@ asked!(WlSubcompositor, (), |seen, it, request, known, init| {
             desktop.mistake("a surface has two places");
         }
         let above = desktop.surfaces.get_mut(&parent.id()).expect("it exists");
-        above.children.push(surface.id());
+        above.pending.children.push((surface.id(), (0, 0)));
         desktop.subsurfaces.insert(place.id(), surface.id());
     }
 });
@@ -636,22 +733,29 @@ asked!(WlSubsurface, (), |seen, it, request, known, init| {
         .get(&id)
         .and_then(|surface| surface.parent.clone());
     match request {
-        // This counts with the next commit of the parent as well. Nothing here looks before.
         wl_subsurface::Request::SetPosition { x, y } => {
-            if let Some(surface) = desktop.surfaces.get_mut(&id) {
-                surface.position = (x, y);
+            let above = parent.and_then(|parent| desktop.surfaces.get_mut(&parent));
+            let mut children = above.into_iter().flat_map(|it| &mut it.pending.children);
+            if let Some((_, corner)) = children.find(|(child, _)| *child == id) {
+                *corner = (x, y);
             }
         }
         wl_subsurface::Request::PlaceAbove { ref sibling }
         | wl_subsurface::Request::PlaceBelow { ref sibling } => {
             let is_above = matches!(request, wl_subsurface::Request::PlaceAbove { .. });
-            let children = parent.and_then(|parent| desktop.surfaces.get_mut(&parent));
-            let Some(children) = children.map(|parent| &mut parent.children) else {
+            let above = parent.and_then(|parent| desktop.surfaces.get_mut(&parent));
+            let Some(children) = above.map(|parent| &mut parent.pending.children) else {
                 return;
             };
-            children.retain(|child| *child != id);
-            match children.iter().position(|child| *child == sibling.id()) {
-                Some(at) => children.insert(at + usize::from(is_above), id),
+            let Some(from) = children.iter().position(|(child, _)| *child == id) else {
+                return;
+            };
+            let moved = children.remove(from);
+            match children
+                .iter()
+                .position(|(child, _)| *child == sibling.id())
+            {
+                Some(at) => children.insert(at + usize::from(is_above), moved),
                 None => desktop.mistake("a surface is placed next to one from elsewhere"),
             }
         }
@@ -660,9 +764,7 @@ asked!(WlSubsurface, (), |seen, it, request, known, init| {
         }
         wl_subsurface::Request::Destroy => {
             desktop.subsurfaces.remove(&it.id());
-            if let Some(parent) = parent.and_then(|parent| desktop.surfaces.get_mut(&parent)) {
-                parent.children.retain(|child| *child != id);
-            }
+            desktop.forget(&id);
             if let Some(surface) = desktop.surfaces.get_mut(&id) {
                 surface.parent = None;
             }
@@ -725,10 +827,14 @@ asked!(WlShmPool, Shared, |seen, it, request, known, init| {
 asked!(WlBuffer, (), |seen, it, request, known, init| {
     if let wl_buffer::Request::Destroy = request {
         let mut desktop = seen.desktop();
-        let shows = |state: &State| state.buffer.as_ref() == Some(it);
+        let waits = |state: &State| state.has_new_buffer && state.buffer.as_ref() == Some(it);
         let is_waiting = |surface: &Surface| {
-            surface.has_new_buffer && shows(&surface.pending)
-                || surface.has_cached_buffer && shows(&surface.cached)
+            let states = [
+                Some(&surface.pending),
+                surface.cached.as_ref(),
+                surface.ready.as_ref(),
+            ];
+            states.into_iter().flatten().any(waits)
         };
         if desktop.surfaces.values().any(is_waiting) {
             desktop.mistake("a buffer goes before it was shown");
@@ -777,7 +883,15 @@ asked!(XdgSurface, usize, |seen, it, request, known, init| {
                 None => desktop.mistake("a size is confirmed that was never sent, or twice"),
             }
         }
-        xdg_surface::Request::SetWindowGeometry { width, height, .. } => {
+        xdg_surface::Request::SetWindowGeometry {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            if let Some(window) = desktop.windows.get_mut(known) {
+                window.inside = [x, y, width, height];
+            }
             if width <= 0 || height <= 0 {
                 desktop.mistake("a window without a size");
             }
@@ -798,6 +912,17 @@ asked!(XdgToplevel, usize, |seen, it, request, known, init| {
     match request {
         xdg_toplevel::Request::SetTitle { title } => window.title = title,
         xdg_toplevel::Request::Destroy => window.toplevel = None,
+        xdg_toplevel::Request::SetMinSize { width, height } => window.min_size = (width, height),
+        xdg_toplevel::Request::SetMaximized => desktop.ask(*known, "maximize"),
+        xdg_toplevel::Request::UnsetMaximized => desktop.ask(*known, "unmaximize"),
+        xdg_toplevel::Request::SetFullscreen { .. } => desktop.ask(*known, "fullscreen"),
+        xdg_toplevel::Request::UnsetFullscreen => desktop.ask(*known, "leave fullscreen"),
+        xdg_toplevel::Request::SetMinimized => desktop.ask(*known, "minimize"),
+        xdg_toplevel::Request::Move { .. } => desktop.ask(*known, "move"),
+        xdg_toplevel::Request::Resize { edges, .. } => {
+            desktop.ask(*known, format!("resize {:?}", edges.into_result().unwrap()));
+        }
+        xdg_toplevel::Request::ShowWindowMenu { .. } => desktop.ask(*known, "menu"),
         _ => {}
     }
 });

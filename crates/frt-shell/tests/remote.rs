@@ -19,9 +19,9 @@ use frt_ipc::{
     ServiceContext, ServiceHandler, ServiceLoop, StagingFd, WritableStaging,
 };
 use frt_shell::pane::{Outcome, Pane, Size};
-use frt_shell::place::cut;
+use frt_shell::place::arrange;
 use frt_shell::proto::pane::{self as wire, Event};
-use frt_shell::proto::{Content, Layer, PaneCommitReply, PaneNewBufferReply, PixelRect};
+use frt_shell::proto::{Content, Layer, PaneCommitReply, PaneNewBufferReply};
 use frt_ui::{
     BACKGROUND_COLOR, CoalescingFrameSource, Column as UiColumn, CpuLayerRenderer, External3D,
     FrameDriver, GroupBundlePart, HostConfig, KeyedList, KeyedListConfig, Label, LiveQueryId,
@@ -120,20 +120,8 @@ impl Shown {
     /// The whole picture, as a desktop would put it together.
     fn picture(&self, size: (u32, u32)) -> Vec<[u8; 4]> {
         let mut picture = vec![[0; 4]; (size.0 * size.1) as usize];
-        let mut layers: Vec<_> = self.pane.layers().values().collect();
-        layers.sort_by_key(|layer| (layer.order, layer.id));
-        for layer in layers {
-            let one = PixelRect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            };
-            let source = match &layer.content {
-                Content::Pixels { source, .. } => source,
-                Content::Color { .. } => &one,
-            };
-            let Some(shown) = cut(&layer.position, layer.clip.as_ref(), source) else {
+        for (id, shown) in arrange(self.pane.layers(), (size.0 as i32, size.1 as i32)) {
+            let (layer, Some(shown)) = (&self.pane.layers()[&id], shown) else {
                 continue;
             };
             for y in 0..shown.place.height {

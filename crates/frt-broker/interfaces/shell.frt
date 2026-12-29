@@ -109,4 +109,6 @@ interface Shell @1 {
     event PaneWanted(pane: u64, launch: u64, app: AppName, kind: text, channel: handle<channel>)
     event PaneGone(pane: u64)
     event StatusChanged() @coalesce
+    // The user has opened FRT, so there has to be a window.
+    event Opened() @coalesce
 }

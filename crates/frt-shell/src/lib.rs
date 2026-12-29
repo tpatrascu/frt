@@ -3,13 +3,20 @@
 //! Apps draw into its buffers and say where each layer goes. It checks all of that, since an app can
 //! be hostile, and moves the layers itself while the user scrolls.
 
+mod ask;
+pub mod chrome;
 pub mod desk;
 pub mod fonts;
+mod input;
 pub mod keys;
+pub mod layout;
 pub mod newest;
 pub mod pane;
 pub mod place;
+mod screen;
 pub mod service;
+mod still;
+pub mod stored;
 
 /// From `interfaces/pane.frt`. The app has the other end.
 #[allow(clippy::all, dead_code, unreachable_pub)]

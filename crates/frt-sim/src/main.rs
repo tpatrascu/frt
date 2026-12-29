@@ -21,6 +21,7 @@ mod reference;
 mod rng;
 mod run;
 mod script;
+mod shell;
 mod shorten;
 mod statements;
 mod store;
@@ -35,7 +36,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|ui-runs|net] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|ui-runs|shell|net] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -69,12 +70,14 @@ enum Test {
     AppViews,
     /// Random headless UI runs comparing `frt-ui` against a reference model.
     UiRuns,
+    /// Windows, tabs and panes of the UI service.
+    Shell,
     /// The rules of the sync service with an invented network, compared with a simple model.
     Net,
 }
 
 impl Test {
-    const ALL: [Test; 16] = [
+    const ALL: [Test; 17] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -90,6 +93,7 @@ impl Test {
         Test::AppTable,
         Test::AppViews,
         Test::UiRuns,
+        Test::Shell,
         Test::Net,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
@@ -111,6 +115,7 @@ impl Test {
             Test::AppTable => "app-table",
             Test::AppViews => "app-views",
             Test::UiRuns => "ui-runs",
+            Test::Shell => "shell",
             Test::Net => "net",
         }
     }
@@ -216,6 +221,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut app_table = app_table::Counts::default();
     let mut app_views = app_views::Counts::default();
     let mut ui_runs = ui::Counts::default();
+    let mut shell_runs = shell::Counts::default();
     let mut net = net::Counts::default();
     let wide = wide_schema();
     let old_copies = test == Test::OldCopies;
@@ -240,6 +246,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::AppTable => app_table::run(seed, &mut app_table),
             Test::AppViews => app_views::run(seed, &mut app_views),
             Test::UiRuns => ui::run(seed, &mut ui_runs),
+            Test::Shell => shell::run(seed, &mut shell_runs),
             Test::Net => net::run(seed, &mut net),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
@@ -268,6 +275,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::AppTable => (app_table.steps, app_table.all(), app_table.too_rare()),
         Test::AppViews => (app_views.steps, app_views.all(), app_views.too_rare()),
         Test::UiRuns => (ui_runs.steps, ui_runs.all(), ui_runs.too_rare()),
+        Test::Shell => (shell_runs.steps, shell_runs.all(), shell_runs.too_rare()),
         Test::Net => (net.steps, net.all(), net.too_rare()),
     };
     println!("{total} steps in {:.1?}", start.elapsed());

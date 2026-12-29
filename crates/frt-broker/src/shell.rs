@@ -73,6 +73,8 @@ enum Order {
     Ended {
         run: u64,
     },
+    /// The user wants a window, also without an app.
+    Show,
     Stop,
 }
 
@@ -88,6 +90,10 @@ impl Ui {
             by: NamedBy::Itself,
         };
         _ = self.0.send(Order::Open { launch, app, shows });
+    }
+
+    pub fn show(&self) {
+        _ = self.0.send(Order::Show);
     }
 
     pub fn gone(&self, launch: u64) {
@@ -122,6 +128,7 @@ impl UiThread {
             panes: BTreeMap::new(),
             next: 1,
             hide_at: None,
+            has_to_show: false,
         };
         let thread = thread::Builder::new().name("frt-ui-host".into());
         Ok(Self {
@@ -181,6 +188,8 @@ struct Host {
     next: u64,
     /// When all apps count as hidden, because nobody shows them.
     hide_at: Option<Instant>,
+    /// The UI service has not heard yet that the user wants a window.
+    has_to_show: bool,
 }
 
 impl Host {
@@ -243,6 +252,14 @@ impl Host {
                 }
             }
             Order::Ended { run } => self.ended(run),
+            Order::Show => {
+                self.has_to_show = true;
+                if self.life.wanted(Instant::now()) {
+                    self.start();
+                } else {
+                    self.show();
+                }
+            }
             Order::Stop => {}
         }
     }
@@ -252,6 +269,12 @@ impl Host {
         let gone: Vec<_> = of_launch.map(|(id, _)| id).collect();
         for pane in gone {
             self.tell(Event::PaneGone { pane });
+        }
+    }
+
+    fn show(&mut self) {
+        if self.running.is_some() && std::mem::take(&mut self.has_to_show) {
+            self.tell(Event::Opened);
         }
     }
 
@@ -314,6 +337,7 @@ impl Host {
                 for &pane in self.panes.keys() {
                     self.hand_over(pane);
                 }
+                self.show();
             }
             Err(err) => {
                 eprintln!("frt-broker: the UI service cannot start: {err}");
@@ -375,6 +399,7 @@ impl Host {
         self.life.ended(code, !self.panes.is_empty(), now);
         if self.life.has_no_desktop() {
             eprintln!("frt-broker: there is no Wayland desktop, so no window can be shown");
+            self.has_to_show = false;
         }
         self.hide_at = Some(now + STILL_VISIBLE);
     }
