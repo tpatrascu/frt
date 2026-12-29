@@ -25,15 +25,14 @@ use frt_store::batch::{
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Role};
+use frt_store::own::{Identity, Role, TestSpace};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
-use frt_sync::apply::{Outcome, Problem, Reason};
+use frt_sync::apply::{Problem, Reason};
 use frt_sync::change::{Change, Op, Step};
-use frt_sync::crypto::DeviceKey;
 use frt_sync::errors::Error;
-use frt_sync::governance::Role as SyncRole;
-use frt_sync::ordered::Member;
+use frt_sync::governance::DeviceRecord;
+use frt_sync::ordered::{Member, OrderSigRecord, decode_order_sig};
 use frt_sync::schema::{ColumnNo, IndexNo, Schema, Table, TableNo};
 use frt_sync::tx::{Records, RowChange, Tx};
 use frt_sync::tx_fdb::{Defaults, FdbStore, Point, row_from_fdb};
@@ -55,7 +54,7 @@ use crate::tables::{LISTS, SAMPLES, TASKS};
 type Result<T = ()> = std::result::Result<T, String>;
 
 pub static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
-pub const OTHER: DeviceKey = DeviceKey::from_u64_id(3);
+pub static OTHER: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(3));
 pub const SPACES: [u64; 2] = [1, 2];
 /// Sees all rows and never writes.
 pub const OBSERVER: AppId = AppId(1_000);
@@ -763,11 +762,14 @@ impl Model<'_> {
             return Err("the key does not begin with a space".into());
         };
         let position = SPACES.iter().position(|other| *other == space).unwrap();
-        let outcome = member(self.schema, space).local(&mut self.spaces[position], change);
-        match outcome {
-            Ok(Outcome::Applied(_)) => Ok(()),
-            other => Err(format!("another device would say {other:?}")),
-        }
+        let (member, space) = (member(self.schema, space), &mut self.spaces[position]);
+        let text = |err: Error| err.to_string();
+        let mut computed = (member.compute(space, change).map_err(text)?)
+            .map_err(|reason| format!("another device would say {reason:?}"))?;
+        // Every change is a signed batch of its own on the home, and stays in the outbox elsewhere.
+        (member.sign(space, ME.secret(), &mut computed)).map_err(text)?;
+        let saved = space.write(&computed.effect, &computed.records);
+        saved.map_err(text)
     }
 
     /// What a change adds and removes for the limit of an app, which only counts what it sees.
@@ -1183,6 +1185,31 @@ pub fn observe(schema: &Schema, observer: &App) -> Result<Tables> {
     Ok(tables)
 }
 
+/// Check the signatures of the home, and leave them out. They are different each time, because every
+/// change is encrypted with a new random number.
+fn take_proofs(space: u64, content: &mut Content) -> Result {
+    let key = TestSpace::at(&OTHER, &ME).key;
+    for entry in &mut content.log {
+        let proof = entry.order_sig.take().ok_or("an entry without a proof")?;
+        let OrderSigRecord::Batch(batch) =
+            decode_order_sig(&proof).map_err(|err| err.to_string())?
+        else {
+            return Err("a batch of an app must be signed alone".into());
+        };
+        (batch.verify_all(ME.device())).map_err(|err| format!("wrong signature: {err}"))?;
+        let [item] = &batch.entries[..] else {
+            return Err("more than one change was signed".into());
+        };
+        let signed = item.envelope.open(space, &key);
+        let signed = signed.map_err(|err| format!("wrong key: {err}"))?;
+        expect("signed change", &signed, &vec![entry.payload.encode()])?;
+        let numbers = (batch.first_number, batch.after_hash, item.envelope.number);
+        let expected = (entry.number, entry.hash, entry.device_number);
+        expect("signed numbers", &numbers, &expected)?;
+    }
+    Ok(())
+}
+
 /// Compare everything that a closed store has left with the simple version.
 fn check_files(path: &Path, model: &Model) -> Result {
     let config = DbConfig {
@@ -1195,11 +1222,13 @@ fn check_files(path: &Path, model: &Model) -> Result {
     let store = store.map_err(text)?;
     for (space, expected) in SPACES.into_iter().zip(&model.spaces) {
         // The rows are the same for all spaces.
-        let expected = Content {
+        let mut expected = Content {
             rows: model.rows.tables().clone(),
             ..content(expected).map_err(text)?
         };
-        let found = content(&store.space(space)).map_err(text)?;
+        let mut found = content(&store.space(space)).map_err(text)?;
+        take_proofs(space, &mut expected)?;
+        take_proofs(space, &mut found)?;
         expect("content of the files", &found, &expected)?;
     }
     let mut session = SqlSession::new(db);
@@ -1272,25 +1301,31 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
     let pause = Duration::from_micros(*rng.pick(&[0, 300, 3_000]));
     let mut store = open_busy(dir.path(), schema, limits, pause)?;
     for (position, space) in SPACES.into_iter().enumerate() {
-        let home = if rng.percent(50) { ME.device() } else { OTHER };
-        store.create_space(space, home).map_err(text)?;
+        let home = if rng.percent(50) { &*ME } else { &*OTHER };
+        let new = TestSpace::at(home, &ME);
+        store.create_test_space(space, new.clone()).map_err(text)?;
         store
-            .set_role(space, ME.person(), model.roles[position])
+            .pretend_role(space, ME.person(), model.roles[position])
             .map_err(text)?;
-        let person_key = ME.person();
-        let created =
-            member(schema, space).create_for_store(&mut model.spaces[position], home, person_key);
-        created.map_err(|err| err.to_string())?;
-        let sync_role = model.roles[position].map(|r| match r {
-            Role::Reader => SyncRole::Reader,
-            Role::Writer => SyncRole::Writer,
-            Role::Owner => SyncRole::Owner,
-        });
+        let devices = new
+            .devices
+            .into_iter()
+            .map(DeviceRecord::from_cert)
+            .collect();
+        member(schema, space)
+            .create_with_roster(
+                &mut model.spaces[position],
+                new.home,
+                new.members,
+                devices,
+                new.key,
+            )
+            .map_err(|err| err.to_string())?;
         model.spaces[position]
             .write(
                 &[],
                 &Records {
-                    members: BTreeMap::from([(person_key, sync_role)]),
+                    members: BTreeMap::from([(ME.person(), model.roles[position])]),
                     ..Records::default()
                 },
             )
@@ -1372,19 +1407,14 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
                 counts.add("role changed");
                 done.push(format!("change the role in {} to {role:?}", SPACES[space]));
                 store
-                    .set_role(SPACES[space], ME.person(), role)
+                    .pretend_role(SPACES[space], ME.person(), role)
                     .map_err(text)?;
                 model.roles[space] = role;
-                let sync_role = role.map(|r| match r {
-                    Role::Reader => SyncRole::Reader,
-                    Role::Writer => SyncRole::Writer,
-                    Role::Owner => SyncRole::Owner,
-                });
                 model.spaces[space]
                     .write(
                         &[],
                         &Records {
-                            members: BTreeMap::from([(ME.person(), sync_role)]),
+                            members: BTreeMap::from([(ME.person(), role)]),
                             ..Records::default()
                         },
                     )
@@ -1687,8 +1717,8 @@ impl Submission<'_> {
         let answer =
             answer.map_err(|err| format!("no answer: {err:?}, {}", LAST_LOG.lock().unwrap()))?;
         match (&answer, fate) {
-            (Submitted::Committed { version }, None) if version >= last => Ok(()),
-            (Submitted::Committed { version }, Some(Fate::Saved(_))) if version > last => {
+            (Submitted::Committed { version, .. }, None) if version >= last => Ok(()),
+            (Submitted::Committed { version, .. }, Some(Fate::Saved(_))) if version > last => {
                 *last = *version;
                 Ok(())
             }

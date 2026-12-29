@@ -3,8 +3,8 @@
 //! Only this file may use a session without a user or a transaction of its own, so that it can be
 //! reviewed in one go. A test searches the others for it.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError, Weak,
@@ -14,15 +14,23 @@ use fdb::{
     Action, CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, RightsStatement,
     SqlResult, SqlSession, StatementKind, VacuumStep, ViewReader, ViewRows,
 };
-use frt_sync::crypto::{CryptoError, DeviceKey, DeviceSecret, PersonKey, PersonSecret};
+use frt_sync::contact::Contact;
+use frt_sync::crypto::{
+    CryptoError, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, SpaceTag,
+};
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
-use frt_sync::governance::Role as SyncRole;
+use frt_sync::governance::DeviceRecord;
+pub use frt_sync::governance::Role;
 use frt_sync::identity::DeviceCert;
+use frt_sync::message::{JoinResponse, RemovedNotice, SnapshotRequest};
 use frt_sync::ordered::{Computed, Member};
-use frt_sync::schema::TableNo;
-use frt_sync::tx::{RowChange, Tx};
+use frt_sync::schema::{IndexNo, TableNo};
+use frt_sync::snapshot::{Answer as CopyAnswer, SnapshotDonor, unfinished_joins};
+use frt_sync::tx::{
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
+};
 use frt_sync::tx_fdb::{FdbStore, FdbTx, LocalTable, LocalWrite, Point, open_local, to_fdb};
-use frt_sync::value::Value;
+use frt_sync::value::{Key, Row, Value};
 
 use crate::answer::is_outdated;
 use crate::errors::{Error, Result};
@@ -32,7 +40,6 @@ use crate::index::{Index, Parts, is_ours};
 use crate::schema::StoreSchema;
 use crate::writer::Writer;
 
-const MEMBERS: &str = "frt_members";
 const APPS: &str = "frt_apps";
 const ANSWERS: &str = "frt_answers";
 const USAGE: &str = "frt_usage";
@@ -98,30 +105,6 @@ impl Identity {
     }
 }
 
-/// What a person may do in a space.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Role {
-    Reader,
-    Writer,
-    Owner,
-}
-
-impl Role {
-    fn number(self) -> i32 {
-        match self {
-            Role::Reader => 0,
-            Role::Writer => 1,
-            Role::Owner => 2,
-        }
-    }
-
-    fn from_number(number: i32) -> Option<Self> {
-        [Role::Reader, Role::Writer, Role::Owner]
-            .into_iter()
-            .find(|role| role.number() == number)
-    }
-}
-
 /// The row of an app in `frt_apps`.
 ///
 /// Changing the rights is a transaction of fdb of its own. So the row says beforehand what is
@@ -164,7 +147,8 @@ pub(crate) enum Mutation {
     App,
     Rights,
     Delete(&'static str),
-    Role,
+    /// Members, keys, contacts and changes of others.
+    Message,
     RequestIndex,
     ForgetIndex,
     Space,
@@ -191,18 +175,21 @@ pub type UnlimitedJob<T> = Box<dyn FnOnce(&Arc<Database>) -> T + Send>;
 /// The rights of all apps, as fdb has them.
 pub(crate) type AllRights = BTreeMap<AppId, Arc<Rights>>;
 
-/// Which batches of a session were saved.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Which batches of a session were saved, and as which own changes of their spaces.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Saved {
-    /// The largest number that was saved.
+    /// The largest number of a batch that was saved.
     last: u64,
     /// Bit `n` says whether `last - n` was saved.
     before: u64,
+    /// The numbers of the changes, for each bit that is set. The first one belongs to `last`.
+    changes: VecDeque<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Known {
-    Saved,
+    /// As the own change with this number.
+    Saved(u64),
     /// Refused before, or never seen.
     NotSaved,
     /// Too old to know.
@@ -210,37 +197,83 @@ pub(crate) enum Known {
 }
 
 impl Saved {
-    pub(crate) fn knows(self, number: u64) -> Known {
+    pub(crate) fn knows(&self, number: u64) -> Known {
         match self.last.checked_sub(number) {
             None => Known::NotSaved,
             Some(age) if age >= u64::from(u64::BITS) => Known::Forgotten,
-            Some(age) if self.before >> age & 1 == 1 => Known::Saved,
+            Some(age) if self.before >> age & 1 == 1 => Known::Saved(self.changes[self.place(age)]),
             Some(_) => Known::NotSaved,
         }
     }
 
-    /// Only for a number that is [`Known::NotSaved`].
-    fn and(self, number: u64) -> Self {
+    /// Where the change of the batch `last - age` is.
+    fn place(&self, age: u64) -> usize {
+        (self.before & ((1 << age) - 1)).count_ones() as usize
+    }
+
+    /// The batch `number` was saved as `change`. Only for one that is [`Known::NotSaved`].
+    fn and(mut self, number: u64, change: u64) -> Self {
         match number.checked_sub(self.last) {
-            Some(more) => Self {
-                last: number,
-                before: u32::try_from(more)
-                    .ok()
-                    .and_then(|more| self.before.checked_shl(more))
-                    .unwrap_or(0)
-                    | 1,
-            },
-            None => Self {
-                before: self.before | 1 << (self.last - number),
-                ..self
-            },
+            Some(more) => {
+                let before = u32::try_from(more).ok();
+                let before = before.and_then(|more| self.before.checked_shl(more));
+                self.last = number;
+                self.before = before.unwrap_or(0) | 1;
+                self.changes.push_front(change);
+            }
+            None => {
+                let age = self.last - number;
+                self.changes.insert(self.place(age), change);
+                self.before |= 1 << age;
+            }
         }
+        self.changes.truncate(self.before.count_ones() as usize);
+        self
+    }
+
+    /// Each change as the distance from the one before it. An app mostly changes one space, so this
+    /// is about one byte for each.
+    fn encode_changes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.changes.len() + 8);
+        let mut before = 0u64;
+        for &change in &self.changes {
+            let distance = change.wrapping_sub(before) as i64;
+            let mut left = ((distance << 1) ^ (distance >> 63)) as u64;
+            while left > 0x7f {
+                bytes.push(left as u8 | 0x80);
+                left >>= 7;
+            }
+            bytes.push(left as u8);
+            before = change;
+        }
+        bytes
+    }
+
+    fn decode(last: u64, before: u64, bytes: &[u8]) -> Option<Self> {
+        let mut changes = VecDeque::new();
+        let (mut previous, mut value, mut shift) = (0u64, 0u64, 0);
+        for byte in bytes {
+            value |= u64::from(byte & 0x7f).checked_shl(shift)?;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                let distance = (value >> 1) as i64 ^ -((value & 1) as i64);
+                previous = previous.wrapping_add(distance as u64);
+                changes.push_back(previous);
+                (value, shift) = (0, 0);
+            }
+        }
+        let complete = shift == 0 && changes.len() == before.count_ones() as usize;
+        complete.then_some(Self {
+            last,
+            before,
+            changes,
+        })
     }
 }
 
 /// The tables of this crate that are written together with changes.
 struct OwnTables {
-    /// `(app, session, last, before, used)`. `used` is the version when it was written.
+    /// `(app, session, last, before, used, changes)`. `used` is the version when it was written.
     answers: LocalTable,
     /// `(app, bytes)`
     usage: LocalTable,
@@ -254,7 +287,7 @@ struct Dead {
     commits: u64,
 }
 
-/// Held while rights or roles change.
+/// Held while rights change.
 struct Alone<'a> {
     /// Only `None` while this is dropped.
     rights: Option<RwLockWriteGuard<'a, AllRights>>,
@@ -271,15 +304,39 @@ impl Drop for Alone<'_> {
     }
 }
 
+/// The beginning of a space that several devices already have. Only for tests: usually, everybody
+/// but the first device joins.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct TestSpace {
+    pub home: DeviceKey,
+    pub members: BTreeMap<PersonKey, Role>,
+    pub devices: Vec<DeviceCert>,
+    pub key: EpochKey,
+}
+
+impl TestSpace {
+    /// Both devices are in it. Only the person of `home` has a role yet.
+    pub fn at(home: &Identity, other: &Identity) -> Self {
+        Self {
+            home: home.device(),
+            members: BTreeMap::from([(home.person(), Role::Owner)]),
+            devices: vec![home.cert().clone(), other.cert().clone()],
+            key: EpochKey::from_bytes([7; 32]),
+        }
+    }
+}
+
 /// The database without limits.
 pub(crate) struct Own {
     store: FdbStore,
+    folder: PathBuf,
     tables: OwnTables,
     schema: StoreSchema,
     identity: Identity,
-    /// Only one thread at a time changes apps and members.
+    /// Only one thread at a time changes apps.
     host: Mutex<SqlSession>,
-    /// Held for writing while rights or roles change, see [`Own::keep_rights`].
+    /// Held for writing while rights change, see [`Own::keep_rights`].
     rights: RwLock<AllRights>,
     /// The thread that follows changes. It does not wait while the rights change.
     follower: OnceLock<Arc<Wake>>,
@@ -399,6 +456,7 @@ impl Own {
             ("last", DataType::UInt64),
             ("before", DataType::UInt64),
             ("used", DataType::UInt64),
+            ("changes", DataType::VarBytes),
         ];
         let usage = [("app", DataType::UInt64), ("bytes", DataType::UInt64)];
         let tables = OwnTables {
@@ -412,6 +470,7 @@ impl Own {
         )?;
         let own = Self {
             store,
+            folder: path.to_owned(),
             tables,
             schema,
             identity,
@@ -637,7 +696,7 @@ impl Own {
         result
     }
 
-    /// The rights of all apps and the roles stay as they are while the guard exists.
+    /// The rights of all apps stay as they are while the guard exists.
     ///
     /// When a change of rights keeps invalidating a statement, hold this guard for the last
     /// attempt to prepare and run it.
@@ -873,50 +932,9 @@ impl Own {
         self.set_grant(&mut host, app, Installed::Removing(grant))
     }
 
-    pub(crate) fn set_role(&self, space: u64, person: PersonKey, role: Option<Role>) -> Result<()> {
-        let mut host = lock(&self.host);
-        let key = [
-            fdb::Value::UInt64(space),
-            fdb::Value::VarBytes(person.0.into()),
-        ];
-        // A change that was allowed by the old role is saved before this returns, or never.
-        let _alone = self.change_alone();
-        self.written(Mutation::Role, || match role {
-            Some(role) => {
-                let row = [
-                    key[0].clone(),
-                    key[1].clone(),
-                    fdb::Value::Int32(role.number()),
-                ];
-                host.execute_params(
-                    "INSERT INTO frt_members (space, person, role) VALUES ($1, $2, $3)
-                     ON CONFLICT (space, person) DO UPDATE SET role = excluded.role",
-                    &row,
-                )
-            }
-            None => {
-                let sql = "DELETE FROM frt_members WHERE space = $1 AND person = $2";
-                host.execute_params(sql, &key)
-            }
-        })
-    }
-
     /// `None` for somebody who is not a member.
     pub(crate) fn role(&self, space: u64, person: PersonKey) -> Result<Option<Role>> {
-        let key = [
-            fdb::Value::UInt64(space),
-            fdb::Value::VarBytes(person.0.into()),
-        ];
-        let sql = "SELECT role FROM frt_members WHERE space = $1 AND person = $2";
-        let rows = rows(lock(&self.host).execute_params(sql, &key)?);
-        match rows.first().map(Vec::as_slice) {
-            None => Ok(None),
-            Some([fdb::Value::Int32(role)]) => {
-                let role = Role::from_number(*role);
-                role.map(Some).ok_or_else(|| damaged(MEMBERS))
-            }
-            Some(_) => Err(damaged(MEMBERS)),
-        }
+        Ok(self.store.space(space).member_role(person)?)
     }
 }
 
@@ -1113,17 +1131,92 @@ impl Own {
         }
     }
 
-    pub(crate) fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
-        let person = self.identity.person();
+    /// Begin a space with this device as its home and this person as its only owner.
+    pub(crate) fn create_space(&self, space: u64) -> Result<()> {
+        let key = EpochKey::generate()
+            .map_err(|err| SyncError::Device(format!("no key for the new space: {err}")))?;
+        let new = TestSpace {
+            home: self.identity.device(),
+            members: BTreeMap::from([(self.identity.person(), Role::Owner)]),
+            devices: vec![self.identity.cert().clone()],
+            key,
+        };
+        self.create_space_with(space, new)
+    }
+
+    pub(crate) fn create_space_with(&self, space: u64, new: TestSpace) -> Result<()> {
         self.writable()?;
+        let devices = new.devices.into_iter().map(DeviceRecord::from_cert);
         let result = self
             .attempt(Mutation::Space)
             .map_err(SyncError::from)
             .and_then(|()| {
-                self.member(space)
-                    .create_for_store(&mut self.guarded_tx(space), home, person)
+                self.member(space).create_with_roster(
+                    &mut self.guarded_tx(space),
+                    new.home,
+                    new.members,
+                    devices.collect(),
+                    new.key,
+                )
             });
         Ok(self.observe_write(result)?)
+    }
+
+    /// Give a role to somebody without a decision in the log.
+    pub(crate) fn pretend_role(
+        &self,
+        space: u64,
+        person: PersonKey,
+        role: Option<Role>,
+    ) -> Result<()> {
+        let records = Records {
+            members: BTreeMap::from([(person, role)]),
+            ..Records::default()
+        };
+        Ok(self.exchange(space).write(&[], &records)?)
+    }
+
+    /// Transactions for everything except batches of apps.
+    pub(crate) fn exchange(&self, space: u64) -> ExchangeTx<'_> {
+        ExchangeTx {
+            own: self,
+            tx: self.guarded_tx(space),
+        }
+    }
+
+    pub(crate) fn identity(&self) -> &Identity {
+        &self.identity
+    }
+
+    pub(crate) fn spaces(&self) -> SyncResult<Vec<u64>> {
+        self.store.spaces()
+    }
+
+    /// Delete what an interrupted copy has left. Copies are files next to those of the database.
+    pub(crate) fn open_donor(&self) -> SyncResult<SnapshotDonor> {
+        self.writable()?;
+        self.observe_write(SnapshotDonor::open(&self.store, &self.folder))
+    }
+
+    /// The first request of a device takes as long as reading the space, so this does not belong
+    /// into the thread that writes.
+    pub(crate) fn give_copy(
+        &self,
+        donor: &mut SnapshotDonor,
+        space: u64,
+        device: DeviceKey,
+        request: &SnapshotRequest,
+        now_ms: u64,
+    ) -> SyncResult<CopyAnswer> {
+        self.writable()?;
+        let answer = donor.answer(&self.store, space, device, request, now_ms);
+        self.observe_write(answer)
+    }
+
+    /// Clean up after joins that were interrupted. Returns those that can continue.
+    pub(crate) fn unfinished_joins(&self) -> SyncResult<Vec<JoinResponse>> {
+        self.writable()?;
+        self.observe_write(unfinished_joins(&self.store, &self.folder))
     }
 
     /// Saving a batch or creating a space takes several calls into fdb. Stop
@@ -1168,10 +1261,15 @@ impl Own {
             .expect("one writer per store");
     }
 
+    /// `None` before the store is open, and while it closes.
+    pub(crate) fn writer(&self) -> Option<Arc<Writer>> {
+        self.writer.get().and_then(Weak::upgrade)
+    }
+
     /// Stop the queue without waiting for the writer. It can be this very thread.
     pub(crate) fn request_reopen(&self, reason: String) {
         if self.must_reopen.set(reason).is_ok()
-            && let Some(writer) = self.writer.get().and_then(Weak::upgrade)
+            && let Some(writer) = self.writer()
         {
             writer.stop();
         }
@@ -1219,6 +1317,21 @@ impl Own {
             self.write_failed(err);
         }
         self.check_cdc();
+        result
+    }
+
+    fn save<T>(
+        &self,
+        difference: &[RowChange],
+        write: impl FnOnce() -> SyncResult<T>,
+    ) -> SyncResult<T> {
+        self.writable()?;
+        // A panic leaves it set for whoever handles the panic.
+        self.doubtful.store(true, Ordering::Release);
+        let result = self.observe_write(write());
+        self.doubtful.store(false, Ordering::Release);
+        self.count_dead(difference);
+        lock(&self.dead).commits += 1;
         result
     }
 
@@ -1304,19 +1417,26 @@ impl OwnTx<'_> {
 
     /// What the person using this device may do in the space.
     pub(crate) fn role(&self) -> SyncResult<Option<Role>> {
-        let person = self.own.identity.person();
-        Ok(self.tx.member_role(person)?.map(|role| match role {
-            SyncRole::Reader => Role::Reader,
-            SyncRole::Writer => Role::Writer,
-            SyncRole::Owner => Role::Owner,
-        }))
+        self.tx.member_role(self.own.identity.person())
+    }
+
+    /// Prepare a change for others, if this device decides the order. Must be the last thing before
+    /// saving it.
+    pub(crate) fn sign(&self, computed: &mut Computed) -> SyncResult<()> {
+        let secret = self.own.identity.secret();
+        self.member.sign(&self.tx, secret, computed)
     }
 
     pub(crate) fn saved(&self, app: AppId, session: u64) -> SyncResult<Option<Saved>> {
         let row = (self.tx).local_row(self.own.tables.answers, &[app.0, session])?;
-        row.map(|row| match numbers(&row)[..] {
-            [_, _, last, before, _] => Ok(Saved { last, before }),
-            _ => Err(unreadable(ANSWERS)),
+        row.map(|row| {
+            let saved = match (&numbers(&row)[..], row.last()) {
+                (&[_, _, last, before, _], Some(fdb::Value::VarBytes(changes))) => {
+                    Saved::decode(last, before, changes)
+                }
+                _ => None,
+            };
+            saved.ok_or_else(|| unreadable(ANSWERS))
         })
         .transpose()
     }
@@ -1329,8 +1449,8 @@ impl OwnTx<'_> {
         })
     }
 
-    /// Save a change together with its number and the bytes that the app uses then. Returns the
-    /// version of the database with all of it. The token can stop it until the commit.
+    /// Save a change together with the number of its batch and the bytes that the app uses then.
+    /// Returns the version of the database with all of it. The token can stop it until the commit.
     pub(crate) fn save(
         mut self,
         computed: &Computed,
@@ -1355,23 +1475,18 @@ impl OwnTx<'_> {
                 others: None,
             });
         }
-        let saved = saved.unwrap_or_default().and(number);
+        let saved = saved.unwrap_or_default().and(number, computed.number());
         let others = [saved.last, saved.before, self.own.version()];
+        let mut others = others.map(fdb::Value::UInt64).to_vec();
+        others.push(fdb::Value::VarBytes(saved.encode_changes()));
         local.push(LocalWrite {
             table: tables.answers,
             key: vec![app.0, session],
-            others: Some(others.map(fdb::Value::UInt64).to_vec()),
+            others: Some(others),
         });
         self.tx.set_stop(Some(token.clone()));
-        self.own.writable()?;
-        // A panic leaves the guard set for the writer's panic handler.
-        self.own.doubtful.store(true, Ordering::Release);
-        let result = (self.tx).write_with(&computed.effect, &computed.records, &local);
-        let result = self.own.observe_write(result);
-        self.own.doubtful.store(false, Ordering::Release);
-        self.own.count_dead(&computed.effect);
-        lock(&self.own.dead).commits += 1;
-        result
+        let write = || (self.tx).write_with(&computed.effect, &computed.records, &local);
+        self.own.save(&computed.effect, write)
     }
 
     /// The session that must go to make room for another one.
@@ -1386,6 +1501,79 @@ impl OwnTx<'_> {
         });
         let sessions = sessions.collect::<SyncResult<Vec<_>>>()?;
         Ok(sessions.into_iter().min().map(|(_, session)| session))
+    }
+}
+
+/// Transactions of the thread that writes for everything that is not a batch of an app.
+pub(crate) struct ExchangeTx<'a> {
+    own: &'a Own,
+    tx: FdbTx<'a>,
+}
+
+impl ExchangeTx<'_> {
+    pub(crate) fn refused(&self) -> SyncResult<Vec<u64>> {
+        self.tx.refused()
+    }
+}
+
+impl Tx for ExchangeTx<'_> {
+    fn get(&self, table: TableNo, key: &Key) -> SyncResult<Option<Row>> {
+        self.tx.get(table, key)
+    }
+
+    fn unique_owner(&self, index: IndexNo, values: &[Value]) -> SyncResult<Option<Key>> {
+        self.tx.unique_owner(index, values)
+    }
+
+    fn meta(&self) -> SyncResult<Option<Meta>> {
+        self.tx.meta()
+    }
+
+    fn outbox(&self) -> SyncResult<Vec<OutboxEntry>> {
+        self.tx.outbox()
+    }
+
+    fn log(&self, from: u64, limit: Limit) -> SyncResult<Vec<LogEntry>> {
+        self.tx.log(from, limit)
+    }
+
+    fn seen(&self) -> SyncResult<BTreeMap<DeviceKey, u64>> {
+        self.tx.seen()
+    }
+
+    fn members(&self) -> SyncResult<BTreeMap<PersonKey, Role>> {
+        self.tx.members()
+    }
+
+    fn devices(&self) -> SyncResult<BTreeMap<DeviceKey, DeviceRecord>> {
+        self.tx.devices()
+    }
+
+    fn epochs(&self) -> SyncResult<BTreeMap<u64, EpochRecord>> {
+        self.tx.epochs()
+    }
+
+    fn invites(&self) -> SyncResult<BTreeMap<Hash, InviteRecord>> {
+        self.tx.invites()
+    }
+
+    fn new_keys(&self) -> SyncResult<BTreeMap<SpaceTag, EpochKey>> {
+        self.tx.new_keys()
+    }
+
+    fn removals(&self) -> SyncResult<BTreeMap<DeviceKey, RemovedNotice>> {
+        self.tx.removals()
+    }
+
+    fn contacts(&self) -> SyncResult<BTreeMap<DeviceKey, Contact>> {
+        self.tx.contacts()
+    }
+
+    fn write(&mut self, difference: &[RowChange], records: &Records) -> SyncResult<()> {
+        self.own.save(difference, || {
+            self.own.attempt(Mutation::Message)?;
+            self.tx.write(difference, records)
+        })
     }
 }
 

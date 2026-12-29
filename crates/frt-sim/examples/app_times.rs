@@ -617,9 +617,9 @@ fn commands() {
     let package = StorePackage::new(schema::TABLES, &[Tasks::INFO], &infos);
     let app = store.install(AppId(1), &grant, package.for_store());
     let app = app.expect("the app fits the store");
-    store.create_space(1, me.device()).expect("a new space");
+    store.create_space(1).expect("a new space");
     store
-        .set_role(1, me.person(), Some(Role::Writer))
+        .pretend_role(1, me.person(), Some(Role::Writer))
         .expect("a role");
     let backend: Arc<dyn Backend> = Arc::new(StoreBackend::new(app, package, 1));
 

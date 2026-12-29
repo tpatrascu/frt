@@ -9,7 +9,7 @@ use crate::answer::Answer;
 use crate::app::Package;
 use crate::batch::{BatchStep, ChangeBatch};
 use crate::index::Index;
-use crate::own::{Mutation, Role};
+use crate::own::{Mutation, TestSpace};
 use crate::store::{Settings, Store};
 use crate::test_store::{ME, ask, open, queries, schema};
 use crate::write_tests::{
@@ -68,8 +68,12 @@ fn stopped(test: Test, received: mpsc::Receiver<()>, calls: &Mutex<Vec<Mutation>
         test.app.preview(batch(vec![done(1)])).err(),
         Some(Answer::Closed)
     );
-    assert!(store.set_role(7, ME.person(), None).is_err());
-    assert!(store.create_space(21, HOME).is_err());
+    assert!(store.pretend_role(7, ME.person(), None).is_err());
+    assert!(
+        store
+            .create_test_space(21, TestSpace::at(&HOME, &ME))
+            .is_err()
+    );
     assert!(store.own().checkpoint().is_err());
     assert!(store.own().vacuum_step("tasks", 1).is_err());
     assert_eq!(store.run_unlimited(Box::new(|_| true)), None);
@@ -88,17 +92,17 @@ fn a_host_failure_closes_queued_batches_previews_and_unrestricted_jobs() {
         let held = hold(store);
         let write = test.app.submit(SESSION, 1, batch(vec![done(1)])).unwrap();
         let preview = test.app.preview(batch(vec![done(1)])).unwrap();
-        let calls = inject(store, Mutation::Role, 1, fail);
+        let calls = inject(store, Mutation::Rights, 1, fail);
         std::thread::scope(|scope| {
             let job = scope.spawn(|| store.run_unlimited(Box::new(|_| true)));
             wait_for(store, || store.writer().waiting() == 3);
-            assert!(store.set_role(7, ME.person(), Some(Role::Reader)).is_err());
+            assert!(store.change_grant(APP, &editor()).is_err());
             drop(held);
             assert_eq!(job.join().unwrap(), None);
         });
         assert_eq!(write.wait(), Err(Answer::Closed));
         assert_eq!(preview.wait(), Err(Answer::Closed));
-        assert_eq!(*calls.lock().unwrap(), [Mutation::Role]);
+        assert_eq!(*calls.lock().unwrap(), [Mutation::App, Mutation::Rights]);
         stopped(test, received, &calls);
     }
 }
@@ -136,7 +140,7 @@ fn host_mutations_stop_at_the_failing_statement() {
                 Delete(_) => store.remove(OTHER),
                 RequestIndex => store.own().request_indexes(APP, &indexes),
                 ForgetIndex => store.own().request_indexes(APP, &[]),
-                Space => store.create_space(20, HOME),
+                Space => store.create_test_space(20, TestSpace::at(&HOME, &ME)),
                 _ => unreachable!(),
             };
             assert!(result.is_err(), "{point:?}");
@@ -260,8 +264,8 @@ fn ordinary_errors_allow_another_write() {
                 Ok(crate::batch::Previewed::Changes(_))
             ));
         }
-        inject(store, Mutation::Role, 1, fail);
-        assert!(store.set_role(7, ME.person(), None).is_err());
+        inject(store, Mutation::Message, 1, fail);
+        assert!(store.pretend_role(7, ME.person(), None).is_err());
         inject(store, Mutation::Checkpoint, 1, fail);
         let before = store.own().log_written();
         assert!(store.own().checkpoint().is_err());
@@ -420,7 +424,11 @@ fn a_stop_between_writes_of_one_transaction_prevents_the_next_write_and_commit()
         std::thread::scope(|scope| {
             let job = scope.spawn(|| {
                 if space {
-                    assert!(store.create_space(20, HOME).is_err());
+                    assert!(
+                        store
+                            .create_test_space(20, TestSpace::at(&HOME, &ME))
+                            .is_err()
+                    );
                 } else {
                     let submitted = test.app.submit(SESSION, 1, batch(vec![done(1)])).unwrap();
                     assert_eq!(submitted.wait(), Err(Answer::Closed));

@@ -127,8 +127,10 @@ fn memory_is_limited_for_long_rows() {
     };
     {
         let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings()).unwrap();
-        store.create_space(7, ME.device()).unwrap();
-        store.set_role(7, ME.person(), Some(Role::Owner)).unwrap();
+        store.create_space(7).unwrap();
+        store
+            .pretend_role(7, ME.person(), Some(Role::Owner))
+            .unwrap();
         fill(&store.install(AppId(1), &grant, &[]).unwrap());
     }
     for sql in ["SELECT id FROM tasks", "SELECT id, title FROM tasks"] {

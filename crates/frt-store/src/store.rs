@@ -6,7 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fdb::DbConfig;
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::contact::Address;
+use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey};
+use frt_sync::decide::{Draft, Signed, Signer, Wish};
+use frt_sync::identity::{Invitation, JoinRequest};
+use frt_sync::join::NewInvitation;
+use frt_sync::message::JoinResponse;
 
 use crate::app::{App, Package, Shared};
 use crate::batch::MAX_ROW_BYTES;
@@ -15,9 +20,10 @@ use crate::follow::Follower;
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
-use crate::own::{Identity, Own, Role, UnlimitedJob, WriteHook};
+use crate::own::{Identity, Own, Role, TestSpace, UnlimitedJob, WriteHook};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
+use crate::sync::{Clock, Decision, Delivered, Exchange, Member, SpaceState, SyncEvents};
 use crate::turns::Source;
 use crate::writer::{WriteLimits, Writer};
 
@@ -61,6 +67,10 @@ pub struct Settings {
     /// Without optimization, views are too slow for some tests.
     #[cfg(test)]
     pub(crate) views_ms: u32,
+    pub clock: Clock,
+    /// Gets messages for other devices, and what is new in the spaces. Without it, the store has
+    /// nobody to exchange anything with.
+    pub on_sync: Option<SyncEvents>,
     /// Called once on the writer thread when this database needs reopening, after the
     /// current job has finished and waiting jobs have been released. Only signal the host.
     /// Do not wait, call the store or drop it here. See [`Store::reopen_reason`].
@@ -86,6 +96,8 @@ impl Default for Settings {
             max_log_bytes: 64 << 20,
             udfs_enabled: false,
             log: Arc::new(|app, text| eprintln!("{app}: {text}")),
+            clock: Clock::System,
+            on_sync: None,
             on_reopen: None,
             lists_as_views: false,
             #[cfg(test)]
@@ -109,6 +121,7 @@ pub struct Store {
     writer: Arc<Writer>,
     follower: Arc<Follower>,
     housekeeping: Arc<Housekeeping>,
+    sync: Arc<Exchange>,
     lists_as_views: bool,
     log: Log,
 }
@@ -191,11 +204,23 @@ impl Store {
         let follower = follower.inspect_err(|_| reader.close());
         let follower = follower.map_err(fdb::Error::from)?;
         own.attach_follower(follower.wake());
+        let sync = Exchange::new(
+            Arc::clone(&own),
+            settings.clock,
+            settings.on_sync,
+            Arc::clone(&housekeeping),
+            Arc::clone(&reader),
+        );
+        let sync = sync.inspect_err(|_| {
+            follower.close();
+            reader.close();
+        })?;
         let writer = Writer::new(
             Arc::clone(&own),
             limits,
             Arc::clone(&housekeeping),
             Arc::clone(&follower),
+            Arc::clone(&sync),
             settings.on_reopen,
         );
         let writer = writer.map_err(fdb::Error::from);
@@ -210,11 +235,13 @@ impl Store {
             own,
             apps: Mutex::new(BTreeMap::new()),
             housekeeping,
+            sync,
             lists_as_views: settings.lists_as_views,
             log: settings.log,
         };
         Housekeeping::start(&store.housekeeping, Arc::clone(&store.writer))
             .map_err(fdb::Error::from)?;
+        store.sync.start();
         Ok(store)
     }
 
@@ -303,15 +330,104 @@ impl Store {
         self.own.grant_of(app)
     }
 
-    /// Begin a space, or join one that is empty so far. `home` decides the order of its changes.
-    pub fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
-        let created = (self.writer).run(Source::Sync, move |own| own.create_space(space, home));
-        created.unwrap_or_else(|| {
-            let text = "the store is closed, or must be opened again";
-            Err(Error::Database(frt_sync::errors::Error::Unknown(
-                text.into(),
-            )))
-        })
+    /// Begin a space. This device decides the order of its changes, and this person is its owner.
+    pub fn create_space(&self, space: u64) -> Result<()> {
+        self.sync.create(space, move |own| own.create_space(space))
+    }
+
+    /// Begin a space that other devices begin in the same way. Only for tests.
+    #[doc(hidden)]
+    pub fn create_test_space(&self, space: u64, new: TestSpace) -> Result<()> {
+        let create = move |own: &Own| own.create_space_with(space, new);
+        self.sync.create(space, create)
+    }
+
+    /// Decide something about the members of a space. This waits for `signer` and for the thread that
+    /// writes, but that one waits for nobody. If other changes are faster all the time, the answer
+    /// is [`Decision::Again`].
+    pub fn govern(&self, space: u64, wish: &Wish, signer: &dyn Signer) -> Result<Decision> {
+        Ok(self.sync.govern(space, wish, signer)?)
+    }
+
+    /// The first half of [`Store::govern`], if the signer is in another process.
+    pub fn draft(&self, space: u64, wish: Wish) -> Result<Draft> {
+        Ok(self.sync.draft(space, wish)?)
+    }
+
+    /// The second half. After [`Decision::Again`], begin with a new draft.
+    pub fn decide(&self, draft: Draft, signed: Signed) -> Result<Decision> {
+        Ok(self.sync.decide(draft, signed)?)
+    }
+
+    /// Only an owner can invite somebody.
+    pub fn invite(&self, space: u64, new: NewInvitation) -> Result<Invitation> {
+        Ok(self.sync.invite(space, new)?)
+    }
+
+    /// Answer a device that has an invitation of this device. `None` if there is nothing to say,
+    /// such as for a space that this store does not have.
+    pub fn admit(
+        &self,
+        request: &JoinRequest,
+        signer: &dyn Signer,
+    ) -> Result<Option<JoinResponse>> {
+        Ok(self.sync.admit(request, signer)?)
+    }
+
+    /// Copies of spaces that this device had begun to fetch when the store was opened. They can
+    /// continue once it is closed. Everything else that was left of them is deleted.
+    pub fn unfinished_joins(&self) -> &[JoinResponse] {
+        self.sync.unfinished_joins()
+    }
+
+    /// There is a connection to a device now, which has proved who it is. Also after a short
+    /// interruption, because messages may be lost.
+    pub fn reached(&self, device: DeviceKey) {
+        self.sync.reached(device);
+    }
+
+    /// The connection has ended.
+    pub fn lost(&self, device: DeviceKey) {
+        self.sync.lost(device);
+    }
+
+    /// A message has arrived, over whatever connection. It does not have to come from who has signed
+    /// it.
+    pub fn deliver(&self, message: &[u8]) -> Delivered {
+        self.sync.deliver(message)
+    }
+
+    /// Whether somebody is looking at an app of this database. Then the other devices hear of
+    /// changes at once, and otherwise at most 20 times in a second.
+    pub fn set_visible(&self, visible: bool) {
+        self.sync.set_visible(visible);
+    }
+
+    /// How other devices can reach this one from now on. The members of all spaces learn it.
+    pub fn set_reachable(&self, key: ConnectionKey, addresses: Vec<Address>) {
+        self.sync.set_reachable(key, addresses);
+    }
+
+    /// Do everything whose time has come. The store does this by itself, except with
+    /// [`Clock::Manual`].
+    pub fn sync_now(&self) {
+        self.sync.sync_now();
+    }
+
+    /// Whether the exchange has nothing to do until somebody calls the store, or until the time of
+    /// something comes. Only for tests.
+    #[doc(hidden)]
+    pub fn sync_is_quiet(&self) -> bool {
+        self.sync.is_quiet()
+    }
+
+    /// `None` if there is no such space.
+    pub fn space_state(&self, space: u64) -> Option<SpaceState> {
+        self.sync.state(space)
+    }
+
+    pub fn members(&self, space: u64) -> Option<Vec<Member>> {
+        self.sync.members(space)
     }
 
     /// Once true, the store accepts no more batches until it is closed and opened again.
@@ -359,11 +475,12 @@ impl Store {
         (self.writer).run(Source::Sync, move |own| own.run_unlimited(job))
     }
 
-    /// Set what a person may do in a space. `None` for somebody who is not a member.
-    pub fn set_role(&self, space: u64, person: PersonKey, role: Option<Role>) -> Result<()> {
-        self.own.set_role(space, person, role)?;
-        self.housekeeping.has_written();
-        Ok(())
+    /// Give a role to somebody without a decision in the log, which other devices would not
+    /// understand. Only for tests.
+    #[doc(hidden)]
+    pub fn pretend_role(&self, space: u64, person: PersonKey, role: Option<Role>) -> Result<()> {
+        self.sync
+            .create(space, move |own| own.pretend_role(space, person, role))
     }
 
     pub fn role(&self, space: u64, person: PersonKey) -> Result<Option<Role>> {
@@ -411,6 +528,7 @@ impl Store {
 impl Drop for Store {
     fn drop(&mut self) {
         self.housekeeping.close();
+        self.sync.close();
         self.writer.close();
         // Before the threads for queries, because it gives them work.
         self.follower.close();

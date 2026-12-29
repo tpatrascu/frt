@@ -132,8 +132,8 @@ fn run(mode: &str, rows: u64, samples: usize) -> Result<()> {
         me.clone(),
         settings,
     )?;
-    store.create_space(1, me.device())?;
-    store.set_role(1, me.person(), Some(Role::Owner))?;
+    store.create_space(1)?;
+    store.pretend_role(1, me.person(), Some(Role::Owner))?;
     let db = store.run_unlimited(Box::new(Arc::clone)).ok_or("closed")?;
     SqlSession::new(Arc::clone(&db)).execute(&format!(
         "INSERT INTO lists (space,id,name) SELECT 1,n-1,'List ' || CAST(n AS VARCHAR) FROM generate_series(1,{}) AS s(n)",rows/PAGE
@@ -395,7 +395,7 @@ impl Client {
             .submit(session, no, ChangeBatch { steps: vec![step] })
             .map_err(refused)?
         {
-            Submitted::Committed { version } => Ok(version),
+            Submitted::Committed { version, .. } => Ok(version),
             other => Err(format!("write failed {other:?}").into()),
         }
     }

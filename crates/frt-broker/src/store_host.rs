@@ -19,17 +19,19 @@ use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits as StoreLimits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Role};
+use frt_store::own::Identity;
 use frt_store::schema::StoreSchema;
 use frt_store::serve::Channels;
 use frt_store::store::{Settings, Store};
+use frt_store::sync::Decision;
 use frt_sync::change::Op;
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::decide::{self, Draft};
 use frt_sync::identity::DeviceCert;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
+use crate::govern;
 use crate::proto::store_control::{self, Call, Event, Reply};
 use crate::proto::*;
 use crate::queries_file::{self, Queries};
@@ -215,11 +217,8 @@ fn serve_settings(end: &EndSignal) -> Settings {
 /// columns (`price`, `secret`).
 fn seed_demo_rows(store: &Store) -> Result<(), String> {
     store
-        .create_space(HIDDEN_SPACE_ID, HOST_IDENTITY.device())
+        .create_space(HIDDEN_SPACE_ID)
         .map_err(|e| format!("create hidden space failed: {e}"))?;
-    store
-        .set_role(HIDDEN_SPACE_ID, HOST_IDENTITY.person(), Some(Role::Owner))
-        .map_err(|e| format!("set_role hidden space failed: {e}"))?;
 
     let seeded = store.run_unlimited(Box::new(|db| -> fdb::Result<()> {
         let mut session = fdb::SqlSession::new(Arc::clone(db));
@@ -411,8 +410,8 @@ fn bounded(mut reason: String) -> String {
 
 struct OpenStore {
     store: Store,
-    device: DeviceKey,
-    person: PersonKey,
+    /// The last decision that somebody has to sign.
+    draft: Option<Draft>,
 }
 
 struct StoreService {
@@ -439,15 +438,10 @@ impl StoreService {
         }
         let cert = DeviceCert::decode(cert).map_err(|e| e.to_string())?;
         let identity = Identity::new(seed.0, cert).map_err(|e| e.to_string())?;
-        let (device, person) = (identity.device(), identity.person());
         let schema = store_schema(&schema(file)?).map_err(|e| e.to_string())?;
         let store = Store::open(&self.dir, schema, identity, serve_settings(&self.end))
             .map_err(|e| e.to_string())?;
-        self.db = Some(OpenStore {
-            store,
-            device,
-            person,
-        });
+        self.db = Some(OpenStore { store, draft: None });
         Ok(())
     }
 
@@ -471,18 +465,33 @@ impl StoreService {
         Ok(())
     }
 
-    fn set_role(&self, space: u64, role: Option<u8>) -> Result<(), String> {
-        let db = self.db()?;
-        let role = match role {
-            None => None,
-            Some(0) => Some(Role::Reader),
-            Some(1) => Some(Role::Writer),
-            Some(2) => Some(Role::Owner),
-            Some(_) => return Err("unknown role".into()),
+    fn govern(&mut self, space: u64, wish: Wish) -> Result<StoreControlGovernReply, String> {
+        let wish = decide::Wish::try_from(wish)?;
+        let db = self.db.as_mut().ok_or("Open must come first")?;
+        let draft = db.store.draft(space, wish).map_err(|e| e.to_string())?;
+        let new_tag = draft.ops.first().and_then(|op| op.new_tag());
+        let reply = StoreControlGovernReply::Sign {
+            number: draft.number,
+            new_tag: new_tag.map(|tag| tag.0.to_vec()),
+            removed: draft.removed.iter().map(|gone| gone.0.to_vec()).collect(),
         };
-        db.store
-            .set_role(space, db.person, role)
-            .map_err(|e| e.to_string())
+        db.draft = Some(draft);
+        Ok(reply)
+    }
+
+    fn decide(
+        &mut self,
+        op: &[u8],
+        notices: &[Vec<u8>],
+    ) -> Result<StoreControlDecideReply, String> {
+        let db = self.db.as_mut().ok_or("Open must come first")?;
+        let draft = db.draft.take().ok_or("Govern must come first")?;
+        let signed = govern::signed(op, notices)?;
+        match db.store.decide(draft, signed).map_err(|e| e.to_string())? {
+            Decision::Saved { number } => Ok(StoreControlDecideReply::Saved { number }),
+            Decision::Again => Ok(StoreControlDecideReply::Again),
+            Decision::Refused => Err("the rules do not allow it".into()),
+        }
     }
 
     fn apps(&self) -> Result<Vec<AppGrant>, String> {
@@ -548,15 +557,25 @@ impl StoreService {
             )),
             Call::CreateSpace { space } => Reply::CreateSpace(status!(
                 StoreControlCreateSpaceReply,
-                self.db().and_then(|db| db
-                    .store
-                    .create_space(space, db.device)
-                    .map_err(|e| e.to_string()))
+                self.db()
+                    .and_then(|db| db.store.create_space(space).map_err(|e| e.to_string()))
             )),
-            Call::SetRole { space, role } => Reply::SetRole(status!(
-                StoreControlSetRoleReply,
-                self.set_role(space, role)
-            )),
+            Call::Govern { space, wish } => {
+                let reply = self.govern(space, wish);
+                Reply::Govern(
+                    reply.unwrap_or_else(|reason| StoreControlGovernReply::Refused {
+                        reason: bounded(reason),
+                    }),
+                )
+            }
+            Call::Decide { op, notices } => {
+                let reply = self.decide(&op, &notices);
+                Reply::Decide(
+                    reply.unwrap_or_else(|reason| StoreControlDecideReply::Refused {
+                        reason: bounded(reason),
+                    }),
+                )
+            }
             Call::Apps => Reply::Apps(match self.apps() {
                 Ok(apps) => StoreControlAppsReply::Installed { apps },
                 Err(reason) => StoreControlAppsReply::Refused {
@@ -700,11 +719,8 @@ fn open_demo(db_dir: &Path, seed_demo: bool, end: &EndSignal) -> Result<(Store, 
         .is_some();
     if !role_exists {
         store
-            .create_space(SPACE_ID, HOST_IDENTITY.device())
+            .create_space(SPACE_ID)
             .map_err(|e| format!("create_space failed: {e}"))?;
-        store
-            .set_role(SPACE_ID, HOST_IDENTITY.person(), Some(Role::Owner))
-            .map_err(|e| format!("set_role failed: {e}"))?;
     }
 
     if seed_demo {
@@ -752,11 +768,7 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
     };
     if let Some(seed) = demo {
         let (store, app) = open_demo(db_dir, seed, &end)?;
-        handler.db = Some(OpenStore {
-            store,
-            device: HOST_IDENTITY.device(),
-            person: HOST_IDENTITY.person(),
-        });
+        handler.db = Some(OpenStore { store, draft: None });
         handler.current.insert(DEMO_APP_ID, Arc::new(app));
     }
     let service = ServiceLoop::spawn(ServiceConfig::new(1), handler)
@@ -791,11 +803,8 @@ pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("Store::open failed: {e}"))?;
     store
-        .create_space(SPACE_ID, HOST_IDENTITY.device())
+        .create_space(SPACE_ID)
         .map_err(|e| format!("create_space failed: {e}"))?;
-    store
-        .set_role(SPACE_ID, HOST_IDENTITY.person(), Some(Role::Owner))
-        .map_err(|e| format!("set_role failed: {e}"))?;
 
     let queries = demo_queries();
     let live = demo_live();
@@ -1089,11 +1098,7 @@ mod tests {
         let app = Arc::new(app);
         let handler = StoreService {
             dir: dir.clone(),
-            db: Some(OpenStore {
-                store,
-                device: HOST_IDENTITY.device(),
-                person: HOST_IDENTITY.person(),
-            }),
+            db: Some(OpenStore { store, draft: None }),
             ctrl: None,
             current: HashMap::from([(DEMO_APP_ID, Arc::clone(&app))]),
             channels: Channels::default(),

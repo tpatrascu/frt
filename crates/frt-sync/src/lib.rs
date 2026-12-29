@@ -8,6 +8,7 @@ pub mod apply;
 pub mod change;
 pub mod contact;
 pub mod crypto;
+pub mod decide;
 pub mod envelope;
 pub mod errors;
 pub mod exchange;

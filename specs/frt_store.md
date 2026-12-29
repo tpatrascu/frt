@@ -293,13 +293,13 @@ The limits for time, memory and rows apply to the whole batch.
 
 | Answer | When | The app should |
 | --- | --- | --- |
-| `Committed(version)` | Saved on this device | Do nothing. The change arrives with the next bundle |
+| `Committed(version, change)` | Saved on this device. `change` is the number of the own change in its space, and is missing if nothing was changed | Do nothing. The change arrives with the next bundle |
 | `Conflict(rows)` | A row is not as `expect` says, or a unique value is taken | Show both values, or run the command again |
 | `Rejected(reason)` | Missing right or role, wrong type, limit reached | Tell the user. Repeating does not help. A batch that is too large can be divided |
 | `Busy` | Too many changes per second, or 32 batches waiting | Send it again later |
 | `Offline` | The space is on a [server](frt_server.md#6-writing) that cannot be reached | Keep the draft |
 
-**Repeating is safe.** The app numbers its batches. If it sends one again because the answer got lost, the store does not save it twice, and returns `Committed` with the current version. It remembers the last 64 numbers of a session.
+**Repeating is safe.** The app numbers its batches. If it sends one again because the answer got lost, the store does not save it twice, and returns `Committed` with the current version and the same number of the change. It remembers the last 64 numbers of a session.
 
 **Waiting for more than "Saved".** With `done_when = Confirmed` or higher, the store sends a second message when that level is reached. If the app has been closed by then, the state is in the outbox and can be queried.
 
@@ -478,7 +478,7 @@ The pause before housekeeping is 10 s. Only removing an index and beginning a ne
 | --- | --- | --- |
 | **S1** ([plan](../plans/store_s1_plan.md)), built and [checked](../plans/store_s1_results.md#final-checks) | Sessions, one-off queries, writing, limits | A change comes back in under 8 ms p99, also in a table with ten million rows. Copying, indexing and moving such a table are measured. An app cannot exceed a limit |
 | **S2** ([plan](../plans/store_s2_plan.md)), built, [tested](../plans/store_s2_results.md#e--prove-that-it-holds) and [measured](../plans/store_s2_results.md#f--measure-and-decide) | Registered queries with parameters, live groups, regions, what an app sees when a view is given up | For random queries and changes, the applied bundles always equal a new query at the same version. An idle store does not wake up |
-| **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps |
+| **S3** | Outbox, applying foreign changes, switching schemas | Part of the [sync](frt_sync.md#13-order-of-work) steps. The first two are [built](../plans/sync_y3_results.md) |
 | **S4** | Published views, own queries, derived databases | Step 4 of the [runtime design](frt_design_v1.md#13-order-of-work) |
 | **S5** | Large objects | A model of 20 GB opens on a computer with 16 GB of memory, only the parts in use are read, and an app cannot read one without the right to its row |
 

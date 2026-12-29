@@ -38,7 +38,6 @@ fn writer(home: &Home, b: &Broker, name: &str) -> (u64, [u8; 32]) {
     let grant = grants.into_iter().find(|g| g.holder == app).unwrap();
     let frt_broker::proto::GrantObject::Database(db) = grant.object;
     b.create_space_numbered(db, 7).unwrap();
-    b.set_role(db, 7, Some(2)).unwrap();
     (app, db)
 }
 

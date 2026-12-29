@@ -24,7 +24,7 @@ use frt_store::client::{Connection, Host, LiveGroup, Received, connect};
 use frt_store::errors::Error;
 use frt_store::grant::AppId;
 use frt_store::live::Group;
-use frt_store::own::Role;
+use frt_store::own::{Role, TestSpace};
 use frt_store::proto;
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
@@ -259,8 +259,10 @@ impl Open {
         let store = StoreSchema::new(tables.clone(), defaults())
             .and_then(|schema| Store::open_unsynced(dir.path(), schema, ME.clone(), settings))
             .map_err(text)?;
-        store.create_space(1, OTHER).map_err(text)?;
-        (store.set_role(1, ME.person(), Some(Role::Writer))).map_err(text)?;
+        store
+            .create_test_space(1, TestSpace::at(&OTHER, &ME))
+            .map_err(text)?;
+        (store.pretend_role(1, ME.person(), Some(Role::Writer))).map_err(text)?;
         let writer = store.install(AppId(2), &RIGHTS[0].grant(&tables), &[]);
         let writer = writer.map_err(text)?;
         let rights = RIGHTS.get(setup.rights).ok_or("unknown rights")?;

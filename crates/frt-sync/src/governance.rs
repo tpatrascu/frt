@@ -393,9 +393,7 @@ pub struct DeviceRecord {
     pub device: DeviceKey,
     pub person: PersonKey,
     pub x25519: X25519Public,
-    /// `Some(cert)` for every cryptographically certified device; `None` only for local-only
-    /// `frt-store` S1 spaces before S3 wires certificates.
-    pub cert: Option<DeviceCert>,
+    pub cert: DeviceCert,
     pub active: bool,
 }
 
@@ -405,7 +403,7 @@ impl DeviceRecord {
             device: cert.device,
             person: cert.person,
             x25519: cert.x25519,
-            cert: Some(cert),
+            cert,
             active: true,
         }
     }

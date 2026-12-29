@@ -236,7 +236,7 @@ impl Backend for StoreBackend {
         let number = self.batches.fetch_add(1, Ordering::Relaxed) + 1;
         let answer = self.app.submit(self.session, number, batch);
         Ok(match answer.map_err(error)?.wait().map_err(error)? {
-            store::Submitted::Committed { version } => Submitted::Saved(Version(version)),
+            store::Submitted::Committed { version, .. } => Submitted::Saved(Version(version)),
             store::Submitted::Conflict(found) => Submitted::Conflict(conflict(found)),
             store::Submitted::Rejected(reason) => Submitted::Rejected(rejected(reason)),
         })

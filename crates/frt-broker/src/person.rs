@@ -28,6 +28,7 @@ use frt_sync::crypto::{
 use frt_sync::envelope::EpochKeyPackage;
 use frt_sync::governance::{GovOp, SignedGovOp};
 use frt_sync::identity::DeviceCert;
+use frt_sync::message::RemovedNotice;
 
 use crate::state::BROKER_FILE_MODE;
 
@@ -61,6 +62,11 @@ impl Person {
     /// this number of this device.
     pub fn decide(&self, space: u64, device: DeviceKey, number: u64, op: GovOp) -> SignedGovOp {
         SignedGovOp::sign(space, &self.0, device, number, op)
+    }
+
+    /// Tell a device that this person has removed it from a space.
+    pub fn removed(&self, space: u64, device: DeviceKey) -> RemovedNotice {
+        RemovedNotice::sign(&self.0, space, device)
     }
 
     /// Give the key of an epoch to a device, which alone can open the package.
@@ -283,6 +289,12 @@ mod tests {
             change(&mut changed);
             assert!(changed.verify().is_err(), "{changed:?}");
         }
+
+        let mut notice = person.removed(9, eva.public());
+        notice.verify().unwrap();
+        assert_eq!((notice.by, notice.device), (person.key(), eva.public()));
+        notice.space = 8;
+        assert!(notice.verify().is_err());
 
         let key = EpochKey::from_bytes([5; 32]);
         let package = person.key_package(9, 2, &key, eva.public(), eva.x25519_public());

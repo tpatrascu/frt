@@ -207,7 +207,7 @@ fn rejected(reason: proto::Reject) -> Rejected {
 
 pub(crate) fn submitted(reply: DatabaseSubmitReply) -> Result<Submitted, StoreError> {
     Ok(match reply {
-        DatabaseSubmitReply::Committed { version } => Submitted::Saved(Version(version)),
+        DatabaseSubmitReply::Committed { version, .. } => Submitted::Saved(Version(version)),
         DatabaseSubmitReply::Conflict(found) => Submitted::Conflict(conflict(found)),
         DatabaseSubmitReply::Rejected(reason) => Submitted::Rejected(rejected(reason)),
         DatabaseSubmitReply::Refused(answer) => return Err(answer.into()),

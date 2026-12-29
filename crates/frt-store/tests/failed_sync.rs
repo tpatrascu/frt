@@ -19,11 +19,10 @@ use frt_store::answer::Answer;
 use frt_store::app::{App, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, Pending, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
-use frt_store::own::{Identity, Role};
+use frt_store::own::{Identity, Role, TestSpace};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
@@ -395,8 +394,12 @@ fn fail(file: &'static str, skip: usize) {
     let disk = Watched::new(&format!("{}_{skip}", file.replace('.', "_")));
     let (signal, signalled) = mpsc::channel();
     let store = open(&disk.dir, Some(signal));
-    store.create_space(7, DeviceKey::from_u64_id(2)).unwrap();
-    store.set_role(7, ME.person(), Some(Role::Writer)).unwrap();
+    store
+        .create_test_space(7, TestSpace::at(&Identity::for_tests(2), &ME))
+        .unwrap();
+    store
+        .pretend_role(7, ME.person(), Some(Role::Writer))
+        .unwrap();
     let app = store.install(APP, &grant(), queries().as_slice()).unwrap();
     submit(&app, 1).unwrap();
     disk.disk.lock().unwrap().fail = Some((file, skip));

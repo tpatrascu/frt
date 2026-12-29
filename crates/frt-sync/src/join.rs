@@ -38,14 +38,14 @@ use crate::crypto::{
     ConnectionKey, DeviceKey, DeviceSecret, EpochKey, InviteSecret, PersonKey, PersonSecret,
     space_tag,
 };
+use crate::decide::{Admission, Decided, Draft, Wish, admission};
 use crate::envelope::EpochKeyPackage;
 use crate::errors::{Error, Result};
 use crate::exchange::{Outgoing, Session};
-use crate::governance::{DeviceRecord, GovOp, Role, SignedGovOp, SpaceMembers};
+use crate::governance::{DeviceRecord, Role, SpaceMembers};
 use crate::hash::LtHash16;
 use crate::identity::{Invitation, JoinRequest, SpaceDatabase, invite_secret_hash};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
-use crate::ordered::Rotation;
 use crate::schema::{Schema, TableNo};
 use crate::snapshot::{
     Answer, FrameHook, SnapshotDonor, SnapshotReceiver, accepted_package, open_package,
@@ -195,13 +195,8 @@ pub fn create_invitation<T: Tx>(
     Ok(invitation)
 }
 
-/// Verify and atomically redeem a one-time [`JoinRequest`] on an owner device.
-///
-/// Notes the device in the matching unused invite in the same transaction as appending
-/// `AddMember` + `AddDevice`, so an invitation admits at most one device even across crashes.
-/// This device can ask again, because answers get lost and the home may have to confirm first.
-/// `now_secs` is the Unix time of this device, which alone decides whether it is too late. The
-/// answer never says why a request was refused.
+/// Answer a one-time [`JoinRequest`] on a device of an owner who has the key at hand, see
+/// [`admission`].
 pub fn redeem_invitation<T: Tx>(
     session: &mut Session,
     tx: &mut T,
@@ -209,136 +204,29 @@ pub fn redeem_invitation<T: Tx>(
     request: &JoinRequest,
     now_secs: u64,
 ) -> Result<AdmissionOutcome> {
-    let space = session.member().space;
-    let Some(meta) = tx.meta()? else {
-        return Err(Error::Device(format!("space {space} does not exist")));
-    };
-    if let Some(stop) = meta.stopped {
-        return Err(Error::Stop(stop));
+    let owner = owner_secret.public();
+    let mut outgoing = Vec::new();
+    let mut step = admission(session, tx, owner, request, now_secs)?;
+    if let Admission::Admit(draft) = step {
+        let signed = draft.sign(owner_secret);
+        if let Decided::Saved(messages) = draft.save(session, tx, signed)? {
+            outgoing = messages;
+        }
+        step = admission(session, tx, owner, request, now_secs)?;
     }
-    let answer = |status, outgoing| AdmissionOutcome {
-        response: JoinResponse {
-            space,
-            status,
-            home: meta.home,
+    let response = match step {
+        Admission::Answer(response) => response,
+        Admission::Key(key) => key.answer(owner_secret)?,
+        // The rules did not allow it.
+        Admission::Admit(_) => JoinResponse {
+            space: session.member().space,
+            status: JoinStatus::Refused,
+            home: session.member().meta(tx)?.home,
             key_package: None,
             checkpoint: None,
         },
-        outgoing,
     };
-    let refused = Ok(answer(JoinStatus::Refused, Vec::new()));
-
-    if request.space != space {
-        return refused;
-    }
-    let owner_pub = owner_secret.public();
-    if !tx.members()?.get(&owner_pub).is_some_and(|r| r.is_owner()) {
-        return refused;
-    }
-    // Find an invite whose secret hash authenticates `request` (verifies DeviceCert, device
-    // signature, and constant-time BLAKE3 MAC in one call).
-    let device = request.cert.device;
-    let invites = tx.invites()?;
-    let matched = (invites.values())
-        .filter(|inv| inv.is_open(now_secs) || inv.used_by == Some(device))
-        .find(|inv| request.verify(&inv.secret_hash).is_ok())
-        .copied();
-    let Some(mut invite) = matched else {
-        return refused;
-    };
-    // With the own decisions that the home has not confirmed yet.
-    let expected = session.member().expected_members(tx, &meta)?;
-    if invite.used_by.is_some() {
-        return if !expected.is_active_device(device) {
-            // Removed since then, or the home has not accepted it.
-            refused
-        } else if tx.devices()?.contains_key(&device) {
-            admitted(tx, space, owner_secret, request, Vec::new())
-        } else {
-            Ok(answer(JoinStatus::WaitingForHome, Vec::new()))
-        };
-    }
-    if expected.devices.contains_key(&device) {
-        return refused;
-    }
-
-    // Build governance ops (`AddMember` if person is new, plus `AddDevice`) bound to our next
-    // device sequence numbers.
-    let my_device = session.member().device;
-    let mut ops = Vec::with_capacity(2);
-    let mut next_num = meta.next_number;
-    if !expected.members.contains_key(&request.cert.person) {
-        ops.push(SignedGovOp::sign(
-            space,
-            owner_secret,
-            my_device,
-            next_num,
-            GovOp::AddMember {
-                person: request.cert.person,
-                role: invite.role,
-            },
-        ));
-        next_num += 1;
-    }
-    ops.push(SignedGovOp::sign(
-        space,
-        owner_secret,
-        my_device,
-        next_num,
-        GovOp::AddDevice {
-            cert: request.cert.clone(),
-        },
-    ));
-
-    invite.used_by = Some(device);
-    let invite_updates = BTreeMap::from([(invite.secret_hash, invite)]);
-    let (applied, after_meta, outgoing) =
-        session.local_gov_batch_with_invites(tx, &ops, invite_updates)?;
-    if !applied {
-        return refused;
-    }
-    if after_meta.home != my_device {
-        return Ok(answer(JoinStatus::WaitingForHome, outgoing));
-    }
-    admitted(tx, space, owner_secret, request, outgoing)
-}
-
-/// The answer for a device that is in the log. It always gets the current epoch key, since the
-/// epoch can have changed after an earlier answer.
-fn admitted<T: Tx>(
-    tx: &T,
-    space: u64,
-    owner_secret: &PersonSecret,
-    request: &JoinRequest,
-    outgoing: Vec<Outgoing>,
-) -> Result<AdmissionOutcome> {
-    let meta = (tx.meta()?).ok_or_else(|| Error::Bug(format!("space {space} has vanished")))?;
-    let record = tx.epochs()?.remove(&meta.epoch).ok_or_else(|| {
-        Error::Device(format!(
-            "waiting for epoch {} key before inviting",
-            meta.epoch
-        ))
-    })?;
-    let pkg = EpochKeyPackage::seal(
-        space,
-        meta.epoch,
-        &record.key,
-        owner_secret,
-        request.cert.device,
-        request.cert.x25519,
-    )
-    .map_err(|err| Error::Device(format!("failed to wrap epoch key for joiner: {err}")))?;
-
-    Ok(AdmissionOutcome {
-        response: JoinResponse {
-            space,
-            status: JoinStatus::Accepted,
-            home: meta.home,
-            key_package: Some(pkg),
-            checkpoint: meta.checkpoint,
-        },
-        outgoing,
-    })
+    Ok(AdmissionOutcome { response, outgoing })
 }
 
 /// Remove a person with all devices and begin an epoch with a new key. Only an owner can do this.
@@ -348,7 +236,7 @@ pub fn remove_member<T: Tx>(
     by: &PersonSecret,
     person: PersonKey,
 ) -> Result<RemovalOutcome> {
-    remove_with_key(session, tx, by, person, None, new_key()?)
+    remove(session, tx, by, person, None, None)
 }
 
 /// Remove one device of a person and begin an epoch with a new key. An owner can do this, and the
@@ -360,12 +248,7 @@ pub fn remove_device<T: Tx>(
     person: PersonKey,
     device: DeviceKey,
 ) -> Result<RemovalOutcome> {
-    remove_with_key(session, tx, by, person, Some(device), new_key()?)
-}
-
-fn new_key() -> Result<EpochKey> {
-    EpochKey::generate()
-        .map_err(|err| Error::Device(format!("failed to generate new epoch key: {err}")))
+    remove(session, tx, by, person, Some(device), None)
 }
 
 /// Remove one device of a person, or the person with all devices.
@@ -379,55 +262,36 @@ pub fn remove_with_key<T: Tx>(
     device: Option<DeviceKey>,
     new_epoch_key: EpochKey,
 ) -> Result<RemovalOutcome> {
-    let space = session.member().space;
-    let my_device = session.member().device;
-    let meta = tx
-        .meta()?
-        .ok_or_else(|| Error::Device(format!("space {space} does not exist")))?;
-    if let Some(stop) = meta.stopped {
-        return Err(Error::Stop(stop));
-    }
-    // With the own decisions that still wait for the home.
-    let before = session.member().expected_members(tx, &meta)?;
-    let new_tag = space_tag(&new_epoch_key, space);
-    let op = match device {
-        Some(device) => GovOp::RemoveDevice {
-            person,
-            device,
-            new_tag,
-        },
-        None => GovOp::RemoveMember { person, new_tag },
-    };
-    let op = SignedGovOp::sign(space, by, my_device, meta.next_number, op);
-    let mut after = before.clone();
-    (after.apply_gov(my_device, meta.next_number, &op))
-        .map_err(|why| Error::Device(format!("removal refused by governance rules: {why:?}")))?;
-    if !after.is_active_device(my_device) {
-        // It has made the new key, so it would not be shut out.
-        return Err(Error::Device("a device cannot remove itself".into()));
-    }
+    remove(session, tx, by, person, device, Some(new_epoch_key))
+}
 
-    let notice = |&device: &DeviceKey| (device, RemovedNotice::sign(by, space, device));
-    let notices: BTreeMap<_, _> = (before.devices.keys())
-        .filter(|&&d| before.is_active_device(d) && !after.is_active_device(d))
-        .map(notice)
-        .collect();
-    let rotation = Rotation {
-        key: new_epoch_key.clone(),
-        notices: notices.clone(),
+fn remove<T: Tx>(
+    session: &mut Session,
+    tx: &mut T,
+    by: &PersonSecret,
+    person: PersonKey,
+    device: Option<DeviceKey>,
+    key: Option<EpochKey>,
+) -> Result<RemovalOutcome> {
+    let wish = match device {
+        Some(device) => Wish::RemoveDevice { person, device },
+        None => Wish::RemoveMember { person },
     };
-    let (applied, outgoing) = session.local_gov_with_rotation(tx, &op, Some(rotation))?;
-    if !applied {
-        return Err(Error::Device("removal did not apply".into()));
+    let draft = Draft::with_key(session, tx, &wish, key)?;
+    let new_epoch_key = draft.new_key().cloned().expect("a removal has one");
+    let signed = draft.sign(by);
+    let notices = signed.removed.iter();
+    let notices = notices.map(|n| (n.device, n.clone())).collect();
+    match draft.save(session, tx, signed)? {
+        Decided::Saved(outgoing) => Ok(RemovalOutcome {
+            new_epoch_key,
+            notices,
+            outgoing,
+        }),
+        Decided::Again | Decided::Refused => {
+            Err(Error::Device("the rules do not allow this removal".into()))
+        }
     }
-    for &device in notices.keys() {
-        session.flood_guard_mut().forget(device);
-    }
-    Ok(RemovalOutcome {
-        new_epoch_key,
-        notices,
-        outgoing,
-    })
 }
 
 /// Delete all rows and `frt_*` metadata of a removed space in [`JOIN_PORTION_ROWS`] (5,000-row)

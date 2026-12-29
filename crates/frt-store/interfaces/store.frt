@@ -159,8 +159,9 @@ interface Database @1 {
     // Batches of queries that the app no longer uses.
     Release(batches: [BatchId])
     // If the channel closes before the reply, nobody knows whether the batch was saved. The app
-    // sends it again with the same session and number, and it is saved only once.
-    Submit(session: u64, number: u64, steps: [BatchStep]) -> Committed(version: u64) | Conflict(Conflict) | Rejected(Reject) | Refused(Answer)
+    // sends it again with the same session and number, and it is saved only once. `change` is its
+    // number among the own changes of the space, or missing if there was nothing to change.
+    Submit(session: u64, number: u64, steps: [BatchStep]) -> Committed(version: u64, change: u64?) | Conflict(Conflict) | Rejected(Reject) | Refused(Answer)
     // What a batch would do now.
     Preview(steps: [BatchStep]) -> Changes(rows: [ChangedRow]) | Conflict(Conflict) | Rejected(Reject) | Refused(Answer)
 

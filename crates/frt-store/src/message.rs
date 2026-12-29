@@ -234,7 +234,9 @@ rejects! {
 
 pub(crate) fn submitted(result: Result<Submitted, Answer>) -> DatabaseSubmitReply {
     match result {
-        Ok(Submitted::Committed { version }) => DatabaseSubmitReply::Committed { version },
+        Ok(Submitted::Committed { version, change }) => {
+            DatabaseSubmitReply::Committed { version, change }
+        }
         Ok(Submitted::Conflict(found)) => DatabaseSubmitReply::Conflict(found.into()),
         Ok(Submitted::Rejected(reject)) => DatabaseSubmitReply::Rejected(reject.into()),
         Err(answer) => DatabaseSubmitReply::Refused(answer.into()),
@@ -243,7 +245,9 @@ pub(crate) fn submitted(result: Result<Submitted, Answer>) -> DatabaseSubmitRepl
 
 pub(crate) fn from_submitted(reply: DatabaseSubmitReply) -> Result<Submitted, Answer> {
     Ok(match reply {
-        DatabaseSubmitReply::Committed { version } => Submitted::Committed { version },
+        DatabaseSubmitReply::Committed { version, change } => {
+            Submitted::Committed { version, change }
+        }
         DatabaseSubmitReply::Conflict(found) => Submitted::Conflict(found.into()),
         DatabaseSubmitReply::Rejected(reject) => Submitted::Rejected(reject.into()),
         DatabaseSubmitReply::Refused(answer) => return Err(answer.into()),
@@ -430,7 +434,13 @@ mod tests {
                 column: text(),
             },
         ];
-        let mut results = vec![Ok(Submitted::Committed { version: 9 }), Err(Answer::Closed)];
+        let mut results = vec![
+            Ok(Submitted::Committed {
+                version: 9,
+                change: Some(4),
+            }),
+            Err(Answer::Closed),
+        ];
         results.extend(
             conflicts
                 .clone()

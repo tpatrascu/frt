@@ -23,7 +23,7 @@ use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::live::Group;
-use frt_store::own::Role;
+use frt_store::own::{Role, TestSpace};
 use frt_store::store::Store;
 use frt_sync::change::{Change, Op, Step};
 use frt_sync::crypto::PersonKey;
@@ -258,8 +258,10 @@ impl Twin {
         };
         twin.open()?;
         for space in SPACES {
-            let home = if rng.percent(50) { ME.device() } else { OTHER };
-            twin.store().create_space(space, home).map_err(text)?;
+            let home = if rng.percent(50) { &*ME } else { &*OTHER };
+            twin.store()
+                .create_test_space(space, TestSpace::at(home, &ME))
+                .map_err(text)?;
         }
         let queries = observer_queries(&twin.schema);
         let observer = (twin.store()).install(OBSERVER, &everything(&twin.schema), &queries);
@@ -328,7 +330,8 @@ impl Twin {
             if steps.is_empty() {
                 continue;
             }
-            let set = |store: &Store, role| store.set_role(space, ME.person(), role).map_err(text);
+            let set =
+                |store: &Store, role| store.pretend_role(space, ME.person(), role).map_err(text);
             set(self.store(), Some(Role::Owner))?;
             let mut answer = self.submit(&steps);
             if let Ok(Submitted::Rejected(Reject::Full | Reject::TooLarge)) = answer {
@@ -559,7 +562,7 @@ impl Pair {
 
     fn set_role(&mut self, space: usize, role: Option<Role>) -> Result {
         for twin in &self.twins {
-            let set = twin.store().set_role(SPACES[space], ME.person(), role);
+            let set = twin.store().pretend_role(SPACES[space], ME.person(), role);
             set.map_err(text)?;
         }
         self.roles[space] = role;
@@ -843,7 +846,10 @@ impl Pair {
             let answer = twin.app().submit(SESSION, number, batch.clone());
             let answer = answer.and_then(|answer| answer.wait());
             Ok(Said::Submitted(answer.map(|answer| match answer {
-                Submitted::Committed { .. } => Submitted::Committed { version: 0 },
+                Submitted::Committed { .. } => Submitted::Committed {
+                    version: 0,
+                    change: None,
+                },
                 other => other,
             })))
         })?;
@@ -1090,10 +1096,12 @@ impl Pair {
                     PersonKey::from_u64_id(2 + rng.next() % 3),
                     Some(Role::Reader),
                 );
-                let set = twin.store().set_role(SPACES[0], person, role);
+                let set = twin.store().pretend_role(SPACES[0], person, role);
                 set.map_err(text)?;
                 if !twin.has_other_space {
-                    let created = twin.store().create_space(OTHER_SPACE, OTHER);
+                    let created = twin
+                        .store()
+                        .create_test_space(OTHER_SPACE, TestSpace::at(&OTHER, &ME));
                     created.map_err(text)?;
                     twin.has_other_space = true;
                 }

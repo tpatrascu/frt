@@ -224,8 +224,10 @@ fn the_same_statements_are_refused_as_by_the_store() {
     let app = AppId(1);
     let nothing: [Query; 0] = [];
     let installed = store.install(app, &all_rights(&schema), &nothing).unwrap();
-    store.create_space(7, me.device()).unwrap();
-    store.set_role(7, me.person(), Some(Role::Writer)).unwrap();
+    store.create_space(7).unwrap();
+    store
+        .pretend_role(7, me.person(), Some(Role::Writer))
+        .unwrap();
     let task = RowStep {
         table: "tasks".into(),
         op: Op::Insert,

@@ -11,6 +11,13 @@ use frt_broker::{
     state::StateStore,
 };
 use frt_package::{self as pkg, SigningKey, format_hex_32, format_publisher_key};
+use frt_store::sync::Decision;
+use frt_sync::{
+    crypto::{DeviceSecret, PersonSecret},
+    decide::Wish,
+    governance::Role,
+    identity::DeviceCert,
+};
 use std::{
     fs,
     os::unix::fs::FileExt,
@@ -46,7 +53,6 @@ fn signed_install_update_launch_and_revoke() {
     assert_eq!(installed.generation, 2);
     assert!(b.offer(&package).is_err());
     b.create_space_numbered(db, 7).unwrap();
-    b.set_role(db, 7, Some(2)).unwrap();
     let hold = hold(&b, app, "tasks", 3);
     until(|| b.open_channel_count() == 3);
     let hash = b.launched_package(hold).unwrap().unwrap();
@@ -410,7 +416,6 @@ needs = [
     let db = b.state().unwrap().databases[0].id;
     for space in [7, 8] {
         b.create_space_numbered(db, space).unwrap();
-        b.set_role(db, space, Some(2)).unwrap();
     }
     let seed = script(
         &b,
@@ -706,7 +711,6 @@ fn running_versions_keep_their_queries_and_lose_dropped_rights() {
     let app = install(&b, home.pack("Tasks", 1, &define, QUERY));
     let db = b.state().unwrap().databases[0].id;
     b.create_space_numbered(db, 7).unwrap();
-    b.set_role(db, 7, Some(2)).unwrap();
 
     // Each second `open` tells the test that the first query has been answered.
     let v1 = script(
@@ -798,7 +802,6 @@ fn revoking_ends_everything_derived_and_nothing_else() {
     assert_eq!(b.open_channel_count(), 2);
     // C still sees changes. Nobody else has rights now, so a new owner writes the row.
     b.create_space_numbered(db, 7).unwrap();
-    b.set_role(db, 7, Some(2)).unwrap();
     let writer = uses().replace(
         "read tasks(space, id) where not archived\"",
         "read tasks(space, id, title) where not archived\", \"insert tasks(space, id, title)\"",
@@ -925,7 +928,6 @@ fn data_outlives_the_app_that_defined_it() {
     let c = install(&b, home.pack("Viewer", 1, &uses(), QUERY));
     let db = b.state().unwrap().databases[0].id;
     b.create_space_numbered(db, 7).unwrap();
-    b.set_role(db, 7, Some(2)).unwrap();
     let running = script(
         &b,
         owner,
@@ -966,9 +968,37 @@ fn a_home_keeps_its_person_and_refuses_to_become_another_one() {
     let spaces = [0; 3].map(|_| b.create_space(db.id).unwrap());
     assert!(spaces[0] != spaces[1] && spaces[1] != spaces[2]);
     for space in spaces {
-        b.set_role(db.id, space, Some(2)).unwrap();
         assert!(b.create_space_numbered(db.id, space).is_err());
     }
+    // The broker signs what the user decides. Each decision is a change of the space.
+    let bea = PersonSecret::from_seed([2; 32]);
+    let device = DeviceSecret::from_seed([2; 32]);
+    let saved = |wish| b.govern(db.id, spaces[0], wish).unwrap();
+    let (who, role) = (bea.public(), Role::Writer);
+    let wishes = [
+        Wish::AddMember { person: who, role },
+        Wish::AddDevice {
+            cert: DeviceCert::for_device(&bea, &device),
+        },
+        Wish::SetRole {
+            person: who,
+            role: Role::Reader,
+        },
+        Wish::RemoveDevice {
+            person: who,
+            device: device.public(),
+        },
+        Wish::RemoveMember { person: who },
+    ];
+    for (number, wish) in (1..).zip(wishes) {
+        assert_eq!(saved(wish), Decision::Saved { number });
+    }
+    // The last owner has to stay.
+    let role = Role::Reader;
+    let last = Wish::SetRole { person, role };
+    assert!(b.govern(db.id, spaces[0], last).is_err());
+    let unknown = Wish::RemoveMember { person: who };
+    assert!(b.govern(db.id, !spaces[0], unknown).is_err());
     let name = format_hex_32(&db.id);
     let pid = b.store_pid(&name).unwrap();
     let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", innermost(pid))).unwrap();

@@ -43,6 +43,7 @@ pub struct MemTx<'a> {
     new_keys: BTreeMap<SpaceTag, EpochKey>,
     removals: BTreeMap<DeviceKey, RemovedNotice>,
     contacts: BTreeMap<DeviceKey, Contact>,
+    refused: BTreeSet<u64>,
 }
 
 impl<'a> MemTx<'a> {
@@ -68,7 +69,13 @@ impl<'a> MemTx<'a> {
             new_keys: BTreeMap::new(),
             removals: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            refused: BTreeSet::new(),
         }
+    }
+
+    /// The numbers of own changes that did not apply at their place in the log.
+    pub fn refused(&self) -> &BTreeSet<u64> {
+        &self.refused
     }
 
     /// All rows of all tables.
@@ -256,6 +263,7 @@ impl Tx for MemTx<'_> {
         put_or_delete(&mut self.new_keys, &records.new_keys);
         self.removals.extend(records.removals.clone());
         put_or_delete(&mut self.contacts, &records.contacts);
+        self.refused.extend(&records.refused);
         Ok(())
     }
 }

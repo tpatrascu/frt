@@ -90,8 +90,8 @@ impl Device {
         let store = store.unwrap_or_else(|err| panic!("the store does not open: {err}"));
         let app = store.install(APP, &grant, package.for_store());
         let app = app.unwrap_or_else(|err| panic!("the store refuses the app: {err}"));
-        store.create_space(SPACE, me.device()).expect("a new space");
-        let role = store.set_role(SPACE, me.person(), Some(Role::Writer));
+        store.create_space(SPACE).expect("a new space");
+        let role = store.pretend_role(SPACE, me.person(), Some(Role::Writer));
         role.expect("a role in the new space");
         Self {
             space: SPACE,

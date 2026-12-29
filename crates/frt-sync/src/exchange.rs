@@ -24,7 +24,7 @@
 //! device that decides gives it to the home together with the removal. From then on, whoever has it
 //! gives it to those who lack it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::apply::Outcome;
@@ -40,7 +40,9 @@ use crate::message::{
     Changes, Contacts, Entries, Have, KeyWrap, MAX_CONTACTS, MAX_NOTICES, MESSAGE_LIMIT, Message,
     RemovedNotice, WireMessage,
 };
-use crate::ordered::{Entry, Member, OrderSigRecord, Rotation, Taken, decode_order_sig};
+use crate::ordered::{
+    Entry, MIN_PORTION, Member, OrderSigRecord, Rotation, Taken, decode_order_sig,
+};
 use crate::schema::Schema;
 use crate::tx::{EpochRecord, Hash, Limit, Meta, Records, Tx};
 
@@ -56,6 +58,48 @@ struct Known {
 pub struct Outgoing {
     pub to: DeviceKey,
     pub message: WireMessage,
+}
+
+/// What has become of a message.
+#[derive(Debug)]
+pub enum Handled {
+    /// It is finished, and this is what to send now.
+    Done(Vec<Outgoing>),
+    /// It needs more transactions than one, see [`Session::go_on`].
+    More(Box<Work>),
+}
+
+/// The part of a message that is not saved yet. Everything in it that needs no database is checked.
+///
+/// If it is dropped, nothing is wrong. The sender offers the rest again.
+#[derive(Debug)]
+pub struct Work {
+    from: DeviceKey,
+    /// The state of the space when the message came.
+    before: Meta,
+    rest: Rest,
+}
+
+#[derive(Debug)]
+enum Rest {
+    /// Signed by the home.
+    Entries {
+        batches: VecDeque<OrderBatch>,
+        /// Those that come first, decrypted. They continue the log and each other.
+        ready: VecDeque<(OrderBatch, Vec<Entry>)>,
+    },
+    Changes(Vec<(Envelope, Vec<LogPayload>)>),
+}
+
+/// What [`Session`] makes of the next batch of a message.
+enum Look {
+    /// All of its entries are in the log already.
+    Known,
+    Next(Vec<Entry>),
+    /// Something has to come before it: other entries, or the key of its epoch.
+    TooEarly,
+    /// The home has signed something useless.
+    Invalid,
 }
 
 /// One device while it is in contact with others. After a restart, it begins anew.
@@ -119,6 +163,11 @@ impl Session {
             space: self.space,
             device: self.device,
         }
+    }
+
+    /// The devices that this one tells what it has.
+    pub fn partners(&self) -> &BTreeSet<DeviceKey> {
+        &self.partners
     }
 
     pub fn secret(&self) -> &DeviceSecret {
@@ -202,6 +251,23 @@ impl Session {
         tx: &mut T,
         change: &Change,
     ) -> Result<(Outcome, Vec<Outgoing>)> {
+        let meta = self.can_change(tx)?;
+        // Read before saving so nothing fails after commit.
+        let known = self.known(tx, &meta)?;
+        let epochs = tx.epochs()?;
+        let (outcome, meta) = self.member().local_signed(tx, &self.secret, change)?;
+        let messages = match outcome {
+            Outcome::DoesNotApply(_) => vec![],
+            Outcome::Applied(_) => self.tell_who_cares(&meta, &epochs, &known)?,
+        };
+        Ok((outcome, messages))
+    }
+
+    /// The state of the space, if this device can give a number to a change of its own now.
+    ///
+    /// The home cannot while it fetches entries that it has lost. Whoever saves changes without
+    /// [`Session::local`] has to ask this first.
+    pub fn can_change<T: Tx>(&self, tx: &T) -> Result<Meta> {
         let meta = self.member().meta(tx)?;
         if self.has_lost_entries(&meta) {
             return Err(Error::Device(format!(
@@ -209,26 +275,30 @@ impl Session {
                 self.known_end()
             )));
         }
-        // Read before saving so nothing fails after commit.
-        let known = self.known(tx, &meta)?;
-        let epochs = tx.epochs()?;
-        if meta.home == self.device && !epochs.contains_key(&meta.epoch) {
-            return Err(Error::Device(format!(
-                "waiting for epoch {} key before ordering local changes",
-                meta.epoch
-            )));
+        Ok(meta)
+    }
+
+    /// What to send after own changes were saved without [`Session::local`]. One message for each
+    /// partner is enough for many changes.
+    pub fn announce<T: Tx>(&self, tx: &T) -> Result<Vec<Outgoing>> {
+        if self.partners.is_empty() {
+            return Ok(vec![]);
         }
-        let (outcome, meta) = self.member().local_signed(tx, &self.secret, change)?;
-        let is_home = meta.home == self.device;
-        let messages = match outcome {
-            Outcome::DoesNotApply(_) => vec![],
-            // Only the home can do anything with a change that is not in the log.
-            Outcome::Applied(_) => (self.partners.iter())
-                .filter(|&&partner| is_home || partner == meta.home)
-                .map(|&to| self.have_with(&meta, &epochs, to, known.clone()))
-                .collect::<Result<_>>()?,
-        };
-        Ok((outcome, messages))
+        let meta = self.member().meta(tx)?;
+        self.tell_who_cares(&meta, &tx.epochs()?, &self.known(tx, &meta)?)
+    }
+
+    /// Only the home can do anything with a change that is not in the log.
+    fn tell_who_cares(
+        &self,
+        meta: &Meta,
+        epochs: &BTreeMap<u64, EpochRecord>,
+        known: &Known,
+    ) -> Result<Vec<Outgoing>> {
+        (self.partners.iter())
+            .filter(|&&partner| meta.home == self.device || partner == meta.home)
+            .map(|&to| self.have_with(meta, epochs, to, known.clone()))
+            .collect()
     }
 
     /// Submit a signed governance operation on this device.
@@ -248,13 +318,7 @@ impl Session {
         op: &SignedGovOp,
         rotation: Option<Rotation>,
     ) -> Result<(bool, Vec<Outgoing>)> {
-        let meta = self.member().meta(tx)?;
-        if self.has_lost_entries(&meta) {
-            return Err(Error::Device(format!(
-                "the home first fetches the entries up to {}, which it has lost",
-                self.known_end()
-            )));
-        }
+        let meta = self.can_change(tx)?;
         // Read before saving so nothing fails after commit.
         let known = self.known(tx, &meta)?;
         let mut epochs = tx.epochs()?;
@@ -304,13 +368,7 @@ impl Session {
         ops: &[SignedGovOp],
         invites: BTreeMap<Hash, crate::tx::InviteRecord>,
     ) -> Result<(bool, Meta, Vec<Outgoing>)> {
-        let meta = self.member().meta(tx)?;
-        if self.has_lost_entries(&meta) {
-            return Err(Error::Device(format!(
-                "the home first fetches the entries up to {}, which it has lost",
-                self.known_end()
-            )));
-        }
+        let meta = self.can_change(tx)?;
         let known = self.known(tx, &meta)?;
         let epochs = tx.epochs()?;
         let (applied, after_meta) =
@@ -319,11 +377,7 @@ impl Session {
         if !applied {
             return Ok((false, after_meta, vec![]));
         }
-        let is_home = after_meta.home == self.device;
-        let messages = (self.partners.iter())
-            .filter(|&&partner| is_home || partner == after_meta.home)
-            .map(|&to| self.have_with(&after_meta, &epochs, to, known.clone()))
-            .collect::<Result<_>>()?;
+        let messages = self.tell_who_cares(&after_meta, &epochs, &known)?;
         Ok((true, after_meta, messages))
     }
 
@@ -332,20 +386,63 @@ impl Session {
     /// Unauthenticated, forged, unknown-space, revoked-sender, or flood-exceeding messages are
     /// dropped cleanly without mutating state or stopping the space.
     pub fn handle<T: Tx>(&mut self, tx: &mut T, wire: &WireMessage) -> Result<Vec<Outgoing>> {
+        match self.begin(tx, wire)? {
+            Handled::Done(messages) => Ok(messages),
+            Handled::More(mut work) => loop {
+                if let Some(messages) = self.go_on(tx, &mut work)? {
+                    return Ok(messages);
+                }
+            },
+        }
+    }
+
+    /// The first part of [`Session::handle`], for callers that do something else in between. It
+    /// saves only short things.
+    pub fn begin<T: Tx>(&mut self, tx: &mut T, wire: &WireMessage) -> Result<Handled> {
+        let result = self.examine(tx, wire);
+        self.stop_after(tx, result)
+    }
+
+    /// The next part: one transaction with some entries of a message, or the signatures for it. `None`
+    /// if there are more.
+    ///
+    /// After an error, `work` is as before, so the same can be tried again.
+    pub fn go_on<T: Tx>(&mut self, tx: &mut T, work: &mut Work) -> Result<Option<Vec<Outgoing>>> {
+        let result = match &mut work.rest {
+            Rest::Entries { batches, ready } => {
+                self.take_entries(tx, &work.before, work.from, batches, ready)
+            }
+            Rest::Changes(changes) => self.take_changes(tx, &work.before, work.from, changes),
+        };
+        self.stop_after(tx, result)
+    }
+
+    /// If the histories differ, save that.
+    fn stop_after<T: Tx, R>(&self, tx: &mut T, result: Result<R>) -> Result<R> {
+        if let Err(Error::Stop(stop)) = result
+            && self.member().meta(tx).is_ok()
+        {
+            self.member().stop(tx, stop)?;
+        }
+        result
+    }
+
+    fn examine<T: Tx>(&mut self, tx: &mut T, wire: &WireMessage) -> Result<Handled> {
+        let nothing = || Ok(Handled::Done(vec![]));
         let meta = self.member().meta(tx)?;
 
         // 1. Strictly verify wire signature BEFORE checking membership or debiting flood quotas.
         if wire.verify().is_err() {
-            return Ok(vec![]);
+            return nothing();
         }
         let from = wire.from;
         if from == self.device {
-            return Ok(vec![]);
+            return nothing();
         }
 
         // 2. RemovedNotice is authenticated by the PersonKey of whoever has decided it.
         if let Message::RemovedNotice(notice) = &wire.message {
-            return self.on_removed_notice(tx, notice);
+            return self.on_removed_notice(tx, notice).map(Handled::Done);
         }
 
         // Whoever joins has no session yet, so these are handled elsewhere, see `crate::join`.
@@ -353,7 +450,7 @@ impl Session {
             wire.message,
             Message::JoinRequest(_) | Message::JoinResponse(_)
         ) {
-            return Ok(vec![]);
+            return nothing();
         }
 
         // 3. Verify sender is an active certified device of an active member.
@@ -362,9 +459,9 @@ impl Session {
             // Others may still be waiting for the entry that adds it, so only a device that is
             // known to be removed is told so.
             if space_members.devices.contains_key(&from) {
-                return self.notice(tx, from);
+                return self.notice(tx, from).map(Handled::Done);
             }
-            return Ok(vec![]);
+            return nothing();
         }
 
         // The donor works on the whole database and not on one space, see `crate::snapshot`.
@@ -372,59 +469,52 @@ impl Session {
             wire.message,
             Message::SnapshotRequest(_) | Message::SnapshotPart(_)
         ) {
-            return Ok(vec![]);
+            return nothing();
         }
 
         // 4. Verify message space_tag matches one of our retained epochs for this space.
         let epochs = tx.epochs()?;
         let Some(tag) = wire.message.space_tag() else {
-            return Ok(vec![]);
+            return nothing();
         };
         if !epochs.values().any(|rec| rec.space_tag == tag) {
-            return Ok(vec![]);
+            return nothing();
         }
 
         // 5. Enforce per-device flood limits (after signature & membership checks).
-        // For `Entries`, verify home signatures once here so genuine home-signed catch-up
-        // advancing our log is not throttled by the byte bucket (while replayed/forged Entries
-        // and all Changes are fully charged against the byte bucket).
+        // Entries that the home has signed and that are new here cost nothing, or catching up would be
+        // throttled. Everything else is charged against the byte bucket.
         let wire_bytes = wire.encode().len();
         let (envelopes, changes) = match &wire.message {
             Message::Changes(c) => (c.envelopes.len(), c.total_items()),
             _ => (0, 0),
         };
-        let verified_entries_prefix = match &wire.message {
-            Message::Entries(e) => e
-                .batches
-                .iter()
-                .take_while(|b| b.term == meta.term && b.verify_home(meta.home).is_ok())
-                .count(),
-            _ => 0,
+        let brings_more = match &wire.message {
+            Message::Entries(entries) => self.brings_more(tx, &meta, entries)?,
+            _ => false,
         };
-        let charge_bytes = match &wire.message {
-            Message::Entries(e)
-                if e.batches[..verified_entries_prefix]
-                    .iter()
-                    .any(|b| b.last_number().is_some_and(|n| n > meta.log_number)) =>
-            {
-                0
-            }
-            _ => wire_bytes,
-        };
+        let charge_bytes = if brings_more { 0 } else { wire_bytes };
         if let FloodDecision::Drop(_) =
             self.flood
                 .check_message(from, charge_bytes, envelopes, changes)
         {
-            return Ok(vec![]);
+            return nothing();
         }
 
         let result = match &wire.message {
             Message::Have(have) => self.on_have(tx, &meta, &space_members, &epochs, from, have),
             Message::Changes(changes) => {
-                self.on_changes(tx, &meta, &space_members, &epochs, from, changes)
+                return self.on_changes(tx, meta, &space_members, &epochs, from, changes);
             }
             Message::Entries(entries) => {
-                self.on_entries(tx, &meta, from, &entries.batches[..verified_entries_prefix])
+                return Ok(Handled::More(Box::new(Work {
+                    from,
+                    before: meta,
+                    rest: Rest::Entries {
+                        batches: entries.batches.clone().into(),
+                        ready: VecDeque::new(),
+                    },
+                })));
             }
             Message::KeyWrap(kw) => self.on_key_wrap(tx, &meta, &space_members, &epochs, from, kw),
             Message::Contacts(contacts) => self.on_contacts(tx, &space_members, &contacts.contacts),
@@ -436,13 +526,12 @@ impl Session {
                 unreachable!("handled above")
             }
         };
-        if let Err(Error::Stop(stop)) = result {
-            self.member().stop(tx, stop)?;
-        }
-        result
+        result.map(Handled::Done)
     }
 
-    fn has_lost_entries(&self, meta: &Meta) -> bool {
+    /// Whether somebody has shown that the log was longer before. `meta` is the state now. The home
+    /// gives no numbers until it has these entries again, see [`Session::can_change`].
+    pub fn has_lost_entries(&self, meta: &Meta) -> bool {
         meta.log_number < self.known_end()
     }
 
@@ -709,43 +798,43 @@ impl Session {
 
     fn on_changes<T: Tx>(
         &mut self,
-        tx: &mut T,
-        meta: &Meta,
+        tx: &T,
+        meta: Meta,
         space_members: &SpaceMembers,
         epochs: &BTreeMap<u64, EpochRecord>,
         from: DeviceKey,
         changes: &Changes,
-    ) -> Result<Vec<Outgoing>> {
-        let me = self.device;
-        if meta.home != me || from == me || self.has_lost_entries(meta) {
-            return Ok(vec![]);
+    ) -> Result<Handled> {
+        let nothing = || Ok(Handled::Done(vec![]));
+        if meta.home != self.device || self.has_lost_entries(&meta) {
+            return nothing();
         }
         let mut decrypted = Vec::with_capacity(changes.envelopes.len());
         let mut stale_epoch = None;
         for env in &changes.envelopes {
             if env.from != from {
-                return Ok(vec![]);
+                return nothing();
             }
             if env.verify_signature().is_err() {
-                return Ok(vec![]);
+                return nothing();
             }
             if env.epoch < meta.epoch {
                 stale_epoch = Some(env.epoch);
                 break;
             }
             if env.epoch != meta.epoch {
-                return Ok(vec![]);
+                return nothing();
             }
             let Some(epoch_rec) = epochs.get(&env.epoch) else {
-                return Ok(vec![]);
+                return nothing();
             };
             let Ok(raw_items) = env.open(self.space, &epoch_rec.key) else {
-                return Ok(vec![]);
+                return nothing();
             };
             let mut payloads = Vec::with_capacity(raw_items.len());
             for bytes in &raw_items {
                 let Ok(payload) = LogPayload::decode(&self.schema, bytes) else {
-                    return Ok(vec![]);
+                    return nothing();
                 };
                 payloads.push(payload);
             }
@@ -756,184 +845,223 @@ impl Session {
         // it updates to `meta.epoch` and re-encrypts under the current epoch key.
         if let Some(epoch) = stale_epoch {
             let tag = changes.space_tag;
-            let key = self.next_key(meta, space_members, epochs, from, epoch, tag)?;
+            let key = self.next_key(&meta, space_members, epochs, from, epoch, tag)?;
             let mut out: Vec<_> = (key.into_iter())
                 .map(|key| self.sign_outgoing(from, key))
                 .collect();
             out.extend(self.tell(tx, from)?);
-            return Ok(out);
+            return Ok(Handled::Done(out));
         }
+        Ok(Handled::More(Box::new(Work {
+            from,
+            before: meta,
+            rest: Rest::Changes(decrypted),
+        })))
+    }
 
-        let last = changes
-            .envelopes
-            .last()
-            .map(|e| e.number + u64::from(e.count) - 1)
-            .unwrap_or(0);
+    fn take_changes<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        before: &Meta,
+        from: DeviceKey,
+        changes: &[(Envelope, Vec<LogPayload>)],
+    ) -> Result<Option<Vec<Outgoing>>> {
+        let last = (changes.last()).map_or(0, |(e, _)| e.number + u64::from(e.count) - 1);
         let nothing = BTreeMap::new();
         let offered = self.offered.get(&from).unwrap_or(&nothing);
-        let mut taken =
-            (self.member()).order_envelopes(tx, &self.secret, from, &decrypted, offered)?;
-        while let Taken::UpTo(number) = taken
-            && number < last
+        let taken = (self.member()).order_envelopes(tx, &self.secret, from, changes, offered)?;
+        // What comes behind a new epoch was encrypted for the previous one, and must be sent again.
+        if matches!(taken, Taken::UpTo(number) if number < last)
+            && self.member().meta(tx)?.epoch == before.epoch
         {
-            // Stop looping if a governance entry rotated the epoch (remaining envelopes in this
-            // message were encrypted under the previous epoch and must be resent under the new one).
-            if self.member().meta(tx)?.epoch != meta.epoch {
-                break;
-            }
-            taken = (self.member()).order_envelopes(tx, &self.secret, from, &decrypted, offered)?;
+            return Ok(None);
         }
         if taken == Taken::NoKey {
             self.without_key.insert(from);
         }
-        self.after(tx, meta, from, taken)
+        self.after(tx, before, from, taken).map(Some)
     }
 
-    fn on_entries<T: Tx>(
+    /// Take as many batches together as belong into one transaction. Own changes are undone and
+    /// repeated once for all of them.
+    fn take_entries<T: Tx>(
         &mut self,
         tx: &mut T,
-        before_meta: &Meta,
+        before: &Meta,
         from: DeviceKey,
-        verified_batches: &[OrderBatch],
-    ) -> Result<Vec<Outgoing>> {
-        let mut need_tell_from = false;
-        for batch in verified_batches {
-            let cur_meta = self.member().meta(tx)?;
-            if batch.term != cur_meta.term {
+        batches: &mut VecDeque<OrderBatch>,
+        ready: &mut VecDeque<(OrderBatch, Vec<Entry>)>,
+    ) -> Result<Option<Vec<Outgoing>>> {
+        let meta = self.member().meta(tx)?;
+        let is_known = |batch: &OrderBatch| batch.last_number() <= Some(meta.log_number);
+        while ready.front().is_some_and(|(batch, _)| is_known(batch)) {
+            ready.pop_front();
+        }
+        let epochs = tx.epochs()?;
+        let confirmed = tx.seen()?.get(&self.device).copied().unwrap_or(0);
+        let own = meta.next_number.saturating_sub(confirmed + 1);
+        let enough = MIN_PORTION.max(usize::try_from(own).unwrap_or(usize::MAX));
+        let mut count: usize = ready.iter().map(|(_, entries)| entries.len()).sum();
+        let mut too_early = false;
+        let mut looked = 0;
+        while count < enough
+            && let Some(batch) = batches.front()
+        {
+            // Checking signatures and saving are steps of their own if they take long.
+            if looked == MIN_PORTION {
+                return Ok(None);
+            }
+            looked += 1;
+            let previous = ready.back().map(|(batch, _)| batch);
+            if previous.is_some_and(|previous| !follows(batch, previous)) {
                 break;
             }
-            let Some(batch_last) = batch.last_number() else {
-                break;
+            match self.look(tx, &meta, &epochs, previous.is_none(), batch)? {
+                Look::Known => {
+                    batches.pop_front();
+                }
+                Look::Next(entries) => {
+                    count += entries.len();
+                    let batch = batches.pop_front().expect("looked at it");
+                    ready.push_back((batch, entries));
+                }
+                // Perhaps those before it bring the epoch.
+                Look::TooEarly => {
+                    too_early = ready.is_empty();
+                    if too_early {
+                        batches.clear();
+                    }
+                    break;
+                }
+                Look::Invalid => batches.clear(),
+            }
+        }
+        if looked == MIN_PORTION && !ready.is_empty() {
+            return Ok(None);
+        }
+        if !ready.is_empty() {
+            let (proofs, entries): (Vec<_>, Vec<_>) = ready
+                .iter()
+                .map(|(batch, entries)| (batch, &entries[..]))
+                .unzip();
+            (self.member()).receive_batches(tx, &proofs, &entries.concat())?;
+            let end = self.member().meta(tx)?.log_number;
+            while (ready.front()).is_some_and(|(batch, _)| batch.last_number() <= Some(end)) {
+                ready.pop_front();
+            }
+            if end > meta.log_number && (!ready.is_empty() || !batches.is_empty()) {
+                return Ok(None);
+            }
+        }
+        if self.member().meta(tx)?.log_number > before.log_number {
+            self.tell_all(tx).map(Some)
+        } else if too_early {
+            self.tell(tx, from).map(Some)
+        } else {
+            Ok(Some(vec![]))
+        }
+    }
+
+    /// Whether the first batch that is not here yet is from the home, and comes next.
+    fn brings_more<T: Tx>(&self, tx: &T, meta: &Meta, entries: &Entries) -> Result<bool> {
+        for batch in &entries.batches {
+            if !is_here(tx, meta, batch)? {
+                return Ok(batch.term == meta.term
+                    && batch.last_number() > Some(meta.log_number)
+                    && batch.first_number <= meta.log_number + 1
+                    && batch.verify_home(meta.home).is_ok());
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check the next batch that the home has signed. If it is `first`, it comes right after the
+    /// log or before its end. Otherwise it comes after another one that was checked.
+    fn look<T: Tx>(
+        &self,
+        tx: &T,
+        meta: &Meta,
+        epochs: &BTreeMap<u64, EpochRecord>,
+        first: bool,
+        batch: &OrderBatch,
+    ) -> Result<Look> {
+        let differ = |number| Err(Error::Stop(Stop::HistoriesDiffer { number }));
+        let Some(last) = batch.last_number().filter(|_| batch.term == meta.term) else {
+            return Ok(Look::Invalid);
+        };
+        if first && is_here(tx, meta, batch)? {
+            return Ok(Look::Known);
+        }
+        if batch.verify_home(meta.home).is_err() {
+            return Ok(Look::Invalid);
+        }
+        if first {
+            if batch.first_number > meta.log_number + 1 {
+                return Ok(Look::TooEarly);
+            }
+            let before = hash_at(tx, meta, batch.first_number - 1)?;
+            if before.is_some_and(|before| before != batch.before_hash) {
+                return differ(batch.first_number - 1);
+            }
+            if last <= meta.log_number {
+                let after = hash_at(tx, meta, last)?;
+                return match after {
+                    Some(after) if after != batch.after_hash => differ(last),
+                    _ => Ok(Look::Known),
+                };
+            }
+        }
+        let mut entries = Vec::new();
+        let mut hash = batch.before_hash;
+        let mut number = batch.first_number - 1;
+        for item in &batch.entries {
+            let envelope = &item.envelope;
+            if envelope.verify_signature().is_err() {
+                return Ok(Look::Invalid);
+            }
+            let Some(epoch) = epochs.get(&envelope.epoch) else {
+                return Ok(Look::TooEarly);
             };
-            if batch.first_number > cur_meta.log_number + 1 {
-                need_tell_from = true;
-                break;
-            }
-
-            // 2. If completely within our existing log, still verify against HistoriesDiffer.
-            if batch_last <= cur_meta.log_number {
-                if let Some(our_before) = hash_at(tx, &cur_meta, batch.first_number - 1)?
-                    && our_before != batch.before_hash
-                {
-                    return Err(Error::Stop(Stop::HistoriesDiffer {
-                        number: batch.first_number - 1,
-                    }));
-                }
-                if let Some(our_after) = hash_at(tx, &cur_meta, batch_last)?
-                    && our_after != batch.after_hash
-                {
-                    return Err(Error::Stop(Stop::HistoriesDiffer { number: batch_last }));
-                }
-                continue;
-            }
-
-            // 3. Check `before_hash` against our log at `first_number - 1` if we have it.
-            if batch.first_number - 1 <= cur_meta.log_number
-                && let Some(our_before) = hash_at(tx, &cur_meta, batch.first_number - 1)?
-                && our_before != batch.before_hash
-            {
-                return Err(Error::Stop(Stop::HistoriesDiffer {
-                    number: batch.first_number - 1,
-                }));
-            }
-
-            // 4. Verify every author signature and decrypt every envelope in this batch.
-            let epochs = tx.epochs()?;
-            let mut decoded: Vec<(u64, Entry)> = Vec::new();
-            let mut missing_epoch = false;
-            let mut invalid_batch = false;
-            for item in &batch.entries {
-                if item.envelope.verify_signature().is_err() {
-                    invalid_batch = true;
-                    break;
-                }
-                let Some(epoch_rec) = epochs.get(&item.envelope.epoch) else {
-                    missing_epoch = true;
-                    break;
+            let Ok(payloads) = envelope.open(self.space, &epoch.key) else {
+                return Ok(Look::Invalid);
+            };
+            let start = item.skip as usize;
+            let Some(payloads) = payloads.get(start..start.saturating_add(item.take as usize))
+            else {
+                return Ok(Look::Invalid);
+            };
+            let first_own = envelope.number + u64::from(item.skip);
+            for (device_number, bytes) in (first_own..).zip(payloads) {
+                let Ok(payload) = LogPayload::decode(&self.schema, bytes) else {
+                    return Ok(Look::Invalid);
                 };
-                let Ok(raw_items) = item.envelope.open(self.space, &epoch_rec.key) else {
-                    invalid_batch = true;
-                    break;
-                };
-                let start = item.skip as usize;
-                let end = start.saturating_add(item.take as usize);
-                if end > raw_items.len() {
-                    invalid_batch = true;
-                    break;
-                }
-                for (offset, bytes) in raw_items[start..end].iter().enumerate() {
-                    let Ok(payload) = LogPayload::decode(&self.schema, bytes) else {
-                        invalid_batch = true;
-                        break;
-                    };
-                    let device_number = item.envelope.number + u64::from(item.skip) + offset as u64;
-                    decoded.push((
-                        item.envelope.epoch,
-                        Entry {
-                            device: item.envelope.from,
-                            device_number,
-                            payload,
-                        },
-                    ));
-                }
-                if invalid_batch {
-                    break;
-                }
-            }
-            if missing_epoch {
-                need_tell_from = true;
-                break;
-            }
-            if invalid_batch {
-                break;
-            }
-
-            // 5. Recompute the exact `after_entry` chain and verify consistency with our log and
-            //    with `batch.after_hash`.
-            let mut hash = batch.before_hash;
-            let mut log_num = batch.first_number - 1;
-            for (entry_epoch, entry) in &decoded {
-                log_num += 1;
+                let device = envelope.from;
+                number += 1;
+                let encoded = payload.encode();
                 hash = after_entry(
                     hash,
                     batch.term,
-                    *entry_epoch,
-                    entry.device,
-                    entry.device_number,
-                    &entry.payload.encode(),
+                    envelope.epoch,
+                    device,
+                    device_number,
+                    &encoded,
                 );
-                if log_num <= cur_meta.log_number
-                    && let Some(our_hash) = hash_at(tx, &cur_meta, log_num)?
-                    && our_hash != hash
+                if number <= meta.log_number
+                    && hash_at(tx, meta, number)?.is_some_and(|ours| ours != hash)
                 {
-                    return Err(Error::Stop(Stop::HistoriesDiffer { number: log_num }));
+                    return differ(number);
                 }
-            }
-            if hash != batch.after_hash {
-                break;
-            }
-
-            let plain_entries: Vec<Entry> = decoded.into_iter().map(|(_, e)| e).collect();
-            let mut taken = self.member().receive_batch(tx, batch, &plain_entries)?;
-            while let Taken::UpTo(number) = taken
-                && number < batch_last
-            {
-                taken = self.member().receive_batch(tx, batch, &plain_entries)?;
-            }
-            if matches!(taken, Taken::Gap { .. }) {
-                need_tell_from = true;
-                break;
+                entries.push(Entry {
+                    device,
+                    device_number,
+                    payload,
+                });
             }
         }
-
-        let after_meta = self.member().meta(tx)?;
-        if after_meta.log_number > before_meta.log_number {
-            self.tell_all(tx)
-        } else if need_tell_from {
-            self.tell(tx, from)
-        } else {
-            Ok(vec![])
+        if hash != batch.after_hash {
+            return Ok(Look::Invalid);
         }
+        Ok(Look::Next(entries))
     }
 
     fn on_key_wrap<T: Tx>(
@@ -1289,6 +1417,12 @@ impl Session {
     }
 }
 
+/// Whether nothing is missing between two batches of the home.
+fn follows(batch: &OrderBatch, previous: &OrderBatch) -> bool {
+    let next = previous.last_number().map(|last| last + 1);
+    Some(batch.first_number) == next && batch.before_hash == previous.after_hash
+}
+
 fn best_epoch_in_map(
     epochs: &BTreeMap<u64, EpochRecord>,
     target_epoch: u64,
@@ -1303,6 +1437,16 @@ fn best_epoch_in_map(
         .or_else(|| epochs.iter().next())
         .map(|(&e, rec)| (e, rec.space_tag))
         .ok_or_else(|| Error::Bug(format!("missing epoch {target_epoch} key")))
+}
+
+/// Whether our log has these entries. This needs no signature, because the hash says it all.
+fn is_here<T: Tx>(tx: &T, meta: &Meta, batch: &OrderBatch) -> Result<bool> {
+    let last = (batch.last_number()).filter(|&last| last <= meta.log_number);
+    let Some(last) = last else {
+        return Ok(false);
+    };
+    // A device that has joined has no log before that.
+    Ok(hash_at(tx, meta, last)?.is_none_or(|ours| ours == batch.after_hash))
 }
 
 /// The hash of our log up to an entry. `None` if the entry does not exist.

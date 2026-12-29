@@ -338,7 +338,6 @@ fn it_changes_rows_in_its_sandbox(folder: &Path, config: &Path, app: &Path) {
     let id = broker.accept(offer, Choices::default()).unwrap();
     let database = broker.state().unwrap().databases[0].id;
     broker.create_space_numbered(database, 7).unwrap();
-    broker.set_role(database, 7, Some(1)).unwrap();
     let start = |part: &str| {
         let arguments = [part, "7"].map(Into::into).to_vec();
         broker.start_app_with(id, arguments, StdioMode::Piped)

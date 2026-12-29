@@ -11,7 +11,7 @@ use frt_store::answer::Answer;
 use frt_store::app::{Package, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, ConflictKind, Previewed, Reject, Submitted};
 use frt_store::errors::Error;
-use frt_store::own::Role;
+use frt_store::own::{Role, TestSpace};
 use frt_sync::apply::{Problem, Reason};
 use frt_sync::change::{Change, Op};
 use frt_sync::schema::{ColumnNo, ColumnType, Schema, Table, TableNo};
@@ -985,9 +985,11 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
     {
         let store = open(dir.path(), schema, ByteLimits::LARGE)?;
         for space in SPACES {
-            store.create_space(space, OTHER).map_err(text)?;
+            store
+                .create_test_space(space, TestSpace::at(&OTHER, &ME))
+                .map_err(text)?;
             let role = Some(Role::Writer);
-            store.set_role(space, ME.person(), role).map_err(text)?;
+            store.pretend_role(space, ME.person(), role).map_err(text)?;
         }
         store
             .install(id(0), &rights.grant(schema), &[])

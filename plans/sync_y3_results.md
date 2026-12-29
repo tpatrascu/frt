@@ -158,9 +158,92 @@ Giving a new key to 1,000 devices takes 235 ms and 262 KB.
 
 Not run: the tests that are ignored by default, which are mostly measurements.
 
+## C — The store signs, sends and receives
+
+**Built** on 2026-12-29 with fdb `ef91c6e`. A store now signs its own changes, takes those of others, and says what to send to whom. There is still no network: whoever opens the store carries the messages. In the tests, that is a queue.
+
+| Exit check | Result |
+| --- | --- |
+| Two real stores, connected by a queue, pass the scenarios of Y1 and Y2 | Yes: 19 scenarios in `two_stores`, among them any order, loss, repetition, a third device, removal and joining |
+| The 100,000 twin runs of S1 | Pass, without a difference |
+| While 10,000 foreign entries arrive, a batch of an app waits at most 150 ms (p99) | Yes: 55 to 58 ms, see [below](#how-long-an-app-waits) |
+
+### What there is now
+
+- **`sync.rs` in `frt-store`** has one `Session` for each space, and works only on the thread that writes. The host calls `deliver`, `reached` and `lost`, and gets a `SyncEvent` for each message, for changed members, states and contacts, and for errors.
+- **`decide.rs` in `frt-sync`:** the device drafts a decision, the person signs it, the device saves it. Nothing is locked in between. If an own change took the number meanwhile, all of it begins again.
+- **`Govern` and `Decide`** between broker and store replace `SetRole`. The broker decides what a person can sign, and `person.rs` can now sign a notice of removal too.
+- **Table `frt_refused`:** own changes that finally did not apply. So the state of a space is the same after a restart.
+- **`copies.rs`:** copies for devices that join are made on a thread of their own, which exists only while somebody joins.
+- **`tests/stores`:** several real stores in one process. The test decides about order, loss, repetition, breaks and the clock.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| **Checking signatures is a step of its own** if a portion has 100 batches or more | First, all signatures of a message were checked at once. An app then waited up to 262 ms, see [below](#how-long-an-app-waits) |
+| Only the first new batch is checked before the flood limit | It is enough to know that the message brings something. Before, one message with 500 batches cost up to 1,000 checks in advance |
+| Batches that are in the log already are recognized by their hash | Their signatures do not have to be checked again |
+| While an app is visible, others hear of changes at once, but only 20 times in a row, and then every 50 ms | An app that saves all the time would send so many messages that the others take the device for a hostile one and ignore it |
+| With many own changes, the store waits before it **asks** for entries, not with entries that have arrived | Otherwise it would have to keep up to 16 MB for a second |
+| A home that has lost entries answers `Busy` to apps until it has them again | It would give the same numbers twice |
+| After an error of this device, a pause of 1 s, and twice as long each time, up to 60 s. Then it begins again with everybody who is connected | Messages may be missing, and beginning again replaces them |
+| At most 256 messages or 16 MB wait. Then `deliver` says `Busy` | The sync service can stop reading until there is room |
+
+### Found by the tests
+
+| What happened | Now |
+| --- | --- |
+| If an app stopped being visible while others were about to hear of a change, the store repeated an empty job without a pause, for up to a second | The announcement gets its later time. The test for it did not end without the correction |
+| `nothing_wakes_an_app_without_changes` of `frt-app` failed with `NeedsSnapshot`, in 15 of 120 runs under load | A mistake in the test: it threw away a bundle that it had received while it waited. Now it applies it, and 240 of 240 runs pass under the same load. The program was right |
+
+### How long an app waits
+
+An app saves a change every 5 ms while 10,000 entries arrive, each with its own signatures, as after weeks of work. Every commit is safely on disk. Release build, nothing else running:
+
+| Own unconfirmed changes | Before: p99 / longest | Now: p99 / longest | 10,000 entries in |
+| --- | --- | --- | --- |
+| 0 | 148.5 ms / 149.8 ms | **56.3 to 57.9 ms** / 62.8 ms | 6.2 to 6.8 s |
+| 1,000 | 256.2 ms / 261.9 ms | **55.2 to 56.4 ms** / 72.5 ms | 6.6 to 6.7 s |
+
+"Now" is two runs, with the longest wait of both. "Before" is one of several runs. With 0 own changes, p99 was between 141 and 153 ms in them, so the limit was sometimes missed there too.
+
+### Open for the next phases
+
+- **F:** the calls of the broker from [3.1](sync_y3_plan.md#31-what-other-plans-can-build-on), such as `Members` and `SpaceState`. The store has all of it already, but does not pass it on to the broker yet.
+- **F: a refused removal** is now in `refused`, but nobody tells the user yet that the device stays.
+- **G: joining through a running store.** The store can admit somebody and give the copy. The receiving half is still only in `frt-sync`.
+- **G: whoever has the invitation must compare** the person in it with `EpochKeyPackage::owner`, as noted in B.
+- **F: what the service needs from a store** that ends, see [phase D](#open-for-the-next-phases-3).
+- **The last contact** with a device is known only until the store closes. That this device was removed is known again only after the next contact.
+
+### Verification (C)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| Tests of all crates in a debug build, except `frt-sim` | Pass, except for those below |
+| Tests of `frt-sync`, `frt-store` and `frt-sim` in a release build | 162, 270 and 53 pass. `hostile` passes three times in a row on a quiet computer |
+| Random runs with fdb: 500 `world`, 500 `device`, 500 `changes`, 40 `crashes` | Pass |
+| 50,000 random runs in memory of each kind: `changes`, `device`, `world`, `old-copies` | Pass |
+| `sync-hostile`, 500 `apps`, 1,000 `statements`, 500 `live` | Pass |
+
+**Tests that did not pass everywhere:**
+
+| Test | What happened |
+| --- | --- |
+| `hostile` of `frt-store` | As in A and B, its time limits are too short for a debug build. All 6 tests failed there, next to a compiler and simulations |
+| `a_receiver_that_never_reads_is_limited` of `frt-store` | Took 1.01 s in a debug build, next to the same. Passes in a release build. Known since A |
+| `a_start_that_repairs_everything_can_crash_anywhere` of the broker | Passed at first, then a store did not start in time once, next to simulations on the same processors. Passes five times out of five alone |
+| `the_broker_starts_a_new_app_with_exactly_its_needs` of `frt-cli` | **Always fails if the build folder is inside the repository,** which is the default: the test puts an app below `target/`, and `cargo` takes it for a part of this workspace. Passes with `CARGO_TARGET_DIR` somewhere else. This phase did not cause it, and it is not corrected |
+
+Tests of `frt-app` need the feature `in-process-store`. With `-p frt-app` alone, `remote` is built without a single test and still reports success.
+
+Not run: the tests that are ignored by default, which are mostly measurements. How much memory and how many processors everything needs is in [What the tests need](test_resources.md).
+
 ## D — Rules of the sync service
 
-**Built** on 2026-12-29, on the branch `sync-y3-phase-d`. The new crate `frt-net` decides whom to connect, when, what to pass on, and when to start a store. It has no network, no clock and no files: events and times go in, actions come out. Phase C was not needed for it, and is still open.
+**Built** on 2026-12-29, on the branch `sync-y3-phase-d`. The new crate `frt-net` decides whom to connect, when, what to pass on, and when to start a store. It has no network, no clock and no files: events and times go in, actions come out. It was built next to phase C, which it does not need.
 
 | Exit check: 100,000 random runs against a slow, simple model | Result |
 | --- | --- |
@@ -201,11 +284,11 @@ Most other failures were mistakes in the model or in the simulated network, not 
 
 ### Open for the next phases
 
-- **C:** the store must hand over its last `Have` of each space when it ends in order, name the removed devices together with their notices, and keep `invited_until` until the contact of the joiner is known.
+- **F, in the store:** phase C was built at the same time and does not do this yet. The store must hand over its last `Have` of each space when it ends in order, name the removed devices together with their notices, and keep `invited_until` until the contact of the joiner is known.
 - **E:** ending a connection must not lose what was sent before, or a removed device does not get its notice. The number of streams needs a limit.
 - **F:** the service must hear once from every store after it has started, since it saves nothing.
 - **G:** the side of the joiner is missing: connecting to the address in an invitation, looking before joining, and energy.
-- **A device whose contact the other side does not have is refused,** until a third one has passed the contact on. That is why C has to keep `invited_until` for so long.
+- **A device whose contact the other side does not have is refused,** until a third one has passed the contact on. That is why the store has to keep `invited_until` for so long.
 - **One device can still occupy the only copy of a donor** by asking for its parts slowly. The others wait.
 
 ### Verification (D)

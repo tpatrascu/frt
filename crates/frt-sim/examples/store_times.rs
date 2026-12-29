@@ -23,12 +23,11 @@ use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
 use frt_store::live::Group;
-use frt_store::own::{Identity, Role};
+use frt_store::own::{Identity, Role, TestSpace};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::apply::Outcome;
 use frt_sync::change::{Change, Op, Step};
-use frt_sync::crypto::DeviceKey;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema};
 use frt_sync::tx::{Origin, Records, RowChange, Tx};
@@ -156,11 +155,11 @@ impl Setup {
             Store::open_unsynced
         };
         let store = open(dir, self.schema.clone(), ME.clone(), settings)?;
-        let other = DeviceKey::from_u64_id(9);
-        for (space, home) in [(HOME, ME.device()), (AWAY, other), (SMALL, ME.device())] {
+        let other = Identity::for_tests(9);
+        for (space, home) in [(HOME, &*ME), (AWAY, &other), (SMALL, &*ME)] {
             if store.role(space, ME.person())?.is_none() {
-                store.create_space(space, home)?;
-                store.set_role(space, ME.person(), Some(Role::Writer))?;
+                store.create_test_space(space, TestSpace::at(home, &ME))?;
+                store.pretend_role(space, ME.person(), Some(Role::Writer))?;
             }
         }
         Ok(store)
@@ -255,7 +254,7 @@ impl<'a> Sender<'a> {
     /// Returns the version.
     fn save(&self, steps: Vec<BatchStep>) -> Result<u64> {
         match self.send(steps)? {
-            Submitted::Committed { version } => Ok(version),
+            Submitted::Committed { version, .. } => Ok(version),
             other => Err(format!("{other:?}").into()),
         }
     }

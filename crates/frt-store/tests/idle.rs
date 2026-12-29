@@ -79,8 +79,10 @@ fn check(time: Duration, lives: usize) {
         ..Settings::default()
     };
     let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings).unwrap();
-    store.create_space(7, ME.device()).unwrap();
-    store.set_role(7, ME.person(), Some(Role::Owner)).unwrap();
+    store.create_space(7).unwrap();
+    store
+        .pretend_role(7, ME.person(), Some(Role::Owner))
+        .unwrap();
     let names = || ["space", "id", "n"].map(String::from).to_vec();
     let grant = Grant {
         spaces: None,

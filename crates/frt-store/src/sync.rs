@@ -1,0 +1,1144 @@
+//! Exchange with the other devices of each space.
+//!
+//! There is one [`Session`] for each space, and only the thread that writes uses them. A message is
+//! divided into jobs of that thread with one transaction each, so an app never waits for more than
+//! one of them.
+//!
+//! What others are told was saved before: the sessions read it from the database.
+//!
+//! **Nobody waits for another space.** If the histories of one differ, only this one stops. A problem
+//! of this device, such as a full disk, stops none: it tries again after a pause that becomes longer.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use frt_sync::contact::{Address, Contact};
+use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey, SpaceTag};
+use frt_sync::decide::{Admission, Decided, Draft, Signed, Signer, Wish, admission};
+use frt_sync::errors::{Error, Result as SyncResult, Stop};
+use frt_sync::exchange::{Handled, Outgoing, Session, Work};
+use frt_sync::identity::{Invitation, JoinRequest};
+use frt_sync::join::{NewInvitation, create_invitation};
+use frt_sync::message::{JoinResponse, MESSAGE_LIMIT, Message, WireMessage};
+use frt_sync::ordered::MIN_PORTION;
+use frt_sync::schema::Schema;
+use frt_sync::tx::{OutboxState, Tx};
+
+use crate::copies::Copies;
+use crate::housekeeping::Housekeeping;
+use crate::limits::Deadline;
+use crate::own::{ExchangeTx, Own, Role};
+use crate::reader::Reader;
+use crate::turns::Source;
+
+/// Messages that wait for the thread. The next one gets [`Delivered::Busy`].
+const MAX_WAITING: usize = 256;
+/// The same for all of them together. A longer one is taken if no other one waits.
+const MAX_WAITING_BYTES: usize = 16 << 20;
+/// Others hear of own changes at most once in so many milliseconds.
+const TELL_MS: u64 = 50;
+/// While somebody is looking, so many times come at once, and then again as often as usual. Without
+/// an end, others would take this device for one that wants to flood them.
+const MAX_AT_ONCE: u64 = 20;
+/// With many own changes that wait, a few new entries of others wait so many milliseconds for more.
+/// Taking them means undoing and repeating all of the own ones, for one entry as for many.
+const COLLECT_MS: u64 = 1_000;
+/// The first pause after a problem of this device. Each one is twice as long as the one before.
+const PAUSE_MS: u64 = 1_000;
+const MAX_PAUSE_MS: u64 = 60_000;
+/// How often a transaction is tried again because somebody began to follow a table meanwhile.
+const MAX_RACES: usize = 3;
+/// How often a decision is signed again because its number was taken.
+const MAX_SIGNATURES: usize = 20;
+
+/// Gets everything that the store has to say to the host. Mostly it is called on the thread that
+/// writes, so it must not wait for anything.
+pub type SyncEvents = Arc<dyn Fn(SyncEvent) + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEvent {
+    /// Send this to a device. If it is lost, say that the device was [lost](crate::store::Store::lost)
+    /// and [reached](crate::store::Store::reached) again.
+    Message { space: u64, out: Box<Outgoing> },
+    /// Whom to connect because of a space, and how to recognize messages for it.
+    Partners {
+        space: u64,
+        tags: BTreeSet<SpaceTag>,
+        contacts: BTreeMap<DeviceKey, Contact>,
+    },
+    /// Comes once when the store opens, and after each change.
+    Members { space: u64, members: Vec<Member> },
+    /// [`Store::space_state`](crate::store::Store::space_state) is different now. If several of these
+    /// wait, one is enough.
+    State { space: u64 },
+    /// A problem of this device. The store tries again by itself. The text can contain private data.
+    Failed { space: u64, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub person: PersonKey,
+    pub role: Role,
+    /// Those that were not removed.
+    pub devices: Vec<DeviceKey>,
+}
+
+/// How far a space has come.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceState {
+    /// The number of the last own change.
+    pub own_last: u64,
+    /// The own changes up to this number have their final place.
+    pub confirmed_through: u64,
+    /// Own changes that do not apply at the moment. Only the home can say whether they will.
+    pub blocked: Vec<u64>,
+    /// Own changes that did not apply at their final place. This also happens to decisions about
+    /// members, for example if somebody else was faster.
+    pub refused: Vec<u64>,
+    pub stopped: Option<Stop>,
+    /// Who has removed this device. The rows are still here.
+    pub removed_by: Option<PersonKey>,
+    /// All others.
+    pub devices: Vec<DeviceState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceState {
+    pub device: DeviceKey,
+    pub connected: bool,
+    /// Unix time in milliseconds. `None` if there was no contact since the store was opened.
+    pub last_contact_ms: Option<u64>,
+}
+
+/// What the store does with a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    Taken,
+    /// Too many are waiting. Offer it again later, and read nothing else from there meanwhile.
+    Busy,
+    /// It is damaged, or for no space of this store.
+    Refused,
+}
+
+/// What has become of a decision about members or devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// As the own change with this number. On the home it counts now. Everywhere else, the home can
+    /// still refuse it, see [`SpaceState::refused`].
+    Saved { number: u64 },
+    /// Another change has got its number meanwhile. Nothing was saved.
+    Again,
+    /// The rules do not allow it. Nothing was saved.
+    Refused,
+}
+
+/// Where the store gets the time from.
+#[derive(Debug, Clone, Default)]
+pub enum Clock {
+    #[default]
+    System,
+    /// Unix time in milliseconds. For tests, which call
+    /// [`Store::sync_now`](crate::store::Store::sync_now) after they have changed it.
+    Manual(Arc<AtomicU64>),
+}
+
+impl Clock {
+    /// Unix time in milliseconds.
+    fn unix_ms(&self) -> u64 {
+        match self {
+            Clock::System => {
+                let since = SystemTime::now().duration_since(UNIX_EPOCH);
+                since.map_or(0, |since| since.as_millis() as u64)
+            }
+            Clock::Manual(ms) => ms.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// What others can look at while the thread works. Nobody holds the lock for long.
+#[derive(Default)]
+struct Shared {
+    waiting: VecDeque<(u64, WireMessage, usize)>,
+    waiting_bytes: usize,
+    connected: BTreeSet<DeviceKey>,
+    contact_ms: BTreeMap<DeviceKey, u64>,
+    spaces: BTreeMap<u64, Known>,
+}
+
+/// What was told last about a space.
+#[derive(Default)]
+struct Known {
+    /// Without the devices.
+    state: SpaceState,
+    /// Own changes have their final place at once.
+    is_home: bool,
+    members: Vec<Member>,
+    tags: BTreeSet<SpaceTag>,
+    contacts: BTreeMap<DeviceKey, Contact>,
+}
+
+impl Known {
+    fn devices(&self) -> impl Iterator<Item = DeviceKey> {
+        self.members
+            .iter()
+            .flat_map(|member| member.devices.iter().copied())
+    }
+}
+
+/// Only for the thread that writes.
+#[derive(Default)]
+struct Working {
+    spaces: BTreeMap<u64, Space>,
+    /// The message that it has saved a part of.
+    current: Option<(u64, Box<Work>)>,
+    /// How this device can be reached.
+    reachable: Option<(ConnectionKey, Vec<Address>)>,
+    /// When the thread is woken next.
+    wakes: Option<(u64, Deadline)>,
+}
+
+struct Space {
+    session: Session,
+    /// When others may hear of the next own changes, if nobody is looking.
+    free_ms: u64,
+    /// Own changes that nobody has heard of.
+    tell_at: Option<u64>,
+    /// Messages that say that somebody has a few new entries, and until when they wait for more.
+    held: BTreeMap<DeviceKey, WireMessage>,
+    held_until: Option<u64>,
+    /// After a problem of this device.
+    again_at: Option<u64>,
+    pause_ms: u64,
+}
+
+impl Space {
+    fn new(session: Session) -> Self {
+        Self {
+            session,
+            free_ms: 0,
+            tell_at: None,
+            held: BTreeMap::new(),
+            held_until: None,
+            again_at: None,
+            pause_ms: PAUSE_MS,
+        }
+    }
+
+    /// When others may hear of own changes.
+    fn may_tell_at(&self, visible: bool) -> u64 {
+        let earlier = if visible {
+            (MAX_AT_ONCE - 1) * TELL_MS
+        } else {
+            0
+        };
+        self.free_ms.saturating_sub(earlier)
+    }
+
+    fn next(&self) -> Option<u64> {
+        let times = [self.tell_at, self.held_until, self.again_at];
+        times.into_iter().flatten().min()
+    }
+}
+
+pub(crate) struct Exchange {
+    own: Arc<Own>,
+    schema: Arc<Schema>,
+    clock: Clock,
+    /// The limits of a session need a time that never goes back.
+    opened: (Instant, u64),
+    events: Option<SyncEvents>,
+    housekeeping: Arc<Housekeeping>,
+    reader: Arc<Reader>,
+    visible: AtomicBool,
+    shared: Mutex<Shared>,
+    working: Mutex<Working>,
+    copies: Copies,
+    /// Those that can continue, from when the store was opened.
+    joins: Vec<JoinResponse>,
+    /// Jobs and answers that were begun and are not done.
+    open: AtomicUsize,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn no_space(space: u64) -> Error {
+    Error::Device(format!("space {space} does not exist"))
+}
+
+/// Work with the session of a space.
+type Step<'a, T> = &'a mut dyn FnMut(&mut Session, &mut ExchangeTx<'_>) -> SyncResult<T>;
+
+// What anybody can call.
+impl Exchange {
+    pub(crate) fn new(
+        own: Arc<Own>,
+        clock: Clock,
+        events: Option<SyncEvents>,
+        housekeeping: Arc<Housekeeping>,
+        reader: Arc<Reader>,
+    ) -> SyncResult<Arc<Self>> {
+        let copies = Copies::new(own.open_donor()?);
+        let opened = (Instant::now(), clock.unix_ms());
+        let sync = Arc::new(Self {
+            schema: Arc::new(own.schema().tables().clone()),
+            clock,
+            opened,
+            events,
+            housekeeping,
+            reader,
+            visible: AtomicBool::new(false),
+            shared: Mutex::default(),
+            working: Mutex::default(),
+            copies,
+            joins: own.unfinished_joins()?,
+            open: AtomicUsize::new(0),
+            own,
+        });
+        for space in sync.own.spaces()? {
+            sync.add_space(&mut lock(&sync.working), space);
+            sync.look_at(space)?;
+        }
+        Ok(sync)
+    }
+
+    /// Tell the host about everything that was here before.
+    pub(crate) fn start(self: &Arc<Self>) {
+        self.job(|sync| {
+            let spaces: Vec<_> = lock(&sync.shared).spaces.keys().copied().collect();
+            for space in spaces {
+                sync.tell_members(space);
+                sync.tell_partners(space);
+            }
+        });
+    }
+
+    pub(crate) fn close(&self) {
+        self.copies.close();
+        lock(&self.working).wakes = None;
+    }
+
+    pub(crate) fn unix_ms(&self) -> u64 {
+        self.clock.unix_ms()
+    }
+
+    /// Goes only forward.
+    fn now_ms(&self) -> u64 {
+        match self.clock {
+            Clock::System => self.opened.1 + self.opened.0.elapsed().as_millis() as u64,
+            Clock::Manual(_) => self.unix_ms(),
+        }
+    }
+
+    pub(crate) fn unfinished_joins(&self) -> &[JoinResponse] {
+        &self.joins
+    }
+
+    pub(crate) fn own(&self) -> &Own {
+        &self.own
+    }
+
+    /// Let the thread that writes do something, once it is the turn of the exchange.
+    fn job(self: &Arc<Self>, job: impl FnOnce(&Arc<Self>) + Send + 'static) {
+        let Some(writer) = self.own.writer() else {
+            return;
+        };
+        let sync = Arc::clone(self);
+        self.work_begins();
+        // It fails only if the store closes.
+        let _ = writer.start(Source::Sync, move |_| {
+            if catch_unwind(AssertUnwindSafe(|| job(&sync))).is_err() {
+                sync.recover();
+            }
+            sync.work_ends();
+        });
+    }
+
+    pub(crate) fn work_begins(&self) {
+        self.open.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn work_ends(&self) {
+        self.open.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Whether nothing happens until the next message, call, or moment that something waits for.
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.open.load(Ordering::Acquire) == 0
+    }
+
+    pub(crate) fn deliver(self: &Arc<Self>, bytes: &[u8]) -> Delivered {
+        let Ok(wire) = WireMessage::decode(bytes) else {
+            return Delivered::Refused;
+        };
+        let mut shared = lock(&self.shared);
+        let space = match &wire.message {
+            Message::RemovedNotice(notice) => {
+                Some(notice.space).filter(|space| shared.spaces.contains_key(space))
+            }
+            // There is nobody in this store who joins, and owners use `admit`.
+            Message::JoinRequest(_) | Message::JoinResponse(_) | Message::SnapshotPart(_) => None,
+            message => message.space_tag().and_then(|tag| {
+                let mut spaces = shared.spaces.iter();
+                spaces
+                    .find(|(_, known)| known.tags.contains(&tag))
+                    .map(|(&space, _)| space)
+            }),
+        };
+        let Some(space) = space else {
+            return Delivered::Refused;
+        };
+        if let Message::SnapshotRequest(request) = &wire.message {
+            drop(shared);
+            if wire.verify().is_err() {
+                return Delivered::Refused;
+            }
+            return self.copies.ask(self, space, wire.from, *request);
+        }
+        let full = shared.waiting_bytes + bytes.len() > MAX_WAITING_BYTES;
+        if shared.waiting.len() >= MAX_WAITING || full && !shared.waiting.is_empty() {
+            return Delivered::Busy;
+        }
+        shared.waiting_bytes += bytes.len();
+        shared.waiting.push_back((space, wire, bytes.len()));
+        drop(shared);
+        // As many jobs wait as messages. A message with several parts adds one for each other part.
+        self.job(|sync| sync.take());
+        Delivered::Taken
+    }
+
+    pub(crate) fn reached(self: &Arc<Self>, device: DeviceKey) {
+        self.job(move |sync| {
+            let spaces = {
+                let mut shared = lock(&sync.shared);
+                shared.connected.insert(device);
+                shared.contact_ms.insert(device, sync.unix_ms());
+                shared.spaces.keys().copied().collect::<Vec<_>>()
+            };
+            let working = &mut *lock(&sync.working);
+            for space in spaces {
+                sync.connect(working, space, device);
+                sync.tell_contact(space, device);
+            }
+            sync.wake_later(working);
+        });
+    }
+
+    pub(crate) fn lost(self: &Arc<Self>, device: DeviceKey) {
+        self.job(move |sync| {
+            {
+                let mut shared = lock(&sync.shared);
+                if shared.connected.remove(&device) {
+                    shared.contact_ms.insert(device, sync.unix_ms());
+                }
+            }
+            let working = &mut *lock(&sync.working);
+            for (&number, space) in &mut working.spaces {
+                space.session.disconnect(device);
+                space.held.remove(&device);
+                sync.tell_contact(number, device);
+            }
+        });
+    }
+
+    /// Whether somebody looks at an app of this store. Then others hear of changes at once.
+    pub(crate) fn set_visible(self: &Arc<Self>, visible: bool) {
+        self.visible.store(visible, Ordering::Release);
+        if visible {
+            self.job(|sync| sync.tick());
+        }
+    }
+
+    pub(crate) fn set_reachable(self: &Arc<Self>, key: ConnectionKey, addresses: Vec<Address>) {
+        self.job(move |sync| {
+            let working = &mut *lock(&sync.working);
+            working.reachable = Some((key, addresses));
+            let spaces: Vec<_> = working.spaces.keys().copied().collect();
+            for space in spaces {
+                sync.renew_contact(working, space);
+            }
+            sync.wake_later(working);
+        });
+    }
+
+    /// Do what was waiting for this time.
+    pub(crate) fn sync_now(self: &Arc<Self>) {
+        self.job(|sync| sync.tick());
+    }
+
+    pub(crate) fn state(&self, space: u64) -> Option<SpaceState> {
+        let shared = lock(&self.shared);
+        let known = shared.spaces.get(&space)?;
+        let mut state = known.state.clone();
+        let me = self.own.identity().device();
+        let devices = known.devices().filter(|&device| device != me);
+        state.devices = devices
+            .map(|device| DeviceState {
+                device,
+                connected: shared.connected.contains(&device),
+                last_contact_ms: shared.contact_ms.get(&device).copied(),
+            })
+            .collect();
+        Some(state)
+    }
+
+    pub(crate) fn members(&self, space: u64) -> Option<Vec<Member>> {
+        let shared = lock(&self.shared);
+        shared.spaces.get(&space).map(|known| known.members.clone())
+    }
+}
+
+// Decisions. Whoever makes them waits here for the thread, and never the other way round.
+impl Exchange {
+    /// Run something on the thread that writes and wait for it.
+    pub(crate) fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        job: impl FnOnce(&Arc<Self>) -> SyncResult<T> + Send + 'static,
+    ) -> SyncResult<T> {
+        let sync = Arc::clone(self);
+        let writer = self.own.writer();
+        let result = writer.and_then(|writer| {
+            writer.run(Source::Sync, move |_| {
+                let result = catch_unwind(AssertUnwindSafe(|| job(&sync)));
+                result.unwrap_or_else(|_| {
+                    sync.recover();
+                    Err(Error::Bug("panic while saving a decision".into()))
+                })
+            })
+        });
+        result.unwrap_or_else(|| {
+            let text = "the store is closed, or must be opened again";
+            Err(Error::Unknown(text.into()))
+        })
+    }
+
+    /// Do something that was added to the database, such as a new space.
+    pub(crate) fn create(
+        self: &Arc<Self>,
+        space: u64,
+        create: impl FnOnce(&Own) -> crate::errors::Result<()> + Send + 'static,
+    ) -> crate::errors::Result<()> {
+        let created = self.run(move |sync| {
+            let created = create(&sync.own);
+            if created.is_ok() {
+                let working = &mut *lock(&sync.working);
+                sync.add_space(working, space);
+                sync.look_at(space)?;
+                sync.tell_members(space);
+                sync.tell_partners(space);
+                sync.renew_contact(working, space);
+                sync.connect_all(working, space);
+                sync.wake_later(working);
+            }
+            Ok(created)
+        });
+        created?
+    }
+
+    pub(crate) fn draft(self: &Arc<Self>, space: u64, wish: Wish) -> SyncResult<Draft> {
+        self.run(move |sync| {
+            let working = &mut *lock(&sync.working);
+            sync.with(working, space, &mut |session, tx| {
+                Draft::new(session, tx, &wish)
+            })
+        })
+    }
+
+    pub(crate) fn decide(self: &Arc<Self>, draft: Draft, signed: Signed) -> SyncResult<Decision> {
+        self.run(move |sync| {
+            let (space, number) = (draft.space, draft.number);
+            let working = &mut *lock(&sync.working);
+            let decided = sync.with(working, space, &mut |session, tx| {
+                draft.clone().save(session, tx, signed.clone())
+            })?;
+            Ok(match decided {
+                Decided::Saved(messages) => {
+                    sync.send(space, messages);
+                    sync.has_changed(working, space);
+                    sync.wake_later(working);
+                    Decision::Saved { number }
+                }
+                Decided::Again => Decision::Again,
+                Decided::Refused => Decision::Refused,
+            })
+        })
+    }
+
+    pub(crate) fn govern(
+        self: &Arc<Self>,
+        space: u64,
+        wish: &Wish,
+        signer: &dyn Signer,
+    ) -> SyncResult<Decision> {
+        for _ in 0..MAX_SIGNATURES {
+            let draft = self.draft(space, wish.clone())?;
+            let signed = draft.sign(signer);
+            match self.decide(draft, signed)? {
+                Decision::Again => {}
+                decision => return Ok(decision),
+            }
+        }
+        Ok(Decision::Again)
+    }
+
+    pub(crate) fn invite(
+        self: &Arc<Self>,
+        space: u64,
+        new: NewInvitation,
+    ) -> SyncResult<Invitation> {
+        self.run(move |sync| {
+            let me = sync.own.identity();
+            let (person, device) = (me.person(), me.device());
+            let working = &mut *lock(&sync.working);
+            sync.with(working, space, &mut |_, tx| {
+                create_invitation(tx, space, person, device, new.clone())
+            })
+        })
+    }
+
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        request: &JoinRequest,
+        signer: &dyn Signer,
+    ) -> SyncResult<Option<JoinResponse>> {
+        for _ in 0..MAX_SIGNATURES {
+            let (space, owner, asked) = (request.space, signer.person(), request.clone());
+            if self.members(space).is_none() {
+                return Ok(None);
+            }
+            let step = self.run(move |sync| {
+                let now_secs = sync.unix_ms() / 1_000;
+                let working = &mut *lock(&sync.working);
+                sync.with(working, space, &mut |session, tx| {
+                    admission(session, tx, owner, &asked, now_secs)
+                })
+            })?;
+            match step {
+                Admission::Answer(response) => return Ok(Some(response)),
+                Admission::Key(key) => return key.answer(signer).map(Some),
+                Admission::Admit(draft) => {
+                    let signed = draft.sign(signer);
+                    if self.decide(draft, signed)? == Decision::Refused {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Err(Error::Device("own changes were always faster".into()))
+    }
+}
+
+// Everything from here on runs on the thread that writes.
+impl Exchange {
+    /// Whether this device is the home and first has to learn again what it has decided before.
+    pub(crate) fn has_lost_entries(&self, space: u64, tx: &impl Tx) -> SyncResult<bool> {
+        let meta = tx.meta()?.ok_or_else(|| no_space(space))?;
+        let working = lock(&self.working);
+        let space = working.spaces.get(&space).ok_or_else(|| no_space(space))?;
+        Ok(meta.home == self.own.identity().device() && space.session.has_lost_entries(&meta))
+    }
+
+    /// An app has saved a change. The others hear of it, and also of those that follow soon.
+    pub(crate) fn saved(self: &Arc<Self>, number: u64, change: u64) {
+        {
+            let mut shared = lock(&self.shared);
+            let Some(known) = shared.spaces.get_mut(&number) else {
+                return;
+            };
+            known.state.own_last = change;
+            if known.is_home {
+                known.state.confirmed_through = change;
+            }
+        }
+        let working = &mut *lock(&self.working);
+        let Some(space) = working.spaces.get_mut(&number) else {
+            return;
+        };
+        if !space.session.partners().is_empty() && space.tell_at.is_none() {
+            let now = self.now_ms();
+            let next = space.may_tell_at(self.visible.load(Ordering::Acquire));
+            space.tell_at = Some(next.max(now));
+        }
+        self.event(SyncEvent::State { space: number });
+        self.wake_later(working);
+    }
+
+    pub(crate) fn event(&self, event: SyncEvent) {
+        if let Some(events) = &self.events {
+            events(event);
+        }
+    }
+
+    pub(crate) fn send(&self, space: u64, messages: Vec<Outgoing>) {
+        for out in messages {
+            let out = Box::new(out);
+            self.event(SyncEvent::Message { space, out });
+        }
+    }
+
+    /// A job has ended in a panic. Sessions can be in any state then, but they hold nothing that
+    /// cannot be asked for again.
+    fn recover(self: &Arc<Self>) {
+        if self.own.is_doubtful() {
+            self.own
+                .request_reopen("panic while saving changes of others".into());
+            return;
+        }
+        let working = &mut *lock(&self.working);
+        working.current = None;
+        let spaces: Vec<_> = working.spaces.keys().copied().collect();
+        for space in spaces {
+            self.add_space(working, space);
+            self.failed(working, space, &Error::Bug("panic in the exchange".into()));
+        }
+        self.wake_later(working);
+    }
+
+    fn add_space(&self, working: &mut Working, space: u64) {
+        let secret = self.own.identity().secret().clone();
+        let session = Session::new(Arc::clone(&self.schema), space, secret);
+        let mut new = Space::new(session);
+        if let Some(old) = working.spaces.get(&space) {
+            new.pause_ms = old.pause_ms;
+        }
+        working.spaces.insert(space, new);
+        lock(&self.shared).spaces.entry(space).or_default();
+    }
+
+    /// Run a step of a session, again if only a race was in the way.
+    fn with<T>(&self, working: &mut Working, space: u64, step: Step<'_, T>) -> SyncResult<T> {
+        let session = working
+            .spaces
+            .get_mut(&space)
+            .map(|space| &mut space.session);
+        let session = session.ok_or_else(|| no_space(space))?;
+        session.set_now_ms(self.now_ms());
+        let mut left = MAX_RACES;
+        loop {
+            match step(session, &mut self.own.exchange(space)) {
+                Err(Error::Raced) if left > 0 => left -= 1,
+                result => return result,
+            }
+        }
+    }
+
+    /// The same for something that nobody waits for.
+    fn attempt<T>(&self, working: &mut Working, space: u64, step: Step<'_, T>) -> Option<T> {
+        match self.with(working, space, step) {
+            Ok(done) => Some(done),
+            Err(Error::Stop(_)) => {
+                // The session has saved it.
+                self.has_changed(working, space);
+                None
+            }
+            Err(err) => {
+                self.failed(working, space, &err);
+                None
+            }
+        }
+    }
+
+    /// Messages may be missing now. Beginning again with everybody who is connected replaces them.
+    fn failed(&self, working: &mut Working, number: u64, err: &Error) {
+        if matches!(err, Error::Full(_)) {
+            self.housekeeping.needs_room();
+        }
+        if let Some(space) = working.spaces.get_mut(&number) {
+            space.again_at = Some(self.now_ms() + space.pause_ms);
+            space.pause_ms = (space.pause_ms * 2).min(MAX_PAUSE_MS);
+        }
+        let reason = err.to_string();
+        self.event(SyncEvent::Failed {
+            space: number,
+            reason,
+        });
+    }
+
+    /// The next part of a message.
+    fn take(self: &Arc<Self>) {
+        let working = &mut *lock(&self.working);
+        let (space, mut work) = match working.current.take() {
+            Some(current) => current,
+            None => {
+                let next = {
+                    let mut shared = lock(&self.shared);
+                    let next = shared.waiting.pop_front();
+                    if let Some((_, wire, bytes)) = &next {
+                        shared.waiting_bytes -= bytes;
+                        if shared.connected.contains(&wire.from) {
+                            shared.contact_ms.insert(wire.from, self.unix_ms());
+                        }
+                    }
+                    next
+                };
+                let Some((space, wire, _)) = next else {
+                    return;
+                };
+                if self.hold(working, space, &wire) {
+                    self.wake_later(working);
+                    return;
+                }
+                match self.begin(working, space, &wire) {
+                    Some(work) => (space, work),
+                    None => {
+                        self.wake_later(working);
+                        return;
+                    }
+                }
+            }
+        };
+        match self.attempt(working, space, &mut |session, tx| {
+            session.go_on(tx, &mut work)
+        }) {
+            Some(None) => {
+                working.current = Some((space, work));
+                self.job(|sync| sync.take());
+            }
+            Some(Some(messages)) => self.finished(working, space, messages),
+            None => {}
+        }
+        self.wake_later(working);
+    }
+
+    /// Returns what is left to do of a message.
+    fn begin(&self, working: &mut Working, space: u64, wire: &WireMessage) -> Option<Box<Work>> {
+        match self.attempt(working, space, &mut |session, tx| session.begin(tx, wire))? {
+            Handled::More(work) => Some(work),
+            Handled::Done(messages) => {
+                self.send(space, messages);
+                // These change nothing that others can see.
+                if !matches!(wire.message, Message::Have(_)) {
+                    self.has_changed(working, space);
+                }
+                None
+            }
+        }
+    }
+
+    fn finished(&self, working: &mut Working, number: u64, messages: Vec<Outgoing>) {
+        if let Some(space) = working.spaces.get_mut(&number) {
+            space.pause_ms = PAUSE_MS;
+        }
+        self.send(number, messages);
+        self.has_changed(working, number);
+    }
+
+    /// Whether to wait before asking for the entries that a message offers, because there will
+    /// soon be more of them.
+    fn hold(&self, working: &mut Working, number: u64, wire: &WireMessage) -> bool {
+        let Message::Have(have) = &wire.message else {
+            return false;
+        };
+        let Some(space) = working.spaces.get_mut(&number) else {
+            return false;
+        };
+        let own = {
+            let shared = lock(&self.shared);
+            let Some(known) = shared.spaces.get(&number) else {
+                return false;
+            };
+            if !known.devices().any(|device| device == wire.from) {
+                return false;
+            }
+            // Taking entries that confirm own changes leaves fewer to repeat.
+            let me = self.own.identity().device();
+            if have
+                .seen
+                .get(&me)
+                .is_some_and(|&seen| seen > known.state.confirmed_through)
+            {
+                return false;
+            }
+            (known.state.own_last).saturating_sub(known.state.confirmed_through)
+        };
+        if own <= MIN_PORTION as u64 {
+            return false;
+        }
+        let end = self.own.exchange(number).meta();
+        let Ok(Some(meta)) = end else {
+            return false;
+        };
+        let new = have.log_number.saturating_sub(meta.log_number);
+        if new == 0 || new >= own.min(MESSAGE_LIMIT.count as u64) || wire.verify().is_err() {
+            return false;
+        }
+        // Messages can overtake each other.
+        let end = |wire: &WireMessage| match &wire.message {
+            Message::Have(have) => have.log_number,
+            _ => 0,
+        };
+        let held = space.held.entry(wire.from).or_insert_with(|| wire.clone());
+        if end(held) <= end(wire) {
+            *held = wire.clone();
+        }
+        let until = self.now_ms() + COLLECT_MS;
+        space.held_until.get_or_insert(until);
+        true
+    }
+
+    /// Do everything whose time has come.
+    fn tick(self: &Arc<Self>) {
+        let working = &mut *lock(&self.working);
+        let now = self.now_ms();
+        let visible = self.visible.load(Ordering::Acquire);
+        let is_due = |at: Option<u64>| at.is_some_and(|at| at <= now);
+        let spaces: Vec<_> = working.spaces.keys().copied().collect();
+        for number in spaces {
+            let Some(space) = working.spaces.get_mut(&number) else {
+                continue;
+            };
+            let tells = space.tell_at.is_some() && space.may_tell_at(visible) <= now;
+            let (asks, again) = (is_due(space.held_until), is_due(space.again_at));
+            if tells {
+                space.tell_at = None;
+                space.free_ms = space.free_ms.max(now) + TELL_MS;
+            } else if space.tell_at.is_some() {
+                // This is later than before if nobody is looking anymore.
+                space.tell_at = Some(space.may_tell_at(visible));
+            }
+            let held = if asks || again {
+                space.held_until = None;
+                std::mem::take(&mut space.held)
+            } else {
+                BTreeMap::new()
+            };
+            if again {
+                space.again_at = None;
+                self.connect_all(working, number);
+                continue;
+            }
+            for wire in held.into_values() {
+                self.begin(working, number, &wire);
+            }
+            if tells
+                && let Some(messages) =
+                    self.attempt(working, number, &mut |session, tx| session.announce(tx))
+            {
+                self.send(number, messages);
+            }
+        }
+        self.wake_later(working);
+    }
+
+    /// Make sure that [`Exchange::tick`] is called when the next thing is due.
+    fn wake_later(self: &Arc<Self>, working: &mut Working) {
+        let now = self.now_ms();
+        if working.wakes.as_ref().is_some_and(|(at, _)| *at <= now) {
+            working.wakes = None;
+        }
+        let Some(next) = working.spaces.values().filter_map(Space::next).min() else {
+            return;
+        };
+        if next <= now {
+            // A job of its own, so that whoever has this turn does not pay for it.
+            self.job(|sync| sync.tick());
+            return;
+        }
+        let earlier = working.wakes.as_ref().is_none_or(|(at, _)| next < *at);
+        if matches!(self.clock, Clock::System) && earlier {
+            let at = Instant::now() + Duration::from_millis(next - now);
+            let sync = Arc::downgrade(self);
+            let wake = move || {
+                if let Some(sync) = sync.upgrade() {
+                    sync.sync_now();
+                }
+            };
+            working.wakes = Some((next, self.reader.deadlines().at(at, wake)));
+        }
+    }
+
+    fn connect(&self, working: &mut Working, space: u64, device: DeviceKey) {
+        let messages = self.attempt(working, space, &mut |session, tx| {
+            if tx.meta()?.is_none_or(|meta| meta.stopped.is_some())
+                || device == session.member().device
+                || !tx.devices()?.contains_key(&device)
+            {
+                return Ok(Vec::new());
+            }
+            session.connect(tx, device)
+        });
+        self.send(space, messages.unwrap_or_default());
+    }
+
+    fn connect_all(&self, working: &mut Working, space: u64) {
+        let connected = lock(&self.shared).connected.clone();
+        for device in connected {
+            self.connect(working, space, device);
+        }
+    }
+
+    /// Tell a device that it was removed, if it was.
+    pub(crate) fn answer_stranger(self: &Arc<Self>, space: u64, device: DeviceKey) {
+        self.job(move |sync| {
+            let active = (lock(&sync.shared).spaces.get(&space))
+                .is_some_and(|known| known.devices().any(|known| known == device));
+            if !active {
+                sync.connect(&mut lock(&sync.working), space, device);
+            }
+        });
+    }
+
+    /// Sign how this device can be reached now, if that is known.
+    fn renew_contact(&self, working: &mut Working, space: u64) {
+        let Some((key, addresses)) = working.reachable.clone() else {
+            return;
+        };
+        let now_secs = self.unix_ms() / 1_000;
+        let messages = self.attempt(working, space, &mut |session, tx| {
+            if tx.meta()?.is_none_or(|meta| meta.stopped.is_some()) {
+                return Ok(Vec::new());
+            }
+            let me = session.member().device;
+            let known = tx.contacts()?.remove(&me);
+            if known.is_some_and(|c| c.cert.connection == key && c.addresses == addresses) {
+                return Ok(Vec::new());
+            }
+            let number = session.next_contact_number(tx, now_secs)?;
+            let contact = Contact::sign(session.secret(), key, addresses.clone(), number)
+                .map_err(|err| Error::Device(format!("these addresses cannot be sent: {err:?}")))?;
+            session.set_contact(tx, contact)
+        });
+        self.send(space, messages.unwrap_or_default());
+        self.has_changed(working, space);
+    }
+
+    /// Something was saved in a space. Tell the host what is different.
+    fn has_changed(&self, working: &mut Working, space: u64) {
+        let told = {
+            let shared = lock(&self.shared);
+            shared.spaces.get(&space).map(|known| {
+                (
+                    known.state.clone(),
+                    known.members.clone(),
+                    known.tags.clone(),
+                    known.contacts.clone(),
+                )
+            })
+        };
+        let Some((state, members, tags, contacts)) = told else {
+            return;
+        };
+        if let Err(err) = self.look_at(space) {
+            self.failed(working, space, &err);
+            return;
+        }
+        let removed_by = (working.spaces.get(&space))
+            .and_then(|space| space.session.received_removal())
+            .map(|notice| notice.by);
+        let changed = {
+            let mut shared = lock(&self.shared);
+            let known = shared.spaces.entry(space).or_default();
+            known.state.removed_by = removed_by;
+            [
+                known.state != state,
+                known.members != members,
+                known.tags != tags || known.contacts != contacts,
+            ]
+        };
+        if changed[1] {
+            self.tell_members(space);
+            // Somebody who is connected can be new here.
+            let connected = lock(&self.shared).connected.clone();
+            let partners = working
+                .spaces
+                .get(&space)
+                .map(|space| space.session.partners().clone());
+            let partners = partners.unwrap_or_default();
+            for device in connected.difference(&partners) {
+                let is_member = (lock(&self.shared).spaces.get(&space))
+                    .is_some_and(|known| known.devices().any(|known| known == *device));
+                if is_member {
+                    self.connect(working, space, *device);
+                }
+            }
+        }
+        if changed[2] {
+            self.tell_partners(space);
+        }
+        if changed[0] {
+            self.event(SyncEvent::State { space });
+        }
+    }
+
+    /// Read what the host can know about a space.
+    fn look_at(&self, space: u64) -> SyncResult<()> {
+        let me = self.own.identity().device();
+        let tx = self.own.exchange(space);
+        let meta = tx.meta()?.ok_or_else(|| no_space(space))?;
+        let blocked = tx.outbox()?.into_iter();
+        let blocked = blocked.filter(|own| own.state == OutboxState::Blocked);
+        let state = SpaceState {
+            own_last: meta.next_number - 1,
+            confirmed_through: tx.seen()?.get(&me).copied().unwrap_or(0),
+            blocked: blocked.map(|own| own.number).collect(),
+            refused: tx.refused()?,
+            stopped: meta.stopped,
+            removed_by: None,
+            devices: Vec::new(),
+        };
+        let mut members: Vec<_> = (tx.members()?.into_iter())
+            .map(|(person, role)| Member {
+                person,
+                role,
+                devices: Vec::new(),
+            })
+            .collect();
+        for record in tx.devices()?.into_values().filter(|record| record.active) {
+            if let Ok(at) = members.binary_search_by_key(&record.person, |member| member.person) {
+                members[at].devices.push(record.device);
+            }
+        }
+        let tags = tx
+            .epochs()?
+            .into_values()
+            .map(|epoch| epoch.space_tag)
+            .collect();
+        let contacts = tx.contacts()?;
+        let mut shared = lock(&self.shared);
+        let known = shared.spaces.entry(space).or_default();
+        known.contacts = contacts;
+        known.contacts.retain(|device, _| {
+            let mut devices = members.iter().flat_map(|member| &member.devices);
+            devices.any(|known| known == device)
+        });
+        let removed_by = known.state.removed_by;
+        known.state = SpaceState {
+            removed_by,
+            ..state
+        };
+        known.is_home = meta.home == me;
+        known.members = members;
+        known.tags = tags;
+        Ok(())
+    }
+
+    fn tell_members(&self, space: u64) {
+        if let Some(members) = self.members(space) {
+            self.event(SyncEvent::Members { space, members });
+        }
+    }
+
+    fn tell_partners(&self, space: u64) {
+        let known = (lock(&self.shared).spaces.get(&space))
+            .map(|known| (known.tags.clone(), known.contacts.clone()));
+        if let Some((tags, contacts)) = known {
+            self.event(SyncEvent::Partners {
+                space,
+                tags,
+                contacts,
+            });
+        }
+    }
+
+    fn tell_contact(&self, space: u64, device: DeviceKey) {
+        let is_member = (lock(&self.shared).spaces.get(&space))
+            .is_some_and(|known| known.devices().any(|known| known == device));
+        if is_member {
+            self.event(SyncEvent::State { space });
+        }
+    }
+}

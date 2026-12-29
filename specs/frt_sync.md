@@ -133,7 +133,7 @@ If two devices are both behind routers in different places, neither 1 nor 2 work
 
 ### 5.4 Energy
 
-- Own changes are collected for about 50 ms and sent together. While others are watching, at once.
+- Own changes are collected for about 50 ms and sent together. While an app of this database is visible, they are sent at once, but on average not more often than that: after 20 in a row, the others wait again.
 - Without connections, attempts become rarer: after 1, 2, 4 seconds and so on, up to every 15 minutes. A change of network starts again at the beginning.
 - One connection per device, for all spaces and databases.
 - On battery and without a visible app, once every few minutes is enough. The user can change this per space.
@@ -155,6 +155,7 @@ frt_epochs  (space, epoch, key, space_tag)                          -- retained 
 frt_invites (space, secret_hash, role, expires, used_by)            -- one-time invitations, usually for 7 days
 frt_new_keys (space, space_tag, key)                                -- keys of own removals that the home has not confirmed
 frt_removals (space, device, notice)                                -- what a removed device is told
+frt_refused (space, number)                                         -- own changes that finally did not apply
 frt_contacts (space, device, contact)                               -- where each device can be reached
 frt_receipt (space, device, log_number, seen)                       -- what other devices have saved (Y4)
 ```
@@ -204,8 +205,8 @@ These are the Y1 times of the [real code](../plans/sync_two_stores_results.md#g-
 
 Three rules follow:
 
-- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long. A transaction also ends after 32 MB of rows, so that long rows do not fill the memory. If at least 2,000 rows are different in the end, live views get [more time](frt_store.md) for it.
-- **Wait a moment when working offline for long.** With 1,000 own changes, a single foreign entry costs 20 ms. The store therefore collects foreign entries for up to a second in that case.
+- **Catching up in portions.** After a long absence, each transaction takes as many entries as there are own changes, but at least 100. Undoing and repeating then takes little more than half of the time, and changes of the user are not blocked for long. A transaction also ends after 32 MB of rows, so that long rows do not fill the memory. Signatures are checked in portions too: if a portion consists of 100 batches or more, checking and saving are separate steps, and an app can write between them. If at least 2,000 rows are different in the end, live views get [more time](frt_store.md) for it.
+- **Wait a moment when working offline for long.** With 1,000 own changes, a single foreign entry costs 20 ms. With more than 100 own changes, the store therefore waits up to a second for more entries before it asks for them. It does not wait if the entries confirm own changes, or if there are already as many as own ones.
 - **Only the log decides.** A change that fails on its author's device is *blocked*, not lost: it keeps its number, is sent like any other, and gets its final result at its place in the order.
 
 **Correction.** An earlier version took such changes out of the outbox. That leaves a gap in the numbers if the home has not received them yet, and the home then waits for the missing number forever. In a model with 10,000 random runs, 9,143 got stuck that way. With the rule above, none did. In 672 runs, a change that was already marked as a conflict even applied in the end, because somebody had restored the old value.

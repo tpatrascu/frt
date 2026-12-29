@@ -10,7 +10,7 @@ use crate::contact::Contact;
 use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag, space_tag};
 use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem, WrappedKey};
 use crate::errors::{Error, Result, Stop};
-use crate::exchange::{Outgoing, Session};
+use crate::exchange::{Handled, Outgoing, Session};
 use crate::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
 use crate::hash::{LtHash16, after_entry};
 use crate::identity::DeviceCert;
@@ -784,6 +784,119 @@ fn many_entries_are_taken_at_once_and_known_ones_are_not_answered() {
     assert_eq!(answers(&mut world, home, ana, message.clone()), 2);
     assert_eq!(world.meta(ana).log_number, count);
     assert_eq!(answers(&mut world, home, ana, message), 0);
+}
+
+/// Each change of the home as a batch of its own.
+fn single_batches(count: u64) -> Vec<OrderBatch> {
+    let (home, key) = (secret_of(dev_home()), epoch1_key());
+    let mut hash = Hash::default();
+    (1..=count)
+        .map(|number| {
+            let new = change(vec![insert(number, &format!("{number}"))]);
+            let entry = [Entry::data(dev_home(), number, new)];
+            let batch = make_home_batch(&home, &home, 1, &key, number, hash, &entry);
+            hash = batch.after_hash;
+            batch
+        })
+        .collect()
+}
+
+/// Whoever shares the thread with the exchange never waits for all signatures of a message.
+#[test]
+fn a_step_checks_or_saves_at_most_a_portion() {
+    let ana = dev_ana();
+    let schema = schema();
+    let mut world = in_memory(&schema);
+    let portion = MIN_PORTION as u64;
+    let count = 2 * portion + 50;
+    let batches = single_batches(count);
+    let message = |batches: &[OrderBatch]| {
+        let batches = batches.to_vec();
+        let space_tag = space_tag(&epoch1_key(), 7);
+        let entries = Message::Entries(Entries { space_tag, batches });
+        WireMessage::sign(&secret_of(dev_bob()), entries)
+    };
+    let mut steps = |batches: &[OrderBatch]| {
+        let (session, tx) = (&mut world.sessions[index(ana)], &mut world.txs[index(ana)]);
+        let mut ends = Vec::new();
+        let Handled::More(mut work) = session.begin(tx, &message(batches)).unwrap() else {
+            panic!("nothing to do");
+        };
+        while session.go_on(tx, &mut work).unwrap().is_none() {
+            ends.push(tx.meta().unwrap().unwrap().log_number);
+        }
+        ends.push(tx.meta().unwrap().unwrap().log_number);
+        ends
+    };
+    let first = steps(&batches[..count as usize - 1]);
+    let two = 2 * portion;
+    assert_eq!(first, [0, portion, portion, two, count - 1]);
+    // Those that are here already are recognized without their signatures.
+    let mut unsigned = batches.clone();
+    for batch in &mut unsigned[..count as usize - 1] {
+        batch.home_sig.0[0] ^= 1;
+    }
+    let again = steps(&unsigned);
+    assert_eq!(again.last(), Some(&count));
+    assert!(again[..again.len() - 1].iter().all(|&end| end == count - 1));
+}
+
+/// Entries cost nothing if they bring the log further. Nobody gets this for anything else.
+#[test]
+fn only_new_entries_of_the_home_are_free() {
+    let (ana, bob) = (dev_ana(), dev_bob());
+    let schema = schema();
+    let batches = single_batches(3);
+    let mut forged = batches[0].clone();
+    forged.home_sig.0[0] ^= 1;
+    // How many of 40 messages are dropped.
+    let dropped = |known: usize, batches: &[OrderBatch]| {
+        let mut world = in_memory(&schema);
+        let space_tag = space_tag(&epoch1_key(), 7);
+        let mut send = |batches: &[OrderBatch]| {
+            let batches = batches.to_vec();
+            let message = Message::Entries(Entries { space_tag, batches });
+            let bytes = WireMessage::sign(&secret_of(bob), message).encode();
+            let (from, to) = (bob, ana);
+            world.deliver(&Letter { from, to, bytes }).unwrap();
+            world.meta(ana).log_number
+        };
+        if known > 0 {
+            assert_eq!(send(&single_batches(3)[..known]), known as u64);
+        }
+        let cfg = FloodConfig {
+            bytes_per_sec: 1,
+            byte_burst: 3_000,
+            ..FloodConfig::default()
+        };
+        let quick = Session::with_flood_config(Arc::new(schema.clone()), 7, secret_of(ana), cfg);
+        world.sessions[index(ana)] = quick;
+        for _ in 0..40 {
+            let message = Message::Entries(Entries {
+                space_tag,
+                batches: batches.to_vec(),
+            });
+            let bytes = WireMessage::sign(&secret_of(bob), message).encode();
+            let (from, to) = (bob, ana);
+            world.deliver(&Letter { from, to, bytes }).unwrap();
+        }
+        let guard = world.sessions[index(ana)].flood_guard();
+        (
+            guard.stats(bob).dropped_messages,
+            world.meta(ana).log_number,
+        )
+    };
+    let all = |(dropped, end), expected| {
+        assert!(dropped > 30, "{dropped}");
+        assert_eq!(end, expected);
+    };
+    // The same ones again, one that the home has not signed, also before a real one, and a gap.
+    all(dropped(2, &batches[..2]), 2);
+    all(dropped(0, &[forged.clone()]), 0);
+    all(dropped(0, &[forged, batches[1].clone()]), 0);
+    all(dropped(0, &batches[1..]), 0);
+    // The first message brings something, and the others nothing.
+    all(dropped(1, &batches), 3);
 }
 
 /// The home needs several transactions for one message, because the rows are long.

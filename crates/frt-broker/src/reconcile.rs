@@ -13,8 +13,11 @@ use std::thread::{self, JoinHandle};
 use frt_ipc::{FileFd, Handle};
 use frt_package::{self as pkg, DatabaseDecl, Manifest, format_hex_32};
 use frt_sandbox::{Limits, systemd::StdioMode};
+use frt_store::sync::Decision;
 use frt_sync::crypto::DeviceSecret;
+use frt_sync::decide::Wish;
 
+use crate::govern::{self, Missing};
 use crate::grants::DatabaseId;
 use crate::install::{Context, Manager, Work};
 use crate::person::Person;
@@ -24,6 +27,9 @@ use crate::proto::{
     *,
 };
 use crate::state::{find_app, find_database, stored_table_grant_from_package};
+
+/// How often a decision is signed again because its number was taken.
+const MAX_SIGNATURES: usize = 20;
 
 pub(crate) fn file(dir: &Path, name: &str) -> io::Result<File> {
     pkg::open_package_file_nofollow(dir, name).map_err(io::Error::other)
@@ -120,8 +126,7 @@ pub(crate) fn status(reply: Reply) -> io::Result<()> {
         | Reply::OpenApp(StoreControlOpenAppReply::Ok)
         | Reply::ChangeGrant(StoreControlChangeGrantReply::Ok)
         | Reply::Remove(StoreControlRemoveReply::Removed { .. })
-        | Reply::CreateSpace(StoreControlCreateSpaceReply::Ok)
-        | Reply::SetRole(StoreControlSetRoleReply::Ok) => Ok(()),
+        | Reply::CreateSpace(StoreControlCreateSpaceReply::Ok) => Ok(()),
         other => Err(io::Error::other(format!("store refused: {other:?}"))),
     }
 }
@@ -321,6 +326,42 @@ impl Manager {
 
     pub fn command(&self, run: u64, call: Call) -> io::Result<()> {
         status(self.control.rpc(run, call, self.times.command)?)
+    }
+
+    /// Decide something about the members of a space, see `Broker::govern`.
+    pub fn govern(&mut self, id: DatabaseId, space: u64, wish: &Wish) -> io::Result<Decision> {
+        let run = self.need_store(id)?;
+        let record = find_database(&self.state, &id);
+        let record = record.ok_or_else(|| io::Error::other("unknown database"))?;
+        let device = DeviceSecret::from_seed(record.device_seed.0);
+        for _ in 0..MAX_SIGNATURES {
+            let call = Call::Govern {
+                space,
+                wish: wish.into(),
+            };
+            let missing = match self.control.rpc(run, call, self.times.command)? {
+                Reply::Govern(StoreControlGovernReply::Sign {
+                    number,
+                    new_tag,
+                    removed,
+                }) => Missing {
+                    number,
+                    new_tag,
+                    removed,
+                },
+                other => return Err(io::Error::other(format!("store refused: {other:?}"))),
+            };
+            let (op, notices) = govern::sign(&self.person, &device, space, wish, &missing)?;
+            let call = Call::Decide { op, notices };
+            match self.control.rpc(run, call, self.times.command)? {
+                Reply::Decide(StoreControlDecideReply::Saved { number }) => {
+                    return Ok(Decision::Saved { number });
+                }
+                Reply::Decide(StoreControlDecideReply::Again) => {}
+                other => return Err(io::Error::other(format!("store refused: {other:?}"))),
+            }
+        }
+        Ok(Decision::Again)
     }
 
     fn installed_apps(&self, run: u64) -> io::Result<Vec<AppGrant>> {

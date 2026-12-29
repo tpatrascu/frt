@@ -33,6 +33,7 @@ use crate::housekeeping::Housekeeping;
 use crate::limits::Rate;
 use crate::own::{Known, Own, OwnTx, Role};
 use crate::seen::{Seen, Unseen};
+use crate::sync::Exchange;
 use crate::turns::{Source, Turns};
 
 /// Batches of an app that wait. The next one gets `Busy`.
@@ -94,6 +95,7 @@ pub(crate) struct Writer {
     races: AtomicU64,
     retries: AtomicU64,
     follower: Arc<Follower>,
+    sync: Arc<Exchange>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -103,6 +105,7 @@ impl Writer {
         limits: WriteLimits,
         housekeeping: Arc<Housekeeping>,
         follower: Arc<Follower>,
+        sync: Arc<Exchange>,
         on_reopen: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<Arc<Self>> {
         let writer = Arc::new(Self {
@@ -119,6 +122,7 @@ impl Writer {
             races: AtomicU64::default(),
             retries: AtomicU64::default(),
             follower,
+            sync,
             thread: Mutex::new(None),
         });
         writer.own.attach_writer(&writer);
@@ -316,7 +320,7 @@ impl Writer {
         if self.own.must_reopen() {
             return Err(Answer::Closed);
         }
-        // Until the batch is saved, neither rights nor roles can change.
+        // Until the batch is saved, the rights cannot change. Roles only change on this thread.
         let all_rights = self.own.keep_rights();
         let rights = all_rights.get(&app.id).filter(|_| !app.shared.is_removed());
         let rights = rights.ok_or(Answer::Revoked)?;
@@ -354,6 +358,7 @@ impl Writer {
             Err(Refusal::Conflict(conflict)) => Ok(T::conflict(conflict)),
             Err(Refusal::Rejected(reject)) => Ok(T::rejected(reject)),
             Err(Refusal::Closed) => Err(Answer::Closed),
+            Err(Refusal::Busy) => Err(Answer::Busy),
             Err(Refusal::App(err, original)) => {
                 let report = || match &original {
                     Some(cause) => app.log_error(&err, Some(cause)),
@@ -420,17 +425,24 @@ impl Writer {
         // change afterwards, so another transaction can continue.
         let saved = self.own.begin(0).saved(app, session)?;
         match saved.unwrap_or_default().knows(number) {
-            Known::Saved => {
-                let version = self.own.version();
-                return Ok(Submitted::Committed { version });
+            Known::Saved(change) => {
+                return Ok(Submitted::Committed {
+                    version: self.own.version(),
+                    change: Some(change),
+                });
             }
             Known::Forgotten => return Err(Reject::Forgotten.into()),
             Known::NotSaved => {}
         }
         for left in (0..=MAX_RACES).rev() {
-            let Some(ready) = self.work_out(call, batch)? else {
+            let Some(mut ready) = self.work_out(call, batch)? else {
                 break;
             };
+            let space = ready.tx.member.space;
+            if (self.sync).has_lost_entries(space, ready.tx.all())? {
+                return Err(Refusal::Busy);
+            }
+            ready.tx.sign(&mut ready.computed)?;
             let (computed, used) = (&ready.computed, ready.used_bytes);
             // Long rows that are hidden from the app take their time only here.
             let saved = (ready.tx).save(computed, app, (session, number), used, call.token);
@@ -442,13 +454,22 @@ impl Writer {
                     }
                     self.retries.fetch_add(1, Ordering::Relaxed);
                 }
-                saved => return Ok(Submitted::Committed { version: saved? }),
+                saved => {
+                    let (version, change) = (saved?, ready.computed.number());
+                    self.sync.saved(space, change);
+                    return Ok(Submitted::Committed {
+                        version,
+                        change: Some(change),
+                    });
+                }
             }
         }
         // The number is not remembered. If the batch comes again, it is as if it had arrived only
         // then.
-        let version = self.own.version();
-        Ok(Submitted::Committed { version })
+        Ok(Submitted::Committed {
+            version: self.own.version(),
+            change: None,
+        })
     }
 
     fn look(&self, call: &mut Call<'_>, batch: &ChangeBatch) -> Result<Previewed, Refusal> {
@@ -676,6 +697,8 @@ impl Outcome for Previewed {
 /// Why a batch is not saved.
 enum Refusal {
     Closed,
+    /// This device is the home and first has to learn again what it has decided before.
+    Busy,
     Conflict(Conflict),
     Rejected(Reject),
     /// The app no longer has the rights for a statement. The text says which, for the log.

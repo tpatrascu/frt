@@ -579,9 +579,17 @@ fn nothing_wakes_an_app_without_changes() {
     let (app, _channels) = store.start(1, 2, move |count| counted.store(count, Ordering::Relaxed));
     let mut live = app.live();
     let mut screen = Screen::new(&mut live, 0);
-    while screen.tasks.table.is_empty() || !matches!(live.take(&[], LONG), Taken::Nothing) {
+    while screen.tasks.table.is_empty() {
         if let Taken::Bundle(bundle) = live.next(&[], LONG) {
             screen.apply(bundle);
+        }
+    }
+    // The queries can arrive one after the other, and each one needs its first bundle.
+    loop {
+        match live.take(&[], LONG) {
+            Taken::Bundle(bundle) => screen.apply(bundle),
+            Taken::Later => {}
+            Taken::Nothing => break,
         }
     }
     thread::sleep(Duration::from_millis(100));
@@ -960,7 +968,10 @@ fn a_batch_keeps_its_number_until_somebody_answers() {
     let again = script.next();
     assert_eq!((submitted(&call), submitted(&again)), ((77, 2), (77, 2)));
     assert_eq!(call.0, again.0);
-    let saved = database::Reply::Submit(proto::DatabaseSubmitReply::Committed { version: 6 });
+    let saved = database::Reply::Submit(proto::DatabaseSubmitReply::Committed {
+        version: 6,
+        change: Some(1),
+    });
     let (_, payload, handles) = saved.encode(1).unwrap();
     service.reply_final(again.0, again.1, payload, handles);
     assert_eq!(second.join().unwrap().unwrap().version, Some(Version(6)));

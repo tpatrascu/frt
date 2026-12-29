@@ -93,6 +93,8 @@ struct OwnTables {
     removals: Ids,
     /// `(space, device, contact)`
     contacts: Ids,
+    /// `(space, number)`
+    refused: Ids,
 }
 
 const LOG_PAYLOAD: usize = 6;
@@ -289,6 +291,12 @@ impl FdbStore {
                 ],
                 2,
             )?,
+            refused: open_own(
+                &db,
+                "frt_refused",
+                &[("space", DataType::UInt64), ("number", DataType::UInt64)],
+                2,
+            )?,
         };
         Ok(Self {
             db,
@@ -312,6 +320,24 @@ impl FdbStore {
 
     pub fn schema(&self) -> &Schema {
         &self.schema
+    }
+
+    /// The numbers of all spaces that this device has, also of those that have stopped.
+    pub fn spaces(&self) -> Result<Vec<u64>> {
+        let txn = self.db.begin_owned_txn();
+        let mut rows = Vec::new();
+        for batch in txn.scan_all_arrow(self.own.space.table, None)? {
+            ExecBatch::new(batch.into_record_batch()).append_rows(&mut rows)?;
+        }
+        let _ = txn.finish_readonly();
+        let mut spaces = (rows.iter())
+            .map(|row| match row.first() {
+                Some(fdb::Value::UInt64(space)) => Ok(*space),
+                _ => Err(damaged("frt_space")),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        spaces.sort_unstable();
+        Ok(spaces)
     }
 
     /// Transactions on one space.
@@ -458,6 +484,7 @@ impl FdbStore {
             self.own.new_keys,
             self.own.removals,
             self.own.contacts,
+            self.own.refused,
             self.own.space,
         ] {
             let mut row_ids = Vec::new();
@@ -818,6 +845,17 @@ impl<'a> FdbTx<'a> {
         }
     }
 
+    /// The numbers of own changes that did not apply at their place in the log (`frt_refused`).
+    pub fn refused(&self) -> Result<Vec<u64>> {
+        let rows = self.own_rows(self.store.own.refused, 0, |_| true)?;
+        (rows.iter())
+            .map(|row| match row[..] {
+                [_, fdb::Value::UInt64(number)] => Ok(number),
+                _ => Err(damaged("frt_refused")),
+            })
+            .collect()
+    }
+
     /// Visible rows of this space in an own table, by the second (`UInt64`) column of its key.
     ///
     /// `goes_on` sees each row and tells whether to take it and go on.
@@ -1160,9 +1198,7 @@ impl<'a> FdbTx<'a> {
             let others = vec![
                 VarBytes(rec.person.0.into()),
                 VarBytes(rec.x25519.0.into()),
-                rec.cert
-                    .as_ref()
-                    .map_or(Null, |cert| VarBytes(cert.encode())),
+                VarBytes(rec.cert.encode()),
                 Bool(rec.active),
             ];
             self.put_values(own.devices, &key, others)?;
@@ -1204,6 +1240,11 @@ impl<'a> FdbTx<'a> {
                 }
                 None => self.delete_values(own.contacts, &key)?,
             }
+        }
+        for &number in &records.refused {
+            self.at(Point::Write)?;
+            let row = vec![UInt64(self.space), UInt64(number)];
+            self.txn_mut().insert(own.refused.table, row)?;
         }
         Ok(())
     }
@@ -1524,14 +1565,14 @@ pub(crate) fn decode_member_row(row: &[fdb::Value]) -> Result<(PersonKey, Role)>
 }
 
 pub(crate) fn decode_device_row(row: &[fdb::Value]) -> Result<(DeviceKey, DeviceRecord)> {
-    use fdb::Value::{Bool, Null, VarBytes};
+    use fdb::Value::{Bool, VarBytes};
 
     let [
         _,
         VarBytes(device),
         VarBytes(person),
         VarBytes(x25519),
-        cert,
+        VarBytes(cert),
         Bool(active),
     ] = row
     else {
@@ -1540,11 +1581,7 @@ pub(crate) fn decode_device_row(row: &[fdb::Value]) -> Result<(DeviceKey, Device
     let device = DeviceKey(bytes32(device).ok_or_else(|| damaged("frt_devices"))?);
     let person = PersonKey(bytes32(person).ok_or_else(|| damaged("frt_devices"))?);
     let x25519 = X25519Public(bytes32(x25519).ok_or_else(|| damaged("frt_devices"))?);
-    let cert = match cert {
-        Null => None,
-        VarBytes(bytes) => Some(DeviceCert::decode(bytes).map_err(|_| damaged("frt_devices"))?),
-        _ => return Err(damaged("frt_devices")),
-    };
+    let cert = DeviceCert::decode(cert).map_err(|_| damaged("frt_devices"))?;
     Ok((
         device,
         DeviceRecord {

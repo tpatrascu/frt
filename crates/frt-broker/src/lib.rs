@@ -7,6 +7,7 @@
 mod cgroups;
 mod events;
 pub use events::{AppEvent, AppEvents, AppStatus};
+mod govern;
 pub mod grants;
 pub mod install;
 pub mod life;

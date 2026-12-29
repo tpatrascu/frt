@@ -36,7 +36,6 @@ impl Pair {
             .unwrap()
             .id;
         b.create_space_numbered(other, 7).unwrap();
-        b.set_role(other, 7, Some(2)).unwrap();
         let mut manifest = uses();
         if background {
             manifest.push_str(BACKGROUND);

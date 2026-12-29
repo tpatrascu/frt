@@ -151,16 +151,14 @@ impl TestStore {
         }));
         store.0.with_running(|running| match running {
             Running::Here { store, .. } => {
-                store.create_space(SPACE, me().device()).unwrap();
+                store.create_space(SPACE).unwrap();
                 store
-                    .set_role(SPACE, me().person(), Some(Role::Writer))
+                    .pretend_role(SPACE, me().person(), Some(Role::Writer))
                     .unwrap();
             }
             Running::There(there) => {
                 let made = there.control.create_space(SPACE).unwrap();
                 assert!(matches!(made, StoreControlCreateSpaceReply::Ok), "{made:?}");
-                let set = there.control.set_role(SPACE, Some(1)).unwrap();
-                assert!(matches!(set, StoreControlSetRoleReply::Ok), "{set:?}");
             }
         });
         store

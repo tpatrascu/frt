@@ -491,7 +491,6 @@ fn writer(home: &Home, b: &Broker) -> (u64, [u8; 32]) {
     let app = install(b, home.pack("Tasks", 1, &writing(), QUERY));
     let db = b.state().unwrap().databases[0].id;
     b.create_space_numbered(db, 7).unwrap();
-    b.set_role(db, 7, Some(2)).unwrap();
     (app, db)
 }
 

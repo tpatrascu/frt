@@ -20,7 +20,9 @@ use frt_sandbox::{
 };
 
 use frt_ipc::Secret32;
+use frt_store::sync::Decision;
 use frt_sync::crypto::{ConnectionKey, PersonKey};
+use frt_sync::decide::Wish;
 
 use crate::{
     Broker, BrokerPaths,
@@ -327,11 +329,11 @@ impl Broker {
             m.command(run, Call::CreateSpace { space })
         })
     }
-    pub fn set_role(&self, id: DatabaseId, space: u64, role: Option<u8>) -> io::Result<()> {
-        self.manage(move |m| {
-            let run = m.need_store(id)?;
-            m.command(run, Call::SetRole { space, role })
-        })
+    /// Decide something about the members or devices of a space, as the person who uses this
+    /// computer. If other changes are faster each time, the answer is [`Decision::Again`]. Everywhere
+    /// but on the home of the space, the decision can still be refused later.
+    pub fn govern(&self, id: DatabaseId, space: u64, wish: Wish) -> io::Result<Decision> {
+        self.manage(move |m| m.govern(id, space, &wish))
     }
     /// Limits for all processes of an app, or `None` for the usual ones. The weight and the time for
     /// unread changes count at once, memory and threads from the next start.

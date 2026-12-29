@@ -26,6 +26,7 @@ use frt_store::bundle::Change;
 use frt_store::client::{Connection, LiveGroup, connect};
 use frt_sync::change::Op;
 use frt_sync::crypto::{DeviceSecret, PersonSecret};
+use frt_sync::governance::{GovOp, Role, SignedGovOp};
 use frt_sync::identity::DeviceCert;
 use frt_sync::value::{Row, Value};
 
@@ -317,6 +318,75 @@ fn committed(app: &Connection, number: u64, steps: Vec<BatchStep>) {
     );
 }
 
+/// The store never signs, and takes only a signature for what it was asked last.
+fn decisions(ctrl: &mut Control, person: &PersonSecret, device: &DeviceSecret) {
+    let bea = PersonSecret::from_seed([2; 32]).public();
+    let add = |space| Call::Govern {
+        space,
+        wish: Wish::AddMember {
+            person: bea.0.to_vec(),
+            role: 1,
+        },
+    };
+    let sign = |by: &PersonSecret, number, role| {
+        let op = GovOp::AddMember { person: bea, role };
+        let op = SignedGovOp::sign(7, by, device.public(), number, op).encode();
+        let notices = Vec::new();
+        Call::Decide { op, notices }
+    };
+    let refused = |reply| {
+        matches!(
+            reply,
+            Reply::Govern(StoreControlGovernReply::Refused { .. })
+                | Reply::Decide(StoreControlDecideReply::Refused { .. })
+        )
+    };
+    // Nothing was asked, there is no such space, and no such role.
+    assert!(refused(ctrl.call(sign(person, 1, Role::Writer))));
+    assert!(refused(ctrl.call(add(8))));
+    assert!(refused(ctrl.call(Call::Govern {
+        space: 7,
+        wish: Wish::SetRole {
+            person: person.public().0.to_vec(),
+            role: 3,
+        },
+    })));
+    let stranger = PersonSecret::from_seed([3; 32]);
+    let wrong = [
+        sign(&stranger, 1, Role::Writer),
+        sign(person, 1, Role::Owner),
+        sign(person, 2, Role::Writer),
+        Call::Decide {
+            op: vec![1; 40],
+            notices: Vec::new(),
+        },
+    ];
+    for wrong in wrong {
+        let missing = ctrl.call(add(7));
+        let Reply::Govern(StoreControlGovernReply::Sign {
+            number: 1,
+            new_tag: None,
+            removed,
+        }) = missing
+        else {
+            panic!("{missing:?}");
+        };
+        assert!(removed.is_empty());
+        assert!(refused(ctrl.call(wrong)));
+        // The question is used up.
+        assert!(refused(ctrl.call(sign(person, 1, Role::Writer))));
+    }
+    ctrl.call(add(7));
+    let saved = ctrl.call(sign(person, 1, Role::Writer));
+    assert!(
+        matches!(
+            saved,
+            Reply::Decide(StoreControlDecideReply::Saved { number: 1 })
+        ),
+        "{saved:?}"
+    );
+}
+
 #[test]
 fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
     use Value::{Bool, Text, UInt64 as U};
@@ -366,13 +436,7 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             ctrl.call(Call::CreateSpace { space: 7 }),
             Reply::CreateSpace(StoreControlCreateSpaceReply::Ok)
         ));
-        assert!(matches!(
-            ctrl.call(Call::SetRole {
-                space: 7,
-                role: Some(2)
-            }),
-            Reply::SetRole(StoreControlSetRoleReply::Ok)
-        ));
+        decisions(ctrl, &person, &DeviceSecret::from_seed([9; 32]));
         for app_id in [1, 2] {
             let reply = ctrl.call(Call::Install {
                 app_id,

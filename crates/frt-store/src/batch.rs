@@ -63,7 +63,12 @@ pub enum Submitted {
     /// Saved on this device. Every query whose version is at least this one shows it.
     ///
     /// For a repeated batch, the version can be later than the one that it was saved with.
-    Committed { version: u64 },
+    Committed {
+        version: u64,
+        /// Its number among the own changes of its space, see
+        /// [`SpaceState`](crate::sync::SpaceState). `None` if its statements found nothing to do.
+        change: Option<u64>,
+    },
     /// The rows are different from what the batch says. Nothing was saved.
     Conflict(Conflict),
     /// The batch cannot be saved as it is, whatever the rows are. Nothing was saved.

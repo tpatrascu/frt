@@ -138,6 +138,16 @@ record AppGrant {
     grant: StoreGrant,
 }
 
+// What an owner decides about a space. Keys and certificates are as in frt-sync.
+// Reader = 0, Writer = 1, Owner = 2.
+union Wish {
+    AddMember(person: bytes, role: u8),
+    SetRole(person: bytes, role: u8),
+    RemoveMember(person: bytes),
+    AddDevice(cert: bytes),
+    RemoveDevice(person: bytes, device: bytes),
+}
+
 // db_names lists the local database names declared in the manifest.
 // An unscoped queries.sql is valid only for a single declared database.
 interface StoreControl @1 {
@@ -151,8 +161,14 @@ interface StoreControl @1 {
     // never gets the key of the person.
     Open(schema: handle<file>, device_seed: secret32, cert: bytes) -> Ok | Refused(reason: text)
     CreateSpace(space: u64) -> Ok | Refused(reason: text)
-    // Local role numbers match the store. Reader = 0, Writer = 1, Owner = 2, absent removes.
-    SetRole(space: u64, role: u8?) -> Ok | Refused(reason: text)
+    // The first half of a decision. The store says what is missing for the signature: the number of
+    // the change, the tag of the new epoch, and which devices are told that they were removed. The
+    // broker already knows everything else, and takes nothing else from the store.
+    Govern(space: u64, wish: Wish) -> Sign(number: u64, new_tag: bytes?, removed: [bytes]) | Refused(reason: text)
+    // The second half, for the last `Govern`. `op` and `notices` are a SignedGovOp and the
+    // RemovedNotices of frt-sync. After Again, another change has taken the number, and all of it
+    // begins again.
+    Decide(op: bytes, notices: [bytes]) -> Saved(number: u64) | Again | Refused(reason: text)
     Apps() -> Installed(apps: [AppGrant]) | Refused(reason: text)
     Install(app_id: u64, grant: StoreGrant, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
     ChangeGrant(app_id: u64, grant: StoreGrant) -> Ok | Refused(reason: text)

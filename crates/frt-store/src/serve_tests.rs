@@ -50,8 +50,10 @@ fn begin(grant: &Grant, asked: &[&str], live: &[Query]) -> Test {
     };
     let schema = schema_with_titles(1 << 20);
     let store = Store::open_unsynced(dir.path(), schema, ME.clone(), settings).unwrap();
-    store.create_space(7, ME.device()).unwrap();
-    store.set_role(7, ME.person(), Some(Role::Owner)).unwrap();
+    store.create_space(7).unwrap();
+    store
+        .pretend_role(7, ME.person(), Some(Role::Owner))
+        .unwrap();
     fill(&store);
     let package = Package {
         queries: &queries(asked),

@@ -12,7 +12,7 @@ use crate::answer::Answer;
 use crate::app::Query;
 use crate::errors::Error;
 use crate::grant::{AppId, Grant, Limits, TableGrant};
-use crate::own::{Identity, Role};
+use crate::own::{Identity, Role, TestSpace};
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 use crate::test_store::{
@@ -688,17 +688,22 @@ fn roles_are_kept_for_each_space() {
     let dir = TempDir::new();
     let store = open(dir.path());
     let (ana, bob) = (ME.person(), PersonKey::from_u64_id(u64::MAX));
-    store.set_role(7, ana, Some(Role::Owner)).unwrap();
-    store.set_role(7, bob, Some(Role::Writer)).unwrap();
-    store.set_role(7, bob, Some(Role::Reader)).unwrap();
-    store.set_role(8, bob, Some(Role::Writer)).unwrap();
+    let home = Identity::for_tests(2);
+    for space in [7, 8] {
+        let new = TestSpace::at(&home, &ME);
+        store.create_test_space(space, new).unwrap();
+    }
+    store.pretend_role(7, ana, Some(Role::Owner)).unwrap();
+    store.pretend_role(7, bob, Some(Role::Writer)).unwrap();
+    store.pretend_role(7, bob, Some(Role::Reader)).unwrap();
+    store.pretend_role(8, bob, Some(Role::Writer)).unwrap();
     drop(store);
     let store = open(dir.path());
     assert_eq!(store.role(7, ana), Ok(Some(Role::Owner)));
     assert_eq!(store.role(7, bob), Ok(Some(Role::Reader)));
     assert_eq!(store.role(8, bob), Ok(Some(Role::Writer)));
     assert_eq!(store.role(8, ana), Ok(None));
-    store.set_role(8, bob, None).unwrap();
+    store.pretend_role(8, bob, None).unwrap();
     assert_eq!(store.role(8, bob), Ok(None));
 }
 
@@ -791,15 +796,15 @@ fn spaces_can_have_any_number() {
     let sql = ["SELECT space, title FROM tasks ORDER BY space"];
     let app = store.install(AppId(1), &grant, &queries(&sql)).unwrap();
     for space in spaces {
-        store.create_space(space, ME.device()).unwrap();
+        store.create_space(space).unwrap();
         store
-            .set_role(space, ME.person(), Some(Role::Owner))
+            .pretend_role(space, ME.person(), Some(Role::Owner))
             .unwrap();
         assert_eq!(store.role(space, ME.person()), Ok(Some(Role::Owner)));
         store.own().run(&format!(
             "INSERT INTO tasks (space, id, title) VALUES ({space}, 1, 'Paint')"
         ));
-        assert!(store.create_space(space, ME.device()).is_err());
+        assert!(store.create_space(space).is_err());
     }
     let seen = ask(&app, 0, &[]).unwrap();
     let mut expected = spaces[..3].to_vec();
