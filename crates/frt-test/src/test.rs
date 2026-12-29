@@ -8,6 +8,7 @@ use frt_store::own::Role;
 use frt_store::sync::SpaceState;
 use frt_sync::decide::Wish;
 
+use crate::choice::Choices;
 use crate::conflict::Conflict;
 use crate::device::Device;
 use crate::rights::OtherApp;
@@ -28,7 +29,8 @@ impl Test {
             path: schema.path,
             text: schema.text,
         };
-        Self::with(World::new(&database, None))
+        let choices = Rc::new(Choices::new(None, false, None));
+        Self::with(World::new(&database, None, choices, Rc::default()))
     }
 
     pub(crate) fn with(world: World) -> Self {
@@ -188,6 +190,21 @@ impl Test {
     pub fn same_everywhere(&mut self) {
         self.world.settle();
         self.world.compare();
+    }
+
+    /// Disturb this test only from here on. Before, everything happens as in the simple run, which is
+    /// always the first one. Without this call, a test with `#[frt::test]` is disturbed from its
+    /// beginning, and one without it never.
+    ///
+    /// Between two lines, a run lets time pass or not. Messages come later or twice, connections break
+    /// for a moment, stores end and start again, and clocks are wrong by up to a day. A device that the
+    /// test has disconnected or stopped stays so.
+    pub fn shuffle(&mut self) {
+        self.world.shuffle();
+    }
+
+    pub(crate) fn is_shuffled(&self) -> bool {
+        self.world.shuffled.get()
     }
 
     /// Do not connect everybody at the end of this test to compare their rows.

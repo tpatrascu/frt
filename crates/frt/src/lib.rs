@@ -41,6 +41,10 @@ pub use frt_app_macros::app;
 /// }
 /// ```
 ///
+/// It runs 20 times, and each time after the first one, something else is disturbed: messages come
+/// late, connections break, stores end and start again. `runs = 1000` or `FRT_RUNS=1000` tries more. A
+/// run that fails tells its story, and how to repeat it.
+///
 /// `home = bob` lets Bob's device decide the order, instead of the first one. In an app with several
 /// databases in `frt.toml`, `database = tasks` says which one the test is about. Without `frt.toml`,
 /// `schema = "path"` names another file than `schema.sql`.

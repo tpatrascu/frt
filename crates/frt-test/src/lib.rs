@@ -22,13 +22,21 @@
 //! the network and the clock are not real: messages wait in a queue until the test lets time pass, for
 //! example with [`Test::settle`]. Until then, a device shows older rows, as in real life.
 //!
+//! **A test with `#[frt::test]` runs 20 times.** Only the first run is as simple as that. In the others,
+//! time passes between two lines or not, messages come later or twice, connections break for a moment,
+//! stores end and start again, and clocks are wrong. If one of them fails, everything that is not
+//! necessary for that is left out, and the message tells the rest as a story. See [`Test::shuffle`].
+//!
 //! At the end of a test with `#[frt::test]`, everybody is connected, and all devices of a space must
 //! have the same rows. See [`Test::may_end_different`].
 
+mod choice;
 mod conflict;
 mod device;
 mod rights;
 mod run;
+mod shrink;
+mod story;
 mod test;
 mod world;
 
@@ -44,6 +52,7 @@ pub use test::Test;
 /// Only for the code that the macros write.
 #[doc(hidden)]
 pub mod private {
-    pub use crate::run::{Outcome, Setup, run};
+    pub use crate::run::{Failure, Outcome, Setup, find, messages, run};
+    pub use crate::story::Arrived;
     pub use crate::world::Database;
 }

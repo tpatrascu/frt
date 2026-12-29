@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{TempDir, cargo, files, frt, new_app, run};
+use common::{TempDir, cargo, cargo_home, files, frt, new_app, run, target};
 
 #[test]
 fn a_new_app_works() {
@@ -27,6 +27,39 @@ fn a_new_app_works() {
     let tested = run(&mut cargo(&app), &["test", "--offline"], "").success();
     assert!(!tested.err.contains("warning"), "{}", tested.err);
     assert!(tested.out.contains("3 passed"), "{}", tested.out);
+
+    // The same with more orders in several processes, and a summary.
+    let test = |arguments: &[&str]| {
+        let mut command = frt(&folder.0.join("config"));
+        command
+            .current_dir(&app)
+            .env("CARGO", env!("CARGO"))
+            .env("CARGO_HOME", cargo_home())
+            .env("CARGO_NET_OFFLINE", "true")
+            .env("CARGO_TARGET_DIR", target())
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env_remove("RUSTFLAGS");
+        run(&mut command, &[&["test"], arguments].concat(), "")
+    };
+    let more = test(&["--runs", "60"]).success();
+    let summary = "\n1 test with devices, 60 runs, ";
+    assert!(more.out.contains(summary), "{}", more.out);
+    let none = test(&["a_finished_task"]).success();
+    assert!(none.out.contains("No test with devices"), "{}", none.out);
+
+    // Now the test expects something wrong.
+    let file = app.join("tests/tasks.rs");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let wrong = text.replace("Some(ana.id)", "Some(bob.id)");
+    assert_ne!(wrong, text);
+    std::fs::write(&file, wrong).unwrap();
+    let failed = test(&["two_people"]);
+    let how = "failed: frt test two_people_claim_the_same_task   (without any disturbance)";
+    assert!(failed.out.contains(how), "{}", failed.out);
+    let story = "Bob   claim_task(id: TaskId { space: 1, id: 1 }, me: 2)";
+    assert!(failed.out.contains(story), "{}", failed.out);
+    assert_eq!(failed.failure(), "not all tests have passed");
+    std::fs::write(&file, text).unwrap();
 
     // Without the broker, it says where it belongs.
     let started = run(&mut cargo(&app), &["run", "--offline", "--quiet"], "");

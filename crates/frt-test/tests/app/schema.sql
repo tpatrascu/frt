@@ -15,3 +15,10 @@ CREATE TABLE names (
     UNIQUE (space, name),
     PRIMARY KEY (space, person)
 );
+
+CREATE TABLE notes (
+    space    BIGINT UNSIGNED,
+    id       BIGINT UNSIGNED,
+    at       TIMESTAMP NOT NULL,
+    PRIMARY KEY (space, id)
+);

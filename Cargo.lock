@@ -1366,6 +1366,7 @@ dependencies = [
 name = "frt-test"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fdb",
  "frt-app",
  "frt-app-macros",

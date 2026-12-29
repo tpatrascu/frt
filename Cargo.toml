@@ -56,7 +56,11 @@ sqlparser = { version = "0.64", features = ["visitor"] }
 [profile.release]
 overflow-checks = true
 
-# Otherwise a password takes seconds in tests.
+# Otherwise a password takes seconds in tests, and signatures need most of the time of each test with
+# several devices.
 [profile.dev.package]
 argon2 = { opt-level = 3 }
 blake2 = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+sha2 = { opt-level = 3 }

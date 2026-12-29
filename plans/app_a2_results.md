@@ -1,6 +1,6 @@
 # App library A2 results
 
-Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to D and F are described here. E, G and H are not implemented.
+Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to F are described here. G and H are not implemented.
 
 ## Phase A — Tool, new project, key
 
@@ -139,3 +139,30 @@ The package has 9.7 MB. Linking needs 1.8 GB of memory.
 - `frt-test` is no part of `frt`, `frt-cli` or the broker (`cargo tree -e normal,build`).
 - **All tests of the workspace,** `fmt`, `clippy`, the tests of `frt-app` with a store in its process, and 2,000 runs of `app-views` pass. `frt-store`, `frt-sync` and `frt-sim` ran in a release build, all others in a debug build.
 - Six tests that measure time failed first, next to compilers and other tests, and passed when they ran again with less load: `fair_use` and `crash_200_kills` of `frt-server`, `no_limit_can_be_exceeded_alone` of `frt-store`, `portions_of_a_new_space_give_views_more_time` of `frt-sync`, and `memory_pressure_ends_the_apps_that_were_hidden_longest` and `real_frt_store_runs_in_store_sandbox_with_zero_refused_syscalls` of `frt-broker`. The last one failed twice in a row, and then passed three times on a quiet computer.
+
+## Phase E — Shuffling
+
+### Choices
+
+- **It is repeatable,** because the test waits after each message until the stores have nothing left to do (point 2 of the plan). The same seed gave the same list of messages 1,000 times. The hash of a message leaves out what is random by purpose: signatures and encrypted contents. The numbers and hashes of the log are in it.
+- **Each choice depends only on the seed, on what it is about, and on how often the same was asked before** ([`choice.rs`](../crates/frt-test/src/choice.rs)). So leaving out one disturbance changes the others as little as possible.
+- **Each run leaves out some kinds of disturbance completely** and has others rarely or often. Otherwise a run with everything would hide mistakes that need something to work.
+- **Between two lines of a test, time can pass.** "Everything between the lines is free" ([D5](app_a2_plan.md#4-decisions)). This finds most of the ten mistakes, because one device then sees only a part of what another one did. A test that needs a message not to have arrived must disconnect the device.
+- **Shortening first tries each disturbance alone,** because nearly all failures need only one. Only then it leaves out halves, as planned. It tries up to eight runs at the same time. Without both, 10 s were not enough in a debug build on a busy computer.
+- **Processes only with `frt test`,** as decided. The test itself starts them and gives each a part of the runs. The earliest run that fails counts, so the result does not depend on their number. Below 20 runs per process, they do not help.
+- **A run that fails only once** is reported as such: something in the test itself is random.
+- **The libraries for signatures are optimized in debug builds** too, here and in apps from `frt new`. They needed most of the time of a test. Optimizing fdb as well would make the runs 2.4 times as fast, but takes over 6 minutes to compile (next to other work), so I left it out.
+
+### Verification
+
+- **The example passes in 1,000 runs in 23 s,** in a release build with 14 processes, next to a compiler. In a debug build, it took 95 s. The 20 runs of a normal `cargo test` take 6 s for this test in a debug build.
+- **[Ten apps with one typical mistake each](../crates/frt-test/tests/mistakes.rs)** are found in run 2 to 31. All of them pass the simple run. Eight stories need one disturbance and two need two. The longest has 7 lines. A correct app with the same commands passed 600 runs.
+- A failure takes 4 s from the start of the test until its story, in a debug build.
+- 1, 2 and 5 processes give the same story, and the seed at its end repeats it ([tests](../crates/frt-test/tests/shuffling.rs)).
+- `frt test` in a new app shares 60 runs, writes the summary, and names a test that fails.
+- **Four planted mistakes** in the library are noticed: losing a message without its connection, `settle` that ends too early, the real clock, and connecting a device that the test has disconnected. The last one needed a better test first. The complete list belongs to phase G.
+- **All checks as in phase D** pass. `no_limit_can_be_exceeded_alone` and `memory_pressure_ends_the_apps_that_were_hidden_longest` failed again next to other programs, and passed alone.
+
+### Open
+
+- [Section 13](app_a2_plan.md#13-checks-for-every-phase) of the plan wants `--test app-world` from phase E on, but phase G builds it. So it did not run.

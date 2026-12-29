@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use proc_macro2::{Ident, Span, TokenStream};
 use quote::quote;
 use syn::parse::{Parse, ParseStream};
-use syn::{ItemFn, LitStr, Token};
+use syn::{ItemFn, LitInt, LitStr, Token};
 
 use crate::app::names;
 use crate::source;
@@ -13,6 +13,8 @@ use crate::source;
 /// What stands in the parentheses.
 #[derive(Default)]
 pub struct Options {
+    /// How many orders are tried.
+    runs: Option<LitInt>,
     /// The person whose device is the home.
     home: Option<Ident>,
     /// One of the databases in `frt.toml`.
@@ -28,12 +30,20 @@ impl Parse for Options {
             let name: Ident = input.parse()?;
             input.parse::<Token![=]>()?;
             let twice = match name.to_string().as_str() {
+                "runs" => {
+                    let runs: LitInt = input.parse()?;
+                    if runs.base10_parse::<u32>()? == 0 {
+                        let text = "a test needs at least one run";
+                        return Err(syn::Error::new(runs.span(), text));
+                    }
+                    options.runs.replace(runs).is_some()
+                }
                 "home" => options.home.replace(input.parse()?).is_some(),
                 "database" => options.database.replace(input.parse()?).is_some(),
                 "schema" => options.schema.replace(input.parse()?).is_some(),
                 _ => {
-                    let text = "the options are `home = bob`, `database = tasks` and \
-                                `schema = \"path/to/schema.sql\"`";
+                    let text = "the options are `runs = 1000`, `home = bob`, `database = tasks` \
+                                and `schema = \"path/to/schema.sql\"`";
                     return Err(syn::Error::new(name.span(), text));
                 }
             };
@@ -62,13 +72,13 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
     let (database, path) = database(options)?;
     // Shows errors in the schema, with their place.
     source::load(Some(&path))?;
-    let home = match &options.home {
-        Some(person) => {
-            let person = person.to_string();
-            quote!(::core::option::Option::Some(#person))
-        }
+    let option = |value: Option<TokenStream>| match value {
+        Some(value) => quote!(::core::option::Option::Some(#value)),
         None => quote!(::core::option::Option::None),
     };
+    let home = options.home.as_ref().map(ToString::to_string);
+    let home = option(home.map(|person| quote!(#person)));
+    let runs = option(options.runs.as_ref().map(|runs| quote!(#runs)));
     // `#[ignore]`, `#[should_panic]` and `#[cfg]` belong to the test, not to the function in it.
     let attributes = std::mem::take(&mut function.attrs);
     let name = &function.sig.ident;
@@ -80,6 +90,7 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
 
             ::__frt_test::private::run(
                 &::__frt_test::private::Setup {
+                    name: ::core::concat!(::core::module_path!(), "::", ::core::stringify!(#name)),
                     database: ::__frt_test::private::Database {
                         name: #database,
                         path: #path,
@@ -88,6 +99,7 @@ pub fn expand(options: &Options, mut function: ItemFn) -> syn::Result<TokenStrea
                         ),
                     },
                     home: #home,
+                    runs: #runs,
                 },
                 #name,
             );
@@ -165,8 +177,9 @@ mod tests {
         let parse = |text: &str| error(syn::parse_str::<Options>(text));
         assert!(parse("homes = bob").contains("the options are"));
         assert!(parse("home = bob, home = ana").contains("twice"));
+        assert!(parse("runs = 0").contains("at least one"));
         assert!(parse("database = a, schema = \"b.sql\"").contains("Leave one out"));
-        syn::parse_str::<Options>("home = bob, database = tasks,").unwrap();
+        syn::parse_str::<Options>("runs = 1000, home = bob, database = tasks,").unwrap();
     }
 
     #[test]

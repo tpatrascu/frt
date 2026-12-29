@@ -395,7 +395,26 @@ fn two_people_claim_the_same_task(t: &mut Test) -> frt::Result<()> {
 | `same_everywhere()` | All devices have the same rows. This happens at the end of each test by itself, after everybody is connected, unless the test calls `may_end_different()` |
 | `app::<Reports>(&ana)` | Another app at the same store, with the needs that it names. So a developer notices a missing right |
 
-`t.shuffle()` repeats a test with other orders of messages, delays and crashes. Clicks and texts can be simulated through the element tree.
+**`#[frt::test]` runs each test 20 times,** `#[frt::test(runs = 1000)]` or `FRT_RUNS=1000` more often. The first run is always the simple one. In all others, something is disturbed: time passes between two lines, messages come later or twice, connections break for a moment, stores end and start again, and clocks are wrong by up to a day. Most runs disturb only a little.
+
+- **A disturbance never contradicts the test.** A device that the test has disconnected or stopped stays so. But between two lines, everything can happen: whoever needs that a message has not arrived yet must disconnect the device.
+- **`t.shuffle()`** in a test means that everything before it stays undisturbed.
+- **A run that fails is made as short as possible,** until each remaining disturbance is necessary. Its story says what happened, and how to repeat exactly this run:
+
+```text
+looks_whether_a_title_is_free failed in run 2 of 1000
+
+  Ana          create_task(id: TaskId { space: 1, id: 1 }, title: "Paint")   saved as 1
+  Ana -> Bob   log 1                                                         arrives 868 ms later
+  Bob          create_task(id: TaskId { space: 1, id: 2 }, title: "Paint")   saved as 1
+  assertion `left == right` failed: two tasks have the same title, left: 2, right: 1        tests/claims.rs:203
+
+Repeat: FRT_SEED=0x293038df cargo test looks_whether_a_title_is_free
+```
+
+**`frt test`** runs `cargo test`, shares the runs of a test between several processes, and writes a summary. `--runs 1000` and `--seed 0x293038df` do the same as the variables. The result does not depend on the number of processes.
+
+Clicks and texts will be simulated through the element tree.
 
 | Command | Does |
 | --- | --- |

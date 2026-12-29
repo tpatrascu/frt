@@ -31,8 +31,10 @@ use frt_sync::message::{Message, WireMessage};
 use frt_sync::snapshot::SnapshotReceiver;
 use frt_sync::tx_fdb::FdbStore;
 
+use crate::choice::{Choices, Kind};
 use crate::conflict::Conflict;
 use crate::rights::{Installed, grant};
+use crate::story::{Story, name};
 
 /// Unix time in milliseconds at the beginning of each test.
 const BEGIN_MS: u64 = 1_800_000_000_000;
@@ -63,7 +65,16 @@ pub(crate) struct World {
     links: RefCell<BTreeSet<(usize, usize)>>,
     wire: RefCell<Vec<Letter>>,
     letters: Cell<u64>,
+    letters_arrived: Cell<u64>,
     rules: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// Connections that are broken for a moment, and until when.
+    broken: RefCell<BTreeMap<(usize, usize), u64>>,
+    /// When the last message of a pair arrives. Those after it cannot be faster.
+    last_due: RefCell<BTreeMap<(usize, usize), u64>>,
+    choices: Rc<Choices>,
+    story: Rc<Story>,
+    /// The test has called `shuffle`.
+    pub shuffled: Cell<bool>,
     /// A rule is running, so nothing may change.
     looking: Cell<bool>,
     pub compare_at_end: Cell<bool>,
@@ -84,6 +95,8 @@ struct Letter {
     /// When it arrives, and its number for those with the same time.
     due: (u64, u64),
     message: WireMessage,
+    /// It has arrived once already.
+    again: bool,
 }
 
 /// The device of a person.
@@ -94,6 +107,8 @@ struct Node {
     identity: Identity,
     /// Unix time in milliseconds.
     clock: Arc<AtomicU64>,
+    /// How much longer each message to it needs.
+    slow_ms: Cell<u64>,
     events: Arc<Mutex<Vec<SyncEvent>>>,
     /// The test wants it to be connected.
     connected: Cell<bool>,
@@ -123,17 +138,47 @@ pub(crate) struct App {
     pub refused: Vec<String>,
 }
 
+/// Time between two lines of a test. The story also needs it if a rule fails meanwhile.
+struct Passing<'a> {
+    world: &'a World,
+    ms: u64,
+    /// So many messages had arrived before.
+    before: u64,
+}
+
+impl Drop for Passing<'_> {
+    fn drop(&mut self) {
+        let count = self.world.letters_arrived.get() - self.before;
+        // Otherwise nobody notices that time has passed.
+        if count > 0 {
+            let messages = match count {
+                1 => "1 message arrives".into(),
+                _ => format!("{count} messages arrive"),
+            };
+            let what = format!("{} pass", time(self.ms));
+            self.world.story.add("", what, messages);
+        }
+    }
+}
+
 /// What happens next.
 enum Next {
     /// The message at this place in the queue arrives.
     Letter(usize),
     /// Something is due in the store of this device.
     Timer(usize),
+    /// This connection works again.
+    Repaired((usize, usize)),
 }
 
 impl World {
     #[track_caller]
-    pub fn new(database: &Database, home: Option<&'static str>) -> Self {
+    pub fn new(
+        database: &Database,
+        home: Option<&'static str>,
+        choices: Rc<Choices>,
+        story: Rc<Story>,
+    ) -> Self {
         let schema = AppSchema::parse(database.text).and_then(|schema| store_schema(&schema));
         let schema = schema.unwrap_or_else(|err| panic!("{}: {err}", database.path));
         Self {
@@ -147,7 +192,13 @@ impl World {
             links: RefCell::default(),
             wire: RefCell::default(),
             letters: Cell::new(0),
+            letters_arrived: Cell::new(0),
             rules: RefCell::default(),
+            broken: RefCell::default(),
+            last_due: RefCell::default(),
+            choices,
+            story,
+            shuffled: Cell::new(false),
             looking: Cell::new(false),
             compare_at_end: Cell::new(true),
         }
@@ -192,8 +243,58 @@ impl World {
         let app = Installed::everything(&self.schema, &self.schema_id);
         node.installed.borrow_mut().push(app);
         self.nodes.borrow_mut().push(Rc::new(node));
+        self.disturb_device(at);
         self.open(at);
+        // Otherwise each start would repeat how all tables were created. That needs most of the time.
+        let saved = self.with_store(at, |store| {
+            store.run_unlimited(Box::new(|db| db.checkpoint()))
+        });
+        if let Some(Err(err)) = saved {
+            panic!("cannot save the new store of {name}: {err}");
+        }
         at
+    }
+
+    /// What is wrong with a device all the time.
+    fn disturb_device(&self, at: usize) {
+        let node = self.node(at);
+        if let Some(amount) = self.choices.ask(Kind::Clock, (at, 0)) {
+            let wrong = amount.clock_ms();
+            let clock = node.clock.load(Ordering::Acquire);
+            let clock = clock.saturating_add_signed(wrong);
+            node.clock.store(clock, Ordering::Release);
+            let minutes = wrong / 60_000;
+            let how = if minutes < 0 { "behind" } else { "ahead" };
+            let (hours, minutes) = (minutes.abs() / 60, minutes.abs() % 60);
+            let note = format!("{hours} h {minutes} min {how}");
+            self.story.add(&node.name, "has a wrong clock", note);
+        }
+        if let Some(amount) = self.choices.ask(Kind::Slow, (at, 0)) {
+            node.slow_ms.set(amount.ms());
+            let note = format!("{} later each time", time(amount.ms()));
+            self.story.add(&node.name, "gets its messages", note);
+        }
+    }
+
+    pub fn shuffle(&self) {
+        self.shuffled.set(true);
+        if !self.choices.active.replace(true) {
+            (0..self.nodes.borrow().len()).for_each(|at| self.disturb_device(at));
+        }
+    }
+
+    /// Between two lines of a test, time can pass or not.
+    #[track_caller]
+    fn next_line(&self) {
+        self.changes();
+        if let Some(amount) = self.choices.ask(Kind::Pass, (0, 0)) {
+            let _passing = Passing {
+                world: self,
+                ms: amount.ms(),
+                before: self.letters_arrived.get(),
+            };
+            self.play(Some(self.now.get() + amount.ms()));
+        }
     }
 
     /// Begin a space that all of these already have. The first one is the home and the owner, unless
@@ -401,9 +502,8 @@ impl World {
         let (meet, part): (Vec<_>, Vec<_>) = pairs.partition(|&(a, b)| self.can_meet(a, b));
         for (a, b) in part {
             if self.links.borrow_mut().remove(&(a, b)) {
-                self.wire.borrow_mut().retain(|letter| {
-                    (letter.from.min(letter.to), letter.from.max(letter.to)) != (a, b)
-                });
+                (self.wire.borrow_mut()).retain(|letter| pair(letter.from, letter.to) != (a, b));
+                (self.last_due.borrow_mut()).retain(|&(from, to), _| pair(from, to) != (a, b));
                 for (at, other) in [(a, b), (b, a)] {
                     if self.is_running(at) {
                         let other = self.node(other).identity.device();
@@ -433,27 +533,31 @@ impl World {
         let mut spaces = spaces.iter();
         is_there(a)
             && is_there(b)
+            && !self.broken.borrow().contains_key(&pair(a, b))
             && spaces.any(|space| space.nodes.contains(&a) && space.nodes.contains(&b))
     }
 
     #[track_caller]
     pub fn set_connected(&self, at: usize, connected: bool) {
-        self.changes();
+        self.next_line();
         let node = self.node(at);
         if node.connected.replace(connected) != connected {
+            let what = if connected { "connects" } else { "disconnects" };
+            self.story.add(&node.name, what, "");
             self.renew_links();
         }
     }
 
     #[track_caller]
     pub fn stop(&self, at: usize) {
-        self.changes();
+        self.next_line();
         let node = self.node(at);
         assert!(
             !node.stopped.replace(true),
             "the store of {} is stopped already",
             node.name
         );
+        self.story.add(&node.name, "stops", "");
         self.renew_links();
         self.close(at);
     }
@@ -467,6 +571,19 @@ impl World {
             "the store of {} is running already",
             node.name
         );
+        self.story.add(&node.name, "starts", "");
+        self.open(at);
+        self.renew_links();
+    }
+
+    /// End a store and start it again, as after a crash or a restart of the computer.
+    fn restart(&self, at: usize) {
+        let node = self.node(at);
+        self.story.add(&node.name, "ends and starts again", "");
+        node.stopped.set(true);
+        self.renew_links();
+        self.close(at);
+        node.stopped.set(false);
         self.open(at);
         self.renew_links();
     }
@@ -484,16 +601,34 @@ impl World {
 
     /// A message to somebody who cannot be reached is lost.
     fn post(&self, from: usize, to: usize, message: WireMessage) {
-        if self.links.borrow().contains(&(from.min(to), from.max(to))) {
-            let number = self.letters.get();
-            self.letters.set(number + 1);
-            self.wire.borrow_mut().push(Letter {
-                from,
-                to,
-                due: (self.now.get(), number),
-                message,
-            });
+        if !self.links.borrow().contains(&pair(from, to)) {
+            return;
         }
+        let number = self.letters.get();
+        self.letters.set(number + 1);
+        let mut due = self.now.get() + self.node(to).slow_ms.get();
+        if let Some(amount) = self.choices.ask(Kind::Delay, (from, to)) {
+            due += amount.ms();
+            let what = name(&message.message);
+            let note = format!("arrives {} later", time(amount.ms()));
+            self.story.add(&self.names(from, to), what, note);
+        }
+        // Messages can be faster than those of others, but not than earlier ones of the same pair.
+        let mut last_due = self.last_due.borrow_mut();
+        let last = last_due.entry((from, to)).or_default();
+        *last = due.max(*last);
+        self.wire.borrow_mut().push(Letter {
+            from,
+            to,
+            due: (*last, number),
+            message,
+            again: false,
+        });
+    }
+
+    /// Of a message, for the story.
+    fn names(&self, from: usize, to: usize) -> String {
+        format!("{} -> {}", self.name(from), self.name(to))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -515,7 +650,10 @@ impl World {
             let left = due.saturating_sub(node.clock.load(Ordering::Acquire));
             Some((now + left, Next::Timer(at)))
         });
-        let first = letter.into_iter().chain(timers);
+        let broken = self.broken.borrow();
+        let repaired = broken.iter().min_by_key(|(_, due)| **due);
+        let repaired = repaired.map(|(pair, due)| (*due, Next::Repaired(*pair)));
+        let first = letter.into_iter().chain(repaired).chain(timers);
         first
             .min_by_key(|(due, _)| *due)
             .map(|(due, next)| (due.max(now), next))
@@ -544,8 +682,11 @@ impl World {
                 Next::Letter(at) => {
                     let letter = self.wire.borrow_mut().remove(at);
                     *sent.entry((letter.from, letter.to)).or_default() += 1;
-                    self.deliver(&letter);
-                    self.check_rules();
+                    self.arrive(letter);
+                }
+                Next::Repaired(pair) => {
+                    self.broken.borrow_mut().remove(&pair);
+                    self.renew_links();
                 }
                 Next::Timer(at) => {
                     self.with_store(at, Store::sync_now);
@@ -555,6 +696,48 @@ impl World {
         }
         if let Some(until) = until {
             self.set_now(until);
+        }
+    }
+
+    /// A message arrives, unless something happens to it.
+    fn arrive(&self, letter: Letter) {
+        let (from, to) = (letter.from, letter.to);
+        if let Some(amount) = self.choices.ask(Kind::Break, (from, to)) {
+            let what = name(&letter.message.message);
+            let note = format!("the connection breaks for {}", time(amount.ms()));
+            self.story.add(&self.names(from, to), what, note);
+            let until = self.now.get() + amount.ms();
+            self.broken.borrow_mut().insert(pair(from, to), until);
+            // This also loses all others that are on their way.
+            self.renew_links();
+            return;
+        }
+        self.story.arrived(
+            self.now.get(),
+            (&self.name(from), &self.name(to)),
+            &letter.message,
+        );
+        self.letters_arrived.set(self.letters_arrived.get() + 1);
+        self.deliver(&letter);
+        self.check_rules();
+        if !letter.again
+            && let Some(amount) = self.choices.ask(Kind::Repeat, (from, to))
+            && self.links.borrow().contains(&pair(from, to))
+        {
+            let what = name(&letter.message.message);
+            self.story.add(&self.names(from, to), what, "arrives twice");
+            let number = self.letters.get();
+            self.letters.set(number + 1);
+            // Others can arrive before the second one.
+            self.wire.borrow_mut().push(Letter {
+                due: (self.now.get() + amount.ms(), number),
+                again: true,
+                ..letter
+            });
+        }
+        if self.choices.ask(Kind::Restart, (to, 0)).is_some() {
+            self.restart(to);
+            self.check_rules();
         }
     }
 
@@ -640,21 +823,31 @@ impl World {
 
     #[track_caller]
     pub fn run<C: Command>(&self, at: usize, app: usize, command: C) -> Result<Saved> {
-        self.changes();
+        self.next_line();
         let app = self.app(at, app);
         let before = self.own_changes(at);
+        let text = describe(&command);
         let backend = Arc::clone(&app.backend) as Arc<dyn Backend>;
         let result = execute(&backend, &command);
         // The space where there is one more now is the one that the command has changed.
         let after = self.own_changes(at);
         let mut changes = after.difference(&before);
+        let node = self.node(at);
+        let mut note = match &result {
+            Ok(_) => "changes nothing".into(),
+            Err(err) => format!("fails: {err}"),
+        };
         if result.is_ok()
             && let Some(&change) = changes.next()
         {
-            let text = describe(&command);
-            let sent: Sent = (Rc::new(command), text);
-            self.node(at).commands.borrow_mut().insert(change, sent);
+            note = format!("saved as {}", change.1);
+            let sent: Sent = (Rc::new(command), text.clone());
+            node.commands.borrow_mut().insert(change, sent);
         }
+        if !node.connected.get() {
+            note += ", not connected";
+        }
+        self.story.add(&node.name, text, note);
         self.collect(at);
         result.map_err(|err| app.explain(err))
     }
@@ -698,7 +891,9 @@ impl World {
     /// `what` explains it in an error.
     #[track_caller]
     pub fn decide(&self, space: u64, wish: &Wish, what: &str) {
-        self.changes();
+        self.next_line();
+        self.story
+            .add(&self.name(self.space(space).home), "decides", what);
         let home = self.space(space).home;
         let person = self.node(home).person.clone();
         let decided = self.with_store(home, |store| store.govern(space, wish, &person));
@@ -748,6 +943,7 @@ impl World {
             failed(&"the home refuses the invitation")
         };
         self.collect(home);
+        self.story.add(&node.name, format!("joins {name:?}"), "");
 
         // An open store cannot fetch a copy yet. Its connections end meanwhile, as in real life.
         node.stopped.set(true);
@@ -906,6 +1102,19 @@ fn compare(first: &Tables, first_name: &str, other: &Tables, other_name: &str) {
     }
 }
 
+/// Two devices, in the order in which a connection is known.
+fn pair(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+/// For the story.
+fn time(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        _ => format!("{}.{} s", ms / 1_000, ms % 1_000 / 100),
+    }
+}
+
 /// A command with its values, such as `claim_task(me: 2)`.
 fn describe<C: Command>(command: &C) -> String {
     let text = format!("{command:?}");
@@ -927,6 +1136,7 @@ impl Node {
             seed,
             identity: Identity::new(seed, cert).expect("the certificate of this device"),
             clock: Arc::new(AtomicU64::new(now)),
+            slow_ms: Cell::new(0),
             events: Arc::default(),
             connected: Cell::new(true),
             stopped: Cell::new(false),
@@ -944,10 +1154,10 @@ impl Node {
     }
 }
 
-struct Folder(PathBuf);
+pub(crate) struct Folder(pub PathBuf);
 
 impl Folder {
-    fn new() -> Self {
+    pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("frt_test_{}_{number}", std::process::id());
