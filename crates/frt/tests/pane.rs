@@ -102,7 +102,7 @@ fn a_pane_follows_the_store_also_after_it_has_ended() {
     let pane = panes.open("tasks", SPACE, 1).unwrap();
     let queries = pane.live().to_vec();
     let mut rows = pane.follow(live).unwrap();
-    let config = HostConfig::new(480, 640, Vec::new());
+    let config = HostConfig::new(480, 640, Vec::<Vec<u8>>::new());
     let mut driver = pane.into_driver(config, CpuLayerRenderer::new(None));
     // Draw whenever a screen would, until it shows this.
     let mut frame = 0;

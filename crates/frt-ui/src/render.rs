@@ -1,5 +1,7 @@
 //! Dirty-rectangle tracking and clipped `vello_cpu` rasterization into persistent RGBA8 buffers.
 
+use std::ops::DerefMut;
+
 use imaging::filter::FilterEffectsRef;
 use imaging::record::{Glyph, Scene, replay_transformed};
 use imaging::{
@@ -214,12 +216,21 @@ impl DirtyRectTracker {
 }
 
 /// Persistent RGBA8 (unpremultiplied) pixel buffer backing a single UI layer.
-#[derive(Debug, Clone)]
 pub struct LayerBuffer {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: PixelMemory,
     initialized: bool,
+    premultiplied: bool,
+}
+
+/// Four bytes for each pixel, either in the app or shared with the UI service.
+pub type PixelMemory = Box<dyn DerefMut<Target = [u8]>>;
+
+impl std::fmt::Debug for LayerBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LayerBuffer({} x {})", self.width, self.height)
+    }
 }
 
 impl LayerBuffer {
@@ -232,26 +243,23 @@ impl LayerBuffer {
         Self {
             width,
             height,
-            pixels: vec![0; len],
+            pixels: Box::new(vec![0; len]),
             initialized: false,
+            premultiplied: false,
         }
     }
 
-    /// Resize the buffer if dimensions changed, marking it uninitialized so the next render
-    /// performs a full draw.
-    pub fn resize(&mut self, width: u32, height: u32) -> bool {
-        if self.width == width && self.height == height {
-            return false;
-        }
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .expect("layer buffer byte size overflow");
-        self.width = width;
-        self.height = height;
-        self.pixels.resize(len, 0);
-        self.initialized = false;
-        true
+    /// A buffer in memory that the desktop reads, so its colours are multiplied by their opacity.
+    /// `None` if the memory has another size.
+    pub fn shared(width: u32, height: u32, pixels: PixelMemory) -> Option<Self> {
+        let bytes = u64::from(width) * u64::from(height) * 4;
+        (pixels.len() as u64 == bytes).then_some(Self {
+            width,
+            height,
+            pixels,
+            initialized: false,
+            premultiplied: true,
+        })
     }
 
     pub fn width(&self) -> u32 {
@@ -315,6 +323,8 @@ pub struct RasterResult {
 /// Errors produced during CPU layer rasterization.
 #[derive(Debug)]
 pub enum RenderError {
+    /// There is no memory for another buffer.
+    NoBuffer,
     /// Error from `imaging_vello_cpu`.
     Backend(imaging_vello_cpu::Error),
     /// Unsupported feature or unbalanced scene command.
@@ -325,6 +335,7 @@ impl std::fmt::Display for RenderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Backend(err) => std::fmt::Display::fmt(err, f),
+            Self::NoBuffer => f.write_str("there is no memory for the picture"),
             Self::Internal(msg) => write!(f, "CPU layer renderer error: {msg}"),
         }
     }
@@ -421,7 +432,9 @@ impl CpuLayerRenderer {
                 ..Default::default()
             },
         );
-        unpremultiply_rgba8_in_place(buffer.pixels_mut());
+        if !buffer.premultiplied {
+            unpremultiply_rgba8_in_place(buffer.pixels_mut());
+        }
         buffer.initialized = true;
 
         Ok(RasterResult {
@@ -529,7 +542,9 @@ impl CpuLayerRenderer {
                     ..Default::default()
                 },
             );
-            unpremultiply_rgba8_in_place(&mut self.scratch[..byte_len]);
+            if !buffer.premultiplied {
+                unpremultiply_rgba8_in_place(&mut self.scratch[..byte_len]);
+            }
             buffer.blit_from_slice(&self.scratch[..byte_len], rw, rh, clamped.x0, clamped.y0);
 
             rasterized_pixels += clamped.area();

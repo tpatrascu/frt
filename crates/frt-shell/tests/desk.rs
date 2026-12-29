@@ -1,0 +1,308 @@
+//! On a real desktop without a screen. `tests/desk/run.sh` starts it, and then these tests.
+//!
+//! They only ever connect to the desktop in `FRT_TEST_DESKTOP`, and never to the one of the user.
+
+use std::env;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use desktop::{colors, wakeups};
+use frt_ipc::handle::Handle;
+use frt_ipc::{
+    AppChannel, AppLoop, ChannelFd, ChannelId, ChannelMode, ChannelPair, HandleSet, IncomingCall,
+    ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, WritableStaging,
+};
+use frt_shell::desk::{BufferKey, Desk, DeskEvent, Picture, SurfaceId, WindowId};
+use frt_shell::pane::Size;
+use frt_shell::place::cut;
+use frt_shell::proto::{
+    Content, Layer, PaneCommitReply, PaneNewBufferReply, PixelRect, Rect, Why, pane,
+};
+use frt_shell::shell_proto::{AppName, NamedBy, shell};
+use wayland_client::Connection;
+
+#[path = "../../../tests/desk/desktop.rs"]
+mod desktop;
+
+const LONG: Duration = Duration::from_secs(10);
+const GREY: u32 = 0xff20_2020;
+
+fn connect() -> Desk {
+    let path = env::var_os("FRT_TEST_DESKTOP").expect("start this with tests/desk/run.sh");
+    let stream = UnixStream::connect(Path::new(&path)).unwrap();
+    Desk::new(Connection::from_socket(stream).unwrap()).unwrap()
+}
+
+/// Wait for an event that `find` accepts. Others are dropped.
+fn until<T>(desk: &mut Desk, mut find: impl FnMut(DeskEvent) -> Option<T>) -> T {
+    let end = Instant::now() + LONG;
+    loop {
+        while let Some(event) = desk.next_event() {
+            if let Some(found) = find(event) {
+                return found;
+            }
+        }
+        desk.flush().unwrap();
+        let left = end.saturating_duration_since(Instant::now());
+        assert!(!left.is_zero(), "the desktop does not answer");
+        let mut wait = libc::pollfd {
+            fd: desk.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: there is one entry, and it lives until the call returns.
+        unsafe { libc::poll(&mut wait, 1, left.as_millis() as i32) };
+        desk.read().unwrap();
+    }
+}
+
+fn show_now(desk: &mut Desk, window: WindowId) {
+    let number = desk.commit(window).unwrap();
+    until(desk, |event| match event {
+        DeskEvent::Shown {
+            window: at, commit, ..
+        } if at == window && commit >= number => Some(()),
+        _ => None,
+    });
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn a_window_shows_a_buffer_and_a_colour_where_they_belong() {
+    let mut desk = connect();
+    let window = desk.open_window("Test").unwrap();
+    until(&mut desk, |event| {
+        matches!(event, DeskEvent::Configure { window: at, .. } if at == window).then_some(())
+    });
+    desk.set_window(window, (400, 300), GREY).unwrap();
+
+    // The left half of the buffer is red, and the right half is blue.
+    let size = Size {
+        width: 100,
+        height: 100,
+    };
+    let key = BufferKey(1);
+    let area = desk.add_buffer(key, size).unwrap();
+    let mut pixels = WritableStaging::from_fd(area, size.bytes()).unwrap();
+    for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *pixel = if at % 100 < 50 {
+            [0xff, 0, 0, 0xff]
+        } else {
+            [0, 0, 0xff, 0xff]
+        };
+    }
+    let all = PixelRect {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    let (buffer, color) = (SurfaceId(1), SurfaceId(2));
+    desk.add_surface(buffer, window, None);
+    desk.add_surface(color, window, None);
+    desk.stack(&[buffer, color]);
+    // Cut at the right, so that only half of the blue part is left.
+    let clip = rect(0.0, 0.0, 175.0, 300.0);
+    let shown = cut(&rect(100.0, 100.0, 100.0, 100.0), Some(&clip), &all);
+    let picture = Picture::Buffer { key, opaque: true };
+    desk.show(buffer, shown, picture, &[]).unwrap();
+    let green = cut(&rect(100.0, 150.0, 20.0, 20.0), None, &all);
+    desk.show(color, green, Picture::Color(0xff00_ff00), &[])
+        .unwrap();
+    show_now(&mut desk, window);
+
+    let places = [(10, 10), (125, 125), (160, 125), (185, 125), (110, 160)];
+    let seen = colors(&places);
+    assert_eq!(seen, ["202020", "ff0000", "0000ff", "202020", "00ff00"]);
+    desk.close_window(window);
+    desk.flush().unwrap();
+}
+
+/// The broker as the UI service sees it: it hands over one pane, and answers nothing.
+struct StandIn {
+    app_end: Option<OwnedFd>,
+}
+
+impl ServiceHandler for StandIn {
+    fn on_connected(&mut self, broker: ChannelId, _: u16, ctx: &mut ServiceContext<'_>) {
+        let app = AppName {
+            id: 1,
+            text: "Tasks".into(),
+            by: NamedBy::User,
+        };
+        let channel = ChannelFd::from_received(self.app_end.take().unwrap()).unwrap();
+        let wanted = shell::Event::PaneWanted {
+            pane: 1,
+            launch: 1,
+            app,
+            kind: "tasks".into(),
+            channel,
+        };
+        let (event, payload, handles) = wanted.encode(1).unwrap();
+        ctx.send_event(broker, event, &payload, handles, false)
+            .unwrap();
+    }
+
+    fn on_call(&mut self, broker: ChannelId, call: IncomingCall, ctx: &mut ServiceContext<'_>) {
+        ctx.reply_final(broker, call.call_id, &[], HandleSet::new())
+            .unwrap();
+    }
+}
+
+/// The real program, with a stand-in for the broker.
+struct Started {
+    program: Child,
+    _broker: ServiceLoop,
+    _apps: AppLoop,
+    app: AppChannel,
+}
+
+impl Started {
+    fn new() -> Self {
+        let (broker_end, shell_end) = ChannelPair::service_to_service().unwrap();
+        let (service_end, app_end) = ChannelPair::service_to_app().unwrap();
+        let mut program = Command::new(env!("CARGO_BIN_EXE_frt-shell"));
+        program.env("WAYLAND_DISPLAY", env::var_os("FRT_TEST_DESKTOP").unwrap());
+        let handle = shell_end.as_raw_fd();
+        // SAFETY: `dup2` may be called between `fork` and `exec`, and `handle` is open until then.
+        unsafe {
+            program.pre_exec(move || match libc::dup2(handle, 3) {
+                3 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            })
+        };
+        let program = program.spawn().unwrap();
+        let stand_in = StandIn {
+            app_end: Some(service_end.into_owned_fd()),
+        };
+        let broker = ServiceLoop::spawn(ServiceConfig::new(1), stand_in).unwrap();
+        broker.add_channel(broker_end, ChannelMode::ServiceToService);
+        let apps = AppLoop::spawn(|| {}).unwrap();
+        let app = apps.add_channel(app_end, 1, ChannelMode::AppToService);
+        assert_eq!(app.wait_handshake(), Ok(1));
+        Self {
+            program,
+            _broker: broker,
+            _apps: apps,
+            app,
+        }
+    }
+
+    fn event(&self) -> pane::Event {
+        let end = Instant::now() + LONG;
+        loop {
+            if let Some(event) = self.app.try_recv_event() {
+                return pane::Event::decode(1, event.event_id, &event.payload, event.handles)
+                    .unwrap();
+            }
+            assert!(Instant::now() < end, "the UI service says nothing");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        _ = self.program.kill();
+        _ = self.program.wait();
+    }
+}
+
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn an_app_draws_through_the_locked_service() {
+    let started = Started::new();
+    let client = pane::Client::new(started.app.clone());
+    let (width, height) = loop {
+        if let pane::Event::Configure { width, height, .. } = started.event() {
+            break (width, height);
+        }
+    };
+    client.request_frame().unwrap();
+    let frame = loop {
+        if let pane::Event::Frame { number, .. } = started.event() {
+            break number;
+        }
+    };
+
+    let reply = client.new_buffer(64, 64).unwrap();
+    let PaneNewBufferReply::Buffer { id, area } = reply else {
+        panic!("{reply:?}")
+    };
+    let mut pixels = WritableStaging::from_fd(area, 64 * 64 * 4).unwrap();
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        *pixel = [0xff, 0x80, 0, 0xff];
+    }
+    let all = PixelRect {
+        x: 0,
+        y: 0,
+        width: 64,
+        height: 64,
+    };
+    let layer = |id, parent, position, content| Layer {
+        id,
+        parent,
+        order: id as i32,
+        position,
+        clip: None,
+        scroll: None,
+        content,
+    };
+    let green = Content::Color { rgba: 0xff00_ff00 };
+    let orange = Content::Pixels {
+        buffer: id,
+        source: all.clone(),
+        opaque: true,
+        changed: vec![all],
+    };
+    let layers = vec![
+        layer(1, None, rect(0.0, 0.0, width, height), green),
+        layer(2, Some(1), rect(100.0, 50.0, 64.0, 64.0), orange),
+    ];
+    let reply = client.commit(frame, layers, vec![]).unwrap();
+    assert_eq!(reply, PaneCommitReply::Ok);
+    loop {
+        if let pane::Event::Shown { number, .. } = started.event()
+            && number == frame
+        {
+            break;
+        }
+    }
+    let seen = colors(&[(20, 20), (110, 60), (170, 60)]);
+    assert_eq!(seen, ["00ff00", "ff8000", "00ff00"]);
+
+    // A mistake changes nothing, and is explained.
+    let bad = layer(
+        3,
+        Some(9),
+        rect(0.0, 0.0, 1.0, 1.0),
+        Content::Color { rgba: 0 },
+    );
+    let reply = client.commit(frame, vec![bad], vec![]).unwrap();
+    let why = Why::UnknownParent { layer: 3 };
+    assert_eq!(reply, PaneCommitReply::Refused { why });
+
+    // Nothing happens, so nobody wakes up.
+    thread::sleep(Duration::from_secs(2));
+    let before = wakeups(started.program.id());
+    thread::sleep(Duration::from_secs(10));
+    assert_eq!(
+        wakeups(started.program.id()) - before,
+        0,
+        "it wakes up while idle"
+    );
+}

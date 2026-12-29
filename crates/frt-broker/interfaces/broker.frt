@@ -120,6 +120,10 @@ interface Broker @1 {
     event Suspend(number: u64, deadline_ms: u32)
     // The app is visible again. It may or may not have been frozen since Suspend.
     event Resume()
+    // The app shows this pane. The channel is a `Pane` that the UI service serves. If it closes while the
+    // app goes on, the UI service has ended, and the same pane comes again with a new channel.
+    // Without a space, the user has not chosen one yet. `me` is the number of the person in it.
+    event Pane(pane: u64, kind: text, space: u64?, me: u64, channel: handle<channel>)
     // The app ends at the deadline. It can also end by itself before.
     event Stop(number: u64, deadline_ms: u32)
 }

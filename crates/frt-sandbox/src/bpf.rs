@@ -665,6 +665,7 @@ mod tests {
             Profile::AppJit,
             Profile::Store,
             Profile::Server,
+            Profile::Ui,
         ] {
             let f1 = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
@@ -703,6 +704,7 @@ mod tests {
             Profile::AppJit,
             Profile::Store,
             Profile::Server,
+            Profile::Ui,
         ] {
             let f1_boot = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
@@ -935,7 +937,7 @@ mod tests {
         let w = libc::PROT_WRITE as u64;
         let x = libc::PROT_EXEC as u64;
 
-        for profile in [Profile::App, Profile::Store, Profile::Server] {
+        for profile in [Profile::App, Profile::Store, Profile::Server, Profile::Ui] {
             let f1 = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
 

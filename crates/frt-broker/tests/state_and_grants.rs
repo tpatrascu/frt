@@ -1772,8 +1772,8 @@ fn live_broker_loop_one_second_date_expiry_revokes_parent_and_passed_on_child() 
     // Wait for the kernel `timerfd` to fire and revoke both g1 and g2.
     let ev1 = wait_for_revoked_event(&ch1, Duration::from_secs(5));
     let ev2 = wait_for_revoked_event(&ch2, Duration::from_secs(5));
-    assert_eq!(ev1, BrokerEvent::Revoked { grant: g1 });
-    assert_eq!(ev2, BrokerEvent::Revoked { grant: g2 });
+    assert_revoked(&ev1, g1);
+    assert_revoked(&ev2, g2);
 
     assert!(!bloop.has_active_grant(1, db));
     assert!(!bloop.has_active_grant(2, db));
@@ -1838,9 +1838,9 @@ fn revocation_before_the_peer_hello_waits_for_version_negotiation() {
         BrokerRequestDatabaseReply::Denied
     ));
     let channel = client.into_inner();
-    assert_eq!(
-        wait_for_revoked_event(&channel, Duration::from_secs(2)),
-        BrokerEvent::Revoked { grant }
+    assert_revoked(
+        &wait_for_revoked_event(&channel, Duration::from_secs(2)),
+        grant,
     );
     assert!(channel.try_recv_event().is_none());
     channel.close();
@@ -1908,7 +1908,7 @@ fn live_broker_loop_app_closes_revokes_derived_grant_on_other_app() {
     // Close app 1's broker channel -> revokes g1 (AppCloses) AND g2 (PassedOnBy(g1)).
     ch1.close();
     let ev2 = wait_for_revoked_event(&ch2, Duration::from_secs(3));
-    assert_eq!(ev2, BrokerEvent::Revoked { grant: g2 });
+    assert_revoked(&ev2, g2);
     assert!(!bloop.has_active_grant(1, db));
     assert!(!bloop.has_active_grant(2, db));
 
@@ -2016,7 +2016,7 @@ fn live_broker_loop_once_grant_and_inflight_add_app_revoke_race() {
     assert!(matches!(r1, BrokerRequestDatabaseReply::Granted { .. }));
     let ch = client.into_inner();
     let ev = wait_for_revoked_event(&ch, Duration::from_secs(3));
-    assert_eq!(ev, BrokerEvent::Revoked { grant: g_once });
+    assert_revoked(&ev, g_once);
     assert_eq!(bloop.open_channel_count(), 0);
 
     let client = BrokerClient::new(ch);
@@ -2140,6 +2140,15 @@ fn live_broker_loop_once_grant_and_inflight_add_app_revoke_race() {
     app_loop.shutdown();
     bloop.shutdown();
     store_thread.join().unwrap();
+}
+
+/// Events can carry handles, so they cannot be compared as a whole.
+#[track_caller]
+fn assert_revoked(event: &BrokerEvent, expected: u64) {
+    assert!(
+        matches!(event, BrokerEvent::Revoked { grant } if *grant == expected),
+        "not grant {expected}: {event:?}"
+    );
 }
 
 fn wait_for_revoked_event(ch: &frt_ipc::AppChannel, timeout: Duration) -> BrokerEvent {

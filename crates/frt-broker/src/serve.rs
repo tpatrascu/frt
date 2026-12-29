@@ -117,6 +117,7 @@ pub(crate) const LOOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Nonblocking commands into the loop. The management thread waits for stores, an offer for its
 /// checker.
+#[derive(Clone)]
 pub(crate) struct LoopControl(Arc<SharedControl>);
 
 impl LoopControl {
@@ -254,6 +255,12 @@ impl LoopControl {
         })
     }
 
+    /// Does not wait until the app has read it.
+    pub fn send_to_app(&self, launch: u64, event: BrokerEvent) {
+        let event = Box::new(event);
+        self.0.push(ControlCmd::SendToApp { launch, event });
+    }
+
     /// Ask an app to save and end. It is killed if it takes too long.
     /// Returns true if the worker might already be starting a replacement.
     pub fn stop_app(&self, launch: u64, reason: ExitReason) -> io::Result<bool> {
@@ -373,6 +380,11 @@ enum ControlCmd {
         launch: u64,
         visible: bool,
         reply: Response<()>,
+    },
+    /// The app gets it once it is connected. If it does not run, nobody does.
+    SendToApp {
+        launch: u64,
+        event: Box<BrokerEvent>,
     },
     StopApp {
         launch: u64,
@@ -1784,6 +1796,14 @@ impl Loop {
                 reply,
             } => {
                 let _ = reply.send(self.set_visible(launch, visible));
+            }
+            ControlCmd::SendToApp { launch, event } => {
+                if let Some(run) = self.run_of(launch)
+                    && let Some(entry) = self.apps.get_mut(&run)
+                {
+                    entry.pending_events.push(*event);
+                    let _ = flush_app_channel(self.ep, run, entry);
+                }
             }
             ControlCmd::StopApp {
                 launch,

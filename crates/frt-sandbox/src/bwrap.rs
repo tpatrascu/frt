@@ -331,10 +331,10 @@ impl BwrapSpec {
                 ));
             }
             (Profile::App | Profile::AppJit, _) => {}
-            (Profile::Server, _) => {
+            (Profile::Server | Profile::Ui, _) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "Profile::Server locks itself after start via apply_server_sandbox",
+                    "this profile locks itself after its start",
                 ));
             }
         }

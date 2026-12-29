@@ -16,10 +16,10 @@ use fdb_query::exec::batch::ExecBatch;
 use fdb_query::types::DataType;
 use frt_app::{Batch, Bundle, Column, ColumnMask, OrdValue, Row, Version};
 use frt_ui::{
-    Binding, CoalescingFrameSource, Column as UiColumn, CommandOutbox, CpuLayerRenderer,
-    External3D, FrameDriver, GroupBundlePart, HostConfig, KeyedList, KeyedListConfig, Label,
-    LayerContent, LayerId, LiveQueryId, MasonryHost, RawWidget, Row as UiRow, RowKeyId, TextInput,
-    build_ui,
+    Binding, BufferSource, CoalescingFrameSource, Column as UiColumn, CommandOutbox,
+    CpuLayerRenderer, External3D, FrameDriver, GroupBundlePart, HostConfig, KeyedList,
+    KeyedListConfig, Label, LayerBuffer, LayerContent, LayerId, LiveQueryId, MasonryHost,
+    RawWidget, RenderError, RgbaBufferId, Row as UiRow, RowKeyId, TextInput, build_ui,
 };
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::theme::BACKGROUND_COLOR;
@@ -436,6 +436,21 @@ fn check_invariants(
     Ok(())
 }
 
+/// Buffers as the UI service hands them out: colours are multiplied by their opacity, and another size
+/// is another buffer.
+struct DeskBuffers(u64);
+
+impl BufferSource for DeskBuffers {
+    fn add(&mut self, width: u32, height: u32) -> Result<(RgbaBufferId, LayerBuffer), RenderError> {
+        self.0 += 1;
+        let memory = vec![0; width as usize * height as usize * 4];
+        let buffer = LayerBuffer::shared(width, height, Box::new(memory));
+        Ok((RgbaBufferId(self.0), buffer.ok_or(RenderError::NoBuffer)?))
+    }
+
+    fn remove(&mut self, _: RgbaBufferId) {}
+}
+
 /// Run one seeded headless UI simulation and update aggregate `counts`.
 pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
     let mut rng = Rng::new(seed);
@@ -514,6 +529,9 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
         bindings,
         CpuLayerRenderer::new(Some(BACKGROUND_COLOR)),
     );
+    if seed % 2 == 1 {
+        driver.use_buffers(Box::new(DeskBuffers(0)));
+    }
     driver.register_table::<SimCount>(COUNT_QUERY);
     driver.register_list::<SimTask>(list);
 

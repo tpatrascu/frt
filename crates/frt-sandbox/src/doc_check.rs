@@ -14,6 +14,7 @@ fn all_profiles_have_unique_syscalls_and_non_empty_reasons() {
         Profile::AppJit,
         Profile::Store,
         Profile::Server,
+        Profile::Ui,
     ] {
         let entries = profile_entries(profile);
         let mut seen_nrs = HashSet::new();
@@ -75,7 +76,7 @@ fn app_profile_matches_exact_54_unconditional_syscalls() {
         libc::SYS_userfaultfd,
         libc::SYS_seccomp,
     ];
-    for profile in [Profile::App, Profile::AppJit, Profile::Store] {
+    for profile in [Profile::App, Profile::AppJit, Profile::Store, Profile::Ui] {
         let entries = profile_entries(profile);
         for nr in never_allow_in_any {
             assert!(
@@ -145,6 +146,7 @@ fn generated_profile_markdown_contains_every_entry() {
         Profile::AppJit,
         Profile::Store,
         Profile::Server,
+        Profile::Ui,
     ] {
         let md = render_profile_markdown(profile);
         assert!(md.contains(&format!("Profile `{}`", profile.as_str())));
@@ -161,4 +163,26 @@ fn generated_profile_markdown_contains_every_entry() {
             );
         }
     }
+}
+
+#[test]
+fn the_ui_service_has_only_four_calls_more_than_an_app() {
+    let allowed = |profile| -> HashSet<&str> {
+        let entries = profile_entries(profile).into_iter();
+        let allowed = entries.filter(|e| e.rule == SyscallRule::Allow);
+        allowed.map(|e| e.name).collect()
+    };
+    let (app, ui) = (allowed(Profile::App), allowed(Profile::Ui));
+    let more: HashSet<_> = ui.difference(&app).copied().collect();
+    assert_eq!(
+        more,
+        HashSet::from(["sendmsg", "memfd_create", "ftruncate", "pipe2"])
+    );
+    // It runs no program after it has locked itself.
+    let names = profile_entries(Profile::Ui);
+    assert!(
+        !names
+            .iter()
+            .any(|e| ["execve", "seccomp"].contains(&e.name))
+    );
 }

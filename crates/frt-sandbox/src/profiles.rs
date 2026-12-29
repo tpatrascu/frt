@@ -32,6 +32,10 @@ pub enum Profile {
     /// program execution (`execve`/`execveat` denied), no other files, no Unix/packet sockets,
     /// and `PR_SET_MDWE` enabled.
     Server,
+    /// The UI service (`frt-shell`): connects to the desktop and the broker, then locks itself. No new
+    /// connection, no program, and no files but fonts and libraries. Unlike an app, it may send
+    /// handles and make shared memory and pipes.
+    Ui,
 }
 
 impl Profile {
@@ -40,7 +44,7 @@ impl Profile {
     #[must_use]
     pub const fn mdwe(self) -> bool {
         match self {
-            Self::App | Self::Store | Self::Server => true,
+            Self::App | Self::Store | Self::Server | Self::Ui => true,
             Self::AppJit => false,
         }
     }
@@ -53,10 +57,11 @@ impl Profile {
             Self::AppJit => "app-jit",
             Self::Store => "store",
             Self::Server => "server",
+            Self::Ui => "ui",
         }
     }
 
-    /// Parse a CLI profile name (`app`, `app-jit`, `store`, `server`).
+    /// Parse a CLI profile name (`app`, `app-jit`, `store`, `server`, `ui`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -64,6 +69,7 @@ impl Profile {
             "app-jit" => Some(Self::AppJit),
             "store" => Some(Self::Store),
             "server" => Some(Self::Server),
+            "ui" => Some(Self::Ui),
             _ => None,
         }
     }
@@ -83,6 +89,7 @@ pub enum SyscallGroup {
     Bootstrap,
     StoreFiles,
     ServerNet,
+    UiHandles,
 }
 
 impl SyscallGroup {
@@ -100,6 +107,7 @@ impl SyscallGroup {
             Self::Bootstrap => "Launcher bootstrap (blocked in Filter 2)",
             Self::StoreFiles => "Store database I/O and handle creation",
             Self::ServerNet => "Server UDP and TCP networking",
+            Self::UiHandles => "Buffers, handles and pipes of the UI service",
         }
     }
 }
@@ -806,6 +814,41 @@ pub const SERVER_EXTRA_ENTRIES: &[SyscallEntry] = &[
     ),
 ];
 
+/// What [`Profile::Ui`] may do beyond [`Profile::App`].
+///
+/// It has opened its connections before it locks itself, so there is no `socket`, `connect` or
+/// `ioctl`, and neither `execve` nor `seccomp` of the app profile is needed anymore.
+pub const UI_EXTRA_ENTRIES: &[SyscallEntry] = &[
+    entry(
+        libc::SYS_sendmsg,
+        "sendmsg",
+        SyscallGroup::UiHandles,
+        SyscallRule::Allow,
+        "Hand buffers and pipes to the desktop, and buffers, pastes and fonts to apps",
+    ),
+    entry(
+        libc::SYS_memfd_create,
+        "memfd_create",
+        SyscallGroup::UiHandles,
+        SyscallRule::Allow,
+        "Make the shared memory that apps draw into and the desktop reads",
+    ),
+    entry(
+        libc::SYS_ftruncate,
+        "ftruncate",
+        SyscallGroup::UiHandles,
+        SyscallRule::Allow,
+        "Give that memory its size, before it is sealed against changing it",
+    ),
+    entry(
+        libc::SYS_pipe2,
+        "pipe2",
+        SyscallGroup::UiHandles,
+        SyscallRule::Allow,
+        "Read the clipboard, which the other program writes into a pipe",
+    ),
+];
+
 /// Return the full ordered syscall table for `profile`.
 ///
 /// For [`Profile::Store`], `sendmsg` is upgraded from [`SyscallRule::DenyInFilter2`] to
@@ -815,6 +858,8 @@ pub const SERVER_EXTRA_ENTRIES: &[SyscallEntry] = &[
 /// For [`Profile::Server`], the server locks itself after startup so `execve`, `seccomp`, and
 /// `memfd_create` are omitted entirely; database I/O calls from [`STORE_EXTRA_ENTRIES`] and
 /// restricted UDP/TCP networking calls from [`SERVER_EXTRA_ENTRIES`] are included.
+///
+/// [`Profile::Ui`] locks itself as well, and has [`UI_EXTRA_ENTRIES`].
 #[must_use]
 pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
     match profile {
@@ -851,6 +896,15 @@ pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
                 out.push(e);
             }
             out.extend_from_slice(SERVER_EXTRA_ENTRIES);
+            out
+        }
+        Profile::Ui => {
+            let replaced = [libc::SYS_sendmsg, libc::SYS_execve, libc::SYS_seccomp];
+            let of_app = APP_ENTRIES.iter().copied();
+            let mut out: Vec<_> = of_app
+                .filter(|e| !replaced.contains(&i64::from(e.nr)))
+                .collect();
+            out.extend_from_slice(UI_EXTRA_ENTRIES);
             out
         }
     }

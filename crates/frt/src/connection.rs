@@ -31,7 +31,8 @@ pub struct Broker {
 
 impl Broker {
     /// Call this once, at the start.
-    pub fn connect() -> Result<Self, String> {
+    /// `wake` runs whenever something has come, on another thread.
+    pub fn connect(wake: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         if !is_socket(BROKER) {
             return Err(NOT_STARTED.into());
         }
@@ -39,8 +40,7 @@ impl Broker {
         // once at the start.
         let broker = unsafe { OwnedFd::from_raw_fd(BROKER) };
         let broker = Socket::from_owned_fd(broker, false).map_err(|_| NOT_STARTED)?;
-        // There are no windows yet that would need a frame.
-        let channels = Channels::start(|| {})
+        let channels = Channels::start(wake)
             .map_err(|err| format!("the app cannot start its threads: {err}"))?;
         let channel = channels.add(broker, VERSION);
         if channel.wait_handshake() != Ok(VERSION) {
@@ -60,20 +60,60 @@ impl Broker {
         }
     }
 
-    /// Sleep until the app has to end. Returns how much time it has to save.
-    pub fn until_stopped(&self) -> Duration {
-        while let Some(event) = self.channel.recv_event() {
+    /// What the broker has said since the last call, without waiting.
+    pub fn next(&self) -> Option<Said> {
+        while let Some(event) = self.channel.try_recv_event() {
             // If a right is gone, its channels close, and the library notices that. A hidden app has
-            // nothing to do before it is frozen, because no window has any state yet.
-            if let Ok(Event::Stop { deadline_ms, .. }) =
-                Event::decode(VERSION, event.event_id, &event.payload, event.handles)
-            {
-                return Duration::from_millis(deadline_ms.into());
+            // nothing to save before it is frozen, because the elements stay as they are.
+            match Event::decode(VERSION, event.event_id, &event.payload, event.handles) {
+                Ok(Event::Stop { deadline_ms, .. }) => {
+                    return Some(Said::Stop(Duration::from_millis(deadline_ms.into())));
+                }
+                #[cfg(feature = "ui")]
+                Ok(Event::Pane {
+                    pane,
+                    kind,
+                    space,
+                    me,
+                    channel,
+                }) => {
+                    if let Ok(socket) = Socket::from_channel_fd(channel, false) {
+                        return Some(Said::Pane(Wanted {
+                            pane,
+                            kind,
+                            space,
+                            me,
+                            channel: self.channels.add(socket, frt_ui::PANE_VERSION),
+                        }));
+                    }
+                }
+                _ => {}
             }
         }
         // The broker has ended, and every store with it.
-        Duration::ZERO
+        self.channel
+            .is_closed()
+            .then_some(Said::Stop(Duration::ZERO))
     }
+}
+
+/// What the app has to do.
+pub enum Said {
+    /// End. This much time is left to save.
+    Stop(Duration),
+    #[cfg(feature = "ui")]
+    Pane(Wanted),
+}
+
+/// A pane that the user has opened, or one that needs a new channel.
+#[cfg(feature = "ui")]
+pub struct Wanted {
+    pub pane: u64,
+    /// Empty for the first one of the app.
+    pub kind: String,
+    pub space: Option<u64>,
+    pub me: u64,
+    pub channel: AppChannel,
 }
 
 struct Request {

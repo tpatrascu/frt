@@ -36,7 +36,7 @@ pub struct HostConfig {
     ///
     /// System font discovery is unconditionally disabled (`use_system_fonts: false`) so the
     /// toolkit never touches `/etc/fonts` or `/usr/share/fonts` inside the app sandbox.
-    pub fonts: Vec<Vec<u8>>,
+    pub fonts: Vec<Font>,
     /// Window sizing policy (defaults to [`WindowSizePolicy::User`]).
     pub size_policy: WindowSizePolicy,
     /// Optional override for Masonry default properties. Uses [`default_property_set`] if `None`.
@@ -45,11 +45,11 @@ pub struct HostConfig {
 
 impl HostConfig {
     /// Create a host configuration for the given physical pixel dimensions and in-memory fonts.
-    pub fn new(width: u32, height: u32, fonts: Vec<Vec<u8>>) -> Self {
+    pub fn new(width: u32, height: u32, fonts: Vec<impl Into<Font>>) -> Self {
         Self {
             size: PhysicalSize::new(width, height),
             scale_factor: 1.0,
-            fonts,
+            fonts: fonts.into_iter().map(Into::into).collect(),
             size_policy: WindowSizePolicy::User,
             default_properties: None,
         }
@@ -71,6 +71,28 @@ impl HostConfig {
     pub fn with_default_properties(mut self, properties: DefaultProperties) -> Self {
         self.default_properties = Some(Arc::new(properties));
         self
+    }
+}
+
+/// A whole font file (TTF, OTF or TTC). A mapped file exists only once, however many apps use it.
+#[derive(Clone)]
+pub struct Font(Blob<u8>);
+
+impl Font {
+    pub fn new(bytes: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        Self(Blob::new(Arc::new(bytes)))
+    }
+}
+
+impl From<Vec<u8>> for Font {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl std::fmt::Debug for Font {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Font({} bytes)", self.0.len())
     }
 }
 
@@ -277,7 +299,7 @@ impl MasonryHost {
         let sink_queue = Rc::clone(&raw_signals);
 
         let mut fonts = config.fonts.into_iter();
-        let first_font = fonts.next().map(|bytes| Blob::new(Arc::new(bytes)));
+        let first_font = fonts.next().map(|font| font.0);
 
         // D1: Always disable system fonts so the app never probes /etc/fonts or /usr/share/fonts.
         let use_system_fonts = false;
@@ -301,8 +323,8 @@ impl MasonryHost {
         );
 
         // Register any additional in-memory fonts (e.g. CJK or emoji fallback fonts).
-        for bytes in fonts {
-            root.register_fonts(Blob::new(Arc::new(bytes)));
+        for font in fonts {
+            root.register_fonts(font.0);
         }
 
         // Masonry 0.5 initializes every new WidgetState with `request_anim = true, needs_anim = true`.
@@ -328,8 +350,8 @@ impl MasonryHost {
     }
 
     /// Register an additional in-memory font blob at runtime.
-    pub fn register_font(&mut self, bytes: Vec<u8>) {
-        self.root.register_fonts(Blob::new(Arc::new(bytes)));
+    pub fn register_font(&mut self, font: Font) {
+        self.root.register_fonts(font.0);
         self.drain_raw_signals(false);
     }
 

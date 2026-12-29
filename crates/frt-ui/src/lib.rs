@@ -6,6 +6,7 @@ pub mod frame;
 pub mod host;
 pub mod layer;
 pub mod list;
+pub mod remote;
 pub mod render;
 
 pub use binding::{
@@ -23,17 +24,19 @@ pub use frame::{
     GroupBundlePart, RegisteredTable, TakeOutcome,
 };
 pub use frt_app::Version;
-pub use host::{HostConfig, HostSignal, HostStats, MasonryHost};
+pub use host::{Font, HostConfig, HostSignal, HostStats, MasonryHost};
 pub use layer::{
-    Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, ListLayerDescriptor, RgbaBufferId,
-    ScrollRange,
+    BufferSource, Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, ListLayerDescriptor,
+    RgbaBufferId, ScrollRange,
 };
 pub use list::{
     KeyedList, KeyedListConfig, KeyedListStats, KeyedListWidget, RowKeyHandler, RowSlotBuilder,
     RowTextHandler, RowToggleHandler, ScrollAnchor,
 };
+pub use masonry::theme::BACKGROUND_COLOR;
 pub use parley::GenericFamily;
+pub use remote::{PANE_VERSION, PaneError, RemotePane};
 pub use render::{
-    CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelRect, RasterResult, RenderError,
-    rasterize_root_layer, render_scene_reference,
+    CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelMemory, PixelRect, RasterResult,
+    RenderError, rasterize_root_layer, render_scene_reference,
 };

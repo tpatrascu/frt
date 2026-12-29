@@ -200,7 +200,7 @@ sequenceDiagram
 After sealing, the kernel guarantees that nobody can change the content. This is the only situation in which a service reads data of an app without copying it first. The service must not map the buffer even `PROT_READ, MAP_SHARED` before `F_SEAL_WRITE`, because the kernel sets `VM_MAYWRITE` on `O_RDWR` `memfd` mappings and returns `EBUSY` (the same rule rejects a hostile app that keeps any `MAP_SHARED` mapping — writable or read-only — during `Use`).
 
 - **Between two apps,** the broker is the service. It seals the buffer and gives the receiver a read-only handle.
-- **Pictures** for the UI service are the exception. They are never sealed, since the app draws into them again. The UI service does not look at their content, so nothing can go wrong there ([5.1](frt_ui.md#51-what-an-app-hands-over)).
+- **Pictures** for the UI service are the exception. Only their size is sealed, since the desktop refuses anything else and the app draws into them again. The UI service does not look at their content, so nothing can go wrong there ([5.1](frt_ui.md#51-what-an-app-hands-over)).
 - **Commands for the GPU** are copied before they are checked ([6.3](frt_ui.md#63-the-gpu-process)).
 
 - **Staging areas** ([runtime design](frt_design_v1.md#10-writes-from-the-ui)) stay writable, because the app keeps editing them. At a commit, the store copies the requested slice into an owned buffer via word-wise relaxed atomic loads (`AtomicU64` + leading/trailing `AtomicU8`), never forming a `&[u8]` slice over memory the app can still mutate, and checks only the copy. Small areas are sent inside the message instead.

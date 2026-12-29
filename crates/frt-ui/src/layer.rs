@@ -46,6 +46,65 @@ pub struct ScrollRange {
     pub current_y: f64,
 }
 
+/// Where the buffers of a pane come from. A size never changes, so a layer gets another buffer then.
+pub trait BufferSource {
+    fn add(&mut self, width: u32, height: u32) -> Result<(RgbaBufferId, LayerBuffer), RenderError>;
+
+    /// The next commit shows it no longer.
+    fn remove(&mut self, id: RgbaBufferId);
+}
+
+/// Buffers that only the app itself sees.
+struct OwnBuffers {
+    last: u64,
+}
+
+impl BufferSource for OwnBuffers {
+    fn add(&mut self, width: u32, height: u32) -> Result<(RgbaBufferId, LayerBuffer), RenderError> {
+        self.last += 1;
+        Ok((RgbaBufferId(self.last), LayerBuffer::new(width, height)))
+    }
+
+    fn remove(&mut self, _: RgbaBufferId) {}
+}
+
+/// The buffer of one layer. Without a size, there is none yet.
+struct Kept {
+    id: RgbaBufferId,
+    buffer: LayerBuffer,
+}
+
+impl Kept {
+    fn none() -> Self {
+        Self {
+            id: RgbaBufferId(0),
+            buffer: LayerBuffer::new(0, 0),
+        }
+    }
+
+    /// Returns true if it is a new one, with nothing in it.
+    fn fit(
+        &mut self,
+        source: &mut dyn BufferSource,
+        width: u32,
+        height: u32,
+    ) -> Result<bool, RenderError> {
+        if (self.buffer.width(), self.buffer.height()) == (width, height) {
+            return Ok(false);
+        }
+        let (id, buffer) = source.add(width, height)?;
+        let old = std::mem::replace(self, Self { id, buffer });
+        old.free(source);
+        Ok(true)
+    }
+
+    fn free(self, source: &mut dyn BufferSource) {
+        if self.buffer.width() > 0 {
+            source.remove(self.id);
+        }
+    }
+}
+
 /// Content carried by a [`Layer`] (`frt_ui.md#51`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum LayerContent {
@@ -53,6 +112,10 @@ pub enum LayerContent {
     Pixels {
         size: (u32, u32),
         rgba_buffer_id: RgbaBufferId,
+        /// The part of the buffer that is shown at the position of the layer.
+        source: PixelRect,
+        /// Nothing behind it can be seen.
+        opaque: bool,
         changed_areas: Vec<Rect>,
     },
     /// Externally rendered image from the app's locked GPU process (`External3D`).
@@ -103,16 +166,14 @@ struct LastLayerMeta {
 
 struct ScrollableListBuffer {
     layer_id: LayerId,
-    buffer_id: RgbaBufferId,
-    buffer: LayerBuffer,
+    kept: Kept,
     last_position: Option<Rect>,
     last_scroll_range: Option<ScrollRange>,
 }
 
 struct OverlayBuffer {
     layer_id: LayerId,
-    buffer_id: RgbaBufferId,
-    buffer: LayerBuffer,
+    kept: Kept,
 }
 
 /// Manages persistent RGBA8 buffers for the base chrome layer, scrollable `KeyedList` layers,
@@ -121,14 +182,13 @@ struct OverlayBuffer {
 /// Shares a single [`CpuLayerRenderer`] (and its persistent `vello_cpu` glyph atlas cache) across
 /// all layers so glyph memory is never duplicated per layer.
 pub struct LayerCompositor {
-    chrome_buffer_id: RgbaBufferId,
-    chrome_buffer: LayerBuffer,
+    source: Box<dyn BufferSource>,
+    chrome: Kept,
     renderer: CpuLayerRenderer,
     chrome_position: Rect,
     chrome_last_position: Option<Rect>,
     clear_color: Option<Color>,
     next_layer_id: u64,
-    next_buffer_id: u64,
     list_buffers: HashMap<WidgetId, ScrollableListBuffer>,
     external_layer_ids: HashMap<WidgetId, LayerId>,
     external_last_meta: HashMap<WidgetId, LastLayerMeta>,
@@ -140,14 +200,16 @@ impl LayerCompositor {
     /// Create a compositor for a pane of physical size `(width, height)`.
     pub fn new(width: u32, height: u32, clear_color: Option<Color>) -> Self {
         Self {
-            chrome_buffer_id: RgbaBufferId(1),
-            chrome_buffer: LayerBuffer::new(width, height),
+            source: Box::new(OwnBuffers { last: 1 }),
+            chrome: Kept {
+                id: RgbaBufferId(1),
+                buffer: LayerBuffer::new(width, height),
+            },
             renderer: CpuLayerRenderer::new(clear_color),
             chrome_position: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
             chrome_last_position: None,
             clear_color,
             next_layer_id: 2,
-            next_buffer_id: 2,
             list_buffers: HashMap::new(),
             external_layer_ids: HashMap::new(),
             external_last_meta: HashMap::new(),
@@ -156,24 +218,35 @@ impl LayerCompositor {
         }
     }
 
+    /// Draw into other buffers from now on. The next frame has all layers in it, as the first one.
+    pub fn use_buffers(&mut self, source: Box<dyn BufferSource>) {
+        self.source = source;
+        self.chrome = Kept::none();
+        self.chrome_last_position = None;
+        self.list_buffers.clear();
+        self.external_last_meta.clear();
+        self.overlay_buffers.clear();
+        self.active_layers.clear();
+    }
+
     /// Borrow the base chrome pixel buffer.
     pub fn chrome_buffer(&self) -> &LayerBuffer {
-        &self.chrome_buffer
+        &self.chrome.buffer
     }
 
     /// Borrow a pixel buffer by its [`RgbaBufferId`].
     pub fn buffer_by_id(&self, id: RgbaBufferId) -> Option<&LayerBuffer> {
-        if id == self.chrome_buffer_id {
-            return Some(&self.chrome_buffer);
+        if id == self.chrome.id {
+            return Some(&self.chrome.buffer);
         }
         for lb in self.list_buffers.values() {
-            if lb.buffer_id == id {
-                return Some(&lb.buffer);
+            if lb.kept.id == id {
+                return Some(&lb.kept.buffer);
             }
         }
         for ob in self.overlay_buffers.values() {
-            if ob.buffer_id == id {
-                return Some(&ob.buffer);
+            if ob.kept.id == id {
+                return Some(&ob.kept.buffer);
             }
         }
         None
@@ -182,24 +255,25 @@ impl LayerCompositor {
     /// Total bytes allocated across all persistent CPU RGBA8 layer buffers (chrome + scrollable
     /// 3-screen list buffers + overlays).
     pub fn total_pixel_buffer_bytes(&self) -> usize {
-        let mut total = self.chrome_buffer.pixels().len();
+        let mut total = self.chrome.buffer.pixels().len();
         for lb in self.list_buffers.values() {
-            total += lb.buffer.pixels().len();
+            total += lb.kept.buffer.pixels().len();
         }
         for ob in self.overlay_buffers.values() {
-            total += ob.buffer.pixels().len();
+            total += ob.kept.buffer.pixels().len();
         }
         total
     }
 
     /// True if all persistent buffers have completed their initial draw.
     pub fn is_initialized(&self) -> bool {
-        self.chrome_buffer.is_initialized()
+        self.chrome.buffer.is_initialized()
     }
 
     /// Invalidate buffers after a pane resize or rescale.
     pub fn on_resize(&mut self) {
         self.chrome_last_position = None;
+        self.external_last_meta.clear();
         for lb in self.list_buffers.values_mut() {
             lb.last_position = None;
         }
@@ -219,6 +293,9 @@ impl LayerCompositor {
         list_descriptors: &[ListLayerDescriptor],
         external_3d: &[(u64, WidgetId)],
     ) -> Result<(LayerCommit, RasterResult), RenderError> {
+        let is_opaque = self
+            .clear_color
+            .is_some_and(|color| color.components[3] >= 1.0);
         let pane_phys = host.size();
         let scale = host.scale_factor();
         let pane_logical = Rect::new(
@@ -272,12 +349,12 @@ impl LayerCompositor {
             next_active.insert(LayerId::CHROME);
             let cw = (chrome_rect.width() * scale).round().max(1.0) as u32;
             let ch = (chrome_rect.height() * scale).round().max(1.0) as u32;
-            let resized = self.chrome_buffer.resize(cw, ch);
+            let resized = self.chrome.fit(&mut *self.source, cw, ch)?;
             let pos_changed = self.chrome_last_position != Some(chrome_rect);
 
             // Convert pane-space chrome dirty rects into chrome-local coordinates, excluding
             // areas that belong exclusively to child list / External3D layers.
-            let raw_chrome_rects = if resized || !self.chrome_buffer.is_initialized() || pos_changed
+            let raw_chrome_rects = if resized || !self.chrome.buffer.is_initialized() || pos_changed
             {
                 chrome_dirty.clear();
                 vec![PixelRect {
@@ -328,7 +405,7 @@ impl LayerCompositor {
                         scene,
                         scene_tf,
                         &raw_chrome_rects,
-                        &mut self.chrome_buffer,
+                        &mut self.chrome.buffer,
                     )?;
                     total_raster_pixels += res.rasterized_pixels;
                     any_full |= res.full_redraw;
@@ -345,7 +422,9 @@ impl LayerCompositor {
                     scroll_range: None,
                     content: LayerContent::Pixels {
                         size: (cw, ch),
-                        rgba_buffer_id: self.chrome_buffer_id,
+                        rgba_buffer_id: self.chrome.id,
+                        source: top_of_buffer(cw, ch),
+                        opaque: is_opaque,
                         changed_areas: layer_changed_areas,
                     },
                 });
@@ -359,12 +438,9 @@ impl LayerCompositor {
             let entry = self.list_buffers.entry(desc.widget_id).or_insert_with(|| {
                 let layer_id = LayerId(self.next_layer_id);
                 self.next_layer_id += 1;
-                let buffer_id = RgbaBufferId(self.next_buffer_id);
-                self.next_buffer_id += 1;
                 ScrollableListBuffer {
                     layer_id,
-                    buffer_id,
-                    buffer: LayerBuffer::new(1, 1),
+                    kept: Kept::none(),
                     last_position: None,
                     last_scroll_range: None,
                 }
@@ -379,17 +455,17 @@ impl LayerCompositor {
                 .max(lh_visible)
                 .min(u32::from(u16::MAX));
 
-            let resized = entry.buffer.resize(lw, lh_buffer);
+            let resized = entry.kept.fit(&mut *self.source, lw, lh_buffer)?;
             let pos_changed = entry.last_position != Some(list_rect);
             let scroll_changed = entry.last_scroll_range != Some(desc.scroll_range);
 
             let tracker = list_dirty.entry(desc.widget_id).or_default();
-            let init_visible = resized || !entry.buffer.is_initialized() || pos_changed;
+            let init_visible = resized || !entry.kept.buffer.is_initialized() || pos_changed;
             let list_rects = if init_visible {
                 tracker.clear();
                 // Mark the 3-screen buffer initialized and rasterize only the visible viewport
                 // (`0..lh_visible`) instead of rasterizing empty off-viewport screens.
-                entry.buffer.mark_initialized();
+                entry.kept.buffer.mark_initialized();
                 vec![PixelRect {
                     x0: 0,
                     y0: 0,
@@ -415,7 +491,7 @@ impl LayerCompositor {
                         scene,
                         scene_tf,
                         &list_rects,
-                        &mut entry.buffer,
+                        &mut entry.kept.buffer,
                     )?;
                     if init_visible {
                         res.full_redraw = true;
@@ -443,7 +519,9 @@ impl LayerCompositor {
                     scroll_range: Some(desc.scroll_range),
                     content: LayerContent::Pixels {
                         size: (lw, lh_buffer),
-                        rgba_buffer_id: entry.buffer_id,
+                        rgba_buffer_id: entry.kept.id,
+                        source: top_of_buffer(lw, lh_visible),
+                        opaque: is_opaque,
                         changed_areas: layer_changed_areas,
                     },
                 });
@@ -500,21 +578,18 @@ impl LayerCompositor {
                 .or_insert_with(|| {
                     let layer_id = LayerId(self.next_layer_id);
                     self.next_layer_id += 1;
-                    let buffer_id = RgbaBufferId(self.next_buffer_id);
-                    self.next_buffer_id += 1;
                     OverlayBuffer {
                         layer_id,
-                        buffer_id,
-                        buffer: LayerBuffer::new(ow, oh),
+                        kept: Kept::none(),
                     }
                 });
             next_active.insert(entry.layer_id);
-            entry.buffer.resize(ow, oh);
+            entry.kept.fit(&mut *self.source, ow, oh)?;
 
             self.renderer.set_clear_color(None);
-            let res = self
-                .renderer
-                .render_full(scene, Affine::scale(scale), &mut entry.buffer)?;
+            let res =
+                self.renderer
+                    .render_full(scene, Affine::scale(scale), &mut entry.kept.buffer)?;
             total_raster_pixels += res.rasterized_pixels;
             changed_layers.push(Layer {
                 id: entry.layer_id,
@@ -525,13 +600,19 @@ impl LayerCompositor {
                 scroll_range: None,
                 content: LayerContent::Pixels {
                     size: (ow, oh),
-                    rgba_buffer_id: entry.buffer_id,
+                    rgba_buffer_id: entry.kept.id,
+                    source: top_of_buffer(ow, oh),
+                    opaque: false,
                     changed_areas: res.changed_areas,
                 },
             });
         }
-        self.overlay_buffers
-            .retain(|wid, _| live_overlay_widgets.contains(wid));
+        let closed = self
+            .overlay_buffers
+            .extract_if(|wid, _| !live_overlay_widgets.contains(wid));
+        for (_, overlay) in closed {
+            overlay.kept.free(&mut *self.source);
+        }
 
         // 5. Compute removed layer IDs and enforce strict AccessKit gating.
         let mut removed: Vec<LayerId> = self
@@ -560,6 +641,15 @@ impl LayerCompositor {
             full_redraw: any_full,
         };
         Ok((commit, raster))
+    }
+}
+
+fn top_of_buffer(width: u32, height: u32) -> PixelRect {
+    PixelRect {
+        x0: 0,
+        y0: 0,
+        x1: width,
+        y1: height,
     }
 }
 

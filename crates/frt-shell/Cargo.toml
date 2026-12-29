@@ -1,0 +1,27 @@
+[package]
+name = "frt-shell"
+description = "The UI service: windows, tabs and panes, and everything that apps show in them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+frt-ipc.workspace = true
+frt-sandbox.workspace = true
+libc = "0.2"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+xkbcommon-dl = "0.4.2"
+
+[build-dependencies]
+frt-ipc-gen.workspace = true
+
+[dev-dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+fdb-query.workspace = true
+frt-app.workspace = true
+frt-ui.workspace = true
+png = "0.18"
+wayland-protocols = { version = "0.32.13", features = ["server", "staging"] }
+wayland-server = "0.31.14"

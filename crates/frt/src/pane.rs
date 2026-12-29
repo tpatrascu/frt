@@ -139,6 +139,11 @@ impl PaneRows {
         keys.find(|(known, _)| *known == key).map(|(_, id)| *id)
     }
 
+    /// Whether a frame would show something new.
+    pub(crate) fn has_news(&mut self) -> bool {
+        self.queries.has_news()
+    }
+
     /// Queries that show nothing new anymore, and why. The pane tells the user.
     pub fn take_ended(&mut self) -> Vec<(LiveQueryId, StoreError)> {
         let ended = self.queries.take_ended();

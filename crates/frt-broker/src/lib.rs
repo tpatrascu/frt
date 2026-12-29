@@ -20,12 +20,20 @@ mod pressure;
 pub mod process;
 pub mod queries_file;
 pub mod serve;
+pub mod shell;
 pub mod state;
 pub mod store_host;
+pub mod ui_life;
 
 #[allow(clippy::all, dead_code)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/ipc_broker.rs"));
+}
+
+/// Between the UI service and the broker.
+#[allow(clippy::all, dead_code)]
+pub mod shell_proto {
+    include!(concat!(env!("OUT_DIR"), "/ipc_shell.rs"));
 }
 
 use std::collections::HashMap;
@@ -63,6 +71,8 @@ pub struct BrokerPaths {
     pub pressure_file: PathBuf,
     /// Says how much is left.
     pub meminfo_file: PathBuf,
+    /// Without it, apps run but have no windows.
+    pub ui: Option<shell::UiPaths>,
 }
 
 impl BrokerPaths {
@@ -79,6 +89,7 @@ impl BrokerPaths {
             store_host_bin: store_host_bin.into(),
             pressure_file: "/proc/pressure/memory".into(),
             meminfo_file: "/proc/meminfo".into(),
+            ui: None,
         }
     }
 }
@@ -170,6 +181,7 @@ impl std::error::Error for BrokerError {}
 /// unit so zero child processes remain.
 pub struct Broker {
     worker: Option<install::Worker>,
+    ui: Option<shell::UiThread>,
     offers: Option<offer::Offers>,
     report: StartupReport,
     event_loop: BrokerLoop,
@@ -274,6 +286,7 @@ impl Broker {
 
         Ok(Self {
             worker: None,
+            ui: None,
             offers: None,
             report,
             event_loop,
@@ -306,6 +319,12 @@ impl Broker {
     #[must_use]
     pub fn store_pid(&self, name: &str) -> Option<u32> {
         self.processes.lock().unwrap().store(name)?.pid()
+    }
+
+    /// The process of the UI service. `None` while it does not run.
+    #[must_use]
+    pub fn ui_pid(&self) -> Option<u32> {
+        self.ui.as_ref()?.pid()
     }
 
     #[must_use]
@@ -393,6 +412,8 @@ impl Broker {
         // First the apps, while their stores still save. They also end together with the worker,
         // because the thread that started a sandbox must not end before it.
         let _ = self.event_loop.control().stop_apps();
+        // It asks the worker, so it ends before.
+        self.ui = None;
         // Keep the exclusive home lock until every scope has stopped.
         let mut stopped = self.worker.take().and_then(install::Worker::stop);
         self.event_loop.shutdown();

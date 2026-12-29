@@ -33,7 +33,7 @@ pub use channel::{
 };
 pub use event_loop::{
     AppChannel, AppLoop, AppStream, ChannelId, IncomingCall, IncomingEvent, PendingCall,
-    ServiceConfig, ServiceContext, ServiceHandle, ServiceHandler, ServiceLoop,
+    ServiceConfig, ServiceContext, ServiceHandle, ServiceHandler, ServiceLoop, Wait,
 };
 pub use frame::{
     CallError, Error, FLAG_CANCELLED, FLAG_END, FLAG_ERROR, FrameHeader, FrameKind, HEADER_LEN,

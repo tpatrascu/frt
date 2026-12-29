@@ -7,6 +7,8 @@
 //! - `--store`              Store-profile breakout suite: verifies zero network and isolation to `/db`.
 //! - `--server`             Server-profile self-locked breakout suite: verifies data-dir + UDP/TCP work while other files, execve, forbidden sockets, and disallowed syscalls fail.
 //! - `--server-x32` / `--server-int80`  Self-lock `Profile::Server` then invoke x32 / `int 0x80`.
+//! - `--ui`                 The UI service after it has locked itself: no other files, connections or programs.
+//! - `--ui-x32` / `--ui-int80`  The same, then x32 / `int 0x80`.
 //! - `--layer <name>`       Per-layer verification (`namespaces|mounts|landlock|mdwe|seccomp`).
 //! - `--x32` / `--int80`    Invoke x32 or 32-bit `int 0x80` syscall (expected to die with `SIGSYS`).
 //! - `--limit-threads`      Spawn threads until `TasksMax` blocks creation.
@@ -36,6 +38,9 @@ enum Mode {
     Server,
     ServerX32,
     ServerInt80,
+    Ui,
+    UiX32,
+    UiInt80,
     Layer(String),
     X32,
     Int80,
@@ -64,6 +69,9 @@ fn parse_args() -> Result<(Mode, AttackContext), String> {
             "--server" => mode = Some(Mode::Server),
             "--server-x32" => mode = Some(Mode::ServerX32),
             "--server-int80" => mode = Some(Mode::ServerInt80),
+            "--ui" => mode = Some(Mode::Ui),
+            "--ui-x32" => mode = Some(Mode::UiX32),
+            "--ui-int80" => mode = Some(Mode::UiInt80),
             "--data-dir" => {
                 ctx.data_dir = Some(PathBuf::from(
                     iter.next()
@@ -167,7 +175,7 @@ fn parse_args() -> Result<(Mode, AttackContext), String> {
     }
 
     let mode = mode.ok_or_else(|| {
-        "missing mode (--quick | --full | --jit | --store | --layer <name> | --x32 | --int80 | \
+        "missing mode (--quick | --full | --jit | --store | --server | --ui | --layer <name> | --x32 | --int80 | \
          --limit-threads | --limit-memory | --limit-cpu <ms> | --ordinary-workload | \
          --check-memfd-exec-caveat)"
             .to_owned()
@@ -192,6 +200,13 @@ fn finish_report(label: &str, report: Report) -> ! {
             eprintln!("  BREAKOUT: {b}");
         }
         process::exit(1);
+    }
+}
+
+fn lock_as_ui(label: &str) {
+    if let Err(e) = frt_sandbox::apply_ui_sandbox() {
+        eprintln!("frt-escape [{label}]: apply_ui_sandbox failed: {e}");
+        process::exit(2);
     }
 }
 
@@ -336,6 +351,30 @@ fn main() {
                 eprintln!("frt-escape [server-int80]: apply_server_sandbox failed: {e}");
                 process::exit(2);
             }
+            syscalls::trigger_int80();
+        }
+        Mode::Ui => {
+            let self_exe = env::current_exe().ok();
+            // `_other_end` stays open, as the desktop does.
+            let (desktop, _other_end) = match std::os::unix::net::UnixStream::pair() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("frt-escape [ui]: no connection to begin with: {e}");
+                    process::exit(2);
+                }
+            };
+            lock_as_ui("ui");
+            let mut report = Report::default();
+            attacks::attack_ui(&ctx, desktop, self_exe.as_deref(), &mut report);
+            syscalls::sweep_disallowed_syscalls(Profile::Ui, &mut report);
+            finish_report("ui", report);
+        }
+        Mode::UiX32 => {
+            lock_as_ui("ui-x32");
+            syscalls::trigger_x32();
+        }
+        Mode::UiInt80 => {
+            lock_as_ui("ui-int80");
             syscalls::trigger_int80();
         }
         Mode::Layer(layer) => {

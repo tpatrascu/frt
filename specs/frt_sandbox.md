@@ -49,7 +49,7 @@ Two consequences for developers:
 
 | | App | GPU process | Store | Sync service | UI service | Broker |
 | --- | --- | --- | --- | --- | --- | --- |
-| Files | Package, libraries, read-only | Driver files, only while starting | Own database folder | Own small folder | Fonts, read-only | Folder of the runtime |
+| Files | Package, libraries, read-only | Driver files, only while starting | Own database folder | Own small folder | Fonts and libraries, read-only | Folder of the runtime |
 | Network | No | No | No | **Yes** | No | No |
 | Sockets it may create | None | None | None | IP | None. Its connections are opened before the lock | Unix, to systemd |
 | Devices | None | The GPU | None | None | None | None |

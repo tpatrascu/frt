@@ -36,6 +36,7 @@ use crate::{
     serve::{
         BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, StoreStatus,
     },
+    shell::{Shows, Ui, UiThread},
     state::*,
 };
 
@@ -169,6 +170,7 @@ pub(crate) struct Manager {
     pub context: Arc<Context>,
     pub processes: Arc<Mutex<ProcessTable>>,
     launches: HashMap<u64, AppStart>,
+    ui: Option<Ui>,
     pub tx: mpsc::Sender<Work>,
     rx: mpsc::Receiver<Work>,
     /// What arrived while the worker waited for a store.
@@ -243,12 +245,16 @@ impl Broker {
             steps,
             sequence,
         });
+        let ui = context.paths.ui.clone();
+        let ui = ui.map(|paths| UiThread::start(paths, event_loop.control(), tx.clone()));
+        let ui = ui.transpose()?;
         let mut manager = Manager {
             disk,
             state,
             context: context.clone(),
             processes: processes.clone(),
             launches: HashMap::new(),
+            ui: ui.as_ref().map(|thread| thread.ui.clone()),
             tx: tx.clone(),
             rx,
             backlog: VecDeque::new(),
@@ -268,6 +274,7 @@ impl Broker {
             })?;
         let broker = Self {
             worker: Some(Worker { tx, thread }),
+            ui,
             offers: Some(Offers::new(context)),
             report,
             event_loop,
@@ -375,21 +382,61 @@ impl Broker {
         args: Vec<OsString>,
         stdio: StdioMode,
     ) -> io::Result<u64> {
-        self.manage(move |m| {
-            let id = m.next_id();
-            let start = AppStart {
-                holder: app,
-                args,
-                stdio,
-            };
-            m.start_app(id, id, &start)?;
-            m.launches.insert(id, start);
-            Ok(id)
-        })
+        self.manage(move |m| m.launch(app, args, stdio))
     }
 }
 
 impl Manager {
+    pub fn launch(
+        &mut self,
+        holder: AppId,
+        args: Vec<OsString>,
+        stdio: StdioMode,
+    ) -> io::Result<u64> {
+        let id = self.next_id();
+        let start = AppStart {
+            holder,
+            args,
+            stdio,
+        };
+        self.start_app(id, id, &start)?;
+        self.launches.insert(id, start);
+        Ok(id)
+    }
+
+    /// The apps that have been started, with the last launch of each.
+    pub fn running(&self) -> BTreeMap<AppId, u64> {
+        let mut launches: Vec<_> = self.launches.iter().collect();
+        launches.sort_by_key(|(launch, _)| **launch);
+        let launches = launches.into_iter();
+        launches
+            .map(|(&launch, app)| (app.holder, launch))
+            .collect()
+    }
+
+    /// Until the user can choose, the first space that the app may see.
+    fn shows(&self, app: AppId) -> Shows {
+        let grants = self.state.grants.iter().filter(|grant| grant.holder == app);
+        let mut spaces = grants.filter_map(|grant| grant.choices.spaces.as_ref()?.first());
+        let number = self.person.key().0.first_chunk().copied();
+        Shows {
+            space: spaces.next().copied(),
+            me: number.map_or(0, u64::from_le_bytes),
+        }
+    }
+
+    /// Where windows, tabs and panes were. Only the UI service knows what it means.
+    pub fn set_layout(&mut self, layout: Vec<u8>) -> io::Result<()> {
+        if self.state.layout == layout {
+            return Ok(());
+        }
+        let state = BrokerState {
+            layout,
+            ..self.state.clone()
+        };
+        self.save(state)
+    }
+
     pub fn is_current(&self, offer: &Offer) -> bool {
         self.context.is_current(offer, &self.state)
     }
@@ -415,6 +462,9 @@ impl Manager {
                 }
                 Work::ForgetLaunch(id) => {
                     self.launches.remove(&id);
+                    if let Some(ui) = &self.ui {
+                        ui.gone(id);
+                    }
                 }
                 Work::Expired(outcome) => {
                     if let Err(e) = self.finish_revoke(outcome) {
@@ -542,6 +592,9 @@ impl Manager {
         ) {
             let _ = process.stop(ExitReason::Closed);
             return Err(e);
+        }
+        if let Some(ui) = &self.ui {
+            ui.open(id, holder, &app.name, self.shows(holder));
         }
         Ok(())
     }

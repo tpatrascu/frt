@@ -158,6 +158,18 @@ pub fn apply_server_sandbox(data_dir: &std::path::Path) -> io::Result<u32> {
         ));
     }
 
+    lock_self(&LandlockConfig::for_server(&canonical))
+}
+
+/// Lock the calling process into [`Profile::Ui`], after it has connected to the desktop and the broker.
+///
+/// Call it while there is only one thread, as with [`apply_server_sandbox`]. Returns the version of
+/// Landlock.
+pub fn apply_ui_sandbox() -> io::Result<u32> {
+    lock_self(&LandlockConfig::for_ui())
+}
+
+fn lock_self(files: &LandlockConfig) -> io::Result<u32> {
     // Disable core dumps (`core(5)` recommends 1 to also block pipe-to-program handlers).
     let one = libc::rlimit {
         rlim_cur: 1,
@@ -171,9 +183,9 @@ pub fn apply_server_sandbox(data_dir: &std::path::Path) -> io::Result<u32> {
     }
 
     set_no_new_privs()?;
-    let abi = landlock::apply(&LandlockConfig::for_server(&canonical))?;
-    apply_mdwe_for_profile(Profile::Server)?;
-    let filter = build_filter1(Profile::Server, DefaultAction::ErrnoEperm, false);
+    let abi = landlock::apply(files)?;
+    apply_mdwe_for_profile(files.profile)?;
+    let filter = build_filter1(files.profile, DefaultAction::ErrnoEperm, false);
     filter.install(0)?;
     Ok(abi)
 }

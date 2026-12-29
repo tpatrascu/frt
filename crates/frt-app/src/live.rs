@@ -312,6 +312,25 @@ impl LiveQueries {
         }
     }
 
+    /// Whether [`take`](LiveQueries::take) would find something, or something is on its way. If there
+    /// is no store, this also goes on looking for one.
+    pub fn has_news(&mut self) -> bool {
+        self.go_on();
+        let is_reset = |part: &LivePart| matches!(part.change, Change::Reset);
+        if self.parts.iter().any(is_reset) {
+            return true;
+        }
+        let Some(link) = self.link.clone() else {
+            return false;
+        };
+        match link.group().read_group_events() {
+            Ok((_, has_changed)) => self.has_changes |= has_changed,
+            // `take` closes the link.
+            Err(_) => return true,
+        }
+        self.has_changes || self.taking.is_some() || self.arrived.is_some()
+    }
+
     /// Queries that have ended since the last call, for a text that explains it.
     pub fn take_ended(&mut self) -> Vec<EndedQuery> {
         std::mem::take(&mut self.ended)

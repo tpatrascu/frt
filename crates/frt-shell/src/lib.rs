@@ -1,0 +1,24 @@
+//! The UI service: the only program that talks to the desktop.
+//!
+//! Apps draw into its buffers and say where each layer goes. It checks all of that, since an app can
+//! be hostile, and moves the layers itself while the user scrolls.
+
+pub mod desk;
+pub mod fonts;
+pub mod keys;
+pub mod newest;
+pub mod pane;
+pub mod place;
+pub mod service;
+
+/// From `interfaces/pane.frt`. The app has the other end.
+#[allow(clippy::all, dead_code, unreachable_pub)]
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/ipc_pane.rs"));
+}
+
+/// From `crates/frt-broker/interfaces/shell.frt`. The broker has the other end.
+#[allow(clippy::all, dead_code, unreachable_pub)]
+pub mod shell_proto {
+    include!(concat!(env!("OUT_DIR"), "/ipc_shell.rs"));
+}

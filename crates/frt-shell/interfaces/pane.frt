@@ -1,0 +1,174 @@
+// What an app says to the UI service about one pane, and what it hears from it.
+//
+// The app draws into buffers of the UI service and never sends a handle. Positions and sizes are in
+// points, those inside of a buffer in pixels. Each input names the frame that was visible then.
+
+// Chosen by the app. It stays the same for as long as the layer exists.
+type LayerId = u32
+// Counted for each pane by the UI service. Never used again.
+type BufferId = u32
+type FrameId = u64
+
+record Rect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+record PixelRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+// How far the UI service can move a layer without asking the app.
+record ScrollRange {
+    min: f32,
+    max: f32,
+    current: f32,
+}
+
+union Content {
+    // Red, green, blue and opacity, one byte each. The colours are already multiplied by the opacity.
+    // `source` is the part of the buffer that is shown. Whatever is not in `changed` looks as before.
+    Pixels(buffer: BufferId, source: PixelRect, opaque: bool, changed: [PixelRect]),
+    // The same order, in one number. The lowest byte is red.
+    Color(rgba: u32),
+}
+
+record Layer {
+    id: LayerId,
+    // Without one, it belongs to the pane itself.
+    parent: LayerId?,
+    // Among those with the same parent. The highest one is in front.
+    order: i32,
+    // From the corner of the parent.
+    position: Rect,
+    // Nothing outside of it is visible. From the corner of the parent as well.
+    clip: Rect?,
+    scroll: ScrollRange?,
+    content: Content,
+}
+
+// Why a commit changed nothing at all.
+union Why {
+    TooManyLayers,
+    TooOften,
+    UnknownBuffer(layer: LayerId),
+    UnknownParent(layer: LayerId),
+    Circle(layer: LayerId),
+    OutsideOfBuffer(layer: LayerId),
+    WrongSize(layer: LayerId),
+    // The buffer is still shown. The app waits for Released.
+    InUse(layer: LayerId),
+    WrongFrame,
+}
+
+union Cursor {
+    Arrow,
+    Hand,
+    Text,
+    Wait,
+    Move,
+    NotAllowed,
+    ResizeColumn,
+    ResizeRow,
+    Hidden,
+}
+
+union Purpose {
+    Text,
+    ManyLines,
+    // Never given to an input method that learns.
+    Password,
+    Number,
+    Email,
+    Address,
+}
+
+union PointerKind {
+    Enter,
+    Leave,
+    Move,
+    Down(button: u8),
+    Up(button: u8),
+    // In points. For whatever the UI service does not move itself.
+    Wheel(dx: f32, dy: f32),
+}
+
+record Modifiers {
+    shift: bool,
+    control: bool,
+    alt: bool,
+    logo: bool,
+}
+
+union ComposeStep {
+    // The cursor counts bytes in the text. Without one, it is hidden.
+    Preedit(text: text, cursor: u32?),
+    Commit(text: text),
+    // In bytes around the cursor.
+    DeleteAround(before: u32, after: u32),
+}
+
+// Every pane needs the first three. Others only for letters that those do not have.
+union FontPurpose {
+    Text,
+    Code,
+    Emoji,
+    Other,
+}
+
+record FontInfo {
+    id: u32,
+    purpose: FontPurpose,
+    family: text,
+    // Which font of a file that contains several.
+    index: u32,
+    size: u64,
+}
+
+interface Pane @1 {
+    // One Frame follows, when it is time to draw.
+    RequestFrame()
+    NewBuffer(width: u32, height: u32) -> Buffer(id: BufferId, area: handle<staging>) | TooLarge
+    FreeBuffer(id: BufferId)
+    // All of it appears at once, or nothing does.
+    Commit(frame: FrameId, changed: [Layer], removed: [LayerId]) -> Ok | Refused(why: Why)
+
+    SetCursor(cursor: Cursor)
+    // Where text is being written, for input methods. Without a place, there is nothing to write into.
+    SetTextArea(area: Rect?, purpose: Purpose)
+    // Only just after the user has done something in this pane.
+    Copy(kinds: [text], buffer: BufferId, length: u32) -> Ok | NotAllowed
+    // The layers of a popup have it as their parent.
+    Popup(anchor: Rect, width: f32, height: f32) -> Opened(id: LayerId) | NotAllowed
+    ClosePopup(id: LayerId)
+
+    Fonts() -> [FontInfo]
+    Font(id: u32) -> Font(file: handle<file>) | NotFound
+
+    AccessTree(buffer: BufferId, length: u32)
+
+    event Configure(width: f32, height: f32, scale: f32, dark: bool) @coalesce
+    event Frame(number: FrameId, shown_at_ns: u64) @coalesce
+    event Shown(number: FrameId, at_ns: u64) @coalesce
+    event Released(buffer: BufferId)
+    // The user has moved a layer. The app draws the rows between these two places next.
+    event Scrolled(layer: LayerId, offset: f32, wanted_from: f32, wanted_to: f32) @coalesce
+
+    event Pointer(frame: FrameId, kind: PointerKind, x: f32, y: f32, buttons: u8, modifiers: Modifiers)
+    // `key` has the name that the web uses for it.
+    event Key(frame: FrameId, key: text, text: text?, modifiers: Modifiers, down: bool, repeated: bool)
+    event Compose(step: ComposeStep)
+    event Focus(focused: bool)
+
+    event Paste(kind: text, length: u64, content: handle<region>)
+    event Drop(x: f32, y: f32, kind: text, length: u64, content: handle<region>)
+    event PopupClosed(id: LayerId)
+
+    event AccessWanted(wanted: bool)
+    event AccessAction(request: bytes)
+}

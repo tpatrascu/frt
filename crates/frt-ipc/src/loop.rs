@@ -24,6 +24,8 @@ use crate::socket::{RecvBorrow, Socket};
 use crate::transport::{ClientStream, ClientTransport};
 
 const WAKE_TOKEN: u64 = 0;
+/// The handle of [`ServiceHandler::watched`].
+const WATCHED_TOKEN: u64 = u64::MAX - 1;
 
 /// Identifier of one connected client channel inside a [`ServiceLoop`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -204,6 +206,15 @@ impl ServiceConfig {
     }
 }
 
+/// What a service waits for besides its channels. See [`ServiceHandler::before_wait`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Wait {
+    /// Wake up at this time, even if nothing has happened.
+    pub until: Option<Instant>,
+    /// Also wake up when the handle of [`ServiceHandler::watched`] can be written to.
+    pub to_write: bool,
+}
+
 /// Callback trait implemented by services running on a [`ServiceLoop`].
 pub trait ServiceHandler: Send + 'static {
     fn on_connected(
@@ -238,6 +249,21 @@ pub trait ServiceHandler: Send + 'static {
     }
 
     fn on_closed(&mut self, _channel: ChannelId, _ctx: &mut ServiceContext<'_>) {}
+
+    /// One more handle that the loop waits for, such as the connection to the desktop. It is asked
+    /// for once, and stays open for as long as the service.
+    fn watched(&self) -> Option<RawFd> {
+        None
+    }
+
+    /// The watched handle can be read or written, or its other end is gone.
+    fn on_watched(&mut self, _ctx: &mut ServiceContext<'_>) {}
+
+    /// Called each time before the loop sleeps. Whatever is due is done here, and whatever has been
+    /// collected is sent.
+    fn before_wait(&mut self, _ctx: &mut ServiceContext<'_>) -> Wait {
+        Wait::default()
+    }
 }
 
 struct ServiceChannelEntry {
@@ -296,6 +322,15 @@ struct ServiceShared {
 }
 
 impl ServiceShared {
+    fn new(poller: &Poller) -> Arc<Self> {
+        Arc::new(Self {
+            wake_fd: poller.wake_raw_fd(),
+            cmds: Mutex::new(VecDeque::new()),
+            next_id: AtomicU64::new(1),
+            open_channels: AtomicUsize::new(0),
+        })
+    }
+
     fn push(&self, cmd: ServiceCmd) {
         let mut q = self.cmds.lock().unwrap();
         q.push_back(cmd);
@@ -579,6 +614,16 @@ impl ServiceHandle {
         self.shared.push(ServiceCmd::CloseChannel(channel));
     }
 
+    /// Let the loop go round once, so that [`ServiceHandler::before_wait`] is called.
+    pub fn wake(&self) {
+        signal_eventfd(self.shared.wake_fd);
+    }
+
+    /// End the loop. Whatever was sent before is still handed to the channels.
+    pub fn stop(&self) {
+        self.shared.push(ServiceCmd::Shutdown);
+    }
+
     pub fn open_channel_count(&self) -> usize {
         self.shared.open_channels.load(Ordering::Relaxed)
     }
@@ -591,14 +636,29 @@ pub struct ServiceLoop {
 }
 
 impl ServiceLoop {
+    /// Serve on this thread, until [`ServiceHandle::stop`]. `start` makes the service.
+    pub fn run<H: ServiceHandler>(
+        config: ServiceConfig,
+        start: impl FnOnce(ServiceHandle) -> H,
+    ) -> io::Result<()> {
+        let poller = Poller::new()?;
+        let shared = ServiceShared::new(&poller);
+        let handler = start(ServiceHandle {
+            shared: Arc::clone(&shared),
+        });
+        if let Some(fd) = handler.watched() {
+            poller.add(fd, WATCHED_TOKEN, false)?;
+        }
+        run_service_loop(poller, config, handler, shared);
+        Ok(())
+    }
+
     pub fn spawn<H: ServiceHandler>(config: ServiceConfig, handler: H) -> io::Result<Self> {
         let poller = Poller::new()?;
-        let shared = Arc::new(ServiceShared {
-            wake_fd: poller.wake_raw_fd(),
-            cmds: Mutex::new(VecDeque::new()),
-            next_id: AtomicU64::new(1),
-            open_channels: AtomicUsize::new(0),
-        });
+        if let Some(fd) = handler.watched() {
+            poller.add(fd, WATCHED_TOKEN, false)?;
+        }
+        let shared = ServiceShared::new(&poller);
         let thread_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
             .name("frt-ipc-service".into())
@@ -664,12 +724,25 @@ fn run_service_loop<H: ServiceHandler>(
         };
     }
 
+    let watched = handler.watched();
+    let mut to_write = false;
+
     while running {
-        let nearest = channels
-            .values()
-            .filter_map(|e| e.state.next_deadline())
-            .min();
-        let timeout_ms = deadline_to_timeout_ms(nearest);
+        let wait = handler.before_wait(&mut context!());
+        if let Some(fd) = watched
+            && wait.to_write != to_write
+            && poller.modify(fd, WATCHED_TOKEN, wait.to_write).is_ok()
+        {
+            to_write = wait.to_write;
+        }
+        let deadlines = channels.values().filter_map(|e| e.state.next_deadline());
+        let nearest = deadlines.chain(wait.until).min();
+        // A channel that the handler has just closed is reported now, and not after the next event.
+        let timeout_ms = if closed_queue.is_empty() {
+            deadline_to_timeout_ms(nearest)
+        } else {
+            0
+        };
         let Ok(n) = poller.wait(&mut events, timeout_ms) else {
             break;
         };
@@ -680,6 +753,10 @@ fn run_service_loop<H: ServiceHandler>(
         for ev in &events[..n] {
             if ev.u64 == WAKE_TOKEN {
                 wake_triggered = true;
+                continue;
+            }
+            if ev.u64 == WATCHED_TOKEN {
+                handler.on_watched(&mut context!());
                 continue;
             }
             let cid = ChannelId(ev.u64);

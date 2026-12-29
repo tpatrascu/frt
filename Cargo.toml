@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# The tests of `frt-cli` put apps there. They are no part of this workspace.
+exclude = ["target"]
 members = [
     "crates/frt",
     "crates/frt-app",
@@ -20,6 +22,7 @@ members = [
     "crates/frt-package",
     "crates/frt-broker",
     "crates/frt-ui",
+    "crates/frt-shell",
     "crates/frt-box",
     "crates/frt-server",
 ]
@@ -60,3 +63,10 @@ overflow-checks = true
 [profile.dev.package]
 argon2 = { opt-level = 3 }
 blake2 = { opt-level = 3 }
+# The same for a picture.
+vello_cpu = { opt-level = 3 }
+vello_common = { opt-level = 3 }
+fearless_simd = { opt-level = 3 }
+kurbo = { opt-level = 3 }
+skrifa = { opt-level = 3 }
+read-fonts = { opt-level = 3 }

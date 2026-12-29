@@ -121,7 +121,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 fn verify_no_system_font_fallback() {
     let root = NewWidget::new(MasonryLabel::new("System font probe ABC 123"));
     let (w, h) = (320u32, 80u32);
-    let mut host = MasonryHost::new(root, HostConfig::new(w, h, Vec::new()));
+    let mut host = MasonryHost::new(root, HostConfig::new(w, h, Vec::<Vec<u8>>::new()));
     assert!(
         !host.uses_system_fonts(),
         "MasonryHost must never enable system fonts"

@@ -26,6 +26,8 @@ frt-ipc-gen.workspace = true
 frt-app = { workspace = true, features = ["in-process-store"] }
 frt-app-schema.workspace = true
 frt-broker.workspace = true
+frt-package.workspace = true
 frt-sandbox.workspace = true
 frt-store.workspace = true
 frt-sync.workspace = true
+png = "0.18"

@@ -87,11 +87,8 @@ fn parse_args() -> Result<LaunchArgs, String> {
                 let parsed = Profile::parse(&val).ok_or_else(|| {
                     format!("unknown profile `{val}` (expected app|app-jit|store)")
                 })?;
-                if parsed == Profile::Server {
-                    return Err(
-                        "profile `server` locks itself after start via apply_server_sandbox"
-                            .to_owned(),
-                    );
+                if matches!(parsed, Profile::Server | Profile::Ui) {
+                    return Err(format!("profile `{val}` locks itself after its start"));
                 }
                 profile = Some(parsed);
             }

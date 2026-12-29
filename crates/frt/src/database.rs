@@ -62,6 +62,15 @@ impl Running {
         database
     }
 
+    /// The database that a live query reads.
+    #[cfg(feature = "ui")]
+    pub(crate) fn with_query(&self, query: &frt_app::QueryInfo) -> Option<&Database> {
+        let mut all = self.databases.iter();
+        let (_, database) =
+            all.find(|(info, _)| Numbers::of_program(info.schema).live(query).is_some())?;
+        Some(database)
+    }
+
     /// Wait until all commands that were started are saved, but at most for this time.
     pub(crate) fn finish(&self, time: Duration) {
         let end = Instant::now() + time;

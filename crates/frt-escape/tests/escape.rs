@@ -636,3 +636,34 @@ fn server_profile_kills_x32_and_int80_with_sigsys() {
     }
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ui_service_blocks_every_breakout_attempt() {
+    let base = PathBuf::from(format!("/var/tmp/frt-escape-ui-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let secret = base.join("secret");
+    fs::write(&secret, "of the user").unwrap();
+    let abstract_name = format!("frt-ui-escape-abs-{}", std::process::id());
+    let _listener = bind_abstract_unix_listener(&abstract_name);
+
+    let out = Command::new(FRT_ESCAPE_BIN)
+        .args(["--ui", "--host-write-probe", secret.to_str().unwrap()])
+        .args(["--abstract-sock", &abstract_name])
+        .args(["--host-pid", &std::process::id().to_string()])
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&base);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("frt-escape [ui]: OK"),
+        "{}: {stdout} {stderr}",
+        out.status
+    );
+
+    for flag in ["--ui-x32", "--ui-int80"] {
+        let out = Command::new(FRT_ESCAPE_BIN).arg(flag).output().unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGSYS), "{flag}: {out:?}");
+    }
+}

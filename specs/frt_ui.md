@@ -296,6 +296,12 @@ The desktop compositor already does this with the GPU. The UI service gives it e
 | Display times | Yes (`wp_presentation`) |
 | Opacity of a whole layer | **No** (`wp_alpha_modifier_v1` is missing). A fading element must be drawn again |
 
+**What GNOME needs besides** ([results](../plans/ui_u2_results.md#what-gnome-does)):
+
+- **A layer that moves always reports one changed pixel.** Otherwise the desktop knows the new position but does not draw it.
+- **Each window has one transparent pixel in front of everything.** All questions about frame times go through it, because GNOME never answers for a surface that is covered.
+- **Buffers are only sealed against changing their size,** not against writing. The desktop maps every buffer for writing and refuses others. An app can therefore write into a picture that is being shown, which only spoils its own.
+
 **Scrolling:** the app draws a list about three screens high and states how far it may be scrolled. The UI service moves it with the pointer, at the full rate of the display, even if the app is busy. The app only adds rows when the reserve gets short. This costs memory: 24 MiB for three screens at 1920 × 1080, 95 MiB at 3840 × 2160.
 
 ### 5.3 What drawing costs

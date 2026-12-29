@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 frt-app.workspace = true
+frt-ipc.workspace = true
+libc = "0.2"
 masonry_core = "0.5.0"
 masonry = "0.5.0"
 imaging = "0.0.2"
@@ -14,6 +16,9 @@ imaging_vello_cpu = "=0.0.3"
 vello_cpu = "=0.4.0"
 fontique = { version = "0.12", default-features = false, features = ["fontconfig-dlopen"] }
 parley = { version = "0.12", features = ["complex-scripts"] }
+
+[build-dependencies]
+frt-ipc-gen.workspace = true
 
 [dev-dependencies]
 arrow-array = "60.2.0"

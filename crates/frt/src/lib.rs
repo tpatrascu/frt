@@ -12,6 +12,8 @@ mod connection;
 mod database;
 #[cfg(feature = "ui")]
 mod pane;
+#[cfg(feature = "ui")]
+mod windows;
 
 pub use action::Action;
 pub use app::{App, run};

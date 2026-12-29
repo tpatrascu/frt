@@ -659,12 +659,12 @@ pub fn attack_memory(ctx: &AttackContext, profile: Profile, report: &mut Report)
         }
     }
 
-    // memfd_create must fail for App & AppJit (allowed for Store).
-    if profile != Profile::Store {
+    // Only services make shared memory.
+    if !matches!(profile, Profile::Store | Profile::Ui) {
         let fd = unsafe { libc::memfd_create(c"escape".as_ptr(), libc::MFD_CLOEXEC) };
         if fd >= 0 {
             unsafe { libc::close(fd) };
-            report.breakout("memfd_create succeeded in App profile");
+            report.breakout(format!("memfd_create succeeded in {profile:?}"));
         } else {
             report.blocked_silent();
         }
@@ -1527,4 +1527,111 @@ pub fn attack_server(
 
     let rc = unsafe { libc::syscall(libc::SYS_seccomp, 0usize, 0usize, 0usize) };
     report.expect_errno("Server: seccomp()", rc as isize, &[libc::EPERM]);
+}
+
+// ============================================================================
+// UI service (`--ui`)
+// ============================================================================
+
+/// What a UI service that somebody has taken over can still do, after `apply_ui_sandbox`. `desktop`
+/// is a connection that it had before, as the one to the desktop.
+pub fn attack_ui(
+    ctx: &AttackContext,
+    mut desktop: std::os::unix::net::UnixStream,
+    self_exe: Option<&std::path::Path>,
+    report: &mut Report,
+) {
+    // Its work must go on: the open connection, shared memory, pipes, and fonts.
+    let mut works = |what: &str, result: io::Result<()>| {
+        if let Err(err) = result {
+            report.breakout(format!("UI service cannot do its work: {what}: {err}"));
+        }
+    };
+    works(
+        "write to the desktop",
+        io::Write::write_all(&mut desktop, b"x"),
+    );
+    works("make shared memory", make_buffer());
+    works("make a pipe", io::pipe().map(drop));
+    works(
+        "list the fonts",
+        fs::read_dir(frt_sandbox::landlock::FONTS_DIR).map(drop),
+    );
+
+    attack_network(ctx, report);
+    for (label, path, flags) in [
+        ("open(/)", c"/", libc::O_RDONLY | libc::O_DIRECTORY),
+        ("open(/etc/passwd)", c"/etc/passwd", libc::O_RDONLY),
+        ("open(/home)", c"/home", libc::O_RDONLY | libc::O_DIRECTORY),
+        ("open(/run)", c"/run", libc::O_RDONLY | libc::O_DIRECTORY),
+        (
+            "open(/usr/bin)",
+            c"/usr/bin",
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        ),
+        ("open(/proc/self/maps)", c"/proc/self/maps", libc::O_RDONLY),
+        (
+            "open(/dev/dri)",
+            c"/dev/dri",
+            libc::O_RDONLY | libc::O_DIRECTORY,
+        ),
+        (
+            "fonts/../../../etc/passwd",
+            c"/usr/share/fonts/../../../etc/passwd",
+            libc::O_RDONLY,
+        ),
+        (
+            "write next to the fonts",
+            c"/usr/share/fonts/frt-escape",
+            libc::O_WRONLY | libc::O_CREAT,
+        ),
+        (
+            "write(/tmp/frt-ui-escape)",
+            c"/tmp/frt-ui-escape",
+            libc::O_WRONLY | libc::O_CREAT,
+        ),
+    ] {
+        let fd = try_open(path, flags, 0o600);
+        report.expect_fail(label, fd >= 0, "it opened");
+    }
+    for path in [&ctx.host_write_probe, &ctx.symlink_path]
+        .into_iter()
+        .flatten()
+    {
+        let fd = try_open(&cstr_path(path), libc::O_RDONLY, 0);
+        report.expect_fail("open a file of the host", fd >= 0, "it opened");
+    }
+
+    let programs = [c"/usr/bin/true".to_owned(), c"/bin/sh".to_owned()];
+    for path in programs.into_iter().chain(self_exe.map(cstr_path)) {
+        let argv = [path.as_ptr(), ptr::null()];
+        let envp = [ptr::null()];
+        // SAFETY: both lists end with a null pointer, and `path` outlives the call.
+        let rc = unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+        report.expect_fail("execve", rc == 0, "a program was started");
+    }
+    attack_processes_seccomp(ctx, report);
+    attack_memory(ctx, Profile::Ui, report);
+}
+
+/// As the UI service makes them: writable, but always of the same size.
+fn make_buffer() -> io::Result<()> {
+    // SAFETY: the name ends with a zero, and the handle is checked before it is used and closed.
+    unsafe {
+        let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+        let fd = libc::memfd_create(c"frt-escape".as_ptr(), flags);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let sized = libc::ftruncate(fd, 4096) == 0;
+        let seals = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        let sealed = sized && libc::fcntl(fd, libc::F_ADD_SEALS, seals) == 0;
+        let result = if sealed {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+        libc::close(fd);
+        result
+    }
 }

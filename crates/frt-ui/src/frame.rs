@@ -21,7 +21,7 @@ use crate::binding::{
     TableLookup, ToRowKeyId,
 };
 use crate::host::{HostSignal, MasonryHost};
-use crate::layer::{LayerCommit, LayerCompositor, ListLayerDescriptor, ScrollRange};
+use crate::layer::{BufferSource, LayerCommit, LayerCompositor, ListLayerDescriptor, ScrollRange};
 use crate::list::KeyedList;
 use crate::render::{CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelRect, RasterResult};
 
@@ -726,6 +726,19 @@ impl<C: 'static> FrameDriver<C> {
 
     pub fn compositor(&self) -> &LayerCompositor {
         &self.compositor
+    }
+
+    /// Draw into other buffers from now on. The next frame has everything in it.
+    pub fn use_buffers(&mut self, source: Box<dyn BufferSource>) {
+        self.compositor.use_buffers(source);
+        self.draw_again();
+    }
+
+    /// The last frame did not arrive, so the next one has everything in it.
+    pub fn draw_again(&mut self) {
+        self.dirty.mark_full();
+        self.compositor.on_resize();
+        self.viewport_resized = true;
     }
 
     /// Total memory in bytes held by all persistent CPU RGBA8 layer buffers.

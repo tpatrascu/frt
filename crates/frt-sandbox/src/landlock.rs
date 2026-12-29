@@ -150,6 +150,27 @@ impl LandlockConfig {
     }
 }
 
+/// Where the fonts of the system are.
+pub const FONTS_DIR: &str = "/usr/share/fonts";
+
+impl LandlockConfig {
+    /// For the UI service, which locks itself: libraries and fonts, read-only, and nothing to run.
+    #[must_use]
+    pub fn for_ui() -> Self {
+        Self {
+            profile: Profile::Ui,
+            target_exe: PathBuf::new(),
+            read_only_dirs: [FONTS_DIR, "/usr/lib", "/usr/lib64"]
+                .map(PathBuf::from)
+                .into_iter()
+                .filter(|dir| dir.is_dir())
+                .collect(),
+            read_write_dirs: Vec::new(),
+            include_system_paths: false,
+        }
+    }
+}
+
 /// Query the running kernel's Landlock ABI version.
 pub fn query_abi() -> io::Result<u32> {
     let rc = unsafe {
@@ -329,8 +350,8 @@ pub fn apply(cfg: &LandlockConfig) -> io::Result<u32> {
     }
 
     // Target executable itself: READ_FILE | EXECUTE only (no directory flags).
-    // Profile::Server locks itself after start and permits zero program execution anywhere.
-    if cfg.profile != Profile::Server {
+    // These lock themselves after their start, and run no other program.
+    if !matches!(cfg.profile, Profile::Server | Profile::Ui) {
         add_path_rule(rfd, &cfg.target_exe, TARGET_EXE_RIGHTS & handled_fs)?;
     }
 
