@@ -229,3 +229,193 @@ fn changed_files_never_panic() {
     // Many changes are in comments and texts.
     assert!((1_000..19_000).contains(&accepted), "{accepted}");
 }
+
+/// Another way to write something, or something that is not in the example. What TOML makes of it does
+/// not matter here, because [`toml_edit`] says so.
+const TOML: [(&str, &str); 77] = [
+    // Texts.
+    ("\"Tasks\"", "'Tasks'"),
+    ("\"Tasks\"", "\"\"\"Tasks\"\"\""),
+    ("\"Tasks\"", "'''Tasks'''"),
+    ("\"Tasks\"", "\"\"\"\nTasks\"\"\""),
+    ("\"Tasks\"", "\"T\\u0061sks\""),
+    ("\"Tasks\"", "\"T\\U00000061sks\""),
+    ("\"Tasks\"", "\"T\\x61sks\""),
+    ("\"Tasks\"", "\"Tasks \\\"2\\\"\""),
+    ("\"Tasks\"", "\"Tasks \\\\\""),
+    ("\"Tasks\"", "\"Tasks\\e\""),
+    ("\"Tasks\"", "\"Tasks\\b\\f\\r\""),
+    ("\"Tasks\"", "\"Tasks \\\n  more\""),
+    ("\"Tasks\"", "\"Aufgaben für alle\""),
+    ("\"Tasks\"", "Tasks"),
+    ("\"Tasks\"", "\"Tasks\" # a \"comment\""),
+    ("\"Tasks\"", "\"Tasks # 2\""),
+    // Numbers, and other values.
+    ("= 14", "= +14"),
+    ("= 14", "= -14"),
+    ("= 14", "= 1_4"),
+    ("= 14", "= 0x0e"),
+    ("= 14", "= 0o16"),
+    ("= 14", "= 0b1110"),
+    ("= 14", "= 014"),
+    ("= 14", "= 14.0"),
+    ("= 14", "= 1.4e1"),
+    ("= 14", "= 14e0"),
+    ("= 14", "= inf"),
+    ("= 14", "= nan"),
+    ("= 14", "= true"),
+    ("= 14", "= 1979-05-27"),
+    ("= 14", "= 07:32:00"),
+    ("= 14", "= 1979-05-27T07:32:00Z"),
+    ("= 14", "= 1979-05-27 07:32:00.5+02:00"),
+    // TOML leaves it to each reader what happens above this. We read up to 64 bits, `toml_edit` does not.
+    ("= 14", "= 9223372036854775807"),
+    ("= 14", "= 99999999999999999999999"),
+    ("= 14", "= [14]"),
+    ("= 14", "= {}"),
+    ("= 14", "=14"),
+    ("= 14", "\t=\t14\t"),
+    ("= 14", "="),
+    ("= 14", "= 14 14"),
+    // Lists.
+    ("[\"notifications\"]", "[ \"notifications\" , ]"),
+    ("[\"notifications\"]", "[\n  \"notifications\",\n]"),
+    (
+        "[\"notifications\"]",
+        "[\n  # why\n  \"notifications\" # so\n]",
+    ),
+    ("[\"notifications\"]", "[]"),
+    ("[\"notifications\"]", "['notifications']"),
+    ("[\"notifications\"]", "[[\"notifications\"]]"),
+    ("[\"notifications\"]", "[\"notifications\", 1]"),
+    ("[\"notifications\"]", "[\"notifications\" \"camera\"]"),
+    ("[\"notifications\"]", "[,]"),
+    // Keys.
+    ("name    =", "\"name\" ="),
+    ("name    =", "'name' ="),
+    ("name    =", "name.first ="),
+    ("name    =", "name . first ="),
+    ("name    =", "Name ="),
+    ("name    =", "na me ="),
+    ("name    =", "\"\" ="),
+    ("version = 14", "version = 14\nversion = 15"),
+    ("version = 14", "version = 14\r"),
+    ("version = 14", "\u{feff}version = 14"),
+    ("\"delete tasks\"", "'delete tasks'"),
+    ("\"delete tasks\"", "\"delete\\u0020tasks\""),
+    ("\"delete tasks\"", "\"delete tasks\".text"),
+    (
+        "\"delete tasks\" =",
+        "\"delete tasks\" = \"a\"\n\"delete tasks\" =",
+    ),
+    // Tables.
+    ("[app]", "[ app ]"),
+    ("[app]", "[\"app\"]"),
+    ("[app]", "['app']"),
+    ("[app]", "[app] # the app"),
+    ("[app]", "\u{feff}[app]"),
+    ("[app]", "[[app]]"),
+    ("[app]", "app.name = \"Other\"\n[app]"),
+    ("[database.tasks]", "[ database . tasks ]"),
+    ("[database.tasks]", "[database.\"tasks\"]"),
+    ("[database.tasks]", "[database]\n[database.tasks]"),
+    (
+        "[database.tasks]\ndefines = \"schema.sql\"",
+        "[database]\ntasks = { defines = \"schema.sql\" }",
+    ),
+    (
+        "[database.tasks]\ndefines = \"schema.sql\"",
+        "[database]\ntasks.defines = \"schema.sql\"",
+    ),
+    ("[rights]", "[database.tasks.only]\n[rights]"),
+];
+
+/// What a reader of all of TOML finds at the places that we have read.
+fn assert_same_values(text: &str, project: &frt_package::Project) {
+    let all: toml_edit::DocumentMut =
+        (text.parse()).unwrap_or_else(|err| panic!("we accept what is no TOML: {err}\n{text}"));
+    let text_at = |path: &[&str]| {
+        let item = path
+            .iter()
+            .try_fold(all.as_item(), |item, key| item.get(key));
+        item.and_then(|item| item.as_str().map(str::to_owned))
+    };
+    assert_eq!(
+        text_at(&["app", "name"]).as_ref(),
+        Some(&project.name),
+        "{text}"
+    );
+    let version = all["app"]["version"].as_integer();
+    assert_eq!(version, i64::try_from(project.version).ok(), "{text}");
+    assert_eq!(all["app"].as_table().unwrap().len(), 2, "{text}");
+    let databases = all.get("database").and_then(|item| item.as_table_like());
+    assert_eq!(
+        databases.map_or(0, |all| all.len()),
+        project.databases.len(),
+        "{text}"
+    );
+    for database in &project.databases {
+        let schema = text_at(&["database", &database.name, "defines"]);
+        assert_eq!(schema.as_ref(), Some(&database.schema), "{text}");
+        for only in &database.only {
+            let condition = text_at(&["database", &database.name, "only", &only.table]);
+            assert_eq!(condition.as_ref(), Some(&only.condition), "{text}");
+        }
+    }
+    let optional = all.get("rights").and_then(|rights| rights.get("optional"));
+    let optional = optional.and_then(|item| item.as_array());
+    let optional = optional
+        .into_iter()
+        .flatten()
+        .map(|value| value.as_str().unwrap().to_owned());
+    let found = project.rights.optional.iter().map(ToString::to_string);
+    assert_eq!(
+        found.collect::<Vec<_>>(),
+        optional.collect::<Vec<_>>(),
+        "{text}"
+    );
+    for (reason, _) in &project.reasons {
+        assert_eq!(
+            text_at(&["reasons", &reason.need]).as_ref(),
+            Some(&reason.text),
+            "{text}"
+        );
+    }
+}
+
+/// Our grammar is a small part of TOML. An editor and we must never read the same file in two ways.
+#[test]
+fn whatever_is_accepted_means_the_same_in_toml() {
+    assert_same_values(SPEC, &parse_project(SPEC.as_bytes()).unwrap());
+    let (mut accepted, mut only_toml) = (0, 0);
+    let mut check = |text: &str| {
+        let lines = text.matches('\n').count() + 1;
+        match parse_project(text.as_bytes()) {
+            Ok(project) => {
+                assert_same_values(text, &project);
+                accepted += 1;
+            }
+            Err(err) => {
+                assert!((1..=lines).contains(&err.line), "{err}\n{text}");
+                let shown = err.to_string();
+                assert!(shown.starts_with("frt.toml line "), "{shown}");
+                only_toml += usize::from(text.parse::<toml_edit::DocumentMut>().is_ok());
+            }
+        }
+    };
+    for (no, (from, to)) in TOML.iter().enumerate() {
+        assert_eq!(SPEC.matches(from).count(), 1, "{from}");
+        let one = SPEC.replace(from, to);
+        check(&one);
+        check(&one.replace('\n', "\r\n"));
+        // Together with each other one that is still possible.
+        for (from, to) in &TOML[no + 1..] {
+            check(&one.replacen(from, to, 1));
+        }
+    }
+    // We refuse much that TOML allows, and nothing of it is read as something else.
+    assert!(
+        accepted > 200 && only_toml > 1_000,
+        "{accepted} {only_toml}"
+    );
+}

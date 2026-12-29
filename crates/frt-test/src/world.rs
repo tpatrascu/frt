@@ -976,7 +976,9 @@ impl World {
         let tables = self.schema.tables().clone();
         let store = FdbStore::open_with_defaults(db, tables, self.schema.defaults())?;
         let mut receiver = SnapshotReceiver::open(&store, &node.folder.0, secret, response)?;
-        while !receiver.is_complete() {
+        loop {
+            // The last request says that everything has arrived. Before that, nobody else gets a copy.
+            let is_complete = receiver.is_complete();
             let request = Message::SnapshotRequest(receiver.request());
             let bytes = WireMessage::sign(secret, request).encode();
             self.with_store(home, |store| store.deliver(&bytes));
@@ -1001,6 +1003,9 @@ impl World {
                     }
                     _ => {}
                 }
+            }
+            if is_complete {
+                break;
             }
             assert!(has_part, "the home does not give a copy");
         }

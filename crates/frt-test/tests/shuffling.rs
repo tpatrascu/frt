@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use app::*;
-use frt_test::private::{Arrived, Database, Setup, find, messages};
+use frt_test::private::{Arrived, Database, Setup, find, once};
 use frt_test::{Device, Role, Test};
 
 fn setup(name: &'static str) -> Setup {
@@ -69,7 +69,7 @@ fn repeated(seeds: std::ops::Range<u32>, times: usize) {
     let all: Vec<(u32, usize)> = seeds
         .flat_map(|seed| (0..times).map(move |no| (seed, no)))
         .collect();
-    let run = |seed| messages(&setup("app::much_happens"), seed, much_happens);
+    let run = |seed| once(&setup("app::much_happens"), Some(seed), much_happens).unwrap();
     let work = || {
         let mut found: Vec<(u32, Vec<Arrived>)> = Vec::new();
         while let Some(&(seed, _)) = all.get(next.fetch_add(1, Ordering::Relaxed) as usize) {
@@ -122,7 +122,7 @@ fn the_same_seed_gives_the_same_messages_1000_times() {
 
 #[test]
 fn other_seeds_give_other_messages() {
-    let run = |seed| messages(&setup("app::much_happens"), seed, much_happens);
+    let run = |seed| once(&setup("app::much_happens"), Some(seed), much_happens).unwrap();
     let lists: Vec<_> = (1..5).map(run).collect();
     let same = lists.iter().skip(1).filter(|list| **list == lists[0]);
     assert_eq!(same.count(), 0);

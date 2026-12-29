@@ -1286,6 +1286,7 @@ dependencies = [
  "frt-items",
  "getrandom 0.4.4",
  "libc",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1325,6 +1326,7 @@ dependencies = [
  "frt-net",
  "frt-store",
  "frt-sync",
+ "frt-test",
  "frt-ui",
  "libc",
  "masonry",

@@ -255,3 +255,72 @@ fn has_test(path: &Path) -> bool {
     let is_source = path.extension().is_some_and(|extension| extension == "rs");
     is_source && fs::read_to_string(path).is_ok_and(|text| text.contains("test]"))
 }
+
+#[cfg(test)]
+mod tests {
+    use frt_app_schema::needs;
+    use frt_items::Place;
+    use frt_package::{DatabaseRef, DatabaseSource};
+
+    use super::*;
+
+    fn query(name: &str, text: &str, params: &[Type]) -> frt_items::Query {
+        let (text, params) = (text.into(), params.to_vec());
+        let file = "src/main.rs".into();
+        frt_items::Query {
+            sql: Sql { text, params },
+            name: name.into(),
+            place: Place { file, line: 1 },
+        }
+    }
+
+    /// Normally the needs come from the same program, so nobody would notice more rights here.
+    #[test]
+    fn a_package_is_checked_with_exactly_its_own_rights() {
+        let schema = "CREATE TABLE tasks (space BIGINT UNSIGNED, id BIGINT UNSIGNED, \
+                      title VARCHAR(20), done BOOLEAN, PRIMARY KEY (space, id));";
+        let schema = AppSchema::parse(schema).unwrap();
+        let open = "SELECT id, title FROM tasks WHERE space = $1 AND NOT done";
+        let program = Database {
+            live: [query("Open", open, &[Type::UInt64])].into(),
+            statements: [query("clean_up", "DELETE FROM tasks WHERE done", &[])].into(),
+            ..Database::default()
+        };
+        let used = Used {
+            needs: needs(&schema, &program, &[]).unwrap(),
+            list: Vec::new(),
+            numbered: program.numbered(),
+            program,
+        };
+        let check = |columns: &[&str], delete: bool| {
+            let table = || "tasks".to_owned();
+            let read = DatabaseNeed::Read {
+                table: table(),
+                columns: columns.iter().map(ToString::to_string).collect(),
+                condition: None,
+            };
+            let delete = delete.then(|| DatabaseNeed::Delete { table: table() });
+            let target = DatabaseRef {
+                publisher: [1; 32],
+                app_name: "Tasks".into(),
+                db_name: table(),
+            };
+            let declared = DatabaseDecl {
+                name: table(),
+                source: DatabaseSource::Defines {
+                    schema_path: "schema.sql".into(),
+                },
+                target,
+                needs: [read].into_iter().chain(delete).collect(),
+                optional: Vec::new(),
+            };
+            package(&schema, &declared, &used)
+        };
+        let all = ["space", "id", "title", "done"];
+        check(&all, true).unwrap();
+        let err = check(&all, false).unwrap_err();
+        assert!(err.contains("clean_up"), "{err}");
+        let err = check(&all[..3], true).unwrap_err();
+        assert!(err.contains("done"), "{err}");
+    }
+}

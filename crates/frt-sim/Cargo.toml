@@ -15,6 +15,7 @@ frt-ipc = { workspace = true, features = ["arrow"] }
 frt-net.workspace = true
 frt-store.workspace = true
 frt-sync.workspace = true
+frt-test.workspace = true
 frt-ui.workspace = true
 masonry = "0.5.0"
 masonry_core = "0.5.0"

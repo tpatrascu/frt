@@ -52,7 +52,7 @@ pub use test::Test;
 /// Only for the code that the macros write.
 #[doc(hidden)]
 pub mod private {
-    pub use crate::run::{Failure, Outcome, Setup, find, messages, run};
+    pub use crate::run::{Failure, Outcome, Setup, explain, find, once, run};
     pub use crate::story::Arrived;
     pub use crate::world::Database;
 }

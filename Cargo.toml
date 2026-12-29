@@ -43,6 +43,7 @@ frt-package = { path = "crates/frt-package" }
 frt-sandbox = { path = "crates/frt-sandbox" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
+frt-test = { path = "crates/frt-test" }
 frt-ui = { path = "crates/frt-ui" }
 # Always the latest commit: run `cargo update fdb` before the checks.
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }

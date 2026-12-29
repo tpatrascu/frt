@@ -1,6 +1,6 @@
 # App library A2 results
 
-Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to F are described here. G and H are not implemented.
+Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to G are described here. H is not implemented.
 
 ## Phase A — Tool, new project, key
 
@@ -163,6 +163,49 @@ The package has 9.7 MB. Linking needs 1.8 GB of memory.
 - **Four planted mistakes** in the library are noticed: losing a message without its connection, `settle` that ends too early, the real clock, and connecting a device that the test has disconnected. The last one needed a better test first. The complete list belongs to phase G.
 - **All checks as in phase D** pass. `no_limit_can_be_exceeded_alone` and `memory_pressure_ends_the_apps_that_were_hidden_longest` failed again next to other programs, and passed alone.
 
+## Phase G — Prove that it holds
+
+### Choices
+
+- **`app-world` runs random programs through the interface of `t`,** as the test of an app would: [ten commands and three queries](../crates/frt-sim/src/app_world/model.rs), 2 to 4 devices that join, disconnect, stop and change roles, and all disturbances. 5% of the runs have no disturbance, and 10% are done twice and compared message by message.
+- **The model does not know the order in which the home has put the changes.** It knows only what each device has shown, which commands were refused, and why. It then [searches](../crates/frt-sim/src/app_world/order.rs) for one order that explains all of it. So it shares no code with the store. Because it checks every device at each step, it finds the order or proves that there is none; no run needed the limit on dead ends.
+- **A failure is shortened twice:** first the program, then its disturbances. For this, a test in `frt-test` can now also be a closure.
+- **[Random projects](../crates/frt-cli/tests/random.rs) write down their needs while they are generated.** Their tables share the names of columns, results are called like other columns, and about a quarter of the queries and commands is never reached. Four projects are part of the normal tests. All 300 are an ignored test, because each needs about 70 s of processor time.
+- **[Changed sections](../crates/frt-package/tests/items.rs)** have other items, other bytes and wrong lengths. Whatever can still be read must have queries that can be numbered.
+- **[`frt.toml`](../crates/frt-package/tests/project.rs) is compared with `toml_edit`,** a complete parser: 77 changes, alone, in pairs and with other line ends. What we accept must mean the same there. It is only a dependency of the tests.
+- **[A script](../crates/frt-test/tests/mistakes.py) plants the mistakes,** each in a copy, and expects a certain error text. Failing for another reason does not count.
+
+### What it found
+
+- **Inviting two people directly after each other failed** in `frt-test`. The home makes one copy at a time and waits until the new device has confirmed it, which the test library did not do. The store was right. Fixed, with [a test](../crates/frt-test/tests/two_devices.rs).
+- **Nothing checked the clock of the stores** in `frt-test`, so mistake 10 was not found at first. The test looked only at the clock of the world. Now it also looks at the time of the last contact.
+- **Nothing checked that a package is tested with exactly its own rights** (mistake 5). Now [a test](../crates/frt-cli/src/check.rs) does.
+- `frt build` had no mistake. Where it and the generator differed, the generator was wrong. One example is `SELECT owner AS title ... ORDER BY title`: it sorts by `owner`, so the app does not need the column `title`.
+
+### Different from the plan
+
+- **Mistake 6** (sign before the check) is planted together with mistake 2. The macros already refuse whatever the installer would, so only another mistake in `frt build` can reach that check.
+- **A `version` above 2^63 is not compared with `toml_edit`.** We read 64 bits, and TOML leaves such numbers to each reader.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| 20,020 runs of `app-world` | All agree with the model. 37 minutes on 7 processors, next to a compiler. Each kind of conflict occurred over 900 times |
+| 300 random projects | All need exactly what they use. 111 minutes with 4 workers, next to other work. For two of them the expectation was wrong; after correcting it, these two were built again. The sources of all others stayed the same |
+| 100,000 changed sections | No panic, and the same result with and without the program around them |
+| `frt.toml` with everything that TOML can do | 3,080 files are refused with a line, or mean the same in both parsers |
+| 16 planted mistakes in 18 variants | All found, each with its own error text. The unchanged copies pass the same tests before and after |
+| Mistakes 8, 9, 11 and 12, looked for only by random programs | All found, with the right reason. Number 11 is rare: five of seven parts with up to 300 programs found it |
+| `frt-store`, `frt-sync`, `frt-sim`, release build | 489 tests pass |
+| All other tests of the workspace, debug build | 618 tests pass, also those that measure time, on a quiet computer |
+| `frt-app` with a store in its process | 101 tests pass |
+| 2,000 runs each of `app-views` and `app-world` | Pass, in 236 s and 870 s next to each other |
+| `fmt`, `clippy` | No findings |
+
+- **The first 20,020 runs agreed too, but two kinds of conflict were too rare** in five of seven parts, below the limit of 20. So the programs now let two devices do the same at once.
+- **With these programs, the search of the model gave up** for six seeds, because it compared the other devices only with complete orders. The library was right each time. The numbers above are from the improved search.
+
 ### Open
 
-- [Section 13](app_a2_plan.md#13-checks-for-every-phase) of the plan wants `--test app-world` from phase E on, but phase G builds it. So it did not run.
+- **`app-world` takes 0.4 s per run,** so the 2,000 runs of [section 13](app_a2_plan.md#13-checks-for-every-phase) need several minutes. A process that is pinned to one processor is nearly twice as fast (`taskset`). The reason was not examined.

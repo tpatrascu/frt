@@ -181,6 +181,17 @@ fn a_reader_sees_everything_and_changes_nothing(t: &mut Test) {
     assert_eq!(titles(&bob), ["Paint", "Sand", "Wash"]);
 }
 
+/// The home makes one copy at a time, so the first one must be finished.
+#[frt_test::test(schema = "tests/app/schema.sql")]
+fn several_people_join_one_after_another(t: &mut Test) {
+    let (ana, _) = t.two_devices("Project X");
+    create(&ana, 1, "Paint");
+    for person in ["Cem", "Dana", "Eva"] {
+        let joined = t.invite(ana.space, person, Role::Writer);
+        assert_eq!(titles(&joined), ["Paint"]);
+    }
+}
+
 /// Somebody writes without a connection, and may not do that anymore meanwhile.
 #[test]
 fn a_late_change_of_a_former_writer_is_a_conflict() {
@@ -242,6 +253,16 @@ fn time_passes_only_when_the_test_says_so() {
     assert_eq!(bob.now(), ana.now());
     // Messages arrive meanwhile.
     assert_eq!(titles(&bob), ["Paint"]);
+    // The stores have the same clock. Each has just heard from the other.
+    create(&ana, 2, "Sand");
+    for device in [&ana, &bob] {
+        let state = t.state(device);
+        let now = device.now().0 / 1_000;
+        let contact = state.devices[0].last_contact_ms.unwrap();
+        let since = begin.0 / 1_000 + 5_000;
+        let is_right = (since..=now).contains(&(contact as i64));
+        assert!(is_right, "a contact at {contact}, but it is {now}");
+    }
 }
 
 #[test]

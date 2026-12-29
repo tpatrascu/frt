@@ -94,10 +94,11 @@ impl Wanted {
 /// # Panics
 ///
 /// If the test fails in one of its runs. The message tells the story of this run.
-pub fn run<T: Outcome>(setup: &Setup, test: fn(&mut Test) -> T) {
+pub fn run<T: Outcome>(setup: &Setup, test: impl Fn(&mut Test) -> T + Sync) {
     let begin = Instant::now();
     let wanted = Wanted::new(setup);
-    let runs = Runs { setup, test };
+    let test = |t: &mut Test| test(t).check();
+    let runs = Runs { setup, test: &test };
     if let Some((number, folder)) = &wanted.helps {
         let parts = (*number, wanted.processes);
         // Only the simple run says whether the test calls `shuffle`.
@@ -122,7 +123,12 @@ pub fn run<T: Outcome>(setup: &Setup, test: fn(&mut Test) -> T) {
 }
 
 /// Which run of a test fails first, and why. Only for the tests of this library.
-pub fn find<T: Outcome>(setup: &Setup, runs: u32, test: fn(&mut Test) -> T) -> Option<Failure> {
+pub fn find<T: Outcome>(
+    setup: &Setup,
+    runs: u32,
+    test: impl Fn(&mut Test) -> T + Sync,
+) -> Option<Failure> {
+    let test = |t: &mut Test| test(t).check();
     let wanted = Wanted {
         runs,
         seed: None,
@@ -131,16 +137,40 @@ pub fn find<T: Outcome>(setup: &Setup, runs: u32, test: fn(&mut Test) -> T) -> O
         shorten_for: 12 * SHORTEN_FOR,
         helps: None,
     };
-    Runs { setup, test }.find(&wanted)
+    Runs { setup, test: &test }.find(&wanted)
 }
 
-/// All messages of the run with this seed, with a hash of each. Only for the tests of this library.
-pub fn messages<T: Outcome>(setup: &Setup, seed: u32, test: fn(&mut Test) -> T) -> Vec<Arrived> {
-    let once = Runs { setup, test }.once(Some(seed), true, None);
-    if let Some(failed) = once.failed {
-        panic!("{}", failed.message);
+/// One run, with all messages that have arrived and a hash of each, or why it fails. `None` is the
+/// simple run. Only for the tests of this library.
+pub fn once<T: Outcome>(
+    setup: &Setup,
+    seed: Option<u32>,
+    test: impl Fn(&mut Test) -> T + Sync,
+) -> Result<Vec<Arrived>, String> {
+    let test = |t: &mut Test| test(t).check();
+    let once = Runs { setup, test: &test }.once(seed, true, None);
+    match once.failed {
+        Some(failed) => Err(failed.message),
+        None => Ok(once.story.take_letters()),
     }
-    once.story.take_letters()
+}
+
+/// Why the run with this seed fails, or already the simple one, and what of it is necessary for that.
+/// Only for the tests of this library.
+pub fn explain<T: Outcome>(
+    setup: &Setup,
+    seed: Option<u32>,
+    test: impl Fn(&mut Test) -> T + Sync,
+) -> Option<Failure> {
+    let test = |t: &mut Test| test(t).check();
+    let wanted = Wanted {
+        runs: 1,
+        seed,
+        processes: 1,
+        shorten_for: SHORTEN_FOR,
+        helps: None,
+    };
+    Runs { setup, test: &test }.find(&wanted)
 }
 
 /// A run that has failed.
@@ -174,12 +204,12 @@ struct Ran {
     shuffled: bool,
 }
 
-struct Runs<'a, T> {
+struct Runs<'a> {
     setup: &'a Setup,
-    test: fn(&mut Test) -> T,
+    test: &'a (dyn Fn(&mut Test) + Sync),
 }
 
-impl<T: Outcome> Runs<'_, T> {
+impl Runs<'_> {
     /// `active`: disturb from the beginning, and not only after `shuffle`.
     fn once(&self, seed: Option<u32>, active: bool, only: Option<BTreeSet<Key>>) -> Ran {
         let choices = Rc::new(Choices::new(seed, active, only));
@@ -191,7 +221,7 @@ impl<T: Outcome> Runs<'_, T> {
             let mut t = Test::with(world);
             // Also if it fails later.
             let result = catch_unwind(AssertUnwindSafe(|| {
-                (self.test)(&mut t).check();
+                (self.test)(&mut t);
                 t.finish();
             }));
             shuffled = t.is_shuffled();
