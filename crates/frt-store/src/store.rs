@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fdb::DbConfig;
-use frt_sync::crypto::DeviceKey;
+use frt_sync::crypto::{DeviceKey, PersonKey};
 
 use crate::app::{App, Package, Shared};
 use crate::batch::MAX_ROW_BYTES;
@@ -15,7 +15,7 @@ use crate::follow::Follower;
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
-use crate::own::{Identity, Own, Person, Role, UnlimitedJob, WriteHook};
+use crate::own::{Identity, Own, Role, UnlimitedJob, WriteHook};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
 use crate::turns::Source;
@@ -360,13 +360,13 @@ impl Store {
     }
 
     /// Set what a person may do in a space. `None` for somebody who is not a member.
-    pub fn set_role(&self, space: u64, person: Person, role: Option<Role>) -> Result<()> {
+    pub fn set_role(&self, space: u64, person: PersonKey, role: Option<Role>) -> Result<()> {
         self.own.set_role(space, person, role)?;
         self.housekeeping.has_written();
         Ok(())
     }
 
-    pub fn role(&self, space: u64, person: Person) -> Result<Option<Role>> {
+    pub fn role(&self, space: u64, person: PersonKey) -> Result<Option<Role>> {
         self.own.role(space, person)
     }
 

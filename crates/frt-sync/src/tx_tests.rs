@@ -167,6 +167,7 @@ fn start() -> (Vec<RowChange>, Records) {
             InviteRecord {
                 secret_hash: Hash([9; 32]),
                 role: Role::Writer,
+                expires: u64::MAX - 1,
                 used: false,
             },
         )]),
@@ -268,6 +269,7 @@ fn rows_and_records_are_written_together() {
                 InviteRecord {
                     secret_hash: Hash([9; 32]),
                     role: Role::Writer,
+                    expires: u64::MAX - 1,
                     used: false,
                 },
             )]),

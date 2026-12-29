@@ -2,6 +2,8 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use frt_sync::crypto::{CryptoError, DeviceSecret, PersonKey, PersonSecret};
+use frt_sync::identity::DeviceCert;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::{Key, Row, Value};
@@ -10,7 +12,7 @@ use crate::answer::Answer;
 use crate::app::Query;
 use crate::errors::Error;
 use crate::grant::{AppId, Grant, Limits, TableGrant};
-use crate::own::{Person, Role};
+use crate::own::{Identity, Role};
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 use crate::test_store::{
@@ -636,7 +638,7 @@ fn defaults_and_names_must_fit() {
     drop(open(dir.path()));
     drop(open(dir.path()));
     let other = default(ColumnNo(6), Value::Int64(1)).unwrap();
-    let opened = Store::open_unsynced(dir.path(), other, ME, Settings::default());
+    let opened = Store::open_unsynced(dir.path(), other, ME.clone(), Settings::default());
     assert!(matches!(opened.err(), Some(Error::Database(_))));
 }
 
@@ -659,7 +661,7 @@ fn unusual_names_and_spaces_work() {
     let tables = Schema::new(vec![table], vec![]).unwrap();
     let strange = StoreSchema::new(tables, Defaults::new()).unwrap();
     let dir = TempDir::new();
-    let store = Store::open_unsynced(dir.path(), strange, ME, Settings::default()).unwrap();
+    let store = Store::open_unsynced(dir.path(), strange, ME.clone(), Settings::default()).unwrap();
     let all = "SELECT * FROM \"Select \"\"x\"\"; DROP\"";
     store.own().run(&format!(
         "INSERT INTO \"Select \"\"x\"\"; DROP\" VALUES ({}, 1), (1, 2)",
@@ -685,7 +687,7 @@ fn unusual_names_and_spaces_work() {
 fn roles_are_kept_for_each_space() {
     let dir = TempDir::new();
     let store = open(dir.path());
-    let (ana, bob) = (Person(1), Person(u64::MAX));
+    let (ana, bob) = (ME.person(), PersonKey::from_u64_id(u64::MAX));
     store.set_role(7, ana, Some(Role::Owner)).unwrap();
     store.set_role(7, bob, Some(Role::Writer)).unwrap();
     store.set_role(7, bob, Some(Role::Reader)).unwrap();
@@ -742,4 +744,66 @@ fn only_one_file_works_without_a_user() {
         }
     }
     assert!(files > 5);
+}
+
+#[test]
+fn an_identity_needs_a_certificate_for_its_own_device() {
+    let person = PersonSecret::from_seed([1; 32]);
+    let device = |seed| DeviceSecret::from_seed([seed; 32]);
+    let good = DeviceCert::for_device(&person, &device(2));
+    let identity = Identity::new([2; 32], good.clone()).unwrap();
+    assert_eq!(identity.device(), device(2).public());
+    assert_eq!(identity.person(), person.public());
+
+    let refused = |cert| Identity::new([2; 32], cert).unwrap_err();
+    let other = DeviceCert::for_device(&person, &device(3));
+    assert_eq!(refused(other), CryptoError::InvalidKey);
+    // Others would encrypt keys for somebody else.
+    let mixed = DeviceCert::sign(&person, device(2).public(), device(3).x25519_public());
+    assert_eq!(refused(mixed), CryptoError::InvalidKey);
+    let mut stolen = good;
+    stolen.person = PersonSecret::from_seed([9; 32]).public();
+    assert_eq!(refused(stolen), CryptoError::InvalidSignature);
+
+    // Neither as text nor as a list of numbers.
+    let text = format!("{identity:?} {:?}", identity.secret());
+    let (ed, x) = identity.secret().to_seeds();
+    for secret in [[2; 32], ed, x] {
+        let hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(!text.contains(&hex[..8]), "{text}");
+        assert!(
+            !text.contains(&format!("{:?}", &secret[..4])[1..11]),
+            "{text}"
+        );
+    }
+}
+
+/// The broker chooses numbers at random, so most are larger than any `i64`.
+#[test]
+fn spaces_can_have_any_number() {
+    let dir = TempDir::new();
+    let store = open(dir.path());
+    let spaces = [u64::MAX, 1 << 63, (1 << 63) - 1, 0x9e37_79b9_7f4a_7c15];
+    let grant = Grant {
+        spaces: Some(spaces[..3].to_vec()),
+        ..reports()
+    };
+    let sql = ["SELECT space, title FROM tasks ORDER BY space"];
+    let app = store.install(AppId(1), &grant, &queries(&sql)).unwrap();
+    for space in spaces {
+        store.create_space(space, ME.device()).unwrap();
+        store
+            .set_role(space, ME.person(), Some(Role::Owner))
+            .unwrap();
+        assert_eq!(store.role(space, ME.person()), Ok(Some(Role::Owner)));
+        store.own().run(&format!(
+            "INSERT INTO tasks (space, id, title) VALUES ({space}, 1, 'Paint')"
+        ));
+        assert!(store.create_space(space, ME.device()).is_err());
+    }
+    let seen = ask(&app, 0, &[]).unwrap();
+    let mut expected = spaces[..3].to_vec();
+    expected.sort();
+    let row = |space| vec![Value::UInt64(space), Value::Text("Paint".into())];
+    assert_eq!(seen, expected.into_iter().map(row).collect::<Vec<_>>());
 }

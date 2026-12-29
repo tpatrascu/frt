@@ -124,6 +124,10 @@ pub enum Malformed {
     UnknownCase(u16),
     /// A signature, key, or hash field had an unexpected length.
     WrongLength,
+    /// Nobody may be asked to send packets there, see [`Address`](crate::contact::Address).
+    ForbiddenAddress,
+    /// The text of an invitation was changed or is not complete.
+    WrongChecksum,
 }
 
 impl fmt::Display for Malformed {

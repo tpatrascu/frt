@@ -58,6 +58,7 @@ interface Database @3 {                              // 3 = newest version
 | Type | On the wire |
 | --- | --- |
 | `bool`, `u8` to `u64`, `i32`, `i64`, `f32`, `f64`, `bytes32` | Fixed size, little-endian |
+| `secret32` | As `bytes32`, but it is never printed, for example in an error |
 | `text`, `bytes` | Length as `u32`, then content. Text is checked for UTF-8 |
 | `[T]` | Number as `u32`, then the elements |
 | `T?` | One byte, then the value |

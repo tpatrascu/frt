@@ -12,14 +12,14 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use frt_store::answer::Answer;
 use frt_store::app::{App, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, Pending, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
@@ -195,10 +195,7 @@ pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, len: usize, at:
     })
 }
 
-const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 const APP: AppId = AppId(1);
 const COLUMNS: [&str; 3] = ["space", "id", "n"];
 
@@ -372,7 +369,7 @@ fn open(dir: &Path, signal: Option<mpsc::Sender<()>>) -> Store {
         }),
         ..Settings::default()
     };
-    Store::open(dir, schema(), ME, settings).unwrap()
+    Store::open(dir, schema(), ME.clone(), settings).unwrap()
 }
 
 /// The database after a power failure, or after the process was only killed, has the `saved`
@@ -399,7 +396,7 @@ fn fail(file: &'static str, skip: usize) {
     let (signal, signalled) = mpsc::channel();
     let store = open(&disk.dir, Some(signal));
     store.create_space(7, DeviceKey::from_u64_id(2)).unwrap();
-    store.set_role(7, ME.person, Some(Role::Writer)).unwrap();
+    store.set_role(7, ME.person(), Some(Role::Writer)).unwrap();
     let app = store.install(APP, &grant(), queries().as_slice()).unwrap();
     submit(&app, 1).unwrap();
     disk.disk.lock().unwrap().fail = Some((file, skip));

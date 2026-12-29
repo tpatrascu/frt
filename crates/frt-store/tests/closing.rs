@@ -2,27 +2,23 @@
 //! counts the handles, threads and regions of the whole process.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use frt_ipc::{AppLoop, ChannelMode, ClientStream, ClientTransport, HandleSet};
 use frt_store::app::{App, Package, Query};
 use frt_store::client::{Host, connect};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
-use frt_store::own::{Identity, Person};
+use frt_store::own::Identity;
 use frt_store::proto::{Value, database, live_group};
 use frt_store::schema::StoreSchema;
 use frt_store::serve::VERSION;
 use frt_store::store::{Settings, Store};
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::tx_fdb::Defaults;
 
-const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 const APPS: usize = 8;
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -161,7 +157,7 @@ fn check(times: usize) {
         housekeeping_pause: Duration::from_millis(300),
         ..Settings::default()
     };
-    let store = Store::open_unsynced(&dir.0, schema(), ME, settings).unwrap();
+    let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings).unwrap();
     let run = |sql: String| {
         let done = store.run_unlimited(Box::new(move |db| {
             let mut session = fdb::SqlSession::new(Arc::clone(db));

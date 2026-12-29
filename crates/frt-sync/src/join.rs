@@ -36,16 +36,17 @@ use fdb::ingest::{
 };
 use fdb::{Database, ExecBatch, RowId};
 
+use crate::contact::Address;
 use crate::crypto::{
-    DOMAIN_JOIN_FRAME, DeviceKey, DeviceSecret, EpochKey, InviteSecret, PersonKey, PersonSecret,
-    SpaceTag, aead_open, aead_seal, space_tag,
+    ConnectionKey, DOMAIN_JOIN_FRAME, DeviceKey, DeviceSecret, EpochKey, InviteSecret, PersonKey,
+    PersonSecret, SpaceTag, aead_open, aead_seal, space_tag,
 };
 use crate::envelope::{EpochKeyPackage, wrap_epoch_key_for_devices};
 use crate::errors::{Error, Result};
 use crate::exchange::{Outgoing, Session};
 use crate::governance::{DeviceRecord, GovOp, Role, SignedGovOp, SpaceMembers};
 use crate::hash::LtHash16;
-use crate::identity::{Invitation, JoinRequest, invite_secret_hash};
+use crate::identity::{Invitation, JoinRequest, SpaceDatabase, invite_secret_hash};
 use crate::message::{JoinResponse, RemovedNotice};
 use crate::schema::{Schema, TableNo};
 use crate::tx::{EpochRecord, InviteRecord, Meta, Origin, OutboxEntry, OutboxState, Records, Tx};
@@ -129,16 +130,28 @@ pub fn preview_space(store: &FdbStore, space: u64, space_name: &str) -> Result<J
     })
 }
 
-/// Create a one-time invitation for `space`, storing `BLAKE3(secret)` in `frt_invites`.
+/// What an owner decides about a new invitation, and where the owner's device is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInvitation {
+    pub space_name: String,
+    pub role: Role,
+    /// Unix time in seconds, usually [`INVITATION_SECS`](crate::identity::INVITATION_SECS) from now.
+    pub expires: u64,
+    pub database: SpaceDatabase,
+    pub connection: ConnectionKey,
+    pub addresses: Vec<Address>,
+}
+
+/// Create a one-time invitation for `space`, storing `BLAKE3(secret)` and its end in `frt_invites`.
 ///
-/// Refuses if `owner_person` is not currently an active `Role::Owner` of `space`.
+/// Refuses if `owner_person` is not currently an active `Role::Owner` of `space`, and if the
+/// invitation could not be sent because something in it is too long.
 pub fn create_invitation<T: Tx>(
     tx: &mut T,
     space: u64,
-    space_name: String,
     owner_person: PersonKey,
     owner_device: DeviceKey,
-    role: Role,
+    new: NewInvitation,
 ) -> Result<Invitation> {
     let Some(meta) = tx.meta()? else {
         return Err(Error::Device(format!("space {space} does not exist")));
@@ -155,34 +168,45 @@ pub fn create_invitation<T: Tx>(
     let secret = InviteSecret::generate()
         .map_err(|err| Error::Device(format!("failed to generate invite secret: {err}")))?;
     let secret_hash = invite_secret_hash(&secret);
+    let invitation = Invitation {
+        space,
+        space_name: new.space_name,
+        owner_person,
+        owner_device,
+        connection: new.connection,
+        addresses: new.addresses,
+        database: new.database,
+        expires: new.expires,
+        secret,
+    };
+    (invitation.encode())
+        .map_err(|err| Error::Device(format!("this invitation cannot be sent: {err}")))?;
     let mut records = Records::default();
     records.invites.insert(
         secret_hash,
         InviteRecord {
             secret_hash,
-            role,
+            role: new.role,
+            expires: new.expires,
             used: false,
         },
     );
     tx.write(&[], &records)?;
-    Ok(Invitation {
-        space,
-        space_name,
-        owner_person,
-        owner_device,
-        secret,
-    })
+    Ok(invitation)
 }
 
 /// Verify and atomically redeem a one-time [`JoinRequest`] on an owner device.
 ///
 /// Marks the matching unused invite `used = true` in the same transaction as appending
 /// `AddMember` + `AddDevice`, so an invitation can be redeemed at most once even across crashes.
+/// `now_secs` is the Unix time of this device, which alone decides whether it is too late. The
+/// answer never says why a request was refused.
 pub fn redeem_invitation<T: Tx>(
     session: &mut Session<'_>,
     tx: &mut T,
     owner_secret: &PersonSecret,
     request: &JoinRequest,
+    now_secs: u64,
 ) -> Result<AdmissionOutcome> {
     let space = session.member().space;
     let Some(meta) = tx.meta()? else {
@@ -210,12 +234,12 @@ pub fn redeem_invitation<T: Tx>(
     if !members.get(&owner_pub).is_some_and(|r| r.is_owner()) {
         return Ok(reject());
     }
-    // Find an unused invite whose secret hash authenticates `request` (verifies DeviceCert,
+    // Find an open invite whose secret hash authenticates `request` (verifies DeviceCert,
     // device signature, and constant-time BLAKE3 MAC in one call).
     let invites = tx.invites()?;
     let matched = invites
         .values()
-        .find(|inv| !inv.used && request.verify(&inv.secret_hash).is_ok())
+        .find(|inv| inv.is_open(now_secs) && request.verify(&inv.secret_hash).is_ok())
         .copied();
     let Some(mut invite) = matched else {
         return Ok(reject());
@@ -1393,12 +1417,27 @@ mod tests {
     use super::*;
     use crate::change::Change;
     use crate::exchange::Session;
-    use crate::identity::DeviceCert;
+    use crate::identity::{DeviceCert, invitation};
     use crate::message::WireMessage;
     use crate::ordered::Member;
     use crate::test_tables::{TASKS, TITLE, delete, insert, schema, task, task_key, text, update};
     use crate::tx::Limit;
     use crate::tx_tests::{TempDir, crash_copy, open};
+
+    /// The time at which the tests use their invitations.
+    const NOW: u64 = 1_700_000_000;
+
+    fn new_invitation(space_name: &str) -> NewInvitation {
+        let sample = invitation();
+        NewInvitation {
+            space_name: space_name.into(),
+            role: Role::Writer,
+            expires: NOW + crate::identity::INVITATION_SECS,
+            database: sample.database,
+            connection: sample.connection,
+            addresses: sample.addresses,
+        }
+    }
 
     /// Nothing of a join may be left on either side.
     fn check_no_leftovers(donor: &FdbStore, joiner: &FdbStore) {
@@ -1568,10 +1607,9 @@ mod tests {
         let inv = create_invitation(
             &mut home_store.space(7),
             7,
-            "Project".into(),
             owner_p.public(),
             home_d.public(),
-            Role::Writer,
+            new_invitation("Project"),
         )
         .unwrap();
         let preview = preview_space(&home_store, 7, "Project").unwrap();
@@ -1581,8 +1619,14 @@ mod tests {
         // Joiner builds signed JoinRequest; Owner redeems it once.
         let joiner_cert = DeviceCert::for_device(&joiner_p, &joiner_d);
         let req = JoinRequest::create(&inv, &joiner_d, joiner_cert).unwrap();
-        let admission =
-            redeem_invitation(&mut home_sess, &mut home_store.space(7), &owner_p, &req).unwrap();
+        let admission = redeem_invitation(
+            &mut home_sess,
+            &mut home_store.space(7),
+            &owner_p,
+            &req,
+            NOW,
+        )
+        .unwrap();
         assert!(admission.response.accepted);
 
         // Reusing the SAME invitation secret (even by another device) MUST fail!
@@ -1599,6 +1643,7 @@ mod tests {
             &mut home_store.space(7),
             &owner_p,
             &attacker_req,
+            NOW,
         )
         .unwrap();
         assert!(!reuse.response.accepted);
@@ -1779,10 +1824,9 @@ mod tests {
         let inv = create_invitation(
             &mut home_store.space(7),
             7,
-            "S".into(),
             owner_p.public(),
             home_d.public(),
-            Role::Writer,
+            new_invitation("S"),
         )
         .unwrap();
         let req = JoinRequest::create(
@@ -1791,8 +1835,14 @@ mod tests {
             DeviceCert::for_device(&joiner_p, &joiner_d),
         )
         .unwrap();
-        let admission =
-            redeem_invitation(&mut home_sess, &mut home_store.space(7), &owner_p, &req).unwrap();
+        let admission = redeem_invitation(
+            &mut home_sess,
+            &mut home_store.space(7),
+            &owner_p,
+            &req,
+            NOW,
+        )
+        .unwrap();
         assert!(admission.response.accepted);
 
         // Remove the joiner right after chunk 0 (SnapshotBegin) while the snapshot is in flight!
@@ -1885,16 +1935,21 @@ mod tests {
         let invitation = create_invitation(
             &mut home_store.space(7),
             7,
-            "S".into(),
             owner.public(),
             home.public(),
-            Role::Writer,
+            new_invitation("S"),
         )
         .unwrap();
         let cert = DeviceCert::for_device(&joining, &device);
         let request = JoinRequest::create(&invitation, &device, cert).unwrap();
-        let admission =
-            redeem_invitation(&mut session, &mut home_store.space(7), &owner, &request).unwrap();
+        let admission = redeem_invitation(
+            &mut session,
+            &mut home_store.space(7),
+            &owner,
+            &request,
+            NOW,
+        )
+        .unwrap();
 
         // The files of both devices during the snapshot, and after the first portion.
         let from = Arc::clone(&dirs);
@@ -2056,10 +2111,9 @@ mod tests {
         let inv = create_invitation(
             &mut home_store.space(7),
             7,
-            "Big".into(),
             owner_p.public(),
             home_d.public(),
-            Role::Writer,
+            new_invitation("Big"),
         )
         .unwrap();
         let req = JoinRequest::create(
@@ -2068,8 +2122,14 @@ mod tests {
             DeviceCert::for_device(&joiner_p, &joiner_d),
         )
         .unwrap();
-        let admission =
-            redeem_invitation(&mut home_sess, &mut home_store.space(7), &owner_p, &req).unwrap();
+        let admission = redeem_invitation(
+            &mut home_sess,
+            &mut home_store.space(7),
+            &owner_p,
+            &req,
+            NOW,
+        )
+        .unwrap();
 
         // Simulate crash right after the FIRST 5,000-row portion commits!
         let mut crash_hook = |_table: TableNo, portion_idx: usize| -> Result<()> {
@@ -2391,10 +2451,9 @@ mod tests {
         let inv = create_invitation(
             &mut home_store.space(7),
             7,
-            "Two".into(),
             owner_p.public(),
             home_d.public(),
-            Role::Writer,
+            new_invitation("Two"),
         )
         .unwrap();
         let req = JoinRequest::create(
@@ -2403,8 +2462,14 @@ mod tests {
             DeviceCert::for_device(&joiner_p, &joiner_d),
         )
         .unwrap();
-        let admission =
-            redeem_invitation(&mut home_sess, &mut home_store.space(7), &owner_p, &req).unwrap();
+        let admission = redeem_invitation(
+            &mut home_sess,
+            &mut home_store.space(7),
+            &owner_p,
+            &req,
+            NOW,
+        )
+        .unwrap();
 
         // Observe table import order and verify:
         // (1) `small` (TableNo(1)) finishes FIRST and is readable while `big` is still importing,
@@ -2480,6 +2545,125 @@ mod tests {
         assert!(matches!(outcome, crate::apply::Outcome::Applied(_)));
     }
 
+    /// A space with one owner, whose device is the home.
+    fn found<'a, T: Tx>(
+        schema: &'a Schema,
+        tx: &mut T,
+        owner: &PersonSecret,
+        device: &DeviceSecret,
+    ) -> Session<'a> {
+        let member = Member {
+            schema,
+            space: 7,
+            device: device.public(),
+        };
+        let cert = DeviceCert::for_device(owner, device);
+        let key = EpochKey::generate().unwrap();
+        member.create(tx, device.public(), cert, key).unwrap();
+        Session::new(member, device.clone())
+    }
+
+    #[test]
+    fn an_invitation_ends_at_its_second_and_says_nothing_about_it() {
+        let schema = schema();
+        let owner = PersonSecret::from_seed([1; 32]);
+        let home = DeviceSecret::from_seed([11; 32]);
+        let dir = TempDir::new();
+        let store = open(&dir);
+        let mut tx = store.space(7);
+        let mut session = found(&schema, &mut tx, &owner, &home);
+        let new = new_invitation("Late");
+        let end = new.expires;
+        let invite = create_invitation(&mut tx, 7, owner.public(), home.public(), new).unwrap();
+        assert_eq!(invite.expires, end);
+        let request = |person: u8, invite: &Invitation| {
+            let person = PersonSecret::from_seed([person; 32]);
+            let device = DeviceSecret::generate().unwrap();
+            JoinRequest::create(invite, &device, DeviceCert::for_device(&person, &device)).unwrap()
+        };
+        let before = tx.meta().unwrap();
+        // It was never created, or it is too late.
+        let mut unknown = invite.clone();
+        unknown.secret = InviteSecret::from_bytes([1; 32]);
+        let mut late = invite.clone();
+        // What the joiner believes about the time does not matter.
+        late.expires = u64::MAX;
+        let mut refused = vec![];
+        for (invite, now) in [(&unknown, NOW), (&invite, end), (&late, u64::MAX)] {
+            let request = request(2, invite);
+            let outcome = redeem_invitation(&mut session, &mut tx, &owner, &request, now).unwrap();
+            refused.push(outcome);
+        }
+        assert_eq!(tx.meta().unwrap(), before);
+        let accepted = request(2, &invite);
+        let accepted = redeem_invitation(&mut session, &mut tx, &owner, &accepted, end - 1);
+        assert!(accepted.unwrap().response.accepted);
+        // Now it is used.
+        let request = request(3, &invite);
+        let used = redeem_invitation(&mut session, &mut tx, &owner, &request, NOW).unwrap();
+        refused.push(used);
+        for outcome in &refused {
+            assert!(!outcome.response.accepted);
+            assert_eq!(outcome, &refused[0]);
+        }
+    }
+
+    #[test]
+    fn an_invitation_that_cannot_be_sent_is_not_created() {
+        let schema = schema();
+        let owner = PersonSecret::from_seed([1; 32]);
+        let home = DeviceSecret::from_seed([11; 32]);
+        let mut tx = crate::tx_mem::MemTx::new(&schema);
+        found(&schema, &mut tx, &owner, &home);
+        let new = new_invitation(&"x".repeat(crate::identity::MAX_SPACE_NAME_BYTES + 1));
+        let created = create_invitation(&mut tx, 7, owner.public(), home.public(), new);
+        assert!(matches!(created, Err(Error::Device(_))), "{created:?}");
+        assert!(tx.invites().unwrap().is_empty());
+    }
+
+    /// Numbers of spaces are random, so this is an attack or somebody who joins twice.
+    #[test]
+    fn a_space_whose_number_exists_already_cannot_be_joined() {
+        let schema = schema();
+        let (owner, eva) = (
+            PersonSecret::from_seed([1; 32]),
+            PersonSecret::from_seed([2; 32]),
+        );
+        let home = DeviceSecret::from_seed([11; 32]);
+        let device = DeviceSecret::from_seed([12; 32]);
+        let dirs = [TempDir::new(), TempDir::new()];
+        let [theirs, mine] = [0, 1].map(|n| open(&dirs[n]));
+        let mut session = found(&schema, &mut theirs.space(7), &owner, &home);
+        let row = make_change(vec![insert(1, "theirs")]);
+        session.local(&mut theirs.space(7), &row).unwrap();
+        let mut own = found(&schema, &mut mine.space(7), &eva, &device);
+        let row = make_change(vec![insert(1, "mine")]);
+        own.local(&mut mine.space(7), &row).unwrap();
+        let before = mine.space(7).meta().unwrap();
+
+        let new = new_invitation("Same number");
+        let mut tx = theirs.space(7);
+        let invite = create_invitation(&mut tx, 7, owner.public(), home.public(), new).unwrap();
+        let cert = DeviceCert::for_device(&eva, &device);
+        let request = JoinRequest::create(&invite, &device, cert).unwrap();
+        let admitted = redeem_invitation(&mut session, &mut tx, &owner, &request, NOW).unwrap();
+        assert!(admitted.response.accepted);
+        drop(tx);
+        let joined = join_from_donor(
+            &theirs,
+            &mine,
+            &device,
+            &admitted.response,
+            JoinHooks::default(),
+        );
+        let error = format!("{:?}", joined.unwrap_err());
+        assert!(error.contains("already has space 7"), "{error}");
+        assert_eq!(mine.space(7).meta().unwrap(), before);
+        let row = mine.space(7).get(TASKS, &task_key(1)).unwrap();
+        assert_eq!(row, Some(task(1, "mine", 0)));
+        check_no_leftovers(&theirs, &mine);
+    }
+
     #[test]
     fn remove_device_revokes_only_target_device_and_join_in_memory_matches_donor() {
         let schema = schema();
@@ -2521,15 +2705,15 @@ mod tests {
         let inv = create_invitation(
             &mut home_tx,
             7,
-            "Mem".into(),
             owner_p.public(),
             home_d.public(),
-            Role::Writer,
+            new_invitation("Mem"),
         )
         .unwrap();
         let req =
             JoinRequest::create(&inv, &ana_d2, DeviceCert::for_device(&ana_p, &ana_d2)).unwrap();
-        let admission = redeem_invitation(&mut home_sess, &mut home_tx, &owner_p, &req).unwrap();
+        let admission =
+            redeem_invitation(&mut home_sess, &mut home_tx, &owner_p, &req, NOW).unwrap();
         assert!(admission.response.accepted);
         join_in_memory(
             &home_tx,
@@ -2610,10 +2794,9 @@ mod tests {
         let inv = create_invitation(
             &mut donor_store.space(7),
             7,
-            "Concurrent".into(),
             owner_p.public(),
             donor_d.public(),
-            Role::Writer,
+            new_invitation("Concurrent"),
         )
         .unwrap();
         let req = JoinRequest::create(
@@ -2622,8 +2805,14 @@ mod tests {
             DeviceCert::for_device(&joiner_p, &joiner_d),
         )
         .unwrap();
-        let admission =
-            redeem_invitation(&mut donor_sess, &mut donor_store.space(7), &owner_p, &req).unwrap();
+        let admission = redeem_invitation(
+            &mut donor_sess,
+            &mut donor_store.space(7),
+            &owner_p,
+            &req,
+            NOW,
+        )
+        .unwrap();
         assert!(admission.response.accepted);
 
         // Create space 99 on joiner and hammer it with concurrent writes while space 7 joins.

@@ -6,16 +6,30 @@
 use blake3::Hasher;
 
 use crate::change::{Malformed, Reader, Writer};
+use crate::contact::{Address, MAX_ADDRESSES, read_addresses, write_addresses};
 use crate::crypto::{
     ConnectionKey, CryptoError, DOMAIN_CONNECTION_CERT, DOMAIN_DEVICE_CERT, DOMAIN_INVITE_HASH,
-    DOMAIN_JOIN_REQUEST, DOMAIN_PAIRING_CODE, DeviceKey, DeviceSecret, InviteSecret, PersonKey,
-    PersonSecret, Signature, X25519Public, ct_eq_32, validate_ed25519_public,
-    validate_x25519_public,
+    DOMAIN_INVITE_TEXT, DOMAIN_JOIN_REQUEST, DOMAIN_PAIRING_CODE, DeviceKey, DeviceSecret,
+    InviteSecret, PersonKey, PersonSecret, Signature, X25519Public, ct_eq_32,
+    validate_ed25519_public, validate_x25519_public,
 };
 use crate::tx::Hash;
 
 /// Maximum UTF-8 byte length of a human-readable space name in an invitation.
 pub const MAX_SPACE_NAME_BYTES: usize = 256;
+/// 64 characters, the same limit as in the manifest of a package.
+pub const MAX_APP_NAME_BYTES: usize = 256;
+/// The same limit as in the manifest of a package.
+pub const MAX_DATABASE_NAME_BYTES: usize = 64;
+
+/// How long an invitation is valid unless somebody chooses another time: 7 days.
+pub const INVITATION_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Longer texts are refused before anything is read. The longest invitation has about 1,600
+/// characters, and mail programs may add line breaks.
+pub const MAX_INVITATION_TEXT_BYTES: usize = 4096;
+
+const CHECKSUM_BYTES: usize = 4;
 
 /// Certificate binding a device's Ed25519 and X25519 keys to a person, signed by the person key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,13 +213,35 @@ pub fn invite_secret_hash(secret: &InviteSecret) -> Hash {
     Hash(blake3::derive_key(DOMAIN_INVITE_HASH, secret.as_bytes()))
 }
 
+/// Which tables the rows of a space belong to: a database, named by the app that defines it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceDatabase {
+    /// The key of the app's publisher.
+    pub publisher: [u8; 32],
+    pub app: String,
+    pub database: String,
+    /// Of its `schema.sql`. With another one, the new device could not read the rows.
+    pub schema_hash: [u8; 32],
+}
+
 /// One-time invitation link/code created by an owner.
+///
+/// It says everything that a new device needs to find the owner's device and to be sure that it is
+/// the right one. Whoever has it can join, so it must travel in a way that only the invited person
+/// can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invitation {
     pub space: u64,
     pub space_name: String,
     pub owner_person: PersonKey,
     pub owner_device: DeviceKey,
+    /// Whom to expect at the addresses.
+    pub connection: ConnectionKey,
+    /// At most [`MAX_ADDRESSES`]. In the same local network, it also works without any.
+    pub addresses: Vec<Address>,
+    pub database: SpaceDatabase,
+    /// Unix time in seconds. The owner's device decides, this is only to tell the user.
+    pub expires: u64,
     pub secret: InviteSecret,
 }
 
@@ -215,41 +251,137 @@ impl Invitation {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, Malformed> {
-        if self.space_name.len() > MAX_SPACE_NAME_BYTES {
+        let database = &self.database;
+        if self.space_name.len() > MAX_SPACE_NAME_BYTES
+            || database.app.len() > MAX_APP_NAME_BYTES
+            || database.database.len() > MAX_DATABASE_NAME_BYTES
+        {
             return Err(Malformed::TooLarge);
         }
-        let body_len = 8 + 4 + self.space_name.len() + 32 + 32 + 32;
-        let mut out = Writer(Vec::with_capacity(4 + body_len));
-        out.length(body_len);
-        out.long(self.space);
-        out.text(&self.space_name);
-        out.bytes(&self.owner_person.0);
-        out.bytes(&self.owner_device.0);
-        out.bytes(self.secret.as_bytes());
+        if self.addresses.len() > MAX_ADDRESSES {
+            return Err(Malformed::WrongCount(self.addresses.len()));
+        }
+        let mut body = Writer(Vec::new());
+        body.long(self.space);
+        body.text(&self.space_name);
+        body.bytes(&self.owner_person.0);
+        body.bytes(&self.owner_device.0);
+        body.bytes(&self.connection.0);
+        write_addresses(&self.addresses, &mut body);
+        body.bytes(&database.publisher);
+        body.text(&database.app);
+        body.text(&database.database);
+        body.bytes(&database.schema_hash);
+        body.long(self.expires);
+        body.bytes(self.secret.as_bytes());
+        let mut out = Writer(Vec::with_capacity(4 + body.0.len()));
+        out.blob(&body.0);
         Ok(out.0)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let name = |rec: &mut Reader<'_>, max: usize| {
+            let name = rec.text()?;
+            if name.len() > max {
+                return Err(Malformed::TooLarge);
+            }
+            Ok(name.to_owned())
+        };
         let mut input = Reader(bytes);
         let mut rec = input.record()?;
-        let space = rec.long()?;
-        let space_name = rec.text()?;
-        if space_name.len() > MAX_SPACE_NAME_BYTES {
-            return Err(Malformed::TooLarge);
-        }
-        let owner_person = PersonKey(rec.array()?);
-        let owner_device = DeviceKey(rec.array()?);
-        let secret = InviteSecret::from_bytes(rec.array()?);
+        let invitation = Self {
+            space: rec.long()?,
+            space_name: name(&mut rec, MAX_SPACE_NAME_BYTES)?,
+            owner_person: PersonKey(rec.array()?),
+            owner_device: DeviceKey(rec.array()?),
+            connection: ConnectionKey(rec.array()?),
+            addresses: read_addresses(&mut rec)?,
+            database: SpaceDatabase {
+                publisher: rec.array()?,
+                app: name(&mut rec, MAX_APP_NAME_BYTES)?,
+                database: name(&mut rec, MAX_DATABASE_NAME_BYTES)?,
+                schema_hash: rec.array()?,
+            },
+            expires: rec.long()?,
+            secret: InviteSecret::from_bytes(rec.array()?),
+        };
         rec.end()?;
         input.end()?;
-        Ok(Self {
-            space,
-            space_name: space_name.to_owned(),
-            owner_person,
-            owner_device,
-            secret,
-        })
+        Ok(invitation)
     }
+
+    /// For sending it as text: base32 (RFC 4648, small letters, no padding) of the encoding with a
+    /// checksum behind it.
+    pub fn to_text(&self) -> Result<String, Malformed> {
+        let mut bytes = self.encode()?;
+        let checksum = checksum(&bytes);
+        bytes.extend_from_slice(&checksum);
+        Ok(to_base32(&bytes))
+    }
+
+    /// Capital letters and white space anywhere make no difference, because programs that pass the
+    /// text on can add both.
+    pub fn from_text(text: &str) -> Result<Self, Malformed> {
+        if text.len() > MAX_INVITATION_TEXT_BYTES {
+            return Err(Malformed::TooLarge);
+        }
+        let bytes = from_base32(text)?;
+        let (bytes, sum) = bytes
+            .split_last_chunk::<CHECKSUM_BYTES>()
+            .ok_or(Malformed::Truncated)?;
+        if *sum != checksum(bytes) {
+            return Err(Malformed::WrongChecksum);
+        }
+        Self::decode(bytes)
+    }
+}
+
+fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_BYTES] {
+    let hash = blake3::derive_key(DOMAIN_INVITE_TEXT, bytes);
+    std::array::from_fn(|i| hash[i])
+}
+
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+fn to_base32(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let (mut bits, mut count) = (0u32, 0);
+    let mut push = |bits: u32| text.push(char::from(BASE32[bits as usize & 31]));
+    for &byte in bytes {
+        bits = bits << 8 | u32::from(byte);
+        count += 8;
+        while count >= 5 {
+            count -= 5;
+            push(bits >> count);
+        }
+    }
+    if count > 0 {
+        push(bits << (5 - count));
+    }
+    text
+}
+
+fn from_base32(text: &str) -> Result<Vec<u8>, Malformed> {
+    let mut bytes = Vec::with_capacity(text.len() * 5 / 8);
+    let (mut bits, mut count) = (0u32, 0);
+    for letter in text.bytes().filter(|byte| !byte.is_ascii_whitespace()) {
+        let value = match letter.to_ascii_lowercase() {
+            letter @ b'a'..=b'z' => letter - b'a',
+            digit @ b'2'..=b'7' => digit - b'2' + 26,
+            _ => return Err(Malformed::InvalidText),
+        };
+        bits = bits << 5 | u32::from(value);
+        count += 5;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count) as u8);
+        }
+    }
+    // What is left fills the last letter with zeros, and no letter is there without need.
+    if count >= 5 || bits & ((1 << count) - 1) != 0 {
+        return Err(Malformed::BytesLeftOver);
+    }
+    Ok(bytes)
 }
 
 /// Request sent by a joiner to redeem an invitation.
@@ -362,38 +494,62 @@ impl JoinRequest {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::ConnectionSecret;
-
-    fn assert_strictly_canonical<T>(
-        value: &T,
-        encode: impl Fn(&T) -> Vec<u8>,
-        decode: impl Fn(&[u8]) -> Result<T, Malformed>,
-    ) where
-        T: PartialEq + std::fmt::Debug,
-    {
-        let bytes = encode(value);
-        assert_eq!(decode(&bytes).unwrap(), *value);
-        // Every truncation fails.
-        for len in 0..bytes.len() {
-            assert!(decode(&bytes[..len]).is_err(), "truncated at {len}");
-        }
-        // Trailing byte fails.
-        let mut longer = bytes.clone();
-        longer.push(0);
-        assert_eq!(decode(&longer), Err(Malformed::BytesLeftOver));
-        // Any single-byte mutation either fails or decodes to a value that re-encodes identically.
-        for at in 0..bytes.len() {
-            for val in [0u8, 1, 127, 255] {
-                let mut mutated = bytes.clone();
-                mutated[at] = val;
-                if let Ok(other) = decode(&mutated) {
-                    assert_eq!(encode(&other), mutated, "non-canonical mutation at {at}");
-                }
+pub(crate) fn assert_strictly_canonical<T>(
+    value: &T,
+    encode: impl Fn(&T) -> Vec<u8>,
+    decode: impl Fn(&[u8]) -> Result<T, Malformed>,
+) where
+    T: PartialEq + std::fmt::Debug,
+{
+    let bytes = encode(value);
+    assert_eq!(decode(&bytes).unwrap(), *value);
+    // Every truncation fails.
+    for len in 0..bytes.len() {
+        assert!(decode(&bytes[..len]).is_err(), "truncated at {len}");
+    }
+    // Trailing byte fails.
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert_eq!(decode(&longer), Err(Malformed::BytesLeftOver));
+    // Any single-byte mutation either fails or decodes to a value that re-encodes identically.
+    for at in 0..bytes.len() {
+        for val in [0u8, 1, 127, 255] {
+            let mut mutated = bytes.clone();
+            mutated[at] = val;
+            if let Ok(other) = decode(&mutated) {
+                assert_eq!(encode(&other), mutated, "non-canonical mutation at {at}");
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn invitation() -> Invitation {
+    use crate::crypto::ConnectionSecret;
+
+    let address = |ip: [u8; 4]| Address::new(ip.into(), 4433).unwrap();
+    Invitation {
+        space: u64::MAX - 41,
+        space_name: "Project Atlas".into(),
+        owner_person: PersonSecret::from_seed([1; 32]).public(),
+        owner_device: DeviceSecret::from_seed([2; 32]).public(),
+        connection: ConnectionSecret::from_seed([3; 32]).public(),
+        addresses: vec![address([192, 168, 1, 7]), address([203, 0, 113, 9])],
+        database: SpaceDatabase {
+            publisher: [4; 32],
+            app: "Tasks".into(),
+            database: "tasks".into(),
+            schema_hash: [5; 32],
+        },
+        expires: 1_800_000_000,
+        secret: InviteSecret::from_bytes([0x77; 32]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::ConnectionSecret;
 
     #[test]
     fn device_and_connection_certs_verify_and_reject_tampering() {
@@ -457,11 +613,9 @@ mod tests {
         let attacker_device = DeviceSecret::from_seed([6; 32]);
 
         let invite = Invitation {
-            space: 42,
-            space_name: "Project Atlas".into(),
             owner_person: owner_person.public(),
             owner_device: owner_device.public(),
-            secret: InviteSecret::from_bytes([0x77; 32]),
+            ..invitation()
         };
         assert_strictly_canonical(&invite, |v| v.encode().unwrap(), Invitation::decode);
 
@@ -490,10 +644,93 @@ mod tests {
             hijacked.verify(&invite.secret_hash()),
             Err(CryptoError::InvalidMac)
         );
+    }
 
-        // Space name over MAX_SPACE_NAME_BYTES is refused.
-        let mut too_long = invite;
-        too_long.space_name = "x".repeat(MAX_SPACE_NAME_BYTES + 1);
-        assert_eq!(too_long.encode(), Err(Malformed::TooLarge));
+    #[test]
+    fn everything_in_an_invitation_has_a_limit() {
+        let mut largest = invitation();
+        largest.space_name = "x".repeat(MAX_SPACE_NAME_BYTES);
+        largest.database.app = "x".repeat(MAX_APP_NAME_BYTES);
+        largest.database.database = "x".repeat(MAX_DATABASE_NAME_BYTES);
+        let long = Address::new([0x2001u16, 0xdb8, 0, 0, 0, 0, 0, 1].into(), 1);
+        largest.addresses = vec![long.unwrap(); MAX_ADDRESSES];
+        let text = largest.to_text().unwrap();
+        // Even with a line break after every second letter.
+        assert!(
+            text.len() * 3 / 2 < MAX_INVITATION_TEXT_BYTES,
+            "{}",
+            text.len()
+        );
+        assert_eq!(Invitation::from_text(&text), Ok(largest.clone()));
+
+        let one_more = |change: fn(&mut Invitation)| {
+            let mut invitation = largest.clone();
+            change(&mut invitation);
+            invitation.encode().unwrap_err()
+        };
+        let too_large = Malformed::TooLarge;
+        assert_eq!(one_more(|i| i.space_name.push('x')), too_large);
+        assert_eq!(one_more(|i| i.database.app.push('x')), too_large);
+        assert_eq!(one_more(|i| i.database.database.push('x')), too_large);
+        let again = |i: &mut Invitation| i.addresses.push(i.addresses[0]);
+        assert_eq!(one_more(again), Malformed::WrongCount(9));
+        let spaces = " ".repeat(MAX_INVITATION_TEXT_BYTES + 1);
+        assert_eq!(Invitation::from_text(&spaces), Err(too_large));
+    }
+
+    #[test]
+    fn an_invitation_survives_mail_but_not_a_mistake() {
+        let invitation = invitation();
+        let text = invitation.to_text().unwrap();
+        assert!(text.bytes().all(|b| BASE32.contains(&b)));
+        assert_eq!(Invitation::from_text(&text), Ok(invitation.clone()));
+        let lines: Vec<_> = text.as_bytes().chunks(70).collect();
+        let wrapped = lines.join(&b"\r\n  "[..]);
+        let wrapped = String::from_utf8(wrapped).unwrap().to_uppercase();
+        assert_eq!(Invitation::from_text(&wrapped), Ok(invitation));
+
+        for at in 0..text.len() {
+            assert!(Invitation::from_text(&text[..at]).is_err(), "cut at {at}");
+            for other in ["a", "b", "7", "1", "-", "=", "\u{e9}"] {
+                if text[at..].starts_with(other) {
+                    continue;
+                }
+                let changed = format!("{}{other}{}", &text[..at], &text[at + 1..]);
+                assert!(Invitation::from_text(&changed).is_err(), "{other} at {at}");
+            }
+        }
+        for more in ["a", "aa", "aaaaaaaa"] {
+            assert!(Invitation::from_text(&format!("{text}{more}")).is_err());
+        }
+    }
+
+    #[test]
+    fn base32_is_the_one_of_the_standard() {
+        let known = [
+            ("", ""),
+            ("f", "my"),
+            ("fo", "mzxq"),
+            ("foo", "mzxw6"),
+            ("foob", "mzxw6yq"),
+            ("fooba", "mzxw6ytb"),
+            ("foobar", "mzxw6ytboi"),
+        ];
+        for (bytes, text) in known {
+            assert_eq!(to_base32(bytes.as_bytes()), text);
+            assert_eq!(from_base32(text).unwrap(), bytes.as_bytes());
+        }
+        // Another text for "f", and a letter that no byte needs.
+        for text in ["mz", "mya", "a"] {
+            assert_eq!(from_base32(text), Err(Malformed::BytesLeftOver));
+        }
+    }
+
+    #[test]
+    fn nobody_sees_the_secret_of_an_invitation_by_printing_it() {
+        let text = format!("{:?}", invitation());
+        assert!(
+            !text.contains("119, 119") && text.contains("redacted"),
+            "{text}"
+        );
     }
 }

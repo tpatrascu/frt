@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use frt_store::app::{App, Package, Query};
@@ -23,7 +23,7 @@ use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
 use frt_store::live::Group;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::apply::Outcome;
@@ -50,10 +50,7 @@ mod tables;
 
 use measure::{Result, TempDir, part, size, sync_disk};
 
-const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 /// Half of the rows each. Changes to the first one are confirmed at once, because this device is
 /// its home. Those to the second one stay in the outbox.
 const HOME: u64 = 1;
@@ -158,11 +155,12 @@ impl Setup {
         } else {
             Store::open_unsynced
         };
-        let store = open(dir, self.schema.clone(), ME, settings)?;
-        for (space, home) in [(HOME, 1), (AWAY, 9), (SMALL, 1)] {
-            if store.role(space, ME.person)?.is_none() {
-                store.create_space(space, DeviceKey::from_u64_id(home))?;
-                store.set_role(space, ME.person, Some(Role::Writer))?;
+        let store = open(dir, self.schema.clone(), ME.clone(), settings)?;
+        let other = DeviceKey::from_u64_id(9);
+        for (space, home) in [(HOME, ME.device()), (AWAY, other), (SMALL, ME.device())] {
+            if store.role(space, ME.person())?.is_none() {
+                store.create_space(space, home)?;
+                store.set_role(space, ME.person(), Some(Role::Writer))?;
             }
         }
         Ok(store)
@@ -879,7 +877,7 @@ fn rights(setup: &Setup) -> Result<()> {
     let member = Member {
         schema,
         space: HOME,
-        device: ME.device,
+        device: ME.device(),
     };
     measure("frt-sync alone, without an app", &mut |n| {
         let key = Key(vec![number(HOME), number(setup.any(HOME, n))]);

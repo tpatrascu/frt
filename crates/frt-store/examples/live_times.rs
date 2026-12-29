@@ -13,10 +13,9 @@ use frt_store::bundle::{Change, LiveId};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::live::Group;
-use frt_store::own::{Identity, Person};
+use frt_store::own::Identity;
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::value::Value;
 
@@ -105,12 +104,8 @@ fn main() {
     };
     let path = std::env::temp_dir().join(format!("live_times_{}", std::process::id()));
     std::fs::create_dir_all(&path).unwrap();
-    let device = DeviceKey::from_u64_id(1);
-    let me = Identity {
-        device,
-        person: Person(1),
-    };
-    let store = Store::open_unsynced(&path, schema(), me, settings).unwrap();
+    let me = Identity::for_tests(1);
+    let store = Store::open_unsynced(&path, schema(), me.clone(), settings).unwrap();
     let begin = Instant::now();
     let mut from = 0;
     while from < rows {

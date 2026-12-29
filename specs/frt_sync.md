@@ -147,7 +147,7 @@ frt_seen    (space, device, number)                                 -- newest me
 frt_members (space, person_key, role)                               -- active members & roles
 frt_devices (space, device_key, person_key, x25519_key, cert, active) -- certified devices
 frt_epochs  (space, epoch, key, space_tag)                          -- retained epoch keys (decryption of older entries)
-frt_invites (space, secret_hash, role, used)                        -- one-time invitations
+frt_invites (space, secret_hash, role, expires, used)               -- one-time invitations, usually for 7 days
 frt_receipt (space, device, log_number, seen)                       -- what other devices have saved (Y4)
 ```
 

@@ -13,9 +13,11 @@ use std::thread::{self, JoinHandle};
 use frt_ipc::{FileFd, Handle};
 use frt_package::{self as pkg, DatabaseDecl, Manifest, format_hex_32};
 use frt_sandbox::{Limits, systemd::StdioMode};
+use frt_sync::crypto::DeviceSecret;
 
 use crate::grants::DatabaseId;
 use crate::install::{Context, Manager, Work};
+use crate::person::Person;
 use crate::process::{ExitReason, Process, ProcessTable, spawn_package_store};
 use crate::proto::{
     store_control::{Call, Reply},
@@ -99,6 +101,16 @@ pub(crate) fn store_grant(
     })
 }
 
+/// What a store learns about its own keys and the person.
+fn open_call(person: &Person, db: &DatabaseRecord, schema: FileFd) -> Call {
+    let device = DeviceSecret::from_seed(db.device_seed.0);
+    Call::Open {
+        schema,
+        device_seed: db.device_seed.clone(),
+        cert: person.device_cert(&device).encode(),
+    }
+}
+
 // Reply::decode checks the method against the issued call.
 pub(crate) fn status(reply: Reply) -> io::Result<()> {
     match reply {
@@ -155,10 +167,7 @@ impl Context {
             old.stop(ExitReason::Closed)?;
         }
         let dir = self.database(&db.id);
-        let call = Call::Open {
-            schema: fd(file(&dir, pkg::SCHEMA_PATH)?)?,
-            device_key: db.device_key,
-        };
+        let call = open_call(&self.person, db, fd(file(&dir, pkg::SCHEMA_PATH)?)?);
         self.step("store starting");
         let (child, socket, listener) = spawn_package_store(
             &self.paths,
@@ -468,4 +477,42 @@ impl Manager {
         }
         Ok(())
     }
+}
+
+#[test]
+fn a_store_learns_nothing_about_the_key_of_the_person() {
+    let dir = std::env::temp_dir().join(format!("frt-open-call-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let person = Person::open(&dir, true).unwrap();
+    let seed = fs::read(dir.join("person")).unwrap()[8..40].to_vec();
+    fs::write(dir.join("schema.sql"), "").unwrap();
+    let schema = fd(File::open(dir.join("schema.sql")).unwrap()).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+    let db = DatabaseRecord {
+        id: [1; 32],
+        defining_app: 1,
+        name: "tasks".into(),
+        device_seed: frt_ipc::Secret32([0xc7; 32]),
+        schema_hash: [2; 32],
+    };
+    let call = open_call(&person, &db, schema);
+    for text in [
+        format!("{call:?}"),
+        format!("{db:?}"),
+        format!("{person:?}"),
+    ] {
+        assert!(
+            !text.contains("199, 199") && !text.contains("c7c7"),
+            "{text}"
+        );
+        assert!(!text.contains(&format!("{:?}", &seed[..4])[1..8]), "{text}");
+    }
+    let (_, bytes, _) = call.encode(1).unwrap();
+    let contains = |secret: &[u8]| {
+        bytes
+            .windows(8)
+            .any(|part| secret.windows(8).any(|s| s == part))
+    };
+    assert!(contains(&db.device_seed.0) && contains(&person.key().0));
+    assert!(!contains(&seed));
 }

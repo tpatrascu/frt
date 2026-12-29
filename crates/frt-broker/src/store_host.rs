@@ -4,14 +4,14 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use frt_ipc::handle::Handle;
 use frt_ipc::{
     ChannelId, ChannelMode, ChannelState, Error as IpcError, FileFd, IncomingCall, ProtocolEvent,
-    RecvOutcome, ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, Socket,
+    RecvOutcome, Secret32, ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, Socket,
 };
 use frt_store::app::{App, Package, Query};
 use frt_store::app_schema::{check_package, store_schema};
@@ -19,12 +19,13 @@ use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits as StoreLimits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::serve::Channels;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
+use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::identity::DeviceCert;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
@@ -38,10 +39,8 @@ pub const TASKS_TABLE: TableNo = TableNo(0);
 pub const SPACE_ID: u64 = 7;
 pub const HIDDEN_SPACE_ID: u64 = 8;
 pub const DEMO_APP_ID: AppId = AppId(1);
-pub const HOST_IDENTITY: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+/// Of the demo database, which has no broker state.
+static HOST_IDENTITY: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 
 /// Build the standard B1 tasks/lists schema (`tasks` with hidden `price` & `archived` filter;
 /// `lists` with hidden `secret` column).
@@ -216,10 +215,10 @@ fn serve_settings(end: &EndSignal) -> Settings {
 /// columns (`price`, `secret`).
 fn seed_demo_rows(store: &Store) -> Result<(), String> {
     store
-        .create_space(HIDDEN_SPACE_ID, HOST_IDENTITY.device)
+        .create_space(HIDDEN_SPACE_ID, HOST_IDENTITY.device())
         .map_err(|e| format!("create hidden space failed: {e}"))?;
     store
-        .set_role(HIDDEN_SPACE_ID, HOST_IDENTITY.person, Some(Role::Owner))
+        .set_role(HIDDEN_SPACE_ID, HOST_IDENTITY.person(), Some(Role::Owner))
         .map_err(|e| format!("set_role hidden space failed: {e}"))?;
 
     let seeded = store.run_unlimited(Box::new(|db| -> fdb::Result<()> {
@@ -412,7 +411,8 @@ fn bounded(mut reason: String) -> String {
 
 struct OpenStore {
     store: Store,
-    identity: Identity,
+    device: DeviceKey,
+    person: PersonKey,
 }
 
 struct StoreService {
@@ -433,18 +433,21 @@ impl StoreService {
             .ok_or_else(|| "Open must come first".into())
     }
 
-    fn open(&mut self, file: FileFd, device_key: [u8; 32]) -> Result<(), String> {
+    fn open(&mut self, file: FileFd, seed: Secret32, cert: &[u8]) -> Result<(), String> {
         if self.db.is_some() {
             return Err("already open".into());
         }
-        let identity = Identity {
-            device: DeviceKey(device_key),
-            person: Person(1),
-        };
+        let cert = DeviceCert::decode(cert).map_err(|e| e.to_string())?;
+        let identity = Identity::new(seed.0, cert).map_err(|e| e.to_string())?;
+        let (device, person) = (identity.device(), identity.person());
         let schema = store_schema(&schema(file)?).map_err(|e| e.to_string())?;
         let store = Store::open(&self.dir, schema, identity, serve_settings(&self.end))
             .map_err(|e| e.to_string())?;
-        self.db = Some(OpenStore { store, identity });
+        self.db = Some(OpenStore {
+            store,
+            device,
+            person,
+        });
         Ok(())
     }
 
@@ -478,7 +481,7 @@ impl StoreService {
             Some(_) => return Err("unknown role".into()),
         };
         db.store
-            .set_role(space, db.identity.person, role)
+            .set_role(space, db.person, role)
             .map_err(|e| e.to_string())
     }
 
@@ -535,15 +538,19 @@ impl StoreService {
             Call::Check { .. } => Reply::Check(StoreControlCheckReply::Refused {
                 reason: "use --check".into(),
             }),
-            Call::Open { schema, device_key } => Reply::Open(status!(
+            Call::Open {
+                schema,
+                device_seed,
+                cert,
+            } => Reply::Open(status!(
                 StoreControlOpenReply,
-                self.open(schema, device_key)
+                self.open(schema, device_seed, &cert)
             )),
             Call::CreateSpace { space } => Reply::CreateSpace(status!(
                 StoreControlCreateSpaceReply,
                 self.db().and_then(|db| db
                     .store
-                    .create_space(space, db.identity.device)
+                    .create_space(space, db.device)
                     .map_err(|e| e.to_string()))
             )),
             Call::SetRole { space, role } => Reply::SetRole(status!(
@@ -680,18 +687,23 @@ impl ServiceHandler for StoreService {
 }
 
 fn open_demo(db_dir: &Path, seed_demo: bool, end: &EndSignal) -> Result<(Store, App), String> {
-    let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, serve_settings(end))
-        .map_err(|e| format!("Store::open failed: {e}"))?;
+    let store = Store::open(
+        db_dir,
+        demo_schema(),
+        HOST_IDENTITY.clone(),
+        serve_settings(end),
+    )
+    .map_err(|e| format!("Store::open failed: {e}"))?;
     let role_exists = store
-        .role(SPACE_ID, HOST_IDENTITY.person)
+        .role(SPACE_ID, HOST_IDENTITY.person())
         .map_err(|e| format!("role check failed: {e}"))?
         .is_some();
     if !role_exists {
         store
-            .create_space(SPACE_ID, HOST_IDENTITY.device)
+            .create_space(SPACE_ID, HOST_IDENTITY.device())
             .map_err(|e| format!("create_space failed: {e}"))?;
         store
-            .set_role(SPACE_ID, HOST_IDENTITY.person, Some(Role::Owner))
+            .set_role(SPACE_ID, HOST_IDENTITY.person(), Some(Role::Owner))
             .map_err(|e| format!("set_role failed: {e}"))?;
     }
 
@@ -742,7 +754,8 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
         let (store, app) = open_demo(db_dir, seed, &end)?;
         handler.db = Some(OpenStore {
             store,
-            identity: HOST_IDENTITY,
+            device: HOST_IDENTITY.device(),
+            person: HOST_IDENTITY.person(),
         });
         handler.current.insert(DEMO_APP_ID, Arc::new(app));
     }
@@ -770,13 +783,18 @@ const LARGE_BATCH_ROWS: u64 = 2_000;
 /// registered queries -> many more rows -> background index build + VACUUM +
 /// checkpoint -> clean close.
 pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
-    let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, eager_settings())
-        .map_err(|e| format!("Store::open failed: {e}"))?;
+    let store = Store::open(
+        db_dir,
+        demo_schema(),
+        HOST_IDENTITY.clone(),
+        eager_settings(),
+    )
+    .map_err(|e| format!("Store::open failed: {e}"))?;
     store
-        .create_space(SPACE_ID, HOST_IDENTITY.device)
+        .create_space(SPACE_ID, HOST_IDENTITY.device())
         .map_err(|e| format!("create_space failed: {e}"))?;
     store
-        .set_role(SPACE_ID, HOST_IDENTITY.person, Some(Role::Owner))
+        .set_role(SPACE_ID, HOST_IDENTITY.person(), Some(Role::Owner))
         .map_err(|e| format!("set_role failed: {e}"))?;
 
     let queries = demo_queries();
@@ -983,8 +1001,13 @@ pub fn run_self_test(db_dir: &Path) -> Result<(), String> {
 
 /// Reopen an existing database after restart and verify durability of the committed rows.
 pub fn run_reopen_check(db_dir: &Path) -> Result<(), String> {
-    let store = Store::open(db_dir, demo_schema(), HOST_IDENTITY, eager_settings())
-        .map_err(|e| format!("reopen Store::open failed: {e}"))?;
+    let store = Store::open(
+        db_dir,
+        demo_schema(),
+        HOST_IDENTITY.clone(),
+        eager_settings(),
+    )
+    .map_err(|e| format!("reopen Store::open failed: {e}"))?;
     let queries = demo_queries();
     let live = demo_live();
     let statements = demo_statements();
@@ -1068,7 +1091,8 @@ mod tests {
             dir: dir.clone(),
             db: Some(OpenStore {
                 store,
-                identity: HOST_IDENTITY,
+                device: HOST_IDENTITY.device(),
+                person: HOST_IDENTITY.person(),
             }),
             ctrl: None,
             current: HashMap::from([(DEMO_APP_ID, Arc::clone(&app))]),

@@ -56,7 +56,8 @@ pub use staging::{
 };
 pub use transport::{ClientStream, ClientTransport, TypedStream};
 pub use wire::{
-    Decoder, EncodeError, Encoder, HandleCursor, MAX_DEPTH, Malformed, decode, decode_with_handles,
+    Decoder, EncodeError, Encoder, HandleCursor, MAX_DEPTH, Malformed, Secret32, decode,
+    decode_with_handles,
 };
 
 /// Coordinates unit-test `Command::spawn` (`fork`+`exec`) with in-process `F_SEAL_WRITE` tests

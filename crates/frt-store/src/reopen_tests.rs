@@ -68,7 +68,7 @@ fn stopped(test: Test, received: mpsc::Receiver<()>, calls: &Mutex<Vec<Mutation>
         test.app.preview(batch(vec![done(1)])).err(),
         Some(Answer::Closed)
     );
-    assert!(store.set_role(7, ME.person, None).is_err());
+    assert!(store.set_role(7, ME.person(), None).is_err());
     assert!(store.create_space(21, HOME).is_err());
     assert!(store.own().checkpoint().is_err());
     assert!(store.own().vacuum_step("tasks", 1).is_err());
@@ -92,7 +92,7 @@ fn a_host_failure_closes_queued_batches_previews_and_unrestricted_jobs() {
         std::thread::scope(|scope| {
             let job = scope.spawn(|| store.run_unlimited(Box::new(|_| true)));
             wait_for(store, || store.writer().waiting() == 3);
-            assert!(store.set_role(7, ME.person, Some(Role::Reader)).is_err());
+            assert!(store.set_role(7, ME.person(), Some(Role::Reader)).is_err());
             drop(held);
             assert_eq!(job.join().unwrap(), None);
         });
@@ -161,7 +161,7 @@ fn pending_grants_must_finish_before_open_returns() {
             })),
             ..patient()
         };
-        let failed = Store::open_unsynced(test.dir.path(), schema(), ME, settings);
+        let failed = Store::open_unsynced(test.dir.path(), schema(), ME.clone(), settings);
         assert!(failed.is_err());
         let store = open(test.dir.path());
         assert_eq!(store.grant_of(APP), Ok(Some(all())));
@@ -261,7 +261,7 @@ fn ordinary_errors_allow_another_write() {
             ));
         }
         inject(store, Mutation::Role, 1, fail);
-        assert!(store.set_role(7, ME.person, None).is_err());
+        assert!(store.set_role(7, ME.person(), None).is_err());
         inject(store, Mutation::Checkpoint, 1, fail);
         let before = store.own().log_written();
         assert!(store.own().checkpoint().is_err());

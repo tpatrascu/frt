@@ -6,7 +6,7 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
+use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::errors::Error as SyncError;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema, UniqueIndex};
 use frt_sync::tx_fdb::Point;
@@ -20,7 +20,7 @@ use crate::batch::{
 };
 use crate::grant::{AppId, Grant, TableGrant};
 use crate::limits::Rate;
-use crate::own::{Person, Role};
+use crate::own::Role;
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 use crate::test_store::{
@@ -112,7 +112,7 @@ pub(crate) fn prepare(store: &Store) {
     fill(store);
     store.create_space(7, HOME).unwrap();
     store.create_space(8, HOME).unwrap();
-    store.set_role(7, ME.person, Some(Role::Writer)).unwrap();
+    store.set_role(7, ME.person(), Some(Role::Writer)).unwrap();
 }
 
 /// On a busy computer, any batch could take too long.
@@ -287,9 +287,9 @@ fn a_batch_is_saved_with_defaults_and_shown_to_queries() {
 #[test]
 fn on_the_home_a_batch_goes_into_the_log() {
     let mut test = Test::new(&all());
-    test.store.create_space(9, ME.device).unwrap();
+    test.store.create_space(9, ME.device()).unwrap();
     test.store
-        .set_role(9, ME.person, Some(Role::Owner))
+        .set_role(9, ME.person(), Some(Role::Owner))
         .unwrap();
     let mut new = step(Op::Insert, 9, 1);
     new.set = named(&[("title", text("New"))]);
@@ -446,15 +446,15 @@ fn a_person_needs_a_role_in_the_space() {
     let mut test = Test::new(&all());
     test.commit(vec![done(1)]);
     for role in [Some(Role::Reader), None] {
-        test.store.set_role(7, ME.person, role).unwrap();
+        test.store.set_role(7, ME.person(), role).unwrap();
         assert_eq!(test.reject(vec![delete(1)]), Reject::Denied, "{role:?}");
     }
     // The role of somebody else, and one in another space, do not help.
     test.store
-        .set_role(7, Person(2), Some(Role::Owner))
+        .set_role(7, PersonKey::from_u64_id(2), Some(Role::Owner))
         .unwrap();
     test.store
-        .set_role(8, ME.person, Some(Role::Owner))
+        .set_role(8, ME.person(), Some(Role::Owner))
         .unwrap();
     assert_eq!(test.reject(vec![delete(1)]), Reject::Denied);
     test.commit(vec![step(Op::Delete, 8, 1)]);
@@ -579,7 +579,8 @@ fn with_unique(columns: &[u16]) -> StoreSchema {
 
 fn open_unique(columns: &[u16], grant: &Grant) -> Test {
     let dir = TempDir::new();
-    let store = Store::open_unsynced(dir.path(), with_unique(columns), ME, patient()).unwrap();
+    let store =
+        Store::open_unsynced(dir.path(), with_unique(columns), ME.clone(), patient()).unwrap();
     prepare(&store);
     let app = store.install(APP, grant, &queries(&[VISIBLE])).unwrap();
     Test {
@@ -661,7 +662,7 @@ fn a_failing_calculation_does_not_tell_what_hidden_rows_contain() {
         let answers = ["other", "secret"].map(|hidden| {
             let dir = TempDir::new();
             let unique = with_unique(&[0, 2]);
-            let store = Store::open_unsynced(dir.path(), unique, ME, patient()).unwrap();
+            let store = Store::open_unsynced(dir.path(), unique, ME.clone(), patient()).unwrap();
             store.own().run(&format!(
                 "INSERT INTO tasks (space, id, title, price)
                  VALUES (7, 1, 'visible', 50), (7, 50, '{hidden}', 5)"
@@ -714,7 +715,7 @@ fn a_batch_ends_when_its_time_is_over() {
 fn with_long_rows(count: u64, settings: Settings) -> (TempDir, Store) {
     let dir = TempDir::new();
     let schema = schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, ME, settings).unwrap();
+    let store = Store::open_unsynced(dir.path(), schema, ME.clone(), settings).unwrap();
     prepare(&store);
     let title = "x".repeat(1_000_000);
     for id in 100..100 + count {
@@ -994,11 +995,11 @@ fn a_repeated_batch_is_saved_once() {
     send(&test, 1, 7);
     assert_eq!(price(&test), 55);
     // Even if the app may do nothing anymore, it learns that its batch was saved.
-    test.store.set_role(7, ME.person, None).unwrap();
+    test.store.set_role(7, ME.person(), None).unwrap();
     version(send(&test, 1, 7));
     assert_eq!(send(&test, 1, 71), Submitted::Rejected(Reject::Denied));
     test.store
-        .set_role(7, ME.person, Some(Role::Writer))
+        .set_role(7, ME.person(), Some(Role::Writer))
         .unwrap();
     // It was refused before, and nothing remembers that.
     version(send(&test, 1, 71));
@@ -1280,7 +1281,7 @@ fn a_degraded_commit_keeps_its_version_and_survives_reopen() {
         std::fs::rename(&cdc, &aside).unwrap();
         if host {
             test.store
-                .set_role(7, ME.person, Some(Role::Owner))
+                .set_role(7, ME.person(), Some(Role::Owner))
                 .unwrap();
         } else {
             let pending = test.app.submit(SESSION, 1, batch(vec![done(1)])).unwrap();
@@ -1304,7 +1305,7 @@ fn a_degraded_commit_keeps_its_version_and_survives_reopen() {
         let store = open(test.dir.path());
         assert!(!store.needs_reopening());
         if host {
-            assert_eq!(store.role(7, ME.person), Ok(Some(Role::Owner)));
+            assert_eq!(store.role(7, ME.person()), Ok(Some(Role::Owner)));
         } else {
             assert_eq!(outbox(&store), 1);
             assert_eq!(
@@ -1516,7 +1517,7 @@ fn a_change_of_rights_or_roles_waits_for_the_batch() {
         began.wait();
         if by_role {
             test.store
-                .set_role(7, ME.person, Some(Role::Reader))
+                .set_role(7, ME.person(), Some(Role::Reader))
                 .unwrap();
         } else {
             test.store.change_grant(APP, &reports()).unwrap();

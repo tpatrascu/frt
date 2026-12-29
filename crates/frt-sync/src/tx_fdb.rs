@@ -245,6 +245,7 @@ impl FdbStore {
                     ("space", DataType::UInt64),
                     ("secret_hash", DataType::VarBytes),
                     ("role", DataType::Int32),
+                    ("expires", DataType::UInt64),
                     ("used", DataType::Bool),
                 ],
                 2,
@@ -1132,7 +1133,11 @@ impl<'a> FdbTx<'a> {
         }
         for (secret_hash, rec) in &records.invites {
             let key = [UInt64(self.space), VarBytes(secret_hash.0.into())];
-            let others = vec![Int32(rec.role.as_i32()), Bool(rec.used)];
+            let others = vec![
+                Int32(rec.role.as_i32()),
+                UInt64(rec.expires),
+                Bool(rec.used),
+            ];
             self.put_values(own.invites, &key, others)?;
         }
         Ok(())
@@ -1266,12 +1271,19 @@ impl Tx for FdbTx<'_> {
     }
 
     fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
-        use fdb::Value::{Bool, Int32, VarBytes};
+        use fdb::Value::{Bool, Int32, UInt64, VarBytes};
 
         let rows = self.own_space_rows(self.store.own.invites)?;
         (rows.into_iter())
             .map(|row| {
-                let [_, VarBytes(secret_hash), Int32(role), Bool(used)] = &row[..] else {
+                let [
+                    _,
+                    VarBytes(secret_hash),
+                    Int32(role),
+                    UInt64(expires),
+                    Bool(used),
+                ] = &row[..]
+                else {
                     return Err(damaged("frt_invites"));
                 };
                 let secret_hash = Hash(bytes32(secret_hash).ok_or_else(|| damaged("frt_invites"))?);
@@ -1281,6 +1293,7 @@ impl Tx for FdbTx<'_> {
                     InviteRecord {
                         secret_hash,
                         role,
+                        expires: *expires,
                         used: *used,
                     },
                 ))

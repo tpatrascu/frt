@@ -27,7 +27,9 @@ use frt_broker::process::{ManagedProcess, spawn_package_store};
 use frt_broker::proto::store_control::Client as Control;
 use frt_broker::proto::*;
 use frt_broker::queries_file;
-use frt_ipc::{AppChannel, AppLoop, ChannelFd, ChannelMode, ChannelPair, FileFd, Handle, Socket};
+use frt_ipc::{
+    AppChannel, AppLoop, ChannelFd, ChannelMode, ChannelPair, FileFd, Handle, Secret32, Socket,
+};
 use frt_sandbox::Limits as Memory;
 use frt_sandbox::listener::SeccompListener;
 use frt_sandbox::systemd::StdioMode;
@@ -35,9 +37,10 @@ use frt_store::app_schema::store_schema;
 use frt_store::client::Host;
 use frt_store::grant::{AppId, Grant};
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::store::{Settings, Store};
-use frt_sync::crypto::DeviceKey;
+use frt_sync::crypto::{DeviceSecret, PersonSecret};
+use frt_sync::identity::DeviceCert;
 
 pub const SPACE: u64 = 7;
 /// Longer than anything here takes, also on a slow computer.
@@ -148,9 +151,9 @@ impl TestStore {
         }));
         store.0.with_running(|running| match running {
             Running::Here { store, .. } => {
-                store.create_space(SPACE, me().device).unwrap();
+                store.create_space(SPACE, me().device()).unwrap();
                 store
-                    .set_role(SPACE, me().person, Some(Role::Writer))
+                    .set_role(SPACE, me().person(), Some(Role::Writer))
                     .unwrap();
             }
             Running::There(there) => {
@@ -236,10 +239,7 @@ impl TestStore {
 }
 
 fn me() -> Identity {
-    Identity {
-        device: DeviceKey::from_u64_id(1),
-        person: Person(1),
-    }
+    Identity::for_tests(1)
 }
 
 /// Stands for the broker.
@@ -394,7 +394,11 @@ impl There {
         let threads = AppLoop::spawn(|| {}).unwrap();
         let channel = threads.add_channel(socket, 1, ChannelMode::ServiceToService);
         let control = Control::new(channel);
-        let opened = control.open(open_file(schema), [9; 32]).unwrap();
+        let seed = [9; 32];
+        let person = PersonSecret::from_seed([1; 32]);
+        let cert = DeviceCert::for_device(&person, &DeviceSecret::from_seed(seed)).encode();
+        let opened = control.open(open_file(schema), Secret32(seed), cert);
+        let opened = opened.unwrap();
         assert!(matches!(opened, StoreControlOpenReply::Ok), "{opened:?}");
         Self {
             control,

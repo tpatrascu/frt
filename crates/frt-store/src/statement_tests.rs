@@ -756,7 +756,7 @@ fn statements_have_limits_for_memory_and_parameters() {
 fn a_statement_reads_only_so_many_bytes() {
     let dir = crate::test_store::TempDir::new();
     let schema = crate::test_store::schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, ME, patient()).unwrap();
+    let store = Store::open_unsynced(dir.path(), schema, ME.clone(), patient()).unwrap();
     prepare(&store);
     let mb = "x".repeat(1_000_000);
     let add = |id: u64| {

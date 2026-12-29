@@ -15,7 +15,7 @@ use frt_broker::proto::*;
 use frt_broker::store_host::demo_app_grant;
 use frt_ipc::{
     AppLoop, ChannelFd, ChannelMode, ChannelPair, ChannelState, FileFd, Handle, ProtocolEvent,
-    RecvOutcome, Socket,
+    RecvOutcome, Secret32, Socket,
 };
 use frt_sandbox::Limits;
 use frt_sandbox::listener::SeccompListener;
@@ -25,6 +25,8 @@ use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::bundle::Change;
 use frt_store::client::{Connection, LiveGroup, connect};
 use frt_sync::change::Op;
+use frt_sync::crypto::{DeviceSecret, PersonSecret};
+use frt_sync::identity::DeviceCert;
 use frt_sync::value::{Row, Value};
 
 const SCHEMA: &str = "
@@ -331,10 +333,15 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         )
         .unwrap()
     };
-    let open = || Call::Open {
+    let open_with = |cert| Call::Open {
         schema: files.file("schema.sql", SCHEMA),
-        device_key: [9; 32],
+        device_seed: Secret32([9; 32]),
+        cert,
     };
+    let person = PersonSecret::from_seed([1; 32]);
+    let cert =
+        |seed| DeviceCert::for_device(&person, &DeviceSecret::from_seed([seed; 32])).encode();
+    let open = || open_with(cert(9));
     let grant = StoreGrant::from(&demo_app_grant());
     let names = || vec!["tasks".into()];
     exercise(spawn(), |ctrl| {
@@ -342,6 +349,13 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             ctrl.call(Call::Apps),
             Reply::Apps(StoreControlAppsReply::Refused { .. })
         ));
+        // The certificate of another device, and none at all. Nothing is written.
+        for cert in [cert(8), vec![]] {
+            assert!(matches!(
+                ctrl.call(open_with(cert)),
+                Reply::Open(StoreControlOpenReply::Refused { .. })
+            ));
+        }
         assert_eq!(fs::read_dir(&db).unwrap().count(), 0);
         let reply = ctrl.call(open());
         assert!(

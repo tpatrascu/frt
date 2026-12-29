@@ -42,7 +42,8 @@ record DatabaseRecord {
     id: bytes32,
     defining_app: u64,
     name: text,
-    device_key: bytes32,
+    // Each database is a device of its own. All its keys come from this.
+    device_seed: secret32,
     schema_hash: bytes32,
 }
 
@@ -146,7 +147,9 @@ interface StoreControl @1 {
     // asks the next store.
     AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
     Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
-    Open(schema: handle<file>, device_key: bytes32) -> Ok | Refused(reason: text)
+    // `cert` is the DeviceCert of frt-sync: the person has signed that this device is theirs. The store
+    // never gets the key of the person.
+    Open(schema: handle<file>, device_seed: secret32, cert: bytes) -> Ok | Refused(reason: text)
     CreateSpace(space: u64) -> Ok | Refused(reason: text)
     // Local role numbers match the store. Reader = 0, Writer = 1, Owner = 2, absent removes.
     SetRole(space: u64, role: u8?) -> Ok | Refused(reason: text)

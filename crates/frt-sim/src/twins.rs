@@ -23,9 +23,10 @@ use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::live::Group;
-use frt_store::own::{Person, Role};
+use frt_store::own::Role;
 use frt_store::store::Store;
 use frt_sync::change::{Change, Op, Step};
+use frt_sync::crypto::PersonKey;
 use frt_sync::schema::{ColumnNo, ColumnType, Schema, TableNo};
 use frt_sync::value::{Key, Row, Value};
 
@@ -257,7 +258,7 @@ impl Twin {
         };
         twin.open()?;
         for space in SPACES {
-            let home = if rng.percent(50) { ME.device } else { OTHER };
+            let home = if rng.percent(50) { ME.device() } else { OTHER };
             twin.store().create_space(space, home).map_err(text)?;
         }
         let queries = observer_queries(&twin.schema);
@@ -327,7 +328,7 @@ impl Twin {
             if steps.is_empty() {
                 continue;
             }
-            let set = |store: &Store, role| store.set_role(space, ME.person, role).map_err(text);
+            let set = |store: &Store, role| store.set_role(space, ME.person(), role).map_err(text);
             set(self.store(), Some(Role::Owner))?;
             let mut answer = self.submit(&steps);
             if let Ok(Submitted::Rejected(Reject::Full | Reject::TooLarge)) = answer {
@@ -558,7 +559,7 @@ impl Pair {
 
     fn set_role(&mut self, space: usize, role: Option<Role>) -> Result {
         for twin in &self.twins {
-            let set = twin.store().set_role(SPACES[space], ME.person, role);
+            let set = twin.store().set_role(SPACES[space], ME.person(), role);
             set.map_err(text)?;
         }
         self.roles[space] = role;
@@ -1085,7 +1086,10 @@ impl Pair {
                 counts.add("other app changed");
                 self.change_others(rng, number)?;
                 let twin = &mut self.twins[number];
-                let (person, role) = (Person(2 + rng.next() % 3), Some(Role::Reader));
+                let (person, role) = (
+                    PersonKey::from_u64_id(2 + rng.next() % 3),
+                    Some(Role::Reader),
+                );
                 let set = twin.store().set_role(SPACES[0], person, role);
                 set.map_err(text)?;
                 if !twin.has_other_space {
@@ -1172,7 +1176,7 @@ fn memory_pressure(schema: &Schema, mib: usize) -> Result {
         ..Settings::default()
     };
     let tables = StoreSchema::new(schema.clone(), crate::apps::defaults()).map_err(text)?;
-    let store = Store::open_unsynced(dir.path(), tables, ME, settings).map_err(text)?;
+    let store = Store::open_unsynced(dir.path(), tables, ME.clone(), settings).map_err(text)?;
     let grant = everything(schema);
     let hidden = [AppId(mib as u64), AppId(mib as u64 + 1)];
     for id in hidden {

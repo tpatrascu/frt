@@ -77,6 +77,17 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// Secret bytes, such as the seed of a key. On the wire, they are like any 32 bytes, but nobody
+/// sees them by printing a message or a record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret32(pub [u8; 32]);
+
+impl fmt::Debug for Secret32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret32(<redacted>)")
+    }
+}
+
 /// Canonical wire encoder for message payloads and attached handles.
 #[derive(Debug)]
 pub struct Encoder {

@@ -15,6 +15,7 @@ Master execution plan across all FRT components, following the milestones in the
 | **B2** | Packages, signatures, grants in state file, revocation | Done | [broker_b2_results.md](broker_b2_results.md) |
 | **B3** | Store on-demand lifecycle, app suspend/freeze/restart, limits, memory pressure | Done | [broker_b3_results.md](broker_b3_results.md). One limit slightly exceeded (6.4 ms vs 5 ms under all loads at once); awaiting sign-off |
 | **S1** | Store sessions, one-off queries, writes, SQL statements, indexes, housekeeping | Done | [store_s1_results.md](store_s1_results.md). The [final checks](store_s1_results.md#final-checks) are recorded; missing the 8 ms target on the VM's disk is [accepted](store_s1_results.md#accepted-after-verification) |
+| **S2** | Live query groups, lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | Done | [store_s2_results.md](store_s2_results.md). The design holds for one app and for a few. 16 *visible* apps with the same data make a commit [7 to 9 ms longer](store_s2_results.md#decided-apps-that-take-nothing-lose-their-views); hidden ones lose their views |
 | **fdb 5** | Reopen handling, `read_ts`, FI-19 (view without contents), FI-21 | Done | [improvements_for_fdb1_results.md](improvements_for_fdb1_results.md) |
 | **Y1** | In-process ordered sync exchange and undo/replay | Done | [sync_two_stores_results.md](sync_two_stores_results.md) |
 | **Y2** | Identity, Ed25519/HPKE/XChaCha20-Poly1305, `LtHash16`, snapshot join, removal | Done | [sync_y2_results.md](sync_y2_results.md) |
@@ -27,8 +28,7 @@ Master execution plan across all FRT components, following the milestones in the
 
 | Step | Milestone | Scope | Hard dependencies | Do not run in parallel with | Current state |
 | --- | --- | --- | --- | --- | --- |
-| **[S2](store_s2_plan.md)** | M1 | Live query groups, FI-19 lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | S1, fdb 5, B1–B3 | Y3 (Phases C, F) | Done ([results](store_s2_results.md)) |
-| **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3 (recommended after **S2**) | S2, B4 (broker loop/proto) | Started; D1–D10 accepted. Waiting on `sudo`, k8s test def |
+| **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3, S2: all done | B4 (broker loop/proto) | **In progress:** phase A is [done](sync_y3_results.md) on the branch `sync-y3`, B is next. D1–D10 accepted. Waiting on `sudo` (phase H) and the k8s test def (phase I) |
 | **[Y4](sync_y4_plan.md)** | M2 | **Passing on changes of others (phase A), names (phase B)**, receipts, absent devices, log shortening, `LtHash16` copy comparison, moving the home, 6-partner mesh (1,000 devices) | Y3 | S3b, S5, Y5, O1 (phases C, D) | Plan written; D1–D9 proposed, waiting on you. O1 needs phase A, and U2 and B4 need phase B, so these two come first |
 | **[A2](app_a2_plan.md)** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | Phases A–C: A1, B2 (done). D, E: Y3 (phase C). F: S2 (phase D) | A3 | Phases A to C and F done ([results](app_a2_results.md)), except that `frt-b1-app` stays until Y3 is merged; D1–D9 accepted, D2 and D3 with changes |
 | **[U2](ui_u2_plan.md)** | M3 | UI service (`Profile::Ui`): Wayland windows/tabs/panes, subsurfaces, scrolling, popups, IME/clipboard/AccessKit, sync status, prompts UI, invite/pairing UI | Phases A–E: U1, B3, S2. F: contract of B4. G: Y3, Y4 (phase B) | U3, Y4 (phase G) | Plan written; D1–D11 accepted. Core (phases A–E) ready; waiting on a laptop with GNOME for Phase J |
@@ -56,8 +56,7 @@ Master execution plan across all FRT components, following the milestones in the
 
 ```mermaid
 flowchart TD
-    M0["Done: IPC, B1-B3, S1, fdb 5, Y1-Y2, A1, U1"]
-    M1["M1: S2 (live queries + store.frt)"]
+    M0["Done: IPC, B1-B3, S1-S2, fdb 5, Y1-Y2, A1, U1"]
     M2_Y3["M2a: Y3 + S3a (iroh sync + real keys)"]
     M2_Y4["M2b: Y4 (receipts, 1000-device mesh)"]
     M2_A2["M2b: A2 (frt test 2-device, frt build)"]
@@ -79,7 +78,7 @@ flowchart TD
 
     M8["M8: U5 (GPU UI/game), A5 (docs/ABI), crypto review & distro/GPU matrix"]
 
-    M0 --> M1 --> M2_Y3
+    M0 --> M2_Y3
     M2_Y3 --> M2_Y4
     M2_Y3 --> M2_A2
     M2_Y4 -->|"phase A"| M4_O1
@@ -108,18 +107,15 @@ flowchart TD
     M7_O4 --> M8
 ```
 
-### Milestone 1 — Finish the core single-device data path
+### Milestone 1 — Finish the core single-device data path (done)
 
 **Goal:** Live queries work end to end over shared-memory regions with the real `store.frt` IPC interface.
 
-- **Sequential path:** `S2` (Phases A -> B/C/D -> E -> F).
-  - Inside `S2`, Phases **B** (rights/limits/evictions), **C** (FI-19 lists without a view), and **D** (regions + `store.frt` channels) do not depend on each other once Phase A lands.
-- **Safe parallel prep for M2 (optional):**
-  - Define Y3's Phase I Kubernetes test. Its decisions D1–D10 are accepted.
-  - Run Y3's standalone, non-overlapping checks: Phase E.1 (iroh mDNS local discovery in network namespaces), Phase D (`frt-net/src/links.rs` pure state machine), or Phase B (`frt-sync` persisted key wraps & split snapshot).
-  - [A2](app_a2_plan.md) phases A–C (`frt new`, `frt build`, keys) and F (the channel to the store) are done. They needed A1, B2 and S2.
-  - Run [O1](server_o1_plan.md) phases A–B (the mailbox without devices). They are new crates.
-  - S2 is merged, so Y3 Phases C and F can start. They edit `writer.rs`, `store_host.rs`, `serve.rs`, and `broker.frt`.
+- **Reached** on 2026-12-28 with [S2](store_s2_results.md).
+- **What can run next to Y3** without touching the same files:
+  - Define Y3's Phase I Kubernetes test.
+  - [A2](app_a2_plan.md) phases A–C (`frt new`, `frt build`, keys) and F (the channel to the store) are done.
+  - [O1](server_o1_plan.md) phases A–B (the mailbox without devices) are done. Its phase E can start.
 
 ### Milestone 2 — Make two devices work
 

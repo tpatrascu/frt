@@ -61,7 +61,7 @@ fn long_titles() -> Test {
         ..Settings::default()
     };
     let schema = schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, ME, settings).unwrap();
+    let store = Store::open_unsynced(dir.path(), schema, ME.clone(), settings).unwrap();
     let mut grant = reports();
     grant.limits.query_ms = 30_000;
     begin_in(dir, store, Logged::default(), &grant, &live)

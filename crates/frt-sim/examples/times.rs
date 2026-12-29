@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use frt_sync::apply::Outcome;
 use frt_sync::change::{Change, Op, Step};
 use frt_sync::crypto::{
-    DOMAIN_ENVELOPE, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, aead_open,
-    aead_seal, hpke_seal, space_tag,
+    ConnectionSecret, DOMAIN_ENVELOPE, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+    aead_open, aead_seal, hpke_seal, space_tag,
 };
 use frt_sync::envelope::{
     Envelope, EpochKeyPackage, OrderBatch, OrderedItem, wrap_epoch_key_for_devices,
@@ -27,8 +27,10 @@ use frt_sync::envelope::{
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, LogPayload, Role};
 use frt_sync::hash::{LtHash16, after_entry};
-use frt_sync::identity::{DeviceCert, JoinRequest};
-use frt_sync::join::{JoinHooks, create_invitation, join_from_donor, redeem_invitation};
+use frt_sync::identity::{DeviceCert, JoinRequest, SpaceDatabase};
+use frt_sync::join::{
+    JoinHooks, NewInvitation, create_invitation, join_from_donor, redeem_invitation,
+};
 use frt_sync::limits::FloodConfig;
 use frt_sync::message::{Changes, Entries, Have, KeyWrap, Message, WireMessage};
 use frt_sync::ordered::Member;
@@ -1067,10 +1069,21 @@ fn join_bench(setup: &Setup) -> Result<()> {
         let invite = create_invitation(
             &mut donor_store.space(SPACE),
             SPACE,
-            "Bench Space".into(),
             owner_person.public(),
             donor_dev.public(),
-            Role::Writer,
+            NewInvitation {
+                space_name: "Bench Space".into(),
+                role: Role::Writer,
+                expires: u64::MAX,
+                database: SpaceDatabase {
+                    publisher: [1; 32],
+                    app: "Bench".into(),
+                    database: "bench".into(),
+                    schema_hash: [2; 32],
+                },
+                connection: ConnectionSecret::from_seed([3; 32]).public(),
+                addresses: vec![],
+            },
         )?;
         let req = JoinRequest::create(&invite, &joiner_dev, joiner_cert.clone())?;
         let admission = redeem_invitation(
@@ -1078,6 +1091,7 @@ fn join_bench(setup: &Setup) -> Result<()> {
             &mut donor_store.space(SPACE),
             &owner_person,
             &req,
+            0,
         )?;
         assert!(admission.response.accepted);
 

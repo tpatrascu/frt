@@ -987,7 +987,7 @@ pub fn run(schema: &Schema, seed: u64, counts: &mut Counts) -> Result {
         for space in SPACES {
             store.create_space(space, OTHER).map_err(text)?;
             let role = Some(Role::Writer);
-            store.set_role(space, ME.person, role).map_err(text)?;
+            store.set_role(space, ME.person(), role).map_err(text)?;
         }
         store
             .install(id(0), &rights.grant(schema), &[])

@@ -36,7 +36,15 @@ pub struct EpochRecord {
 pub struct InviteRecord {
     pub secret_hash: Hash,
     pub role: Role,
+    /// From this second on (Unix time), nobody can use it anymore.
+    pub expires: u64,
     pub used: bool,
+}
+
+impl InviteRecord {
+    pub fn is_open(&self, now_secs: u64) -> bool {
+        !self.used && now_secs < self.expires
+    }
 }
 
 /// The state of a space on this device (`frt_space`).

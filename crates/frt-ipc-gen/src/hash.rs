@@ -58,6 +58,7 @@ impl CanonHasher {
                     Primitive::F64 => 8,
                     Primitive::Text => 9,
                     Primitive::Bytes => 10,
+                    Primitive::Secret32 => 11,
                 };
                 self.u8(tag);
             }

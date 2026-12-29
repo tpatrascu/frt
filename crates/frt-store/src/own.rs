@@ -14,9 +14,10 @@ use fdb::{
     Action, CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, RightsStatement,
     SqlResult, SqlSession, StatementKind, VacuumStep, ViewReader, ViewRows,
 };
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::crypto::{CryptoError, DeviceKey, DeviceSecret, PersonKey, PersonSecret};
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
 use frt_sync::governance::Role as SyncRole;
+use frt_sync::identity::DeviceCert;
 use frt_sync::ordered::{Computed, Member};
 use frt_sync::schema::TableNo;
 use frt_sync::tx::{RowChange, Tx};
@@ -46,18 +47,55 @@ const MAX_QUERY_MS: u64 = 30_000;
 /// A day.
 const MAX_UNREAD_MS: u64 = 86_400_000;
 
-/// A person, the same on all devices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Person(pub u64);
-
 /// Who uses this database.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Each database is a device of its own. The store has the secret key of this device, but never
+/// that of the person, who has only signed that the device is theirs.
+#[derive(Debug, Clone)]
 pub struct Identity {
-    /// Chosen at random once for each database, and never used for a second one. Two devices with
-    /// the same key would destroy the history of their spaces.
-    pub device: DeviceKey,
+    secret: DeviceSecret,
+    cert: DeviceCert,
+}
+
+impl Identity {
+    /// The seed is chosen at random once for each database, and never used for a second one. Two
+    /// devices with the same key would destroy the history of their spaces.
+    ///
+    /// Refuses a certificate that is not valid or belongs to another device.
+    pub fn new(seed: [u8; 32], cert: DeviceCert) -> std::result::Result<Self, CryptoError> {
+        let secret = DeviceSecret::from_seed(seed);
+        cert.verify()?;
+        if cert.device != secret.public() || cert.x25519 != secret.x25519_public() {
+            return Err(CryptoError::InvalidKey);
+        }
+        Ok(Self { secret, cert })
+    }
+
+    /// Real keys that everybody knows, another person and device for each number. Only for tests,
+    /// measurements and the demo.
+    pub fn for_tests(number: u8) -> Self {
+        let person = PersonSecret::from_seed([number; 32]);
+        let secret = DeviceSecret::from_seed([number; 32]);
+        let cert = DeviceCert::for_device(&person, &secret);
+        Self { secret, cert }
+    }
+
+    pub fn device(&self) -> DeviceKey {
+        self.cert.device
+    }
+
     /// Whose roles count for the changes of all apps.
-    pub person: Person,
+    pub fn person(&self) -> PersonKey {
+        self.cert.person
+    }
+
+    pub fn secret(&self) -> &DeviceSecret {
+        &self.secret
+    }
+
+    pub fn cert(&self) -> &DeviceCert {
+        &self.cert
+    }
 }
 
 /// What a person may do in a space.
@@ -835,11 +873,11 @@ impl Own {
         self.set_grant(&mut host, app, Installed::Removing(grant))
     }
 
-    pub(crate) fn set_role(&self, space: u64, person: Person, role: Option<Role>) -> Result<()> {
+    pub(crate) fn set_role(&self, space: u64, person: PersonKey, role: Option<Role>) -> Result<()> {
         let mut host = lock(&self.host);
         let key = [
             fdb::Value::UInt64(space),
-            fdb::Value::VarBytes(PersonKey::from_u64_id(person.0).0.into()),
+            fdb::Value::VarBytes(person.0.into()),
         ];
         // A change that was allowed by the old role is saved before this returns, or never.
         let _alone = self.change_alone();
@@ -864,10 +902,10 @@ impl Own {
     }
 
     /// `None` for somebody who is not a member.
-    pub(crate) fn role(&self, space: u64, person: Person) -> Result<Option<Role>> {
+    pub(crate) fn role(&self, space: u64, person: PersonKey) -> Result<Option<Role>> {
         let key = [
             fdb::Value::UInt64(space),
-            fdb::Value::VarBytes(PersonKey::from_u64_id(person.0).0.into()),
+            fdb::Value::VarBytes(person.0.into()),
         ];
         let sql = "SELECT role FROM frt_members WHERE space = $1 AND person = $2";
         let rows = rows(lock(&self.host).execute_params(sql, &key)?);
@@ -1071,12 +1109,12 @@ impl Own {
         Member {
             schema: self.schema.tables(),
             space,
-            device: self.identity.device,
+            device: self.identity.device(),
         }
     }
 
     pub(crate) fn create_space(&self, space: u64, home: DeviceKey) -> Result<()> {
-        let person = PersonKey::from_u64_id(self.identity.person.0);
+        let person = self.identity.person();
         self.writable()?;
         let result = self
             .attempt(Mutation::Space)
@@ -1266,7 +1304,7 @@ impl OwnTx<'_> {
 
     /// What the person using this device may do in the space.
     pub(crate) fn role(&self) -> SyncResult<Option<Role>> {
-        let person = PersonKey::from_u64_id(self.own.identity.person.0);
+        let person = self.own.identity.person();
         Ok(self.tx.member_role(person)?.map(|role| match role {
             SyncRole::Reader => Role::Reader,
             SyncRole::Writer => Role::Writer,

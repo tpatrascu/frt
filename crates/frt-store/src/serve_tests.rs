@@ -49,9 +49,9 @@ fn begin(grant: &Grant, asked: &[&str], live: &[Query]) -> Test {
         ..Settings::default()
     };
     let schema = schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, ME, settings).unwrap();
-    store.create_space(7, ME.device).unwrap();
-    store.set_role(7, ME.person, Some(Role::Owner)).unwrap();
+    let store = Store::open_unsynced(dir.path(), schema, ME.clone(), settings).unwrap();
+    store.create_space(7, ME.device()).unwrap();
+    store.set_role(7, ME.person(), Some(Role::Owner)).unwrap();
     fill(&store);
     let package = Package {
         queries: &queries(asked),
@@ -295,7 +295,7 @@ fn a_query_whose_rows_are_never_released_ends() {
         ..Settings::default()
     };
     let schema = schema_with_titles(1 << 20);
-    let store = Store::open_unsynced(dir.path(), schema, ME, settings).unwrap();
+    let store = Store::open_unsynced(dir.path(), schema, ME.clone(), settings).unwrap();
     let app = |id| {
         let app = store.install(AppId(id), &grant, &queries(&asked)[..]);
         Arc::new(app.unwrap())

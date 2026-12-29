@@ -15,9 +15,10 @@ use frt_app::{
 use frt_app_schema::AppSchema;
 use frt_store::app_schema::store_schema;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::store::{Settings, Store};
-use frt_sync::crypto::DeviceKey;
+use frt_sync::crypto::{DeviceSecret, PersonSecret};
+use frt_sync::identity::DeviceCert;
 
 /// The app of a test, and its devices.
 pub struct Test {
@@ -65,26 +66,32 @@ pub struct Device {
 const SPACE: u64 = 1;
 const APP: AppId = AppId(1);
 
+/// Real keys that everybody knows, another person and device for each number.
+fn identity(number: u32) -> Identity {
+    let mut seed = [0; 32];
+    seed[..4].copy_from_slice(&number.to_le_bytes());
+    let person = PersonSecret::from_seed(seed);
+    let cert = DeviceCert::for_device(&person, &DeviceSecret::from_seed(seed));
+    Identity::new(seed, cert).expect("the certificate of this device")
+}
+
 impl Device {
     #[track_caller]
     fn new(schema: &Schema, package: &StorePackage, number: u32) -> Self {
         let folder = Folder::new();
-        let me = Identity {
-            device: DeviceKey::from_u64_id(number.into()),
-            person: Person(number.into()),
-        };
+        let me = identity(number);
         let tables = AppSchema::parse(schema.text).and_then(|schema| store_schema(&schema));
         let tables = tables.unwrap_or_else(|err| panic!("{}: {err}", schema.path));
         let shared: Vec<_> = (tables.tables().tables())
             .map(|(_, table)| table.name.clone())
             .collect();
         let grant = everything(schema, &shared);
-        let store = Store::open_unsynced(&folder.0, tables, me, Settings::default());
+        let store = Store::open_unsynced(&folder.0, tables, me.clone(), Settings::default());
         let store = store.unwrap_or_else(|err| panic!("the store does not open: {err}"));
         let app = store.install(APP, &grant, package.for_store());
         let app = app.unwrap_or_else(|err| panic!("the store refuses the app: {err}"));
-        store.create_space(SPACE, me.device).expect("a new space");
-        let role = store.set_role(SPACE, me.person, Some(Role::Writer));
+        store.create_space(SPACE, me.device()).expect("a new space");
+        let role = store.set_role(SPACE, me.person(), Some(Role::Writer));
         role.expect("a role in the new space");
         Self {
             space: SPACE,

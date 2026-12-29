@@ -668,10 +668,10 @@ impl JoinResponse {
 mod tests {
     use super::*;
     use crate::change::Change;
-    use crate::crypto::{EpochKey, InviteSecret, space_tag};
+    use crate::crypto::{EpochKey, space_tag};
     use crate::envelope::OrderedItem;
     use crate::governance::LogPayload;
-    use crate::identity::{DeviceCert, Invitation};
+    use crate::identity::{DeviceCert, invitation};
     use crate::test_tables::{NOTE, insert, schema, text};
 
     fn sample_messages() -> Vec<WireMessage> {
@@ -695,13 +695,7 @@ mod tests {
         .unwrap();
         let pkg =
             EpochKeyPackage::seal(7, 2, &key, &owner, ana.public(), ana.x25519_public()).unwrap();
-        let inv = Invitation {
-            space: 7,
-            space_name: "Team".into(),
-            owner_person: owner.public(),
-            owner_device: home.public(),
-            secret: InviteSecret::from_bytes([0x77; 32]),
-        };
+        let inv = invitation();
         let cert = DeviceCert::for_device(&owner, &ana);
         let join_req = JoinRequest::create(&inv, &ana, cert).unwrap();
         let removed = RemovedNotice::sign(&owner, 7, tag, 2, None, Some(ana.public())).unwrap();

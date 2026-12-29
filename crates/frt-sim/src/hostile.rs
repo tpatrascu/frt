@@ -28,6 +28,7 @@ use frt_sync::tx::{Hash, Limit, Tx};
 use frt_sync::tx_fdb::FdbStore;
 use frt_sync::value::{Key, Value};
 
+use crate::files::{NOW_SECS, new_invitation};
 use crate::store::{TempDir, open};
 use crate::tables::{TASK_TITLE, TASKS, schema};
 
@@ -375,10 +376,9 @@ pub fn writer_cannot_run_owner_governance() -> Result<(), String> {
     if create_invitation(
         &mut nodes[1].store.space(SPACE),
         SPACE,
-        "Bad".into(),
         a.ana_p.public(),
         a.ana_d.public(),
-        Role::Owner,
+        new_invitation(Role::Owner),
     )
     .is_ok()
     {
@@ -1547,10 +1547,9 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     let inv = create_invitation(
         &mut home.store.space(SPACE),
         SPACE,
-        "S".into(),
         a.owner_p.public(),
         home.id,
-        Role::Writer,
+        new_invitation(Role::Writer),
     )
     .map_err(|e| e.to_string())?;
     let req = JoinRequest::create(
@@ -1564,6 +1563,7 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
         &mut home.store.space(SPACE),
         &a.owner_p,
         &req,
+        NOW_SECS,
     )
     .map_err(|e| e.to_string())?;
     if !adm.response.accepted {
@@ -1583,6 +1583,7 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
         &mut home.store.space(SPACE),
         &a.owner_p,
         &req2,
+        NOW_SECS,
     )
     .unwrap();
     if adm2.response.accepted {
@@ -1627,10 +1628,9 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     let inv2 = create_invitation(
         &mut home.store.space(SPACE),
         SPACE,
-        "S".into(),
         a.owner_p.public(),
         home.id,
-        Role::Writer,
+        new_invitation(Role::Writer),
     )
     .unwrap();
     let req_j2 = JoinRequest::create(&inv2, &j2_d, DeviceCert::for_device(&j2_p, &j2_d)).unwrap();
@@ -1639,6 +1639,7 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
         &mut home.store.space(SPACE),
         &a.owner_p,
         &req_j2,
+        NOW_SECS,
     )
     .unwrap();
     let donor_db = Arc::clone(home.store.db());

@@ -45,7 +45,7 @@ fn signed_install_update_launch_and_revoke() {
     let installed = b.state().unwrap();
     assert_eq!(installed.generation, 2);
     assert!(b.offer(&package).is_err());
-    b.create_space(db, 7).unwrap();
+    b.create_space_numbered(db, 7).unwrap();
     b.set_role(db, 7, Some(2)).unwrap();
     let hold = hold(&b, app, "tasks", 3);
     until(|| b.open_channel_count() == 3);
@@ -299,7 +299,7 @@ fn interactive_update_adds_database_and_app_close_expires_only_that_grant() {
     assert_eq!(b.state().unwrap().databases.len(), 1);
     assert_eq!(b.accept(*offer, choices).unwrap(), reports);
     let state = b.state().unwrap();
-    assert_ne!(first.device_key, state.databases[1].device_key);
+    assert_ne!(first.device_seed, state.databases[1].device_seed);
     assert!(b.has_active_grant(reports, second));
     success(&b, run(&b, reports, &["--bench-first-query", "tasks"]));
     until(|| !b.has_active_grant(reports, second));
@@ -409,7 +409,7 @@ needs = [
     let owner = install(&b, owner);
     let db = b.state().unwrap().databases[0].id;
     for space in [7, 8] {
-        b.create_space(db, space).unwrap();
+        b.create_space_numbered(db, space).unwrap();
         b.set_role(db, space, Some(2)).unwrap();
     }
     let seed = script(
@@ -705,7 +705,7 @@ fn running_versions_keep_their_queries_and_lose_dropped_rights() {
     );
     let app = install(&b, home.pack("Tasks", 1, &define, QUERY));
     let db = b.state().unwrap().databases[0].id;
-    b.create_space(db, 7).unwrap();
+    b.create_space_numbered(db, 7).unwrap();
     b.set_role(db, 7, Some(2)).unwrap();
 
     // Each second `open` tells the test that the first query has been answered.
@@ -797,7 +797,7 @@ fn revoking_ends_everything_derived_and_nothing_else() {
     only_c(&b);
     assert_eq!(b.open_channel_count(), 2);
     // C still sees changes. Nobody else has rights now, so a new owner writes the row.
-    b.create_space(db, 7).unwrap();
+    b.create_space_numbered(db, 7).unwrap();
     b.set_role(db, 7, Some(2)).unwrap();
     let writer = uses().replace(
         "read tasks(space, id) where not archived\"",
@@ -924,7 +924,7 @@ fn data_outlives_the_app_that_defined_it() {
     let owner = install(&b, first.clone());
     let c = install(&b, home.pack("Viewer", 1, &uses(), QUERY));
     let db = b.state().unwrap().databases[0].id;
-    b.create_space(db, 7).unwrap();
+    b.create_space_numbered(db, 7).unwrap();
     b.set_role(db, 7, Some(2)).unwrap();
     let running = script(
         &b,
@@ -949,4 +949,64 @@ fn data_outlives_the_app_that_defined_it() {
     success(&b, script(&b, owner, &["open tasks", "rows 0 1 7"]));
     assert_eq!(b.state().unwrap().databases.len(), 1);
     assert_eq!(b.store_stats(&format_hex_32(&db)).unwrap().total, 0);
+}
+
+/// The person signs for all databases, and everybody has to find the same one again.
+#[test]
+fn a_home_keeps_its_person_and_refuses_to_become_another_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new("person");
+    let b = home.open();
+    let (person, connection) = (b.person().unwrap(), b.connection_key().unwrap());
+    assert_ne!(person.0, connection.0);
+    let app = install(&b, home.pack("Tasks", 1, DEFINE, QUERY));
+    let db = b.state().unwrap().databases[0].clone();
+    // Random numbers, which the store takes as they are.
+    let spaces = [0; 3].map(|_| b.create_space(db.id).unwrap());
+    assert!(spaces[0] != spaces[1] && spaces[1] != spaces[2]);
+    for space in spaces {
+        b.set_role(db.id, space, Some(2)).unwrap();
+        assert!(b.create_space_numbered(db.id, space).is_err());
+    }
+    let name = format_hex_32(&db.id);
+    let pid = b.store_pid(&name).unwrap();
+    let mounts = fs::read_to_string(format!("/proc/{}/mountinfo", innermost(pid))).unwrap();
+    let home_name = home.0.file_name().unwrap().to_str().unwrap();
+    let mounted: Vec<_> = mounts.lines().filter(|l| l.contains(home_name)).collect();
+    assert_eq!(mounted.len(), 1, "{mounts}");
+    assert!(
+        mounted[0].contains(&format!("databases/{name} ")),
+        "{mounts}"
+    );
+    assert!(!format!("{:?}", b.state().unwrap()).contains(&format!("{:?}", db.device_seed.0)));
+    drop(b);
+
+    let mode = |path: &str| {
+        fs::metadata(home.0.join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(
+        (mode("broker/person"), mode("sync/connection")),
+        (0o600, 0o600)
+    );
+    assert_eq!((mode("broker"), mode("sync")), (0o700, 0o700));
+    fs::remove_file(home.0.join("sync/connection")).unwrap();
+    let b = home.open();
+    assert_eq!(b.person().unwrap(), person);
+    assert_ne!(b.connection_key().unwrap(), connection);
+    assert_eq!(b.state().unwrap().databases[0].device_seed, db.device_seed);
+    assert_eq!(b.store_apps(db.id).unwrap()[0].app_id, app);
+    drop(b);
+
+    let (key, away) = (home.0.join("broker/person"), home.0.join("away"));
+    fs::rename(&key, &away).unwrap();
+    let error = Broker::open(&home.0, Home::paths()).err().unwrap();
+    assert!(error.to_string().contains("broker/person"), "{error}");
+    assert!(!key.exists());
+    fs::rename(&away, &key).unwrap();
+    assert_eq!(home.open().person().unwrap(), person);
 }

@@ -257,10 +257,10 @@ impl Open {
             ..Settings::default()
         };
         let store = StoreSchema::new(tables.clone(), defaults())
-            .and_then(|schema| Store::open_unsynced(dir.path(), schema, ME, settings))
+            .and_then(|schema| Store::open_unsynced(dir.path(), schema, ME.clone(), settings))
             .map_err(text)?;
         store.create_space(1, OTHER).map_err(text)?;
-        (store.set_role(1, ME.person, Some(Role::Writer))).map_err(text)?;
+        (store.set_role(1, ME.person(), Some(Role::Writer))).map_err(text)?;
         let writer = store.install(AppId(2), &RIGHTS[0].grant(&tables), &[]);
         let writer = writer.map_err(text)?;
         let rights = RIGHTS.get(setup.rights).ok_or("unknown rights")?;

@@ -11,10 +11,9 @@ use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::ColumnType;
 use frt_sync::schema::TableNo;
 use frt_sync::value::Value;
@@ -210,10 +209,7 @@ fn the_same_statements_are_refused_as_by_the_store() {
     let dir = std::env::temp_dir().join(format!("frt_app_schema_{}", std::process::id()));
     let dir = TempDir(dir);
     std::fs::create_dir_all(&dir.0).unwrap();
-    let me = Identity {
-        device: DeviceKey::from_u64_id(1),
-        person: Person(1),
-    };
+    let me = Identity::for_tests(1);
     // The refused ones are expected, so nothing is logged.
     let settings = Settings {
         log: std::sync::Arc::new(|_, _| {}),
@@ -223,12 +219,13 @@ fn the_same_statements_are_refused_as_by_the_store() {
         },
         ..Settings::default()
     };
-    let store = Store::open_unsynced(&dir.0, store_schema(&schema).unwrap(), me, settings).unwrap();
+    let store =
+        Store::open_unsynced(&dir.0, store_schema(&schema).unwrap(), me.clone(), settings).unwrap();
     let app = AppId(1);
     let nothing: [Query; 0] = [];
     let installed = store.install(app, &all_rights(&schema), &nothing).unwrap();
-    store.create_space(7, me.device).unwrap();
-    store.set_role(7, me.person, Some(Role::Writer)).unwrap();
+    store.create_space(7, me.device()).unwrap();
+    store.set_role(7, me.person(), Some(Role::Writer)).unwrap();
     let task = RowStep {
         table: "tasks".into(),
         op: Op::Insert,
@@ -311,10 +308,7 @@ fn narrowed_grants_match_installation() {
     let schema = AppSchema::parse(include_str!("../../frt-app-schema/tests/schema.sql")).unwrap();
     let dir = TempDir(std::env::temp_dir().join(format!("frt_narrow_{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let me = Identity {
-        device: DeviceKey::from_u64_id(2),
-        person: Person(2),
-    };
+    let me = Identity::for_tests(2);
     let store = Store::open_unsynced(
         &dir.0,
         store_schema(&schema).unwrap(),
@@ -533,10 +527,7 @@ fn live_queries_are_checked_before_the_installation() {
     let dir = std::env::temp_dir().join(format!("frt_live_schema_{}", std::process::id()));
     let dir = TempDir(dir);
     std::fs::create_dir_all(&dir.0).unwrap();
-    let me = Identity {
-        device: DeviceKey::from_u64_id(1),
-        person: Person(1),
-    };
+    let me = Identity::for_tests(1);
     let store = store_schema(&schema).unwrap();
     let store = Store::open_unsynced(&dir.0, store, me, Settings::default()).unwrap();
     let grant = all_rights(&schema);

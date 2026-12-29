@@ -23,10 +23,9 @@ use frt_app::{
 };
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::tx_fdb::Defaults;
 
@@ -586,10 +585,7 @@ fn commands() {
     let path = std::env::temp_dir().join(format!("frt_app_times_{}", std::process::id()));
     std::fs::create_dir_all(&path).expect("a directory for temporary files");
     let dir = TempDir(path);
-    let me = Identity {
-        device: DeviceKey::from_u64_id(1),
-        person: Person(1),
-    };
+    let me = Identity::for_tests(1);
     let rate = Rate {
         per_second: 1_000_000,
         burst: 1_000_000,
@@ -598,7 +594,8 @@ fn commands() {
         batch_rate: rate,
         ..Settings::default()
     };
-    let store = Store::open_unsynced(&dir.0, store_schema(), me, settings).expect("a store");
+    let store =
+        Store::open_unsynced(&dir.0, store_schema(), me.clone(), settings).expect("a store");
     let tables = schema::TABLES.iter().map(|table| {
         let names = table.columns.iter().map(|column| column.name.to_owned());
         let names: Vec<_> = names.collect();
@@ -620,9 +617,9 @@ fn commands() {
     let package = StorePackage::new(schema::TABLES, &[Tasks::INFO], &infos);
     let app = store.install(AppId(1), &grant, package.for_store());
     let app = app.expect("the app fits the store");
-    store.create_space(1, me.device).expect("a new space");
+    store.create_space(1, me.device()).expect("a new space");
     store
-        .set_role(1, me.person, Some(Role::Writer))
+        .set_role(1, me.person(), Some(Role::Writer))
         .expect("a role");
     let backend: Arc<dyn Backend> = Arc::new(StoreBackend::new(app, package, 1));
 

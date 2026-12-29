@@ -3,25 +3,22 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use frt_store::app::{App, Query};
 use frt_store::batch::{BatchStep, ChangeBatch, RowStep, Submitted};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
-const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 const ROWS: u64 = 400;
 /// Together 400 MB, 25 times the limit of the query.
 const TITLE: usize = 1_000_000;
@@ -129,14 +126,14 @@ fn memory_is_limited_for_long_rows() {
         },
     };
     {
-        let store = Store::open_unsynced(&dir.0, schema(), ME, settings()).unwrap();
-        store.create_space(7, ME.device).unwrap();
-        store.set_role(7, ME.person, Some(Role::Owner)).unwrap();
+        let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings()).unwrap();
+        store.create_space(7, ME.device()).unwrap();
+        store.set_role(7, ME.person(), Some(Role::Owner)).unwrap();
         fill(&store.install(AppId(1), &grant, &[]).unwrap());
     }
     for sql in ["SELECT id FROM tasks", "SELECT id, title FROM tasks"] {
         // fdb collects its statistics again after opening.
-        let store = Store::open_unsynced(&dir.0, schema(), ME, settings()).unwrap();
+        let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings()).unwrap();
         let before = LIVE.load(Ordering::Relaxed);
         PEAK.store(before, Ordering::Relaxed);
         let app = store.open_app(AppId(1), &[Query::new(sql, &[])]).unwrap();

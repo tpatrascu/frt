@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use frt_store::answer::Answer;
@@ -16,7 +16,7 @@ use frt_store::errors::Error;
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
@@ -25,10 +25,7 @@ use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
-const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 const HOSTILE: AppId = AppId(1);
 const MODEST: AppId = AppId(2);
 /// The hostile app also writes here, unless both share the space 7.
@@ -406,13 +403,13 @@ impl Test {
             }),
             ..Settings::default()
         };
-        let store = Store::open_unsynced(&dir.0, schema(), ME, settings).unwrap();
+        let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings).unwrap();
         for space in [7, ITS_SPACE] {
             store
                 .create_space(space, DeviceKey::from_u64_id(2))
                 .unwrap();
             store
-                .set_role(space, ME.person, Some(Role::Writer))
+                .set_role(space, ME.person(), Some(Role::Writer))
                 .unwrap();
         }
         let (queries, statements) = (queries(), statements(space));
@@ -663,9 +660,9 @@ fn overlapping_queries_do_not_hold_back_housekeeping() {
         max_log_bytes: LOG,
         ..Settings::default()
     };
-    let store = Store::open_unsynced(&dir.0, schema(), ME, settings()).unwrap();
+    let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings()).unwrap();
     store.create_space(7, DeviceKey::from_u64_id(2)).unwrap();
-    store.set_role(7, ME.person, Some(Role::Writer)).unwrap();
+    store.set_role(7, ME.person(), Some(Role::Writer)).unwrap();
     let titles = [Query::new("SELECT id, title FROM tasks", &[])];
     let hostile = store.install(HOSTILE, &grant(), &titles).unwrap();
     let modest = store.install(MODEST, &grant(), &[]).unwrap();
@@ -801,7 +798,7 @@ fn overlapping_queries_do_not_hold_back_housekeeping() {
     assert_eq!(store.housekeeping(), kept);
     assert!(log() < LOG);
     drop(store);
-    let store = Store::open_unsynced(&dir.0, schema(), ME, settings()).unwrap();
+    let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings()).unwrap();
     let app = store.open_app(HOSTILE, &titles).unwrap();
     let mut rows = app.query(0, &[], u64::MAX).unwrap();
     let batches = std::iter::from_fn(|| rows.next_batch());

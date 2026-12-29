@@ -1547,6 +1547,9 @@ fn emit_encode_value(
         ResolvedType::Primitive(Primitive::Bytes) => {
             writeln!(out, "{pad}__enc.write_bytes(&{expr})?;").unwrap();
         }
+        ResolvedType::Primitive(Primitive::Secret32) => {
+            writeln!(out, "{pad}__enc.write_fixed_bytes(&{expr}.0)?;").unwrap();
+        }
         ResolvedType::FixedBytes(_) => {
             writeln!(out, "{pad}__enc.write_fixed_bytes(&{expr})?;").unwrap();
         }
@@ -1728,6 +1731,9 @@ fn decode_result_expr(ty: &ResolvedType) -> String {
         ResolvedType::Primitive(Primitive::F64) => "__dec.read_f64()".into(),
         ResolvedType::Primitive(Primitive::Text) => "__dec.read_text()".into(),
         ResolvedType::Primitive(Primitive::Bytes) => "__dec.read_bytes()".into(),
+        ResolvedType::Primitive(Primitive::Secret32) => {
+            "__dec.read_fixed_bytes::<32>().map(frt_ipc::Secret32)".into()
+        }
         ResolvedType::FixedBytes(n) => format!("__dec.read_fixed_bytes::<{n}>()"),
         ResolvedType::Handle(k) => format!("__dec.read_handle::<{}>()", k.rust_type()),
         ResolvedType::Record(name) | ResolvedType::Union(name) => {
@@ -1790,6 +1796,7 @@ fn rust_type(ty: &ResolvedType) -> String {
         ResolvedType::Primitive(Primitive::F64) => "f64".into(),
         ResolvedType::Primitive(Primitive::Text) => "String".into(),
         ResolvedType::Primitive(Primitive::Bytes) => "Vec<u8>".into(),
+        ResolvedType::Primitive(Primitive::Secret32) => "frt_ipc::Secret32".into(),
         ResolvedType::FixedBytes(n) => format!("[u8; {n}]"),
         ResolvedType::Handle(k) => k.rust_type().into(),
         ResolvedType::List(inner) => format!("Vec<{}>", rust_type(inner)),

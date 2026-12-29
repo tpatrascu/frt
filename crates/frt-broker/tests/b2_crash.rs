@@ -306,7 +306,10 @@ fn only_known_files(home: &Home, b: &Broker) {
     let databases = state.databases.iter().map(|d| format_hex_32(&d.id));
     assert_eq!(names(&home.0.join("databases")), databases.collect());
     let broker = names(&home.0.join("broker"));
-    assert!(broker.iter().all(|n| n == "lock" || n == "state"));
+    let known = ["lock", "person", "state"];
+    assert!(broker.iter().all(|n| known.contains(&n.as_str())));
+    assert!(broker.contains("person"));
+    assert!(names(&home.0.join("sync")).iter().eq(["connection"]));
 }
 
 /// Every installed app gets exactly the databases for which it has a grant.

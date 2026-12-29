@@ -8,13 +8,15 @@ use std::collections::BTreeMap;
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
-use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
+use frt_sync::crypto::{
+    ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+};
 use frt_sync::errors::{Error, Result};
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, Role, SignedGovOp};
-use frt_sync::identity::{DeviceCert, JoinRequest};
+use frt_sync::identity::{DeviceCert, INVITATION_SECS, JoinRequest, SpaceDatabase};
 use frt_sync::join::{
-    AdmissionOutcome, JoinHooks, RemovalOutcome, create_invitation, join_from_donor,
+    AdmissionOutcome, JoinHooks, NewInvitation, RemovalOutcome, create_invitation, join_from_donor,
     join_in_memory, redeem_invitation, remove_member,
 };
 use frt_sync::message::{JoinResponse, WireMessage};
@@ -31,6 +33,26 @@ use frt_sync::value::{Key, Row, Value};
 use crate::crash_copy::crash_copy;
 use crate::device::{Content, content};
 use crate::store::{self, Faulty, TempDir};
+
+/// The time at which invitations are used in all runs.
+pub const NOW_SECS: u64 = 1_700_000_000;
+
+/// Nobody connects to an address in these runs.
+pub fn new_invitation(role: Role) -> NewInvitation {
+    NewInvitation {
+        space_name: "Sim".into(),
+        role,
+        expires: NOW_SECS + INVITATION_SECS,
+        database: SpaceDatabase {
+            publisher: [1; 32],
+            app: "Sim".into(),
+            database: "sim".into(),
+            schema_hash: [2; 32],
+        },
+        connection: ConnectionSecret::from_seed([3; 32]).public(),
+        addresses: vec![],
+    }
+}
 
 /// When a device crashes. If a call writes nothing, it is always [`Moment::Later`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,15 +280,14 @@ impl<'a> Files<'a> for MemFiles<'a> {
         let inv = create_invitation(
             &mut self.0,
             SPACE,
-            "Sim".into(),
             owner.public(),
             session.member().device,
-            role,
+            new_invitation(role),
         )?;
         let cert = DeviceCert::for_device(joiner_person, joiner);
         let req = JoinRequest::create(&inv, joiner, cert)
             .map_err(|err| Error::Device(err.to_string()))?;
-        redeem_invitation(session, &mut self.0, owner, &req)
+        redeem_invitation(session, &mut self.0, owner, &req, NOW_SECS)
     }
 
     fn remove_member(
@@ -480,15 +501,14 @@ impl<'a> Files<'a> for FdbFiles {
         let inv = create_invitation(
             &mut self.store.space(SPACE),
             SPACE,
-            "Sim".into(),
             owner.public(),
             session.member().device,
-            role,
+            new_invitation(role),
         )?;
         let cert = DeviceCert::for_device(joiner_person, joiner);
         let req = JoinRequest::create(&inv, joiner, cert)
             .map_err(|err| Error::Device(err.to_string()))?;
-        redeem_invitation(session, &mut self.store.space(SPACE), owner, &req)
+        redeem_invitation(session, &mut self.store.space(SPACE), owner, &req, NOW_SECS)
     }
 
     fn remove_member(

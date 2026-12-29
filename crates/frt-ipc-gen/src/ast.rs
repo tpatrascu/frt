@@ -72,6 +72,8 @@ pub enum Primitive {
     F64,
     Text,
     Bytes,
+    /// 32 bytes that are never printed.
+    Secret32,
 }
 
 impl Primitive {
@@ -88,6 +90,7 @@ impl Primitive {
             "f64" => Some(Self::F64),
             "text" => Some(Self::Text),
             "bytes" => Some(Self::Bytes),
+            "secret32" => Some(Self::Secret32),
             _ => None,
         }
     }
@@ -105,6 +108,7 @@ impl Primitive {
             Self::F64 => "f64",
             Self::Text => "text",
             Self::Bytes => "bytes",
+            Self::Secret32 => "secret32",
         }
     }
 
@@ -114,6 +118,7 @@ impl Primitive {
             Self::U16 => 2,
             Self::U32 | Self::I32 | Self::F32 | Self::Text | Self::Bytes => 4,
             Self::U64 | Self::I64 | Self::F64 => 8,
+            Self::Secret32 => 32,
         }
     }
 }

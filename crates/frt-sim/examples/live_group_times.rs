@@ -26,11 +26,10 @@ use frt_store::client::{Connection, Host, LiveGroup, connect};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::ColumnType;
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
@@ -118,10 +117,7 @@ fn run(mode: &str, rows: u64, samples: usize) -> Result<()> {
             Null,
         ]
     })?;
-    let me = Identity {
-        device: DeviceKey::from_u64_id(1),
-        person: Person(1),
-    };
+    let me = Identity::for_tests(1);
     let settings = Settings {
         batch_rate: Rate {
             per_second: 1_000_000,
@@ -133,11 +129,11 @@ fn run(mode: &str, rows: u64, samples: usize) -> Result<()> {
     let store = Store::open(
         &dir.0,
         StoreSchema::new(schema, Defaults::new())?,
-        me,
+        me.clone(),
         settings,
     )?;
-    store.create_space(1, me.device)?;
-    store.set_role(1, me.person, Some(Role::Owner))?;
+    store.create_space(1, me.device())?;
+    store.set_role(1, me.person(), Some(Role::Owner))?;
     let db = store.run_unlimited(Box::new(Arc::clone)).ok_or("closed")?;
     SqlSession::new(Arc::clone(&db)).execute(&format!(
         "INSERT INTO lists (space,id,name) SELECT 1,n-1,'List ' || CAST(n AS VARCHAR) FROM generate_series(1,{}) AS s(n)",rows/PAGE

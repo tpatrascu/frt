@@ -133,6 +133,8 @@ mod tests {
             base.replace("id: u64,", "id: i64,"),
             // bytes32 -> bytes16
             base.replace("bytes32", "bytes16"),
+            // The same bytes, but they may not be printed
+            base.replace("bytes32", "secret32"),
         ];
         let base_hash = interface_hash(base, "Demo").unwrap().unwrap();
         for (i, m) in mutations.iter().enumerate() {

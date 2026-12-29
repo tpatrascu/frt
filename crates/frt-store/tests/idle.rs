@@ -1,7 +1,7 @@
 //! An idle store and its apps use no processor time. A test of its own, because it looks at the whole process.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use frt_ipc::AppLoop;
@@ -11,19 +11,15 @@ use frt_store::bundle::Change;
 use frt_store::client::{Host, connect};
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::change::Op;
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
 
-const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(1),
-    person: Person(1),
-};
+static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 
 struct TempDir(PathBuf);
 
@@ -82,9 +78,9 @@ fn check(time: Duration, lives: usize) {
         batch_time: Duration::from_secs(2),
         ..Settings::default()
     };
-    let store = Store::open_unsynced(&dir.0, schema(), ME, settings).unwrap();
-    store.create_space(7, ME.device).unwrap();
-    store.set_role(7, ME.person, Some(Role::Owner)).unwrap();
+    let store = Store::open_unsynced(&dir.0, schema(), ME.clone(), settings).unwrap();
+    store.create_space(7, ME.device()).unwrap();
+    store.set_role(7, ME.person(), Some(Role::Owner)).unwrap();
     let names = || ["space", "id", "n"].map(String::from).to_vec();
     let grant = Grant {
         spaces: None,

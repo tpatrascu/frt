@@ -2,10 +2,9 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use fdb::ExecBatch;
-use frt_sync::crypto::DeviceKey;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx::RowChange;
 use frt_sync::tx_fdb::{Defaults, row_from_fdb};
@@ -14,7 +13,7 @@ use frt_sync::value::{Row, Value};
 use crate::answer::Answer;
 use crate::app::{App, Query};
 use crate::grant::{Grant, Limits, TableGrant};
-use crate::own::{Identity, Person};
+use crate::own::Identity;
 use crate::schema::StoreSchema;
 use crate::store::{Settings, Store};
 
@@ -24,10 +23,7 @@ pub(crate) mod crash_copy;
 pub(crate) const TASKS: TableNo = TableNo(0);
 pub(crate) const LISTS: TableNo = TableNo(1);
 
-pub(crate) const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(100),
-    person: Person(1),
-};
+pub(crate) static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 
 /// A new directory that is deleted in the end.
 pub(crate) struct TempDir(PathBuf);
@@ -157,7 +153,7 @@ pub(crate) fn open_with(path: &Path, logged: &Logged, settings: Settings) -> Sto
         log: Arc::new(move |app, text| to.lock().unwrap().push(format!("{app}: {text}"))),
         ..settings
     };
-    Store::open_unsynced(path, schema(), ME, settings).unwrap()
+    Store::open_unsynced(path, schema(), ME.clone(), settings).unwrap()
 }
 
 pub(crate) fn open(path: &Path) -> Store {

@@ -14,6 +14,7 @@ pub mod offer;
 mod reconcile;
 pub use install::{Choices, DatabaseChoice};
 pub use offer::{Offer, Update};
+pub mod person;
 mod pressure;
 pub mod process;
 pub mod queries_file;

@@ -27,6 +27,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 /// Domain separation labels. Every signature and KDF starts with `"frt v1 "`.
 pub const DOMAIN_DEVICE_CERT: &str = "frt v1 device cert";
 pub const DOMAIN_CONNECTION_CERT: &str = "frt v1 connection cert";
+pub const DOMAIN_CONTACT: &str = "frt v1 contact";
 pub const DOMAIN_ENVELOPE: &str = "frt v1 envelope";
 pub const DOMAIN_ENVELOPE_HASH: &str = "frt v1 envelope hash";
 pub const DOMAIN_ORDER_BATCH: &str = "frt v1 order batch";
@@ -40,6 +41,7 @@ pub const DOMAIN_JOIN_FRAME: &str = "frt v1 join frame";
 pub const DOMAIN_SPACE_TAG: &str = "frt v1 space tag";
 pub const DOMAIN_PAIRING_CODE: &str = "frt v1 pairing code";
 pub const DOMAIN_INVITE_HASH: &str = "frt v1 invite secret hash";
+pub const DOMAIN_INVITE_TEXT: &str = "frt v1 invitation text";
 pub const DOMAIN_HPKE_INFO: &str = "frt v1 hpke epoch key";
 pub const DOMAIN_DEVICE_ED_SEED: &str = "frt v1 device ed25519 seed";
 pub const DOMAIN_DEVICE_X_SEED: &str = "frt v1 device x25519 seed";
@@ -238,7 +240,7 @@ impl PersonKey {
         verify_domain(&self.0, domain, msg, sig)
     }
 
-    /// Deterministic bridge key from a `u64` (used by `frt-store` S1 before S3 wires certs).
+    /// Somebody for whom nobody has a secret key. Only for tests.
     pub const fn from_u64_id(id: u64) -> Self {
         let mut bytes = [0u8; 32];
         let le = id.to_le_bytes();

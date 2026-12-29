@@ -6,6 +6,7 @@
 
 pub mod apply;
 pub mod change;
+pub mod contact;
 pub mod crypto;
 pub mod envelope;
 pub mod errors;

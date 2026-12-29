@@ -33,6 +33,7 @@ The broker has the full rights of the user, so a mistake in it is worse than any
 ~/.local/share/frt/
   broker/state         grants, installed apps, databases, layout
   broker/lock          locked while the broker runs, so that there is only one
+  broker/person        secret key of the person. No other process gets it
   apps/<hash>/         one folder per installed package, read-only
   databases/<id>/      one fdb database each, opened only by its store, with a copy of its schema.sql
   sync/                connection key and addresses, only for the sync service

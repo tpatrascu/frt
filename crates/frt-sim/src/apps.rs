@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use fdb::{Database, DbConfig, SqlSession};
@@ -25,12 +25,12 @@ use frt_store::batch::{
 use frt_store::grant::{AppId, Grant, Limits, TableGrant};
 use frt_store::index::Index;
 use frt_store::limits::Rate;
-use frt_store::own::{Identity, Person, Role};
+use frt_store::own::{Identity, Role};
 use frt_store::schema::StoreSchema;
 use frt_store::store::{Settings, Store};
 use frt_sync::apply::{Outcome, Problem, Reason};
 use frt_sync::change::{Change, Op, Step};
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::crypto::DeviceKey;
 use frt_sync::errors::Error;
 use frt_sync::governance::Role as SyncRole;
 use frt_sync::ordered::Member;
@@ -54,10 +54,7 @@ use crate::tables::{LISTS, SAMPLES, TASKS};
 
 type Result<T = ()> = std::result::Result<T, String>;
 
-pub const ME: Identity = Identity {
-    device: DeviceKey::from_u64_id(77),
-    person: Person(1),
-};
+pub static ME: LazyLock<Identity> = LazyLock::new(|| Identity::for_tests(1));
 pub const OTHER: DeviceKey = DeviceKey::from_u64_id(3);
 pub const SPACES: [u64; 2] = [1, 2];
 /// Sees all rows and never writes.
@@ -307,7 +304,7 @@ fn member(schema: &Schema, space: u64) -> Member<'_> {
     Member {
         schema,
         space,
-        device: ME.device,
+        device: ME.device(),
     }
 }
 
@@ -1103,7 +1100,7 @@ pub fn open(path: &Path, schema: &Schema, limits: ByteLimits) -> Result<Store> {
 
 fn open_with(path: &Path, schema: &Schema, settings: Settings) -> Result<Store> {
     let schema = StoreSchema::new(schema.clone(), defaults()).map_err(|err| err.to_string())?;
-    let store = Store::open_unsynced(path, schema, ME, settings);
+    let store = Store::open_unsynced(path, schema, ME.clone(), settings);
     store.map_err(|err| err.to_string())
 }
 
@@ -1275,12 +1272,12 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
     let pause = Duration::from_micros(*rng.pick(&[0, 300, 3_000]));
     let mut store = open_busy(dir.path(), schema, limits, pause)?;
     for (position, space) in SPACES.into_iter().enumerate() {
-        let home = if rng.percent(50) { ME.device } else { OTHER };
+        let home = if rng.percent(50) { ME.device() } else { OTHER };
         store.create_space(space, home).map_err(text)?;
         store
-            .set_role(space, ME.person, model.roles[position])
+            .set_role(space, ME.person(), model.roles[position])
             .map_err(text)?;
-        let person_key = PersonKey::from_u64_id(ME.person.0);
+        let person_key = ME.person();
         let created =
             member(schema, space).create_for_store(&mut model.spaces[position], home, person_key);
         created.map_err(|err| err.to_string())?;
@@ -1375,7 +1372,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
                 counts.add("role changed");
                 done.push(format!("change the role in {} to {role:?}", SPACES[space]));
                 store
-                    .set_role(SPACES[space], ME.person, role)
+                    .set_role(SPACES[space], ME.person(), role)
                     .map_err(text)?;
                 model.roles[space] = role;
                 let sync_role = role.map(|r| match r {
@@ -1387,10 +1384,7 @@ fn play(schema: &Schema, seed: u64, steps: &[Seeded], counts: &mut Counts, three
                     .write(
                         &[],
                         &Records {
-                            members: BTreeMap::from([(
-                                PersonKey::from_u64_id(ME.person.0),
-                                sync_role,
-                            )]),
+                            members: BTreeMap::from([(ME.person(), sync_role)]),
                             ..Records::default()
                         },
                     )

@@ -19,10 +19,14 @@ use frt_sandbox::{
     systemd::StdioMode,
 };
 
+use frt_ipc::Secret32;
+use frt_sync::crypto::{ConnectionKey, PersonKey};
+
 use crate::{
     Broker, BrokerPaths,
     grants::*,
     offer::{Offer, Offers},
+    person::{Person, connection_key},
     pressure::Memory,
     process::{ExitReason, Process, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
@@ -126,6 +130,9 @@ pub(crate) struct Context {
     pub paths: BrokerPaths,
     pub control: LoopControl,
     pub times: Times,
+    pub person: Person,
+    /// Whom others see when the sync service connects to them. It alone has the secret key.
+    pub connection: ConnectionKey,
     /// Identifies this broker in its offers.
     pub owner: Arc<()>,
     steps: Option<StepHook>,
@@ -191,6 +198,10 @@ impl Broker {
     ) -> io::Result<Self> {
         let (mut disk, state) = StateStore::open(home).map_err(io::Error::other)?;
         disk.set_step_hook(steps.clone());
+        let person = Person::open(disk.broker_dir(), state.databases.is_empty())?;
+        let sync = disk.home_dir().join("sync");
+        directory(&sync)?;
+        let connection = connection_key(&sync)?;
         let report = StartupChecks::run(&StartupCheckConfig {
             bwrap_path: paths.bwrap_path.clone(),
             launch_bin: Some(paths.launch_bin.clone()),
@@ -224,6 +235,8 @@ impl Broker {
             paths,
             control: event_loop.control(),
             times,
+            person,
+            connection,
             owner: Arc::new(()),
             steps,
             sequence,
@@ -289,7 +302,26 @@ impl Broker {
     pub fn store_status(&self, id: DatabaseId) -> io::Result<StoreStatus> {
         self.event_loop.control().store_status(id)
     }
-    pub fn create_space(&self, id: DatabaseId, space: u64) -> io::Result<()> {
+    /// The person who uses this computer. Members of spaces know them by this key.
+    pub fn person(&self) -> io::Result<PersonKey> {
+        self.manage(|m| Ok(m.person.key()))
+    }
+    /// Whom others see when this computer connects to them.
+    pub fn connection_key(&self) -> io::Result<ConnectionKey> {
+        self.manage(|m| Ok(m.connection))
+    }
+    /// Begin a new space and return its number. It is random, so that spaces from different
+    /// computers never have the same one. If it exists nevertheless, the store refuses it.
+    pub fn create_space(&self, id: DatabaseId) -> io::Result<u64> {
+        let mut number = [0; 8];
+        getrandom::fill(&mut number).map_err(|e| io::Error::other(e.to_string()))?;
+        let space = u64::from_le_bytes(number);
+        self.create_space_numbered(id, space)?;
+        Ok(space)
+    }
+    /// The same with a chosen number, for tests whose apps know it in advance.
+    #[doc(hidden)]
+    pub fn create_space_numbered(&self, id: DatabaseId, space: u64) -> io::Result<()> {
         self.manage(move |m| {
             let run = m.need_store(id)?;
             m.command(run, Call::CreateSpace { space })
@@ -617,13 +649,13 @@ impl Manager {
             if self.database(&db.target.id()).try_exists()? {
                 return Err(io::Error::other("unregistered database directory exists"));
             }
-            let mut device_key = [0; 32];
-            getrandom::fill(&mut device_key).map_err(|e| io::Error::other(e.to_string()))?;
+            let mut device_seed = Secret32([0; 32]);
+            getrandom::fill(&mut device_seed.0).map_err(|e| io::Error::other(e.to_string()))?;
             let record = DatabaseRecord {
                 id: db.target.id(),
                 defining_app: app,
                 name: db.name.clone(),
-                device_key,
+                device_seed,
                 schema_hash: schema_hash(offer.stage.staging_dir())?,
             };
             reserved.databases.push(record.clone());

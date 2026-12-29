@@ -466,10 +466,10 @@ fn a_slow_store_goes_on_unless_somebody_lost_rights() {
         until(|| store.is_frozen().unwrap() == Some(true));
     };
     freeze();
-    let error = b.create_space(db, 7).unwrap_err();
+    let error = b.create_space_numbered(db, 7).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     store.thaw().unwrap();
-    b.create_space(db, 8).unwrap();
+    b.create_space_numbered(db, 8).unwrap();
     assert_eq!(b.store_pid(&name), Some(pid));
 
     // But rights must go in time.
@@ -490,7 +490,7 @@ fn writing() -> String {
 fn writer(home: &Home, b: &Broker) -> (u64, [u8; 32]) {
     let app = install(b, home.pack("Tasks", 1, &writing(), QUERY));
     let db = b.state().unwrap().databases[0].id;
-    b.create_space(db, 7).unwrap();
+    b.create_space_numbered(db, 7).unwrap();
     b.set_role(db, 7, Some(2)).unwrap();
     (app, db)
 }

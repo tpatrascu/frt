@@ -44,7 +44,7 @@ use frt_broker::state::{
     referenced_package_hashes, validate_state,
 };
 use frt_ipc::socket::RecvBorrow;
-use frt_ipc::{AppLoop, ChannelMode, ChannelPair, ChannelState, ProtocolEvent};
+use frt_ipc::{AppLoop, ChannelMode, ChannelPair, ChannelState, ProtocolEvent, Secret32};
 
 /// Deterministic SplitMix64 PRNG (zero external RNG crates).
 struct Rng(u64);
@@ -200,14 +200,14 @@ fn rich_sample_state() -> BrokerState {
                 id: db1,
                 defining_app: 1,
                 name: "tasks".into(),
-                device_key: key32(30),
+                device_seed: Secret32(key32(30)),
                 schema_hash: key32(31),
             },
             DatabaseRecord {
                 id: db2,
                 defining_app: 3, // Defining app was removed; database remains!
                 name: "notes".into(),
-                device_key: key32(40),
+                device_seed: Secret32(key32(40)),
                 schema_hash: key32(41),
             },
         ],
@@ -1118,7 +1118,7 @@ fn build_state_fixture(num_apps: u64, num_dbs: u8) -> BrokerState {
             id: db_id(d),
             defining_app: 1,
             name: format!("db{d}"),
-            device_key: key32(d),
+            device_seed: Secret32(key32(d)),
             schema_hash: key32(d.wrapping_add(100)),
         });
     }
