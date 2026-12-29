@@ -15,7 +15,6 @@ use frt_broker::{
     state::StateStore,
 };
 use frt_package::{self as pkg, format_hex_32};
-use frt_sandbox::systemd::list_active_frt_scopes;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -228,15 +227,6 @@ fn crash(name: &str, home: &Home, stop: usize) -> (u32, String) {
     (pid, step.trim().to_owned())
 }
 
-/// Everything a dead broker started ends without its help.
-fn nothing_runs(broker: u32) {
-    let started_by = format!("-{broker}-");
-    until(|| {
-        let scopes = list_active_frt_scopes().unwrap();
-        !scopes.iter().any(|s| s.contains(&started_by))
-    });
-}
-
 fn copy(base: &Home, tag: &str) -> Home {
     let path = PathBuf::from(format!("{}-{tag}", base.0.display()));
     let status = Command::new("cp")
@@ -306,7 +296,7 @@ fn only_known_files(home: &Home, b: &Broker) {
     let databases = state.databases.iter().map(|d| format_hex_32(&d.id));
     assert_eq!(names(&home.0.join("databases")), databases.collect());
     let broker = names(&home.0.join("broker"));
-    let known = ["lock", "person", "state"];
+    let known = ["lock", "person", "spaces", "state"];
     assert!(broker.iter().all(|n| known.contains(&n.as_str())));
     assert!(broker.contains("person"));
     assert!(names(&home.0.join("sync")).iter().eq(["connection"]));

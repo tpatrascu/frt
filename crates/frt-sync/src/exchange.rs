@@ -288,6 +288,12 @@ impl Session {
         self.tell_who_cares(&meta, &tx.epochs()?, &self.known(tx, &meta)?)
     }
 
+    /// What this device has, for whoever asks while its store does not run. Everybody who knows the
+    /// current epoch can read it.
+    pub fn last_have<T: Tx>(&self, tx: &T) -> Result<WireMessage> {
+        Ok(self.have(tx, self.device)?.message)
+    }
+
     /// Only the home can do anything with a change that is not in the log.
     fn tell_who_cares(
         &self,

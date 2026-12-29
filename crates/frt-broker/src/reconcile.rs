@@ -21,7 +21,7 @@ use crate::govern::{self, Missing};
 use crate::grants::DatabaseId;
 use crate::install::{Context, Manager, Work};
 use crate::person::Person;
-use crate::process::{ExitReason, Process, ProcessTable, spawn_package_store};
+use crate::process::{ExitReason, Process, ProcessTable, spawn_package_store, spawn_sync};
 use crate::proto::{
     store_control::{Call, Reply},
     *,
@@ -197,6 +197,32 @@ impl Context {
         self.step("store opened");
         Ok(process)
     }
+
+    fn open_sync(
+        &self,
+        processes: &Mutex<ProcessTable>,
+        run: u64,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Arc<Process>> {
+        // Two of them would use the same key and port.
+        let old = processes.lock().unwrap().sync();
+        if let Some(old) = old {
+            old.stop(ExitReason::Closed)?;
+        }
+        let (child, socket, listener) = spawn_sync(&self.paths, &self.sync)?;
+        let process = processes.lock().unwrap().insert_sync(child);
+        let attached = if cancelled.load(Ordering::SeqCst) {
+            Err(io::Error::other("no longer needed"))
+        } else {
+            (self.control).attach_sync(run, process.clone(), socket, listener)
+        };
+        if let Err(e) = attached {
+            process.stop(ExitReason::Closed)?;
+            return Err(e);
+        }
+        self.step("sync started");
+        Ok(process)
+    }
 }
 
 /// A thread that opens a store and stays until it ends.
@@ -282,6 +308,29 @@ impl Manager {
             });
         if let Err(e) = started {
             self.control.store_failed(db, run, e.to_string());
+        }
+    }
+
+    /// Start the sync service, also on a thread that stays until it ends.
+    pub fn start_sync(&mut self, run: u64) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let before = self.sync_start.take();
+        let (context, processes) = (self.context.clone(), self.processes.clone());
+        let stop = cancelled.clone();
+        let thread = thread::Builder::new()
+            .name("frt-sync-start".into())
+            .spawn(move || {
+                if let Some(before) = before {
+                    let _ = before.thread.join();
+                }
+                match context.open_sync(&processes, run, &stop) {
+                    Ok(process) => process.wait_end(),
+                    Err(e) => context.control.sync_failed(run, e.to_string()),
+                }
+            });
+        match thread {
+            Ok(thread) => self.sync_start = Some(Start { thread, cancelled }),
+            Err(e) => self.control.sync_failed(run, e.to_string()),
         }
     }
 

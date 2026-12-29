@@ -4,7 +4,7 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to E are done. Members can remove their own devices since phase B
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to F are done, except that a device [cannot leave a space](sync_y3_results.md#open-for-the-next-phases-5) by itself. Members can remove their own devices since phase B
 - **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
 - **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)). `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29

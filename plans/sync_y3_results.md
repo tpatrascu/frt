@@ -437,3 +437,70 @@ In the test network, packets only went to the other device. A relay (O1) needs t
 `the_broker_starts_a_new_app_with_exactly_its_needs` of `frt-cli` fails if the build folder is inside the repository, as in [phase C](#verification-c). It passes with the build folder outside.
 
 Not run: the tests that are ignored by default, and `frt-store` in a debug build, where its time limits are known to be too short.
+
+## F — Sandbox and broker
+
+**Built** on 2026-12-29 on the branch `sync-y3-phase-f`. Two computers that share a space now stay equal with real processes: app, store, broker and sync service, each in its sandbox. They still cannot get into a space over the network. Tests write the second member into the files, and tell each service the loopback address of the other one, because a contact must not contain such an address.
+
+| Exit check | Result |
+| --- | --- |
+| `frt-escape --sync` achieves nothing | Yes: 520 attempts blocked, none succeeded. The check at the start of the broker includes it and takes 15 ms on a quiet computer, 66 ms next to other tests |
+| App, store, broker and service synchronize two brokers on one computer, over loopback | Yes, in both directions, and the service has no refused call |
+| Each process is killed 20 times during writes, and both copies are equal afterwards | Yes. Service, store and app: 20 times on each side. Broker: 20 times on one side. Equal means the same log, the same rows and the same numbers seen |
+| A stopped store starts for a message, saves it and ends again | Yes |
+| Revoking a grant and removing an app work as before | Yes, also while the other side sends |
+
+**Not done: `Leave`.** The plan has it in [3.1](sync_y3_plan.md#31-what-other-plans-can-build-on), but a device cannot remove itself since phase B, because it would make the key that shuts it out. It needs a request that somebody else carries out. Until then, an owner removes the person.
+
+### What there is now
+
+- **`Profile::Sync`** with a [list of calls](../specs/frt_sandbox.md#5-system-calls-for-apps) of its own, `frt-escape --sync`, and a short version of it at each start of the broker.
+- **`frt-net`** is also a program. `service.rs` connects the rules, the node and the channels, and `interfaces/sync.frt` is what it says. It has the connection key and the last port, and no other file.
+- **`serve/sync.rs`** in the broker starts and ends the service, and gives it and a store a channel to each other. After that, both talk without the broker.
+- **`space_sync.rs`** is the part in the process of the store. What waits for the service is limited to 64 MiB. If it does not read, its channel ends.
+- **`broker/spaces`** has the last list of members of each space, so `members` needs no store. If the file is lost or damaged, the stores say it again.
+- **`sharing.rs`** has the calls: `invite`, `remove_member`, `members`, `was_removed`, `spaces`, `space_state`, `space_events` and `set_network`.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| The service also runs while somebody can still come with an invitation | Otherwise nobody answers the first one who joins |
+| After each start of the service, every store with a shared space opens once, at most four at a time | The service saves nothing, so it knows no partner before that |
+| `was_removed`, a new call. The broker keeps it in `broker/spaces` | The store forgets a removal when it closes. The service would then run forever for a space in which nobody answers |
+| A store names the members of its spaces before it says that it is open | See below |
+| `Invite` waits a short time for the own addresses | Without them, an invitation works only in the same local network |
+
+### Found by the tests
+
+- **A broker that was killed at the wrong moment never synchronized again.** It had noted a new store as open, but had not heard of its members yet. After the next start, it believed that there was nobody to talk to. Now it hears of them first. One of three runs of the test with 20 kills found this, and none of the nine runs after the change.
+- **The first list of system calls lacked `uname` and `statx`,** and the second one `prctl`. Nothing failed without them, but iroh sent each packet with a call of its own. The tests now demand that no call is refused.
+
+### Open for the next phases
+
+- **Leaving a space,** see above. A device could ask, and an owner or another device of the person would carry it out.
+- **G:** `Look` and `Join`, admitting somebody through the service, and `SetPower`. The broker already knows which databases are visible, and tells their stores.
+- **G: joining a space again** after a removal. The broker keeps `was_removed` for good, so `Join` has to reset it.
+- **G or U2: a refused removal** is in `space_state`, but nobody tells the user.
+- **H:** `--test net-hostile` does not exist yet. The [list of checks](sync_y3_plan.md#14-checks-for-every-phase) names it from this phase on, but [phase H](sync_y3_plan.md#12-h--prove-that-it-holds) describes and builds it, and half of its attempts need joining.
+- **Not checked:** two computers. With announcements, two sides were connected once by hand in a network namespace, and there is no automatic test of it with a broker.
+
+### Verification (F)
+
+| Check | Result |
+| --- | --- |
+| `cargo update fdb` | Not needed, `ef91c6e` is still the latest `main` |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| `tests/sync.rs` of the broker: 8 tests with two brokers | Pass. Five times in a row before the last small changes, three times after that |
+| Tests of all other crates in a debug build | Pass, except for the one below |
+| Tests of `frt-store` (271) and `frt-sim` (54) in a release build | Pass |
+| 50,000 random runs in memory and 500 with fdb of each kind: `changes`, `device`, `world`, `old-copies` | Pass, in 14 parts with different first seeds |
+| `sync-hostile`, 500 runs of `--test net` | Pass |
+| `tests/net/node.sh` | Passes |
+| `tests/net/announce.sh` | Passes four times out of five. Once, a connection with 30% loss was not opened in time |
+| Memory of the service in the tests, debug build | 29 MB with 2 threads. The limits are 256 MiB and 32 |
+
+- **`hostile_apps_cannot_keep_running_or_disrupt_other_clients` failed once** next to the random runs, and passed in all other runs. The broker reported `Crashed` for an app that had used up its memory. If systemd has already removed the group of the app, the broker compares a number that all brokers of a process share, and another test can end at the same moment. This phase has not changed that code.
+- **A test of phase F depended on the order of two threads** and failed once under load. It now waits, and passed 30 times in a row.
+
+Not run: the tests that are ignored by default, which are mostly measurements, and `frt-store` and `frt-sim` in a debug build. How long a change takes that has to start a store first was not measured, that is part of phase I.

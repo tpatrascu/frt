@@ -13,8 +13,13 @@ pub mod install;
 pub mod life;
 pub mod offer;
 mod reconcile;
+mod sharing;
+pub use sharing::InvitationText;
+mod space_sync;
+mod spaces;
 pub use install::{Choices, DatabaseChoice};
 pub use offer::{Offer, Update};
+pub use spaces::{SpaceEvent, SpaceEvents};
 pub mod person;
 mod pressure;
 pub mod process;
@@ -26,6 +31,12 @@ pub mod store_host;
 #[allow(clippy::all, dead_code)]
 pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/ipc_broker.rs"));
+}
+
+/// What the sync service says.
+#[allow(clippy::all, dead_code)]
+pub(crate) mod sync_proto {
+    include!(concat!(env!("OUT_DIR"), "/ipc_sync.rs"));
 }
 
 use std::collections::HashMap;
@@ -59,6 +70,13 @@ pub struct BrokerPaths {
     pub launch_bin: PathBuf,
     pub escape_bin: PathBuf,
     pub store_host_bin: PathBuf,
+    /// The sync service. It starts only when a space has a second device.
+    pub sync_bin: PathBuf,
+    /// Only for tests.
+    #[doc(hidden)]
+    pub sync_args: Vec<OsString>,
+    #[doc(hidden)]
+    pub sync_stdio: StdioMode,
     /// Reports that the computer needs memory. Tests use the file of a small group.
     pub pressure_file: PathBuf,
     /// Says how much is left.
@@ -71,12 +89,16 @@ impl BrokerPaths {
         launch_bin: impl Into<PathBuf>,
         escape_bin: impl Into<PathBuf>,
         store_host_bin: impl Into<PathBuf>,
+        sync_bin: impl Into<PathBuf>,
     ) -> Self {
         Self {
             bwrap_path: PathBuf::from(DEFAULT_BWRAP_PATH),
             launch_bin: launch_bin.into(),
             escape_bin: escape_bin.into(),
             store_host_bin: store_host_bin.into(),
+            sync_bin: sync_bin.into(),
+            sync_args: Vec::new(),
+            sync_stdio: StdioMode::Null,
             pressure_file: "/proc/pressure/memory".into(),
             meminfo_file: "/proc/meminfo".into(),
         }
@@ -174,6 +196,8 @@ pub struct Broker {
     report: StartupReport,
     event_loop: BrokerLoop,
     processes: Arc<Mutex<ProcessTable>>,
+    /// Who is in which space. `None` for a fixed configuration.
+    directory: Option<Arc<spaces::Directory>>,
 }
 
 impl Broker {
@@ -278,6 +302,7 @@ impl Broker {
             report,
             event_loop,
             processes,
+            directory: None,
         })
     }
 

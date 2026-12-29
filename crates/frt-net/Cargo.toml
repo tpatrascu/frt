@@ -6,6 +6,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3 = "1.8.9"
+frt-ipc.workspace = true
 frt-sync.workspace = true
 getrandom = "0.4.4"
 # Changes its version only on purpose. Without its usual features, or it would talk to the router.
@@ -19,3 +21,6 @@ tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[build-dependencies]
+frt-ipc-gen.workspace = true

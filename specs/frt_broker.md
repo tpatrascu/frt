@@ -34,9 +34,10 @@ The broker has the full rights of the user, so a mistake in it is worse than any
   broker/state         grants, installed apps, databases, layout
   broker/lock          locked while the broker runs, so that there is only one
   broker/person        secret key of the person. No other process gets it
+  broker/spaces        members of each space, as its store has said last. Can be lost
   apps/<hash>/         one folder per installed package, read-only
   databases/<id>/      one fdb database each, opened only by its store, with a copy of its schema.sql
-  sync/                connection key and addresses, only for the sync service
+  sync/                connection key and last port, only for the sync service
 ```
 
 ## 3. Packages
@@ -334,7 +335,9 @@ This is the life of an app. **Frozen apps have no time limit yet:** without save
 
 This is fast enough to start stores and apps on demand. Prepared processes in reserve are worth it only for the [GPU process](frt_ui.md#64-one-gpu-process-for-all-apps).
 
-**Stores** start when an app with a grant opens the database, and later also when the sync service has a message for it. They end after 2 minutes without a channel or a request.
+**Stores** start when an app with a grant opens the database, or when the sync service has a message for it. They end after 2 minutes without an app, a request or a message. The channel of the sync service does not count.
+
+**The sync service** runs while a space has a second device, or while somebody can still come with an invitation. If it crashes, it starts again with the same pauses as a store. Whenever it starts, the broker opens each store with such a space once, at most four at a time, because the service saves nothing.
 
 - **The first request** waits for the store. It took 59 ms median and 80 ms at most (40 runs, 1,000 rows): 15 ms for the sandbox, 40 ms for opening and 2.4 ms for the rights.
 - **If a store crashes or cannot open,** it starts again at once, then after 1, 2, 4 … 60 s, but only while somebody waits for it. One healthy minute starts the count again. A store that cannot write any more asks for this itself, by ending with code 75.

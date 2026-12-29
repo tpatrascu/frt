@@ -12,7 +12,7 @@ use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey};
 use frt_sync::decide::{Draft, Signed, Signer, Wish};
 use frt_sync::identity::{Invitation, JoinRequest};
 use frt_sync::join::NewInvitation;
-use frt_sync::message::JoinResponse;
+use frt_sync::message::{JoinResponse, WireMessage};
 
 use crate::app::{App, Package, Shared};
 use crate::batch::MAX_ROW_BYTES;
@@ -409,6 +409,25 @@ impl Store {
         self.sync.set_reachable(key, addresses);
     }
 
+    /// Somebody else makes the connections from now on, and knows nothing yet. All devices are
+    /// [lost](Store::lost), and [`SyncEvent::Partners`](crate::sync::SyncEvent::Partners) comes again
+    /// for each space.
+    pub fn connect_anew(&self) {
+        self.sync.connect_anew();
+    }
+
+    /// The store is about to end, so do at once what waits for a better moment.
+    pub fn hurry(&self) {
+        self.sync.hurry();
+    }
+
+    /// What this device has of each space, signed. Whoever has the connections can show it to others
+    /// while the store does not run. A space is missing if something in it still waits. Waits for
+    /// the thread that writes.
+    pub fn last_haves(&self) -> Result<BTreeMap<u64, WireMessage>> {
+        Ok(self.sync.last_haves()?)
+    }
+
     /// Do everything whose time has come. The store does this by itself, except with
     /// [`Clock::Manual`].
     pub fn sync_now(&self) {
@@ -416,8 +435,7 @@ impl Store {
     }
 
     /// Whether the exchange has nothing to do until somebody calls the store, or until the time of
-    /// something comes. Only for tests.
-    #[doc(hidden)]
+    /// something comes.
     pub fn sync_is_quiet(&self) -> bool {
         self.sync.is_quiet()
     }

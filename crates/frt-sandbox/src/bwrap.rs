@@ -3,7 +3,7 @@
 //!
 //! Mounts ONLY into a fresh empty root with `/usr/lib` (plus `/usr/lib64` if present),
 //! `/etc/ld.so.cache`, `/dev/null`, `/frt-launch`, and either `/app` (read-only) or
-//! `/store/bin/store` + `/db` (for stores). Never mounts `/usr/bin`, `/proc`, `/home`, full
+//! `/store/bin/store` + `/db` (for stores), or `/net/bin/net` + `/sync` (for the sync service). Never mounts `/usr/bin`, `/proc`, `/home`, full
 //! `/dev`, or anything beneath a writable directory, and remounts `/` read-only so `/tmp` and
 //! `/` are read-only even before Landlock runs.
 
@@ -192,6 +192,12 @@ pub enum MountLayout {
         host_binary: PathBuf,
         db_dir: PathBuf,
     },
+    /// Sync service: binary mounted read-only at `/net/bin/net` and its own folder mounted
+    /// read-write at `/sync`. The only one that keeps the network of the computer.
+    Sync {
+        host_binary: PathBuf,
+        sync_dir: PathBuf,
+    },
 }
 
 impl MountLayout {
@@ -204,6 +210,7 @@ impl MountLayout {
             } => target_in_sandbox.as_path(),
             Self::AppBinary { .. } => Path::new("/app/bin/app"),
             Self::Store { .. } => Path::new("/store/bin/store"),
+            Self::Sync { .. } => Path::new("/net/bin/net"),
         }
     }
 
@@ -212,7 +219,7 @@ impl MountLayout {
     pub fn landlock_ro_dirs(&self) -> Vec<PathBuf> {
         match self {
             Self::AppPackage { .. } | Self::AppBinary { .. } => vec![PathBuf::from("/app")],
-            Self::Store { .. } => Vec::new(),
+            Self::Store { .. } | Self::Sync { .. } => Vec::new(),
         }
     }
 
@@ -222,6 +229,7 @@ impl MountLayout {
         match self {
             Self::AppPackage { .. } | Self::AppBinary { .. } => Vec::new(),
             Self::Store { .. } => vec![PathBuf::from("/db")],
+            Self::Sync { .. } => vec![PathBuf::from("/sync")],
         }
     }
 }
@@ -240,7 +248,7 @@ pub struct BwrapSpec {
     /// listener handoff.
     pub boot_fd: Option<i32>,
     /// Extra read-only `(host_path, sandbox_path)` bind mounts (for tests, e.g. `/other/true`).
-    /// Never permitted beneath `/db` or any writable path.
+    /// Never permitted beneath `/db` or `/sync`.
     pub extra_ro_binds: Vec<(PathBuf, PathBuf)>,
     /// Arguments passed to the target executable inside the sandbox.
     pub target_args: Vec<OsString>,
@@ -308,44 +316,38 @@ pub fn append_minimal_base_mounts(args: &mut Vec<OsString>) {
 impl BwrapSpec {
     /// Build the exact `bwrap` argument list (excluding argv[0] = `bwrap_path`).
     pub fn build_args(&self) -> io::Result<Vec<OsString>> {
-        // Validate profile matches mount layout.
-        match (&self.profile, &self.layout) {
-            (Profile::Store, MountLayout::Store { db_dir, .. }) => {
-                if !db_dir.is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("store db_dir {} is not a directory", db_dir.display()),
-                    ));
-                }
-            }
-            (Profile::Store, _) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Profile::Store requires MountLayout::Store",
-                ));
-            }
-            (Profile::App | Profile::AppJit, MountLayout::Store { .. }) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "MountLayout::Store requires Profile::Store",
-                ));
-            }
-            (Profile::App | Profile::AppJit, _) => {}
+        let invalid = |text: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        let own_dir = match (self.profile, &self.layout) {
+            (Profile::Store, MountLayout::Store { db_dir, .. }) => Some(db_dir),
+            (Profile::Sync, MountLayout::Sync { sync_dir, .. }) => Some(sync_dir),
+            (
+                Profile::App | Profile::AppJit,
+                MountLayout::AppPackage { .. } | MountLayout::AppBinary { .. },
+            ) => None,
             (Profile::Server, _) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                return invalid(
                     "Profile::Server locks itself after start via apply_server_sandbox",
-                ));
+                );
             }
+            _ => return invalid("this layout belongs to another profile"),
+        };
+        if let Some(dir) = own_dir
+            && !dir.is_dir()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is not a directory", dir.display()),
+            ));
         }
 
-        // Enforce CVE-2026-87766 Rule 2: never mount anything beneath a writable directory (`/db`).
+        // Enforce CVE-2026-87766 Rule 2: never mount anything beneath a writable directory.
         for (_host, sandbox) in &self.extra_ro_binds {
-            if sandbox == Path::new("/db") || sandbox.starts_with("/db/") {
+            // Compares whole names.
+            if ["/db", "/sync"].iter().any(|own| sandbox.starts_with(own)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "refusing to mount {} beneath writable /db (CVE-2026-87766)",
+                        "refusing to mount {} beneath a writable directory (CVE-2026-87766)",
                         sandbox.display()
                     ),
                 ));
@@ -358,6 +360,10 @@ impl BwrapSpec {
 
         // Namespace, capability, lifetime, environment, and session isolation.
         append_namespace_args(&mut args);
+        if self.profile == Profile::Sync {
+            // After `--unshare-all`, which it takes back for the network alone.
+            push_s(&mut args, "--share-net");
+        }
 
         // Fresh empty root with minimal shared libraries only — never `/usr/bin`, `/proc`,
         // `/home`, or full `/dev`.
@@ -400,6 +406,21 @@ impl BwrapSpec {
                 push_p(&mut args, db_dir);
                 push_s(&mut args, "/db");
             }
+            MountLayout::Sync {
+                host_binary,
+                sync_dir,
+            } => {
+                for dir in ["/net", "/net/bin"] {
+                    push_s(&mut args, "--dir");
+                    push_s(&mut args, dir);
+                }
+                push_s(&mut args, "--ro-bind");
+                push_p(&mut args, host_binary);
+                push_s(&mut args, "/net/bin/net");
+                push_s(&mut args, "--bind");
+                push_p(&mut args, sync_dir);
+                push_s(&mut args, "/sync");
+            }
         }
 
         for (host, sandbox) in &self.extra_ro_binds {
@@ -409,7 +430,7 @@ impl BwrapSpec {
         }
 
         // Remount the synthetic root tmpfs read-only so `/`, `/tmp`, and `/dev` reject writes with
-        // EROFS even before Landlock runs, while separate bind mounts (`/dev/null`, `/db`) retain
+        // EROFS even before Landlock runs, while separate bind mounts (`/dev/null`, `/db`, `/sync`) retain
         // their own mount flags.
         push_s(&mut args, "--remount-ro");
         push_s(&mut args, "/");
@@ -539,6 +560,58 @@ mod tests {
             args.windows(2).any(|w| w == ["--remount-ro", "/"]),
             "missing mandatory `--remount-ro /` in {args:?}"
         );
+    }
+
+    #[test]
+    fn only_the_sync_service_keeps_the_network_and_only_with_its_own_folder() {
+        let binary = PathBuf::from("/usr/bin/true");
+        let dir = PathBuf::from("/var/tmp");
+        let app = MountLayout::AppBinary {
+            host_binary: binary.clone(),
+        };
+        let store = MountLayout::Store {
+            host_binary: binary.clone(),
+            db_dir: dir.clone(),
+        };
+        let sync = MountLayout::Sync {
+            host_binary: binary.clone(),
+            sync_dir: dir,
+        };
+        let build = |profile, layout: &MountLayout, extra: &str| {
+            let spec = BwrapSpec {
+                bwrap_path: PathBuf::from(DEFAULT_BWRAP_PATH),
+                launch_bin: binary.clone(),
+                profile,
+                layout: layout.clone(),
+                max_keep_fd: 3,
+                boot_fd: None,
+                extra_ro_binds: vec![(binary.clone(), PathBuf::from(extra))],
+                target_args: Vec::new(),
+            };
+            spec.build_args()
+        };
+        let keeps_network = |profile, layout| {
+            let args = build(profile, layout, "/other").unwrap();
+            let at = |flag: &str| args.iter().position(|arg| arg == flag);
+            let all = at("--unshare-all").unwrap();
+            at("--share-net").inspect(|&share| assert!(share > all))
+        };
+        assert!(keeps_network(Profile::Sync, &sync).is_some());
+        assert!(keeps_network(Profile::App, &app).is_none());
+        assert!(keeps_network(Profile::AppJit, &app).is_none());
+        assert!(keeps_network(Profile::Store, &store).is_none());
+        for (profile, layout) in [
+            (Profile::App, &sync),
+            (Profile::Store, &sync),
+            (Profile::Sync, &app),
+            (Profile::Sync, &store),
+            (Profile::App, &store),
+            (Profile::Store, &app),
+        ] {
+            assert!(build(profile, layout, "/other").is_err(), "{profile:?}");
+        }
+        assert!(build(Profile::Sync, &sync, "/sync/evil").is_err());
+        assert!(build(Profile::Sync, &sync, "/synchronous").is_ok());
     }
 
     #[test]

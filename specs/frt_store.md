@@ -462,7 +462,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **Start.** Open fdb, recover if needed, create views when apps ask for them. About 27 ms for a small database.
 
-**End.** After some minutes without an app or messages. A last checkpoint makes the next start faster.
+**End.** After 2 minutes without an app or messages. Before that, the store gives the sync service its last `Have` of each space, so that the service knows whether a message is worth a start. A last checkpoint makes the next start faster.
 
 **Crash.** Everything committed is there again. Live queries start with a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 

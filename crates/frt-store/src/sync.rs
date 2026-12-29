@@ -21,9 +21,9 @@ use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey, SpaceTag};
 use frt_sync::decide::{Admission, Decided, Draft, Signed, Signer, Wish, admission};
 use frt_sync::errors::{Error, Result as SyncResult, Stop};
 use frt_sync::exchange::{Handled, Outgoing, Session, Work};
-use frt_sync::identity::{Invitation, JoinRequest};
+use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
-use frt_sync::message::{JoinResponse, MESSAGE_LIMIT, Message, WireMessage};
+use frt_sync::message::{JoinResponse, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage};
 use frt_sync::ordered::MIN_PORTION;
 use frt_sync::schema::Schema;
 use frt_sync::tx::{OutboxState, Tx};
@@ -69,9 +69,23 @@ pub enum SyncEvent {
         space: u64,
         tags: BTreeSet<SpaceTag>,
         contacts: BTreeMap<DeviceKey, Contact>,
+        /// Those that are no longer members. If they come, they only get their notice.
+        removed: Vec<RemovedDevice>,
+        /// See [`SyncEvent::Members`].
+        invited_until: Option<u64>,
     },
-    /// Comes once when the store opens, and after each change.
-    Members { space: u64, members: Vec<Member> },
+    /// Comes for each space before [`Store::open`](crate::store::Store::open) returns, and after each
+    /// change.
+    Members {
+        space: u64,
+        members: Vec<Member>,
+        /// Until when somebody may still come with an invitation, as Unix time in seconds. Also with
+        /// one that was used, as long as its device has not told its contact. It can be in the past.
+        invited_until: Option<u64>,
+        /// Somebody has told this device that it is no longer a member, although `members` can still
+        /// contain it. The store does not remember this when it closes.
+        is_removed: bool,
+    },
     /// [`Store::space_state`](crate::store::Store::space_state) is different now. If several of these
     /// wait, one is enough.
     State { space: u64 },
@@ -85,6 +99,15 @@ pub struct Member {
     pub role: Role,
     /// Those that were not removed.
     pub devices: Vec<DeviceKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedDevice {
+    pub device: DeviceKey,
+    /// `None` if it never had a contact.
+    pub connection: Option<ConnectionKey>,
+    /// Signed by this device, ready to be sent.
+    pub notice: WireMessage,
 }
 
 /// How far a space has come.
@@ -179,6 +202,8 @@ struct Known {
     members: Vec<Member>,
     tags: BTreeSet<SpaceTag>,
     contacts: BTreeMap<DeviceKey, Contact>,
+    removed: BTreeMap<DeviceKey, (Option<ConnectionKey>, RemovedNotice)>,
+    invited_until: Option<u64>,
 }
 
 impl Known {
@@ -307,15 +332,73 @@ impl Exchange {
         Ok(sync)
     }
 
-    /// Tell the host about everything that was here before.
+    /// Tell the host about everything that was here before. When this returns, it knows the members of
+    /// each space.
     pub(crate) fn start(self: &Arc<Self>) {
-        self.job(|sync| {
-            let spaces: Vec<_> = lock(&sync.shared).spaces.keys().copied().collect();
+        let spaces: Vec<_> = lock(&self.shared).spaces.keys().copied().collect();
+        for &space in &spaces {
+            self.tell_members(space);
+        }
+        self.job(move |sync| {
             for space in spaces {
-                sync.tell_members(space);
                 sync.tell_partners(space);
             }
         });
+    }
+
+    /// Whoever makes the connections is new, and knows nothing. No device is connected anymore.
+    pub(crate) fn connect_anew(self: &Arc<Self>) {
+        let connected = lock(&self.shared).connected.clone();
+        for device in connected {
+            self.lost(device);
+        }
+        self.job(|sync| {
+            let spaces: Vec<_> = lock(&sync.shared).spaces.keys().copied().collect();
+            for space in spaces {
+                sync.tell_partners(space);
+            }
+        });
+    }
+
+    /// Do at once what waits for a better moment, because the store is about to end.
+    pub(crate) fn hurry(self: &Arc<Self>) {
+        self.job(|sync| {
+            {
+                let now = sync.now_ms();
+                let working = &mut *lock(&sync.working);
+                for space in working.spaces.values_mut() {
+                    space.held_until = space.held_until.map(|_| now);
+                    if space.tell_at.is_some() {
+                        space.free_ms = 0;
+                    }
+                }
+            }
+            sync.tick();
+        });
+    }
+
+    /// What this device has of each space, signed, for whoever asks while the store does not run. A
+    /// space is missing if something in it still waits.
+    pub(crate) fn last_haves(self: &Arc<Self>) -> SyncResult<BTreeMap<u64, WireMessage>> {
+        self.run(|sync| {
+            let working = &mut *lock(&sync.working);
+            let mut busy: BTreeSet<u64> = {
+                let shared = lock(&sync.shared);
+                shared.waiting.iter().map(|(space, ..)| *space).collect()
+            };
+            busy.extend(working.current.iter().map(|(space, _)| *space));
+            let mut haves = BTreeMap::new();
+            for (&number, space) in &working.spaces {
+                if busy.contains(&number) || space.next().is_some() {
+                    continue;
+                }
+                // The next contact starts the store if there is none.
+                if let Ok(have) = space.session.last_have(&sync.own.exchange(number)) {
+                    haves.insert(number, have);
+                }
+            }
+            Ok(haves)
+        })
     }
 
     pub(crate) fn close(&self) {
@@ -610,9 +693,13 @@ impl Exchange {
             let me = sync.own.identity();
             let (person, device) = (me.person(), me.device());
             let working = &mut *lock(&sync.working);
-            sync.with(working, space, &mut |_, tx| {
+            let invitation = sync.with(working, space, &mut |_, tx| {
                 create_invitation(tx, space, person, device, new.clone())
-            })
+            })?;
+            // Somebody who is not a member yet can come from now on.
+            sync.has_changed(working, space);
+            sync.wake_later(working);
+            Ok(invitation)
         })
     }
 
@@ -1032,10 +1119,12 @@ impl Exchange {
                     known.members.clone(),
                     known.tags.clone(),
                     known.contacts.clone(),
+                    known.removed.clone(),
+                    known.invited_until,
                 )
             })
         };
-        let Some((state, members, tags, contacts)) = told else {
+        let Some((state, members, tags, contacts, removed, invited)) = told else {
             return;
         };
         if let Err(err) = self.look_at(space) {
@@ -1049,14 +1138,19 @@ impl Exchange {
             let mut shared = lock(&self.shared);
             let known = shared.spaces.entry(space).or_default();
             known.state.removed_by = removed_by;
+            let is_removed = known.state.removed_by.is_some();
             [
                 known.state != state,
                 known.members != members,
-                known.tags != tags || known.contacts != contacts,
+                known.tags != tags || known.contacts != contacts || known.removed != removed,
+                known.invited_until != invited,
+                is_removed != state.removed_by.is_some(),
             ]
         };
-        if changed[1] {
+        if changed[1] || changed[3] || changed[4] {
             self.tell_members(space);
+        }
+        if changed[1] {
             // Somebody who is connected can be new here.
             let connected = lock(&self.shared).connected.clone();
             let partners = working
@@ -1072,7 +1166,7 @@ impl Exchange {
                 }
             }
         }
-        if changed[2] {
+        if changed[2] || changed[3] {
             self.tell_partners(space);
         }
         if changed[0] {
@@ -1114,8 +1208,22 @@ impl Exchange {
             .map(|epoch| epoch.space_tag)
             .collect();
         let contacts = tx.contacts()?;
+        let removed = tx.removals()?.into_iter().map(|(device, notice)| {
+            let connection = contacts.get(&device).map(|known| known.cert.connection);
+            (device, (connection, notice))
+        });
+        let removed = removed.collect();
+        let invites = tx.invites()?.into_values();
+        let invited = invites.filter_map(|invite| match invite.used_by {
+            None => Some(invite.expires),
+            Some(device) if contacts.contains_key(&device) => None,
+            Some(_) => Some(invite.expires.saturating_add(INVITATION_SECS)),
+        });
+        let invited_until = invited.max();
         let mut shared = lock(&self.shared);
         let known = shared.spaces.entry(space).or_default();
+        known.removed = removed;
+        known.invited_until = invited_until;
         known.contacts = contacts;
         known.contacts.retain(|device, _| {
             let mut devices = members.iter().flat_map(|member| &member.devices);
@@ -1133,21 +1241,41 @@ impl Exchange {
     }
 
     fn tell_members(&self, space: u64) {
-        if let Some(members) = self.members(space) {
-            self.event(SyncEvent::Members { space, members });
+        let event = (lock(&self.shared).spaces.get(&space)).map(|known| SyncEvent::Members {
+            space,
+            members: known.members.clone(),
+            invited_until: known.invited_until,
+            is_removed: known.state.removed_by.is_some(),
+        });
+        if let Some(event) = event {
+            self.event(event);
         }
     }
 
     fn tell_partners(&self, space: u64) {
-        let known = (lock(&self.shared).spaces.get(&space))
-            .map(|known| (known.tags.clone(), known.contacts.clone()));
-        if let Some((tags, contacts)) = known {
-            self.event(SyncEvent::Partners {
-                space,
-                tags,
-                contacts,
+        let event = {
+            let shared = lock(&self.shared);
+            let Some(known) = shared.spaces.get(&space) else {
+                return;
+            };
+            let secret = self.own.identity().secret();
+            let removed = (known.removed.iter()).map(|(&device, (connection, notice))| {
+                let notice = Message::RemovedNotice(notice.clone());
+                RemovedDevice {
+                    device,
+                    connection: *connection,
+                    notice: WireMessage::sign(secret, notice),
+                }
             });
-        }
+            SyncEvent::Partners {
+                space,
+                tags: known.tags.clone(),
+                contacts: known.contacts.clone(),
+                removed: removed.collect(),
+                invited_until: known.invited_until,
+            }
+        };
+        self.event(event);
     }
 
     fn tell_contact(&self, space: u64, device: DeviceKey) {

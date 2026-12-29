@@ -507,18 +507,22 @@ fn the_host_learns_what_is_new() {
         SyncEvent::Members {
             space: SPACE,
             members,
+            invited_until: None,
+            is_removed: false,
         },
         SyncEvent::Partners {
             space: SPACE,
             tags,
             contacts,
+            removed,
+            invited_until: None,
         },
     ] = &news[..]
     else {
         panic!("{news:?}");
     };
     assert_eq!(members.len(), 2);
-    assert_eq!((tags.len(), contacts.len()), (1, 0));
+    assert_eq!((tags.len(), contacts.len(), removed.len()), (1, 0, 0));
     let state = world.state(1, SPACE);
     assert_eq!(state.devices.len(), 1);
     assert_eq!(state.devices[0].device, world.device(0));
@@ -555,6 +559,74 @@ fn the_host_learns_what_is_new() {
     // The same again is nothing new.
     world.store(0).set_reachable(key, vec![address]);
     assert_eq!(world.settle(), 0);
+}
+
+/// Whoever has the connections can answer for a store that has ended, and needs to know who else can
+/// come.
+#[test]
+fn a_store_that_ends_leaves_what_others_ask_for() {
+    let mut world = World::new(&[Role::Writer, Role::Writer]);
+    let key = ConnectionKey([9; 32]);
+    for at in 0..3 {
+        world.store(at).set_reachable(key, vec![]);
+    }
+    world.link(0, 1);
+    world.link(0, 2);
+    world.settle();
+    world.news(0);
+    let haves = world.store(0).last_haves().unwrap();
+    let Message::Have(before) = &haves[&SPACE].message else {
+        panic!("{haves:?}");
+    };
+    haves[&SPACE].verify().unwrap();
+    world.commit(0, vec![insert(SPACE, 1, "x")]);
+    // The others hear of it at once, and only then does the pause begin.
+    world.wait(0);
+    // Nobody has heard of this one yet, so the last word has to wait.
+    world.commit(0, vec![insert(SPACE, 2, "y")]);
+    assert!(world.store(0).last_haves().unwrap().is_empty());
+    world.store(0).hurry();
+    world.wait(0);
+    let haves = world.store(0).last_haves().unwrap();
+    let Message::Have(after) = &haves[&SPACE].message else {
+        panic!("{haves:?}");
+    };
+    assert_eq!(after.log_number, before.log_number + 2);
+    world.settle();
+    world.assert_equal();
+
+    // Somebody else has the connections now.
+    world.news(0);
+    world.store(0).connect_anew();
+    let news = world.news(0);
+    let told = |event: &SyncEvent| matches!(event, SyncEvent::Partners { space: SPACE, .. });
+    assert!(news.iter().any(told), "{news:?}");
+    assert!((world.state(0, SPACE).devices.iter()).all(|device| !device.connected));
+    world.link(0, 1);
+
+    // Who was removed can still be told, and whom to expect with an invitation is known.
+    let wish = Wish::RemoveMember { person: key_of(2) };
+    assert!(matches!(govern(&world, 0, wish), Decision::Saved { .. }));
+    let last = world.news(0).into_iter().rfind(told).unwrap();
+    let SyncEvent::Partners {
+        removed, contacts, ..
+    } = last
+    else {
+        unreachable!()
+    };
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].device, world.device(2));
+    assert_eq!(removed[0].connection, Some(key));
+    removed[0].notice.verify().unwrap();
+    let new = invitation(Role::Writer);
+    let expires = new.expires;
+    world.store(0).invite(SPACE, new).unwrap();
+    let news = world.news(0);
+    assert!(news.iter().any(|event| matches!(event,
+        SyncEvent::Partners { invited_until: Some(until), .. } if *until == expires)));
+    assert!(news.iter().any(|event| matches!(event,
+        SyncEvent::Members { invited_until: Some(until), .. } if *until == expires)));
 }
 
 /// An app finds its change in the state by this number, also if it has to ask again.

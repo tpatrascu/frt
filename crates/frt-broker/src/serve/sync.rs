@@ -1,0 +1,626 @@
+//! The part of the loop for the sync service: it runs while a space has a second device, and hears
+//! once from each store that has such a space. After that, it asks for the stores that it needs.
+
+use std::collections::HashSet;
+
+use super::*;
+use crate::life::{SyncAction, SyncLife};
+use crate::proto::store_control::Event as StoreEvent;
+use crate::proto::{MemberRecord, NetworkRecord};
+use crate::spaces::{self, Directory, Space, SpaceEvent};
+use crate::sync_proto::SyncControlConfigureReply;
+use crate::sync_proto::sync_control::{Call, Event, METHOD_CONFIGURE, Reply};
+
+/// So many stores open only for the service at the same time.
+const MAX_GREETINGS: usize = 4;
+/// A store that failed this often in a row says nothing until somebody else needs it.
+const MAX_FAILURES: u32 = 8;
+/// More members of a space are not kept.
+const MAX_MEMBERS: usize = 65_536;
+/// Longer than anybody waits.
+const FAR: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+
+/// What the loop knows about it at the start.
+#[derive(Clone)]
+pub(crate) struct SyncSettings {
+    pub directory: Arc<Directory>,
+    pub network: NetworkRecord,
+}
+
+struct Channel {
+    run: u64,
+    socket: Socket,
+    state: ChannelState,
+    epoll_out_armed: bool,
+    /// Which calls are a `Configure`.
+    configures: Vec<u32>,
+    /// By then it must have answered the first `Configure`.
+    until: Option<Instant>,
+}
+
+/// What the loop knows about the service.
+pub(super) struct Sync {
+    pub life: SyncLife,
+    pub directory: Arc<Directory>,
+    network: NetworkRecord,
+    channel: Option<Channel>,
+    /// The store of each database that the service has a channel to, or had last. It has heard from
+    /// these since its start.
+    attached: HashMap<DatabaseId, u64>,
+    /// Stores that open only so that the service hears from them.
+    greeting: HashSet<DatabaseId>,
+    /// The service waits for an answer about these.
+    needed: HashSet<DatabaseId>,
+    /// How others can reach this computer. `None` until the service has found out.
+    addresses: Option<Vec<String>>,
+    /// Who waits for the addresses, and until when.
+    asking: Vec<(Instant, Response<Vec<String>>)>,
+    /// When the next invitation ends.
+    recheck: Option<Instant>,
+    /// Lists of members of which more is to come.
+    partial: HashMap<(DatabaseId, u64), Vec<MemberRecord>>,
+    /// What each running store knows about whether somebody sees its apps.
+    visible: HashMap<u64, bool>,
+}
+
+impl Sync {
+    pub fn new(settings: SyncSettings, times: &Times, numbers: Arc<AtomicU64>) -> Self {
+        Self {
+            life: SyncLife::new(times.stores, numbers),
+            directory: settings.directory,
+            network: settings.network,
+            channel: None,
+            attached: HashMap::new(),
+            greeting: HashSet::new(),
+            needed: HashSet::new(),
+            addresses: None,
+            asking: Vec::new(),
+            // Look at the list at the start.
+            recheck: Some(Instant::now()),
+            partial: HashMap::new(),
+            visible: HashMap::new(),
+        }
+    }
+
+    pub fn has_channel(&self, run: u64) -> bool {
+        self.channel.as_ref().is_some_and(|ch| ch.run == run)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.life.life().phase() == Phase::Running
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        let asking = self.asking.iter().map(|(until, _)| *until);
+        let channel = self.channel.as_ref();
+        let own = [
+            self.life.next_due(),
+            self.recheck,
+            channel.and_then(|channel| channel.until),
+        ];
+        asking.chain(own.into_iter().flatten()).min()
+    }
+}
+
+/// `false` if the channel is broken.
+fn flush(ep: RawFd, channel: &mut Channel) -> bool {
+    if channel.state.is_closed()
+        || channel.state.flush_to_socket(&channel.socket).is_err()
+        || channel.state.is_closed()
+    {
+        return false;
+    }
+    let want_out = channel.state.has_pending_outbound();
+    if want_out != channel.epoll_out_armed {
+        let token = KIND_SYNC_CH | channel.run;
+        epoll_mod(ep, channel.socket.as_raw_fd(), token, want_out);
+        channel.epoll_out_armed = want_out;
+    }
+    true
+}
+
+impl Loop {
+    /// The list of members is different, or time has passed.
+    pub(super) fn sync_changed(&mut self, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let now_secs = now_unix_secs();
+        let (shared, next_end) = {
+            let spaces = sync.directory.lock();
+            (spaces.shared(now_secs), spaces.next_end(now_secs))
+        };
+        sync.recheck = next_end.map(|end| now + Duration::from_secs(end - now_secs));
+        let wanted = !shared.is_empty() || !sync.asking.is_empty();
+        let actions = sync.life.want(wanted, now);
+        self.act_sync(actions);
+        self.greet(now);
+    }
+
+    /// Let the service hear from each store that has a shared space.
+    fn greet(&mut self, now: Instant) {
+        let Some(sync) = self.sync.as_ref().filter(|sync| sync.is_ready()) else {
+            return;
+        };
+        let shared = sync.directory.lock().shared(now_unix_secs());
+        let news: Vec<_> = (shared.into_iter())
+            .filter(|db| !sync.attached.contains_key(db) && !sync.greeting.contains(db))
+            .filter(|db| {
+                let life = self.lives.get(db);
+                life.is_none_or(|life| life.failures() < MAX_FAILURES)
+            })
+            .collect();
+        for db in news {
+            let life = self.lives.get(&db);
+            if let Some(run) = life
+                .filter(|l| l.phase() == Phase::Running)
+                .map(|l| l.run())
+            {
+                self.attach_sync(db, run);
+                continue;
+            }
+            let sync = self.sync.as_mut().expect("seen before");
+            if sync.greeting.len() < MAX_GREETINGS {
+                sync.greeting.insert(db);
+                self.need_store(db, Waiter::Sync, now + FAR, now);
+            }
+        }
+    }
+
+    pub(super) fn act_sync(&mut self, actions: Vec<SyncAction>) {
+        for action in actions {
+            match action {
+                SyncAction::Start(run) => self.tell(Work::StartSync { run }),
+                SyncAction::Stop(run) => self.close(Who::Sync(run)),
+            }
+        }
+    }
+
+    pub(super) fn tick_sync(&mut self, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        for (_, reply) in sync.asking.extract_if(.., |(until, _)| *until <= now) {
+            // Whoever wants to know them can also come without, in the same local network.
+            let _ = reply.send(Ok(sync.addresses.clone().unwrap_or_default()));
+        }
+        if sync.recheck.is_some_and(|at| at <= now) {
+            self.sync_changed(now);
+        }
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let late = (sync.channel.as_ref())
+            .filter(|channel| channel.until.is_some_and(|until| until <= now))
+            .map(|channel| channel.run);
+        let actions = sync.life.tick(now);
+        self.act_sync(actions);
+        if let Some(run) = late {
+            self.sync_failed(run, "it does not begin".into());
+        }
+    }
+
+    /// A store has a channel to the service from here on. Its last one belonged to an earlier store.
+    pub(super) fn attach_sync(&mut self, db: DatabaseId, run: u64) {
+        let Some(sync) = self.sync.as_mut().filter(|sync| sync.is_ready()) else {
+            return;
+        };
+        sync.greeting.remove(&db);
+        sync.needed.remove(&db);
+        if sync.attached.get(&db) == Some(&run) {
+            return;
+        }
+        // As with apps, neither the service nor the store can send handles to the other.
+        let Ok((store_end, sync_end)) = ChannelPair::service_to_app() else {
+            return;
+        };
+        let ends = [store_end, sync_end].map(|end| ChannelFd::from_received(end.into_owned_fd()));
+        let [Ok(store_end), Ok(sync_end)] = ends else {
+            return;
+        };
+        if self.call_store(run, StoreControlCall::AddSync { channel: store_end }) {
+            let attach = Call::Attach {
+                database: db,
+                channel: sync_end,
+            };
+            if let Some(sync) = &mut self.sync {
+                sync.attached.insert(db, run);
+            }
+            self.call_sync(attach);
+        }
+    }
+
+    /// Nobody waits for the answer, and it does not count as use of the store.
+    fn call_store(&mut self, run: u64, call: StoreControlCall) -> bool {
+        let Some(store) = self.stores.get_mut(&run) else {
+            return false;
+        };
+        let Ok((method, bytes, handles)) = call.encode(1) else {
+            return false;
+        };
+        (store.state)
+            .start_call(method, false, 0, &bytes, handles)
+            .is_ok()
+            && flush_store_channel(self.ep, run, store)
+    }
+
+    fn call_sync(&mut self, call: Call) {
+        let Some(channel) = self.sync.as_mut().and_then(|sync| sync.channel.as_mut()) else {
+            return;
+        };
+        let sent = call.encode(1).ok().and_then(|(method, bytes, handles)| {
+            let id = channel.state.start_call(method, false, 0, &bytes, handles);
+            id.ok().map(|id| (method, id))
+        });
+        if let Some((METHOD_CONFIGURE, id)) = sent {
+            channel.configures.push(id);
+        }
+        if sent.is_none() || !flush(self.ep, channel) {
+            let run = channel.run;
+            self.close(Who::Sync(run));
+        }
+    }
+
+    fn configure_sync(&mut self) {
+        if let Some(sync) = &self.sync {
+            let NetworkRecord { announce, entered } = sync.network.clone();
+            self.call_sync(Call::Configure { announce, entered });
+        }
+    }
+
+    pub(super) fn set_network(&mut self, network: NetworkRecord) {
+        if let Some(sync) = &mut self.sync {
+            sync.network = network;
+            self.configure_sync();
+        }
+    }
+
+    /// The process has started.
+    pub(super) fn add_sync(&mut self, run: u64, socket: Socket) -> io::Result<()> {
+        epoll_add(self.ep, socket.as_raw_fd(), KIND_SYNC_CH | run, false)?;
+        let until = Instant::now() + self.times.open;
+        let sync = self.sync.as_mut().expect("checked before");
+        sync.channel = Some(Channel {
+            run,
+            socket,
+            state: ChannelState::new(ChannelMode::ServiceToApp, 1),
+            epoll_out_armed: false,
+            configures: vec![],
+            until: Some(until),
+        });
+        self.configure_sync();
+        let has_channel = self.sync.as_ref().is_some_and(|sync| sync.has_channel(run));
+        has_channel
+            .then_some(())
+            .ok_or_else(|| io::Error::other("the handshake with the sync service failed"))
+    }
+
+    pub(super) fn sync_event(&mut self, run: u64, mask: u32, now: Instant) {
+        let open = (mask & libc::EPOLLIN as u32 == 0 || self.read_sync(run, now))
+            && (mask & libc::EPOLLOUT as u32 == 0
+                || (self.sync.as_mut())
+                    .and_then(|sync| sync.channel.as_mut())
+                    .is_none_or(|channel| flush(self.ep, channel)));
+        if !open || mask & HANGUP != 0 {
+            self.close(Who::Sync(run));
+        }
+    }
+
+    /// Handle all messages that have arrived. `false` if the channel must be closed.
+    pub(super) fn read_sync(&mut self, run: u64, now: Instant) -> bool {
+        while let Some(channel) = (self.sync.as_mut())
+            .and_then(|sync| sync.channel.as_mut())
+            .filter(|channel| channel.run == run)
+        {
+            match receive(&channel.socket, &mut channel.state, &mut self.recv_buf, now) {
+                Incoming::Event(ProtocolEvent::ReplyFinal {
+                    call_id,
+                    payload,
+                    handles,
+                }) => {
+                    let place = channel.configures.iter().position(|&id| id == call_id);
+                    if let Some(place) = place {
+                        channel.configures.swap_remove(place);
+                        match Reply::decode(1, METHOD_CONFIGURE, &payload, handles) {
+                            Ok(Reply::Configure(SyncControlConfigureReply::Ok)) => {
+                                self.sync_ready(run, now);
+                            }
+                            Ok(Reply::Configure(SyncControlConfigureReply::Refused { reason })) => {
+                                self.sync_failed(run, reason);
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                Incoming::Event(ProtocolEvent::Event {
+                    event_id,
+                    payload,
+                    handles,
+                }) => match Event::decode(1, event_id, &payload, handles) {
+                    Ok(event) => self.sync_says(event, now),
+                    Err(_) => return false,
+                },
+                Incoming::Event(_) => {}
+                Incoming::Empty => break,
+                Incoming::Broken => return false,
+            }
+            if let Some(channel) = (self.sync.as_mut()).and_then(|sync| sync.channel.as_mut())
+                && !flush(self.ep, channel)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sync_ready(&mut self, run: u64, now: Instant) {
+        if let Some(sync) = &mut self.sync {
+            if let Some(channel) = &mut sync.channel {
+                channel.until = None;
+            }
+            let actions = sync.life.ready(run, now);
+            self.act_sync(actions);
+            self.greet(now);
+        }
+    }
+
+    fn sync_says(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::Need { database } => {
+                let Some(sync) = &mut self.sync else {
+                    return;
+                };
+                if !sync.directory.lock().has_database(database) {
+                    return self.call_sync(Call::Unavailable { database });
+                }
+                sync.needed.insert(database);
+                self.need_store(database, Waiter::Sync, now + self.times.open, now);
+            }
+            Event::Addresses { addresses } => {
+                if let Some(sync) = &mut self.sync {
+                    for (_, reply) in sync.asking.drain(..) {
+                        let _ = reply.send(Ok(addresses.clone()));
+                    }
+                    sync.addresses = Some(addresses);
+                    self.sync_changed(now);
+                }
+            }
+            Event::Failed { reason } => eprintln!("frt-broker: sync: {reason}"),
+        }
+    }
+
+    /// How others can reach this computer. This also starts the service.
+    pub(super) fn ask_addresses(&mut self, until: Instant, reply: Response<Vec<String>>) {
+        let Some(sync) = &mut self.sync else {
+            let _ = reply.send(Ok(vec![]));
+            return;
+        };
+        match &sync.addresses {
+            Some(addresses) => drop(reply.send(Ok(addresses.clone()))),
+            None => {
+                sync.asking.push((until, reply));
+                self.sync_changed(Instant::now());
+            }
+        }
+    }
+
+    /// The store serves the service now.
+    pub(super) fn serve_sync(&mut self, db: DatabaseId, run: u64) {
+        self.attach_sync(db, run);
+        self.greet(Instant::now());
+    }
+
+    /// The store has not started.
+    pub(super) fn refuse_sync(&mut self, db: DatabaseId) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        sync.greeting.remove(&db);
+        if sync.needed.remove(&db) {
+            self.call_sync(Call::Unavailable { database: db });
+        }
+        // Again after the pause that a store has after a failure, if it still has to say something.
+        if let Some(sync) = &mut self.sync {
+            sync.recheck = Some(Instant::now());
+        }
+    }
+
+    /// The store of a database serves now, whoever has asked for it.
+    pub(super) fn sync_store_ready(&mut self, db: DatabaseId, run: u64, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let is_shared = {
+            let mut spaces = sync.directory.lock();
+            spaces.opened(db);
+            spaces.is_shared(db, now_unix_secs())
+        };
+        if is_shared {
+            self.attach_sync(db, run);
+        }
+        self.tell(Work::KeepSpaces);
+        self.sync_changed(now);
+    }
+
+    /// The channel of a store has closed. After a crash, the service may not have heard everything.
+    pub(super) fn sync_store_closed(&mut self, db: DatabaseId, run: u64) {
+        let is_lost = self.lives.get(&db).is_some_and(StoreLife::is_lost);
+        if let Some(sync) = &mut self.sync {
+            sync.visible.remove(&run);
+            sync.partial.retain(|(of, _), _| *of != db);
+            if is_lost {
+                sync.attached.remove(&db);
+                sync.recheck = Some(Instant::now());
+            }
+        }
+    }
+
+    pub(super) fn sync_forget(&mut self, db: DatabaseId) {
+        if let Some(sync) = &mut self.sync {
+            sync.directory.lock().forget_database(db);
+            sync.attached.remove(&db);
+            sync.greeting.remove(&db);
+            sync.needed.remove(&db);
+            self.tell(Work::KeepSpaces);
+            self.sync_changed(Instant::now());
+        }
+    }
+
+    /// What a store says about its spaces.
+    pub(super) fn store_says(&mut self, db: DatabaseId, run: u64, event: StoreEvent, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        match event {
+            StoreEvent::ChannelClosed { .. } => {}
+            StoreEvent::Members {
+                space,
+                first,
+                members,
+                last,
+                invited_until,
+                removed,
+            } => {
+                let list = sync.partial.entry((db, space)).or_default();
+                if first {
+                    list.clear();
+                }
+                for member in members {
+                    match list.last_mut() {
+                        Some(before) if before.person == member.person => {
+                            before.devices.extend(member.devices);
+                        }
+                        _ => list.push(member),
+                    }
+                }
+                list.truncate(MAX_MEMBERS);
+                if !last {
+                    return;
+                }
+                let list = sync.partial.remove(&(db, space)).unwrap_or_default();
+                let known = Space {
+                    members: list.iter().filter_map(spaces::member).collect(),
+                    invited_until,
+                    removed,
+                };
+                if sync.directory.lock().set(db, space, known) {
+                    let changed = SpaceEvent::MembersChanged {
+                        database: db,
+                        space,
+                    };
+                    sync.directory.log().tell(changed);
+                    self.tell(Work::KeepSpaces);
+                    self.sync_changed(now);
+                }
+            }
+            StoreEvent::SpaceChanged { space } => {
+                let changed = SpaceEvent::StateChanged {
+                    database: db,
+                    space,
+                };
+                sync.directory.log().tell(changed);
+            }
+            StoreEvent::MessageTaken => {
+                if let Some(life) = self.lives.get_mut(&db) {
+                    life.touched(run, now);
+                }
+            }
+        }
+    }
+
+    /// Tell the stores whether somebody sees one of their apps, if that is different now.
+    pub(super) fn tell_visible(&mut self) {
+        if self.sync.is_none() {
+            return;
+        }
+        let now = now_unix_secs();
+        let is_seen = |db: &DatabaseId| {
+            let mut seen = (self.active.values())
+                .filter(|app| app.visible && matches!(app.run, AppRun::Process(_)));
+            seen.any(|app| (self.grants.active_database_grant(app.holder, db, now)).is_some())
+        };
+        let running = |life: &&StoreLife<Waiter>| life.phase() == Phase::Running;
+        let stores: Vec<_> = (self.lives.iter())
+            .filter(|(_, life)| running(life))
+            .map(|(db, life)| (life.run(), is_seen(db)))
+            .collect();
+        for (run, visible) in stores {
+            let known = self
+                .sync
+                .as_mut()
+                .and_then(|s| s.visible.insert(run, visible));
+            // A store begins with false.
+            if known.unwrap_or(false) != visible {
+                self.call_store(run, StoreControlCall::SetVisible { visible });
+            }
+        }
+    }
+
+    /// It cannot begin. Its process has to end, and then it starts again after a pause.
+    pub(super) fn sync_failed(&mut self, run: u64, reason: String) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let actions = sync.life.failed(run, reason, Instant::now());
+        self.act_sync(actions);
+        let who = Who::Sync(run);
+        if let Some(process) = self.process_of(who) {
+            kill(&self.orders, process, ExitReason::Closed);
+            self.close(who);
+        } else {
+            self.close(who);
+            self.sync_ended(run, "");
+        }
+    }
+
+    pub(super) fn sync_closed(&mut self, run: u64) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        if let Some(mut channel) = sync.channel.take_if(|channel| channel.run == run) {
+            epoll_del(self.ep, channel.socket.as_raw_fd());
+            channel.state.close(CloseReason::PeerClosed);
+            // The next one knows nothing yet.
+            sync.attached.clear();
+            sync.greeting.clear();
+            sync.needed.clear();
+            sync.addresses = None;
+            for life in self.lives.values_mut() {
+                life.withdraw(|who| matches!(who, Waiter::Sync));
+            }
+            let actions = sync.life.closed(run, Instant::now());
+            self.act_sync(actions);
+        }
+    }
+
+    /// Its process has ended, or it could not be started.
+    pub(super) fn sync_ended(&mut self, run: u64, reason: &str) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let actions = sync.life.ended(run, reason, Instant::now());
+        if let Some(reason) = sync.life.life().failure_of(run) {
+            let n = sync.life.life().failures();
+            eprintln!("frt-broker: the sync service failed ({n}): {reason}");
+        }
+        self.act_sync(actions);
+    }
+
+    /// Whether this start is still wanted.
+    pub(super) fn sync_is_starting(&self, run: u64) -> bool {
+        let life = self.sync.as_ref().map(|sync| sync.life.life());
+        life.is_some_and(|life| life.run() == run && life.phase() == Phase::Starting)
+    }
+
+    pub(super) fn sync_status(&self) -> StoreStatus {
+        status(self.sync.as_ref().map(|sync| sync.life.life()))
+    }
+}
+
+pub(super) fn status<W: Copy>(life: Option<&StoreLife<W>>) -> StoreStatus {
+    StoreStatus {
+        phase: life.map_or(Phase::Stopped, StoreLife::phase),
+        failures: life.map_or(0, StoreLife::failures),
+        last_failure: life.and_then(StoreLife::last_failure).map(str::to_owned),
+    }
+}

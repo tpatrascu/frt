@@ -90,6 +90,14 @@ record GrantRecord {
     choices: GrantChoices,
 }
 
+// How others reach this computer, as the user has chosen.
+record NetworkRecord {
+    // Whether to announce this computer in local networks, and to look for others there.
+    announce: bool,
+    // An address that the user knows, for example the one of the router: an IP address with a port.
+    entered: text?,
+}
+
 record BrokerState {
     generation: u64,
     next_app_id: u64,
@@ -98,7 +106,35 @@ record BrokerState {
     apps: [AppRecord],
     databases: [DatabaseRecord],
     grants: [GrantRecord],
+    network: NetworkRecord,
     layout: bytes,
+}
+
+// ============================================================================
+// Members of spaces (`~/.local/share/frt/broker/spaces`)
+// ============================================================================
+
+// Reader = 0, Writer = 1, Owner = 2.
+record MemberRecord {
+    person: bytes32,
+    role: u8,
+    // Those that were not removed.
+    devices: [bytes32],
+}
+
+// The last word of a store, so that nobody has to start it for this.
+record SpaceRecord {
+    database: bytes32,
+    space: u64,
+    members: [MemberRecord],
+    // Until when somebody may still come with an invitation, in Unix seconds. It can be over.
+    invited_until: u64?,
+    // Somebody has removed this computer from it. The members are the ones from before.
+    removed: bool,
+}
+
+record SpaceList {
+    spaces: [SpaceRecord],
 }
 
 // ============================================================================
@@ -148,6 +184,24 @@ union Wish {
     RemoveDevice(person: bytes, device: bytes),
 }
 
+record DeviceRecord {
+    device: bytes32,
+    connected: bool,
+    // Unix time in milliseconds, if there was any contact since the store was opened.
+    last_contact_ms: u64?,
+}
+
+// See `SpaceState` in frt-store. The lists contain only the last ones if there are very many.
+record SpaceStateRecord {
+    own_last: u64,
+    confirmed_through: u64,
+    blocked: [u64],
+    refused: [u64],
+    stopped: text?,
+    removed_by: bytes32?,
+    devices: [DeviceRecord],
+}
+
 // db_names lists the local database names declared in the manifest.
 // An unscoped queries.sql is valid only for a single declared database.
 interface StoreControl @1 {
@@ -174,6 +228,23 @@ interface StoreControl @1 {
     ChangeGrant(app_id: u64, grant: StoreGrant) -> Ok | Refused(reason: text)
     OpenApp(app_id: u64, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
     Remove(app_id: u64) -> Removed(channels: u32) | Refused(reason: text)
+    // The sync service is at the other end of `channel`, and the store answers `SpaceSync` there. It
+    // takes the place of the last one.
+    AddSync(channel: handle<channel>) -> Ok | Denied
+    // `publisher`, `app`, `database` and `schema_hash` name the database for whoever joins, and
+    // `connection` and `addresses` say where this computer is.
+    Invite(space: u64, name: text, role: u8, expires: u64, publisher: bytes32, app: text, database: text, schema_hash: bytes32, connection: bytes32, addresses: [text]) -> Invited(invitation: text) | Refused(reason: text)
+    SpaceState(space: u64) -> State(state: SpaceStateRecord) | Refused(reason: text)
+    // Whether anybody sees an app of this database. Then others hear of changes at once.
+    SetVisible(visible: bool)
 
     event ChannelClosed(number: u64)
+    // The members of a space: when the store opens, and after each change. A long list comes in
+    // several events. A person whose devices are in two of them is in both. With `removed`, somebody
+    // has removed this computer from the space. The store forgets that when it closes.
+    event Members(space: u64, first: bool, members: [MemberRecord], last: bool, invited_until: u64?, removed: bool)
+    // `SpaceState` is different now. Comes again only after somebody has asked for it.
+    event SpaceChanged(space: u64)
+    // Somebody else has sent something for this database, so it is in use.
+    event MessageTaken()
 }

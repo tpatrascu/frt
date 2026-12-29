@@ -4,16 +4,24 @@
 //! [`links`] decides whom to connect, when, and what to pass on. It has no clock, no socket and no
 //! process, so random runs can test pauses of 15 minutes without waiting. [`node`] does what it
 //! says, with iroh. For that, [`endpoint`] opens the sockets, [`wire`] puts messages on streams,
-//! and [`announce`] finds devices in the same local network.
+//! and [`announce`] finds devices in the same local network. [`service`] connects all of it with the
+//! stores and the broker, which are other processes.
 
 mod addresses;
 pub mod announce;
+mod channel;
 pub mod endpoint;
 pub mod links;
 pub mod news;
 pub mod node;
+pub mod service;
 mod wake;
 pub mod wire;
+
+#[allow(clippy::all, dead_code)]
+mod proto {
+    include!(concat!(env!("OUT_DIR"), "/ipc_sync.rs"));
+}
 
 #[cfg(test)]
 mod links_tests;

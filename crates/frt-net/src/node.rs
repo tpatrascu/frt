@@ -100,6 +100,8 @@ pub enum Event {
     Lost(Voice),
     /// Tell the stores that this device can be reached here from now on.
     Addresses(Vec<Address>),
+    /// This port is used from now on instead of [`Node::port`].
+    Port(u16),
     /// This one says no to a request to join. Comes at most once for each connection.
     Refused(ConnectionKey),
     /// Something does not work at the moment. It is tried again.
@@ -133,6 +135,7 @@ enum Command {
 pub struct Node {
     commands: mpsc::Sender<Command>,
     port: u16,
+    start: Instant,
     _task: JoinSet<()>,
 }
 
@@ -153,10 +156,13 @@ impl Node {
         let (events, host) = mpsc::unbounded_channel();
         let (commands, receiver) = mpsc::channel(64);
         let mut task = JoinSet::new();
-        task.spawn(Worker::new(settings, own, opened, events).run(receiver));
+        let worker = Worker::new(settings, own, opened, events);
+        let start = worker.start;
+        task.spawn(worker.run(receiver));
         let node = Self {
             commands,
             port,
+            start,
             _task: task,
         };
         Ok((node, host))
@@ -165,6 +171,11 @@ impl Node {
     /// For all addresses that are not link-local.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The time of [`Space::invited_until`].
+    pub fn now(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
     async fn tell(&self, command: Command) {
@@ -810,7 +821,10 @@ impl Worker {
                     let text = "not all link-local addresses can be used".to_owned();
                     self.tell(Event::Failed(text));
                 }
-                self.port = opened.port;
+                if self.port != opened.port {
+                    self.port = opened.port;
+                    self.tell(Event::Port(self.port));
+                }
                 self.opened = Some(opened);
             }
             Err(error) => {

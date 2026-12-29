@@ -64,6 +64,7 @@ fn paths() -> BrokerPaths {
         host.with_file_name("frt-launch"),
         host.with_file_name("frt-escape"),
         host,
+        host.with_file_name("frt-net"),
     )
 }
 
@@ -152,9 +153,10 @@ impl Control {
                     payload,
                     handles,
                 } => {
-                    let Event::ChannelClosed { number } =
-                        Event::decode(1, event_id, &payload, handles).unwrap();
-                    self.closed.push(number);
+                    let event = Event::decode(1, event_id, &payload, handles).unwrap();
+                    if let Event::ChannelClosed { number } = event {
+                        self.closed.push(number);
+                    }
                 }
                 event => panic!("unexpected event {event:?}"),
             }
