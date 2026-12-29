@@ -5,8 +5,8 @@
 - **Others wait for parts of this:** [O1](server_o1_plan.md) for phase A, [U2](ui_u2_plan.md) and [B4](broker_b4_plan.md) for phase B. So these two come first and are small
 - **Database:** always the latest `main` of `fdb`
 - **Results:** record them in `sync_y4_results.md` in this directory
-- **Decided:** nothing yet. D1 to D9 are proposals ([section 4](#4-decisions)). D3, D5 and D6 change what the spec says
-- **Waiting on you:** D1 to D9
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, and are in the [spec](../specs/frt_sync.md) since then
+- **Waiting on you:** nothing
 
 ## 1. Goal
 
@@ -115,7 +115,7 @@ frt/crates/
 frt_carried (space, device, number, envelope)        -- changes of others that have no place in the log yet
 frt_receipt (space, device, log_number, round, sig)  -- the newest of each device
 frt_terms   (space, term, home, after_number, record) -- which home gave out which numbers
-frt_refused (space, device, number)                  -- did not apply, until its author has confirmed it
+frt_not_applied (space, device, number)              -- did not apply, until its author has confirmed it
 frt_cards   (space, person_key, name, number, sig)
 ```
 
@@ -135,7 +135,7 @@ event ConfirmedAgain(space, from number)      // after a move of the home: these
 
 ## 4. Decisions
 
-All proposed. Please accept or change them.
+**All accepted on 2026-12-29.**
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
@@ -204,7 +204,7 @@ All proposed. Please accept or change them.
 
 1. **Housekeeping** deletes entries that everybody who is not absent has confirmed, in portions of 500, only while nobody writes, and never the last 1,000. A device that was only away for an hour never needs a copy.
 2. **Absent** ([D4](#4-decisions)) is computed from the receipts with the clock of this computer. If it jumps by more than a day, nobody becomes absent for the next 24 h.
-3. `frt_refused` keeps the numbers of changes that did not apply, until their author has confirmed the entry. It is part of a snapshot.
+3. `frt_not_applied` keeps the numbers of changes that did not apply, until their author has confirmed the entry. It is part of a snapshot.
 
 **Coming back**
 
@@ -217,8 +217,8 @@ All proposed. Please accept or change them.
    | In the outbox | What happens |
    | --- | --- |
    | Number above `seen` of the snapshot | Stays. It is tried again on the new rows and sent, encrypted with the key of today |
-   | Number in `seen`, not in `frt_refused` | Confirmed |
-   | Number in `seen` and in `frt_refused` | Did not apply. The user learns it, with the content, as for every other refused change |
+   | Number in `seen`, not in `frt_not_applied` | Confirmed |
+   | Number in `seen` and in `frt_not_applied` | Did not apply. The user learns it, with the content, as for every other refused change |
    | In `seen`, but the snapshot comes from somebody who joined later and does not know | `unknown_results`. The user sees "sent, result unknown". Then another partner is asked |
 
 9. **If the device was removed in the meantime,** it gets the notice. Before the space is deleted, the user sees how many own changes were never sent, and can save them as a file.
