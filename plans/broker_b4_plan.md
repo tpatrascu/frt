@@ -5,8 +5,8 @@
 - **Overlaps:** phase F of Y3 changes `serve.rs` and `broker.frt` too. Do not work on both at once
 - **Next to:** [U2](ui_u2_plan.md), which draws what this plan asks for. Both build on [section 3.1](#31-the-contract-with-the-ui-service), so they can be built at the same time
 - **Results:** record them in `broker_b4_results.md` in this directory
-- **Decided:** nothing yet. D1 to D9 are proposals ([section 4](#4-decisions)). D1, D5 and D6 change what the spec says
-- **Waiting on you:** D1 to D9
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29. D1, D5, D6 and D7 change what the specs say
+- **Waiting on you:** nothing
 
 ## 1. Goal
 
@@ -170,7 +170,7 @@ record Path { from: SpaceName, to: SpaceName, through: [AppName], seen_by: [Pers
 
 ## 4. Decisions
 
-All proposed. Please accept or change them.
+**All accepted on 2026-12-29.**
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
