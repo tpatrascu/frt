@@ -91,7 +91,7 @@ Live queries are a list of their own in the package. The store prepares each que
 
 1. **fdb checks the rights.** A forbidden table or column looks as if it did not exist, and ends the installation.
 2. **Split it** into what fdb follows and what the store checks itself ([4.2](#42-one-view-for-many-parameters)).
-3. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape, such as `ROW_NUMBER()` over a whole table, gives a warning to the developer.
+3. **Estimate the cost** per commit from the shape: filter, join, group, `LIMIT`. An expensive shape gives a warning to the developer. `frt build` knows two so far: `OVER (...)`, such as `ROW_NUMBER()` over a whole table, and tables that no `=` connects.
 
 **fdb must be able to keep a live query up to date.** Time, random values and `ORDER BY` without `LIMIT` are refused. The installer finds that out too, without a database.
 

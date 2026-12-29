@@ -653,7 +653,7 @@ impl Checked<'_> {
         let Self { id, query, .. } = self;
         let name = self.declaration.name.unraw().to_string();
         let line = line(self.declaration.name.span());
-        let sql = &query.sql;
+        let sql = query.text();
         let params = query.params.iter().map(|param| item_type(param.data_type));
         quote! {
             ::__frt::__item!(::__frt::private::Item::Query {
@@ -675,7 +675,7 @@ impl Checked<'_> {
             Kind::Single => quote!(Single),
             Kind::View => quote!(View),
         };
-        let sql = &self.query.sql;
+        let sql = self.query.text();
         let params = self
             .query
             .params

@@ -1,6 +1,6 @@
 use fdb_query::types::DataType;
 
-use super::{Rows, Source, bind, in_window, is_only_sorted, reads, rows, with_limit};
+use super::{Rows, Source, bind, costs, in_window, is_only_sorted, reads, rows, with_limit};
 use crate::params::{Param, Translated};
 use crate::split::{Condition, Extraction, Split, Test, split};
 use crate::test_schema::{INT, TEXT, key, schema, value};
@@ -185,4 +185,42 @@ fn a_window_goes_around_other_queries() {
 
     let err = windowed("SELECT at FROM events LIMIT 10", &["at"], 0).unwrap_err();
     assert!(err.contains("cannot have a `window:`"), "{err}");
+}
+
+#[test]
+fn the_developer_hears_about_expensive_shapes() {
+    let cheap = [
+        "SELECT id FROM tasks WHERE space = $1",
+        "SELECT t.id FROM tasks AS t JOIN lists AS l ON t.list = l.id AND l.pos > t.pos",
+        "SELECT t.id FROM tasks AS t JOIN lists AS l USING (space) LEFT JOIN e ON (e.id = t.id)",
+        "SELECT t.id FROM tasks AS t, lists AS l WHERE t.pos > 1 AND (t.list = l.id)",
+        "SELECT list, sum(pos) AS n FROM tasks GROUP BY list",
+        "SELECT id FROM tasks WHERE EXISTS (SELECT 1 FROM lists WHERE lists.id = tasks.list)",
+    ];
+    for sql in cheap {
+        assert!(costs(sql).is_empty(), "{sql}");
+    }
+    let window = [
+        "SELECT id, row_number() OVER (ORDER BY pos) AS no FROM tasks",
+        "SELECT n FROM (SELECT sum(pos) OVER (PARTITION BY list) AS n FROM tasks) AS t",
+    ];
+    for sql in window {
+        assert!(
+            matches!(costs(sql)[..], [text] if text.contains("OVER")),
+            "{sql}"
+        );
+    }
+    let product = [
+        "SELECT t.id FROM tasks AS t, lists AS l WHERE t.pos > l.pos",
+        "SELECT t.id FROM tasks AS t CROSS JOIN lists AS l",
+        "SELECT t.id FROM tasks AS t JOIN lists AS l ON t.list = l.id OR l.id = 1",
+        "SELECT t.id FROM tasks AS t JOIN lists AS l ON t.list = $1 WHERE l.id = $1",
+        "SELECT 1 AS n UNION ALL SELECT t.id FROM tasks AS t JOIN lists AS l ON l.pos < t.pos",
+    ];
+    for sql in product {
+        assert!(
+            matches!(costs(sql)[..], [text] if text.contains("`=`")),
+            "{sql}"
+        );
+    }
 }

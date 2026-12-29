@@ -1,8 +1,11 @@
 //! The program `frt`, for whoever writes an app.
 
 mod build;
+mod check;
 mod key;
+mod lock;
 mod new;
+mod package;
 mod program;
 mod terminal;
 
@@ -10,7 +13,10 @@ use std::process::ExitCode;
 
 const HELP: &str = "\
 frt new <folder>          Create an app, with a list of tasks as the example
-frt build                 Compile an app for its package
+frt build                 Compile an app, find out what it needs, and sign its package
+          --locked        Fail if frt.lock or Cargo.lock is not up to date
+          --again         Replace a package of the same version, or make one of a lower one
+          --verify <file> Compare this package with the source, and write nothing
 frt key show              Show the key that your packages are signed with, not its secret
 frt key new [--password]  Create the key. The first `frt build` does this too
 frt key backup            Write the key as 24 words, to keep on paper

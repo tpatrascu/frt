@@ -162,3 +162,14 @@ fn types_preserve_the_original_positions_and_sql_spelling() {
     assert!(super::typed_sql("SELECT $0", &[DataType::Int32]).is_err());
     assert!(super::typed_sql("SELECT $2", &[DataType::Int32]).is_err());
 }
+
+#[test]
+fn the_text_for_the_program_has_no_comments() {
+    let plain = |sql: &str| Translated::with_some_of(sql, &[]).unwrap().text();
+    let sql =
+        "\n  -- first\n  SELECT '-- no', /* two\nlines */ \"/* no */\"\n-- live 0:\nFROM t -- last";
+    let expected = "SELECT '-- no',   \"/* no */\"\n \nFROM t";
+    assert_eq!(plain(sql), expected);
+    assert_eq!(plain(expected), expected);
+    assert_eq!(plain("SELECT 1/**/+/*ä*/2 --"), "SELECT 1 + 2");
+}

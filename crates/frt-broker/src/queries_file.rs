@@ -13,6 +13,7 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
+const FIRST_LINE: &str = "-- frt queries 1";
 const MAX_SQL: usize = 16 << 10;
 const MAX_ITEMS: usize = 1_000;
 const MAX_PARAMS: usize = 64;
@@ -32,6 +33,14 @@ impl Queries {
             live: &self.live,
             statements: &self.statements,
             indexes: &self.indexes,
+        }
+    }
+
+    fn list(&self, kind: Kind) -> &[Query] {
+        match kind {
+            Kind::Query => &self.queries,
+            Kind::Live => &self.live,
+            Kind::Statement => &self.statements,
         }
     }
 }
@@ -119,8 +128,8 @@ pub(crate) fn parse(text: &str, name: &str, declared: &[String]) -> Result<Queri
     if !dbs.contains_key(name) {
         return Err("database was not declared".into());
     }
-    if text.lines().next() != Some("-- frt queries 1") {
-        return Err("expected -- frt queries 1".into());
+    if text.lines().next() != Some(FIRST_LINE) {
+        return Err(format!("expected {FIRST_LINE}"));
     }
 
     // Use SQL's own lexer so a directive-looking line inside a literal is data.
@@ -202,6 +211,130 @@ pub(crate) fn parse(text: &str, name: &str, declared: &[String]) -> Result<Queri
     dbs.remove(name).ok_or("unknown database".into())
 }
 
+/// Which SQL in a package has a problem. The numbers are those of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteError {
+    /// The position of the database, and the number of the SQL in it. `None` if it is about the file
+    /// as a whole.
+    pub item: Option<(usize, Kind, usize)>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Query,
+    Live,
+    Statement,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::Live => "live",
+            Self::Statement => "statement",
+        }
+    }
+}
+
+/// Write the `queries.sql` of a package, for the build tool. [`parse`] has read it again, and found
+/// the same.
+pub fn write(databases: &[(&str, Package<'_>)]) -> Result<String, WriteError> {
+    let whole = |reason: String| WriteError { item: None, reason };
+    let names: Vec<_> = databases
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    let mut out = format!("{FIRST_LINE}\n");
+    for (position, (name, package)) in databases.iter().enumerate() {
+        if databases.len() > 1 {
+            out.push_str(&format!("\n-- database {name}\n"));
+        }
+        let lists = [
+            (Kind::Query, package.queries),
+            (Kind::Live, package.live),
+            (Kind::Statement, package.statements),
+        ];
+        for (kind, list) in lists {
+            for (number, query) in list.iter().enumerate() {
+                // Alone, so that a problem has a number.
+                let text = item_text(kind, number, query);
+                let alone = format!("{FIRST_LINE}\n{}", item_text(kind, 0, query));
+                let read = on_deep_stack(|| parse(&alone, name, &[(*name).to_owned()]));
+                let error = |reason| WriteError {
+                    item: Some((position, kind, number)),
+                    reason,
+                };
+                let read = read.map_err(error)?;
+                if read.list(kind) != [query.clone()] {
+                    return Err(error("its text would be read as something else".into()));
+                }
+                out.push_str(&text);
+            }
+        }
+        for index in package.indexes {
+            out.push_str(&format!(
+                "-- index {}({})\n",
+                index.table,
+                index.columns.join(", ")
+            ));
+        }
+    }
+    for (name, package) in databases {
+        let read = on_deep_stack(|| parse(&out, name, &names)).map_err(whole)?;
+        let same = read.queries == package.queries
+            && read.live == package.live
+            && read.statements == package.statements
+            && read.indexes == package.indexes;
+        if !same {
+            return Err(whole(format!(
+                "the queries of '{name}' would not be read the same"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn item_text(kind: Kind, number: usize, query: &Query) -> String {
+    let params: Vec<_> = query.params.iter().map(|&ty| type_name(ty)).collect();
+    let params = params.join(", ");
+    let space = if params.is_empty() { "" } else { " " };
+    format!(
+        "\n-- {} {number}:{space}{params}\n{}\n",
+        kind.name(),
+        query.sql
+    )
+}
+
+/// The opposite of [`param`]
+fn type_name(ty: ColumnType) -> String {
+    match ty {
+        ColumnType::Bool => "bool".into(),
+        ColumnType::Int32 => "int32".into(),
+        ColumnType::Int64 => "int64".into(),
+        ColumnType::UInt64 => "uint64".into(),
+        ColumnType::Float32 => "float32".into(),
+        ColumnType::Float64 => "float64".into(),
+        ColumnType::Timestamp => "timestamp".into(),
+        ColumnType::Text { max_bytes } => format!("text({max_bytes})"),
+        ColumnType::Bytes { max_bytes } => format!("bytes({max_bytes})"),
+    }
+}
+
+/// Parsing and dropping a long, left-associative expression can need a deep stack.
+pub(crate) fn on_deep_stack<T: Send>(
+    run: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(256 << 20)
+            .spawn_scoped(scope, run)
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "queries.sql parser failed")?
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +391,81 @@ mod tests {
             }
             assert!(one(&s).is_err());
         }
+    }
+
+    #[test]
+    fn what_was_written_is_read_the_same() {
+        use ColumnType::*;
+        let types = [
+            Bool,
+            Int32,
+            Int64,
+            UInt64,
+            Float32,
+            Float64,
+            Timestamp,
+            Text { max_bytes: 12 },
+            Bytes {
+                max_bytes: u32::MAX,
+            },
+        ];
+        let queries = [
+            Query::new("SELECT 'a\n-- query 1:\nb', $1", &types),
+            Query::new("SELECT 1 /* a\n-- live 0:\n*/ + 1", &[]),
+        ];
+        let live = [Query::new(
+            "SELECT id\n  FROM t -- here\n  WHERE a = $1",
+            &types[2..3],
+        )];
+        let statements = [Query::new("DELETE FROM t", &[])];
+        let indexes = [Index::new("t", &["a", "b"])];
+        let full = Package {
+            queries: &queries,
+            live: &live,
+            statements: &statements,
+            indexes: &indexes,
+        };
+        let few = Package {
+            live: &live,
+            ..Package::default()
+        };
+        // `write` compares everything itself.
+        for all in [
+            &[("tasks", full)][..],
+            &[
+                ("tasks", few),
+                ("none", Package::default()),
+                ("lists", full),
+            ],
+        ] {
+            let text = write(all).unwrap();
+            assert_eq!(text.contains("-- database"), all.len() > 1);
+        }
+
+        let error = |sql: &str| {
+            let live = [live[0].clone(), Query::new(sql, &[])];
+            let package = Package { live: &live, ..few };
+            write(&[("lists", few), ("tasks", package)]).unwrap_err()
+        };
+        for sql in [
+            "SELECT 1\n-- live 1:\nSELECT 2",
+            "SELECT 1\n-- a comment",
+            "-- index t(a)\nSELECT 1",
+            " SELECT 1",
+            "DELETE FROM t",
+            "SELECT 1; SELECT 2",
+            "SELECT '",
+            "",
+            &format!("SELECT '{}'", "a".repeat(MAX_SQL)),
+        ] {
+            assert_eq!(error(sql).item, Some((1, Kind::Live, 1)), "{sql}");
+        }
+        let many = vec![statements[0].clone(); MAX_ITEMS + 1];
+        let package = Package {
+            statements: &many,
+            ..Package::default()
+        };
+        assert_eq!(write(&[("tasks", package)]).unwrap_err().item, None);
     }
 
     #[test]

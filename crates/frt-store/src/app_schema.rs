@@ -17,6 +17,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use crate::app::Package;
 use crate::deep::with_deep_stack;
+use crate::errors;
 use crate::grant::Grant;
 use crate::schema::StoreSchema;
 use crate::store::Settings;
@@ -182,9 +183,14 @@ fn check_condition(table: &LocalTable, condition: &str) -> Result<()> {
 
 /// Bind row filters on the full table and the package's SELECTs (including the store's
 /// rewrites of INSERT, UPDATE and DELETE) on just the columns visible to this app.
-pub fn check_package(schema: &AppSchema, grant: &Grant, package: Package<'_>) -> Result<()> {
-    let store = store_schema(schema)?;
-    with_deep_stack(|| Ok(check_parsed(schema, &store, grant, package))).map_err(error)?
+pub fn check_package(
+    schema: &AppSchema,
+    grant: &Grant,
+    package: Package<'_>,
+) -> errors::Result<()> {
+    let store = store_schema(schema).map_err(|err| errors::Error::Schema(err.to_string()))?;
+    let checked = with_deep_stack(|| Ok(check_parsed(schema, &store, grant, package)));
+    checked.map_err(errors::Error::Schema)?
 }
 
 fn check_parsed(
@@ -192,7 +198,8 @@ fn check_parsed(
     store: &StoreSchema,
     grant: &Grant,
     package: Package<'_>,
-) -> Result<()> {
+) -> errors::Result<()> {
+    let error = errors::Error::Grant;
     {
         let mut readable = Vec::new();
         for rights in &grant.tables {
@@ -215,20 +222,18 @@ fn check_parsed(
                 .collect();
             readable.push(LocalTable::new(table.name.clone(), columns));
         }
-        store
-            .check_package(
-                grant,
-                package,
-                Settings::default().memory_limit_bytes,
-                |sql, params| {
-                    let types: Vec<_> = params.iter().map(data_type).collect();
-                    match LocalQuery::new(&readable, &types, sql, None) {
-                        // One-off queries do not have to work as incremental views.
-                        Ok(_) | Err(FdbError::ViewNotIncremental(_)) => Ok(()),
-                        Err(err) => Err(err.to_string()),
-                    }
-                },
-            )
-            .map_err(|e| error(e.to_string()))
+        store.check_package(
+            grant,
+            package,
+            Settings::default().memory_limit_bytes,
+            |sql, params| {
+                let types: Vec<_> = params.iter().map(data_type).collect();
+                match LocalQuery::new(&readable, &types, sql, None) {
+                    // One-off queries do not have to work as incremental views.
+                    Ok(_) | Err(FdbError::ViewNotIncremental(_)) => Ok(()),
+                    Err(err) => Err(err.to_string()),
+                }
+            },
+        )
     }
 }

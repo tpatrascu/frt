@@ -1,6 +1,6 @@
 # App library A2 results
 
-Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A and B are described here. The others are not implemented.
+Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to C are described here. D to H are not implemented.
 
 ## Phase A — Tool, new project, key
 
@@ -45,3 +45,42 @@ Belongs to the [plan](app_a2_plan.md) and the [app library specification](../spe
 - [Damaged files](../crates/frt-package/tests/items.rs) give an error and never a panic.
 - [In a real store](../crates/frt-app/tests/in_process.rs), a new row with exactly the rights from the marks is saved, and with one less it is refused. The error for late values comes with every grant.
 - **All checks as in phase A** pass, with the same exception in the broker, which passes three times in a row alone.
+
+## Phase C — Package, checks, signature
+
+### Choices
+
+- **The writer of `queries.sql` is [next to its reader](../crates/frt-broker/src/queries_file.rs)** in the broker. It reads each query and the whole file again, and only returns a file that gives the same. [The manifest](../crates/frt-package/src/write.rs) is written in the same way.
+- **The macros remove comments from SQL.** A line in it that begins with `--` would otherwise look like one of the lines between the queries. An app with a comment more or less now has the same package.
+- **The check is the function of the installer,** `check_package`. It now says which query it is about, so `frt build` can name the query and its line. The conditions of `frt.toml` go through the same function before anything is compiled.
+- **`frt.lock` is `queries.sql` with the needs above it,** as lines of text, so that a review shows single needs and queries. The version is not in it. Otherwise it would change with each release.
+- **A reason for something that the app does not need is an error.** The installer refuses such a manifest anyway.
+- **The version is compared with all packages of this app in `target/frt`** that have a valid signature of this key. A new file replaces an old one only as a whole.
+- **All paths of the computer are replaced in the program,** also those of the compiler and of libraries: `/app`, `/cargo`, `/packages/frt`, `/rust`, `/target`. The options contain the folder of the app, so an app that is moved is compiled again completely.
+- **`--verify` takes the publisher from the other package.** So anybody with the source can compare, without the key.
+- **Two shapes count as expensive** for a live query: `OVER (...)`, and tables that no `=` connects.
+- **No indexes yet.** Nothing in an app says which it wants. The file can contain them, and `frt build` writes none.
+
+### Verification
+
+- **[The real broker](../crates/frt-cli/tests/build.rs)** offers, accepts and starts the app of `frt new`. Its store has exactly the rights that I wrote by hand. The app runs in the sandbox until the broker ends it.
+- [Broken projects](../crates/frt-cli/tests/broken.rs): over 200 with one mistake each, in `frt.toml`, `schema.sql` and the source. Each gives an error with file and line, and no package. Afterwards, the same project without a mistake becomes a package.
+- Two builds in different folders, each with its own compiled libraries, are equal byte by byte, with the signature. The package contains neither the folder of the app, nor that of this repository, nor the home folder. `--verify` accepts the package of the other folder, and names each file that differs after a change.
+- The same test changes the app: the report shows a wider need, a new one and one that is gone, and `--locked` fails.
+- `queries.sql`: what looks like a line between queries is only accepted inside of texts and comments. 100,000 random and changed manifests stay the same if they can be read at all.
+- An app contains neither `frt-test` nor the store nor the storage of fdb.
+- **All checks as in phase A** pass. The timing test of the broker failed once and passed when its program was repeated.
+
+### How long it takes
+
+The app of `frt new`, with nothing else running, on 16 cores:
+
+| `frt build` | Time |
+| --- | --- |
+| First, with all libraries | 390 s |
+| After a change in one command | 113 s |
+| Without a change (`--again`) | 0.7 s |
+
+The package has 9.7 MB. Linking needs 1.8 GB of memory.
+
+**Almost all of the 113 s is one thread that optimizes the whole program,** including the user interface. The needs are only exact because of that, so it cannot simply be switched off. For a package this is acceptable. For `frt run` in A4 it is not: a restart after each change needs the ordinary profile, and could take the needs from the last `frt build`. The tests of this phase use a lower optimization, which changes no needs.

@@ -96,7 +96,7 @@ pub fn run(arguments: &[&str]) -> Result {
             .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     }
     println!(
-        "Created {folder}. Next:\n\n  cd {folder}\n  cargo test",
+        "Created {folder}. Next:\n\n  cd {folder}\n  cargo test\n  frt build",
         folder = folder.display()
     );
     Ok(())

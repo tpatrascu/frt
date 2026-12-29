@@ -139,6 +139,82 @@ pub fn check_named(sql: &Translated) -> Result<()> {
     .map_err(|err| sql.original(err))
 }
 
+/// Why the store would have much work with this live query after each change. The text names the shape
+/// that does it. Only for the developer, because an expensive query can still be the right one.
+pub fn costs(sql: &str) -> Vec<&'static str> {
+    #[derive(Default)]
+    struct Look {
+        window: bool,
+        product: bool,
+    }
+    impl Visitor for Look {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &ast::Query) -> ControlFlow<()> {
+            let mut bodies = vec![&*query.body];
+            while let Some(body) = bodies.pop() {
+                match body {
+                    SetExpr::Select(select) => self.product |= is_product(select),
+                    SetExpr::SetOperation { left, right, .. } => bodies.extend([&**left, right]),
+                    _ => {}
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.window |= matches!(expr, Expr::Function(function) if function.over.is_some());
+            ControlFlow::Continue(())
+        }
+    }
+    let look = with_deep_stack(|| {
+        let mut look = Look::default();
+        let _ = parse_one(sql)?.visit(&mut look);
+        Ok(look)
+    });
+    let Look { window, product } = look.unwrap_or_default();
+    let window = window.then_some(
+        "with OVER (...), one change can mean that all rows of a group are computed again",
+    );
+    let product = product.then_some(
+        "no `=` connects its tables, so each changed row is compared with all rows of the other one",
+    );
+    window.into_iter().chain(product).collect()
+}
+
+/// Whether tables are joined without any condition that finds the rows of one by those of the other.
+fn is_product(select: &ast::Select) -> bool {
+    let joins: Vec<_> = select.from.iter().flat_map(|from| &from.joins).collect();
+    let by_name = |join: &ast::Join| match constraint(&join.join_operator) {
+        Some(JoinConstraint::On(on)) => connects(on),
+        Some(JoinConstraint::Using(_) | JoinConstraint::Natural) => true,
+        _ => false,
+    };
+    let is_joined = select.from.len() + joins.len() > 1;
+    is_joined
+        && !select.selection.as_ref().is_some_and(connects)
+        && !(select.from.len() == 1 && joins.iter().all(|join| by_name(join)))
+}
+
+/// Whether a condition always contains `a.x = b.y`.
+fn connects(condition: &Expr) -> bool {
+    let is_column = |expr: &Expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+    match condition {
+        Expr::Nested(inner) => connects(inner),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => connects(left) || connects(right),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::Eq,
+            right,
+        } => is_column(left) && is_column(right),
+        _ => false,
+    }
+}
+
 fn constraint(join: &JoinOperator) -> Option<&JoinConstraint> {
     match join {
         JoinOperator::Join(on)

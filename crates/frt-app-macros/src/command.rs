@@ -317,7 +317,7 @@ impl Statements<'_> {
         };
         check_named(&statement).map_err(in_sql)?;
         dml::check(&schema, &statement).map_err(in_sql)?;
-        let text = &statement.sql;
+        let text = statement.text();
         let types = statement
             .params
             .iter()

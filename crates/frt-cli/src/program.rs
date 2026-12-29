@@ -23,15 +23,26 @@ const PROFILE_VALUES: &[&str] = &[
     "strip=true",
 ];
 
-/// Compile the app in this folder, and read what its program says about itself.
-pub fn compile(folder: &Path) -> Result<Program> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut command = Command::new(cargo);
+/// The program of an app, and what it says about itself.
+pub struct Compiled {
+    pub bytes: Vec<u8>,
+    pub program: Program,
+}
+
+/// Compile the app in this folder.
+pub fn compile(folder: &Path, locked: bool) -> Result<Compiled> {
+    let mut command = cargo();
     command
         .args(["build", "--bins", "--profile", PROFILE])
         .arg("--message-format=json-render-diagnostics")
         .current_dir(folder)
+        // These count instead of all others, so that a package does not depend on the settings of
+        // whoever builds it.
+        .env("CARGO_ENCODED_RUSTFLAGS", without_paths(folder, locked)?)
         .stderr(Stdio::inherit());
+    if locked {
+        command.arg("--locked");
+    }
     for value in PROFILE_VALUES {
         command.args(["--config", &format!("profile.{PROFILE}.{value}")]);
     }
@@ -50,11 +61,81 @@ pub fn compile(folder: &Path) -> Result<Program> {
     if program.has_unused {
         return Err(
             "the linker has kept code that nobody uses, so the app would ask for too much. Use the \
-             linker of Rust, without options for it in RUSTFLAGS or .cargo/config.toml"
+             linker of Rust, and no other one from .cargo/config.toml"
                 .into(),
         );
     }
-    Ok(program)
+    Ok(Compiled { bytes, program })
+}
+
+fn cargo() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+}
+
+/// Options for the compiler that replace the folders of this computer in the program, for example in
+/// the places of panics. So the same source gives the same package everywhere, and nobody can read
+/// the name of the developer in it.
+fn without_paths(folder: &Path, locked: bool) -> Result<String> {
+    let mut metadata = cargo();
+    metadata.args(["metadata", "--format-version=1"]);
+    if locked {
+        metadata.arg("--locked");
+    }
+    let output = output(metadata.current_dir(folder).stderr(Stdio::inherit()))?;
+    let metadata: Value = serde_json::from_slice(&output)
+        .map_err(|err| format!("cannot understand `cargo metadata`: {err}"))?;
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let sysroot = output_text(Command::new(rustc).args(["--print", "sysroot"]))?;
+
+    let text = |value: &Value| value.as_str().map(str::to_owned);
+    let mut folders = vec![(sysroot, "/rust".to_owned())];
+    for (key, to) in [("workspace_root", "/app"), ("target_directory", "/target")] {
+        folders.extend(text(&metadata[key]).map(|from| (from, to.into())));
+    }
+    let cargo_home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
+    let cargo_home =
+        cargo_home.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
+    let cargo_home = cargo_home.and_then(|path| {
+        path.canonicalize()
+            .unwrap_or(path)
+            .into_os_string()
+            .into_string()
+            .ok()
+    });
+    folders.extend(cargo_home.map(|from| (from, "/cargo".into())));
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        // The others are in the folder of cargo.
+        if package["source"].is_null()
+            && let Some(manifest) = text(&package["manifest_path"])
+            && let Some(from) = Path::new(&manifest).parent().and_then(Path::to_str)
+            && !Path::new(from).starts_with(metadata["workspace_root"].as_str().unwrap_or_default())
+        {
+            let name = package["name"].as_str().unwrap_or_default();
+            folders.push((from.into(), format!("/packages/{name}")));
+        }
+    }
+    // If several fit, the compiler takes the last one. So the innermost folder comes last.
+    folders.sort_by_key(|(from, _)| from.len());
+    let options = folders
+        .iter()
+        .map(|(from, to)| format!("--remap-path-prefix={from}={to}"));
+    // Cargo separates options like this, because a path can contain spaces.
+    Ok(options.collect::<Vec<_>>().join("\x1f"))
+}
+
+fn output(command: &mut Command) -> Result<Vec<u8>> {
+    let name = command.get_program().display().to_string();
+    let output = command.output();
+    let output = output.map_err(|err| format!("cannot start {name}: {err}"))?;
+    match output.status.success() {
+        true => Ok(output.stdout),
+        false => Err(format!("{name} has failed, so there is no package")),
+    }
+}
+
+fn output_text(command: &mut Command) -> Result<String> {
+    let text = String::from_utf8(output(command)?);
+    Ok(text.map_err(|err| err.to_string())?.trim_end().into())
 }
 
 /// The program that cargo has made for this folder. It writes a line of JSON for each result.
@@ -79,45 +160,60 @@ fn executable(folder: &Path, messages: &[u8]) -> Result<PathBuf> {
     }
 }
 
+/// A `schema.sql`
+pub struct Schema {
+    pub text: String,
+    pub tables: AppSchema,
+    id: String,
+}
+
+/// Read the schema of each database in `frt.toml`, in the same order.
+pub fn schemas(folder: &Path, project: &Project) -> Result<Vec<Schema>> {
+    let mut found: Vec<Schema> = Vec::new();
+    for database in &project.databases {
+        let at = format!("{PROJECT_PATH} line {}", database.line);
+        let path = &database.schema;
+        let text = fs::read_to_string(folder.join(path));
+        let text = text.map_err(|err| format!("{at}: cannot read {path}: {err}"))?;
+        let tables = AppSchema::parse(&text).map_err(|err| match err.at {
+            Some((line, _)) => format!("{path} line {line}: {}", err.text),
+            None => format!("{at}: {path}: {err}"),
+        })?;
+        let id = schema_id(&text);
+        if let Some(other) = found.iter().position(|other| other.id == id) {
+            let other = &project.databases[other].name;
+            return Err(format!(
+                "{at}: [database.{other}] has the same schema, so nobody knows which one a query \
+                 means"
+            ));
+        }
+        found.push(Schema { text, tables, id });
+    }
+    Ok(found)
+}
+
 /// What the app does with one database.
 pub struct Used {
+    pub program: Database,
+    pub needs: Needs,
     /// The same as in the manifest.
     pub list: Vec<DatabaseNeed>,
     pub numbered: Numbered,
 }
 
 /// Find out what the app needs in each database of `frt.toml`, in the same order.
-pub fn databases(folder: &Path, project: &Project, program: &Program) -> Result<Vec<Used>> {
+pub fn databases(project: &Project, schemas: &[Schema], program: &Program) -> Result<Vec<Used>> {
     let mut unknown: BTreeMap<_, _> = program.databases.iter().collect();
     let mut found = Vec::new();
-    let mut ids: BTreeMap<String, &str> = BTreeMap::new();
-    for database in &project.databases {
-        let path = folder.join(&database.schema);
-        let text = fs::read_to_string(&path);
-        let text = text.map_err(|err| {
-            let line = database.line;
-            format!(
-                "{PROJECT_PATH} line {line}: cannot read {}: {err}",
-                database.schema
-            )
-        })?;
-        let in_schema = |err: String| format!("{}: {err}", database.schema);
-        let schema = AppSchema::parse(&text).map_err(|err| in_schema(err.to_string()))?;
-        let id = schema_id(&text);
-        if let Some(other) = ids.insert(id.clone(), &database.name) {
-            return Err(format!(
-                "{PROJECT_PATH} line {}: [database.{other}] has the same schema, so nobody knows \
-                 which one a query means",
-                database.line
-            ));
-        }
-        let used = unknown.remove(&id);
-        let used = used.cloned().unwrap_or_default();
-        let needs = needs(&schema, &used, &program.commands);
+    for (database, schema) in project.databases.iter().zip(schemas) {
+        let program_part = unknown.remove(&schema.id).cloned().unwrap_or_default();
+        let needs = needs(&schema.tables, &program_part, &program.commands);
         let needs = needs.map_err(|err| err.to_string())?;
         found.push(Used {
             list: list(database, &needs)?,
-            numbered: used.numbered(),
+            needs,
+            numbered: program_part.numbered(),
+            program: program_part,
         });
     }
     if let Some((_, database)) = unknown.into_iter().next() {

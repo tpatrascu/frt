@@ -4,7 +4,7 @@ use std::fmt;
 
 use fdb_query::local::{LocalQuery, LocalTable};
 use fdb_query::types::DataType;
-use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::error::{Error, Result};
 use crate::sql::DIALECT;
@@ -86,6 +86,31 @@ impl Translated {
             }
             None => Ok(result),
         }
+    }
+
+    /// The SQL for the program: without comments, and without empty space around it. So a comment in
+    /// the source changes neither the program nor the `queries.sql` of its package, and cannot be
+    /// taken for one of the lines between the queries there.
+    pub fn text(&self) -> String {
+        let mut writer = Writer::new(&self.sql);
+        // Whatever cannot be read has been refused before.
+        for token in tokens(&self.sql).unwrap_or_default() {
+            let is_comment = matches!(
+                token.token,
+                Token::Whitespace(
+                    Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_)
+                )
+            );
+            if !is_comment {
+                continue;
+            }
+            writer.copy_until(token.span.start);
+            // It could be all that is between two words.
+            writer.result.sql.push(' ');
+            let rest = writer.split_at(token.span.end).1;
+            (writer.rest, writer.at) = (rest, token.span.end);
+        }
+        writer.finish().sql.trim().to_owned()
     }
 
     /// SQL that already has `$1`, `$2` and so on, as it is in a program.

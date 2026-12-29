@@ -65,6 +65,7 @@ contents              of all files, in the order of the index. Nothing may follo
 ```
 
 - `manifest.toml` comes first, the others are sorted by path. Nothing is compressed.
+- `queries.sql` begins with `-- frt queries 1`. Each query comes after a line with its number and the types of its parameters, such as `-- live 0: uint64, text(100)`, `-- query 0:` or `-- statement 0:`. With several databases, a line `-- database tasks` says to which one the following belong. `-- index tasks(space, title)` asks for an index.
 - The format has no links, special files or file modes. The broker sets the modes itself.
 - **Limits:** 20,000 files, 1 GiB in total, 64 KiB for the manifest, 1 MiB each for `schema.sql` and `queries.sql`.
 

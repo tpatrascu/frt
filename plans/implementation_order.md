@@ -30,7 +30,7 @@ Master execution plan across all FRT components, following the milestones in the
 | **[S2](store_s2_plan.md)** | M1 | Live query groups, FI-19 lists without a view, view eviction, regions, real `store.frt` (`Database` + `LiveGroup`) | S1, fdb 5, B1–B3 | Y3 (Phases C, F) | Ready; D1–D7 accepted |
 | **[Y3](sync_y3_plan.md) (incl. S3a)** | M2 | `frt-net` (iroh direct + mDNS), `Profile::Sync`, broker person key + `SyncControl`, **S3a** (signed own changes + foreign commits in store), network join | Y2, S1, B3 (recommended after **S2**) | S2, B4 (broker loop/proto) | Plan written; D1–D10 accepted. Waiting on `sudo`, k8s test def |
 | **[Y4](sync_y4_plan.md)** | M2 | **Passing on changes of others (phase A), names (phase B)**, receipts, absent devices, log shortening, `LtHash16` copy comparison, moving the home, 6-partner mesh (1,000 devices) | Y3 | S3b, S5, Y5, O1 (phases C, D) | Plan written; D1–D9 proposed, waiting on you. O1 needs phase A, and U2 and B4 need phase B, so these two come first |
-| **[A2](app_a2_plan.md)** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | Phases A–C: A1, B2 (**can start now**). D, E: Y3 (phase C). F: S2 (phase D) | A3 | Phases A and B done ([results](app_a2_results.md)); D1–D9 accepted, D2 and D3 with changes |
+| **[A2](app_a2_plan.md)** | M2 | `frt test` with two simulated devices + `t.shuffle()`, `frt build` package compiler/signer | Phases A–C: A1, B2 (done). D, E: Y3 (phase C). F: S2 (phase D) | A3 | Phases A to C done ([results](app_a2_results.md)); D1–D9 accepted, D2 and D3 with changes |
 | **[U2](ui_u2_plan.md)** | M3 | UI service (`Profile::Ui`): Wayland windows/tabs/panes, subsurfaces, scrolling, popups, IME/clipboard/AccessKit, sync status, prompts UI, invite/pairing UI | Phases A–E: U1, B3, S2. F: contract of B4. G: Y3, Y4 (phase B) | U3, Y4 (phase G) | Plan written; D1–D11 accepted. Core (phases A–E) ready; waiting on a laptop with GNOME for Phase J |
 | **[B4](broker_b4_plan.md)** | M3 | Permission prompts, data-flow graph (sources -> drains -> audience), `PickFile`, `OpenPane` | B3, Y3 (space membership/audience), Y4 (phase B, for names) | Y3 (Phase F), B5, B6 | Plan written; D1–D9 accepted. Fixes the [contract with U2](broker_b4_plan.md#31-the-contract-with-the-ui-service) |
 | **A3** | M3 | Drafts, session state, 100 ms `Suspend`/`Stop` persistence, undo, `#[command(retry)]`, conflict surfacing, `done_when` status | A2, B3, Y3 (Y4 for `Received`) | A2, A4 | Not planned; coordinate staging/drafts with U3 |
@@ -117,7 +117,7 @@ flowchart TD
 - **Safe parallel prep for M2 (optional):**
   - Define Y3's Phase I Kubernetes test. Its decisions D1–D10 are accepted.
   - Run Y3's standalone, non-overlapping checks: Phase E.1 (iroh mDNS local discovery in network namespaces), Phase D (`frt-net/src/links.rs` pure state machine), or Phase B (`frt-sync` persisted key wraps & split snapshot).
-  - Run [A2](app_a2_plan.md) phases A–C (`frt new`, `frt build`, keys). They only need A1 and B2.
+  - [A2](app_a2_plan.md) phases A–C (`frt new`, `frt build`, keys) are done. They only needed A1 and B2.
   - Run [O1](server_o1_plan.md) phases A–B (the mailbox without devices). They are new crates.
   - **Do not** start Y3 Phases C or F until S2 is merged (shared edits in `writer.rs`, `store_host.rs`, `serve.rs`, and `broker.frt`).
 

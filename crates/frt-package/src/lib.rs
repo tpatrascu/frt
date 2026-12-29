@@ -19,6 +19,7 @@ pub mod path;
 pub mod project;
 pub mod unpack;
 pub mod verify;
+pub mod write;
 
 use std::fmt;
 use std::io;

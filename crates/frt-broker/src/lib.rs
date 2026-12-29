@@ -16,7 +16,7 @@ pub use install::{Choices, DatabaseChoice};
 pub use offer::{Offer, Update};
 mod pressure;
 pub mod process;
-mod queries_file;
+pub mod queries_file;
 pub mod serve;
 pub mod state;
 pub mod store_host;

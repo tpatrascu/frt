@@ -306,15 +306,7 @@ fn queries(fd: Option<FileFd>, db_name: &str, db_names: &[String]) -> Result<Que
         return Ok(Queries::default());
     };
     let text = read_sql(fd)?;
-    // Parsing and dropping a long, left-associative expression can need a deep stack.
-    thread::scope(|scope| {
-        thread::Builder::new()
-            .stack_size(256 << 20)
-            .spawn_scoped(scope, || queries_file::parse(&text, db_name, db_names))
-            .map_err(|e| e.to_string())?
-            .join()
-            .map_err(|_| "queries.sql parser failed")?
-    })
+    queries_file::on_deep_stack(|| queries_file::parse(&text, db_name, db_names))
 }
 
 fn schema(fd: FileFd) -> Result<AppSchema, String> {

@@ -42,7 +42,7 @@ fn tasks(app: &mut App) {
 
 An app depends on one crate, `frt`. It passes on the library, its macros, and the elements as `frt::ui`. The app can give it another name in its `Cargo.toml`.
 
-`frt build` compiles the program and finds in it [what the app needs](#23-what-the-app-needs).
+`frt build` compiles the program, finds in it [what the app needs](#23-what-the-app-needs), and [signs a package](#24-frt-build).
 
 ### 2.1 `frt.toml`
 
@@ -105,6 +105,33 @@ One key signs all apps of a publisher. It is in `~/.config/frt/publisher.key`, o
 - **`frt build` decides about the linker, not the app:** it sets `lto = "fat"`, one unit and `strip` for the profile `frt-package`, whatever `Cargo.toml` says. The library contains a mark that nobody can reach. If it is still in the program, the linker has kept too much, and the build stops.
 - **Tests run without this profile.** Their program also has queries that nobody uses, and gets numbers for them too.
 
+### 2.4 `frt build`
+
+```text
+$ frt build
+  needs    read tasks(space, id, title, done, owner)
+         + update tasks(owner)                         new: claim_task, src/commands.rs:21
+  queries  3 live, 1 other, 1 statement
+  signed   ed25519:9f3c… (Tasks 14)
+  target/frt/tasks-14.frt   6.1 MB
+```
+
+1. Whatever needs no program is checked first, so that a mistake is found at once: `frt.toml` with its conditions, the schemas, the files, and the version.
+2. It compiles the app, and reads its needs and queries from the program.
+3. **It checks the package with the function that the installer uses,** with exactly these needs as the rights. So a package that `frt build` has written is not refused later because of its queries.
+4. It signs the package. If anything was wrong before, there is none.
+
+| Option | Does |
+| --- | --- |
+| `--locked` | Fails if `frt.lock` or `Cargo.lock` is not up to date. For a build after a review |
+| `--again` | Allows a version that is not higher than that of the last package in `target/frt` |
+| `--verify other.frt` | Builds the app and compares every file with this package. It needs no key and writes nothing |
+
+- **`frt.lock` contains the needs and the `queries.sql`.** It belongs into version control. A review shows when an app asks for more, also if the reason is a new version of a library. The report marks what is new since then, with the first command or query that needs it.
+- **The same source gives the same package,** in any folder and on any computer with the same versions of Rust and its linker. The program contains no paths of the computer, and the package no times. For that, `frt build` sets the options of the compiler, so `RUSTFLAGS` does not count.
+- **The package contains** the program, `schema.sql`, the queries, and everything in `assets/`, `interfaces/` and `migrations/`, except files whose name begins with a dot. Links are refused.
+- **Hints are not errors:** an app without a test, `delete` without a reason in `frt.toml`, a program above 30 MB, and an [expensive live query](frt_store.md#41-at-installation).
+
 **Threads.** The library starts three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
 
 ## 3. Queries
@@ -126,6 +153,8 @@ The macro asks fdb's parser at compile time, using `schema.sql`. Wrong names and
 `query!` is the same without following changes, for a search or an export. Its result arrives as a stream.
 
 **Rules that the macro enforces:** a live query needs a key that is unique, as far as `schema.sql` shows it, and `ORDER BY` without `LIMIT` is refused, with a hint to use `order:` instead. The reason is in the [runtime design](frt_design_v1.md#93-drawing-and-widgets). A total has only one row, so its key can be empty: `key: ()`.
+
+**Comments in SQL** are only in the source. The program and `queries.sql` do not have them.
 
 **All columns have names.** `SELECT *`, `t.*` and `NATURAL JOIN` are refused, also in statements. Otherwise a column that is added later would become a need by itself. `count(*)` is possible.
 

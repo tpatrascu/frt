@@ -29,6 +29,7 @@ publish = false
 [workspace.dependencies]
 frt-app = { path = "crates/frt-app" }
 frt-app-macros = { path = "crates/frt-app-macros" }
+frt-broker = { path = "crates/frt-broker" }
 frt-app-schema = { path = "crates/frt-app-schema" }
 frt-ipc = { path = "crates/frt-ipc" }
 frt-items = { path = "crates/frt-items" }

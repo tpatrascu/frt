@@ -3,6 +3,7 @@
 
 use std::io::Cursor;
 
+use frt_package::write::write_manifest;
 use frt_package::{
     DatabaseNeed, DatabaseRef, DatabaseSource, MAX_APP_NAME_CHARS, MAX_DB_NAME_LEN,
     MAX_MANIFEST_BYTES, ManifestErrorKind, NeedDelta, NeedVerb, NeedsChange, OutsideDecl,
@@ -120,6 +121,41 @@ optional = ["3d", "notifications"]   # also possible: "jit", "background"
     );
 
     let m = parse_manifest(&text).expect("spec Tasks manifest must parse");
+    let written = format!(
+        r#"[app]
+name = "Tasks"
+publisher = "{pk}"
+version = 14
+runtime = 1
+
+[database.tasks]
+defines = "schema.sql"
+needs = [
+    "read tasks(space, id, title, done) where not archived",
+    "insert tasks(space, id, title, done)",
+    "update tasks(title, done)",
+    "delete tasks",
+    "read lists(space, id, name)",
+]
+optional = [
+    "own queries",
+]
+
+[[provides]]
+interface = "share.Receive"
+
+[[wants]]
+interface = "select.Object"
+optional = true
+
+[rights]
+optional = [
+    "3d",
+    "notifications",
+]
+"#
+    );
+    assert_eq!(write_manifest(&m).unwrap(), written);
     assert_eq!(m.app.name, "Tasks");
     assert_eq!(m.app.publisher, key.verifying_key().to_bytes());
     assert_eq!(m.app.version, 14);
@@ -1725,6 +1761,10 @@ optional = ["3d", "notifications", "background"]
 [[outside]]
 server = "https://calendar.example.com"
 optional = true
+
+[reasons]
+"delete tasks" = "Removes \"finished\" tasks \\ \u00e4"
+"jit" = "Runs your formulas"
 "#
     );
     let golden_parsed = parse_manifest(&golden).expect("golden seed must parse");
@@ -1808,6 +1848,7 @@ optional = true
                 str_buf.push_str(TOKENS[rng.usize(TOKENS.len())]);
             }
             if let Ok(m) = parse_manifest(&str_buf) {
+                write_manifest(&m).unwrap();
                 let _ = m.check_runtime_support();
                 for db in &m.databases {
                     let _ = db.needed_table_grants();
@@ -1888,6 +1929,7 @@ optional = true
         }
 
         if let Ok(parsed) = parse_manifest_bytes(&mutated) {
+            write_manifest(&parsed).unwrap();
             let _ = parsed.check_runtime_support();
             let _ = compare_needs(&golden_parsed, &parsed);
             for db in &parsed.databases {
