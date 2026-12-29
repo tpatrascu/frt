@@ -1262,6 +1262,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "frt-net"
+version = "0.1.0"
+dependencies = [
+ "frt-sync",
+ "getrandom 0.4.4",
+ "iroh",
+ "n0-watcher",
+ "netwatch",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
 name = "frt-package"
 version = "0.1.0"
 dependencies = [

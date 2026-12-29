@@ -21,6 +21,7 @@ members = [
     "crates/frt-ui",
     "crates/frt-box",
     "crates/frt-server",
+    "crates/frt-net",
 ]
 
 [workspace.package]

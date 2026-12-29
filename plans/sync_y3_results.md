@@ -157,3 +157,59 @@ Giving a new key to 1,000 devices takes 235 ms and 262 KB.
 | `a_receiver_that_never_reads_is_limited` of `frt-store`, `a_store_that_must_be_opened_again_accepts_no_app` of the broker | Failed next to other tests. Pass three times out of three alone |
 
 Not run: the tests that are ignored by default, which are mostly measurements.
+
+## E, step 1 — Announcements in the local network
+
+**Built** on 2026-12-29 on the branch `sync-y3-e1`, before phases C and D, which it does not need. The rest of phase E is open.
+
+**Decided: we announce with a packet of our own,** as the plan foresaw for this result. The package for iroh keeps to the settings of [D7](sync_y3_plan.md#4-decisions), but does not find anybody in three of the cases tested.
+
+### What was measured
+
+Two programs, each in a network namespace of its own, connected by a virtual switch. "Never" means within 45 s:
+
+| Case | `iroh-mdns-address-lookup` 0.6.1 | Our packet |
+| --- | --- | --- |
+| Default route through the shared network | 1.1 s | Both within 1.1 s |
+| **No default route,** such as two computers and one cable | **Never** | Both within 1.1 s |
+| **The default route leads into another network,** such as a VPN | **Never** | Both within 1.1 s |
+| **Only link-local IPv6** | **Never** | 2.0 s, of which the kernel needs more than 1 s to check its address |
+| The other device already asks only every 30 s | 1.0 s | 7 to 23 ms |
+| Both ask only every 30 s from the start | 31 s | Does not happen, every start asks often |
+| Moving to another network | Not measured | 1.0 s at most |
+| 30% of all packets are lost | Not measured | 2.0 s at most |
+
+In the three cases, the package sent no packet at all. It uses the interface of the default route, and has no setting for another one. The library below it (`swarm-discovery`) has one, but only for IPv4. Using that library directly was not measured.
+
+**The long interval is not a problem** for either of them, because a new device asks and the others answer.
+
+### What there is now
+
+- **`frt-net`,** the new crate, with `announce.rs`. Its iroh is only used by the test program so far.
+- **The packet** has 107 bytes: connection key, port, whether the sender asks for answers, and a signature. The address is the one that it came from, and it counts only if it belongs to the same network. So nobody can use a packet to direct others at a computer elsewhere.
+- **One socket for each network,** found again after each change. It uses the multicast addresses of mDNS with port 47271, because switches always pass on `224.0.0.x`.
+- **Pauses** as in step 4 of the plan: every 1 s for 30 s after a start or a change of network, then every 30 s. Measured with two devices: 117 and 118 packets in the first 30 s, then 4 in 30 s.
+- **Only known devices** are reported and get an answer. At most one packet per second and network, whatever others ask, and at most 100 signatures are checked per second.
+- **`tests/net/announce.sh`** tests eight cases next to each other, in 70 s. It needs root and removes everything at the end.
+
+### What the next steps have to know
+
+- **Step 2: iroh 1.7.0 cannot answer a link-local address.** It forgets the interface, and the kernel refuses the packet (`EINVAL`). With a socket that is bound to the link-local address, connecting works and takes 3 ms. Without one, two devices that have only such addresses find each other but do not connect. With IPv4 or other IPv6 addresses, everything works.
+- **Step 4 is mostly done.** `Announcer::restart` is for waking up: `netwatch` recognizes sleep by a clock that stands still during sleep on Linux. I read this in its code and did not test it. A change of network is noticed without it.
+- **Step 5** can use `is_virtual`, the list of interfaces that are left out.
+- **Phase D:** `Event::Found` comes with every announcement, not only with the first. `links.rs` has to ignore those that change nothing.
+- **Phase F:** the sandbox has to allow the settings for multicast (`setsockopt`), and `getrandom`.
+- **Joining:** the owner does not know the new device yet, so it does not answer. The new device hears the owner after 30 s at most, if the addresses in the invitation do not work.
+
+**Not checked:** real Wi-Fi, firewalls, and switches that filter multicast.
+
+### Verification (E, step 1)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| `tests/net/announce.sh` | Passes. In the first run, only connecting with link-local IPv6 failed, as described above. The script now requires only finding for this case |
+| Tests of `frt-net` | 9 pass in a debug build. They use only loopback |
+| Tests of `frt-sync` | 160 pass in a release build |
+
+Not run: the tests of the other crates and the random runs. The only change outside of `frt-net` is a new constant in `crypto.rs`.

@@ -125,7 +125,7 @@ None of this is tested with more than a few copies in one process.
 
 **Decided: iroh, without its public servers.** Its usual setting (`presets::N0`) contacts them for addresses and relays. The runtime would then depend on a server without the user knowing. So it starts from `presets::Minimal` with `RelayMode::Disabled`, and knows only these ways:
 
-1. **Local network,** with announcements there (off by default in iroh, a separate package).
+1. **Local network,** with announcements there: a small signed packet of our own in every local network. The package for iroh finds nobody [without a default route](../plans/sync_y3_results.md#e-step-1--announcements-in-the-local-network).
 2. **Known addresses** of the members' devices, which are exchanged within the space.
 3. **Relays that the team has chosen,** if any: a [server](frt_server.md#4-server-for-the-mailbox), or a member's device that is reachable from outside.
 

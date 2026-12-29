@@ -4,7 +4,7 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A and B are done. Members can remove their own devices since then
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A and B are done, and step 1 of phase E. Members can remove their own devices since then
 - **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
 - **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)). `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29
@@ -86,8 +86,8 @@ I read the code at `26d0dba` and wrote a small program with iroh 1.7.0, on this 
 
 **Not checked**
 
-- **Announcements in the local network.** In a sandbox with only a loopback interface, the two programs did not find each other, and I did not want to announce anything in your network. Phase E begins with this.
-- **A test network on one computer.** A normal user cannot create one here: AppArmor refuses virtual network cables, also inside `bwrap`.
+- ~~Announcements in the local network~~: checked in [step 1 of phase E](sync_y3_results.md#e-step-1--announcements-in-the-local-network).
+- **A test network on one computer.** A normal user cannot create one here: AppArmor refuses virtual network cables, also inside `bwrap`. With `sudo` it works.
 - Changes of network, sleep, IPv6 between computers, firewalls, and whether joining works while the owner's device is not the home.
 
 ## 3. Structure
@@ -104,6 +104,7 @@ frt/crates/
     sync.rs                new: one Session per space, on the writer thread
     writer.rs, own.rs      signed own changes, real spaces, governance instead of set_role
   frt-net/                 new crate, the only one with iroh and tokio
+    src/announce.rs        finds devices in the local network (done)
     src/links.rs           rules: whom to connect, when, what to pass on. Pure: event and time in, actions out
     src/wire.rs            streams, parts, limits before a store sees anything
     src/node.rs            iroh does what links.rs says
@@ -279,10 +280,10 @@ SpaceState {
 
 ## 9. E — iroh
 
-1. **First: announcements.** Two programs in two network namespaces, with the settings of [D7](#4-decisions). If they do not find each other, or not with a longer interval, we write this small part ourselves: one signed UDP packet to a multicast address. Decide that before anything else is built on it.
-2. `node.rs`: `presets::Minimal`, `RelayMode::Disabled`, own `ALPN` (`frt/sync/1`), own service name, no `portmapper`, no report about the network, no proxy from the environment.
+1. **First: announcements.** Two programs in two network namespaces, with the settings of [D7](#4-decisions). If they do not find each other, or not with a longer interval, we write this small part ourselves: one signed UDP packet to a multicast address. Decide that before anything else is built on it. **Done: [we write it ourselves](sync_y3_results.md#e-step-1--announcements-in-the-local-network),** because iroh's package finds nobody without a default route.
+2. `node.rs`: `presets::Minimal`, `RelayMode::Disabled`, own `ALPN` (`frt/sync/1`), one more socket for each link-local IPv6 address, no `portmapper`, no report about the network, no proxy from the environment.
 3. **Only one function creates the endpoint.** A test checks its settings, and that `presets::N0` and the name `iroh.link` do not occur in our code. Another checks the enabled features with `cargo tree`.
-4. Announcements: every 1 s for the first 30 s after a start or a change of network, then every 30 s.
+4. Announcements: every 1 s for the first 30 s after a start or a change of network, then every 30 s. **Done in step 1.** After sleep, call `Announcer::restart`.
 5. Addresses of the own contact: those of the interfaces, without Docker and other virtual ones, plus one that the user has entered. A new `Contact` only after they were stable for 5 s.
 6. Streams as in [D4](#4-decisions): length, then the message. A length above `MAX_MESSAGE_BYTES` ends the connection before memory is reserved.
 
