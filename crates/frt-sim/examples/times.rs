@@ -21,9 +21,7 @@ use frt_sync::crypto::{
     ConnectionSecret, DOMAIN_ENVELOPE, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
     aead_open, aead_seal, hpke_seal, space_tag,
 };
-use frt_sync::envelope::{
-    Envelope, EpochKeyPackage, OrderBatch, OrderedItem, wrap_epoch_key_for_devices,
-};
+use frt_sync::envelope::{Envelope, EpochKeyPackage, OrderBatch, OrderedItem, WrappedKey};
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, LogPayload, Role};
 use frt_sync::hash::{LtHash16, after_entry};
@@ -403,11 +401,7 @@ fn receive(setup: &Setup) -> Result<()> {
         let k = keys();
         let device = Device::open(setup, k.device, dir, cache_mib, true)?;
         println!("cache of {cache_mib} MiB");
-        let mut session = Session::with_flood_config(
-            device.member(),
-            secret_for(device.id),
-            bench_flood_config(),
-        );
+        let mut session = session_for(&device);
         session.connect(&device.store.space(SPACE), k.home)?;
         let mut own = 0;
         // The entries rename each row only once.
@@ -456,12 +450,15 @@ fn receive(setup: &Setup) -> Result<()> {
     Ok(())
 }
 
+fn session_for(device: &Device) -> Session {
+    let schema = Arc::new(device.member().schema.clone());
+    Session::with_flood_config(schema, SPACE, secret_for(device.id), bench_flood_config())
+}
+
 /// Two devices talk until nobody has anything more to say.
 fn exchange(home: &Device, device: &Device) -> Result<(Duration, Duration, Duration)> {
     let k = keys();
-    let mut sessions = [home, device].map(|side| {
-        Session::with_flood_config(side.member(), secret_for(side.id), bench_flood_config())
-    });
+    let mut sessions = [home, device].map(|side| session_for(side));
     let mut messages = VecDeque::new();
     let mut times = [Duration::ZERO; 2];
     let mut longest = Duration::ZERO;
@@ -515,8 +512,7 @@ fn absent_with_batch_size(setup: &Setup, batch_size: u64, own_counts: &[u64]) ->
     let batches = 10_000 / batch_size;
     for &own in own_counts {
         let home = Device::new(setup, k.home, true)?;
-        let mut home_session =
-            Session::with_flood_config(home.member(), secret_for(home.id), bench_flood_config());
+        let mut home_session = session_for(&home);
         // Load home's log (unsynced during fixture build would distort nothing, but we keep
         // sync=true to match Y1; for batch_size=1 pack 500 single-item envelopes per Changes
         // message so home creates 10,000 separate envelopes and 10,000 OrderBatches cleanly).
@@ -601,14 +597,11 @@ fn offline(setup: &Setup) -> Result<()> {
                 row_hash: frt_sync::hash::LtHash16::new().digest(),
                 checkpoint: None,
                 seen: Default::default(),
+                contacts: Default::default(),
             }),
         )
         .encode();
-        let mut session = Session::with_flood_config(
-            device.member(),
-            secret_for(device.id),
-            bench_flood_config(),
-        );
+        let mut session = session_for(&device);
         let mut times = Vec::new();
         for _ in 0..5 {
             times.push(device.handle(&mut session, &have)?.0);
@@ -702,11 +695,7 @@ fn large(setup: &Setup) -> Result<()> {
         ("1,900 long texts", setup.change(notes.collect())?),
     ] {
         let device = Device::new(setup, k.device, true)?;
-        let mut session = Session::with_flood_config(
-            device.member(),
-            secret_for(device.id),
-            bench_flood_config(),
-        );
+        let mut session = session_for(&device);
         let message = device.entries(vec![change.clone()])?;
         let bytes = message.len();
         let (time, _) = device.handle(&mut session, &message)?;
@@ -742,11 +731,7 @@ fn long_rows(setup: &Setup) -> Result<()> {
     let text = "x".repeat(TEXT);
     for count in [30, 400] {
         let device = Device::new(setup, k.device, false)?;
-        let mut session = Session::with_flood_config(
-            device.member(),
-            secret_for(device.id),
-            bench_flood_config(),
-        );
+        let mut session = session_for(&device);
         for from in (0..count).step_by(5) {
             let notes = (from..from + 5).map(|row| setup.note(row, &text)).collect();
             let message = device.entries(vec![setup.change(notes)?])?;
@@ -899,23 +884,24 @@ fn crypto() -> Result<()> {
     for round in 0..5 {
         let t0 = Instant::now();
         let new_key = EpochKey::generate()?;
-        let pkgs = wrap_epoch_key_for_devices(SPACE, 2, &new_key, &owner, &recipients)?;
-        let wire = WireMessage::sign(
-            &dev,
-            Message::KeyWrap(KeyWrap {
+        // The home seals the key for each device that asks, in a message of its own.
+        let mut messages = Vec::with_capacity(recipients.len());
+        for &(device, x25519) in &recipients {
+            let wrap = KeyWrap {
                 space_tag: old_tag,
-                packages: pkgs.clone(),
-            }),
-        )
-        .encode();
+                key: WrappedKey::seal(SPACE, &new_key, device, x25519)?,
+                notices: vec![],
+            };
+            messages.push(WireMessage::sign(&dev, Message::KeyWrap(wrap)).encode());
+        }
         let dt = t0.elapsed();
         rot_times.push(dt);
         if round == 0 {
-            total_wire_bytes = wire.len();
-            total_pkg_bytes = pkgs.len() * EpochKeyPackage::ENCODED_LEN;
+            total_wire_bytes = messages.iter().map(Vec::len).sum();
+            total_pkg_bytes = recipients.len() * WrappedKey::ENCODED_LEN;
             let s = sample_recipient_secret.as_ref().unwrap();
-            let my_pkg = pkgs.iter().find(|p| p.device == s.public()).unwrap();
-            assert_eq!(my_pkg.open(s)?, new_key);
+            let sealed = WrappedKey::seal(SPACE, &new_key, s.public(), s.x25519_public())?;
+            assert_eq!(sealed.open(SPACE, s)?, new_key);
         }
     }
     println!(
@@ -1064,8 +1050,12 @@ fn join_bench(setup: &Setup) -> Result<()> {
         }
 
         // Create and redeem invitation so donor has a signed HomeCheckpoint + active joiner.
-        let mut donor_session =
-            Session::with_flood_config(donor_member, donor_dev.clone(), bench_flood_config());
+        let mut donor_session = Session::with_flood_config(
+            Arc::new(setup.schema.clone()),
+            SPACE,
+            donor_dev.clone(),
+            bench_flood_config(),
+        );
         let invite = create_invitation(
             &mut donor_store.space(SPACE),
             SPACE,
@@ -1093,7 +1083,7 @@ fn join_bench(setup: &Setup) -> Result<()> {
             &req,
             0,
         )?;
-        assert!(admission.response.accepted);
+        assert!(admission.response.accepted());
 
         // Open joiner with another active space (`OTHER_SPACE = 2`) that receives concurrent writes!
         let joiner_db = open(&joiner_dir.0, 16, true)?;
@@ -1169,8 +1159,8 @@ fn join_bench(setup: &Setup) -> Result<()> {
 
         let total_begin = Instant::now();
         let stats = join_from_donor(
-            &donor_store,
-            &joiner_store,
+            (&donor_store, &donor_dir.0),
+            (&joiner_store, &joiner_dir.0),
             &joiner_dev,
             &admission.response,
             JoinHooks::default(),

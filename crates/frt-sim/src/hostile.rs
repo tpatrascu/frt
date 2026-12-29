@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use frt_sync::apply::{Outcome, Reason};
 use frt_sync::change::{Change, Op, Step};
 use frt_sync::crypto::{
-    DOMAIN_ENVELOPE, DeviceKey, DeviceSecret, EpochKey, PersonSecret, Signature, space_tag,
+    DOMAIN_ENVELOPE, DeviceKey, DeviceSecret, EpochKey, PersonSecret, Signature, SpaceTag,
+    space_tag,
 };
-use frt_sync::envelope::{Envelope, EpochKeyPackage, HomeCheckpoint, OrderBatch, OrderedItem};
+use frt_sync::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem, WrappedKey};
 use frt_sync::errors::{Error, Stop};
 use frt_sync::exchange::Session;
 use frt_sync::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
@@ -83,16 +84,16 @@ impl Actors {
     }
 }
 
-struct Node<'a> {
-    _dir: TempDir,
+struct Node {
+    dir: TempDir,
     store: FdbStore,
-    session: Session<'a>,
+    session: Session,
     id: DeviceKey,
 }
 
-impl<'a> Node<'a> {
+impl Node {
     fn new(
-        schema: &'a Schema,
+        schema: &Schema,
         secret: &DeviceSecret,
         home: DeviceKey,
         members: BTreeMap<frt_sync::crypto::PersonKey, Role>,
@@ -111,9 +112,10 @@ impl<'a> Node<'a> {
         member
             .create_with_roster(&mut store.space(SPACE), home, members, devices, epoch_key)
             .unwrap();
-        let session = Session::with_flood_config(member, secret.clone(), flood);
+        let session =
+            Session::with_flood_config(Arc::new(schema.clone()), SPACE, secret.clone(), flood);
         Self {
-            _dir: dir,
+            dir,
             store,
             session,
             id,
@@ -144,7 +146,7 @@ fn task_key(id: u64) -> Key {
     Key(vec![Value::UInt64(SPACE), Value::UInt64(id)])
 }
 
-fn settle_all(nodes: &mut [Node<'_>]) {
+fn settle_all(nodes: &mut [Node]) {
     let mut q: VecDeque<(DeviceKey, Vec<u8>)> = VecDeque::new();
     let ids: Vec<DeviceKey> = nodes.iter().map(|n| n.id).collect();
     for (i, node) in nodes.iter_mut().enumerate() {
@@ -341,7 +343,7 @@ pub fn writer_cannot_run_owner_governance() -> Result<(), String> {
         },
         GovOp::RemoveMember {
             person: a.owner_p.public(),
-            new_epoch: 2,
+            new_tag: SpaceTag([2; 32]),
         },
     ];
     for (idx, op) in evil_ops.into_iter().enumerate() {
@@ -661,6 +663,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
             row_hash: Hash([0x88; 32]),
             checkpoint: Some(fake_cp),
             seen: BTreeMap::from([(a.ana_d.public(), 999)]),
+            contacts: BTreeMap::new(),
         }),
     );
     let spoofed_have_row_seen = WireMessage::sign(
@@ -674,6 +677,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
             row_hash: Hash([0x77; 32]),
             checkpoint: Some(real_cp),
             seen: BTreeMap::from([(a.ana_d.public(), 999), (a.home_d.public(), 999)]),
+            contacts: BTreeMap::new(),
         }),
     );
     let spoofed_high_log = WireMessage::sign(
@@ -687,6 +691,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
             row_hash: Hash([0x55; 32]),
             checkpoint: None,
             seen: BTreeMap::new(),
+            contacts: BTreeMap::new(),
         }),
     );
     let fake_env = Envelope::seal(
@@ -1130,15 +1135,8 @@ pub fn flooding_device_is_rate_limited_and_removed_by_owner() -> Result<(), Stri
         a.bob_p.public(),
     )
     .map_err(|e| e.to_string())?;
-    if removal.new_epoch != 2 {
-        return Err("epoch did not rotate on flooder removal".into());
-    }
-    if removal
-        .key_wraps
-        .iter()
-        .any(|p| p.device == a.bob_d.public())
-    {
-        return Err("flooder received new epoch key wrap".into());
+    if !removal.notices.keys().eq([&a.bob_d.public()]) {
+        return Err("only the flooder should be told that it was removed".into());
     }
     let mut pair = [home, ana];
     settle_all(&mut pair);
@@ -1373,18 +1371,11 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     if tag1 == tag2 {
         return Err("space_tag did not change after epoch rotation".into());
     }
-    if removal
-        .key_wraps
-        .iter()
-        .any(|p| p.device == a.bob_d.public())
-    {
-        return Err("removed member was included in new epoch KeyWrap list".into());
-    }
-    // Bob cannot HPKE-open Ana's key wrap package either.
-    for pkg in &removal.key_wraps {
-        if pkg.open(&a.bob_d).is_ok() {
-            return Err("removed member unwrapped another device's KeyWrap".into());
-        }
+    // Bob cannot open the key that Ana gets.
+    let key = &removal.new_epoch_key;
+    let for_ana = WrappedKey::seal(SPACE, key, a.ana_d.public(), a.ana_d.x25519_public()).unwrap();
+    if for_ana.open(SPACE, &a.bob_d).is_ok() {
+        return Err("removed member unwrapped another device's KeyWrap".into());
     }
 
     // Settle Home & Ana (Bob is now excluded).
@@ -1499,15 +1490,8 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     }
 
     // Non-owner Ana cannot forge a KeyWrap or RemovedNotice targeting Home.
-    let fake_kw = EpochKeyPackage::seal(
-        SPACE,
-        3,
-        &EpochKey::from_bytes([0xee; 32]),
-        &a.ana_p,
-        home.id,
-        a.home_d.x25519_public(),
-    )
-    .unwrap();
+    let fake_key = EpochKey::from_bytes([0xee; 32]);
+    let fake_kw = WrappedKey::seal(SPACE, &fake_key, home.id, a.home_d.x25519_public()).unwrap();
     home.session
         .handle(
             &mut home.store.space(SPACE),
@@ -1515,7 +1499,8 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
                 &a.ana_d,
                 Message::KeyWrap(KeyWrap {
                     space_tag: tag2,
-                    packages: vec![fake_kw],
+                    key: fake_kw,
+                    notices: vec![],
                 }),
             ),
         )
@@ -1523,7 +1508,7 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     if home.store.space(SPACE).epochs().unwrap().contains_key(&3) {
         return Err("non-owner forged KeyWrap was installed".into());
     }
-    let fake_rn = RemovedNotice::sign(&a.ana_p, SPACE, tag2, 3, None, Some(home.id)).unwrap();
+    let fake_rn = RemovedNotice::sign(&a.ana_p, SPACE, home.id);
     home.session
         .handle(
             &mut home.store.space(SPACE),
@@ -1566,7 +1551,7 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
         NOW_SECS,
     )
     .map_err(|e| e.to_string())?;
-    if !adm.response.accepted {
+    if !adm.response.accepted() {
         return Err("valid invitation was not accepted".into());
     }
     // Second redemption of same invite MUST fail!
@@ -1586,7 +1571,7 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
         NOW_SECS,
     )
     .unwrap();
-    if adm2.response.accepted {
+    if adm2.response.accepted() {
         return Err("invitation was redeemed twice".into());
     }
 
@@ -1603,8 +1588,8 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     let j_dir = TempDir::new();
     let j_store = open(j_dir.path(), &schema).unwrap();
     join_from_donor(
-        &ana.store,
-        &j_store,
+        (&ana.store, ana.dir.path()),
+        (&j_store, j_dir.path()),
         &joiner_d,
         &adm.response,
         JoinHooks::default(),
@@ -1652,25 +1637,20 @@ pub fn removed_member_cannot_decrypt_new_epoch_or_apply_changes() -> Result<(), 
     let j2_dir = TempDir::new();
     let j2_store = open(j2_dir.path(), &schema).unwrap();
     let abort = join_from_donor(
-        &home.store,
-        &j2_store,
+        (&home.store, home.dir.path()),
+        (&j2_store, j2_dir.path()),
         &j2_d,
         &adm_j2.response,
         JoinHooks {
-            on_donor_chunk: Some(Box::new(move |idx| {
+            on_donor_frame: Some(Box::new(move |idx| {
                 if idx == 1 && !fired_c.swap(true, Ordering::SeqCst) {
                     let st = FdbStore::open_unsynced(Arc::clone(&donor_db), schema_c.clone())?;
-                    let m = Member {
-                        schema: &schema_c,
-                        space: SPACE,
-                        device: home_d_c.public(),
-                    };
-                    let mut s = Session::new(m, home_d_c.clone());
+                    let mut s = Session::new(Arc::new(schema_c.clone()), SPACE, home_d_c.clone());
                     let _ = remove_member(&mut s, &mut st.space(SPACE), &owner_p_c, j2_pub)?;
                 }
                 Ok(())
             })),
-            on_import_portion: None,
+            ..JoinHooks::default()
         },
     );
     if abort.is_ok() {

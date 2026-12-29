@@ -6,7 +6,7 @@
 - **Database:** the latest `main` of `fdb`, on the server too
 - **Results:** record them in `server_o1_results.md` in this directory
 - **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says
-- **Waiting on you:** for phase G a rented computer with a public address, and `sudo` for the test network, as in Y3
+- **Waiting on you:** for phase G a rented computer with a public address. `sudo` for the test network is allowed, as in Y3
 
 ## 1. Goal
 

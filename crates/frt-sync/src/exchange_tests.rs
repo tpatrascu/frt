@@ -2,11 +2,13 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use crate::apply::Outcome;
 use crate::change::{Change, Step};
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret, space_tag};
-use crate::envelope::{Envelope, EpochKeyPackage, HomeCheckpoint, OrderBatch, OrderedItem};
+use crate::contact::Contact;
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag, space_tag};
+use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem, WrappedKey};
 use crate::errors::{Error, Result, Stop};
 use crate::exchange::{Outgoing, Session};
 use crate::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
@@ -16,7 +18,7 @@ use crate::limits::FloodConfig;
 use crate::message::{
     Changes, Entries, Have, KeyWrap, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
-use crate::ordered::{Entry, MIN_PORTION, Member};
+use crate::ordered::{Entry, MIN_PORTION, Member, Rotation};
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::test_tables::{
     NOTE, TASKS, TITLE, delete, insert, schema, task, task_key, text, update,
@@ -75,7 +77,7 @@ struct Letter {
 struct World<'a, T> {
     schema: &'a Schema,
     txs: Vec<T>,
-    sessions: Vec<Session<'a>>,
+    sessions: Vec<Session>,
     letters: VecDeque<Letter>,
 }
 
@@ -87,15 +89,8 @@ fn change(steps: Vec<Step>) -> Change {
     Change::new(&schema(), steps).unwrap()
 }
 
-fn session(schema: &Schema, device: DeviceKey) -> Session<'_> {
-    Session::new(
-        Member {
-            schema,
-            space: 7,
-            device,
-        },
-        secret_of(device),
-    )
+fn session(schema: &Schema, device: DeviceKey) -> Session {
+    Session::new(Arc::new(schema.clone()), 7, secret_of(device))
 }
 
 fn in_memory(schema: &Schema) -> World<'_, MemTx<'_>> {
@@ -546,12 +541,7 @@ fn assert_stopped(world: &mut World<MemTx>, device: DeviceKey, stop: Stop) {
     assert_eq!(world.meta(device).stopped, Some(stop));
     let before = world.txs[at].rows().clone();
     // Also after a restart.
-    let member = Member {
-        schema: world.schema,
-        space: 7,
-        device,
-    };
-    let mut again = Session::new(member, secret_of(device));
+    let mut again = session(world.schema, device);
     let tx = &mut world.txs[at];
     let local = again.local(tx, &change(vec![insert(9, "z")]));
     assert_eq!(local, Err(Error::Stop(stop)));
@@ -1004,6 +994,21 @@ impl Tx for Failing<'_> {
         self.inner.invites()
     }
 
+    fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>> {
+        self.call()?;
+        self.inner.new_keys()
+    }
+
+    fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+        self.call()?;
+        self.inner.removals()
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
+        self.call()?;
+        self.inner.contacts()
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.call()?;
         self.inner.write(difference, records)
@@ -1133,6 +1138,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             row_hash: Hash([0x88; 32]),
             checkpoint: Some(fake_cp),
             seen: BTreeMap::from([(ana, 999), (home, 999)]),
+            contacts: BTreeMap::new(),
         }),
     );
 
@@ -1148,6 +1154,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             row_hash: Hash([0x77; 32]),
             checkpoint: Some(real_cp),
             seen: BTreeMap::from([(ana, 999), (home, 999)]),
+            contacts: BTreeMap::new(),
         }),
     );
 
@@ -1163,6 +1170,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             row_hash: Hash([0x55; 32]),
             checkpoint: None,
             seen: BTreeMap::new(),
+            contacts: BTreeMap::new(),
         }),
     );
 
@@ -1215,6 +1223,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             row_hash: Hash([0x11; 32]),
             checkpoint: Some(real_cp),
             seen: BTreeMap::new(),
+            contacts: BTreeMap::new(),
         }),
     );
     forged_wire.from = home;
@@ -1273,15 +1282,8 @@ fn flooding_device_is_rate_limited_while_honest_devices_proceed() {
         max_in_flight_bytes: 100_000,
         max_changes_per_round: 50,
     };
-    world.sessions[index(home)] = Session::with_flood_config(
-        Member {
-            schema: &schema,
-            space: 7,
-            device: home,
-        },
-        secret_of(home),
-        cfg,
-    );
+    world.sessions[index(home)] =
+        Session::with_flood_config(Arc::new(schema.clone()), 7, secret_of(home), cfg);
     world.connect(home, ana);
     world.settle().unwrap();
 
@@ -1327,9 +1329,9 @@ fn flooding_device_is_rate_limited_while_honest_devices_proceed() {
 }
 
 /// Epoch rotation via `RemoveMember` + HPKE `KeyWrap` delivers epoch 2 key to Ana, rejects
-/// non-owner `KeyWrap`s and non-owner `RemovedNotice`s, and excludes Bob from epoch 2.
+/// other keys and non-owner `RemovedNotice`s, and excludes Bob from epoch 2.
 #[test]
-fn epoch_rotation_key_wrap_and_removed_notice_enforce_owner_authority() {
+fn only_the_removal_in_the_log_decides_about_the_key_and_the_notice() {
     let (people, devices) = test_keys();
     let owner_person = &people[0];
     let ana_person = &people[1];
@@ -1344,14 +1346,16 @@ fn epoch_rotation_key_wrap_and_removed_notice_enforce_owner_authority() {
 
     // Non-owner (Ana) cannot inject a fake KeyWrap or fake RemovedNotice.
     let fake_key = EpochKey::from_bytes([0xee; 32]);
-    let fake_pkg =
-        EpochKeyPackage::seal(7, 2, &fake_key, ana_person, bob, devices[2].x25519_public())
-            .unwrap();
+    let fake = |to: usize| {
+        let device = &devices[to];
+        WrappedKey::seal(7, &fake_key, device.public(), device.x25519_public()).unwrap()
+    };
     let fake_kw = WireMessage::sign(
         &devices[1],
         Message::KeyWrap(KeyWrap {
             space_tag: tag1,
-            packages: vec![fake_pkg],
+            key: fake(2),
+            notices: vec![],
         }),
     );
     world
@@ -1363,7 +1367,7 @@ fn epoch_rotation_key_wrap_and_removed_notice_enforce_owner_authority() {
         .unwrap();
     assert!(!world.txs[index(bob)].epochs().unwrap().contains_key(&2));
 
-    let fake_notice = RemovedNotice::sign(ana_person, 7, tag1, 2, None, Some(bob)).unwrap();
+    let fake_notice = RemovedNotice::sign(ana_person, 7, bob);
     let fake_rn = WireMessage::sign(&devices[1], Message::RemovedNotice(fake_notice));
     world
         .deliver(&Letter {
@@ -1376,12 +1380,11 @@ fn epoch_rotation_key_wrap_and_removed_notice_enforce_owner_authority() {
 
     // Owner removes Bob and rotates to epoch 2 with fresh key2.
     let key2 = EpochKey::from_bytes([0x22; 32]);
-    let pkg_ana =
-        EpochKeyPackage::seal(7, 2, &key2, owner_person, ana, devices[1].x25519_public()).unwrap();
-    let notice_bob =
-        RemovedNotice::sign(owner_person, 7, tag1, 2, Some(bob_person.public()), None).unwrap();
-    world.sessions[index(home)].queue_key_wraps([pkg_ana]);
-    world.sessions[index(home)].queue_removed_notice(bob, notice_bob.clone());
+    let notice_bob = RemovedNotice::sign(owner_person, 7, bob);
+    let rotation = Rotation {
+        key: key2.clone(),
+        notices: BTreeMap::from([(bob, notice_bob.clone())]),
+    };
 
     let remove_op = SignedGovOp::sign(
         7,
@@ -1390,11 +1393,11 @@ fn epoch_rotation_key_wrap_and_removed_notice_enforce_owner_authority() {
         1,
         GovOp::RemoveMember {
             person: bob_person.public(),
-            new_epoch: 2,
+            new_tag: space_tag(&key2, 7),
         },
     );
     let (applied, msgs) = world.sessions[index(home)]
-        .local_gov_with_epoch_key(&mut world.txs[index(home)], &remove_op, Some(key2.clone()))
+        .local_gov_with_rotation(&mut world.txs[index(home)], &remove_op, Some(rotation))
         .unwrap();
     assert!(applied);
     world.post(home, msgs);

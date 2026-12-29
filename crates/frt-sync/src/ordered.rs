@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::apply::{Outcome, Reason, apply_change};
 use crate::change::Change;
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, X25519Public, space_tag};
+use crate::crypto::{
+    DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag, X25519Public, space_tag,
+};
 use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role, SignedGovOp, SpaceMembers};
 use crate::hash::{LtHash16, after_entry};
 use crate::identity::DeviceCert;
+use crate::message::RemovedNotice;
 use crate::rows::Rows;
 use crate::schema::Schema;
 use crate::tx::{
@@ -124,6 +127,25 @@ pub struct Computed {
     pub(crate) meta: Meta,
 }
 
+/// The key of the epoch that a removal begins, and what the removed devices are told.
+///
+/// Both are written together with the removal, or nobody would have the key after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rotation {
+    pub key: EpochKey,
+    pub notices: BTreeMap<DeviceKey, RemovedNotice>,
+}
+
+impl Rotation {
+    /// For tests that need nothing but the key.
+    pub fn only_key(key: EpochKey) -> Self {
+        Self {
+            key,
+            notices: BTreeMap::new(),
+        }
+    }
+}
+
 /// What happened to numbered changes or entries of another device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Taken {
@@ -131,6 +153,8 @@ pub enum Taken {
     UpTo(u64),
     /// Something is missing in between, so nothing was taken. This number should come next.
     Gap { next: u64 },
+    /// The next one is a removal, and the key of its epoch is not here yet.
+    NoKey,
 }
 
 impl Member<'_> {
@@ -184,6 +208,7 @@ impl Member<'_> {
             home,
             term: 1,
             epoch: 1,
+            epoch_tag: tag,
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
@@ -227,6 +252,7 @@ impl Member<'_> {
             home,
             term: 1,
             epoch: 1,
+            epoch_tag: tag,
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),
@@ -351,7 +377,8 @@ impl Member<'_> {
         op: &SignedGovOp,
         new_epoch_key: Option<EpochKey>,
     ) -> Result<bool> {
-        let (ok, _) = self.local_gov_with_meta(tx, op, new_epoch_key)?;
+        let rotation = new_epoch_key.map(Rotation::only_key);
+        let (ok, _) = self.local_gov_with_meta(tx, op, rotation)?;
         Ok(ok)
     }
 
@@ -359,9 +386,9 @@ impl Member<'_> {
         &self,
         tx: &mut T,
         op: &SignedGovOp,
-        new_epoch_key: Option<EpochKey>,
+        rotation: Option<Rotation>,
     ) -> Result<(bool, Meta)> {
-        self.local_gov_signed(tx, None, op, new_epoch_key)
+        self.local_gov_signed(tx, None, op, rotation)
     }
 
     pub(crate) fn local_gov_signed<T: Tx>(
@@ -369,17 +396,25 @@ impl Member<'_> {
         tx: &mut T,
         home_secret: Option<&DeviceSecret>,
         op: &SignedGovOp,
-        new_epoch_key: Option<EpochKey>,
+        rotation: Option<Rotation>,
     ) -> Result<(bool, Meta)> {
         let mut meta = self.meta(tx)?;
         let before_hash = meta.log_hash;
-        let mut space_members = self.load_members(tx, &meta)?;
+        let mut space_members = self.expected_members(tx, &meta)?;
         let number = meta.next_number;
         let delta = match space_members.apply_gov(self.device, number, op) {
             Ok(delta) => delta,
             Err(_) => return Ok((false, meta)),
         };
         let mut records = Records::default();
+        let mut new_epoch_key = None;
+        if let (Some((_, tag)), Some(rotation)) = (delta.new_epoch, rotation) {
+            if space_tag(&rotation.key, self.space) != tag {
+                return Err(Error::Bug("the removal is for another key".into()));
+            }
+            new_epoch_key = Some(rotation.key);
+            records.removals = rotation.notices;
+        }
         meta.next_number += 1;
         let payload = LogPayload::Governance(Box::new(op.clone()));
         if meta.home == self.device {
@@ -389,7 +424,7 @@ impl Member<'_> {
                 payload,
             };
             let entry_epoch = meta.epoch;
-            apply_gov_delta(&mut meta, &mut records, delta, new_epoch_key, self.space);
+            apply_gov_delta(&mut meta, &mut records, delta, new_epoch_key);
             append(
                 &mut meta,
                 &mut records,
@@ -429,15 +464,9 @@ impl Member<'_> {
         } else {
             let write = OutboxWrite::Add(payload, OutboxState::Applied(Vec::new()));
             records.outbox.insert(number, write);
-            if let (Some(new_epoch), Some(key)) = (delta.new_epoch, new_epoch_key) {
-                records.epochs.insert(
-                    new_epoch,
-                    EpochRecord {
-                        epoch: new_epoch,
-                        space_tag: space_tag(&key, self.space),
-                        key,
-                    },
-                );
+            // It gets its number with its place in the log.
+            if let (Some((_, tag)), Some(key)) = (delta.new_epoch, new_epoch_key) {
+                records.new_keys.insert(tag, Some(key));
             }
         }
         records.meta = Some(meta.clone());
@@ -462,7 +491,7 @@ impl Member<'_> {
         let before_hash = meta.log_hash;
         let first_log_number = meta.log_number + 1;
         let entry_epoch = meta.epoch;
-        let mut space_members = self.load_members(tx, &meta)?;
+        let mut space_members = self.expected_members(tx, &meta)?;
         let mut records = Records {
             invites,
             ..Records::default()
@@ -486,7 +515,7 @@ impl Member<'_> {
                     payload: payload.clone(),
                 };
                 encoded_payloads.push(payload.encode());
-                apply_gov_delta(&mut meta, &mut records, delta, None, self.space);
+                apply_gov_delta(&mut meta, &mut records, delta, None);
                 append(
                     &mut meta,
                     &mut records,
@@ -613,12 +642,17 @@ impl Member<'_> {
     /// Stops at `MAX_PORTION_ROW_BYTES` or immediately after an epoch-rotating governance entry
     /// so each `OrderBatch` stays within one encryption epoch. Call repeatedly until reaching the
     /// last payload number.
+    ///
+    /// `offered` is the key that the device has sent with its next removal. Without it, the removal
+    /// has to wait. Otherwise the home could not order anything until the device comes back, and one
+    /// that never gives anybody the key would stop the space.
     pub(crate) fn order_envelopes<T: Tx>(
         &self,
         tx: &mut T,
         home_secret: &DeviceSecret,
         device: DeviceKey,
         envelopes: &[(Envelope, Vec<LogPayload>)],
+        offered: &BTreeMap<SpaceTag, EpochKey>,
     ) -> Result<Taken> {
         let mut meta = self.meta(tx)?;
         if meta.home != self.device || device == self.device {
@@ -645,8 +679,8 @@ impl Member<'_> {
         }
 
         let batch_epoch = meta.epoch;
-        let batch_space_tag = tx
-            .epochs()?
+        let epochs = tx.epochs()?;
+        let batch_space_tag = epochs
             .get(&batch_epoch)
             .ok_or_else(|| Error::Bug(format!("missing epoch {batch_epoch} key on home")))?
             .space_tag;
@@ -679,6 +713,13 @@ impl Member<'_> {
                     stop_batch = true;
                     break;
                 }
+                if let LogPayload::Governance(op) = payload
+                    && let Ok(delta) = space_members.clone().apply_gov(device, number + 1, op)
+                    && (delta.new_epoch).is_some_and(|(_, tag)| !offered.contains_key(&tag))
+                {
+                    stop_batch = true;
+                    break;
+                }
                 number += 1;
                 taken_here += 1;
                 let entry = Entry {
@@ -692,6 +733,7 @@ impl Member<'_> {
                     &mut space_members,
                     &mut meta,
                     &mut records,
+                    offered,
                     &entry,
                 )?;
                 append(
@@ -720,7 +762,11 @@ impl Member<'_> {
         }
 
         if ordered_items.is_empty() {
-            return Ok(Taken::UpTo(number));
+            return Ok(if stop_batch {
+                Taken::NoKey
+            } else {
+                Taken::UpTo(number)
+            });
         }
 
         let batch = OrderBatch::sign(
@@ -791,6 +837,7 @@ impl Member<'_> {
                 &mut space_members,
                 &mut meta,
                 &mut records,
+                &BTreeMap::new(),
                 &entry,
             )?;
             append(
@@ -877,6 +924,7 @@ impl Member<'_> {
             None
         };
 
+        let new_keys = tx.new_keys()?;
         let mut seen = tx.seen()?;
         let mut outbox = VecDeque::from(tx.outbox()?);
         let mut space_members = self.load_members(tx, &meta)?;
@@ -911,6 +959,7 @@ impl Member<'_> {
                 &mut space_members,
                 &mut meta,
                 &mut records,
+                &new_keys,
                 entry,
             )?;
             let order_sig = batch.map(|b| match existing_batch_head {
@@ -982,22 +1031,42 @@ impl Member<'_> {
         tx.write(&[], &records)
     }
 
-    fn load_members<T: Tx>(&self, tx: &T, meta: &Meta) -> Result<SpaceMembers> {
+    pub(crate) fn load_members<T: Tx>(&self, tx: &T, meta: &Meta) -> Result<SpaceMembers> {
         Ok(SpaceMembers::new(
             self.space,
+            meta.home,
             meta.epoch,
             tx.members()?,
             tx.devices()?,
         ))
     }
 
+    /// The members as they will be once the home has taken the own decisions that still wait for
+    /// it. On the home, these are the members as they are.
+    ///
+    /// The next own decision has to continue these, or two removals in a row would claim the same
+    /// epoch, and the second one would not apply.
+    pub(crate) fn expected_members<T: Tx>(&self, tx: &T, meta: &Meta) -> Result<SpaceMembers> {
+        let mut members = self.load_members(tx, meta)?;
+        for own in tx.outbox()? {
+            if let LogPayload::Governance(op) = &own.payload {
+                // If it does not apply here, it will not apply on the home either.
+                let _ = members.apply_gov(self.device, own.number, op);
+            }
+        }
+        Ok(members)
+    }
+
     /// Deterministically evaluate a log entry (Data or Governance) at its place in the log.
+    ///
+    /// `new_keys` are keys whose epochs may begin here.
     fn apply_entry<T: Tx>(
         &self,
         rows: &mut Rows<'_, T>,
         space_members: &mut SpaceMembers,
         meta: &mut Meta,
         records: &mut Records,
+        new_keys: &BTreeMap<SpaceTag, EpochKey>,
         entry: &Entry,
     ) -> Result<(bool, Vec<RowChange>)> {
         match &entry.payload {
@@ -1011,9 +1080,16 @@ impl Member<'_> {
                 }
             }
             LogPayload::Governance(op) => {
+                let known = op.op.new_tag().and_then(|tag| new_keys.get_key_value(&tag));
+                if let Some((&tag, _)) = known
+                    && entry.device == self.device
+                {
+                    // It waits no longer, whatever becomes of the removal.
+                    records.new_keys.insert(tag, None);
+                }
                 match space_members.apply_gov(entry.device, entry.device_number, op) {
                     Ok(delta) => {
-                        apply_gov_delta(meta, records, delta, None, self.space);
+                        apply_gov_delta(meta, records, delta, known.map(|(_, key)| key.clone()));
                         Ok((true, Vec::new()))
                     }
                     Err(_) => Ok((false, Vec::new())),
@@ -1076,12 +1152,12 @@ impl Member<'_> {
     }
 }
 
+/// `key` is the one of the new epoch, if this device has it already.
 fn apply_gov_delta(
     meta: &mut Meta,
     records: &mut Records,
     delta: crate::governance::GovDelta,
-    new_epoch_key: Option<EpochKey>,
-    space: u64,
+    key: Option<EpochKey>,
 ) {
     for (person, role) in delta.members {
         records.members.insert(person, role);
@@ -1089,17 +1165,16 @@ fn apply_gov_delta(
     for (device, rec) in delta.devices {
         records.devices.insert(device, rec);
     }
-    if let Some(new_epoch) = delta.new_epoch {
-        meta.epoch = new_epoch;
-        if let Some(key) = new_epoch_key {
-            records.epochs.insert(
-                new_epoch,
-                EpochRecord {
-                    epoch: new_epoch,
-                    space_tag: space_tag(&key, space),
-                    key,
-                },
-            );
+    if let Some((epoch, space_tag)) = delta.new_epoch {
+        meta.epoch = epoch;
+        meta.epoch_tag = space_tag;
+        if let Some(key) = key {
+            let record = EpochRecord {
+                epoch,
+                key,
+                space_tag,
+            };
+            records.epochs.insert(epoch, record);
         }
     }
 }

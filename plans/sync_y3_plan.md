@@ -4,10 +4,10 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phase A is done
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A and B are done. Members can remove their own devices since then
 - **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
-- **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)), and once `sudo` for the test network ([phase H](#12-h--prove-that-it-holds))
+- **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)). `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29
 
 ## 1. Goal
 
@@ -97,7 +97,7 @@ frt/crates/
   frt-sync/src/
     contact.rs             new: Contact { ConnectionCert, addresses, number, signature }
     identity.rs            Invitation + connection key, addresses, database, schema hash, expiry
-    exchange.rs            Session without borrowed data, key wraps and notices from the database
+    exchange.rs            Session without borrowed data, new keys and notices from the database
     snapshot.rs            new, out of join.rs: donor half (spool) and receiving half (source)
     message.rs             + Message::Contacts, SnapshotRequest, SnapshotPart
   frt-store/src/
@@ -327,7 +327,7 @@ SpaceState {
    | Service that was taken over drops, repeats, reorders and invents messages | Copies stay correct. Changes are late at worst |
    | Service that was taken over asks for stores all the time | Limited by the broker |
 
-3. **Test network.** `tests/net/setup.sh` creates three network namespaces with a switch and a router. It needs `sudo`, so you run it, and it removes everything at the end. Inside: finding each other, unplugging, a new address, 100 ms delay with 2% loss, and two devices behind different routers, which must report "not reachable".
+3. **Test network.** `tests/net/setup.sh` creates three network namespaces with a switch and a router. It needs `sudo`, which the agent may use, and it removes everything at the end. Inside: finding each other, unplugging, a new address, 100 ms delay with 2% loss, and two devices behind different routers, which must report "not reachable".
 4. **Planted mistakes,** each in a copy of its own, plus an unchanged one:
 
    | # | Mistake |

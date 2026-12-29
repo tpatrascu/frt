@@ -4,51 +4,52 @@
 //! 1. An active owner calls [`create_invitation`] to store `BLAKE3(secret)` in `frt_invites`.
 //! 2. The joiner previews the space ([`preview_space`]) and submits a signed [`JoinRequest`] bound
 //!    to the invitation secret and its [`DeviceCert`].
-//! 3. The owner calls [`redeem_invitation`], which atomically marks the invitation `used = true`
-//!    and appends `AddMember` + `AddDevice` in one transaction, then wraps the current epoch key
-//!    to the joiner's certified X25519 key in a [`JoinResponse`].
-//! 4. [`join_from_donor`] transfers a space-filtered `fdb` `Subscription` snapshot (`space = X`)
-//!    over AEAD-encrypted `fdb::Frame`s:
-//!    - Donor verifies the joiner is an active certified member before opening the CDC slot AND
-//!      before every frame chunk (aborting immediately and dropping the CDC slot if removed).
-//!    - Joiner loads the snapshot into temporary `join_<space>_*` tables, immediately drops the
-//!      donor's CDC slot, reverses the donor's unconfirmed `frt_outbox` rows, imports real shared
-//!      tables in **5,000-row portions** (smallest tables first so the space becomes readable
-//!      while large tables finish; writing stays locked until metadata is installed), verifies
-//!      `LtHash16` against the donor's confirmed `row_hash` at `log_number`, installs `frt_space`,
-//!      `frt_members`, `frt_devices`, `frt_epochs` and `frt_seen`, and drops the temporary
-//!      subscription (`OnDrop::Drop`).
+//! 3. The owner calls [`redeem_invitation`], which atomically marks the invitation as used and
+//!    appends `AddMember` + `AddDevice` in one transaction. If the owner's device is not the home,
+//!    the home has to confirm that first, and until then the answer is
+//!    [`JoinStatus::WaitingForHome`]. The joiner may ask as often as it likes. Once it is a member,
+//!    each answer contains the current epoch key, wrapped to its certified X25519 key.
+//! 4. The joiner fetches a copy of the space from any member's device, see [`crate::snapshot`].
+//!    fdb loads it into temporary `join_<space>_*` tables.
+//! 5. The joiner reverses the donor's unconfirmed `frt_outbox` rows, imports the real shared tables
+//!    in **5,000-row portions** (smallest tables first so the space becomes readable while large
+//!    tables finish; writing stays locked until metadata is installed), verifies `LtHash16` against
+//!    the donor's confirmed `row_hash` at `log_number`, installs `frt_space`, `frt_members`,
+//!    `frt_devices`, `frt_epochs` and `frt_seen`, and drops the temporary tables.
+//!
+//! [`join_from_donor`] does the last two steps for two databases in one process.
 //!
 //! # Member & device removal
 //! [`remove_member`] and [`remove_device`] append the governance op, rotate to a fresh
-//! [`EpochKey`], wrap it via HPKE ONLY for remaining active devices, and produce an owner-signed
-//! [`RemovedNotice`]. [`purge_removed_space`] deletes the removed device's rows for that space in
+//! [`EpochKey`], and sign a [`RemovedNotice`] for each removed device.
+//! All of that is written in one transaction, so others can still get it after a restart.
+//! [`purge_removed_space`] deletes the removed device's rows for that space in
 //! 5,000-row portions without disturbing other spaces on the device.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fdb::ingest::{
-    DatabaseSource, Frame, FrameDecoder, OnDrop, ReplicationScope, ReplicationSource,
-    SnapshotEvent, SourceEvent, SourceIdentity, SourceSlotState, SubscriptionOptions,
-    encode_snapshot_rows,
-};
+use fdb::ingest::OnDrop;
 use fdb::{Database, ExecBatch, RowId};
 
 use crate::contact::Address;
 use crate::crypto::{
-    ConnectionKey, DOMAIN_JOIN_FRAME, DeviceKey, DeviceSecret, EpochKey, InviteSecret, PersonKey,
-    PersonSecret, SpaceTag, aead_open, aead_seal, space_tag,
+    ConnectionKey, DeviceKey, DeviceSecret, EpochKey, InviteSecret, PersonKey, PersonSecret,
+    space_tag,
 };
-use crate::envelope::{EpochKeyPackage, wrap_epoch_key_for_devices};
+use crate::envelope::EpochKeyPackage;
 use crate::errors::{Error, Result};
 use crate::exchange::{Outgoing, Session};
 use crate::governance::{DeviceRecord, GovOp, Role, SignedGovOp, SpaceMembers};
 use crate::hash::LtHash16;
 use crate::identity::{Invitation, JoinRequest, SpaceDatabase, invite_secret_hash};
-use crate::message::{JoinResponse, RemovedNotice};
+use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
+use crate::ordered::Rotation;
 use crate::schema::{Schema, TableNo};
+use crate::snapshot::{
+    Answer, FrameHook, SnapshotDonor, SnapshotReceiver, accepted_package, open_package,
+};
 use crate::tx::{EpochRecord, InviteRecord, Meta, Origin, OutboxEntry, OutboxState, Records, Tx};
 use crate::tx_fdb::{
     FdbStore, decode_device_row, decode_member_row, decode_meta_row, decode_outbox_row,
@@ -58,9 +59,6 @@ use crate::value::{Key, Row, Value};
 
 /// Number of rows imported or deleted per transaction during join and removal cleanup.
 pub const JOIN_PORTION_ROWS: usize = 5_000;
-
-/// Maximum plaintext byte size of each `fdb::Frame` sent over the encrypted snapshot channel.
-pub const MAX_SNAPSHOT_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Summary shown to a user before accepting an invitation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,25 +79,27 @@ pub struct AdmissionOutcome {
 /// Result of removing a member or device and rotating the epoch key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovalOutcome {
-    pub new_epoch: u64,
     pub new_epoch_key: EpochKey,
-    pub key_wraps: Vec<EpochKeyPackage>,
-    pub removed_notice: RemovedNotice,
+    /// What each removed device will be told.
+    pub notices: BTreeMap<DeviceKey, RemovedNotice>,
     pub outgoing: Vec<Outgoing>,
 }
 
 /// Optional test/benchmark hooks called during [`join_from_donor`].
 #[derive(Default)]
 pub struct JoinHooks<'a> {
-    /// Called on the donor before encrypting and sending each `fdb::Frame` chunk (0-indexed).
-    /// Returning `Err` aborts the transfer and triggers immediate donor CDC slot cleanup.
-    pub on_donor_chunk: Option<Box<dyn FnMut(usize) -> Result<()> + Send>>,
+    /// Called before each frame that the donor writes into its file, while it has a slot.
+    pub on_donor_frame: Option<FrameHook>,
+    /// Called before the donor is asked for a part (0-indexed). `Err` ends the join.
+    pub on_part: Option<&'a mut dyn FnMut(usize) -> Result<()>>,
     /// Called on the joiner right after each 5,000-row portion commits (`(table, portion_index)`).
     /// Returning `Err` simulates an interrupted/crashed join mid-import.
     pub on_import_portion: Option<&'a mut dyn FnMut(TableNo, usize) -> Result<()>>,
+    /// Smaller parts than usual.
+    pub part_bytes: Option<usize>,
 }
 
-/// Metrics returned by [`join_from_donor`] (used in tests and Phase G benchmarks).
+/// Metrics returned by [`join_from_donor`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JoinStats {
     pub frames_sent: usize,
@@ -188,7 +188,7 @@ pub fn create_invitation<T: Tx>(
             secret_hash,
             role: new.role,
             expires: new.expires,
-            used: false,
+            used_by: None,
         },
     );
     tx.write(&[], &records)?;
@@ -197,12 +197,13 @@ pub fn create_invitation<T: Tx>(
 
 /// Verify and atomically redeem a one-time [`JoinRequest`] on an owner device.
 ///
-/// Marks the matching unused invite `used = true` in the same transaction as appending
-/// `AddMember` + `AddDevice`, so an invitation can be redeemed at most once even across crashes.
+/// Notes the device in the matching unused invite in the same transaction as appending
+/// `AddMember` + `AddDevice`, so an invitation admits at most one device even across crashes.
+/// This device can ask again, because answers get lost and the home may have to confirm first.
 /// `now_secs` is the Unix time of this device, which alone decides whether it is too late. The
 /// answer never says why a request was refused.
 pub fn redeem_invitation<T: Tx>(
-    session: &mut Session<'_>,
+    session: &mut Session,
     tx: &mut T,
     owner_secret: &PersonSecret,
     request: &JoinRequest,
@@ -215,39 +216,50 @@ pub fn redeem_invitation<T: Tx>(
     if let Some(stop) = meta.stopped {
         return Err(Error::Stop(stop));
     }
-    let reject = || AdmissionOutcome {
+    let answer = |status, outgoing| AdmissionOutcome {
         response: JoinResponse {
             space,
-            accepted: false,
+            status,
             home: meta.home,
             key_package: None,
             checkpoint: None,
         },
-        outgoing: Vec::new(),
+        outgoing,
     };
+    let refused = Ok(answer(JoinStatus::Refused, Vec::new()));
 
     if request.space != space {
-        return Ok(reject());
+        return refused;
     }
     let owner_pub = owner_secret.public();
-    let members = tx.members()?;
-    if !members.get(&owner_pub).is_some_and(|r| r.is_owner()) {
-        return Ok(reject());
+    if !tx.members()?.get(&owner_pub).is_some_and(|r| r.is_owner()) {
+        return refused;
     }
-    // Find an open invite whose secret hash authenticates `request` (verifies DeviceCert,
-    // device signature, and constant-time BLAKE3 MAC in one call).
+    // Find an invite whose secret hash authenticates `request` (verifies DeviceCert, device
+    // signature, and constant-time BLAKE3 MAC in one call).
+    let device = request.cert.device;
     let invites = tx.invites()?;
-    let matched = invites
-        .values()
-        .find(|inv| inv.is_open(now_secs) && request.verify(&inv.secret_hash).is_ok())
+    let matched = (invites.values())
+        .filter(|inv| inv.is_open(now_secs) || inv.used_by == Some(device))
+        .find(|inv| request.verify(&inv.secret_hash).is_ok())
         .copied();
     let Some(mut invite) = matched else {
-        return Ok(reject());
+        return refused;
     };
-
-    let devices = tx.devices()?;
-    if devices.contains_key(&request.cert.device) {
-        return Ok(reject());
+    // With the own decisions that the home has not confirmed yet.
+    let expected = session.member().expected_members(tx, &meta)?;
+    if invite.used_by.is_some() {
+        return if !expected.is_active_device(device) {
+            // Removed since then, or the home has not accepted it.
+            refused
+        } else if tx.devices()?.contains_key(&device) {
+            admitted(tx, space, owner_secret, request, Vec::new())
+        } else {
+            Ok(answer(JoinStatus::WaitingForHome, Vec::new()))
+        };
+    }
+    if expected.devices.contains_key(&device) {
+        return refused;
     }
 
     // Build governance ops (`AddMember` if person is new, plus `AddDevice`) bound to our next
@@ -255,7 +267,7 @@ pub fn redeem_invitation<T: Tx>(
     let my_device = session.member().device;
     let mut ops = Vec::with_capacity(2);
     let mut next_num = meta.next_number;
-    if !members.contains_key(&request.cert.person) {
+    if !expected.members.contains_key(&request.cert.person) {
         ops.push(SignedGovOp::sign(
             space,
             owner_secret,
@@ -278,22 +290,39 @@ pub fn redeem_invitation<T: Tx>(
         },
     ));
 
-    invite.used = true;
+    invite.used_by = Some(device);
     let invite_updates = BTreeMap::from([(invite.secret_hash, invite)]);
     let (applied, after_meta, outgoing) =
         session.local_gov_batch_with_invites(tx, &ops, invite_updates)?;
     if !applied {
-        return Ok(reject());
+        return refused;
     }
+    if after_meta.home != my_device {
+        return Ok(answer(JoinStatus::WaitingForHome, outgoing));
+    }
+    admitted(tx, space, owner_secret, request, outgoing)
+}
 
-    let epoch_rec = tx
-        .epochs()?
-        .remove(&after_meta.epoch)
-        .ok_or_else(|| Error::Bug(format!("missing epoch {} key", after_meta.epoch)))?;
+/// The answer for a device that is in the log. It always gets the current epoch key, since the
+/// epoch can have changed after an earlier answer.
+fn admitted<T: Tx>(
+    tx: &T,
+    space: u64,
+    owner_secret: &PersonSecret,
+    request: &JoinRequest,
+    outgoing: Vec<Outgoing>,
+) -> Result<AdmissionOutcome> {
+    let meta = (tx.meta()?).ok_or_else(|| Error::Bug(format!("space {space} has vanished")))?;
+    let record = tx.epochs()?.remove(&meta.epoch).ok_or_else(|| {
+        Error::Device(format!(
+            "waiting for epoch {} key before inviting",
+            meta.epoch
+        ))
+    })?;
     let pkg = EpochKeyPackage::seal(
         space,
-        after_meta.epoch,
-        &epoch_rec.key,
+        meta.epoch,
+        &record.key,
         owner_secret,
         request.cert.device,
         request.cert.x25519,
@@ -303,180 +332,100 @@ pub fn redeem_invitation<T: Tx>(
     Ok(AdmissionOutcome {
         response: JoinResponse {
             space,
-            accepted: true,
-            home: after_meta.home,
+            status: JoinStatus::Accepted,
+            home: meta.home,
             key_package: Some(pkg),
-            checkpoint: after_meta.checkpoint,
+            checkpoint: meta.checkpoint,
         },
         outgoing,
     })
 }
 
-/// Remove `target_person` (and all of their devices), rotate the space to a fresh `EpochKey`,
-/// HPKE-wrap the new key ONLY for remaining active devices, and emit an owner-signed
-/// [`RemovedNotice`].
+/// Remove a person with all devices and begin an epoch with a new key. Only an owner can do this.
 pub fn remove_member<T: Tx>(
-    session: &mut Session<'_>,
+    session: &mut Session,
     tx: &mut T,
-    owner_secret: &PersonSecret,
-    target_person: PersonKey,
+    by: &PersonSecret,
+    person: PersonKey,
 ) -> Result<RemovalOutcome> {
-    let space = session.member().space;
-    let meta = tx
-        .meta()?
-        .ok_or_else(|| Error::Device(format!("space {space} does not exist")))?;
-    if let Some(stop) = meta.stopped {
-        return Err(Error::Stop(stop));
-    }
-    let old_tag = tx
-        .epochs()?
-        .get(&meta.epoch)
-        .ok_or_else(|| Error::Bug(format!("missing epoch {} key", meta.epoch)))?
-        .space_tag;
-    let new_epoch = meta.epoch + 1;
-    let new_epoch_key = EpochKey::generate()
-        .map_err(|err| Error::Device(format!("failed to generate new epoch key: {err}")))?;
-
-    let op = SignedGovOp::sign(
-        space,
-        owner_secret,
-        session.member().device,
-        meta.next_number,
-        GovOp::RemoveMember {
-            person: target_person,
-            new_epoch,
-        },
-    );
-
-    // Compute remaining active devices and removed devices from deterministic `SpaceMembers`
-    // state after removal (works identically whether this owner is home or non-home).
-    let devices_before = tx.devices()?;
-    let removed_devices: Vec<DeviceKey> = devices_before
-        .values()
-        .filter(|d| d.person == target_person && d.active)
-        .map(|d| d.device)
-        .collect();
-    let mut after_members = SpaceMembers::new(space, meta.epoch, tx.members()?, devices_before);
-    if after_members
-        .apply_gov(session.member().device, meta.next_number, &op)
-        .is_err()
-    {
-        return Err(Error::Device(
-            "member removal refused by governance rules".into(),
-        ));
-    }
-
-    let recipients = after_members.active_devices();
-    let key_wraps =
-        wrap_epoch_key_for_devices(space, new_epoch, &new_epoch_key, owner_secret, &recipients)
-            .map_err(|err| Error::Device(format!("failed to wrap rotated epoch key: {err}")))?;
-    let removed_notice = RemovedNotice::sign(
-        owner_secret,
-        space,
-        old_tag,
-        new_epoch,
-        Some(target_person),
-        None,
-    )
-    .map_err(|err| Error::Device(format!("failed to sign RemovedNotice: {err}")))?;
-
-    session.queue_key_wraps(key_wraps.clone());
-    for dev in &removed_devices {
-        session.queue_removed_notice(*dev, removed_notice.clone());
-        session.flood_guard_mut().forget(*dev);
-    }
-
-    let (applied, outgoing) =
-        session.local_gov_with_epoch_key(tx, &op, Some(new_epoch_key.clone()))?;
-    if !applied {
-        return Err(Error::Device("member removal did not apply".into()));
-    }
-
-    Ok(RemovalOutcome {
-        new_epoch,
-        new_epoch_key,
-        key_wraps,
-        removed_notice,
-        outgoing,
-    })
+    remove_with_key(session, tx, by, person, None, new_key()?)
 }
 
-/// Remove one device `target_device` belonging to `target_person`, rotate the epoch key, wrap
-/// the new key ONLY for remaining active devices, and emit an owner-signed [`RemovedNotice`].
+/// Remove one device of a person and begin an epoch with a new key. An owner can do this, and the
+/// person too, for example because the device was stolen.
 pub fn remove_device<T: Tx>(
-    session: &mut Session<'_>,
+    session: &mut Session,
     tx: &mut T,
-    owner_secret: &PersonSecret,
-    target_person: PersonKey,
-    target_device: DeviceKey,
+    by: &PersonSecret,
+    person: PersonKey,
+    device: DeviceKey,
+) -> Result<RemovalOutcome> {
+    remove_with_key(session, tx, by, person, Some(device), new_key()?)
+}
+
+fn new_key() -> Result<EpochKey> {
+    EpochKey::generate()
+        .map_err(|err| Error::Device(format!("failed to generate new epoch key: {err}")))
+}
+
+/// Remove one device of a person, or the person with all devices.
+///
+/// Only simulations choose the key, so that they can be repeated. It must be a new one each time.
+pub fn remove_with_key<T: Tx>(
+    session: &mut Session,
+    tx: &mut T,
+    by: &PersonSecret,
+    person: PersonKey,
+    device: Option<DeviceKey>,
+    new_epoch_key: EpochKey,
 ) -> Result<RemovalOutcome> {
     let space = session.member().space;
+    let my_device = session.member().device;
     let meta = tx
         .meta()?
         .ok_or_else(|| Error::Device(format!("space {space} does not exist")))?;
     if let Some(stop) = meta.stopped {
         return Err(Error::Stop(stop));
     }
-    let old_tag = tx
-        .epochs()?
-        .get(&meta.epoch)
-        .ok_or_else(|| Error::Bug(format!("missing epoch {} key", meta.epoch)))?
-        .space_tag;
-    let new_epoch = meta.epoch + 1;
-    let new_epoch_key = EpochKey::generate()
-        .map_err(|err| Error::Device(format!("failed to generate new epoch key: {err}")))?;
-
-    let op = SignedGovOp::sign(
-        space,
-        owner_secret,
-        session.member().device,
-        meta.next_number,
-        GovOp::RemoveDevice {
-            person: target_person,
-            device: target_device,
-            new_epoch,
+    // With the own decisions that still wait for the home.
+    let before = session.member().expected_members(tx, &meta)?;
+    let new_tag = space_tag(&new_epoch_key, space);
+    let op = match device {
+        Some(device) => GovOp::RemoveDevice {
+            person,
+            device,
+            new_tag,
         },
-    );
-
-    let mut after_members = SpaceMembers::new(space, meta.epoch, tx.members()?, tx.devices()?);
-    if after_members
-        .apply_gov(session.member().device, meta.next_number, &op)
-        .is_err()
-    {
-        return Err(Error::Device(
-            "device removal refused by governance rules".into(),
-        ));
+        None => GovOp::RemoveMember { person, new_tag },
+    };
+    let op = SignedGovOp::sign(space, by, my_device, meta.next_number, op);
+    let mut after = before.clone();
+    (after.apply_gov(my_device, meta.next_number, &op))
+        .map_err(|why| Error::Device(format!("removal refused by governance rules: {why:?}")))?;
+    if !after.is_active_device(my_device) {
+        // It has made the new key, so it would not be shut out.
+        return Err(Error::Device("a device cannot remove itself".into()));
     }
 
-    let recipients = after_members.active_devices();
-    let key_wraps =
-        wrap_epoch_key_for_devices(space, new_epoch, &new_epoch_key, owner_secret, &recipients)
-            .map_err(|err| Error::Device(format!("failed to wrap rotated epoch key: {err}")))?;
-    let removed_notice = RemovedNotice::sign(
-        owner_secret,
-        space,
-        old_tag,
-        new_epoch,
-        None,
-        Some(target_device),
-    )
-    .map_err(|err| Error::Device(format!("failed to sign RemovedNotice: {err}")))?;
-
-    session.queue_key_wraps(key_wraps.clone());
-    session.queue_removed_notice(target_device, removed_notice.clone());
-    session.flood_guard_mut().forget(target_device);
-
-    let (applied, outgoing) =
-        session.local_gov_with_epoch_key(tx, &op, Some(new_epoch_key.clone()))?;
+    let notice = |&device: &DeviceKey| (device, RemovedNotice::sign(by, space, device));
+    let notices: BTreeMap<_, _> = (before.devices.keys())
+        .filter(|&&d| before.is_active_device(d) && !after.is_active_device(d))
+        .map(notice)
+        .collect();
+    let rotation = Rotation {
+        key: new_epoch_key.clone(),
+        notices: notices.clone(),
+    };
+    let (applied, outgoing) = session.local_gov_with_rotation(tx, &op, Some(rotation))?;
     if !applied {
-        return Err(Error::Device("device removal did not apply".into()));
+        return Err(Error::Device("removal did not apply".into()));
     }
-
+    for &device in notices.keys() {
+        session.flood_guard_mut().forget(device);
+    }
     Ok(RemovalOutcome {
-        new_epoch,
         new_epoch_key,
-        key_wraps,
-        removed_notice,
+        notices,
         outgoing,
     })
 }
@@ -508,14 +457,14 @@ pub fn cleanup_partial_join(store: &FdbStore, space: u64) -> Result<u64> {
 }
 
 /// Drop the temporary subscription of a join with its tables, if there is one. Others can read, and
-/// write to all other tables, meanwhile. Returns the slot that has to be dropped on the donor.
-fn drop_join_subscription(store: &FdbStore, space: u64) -> Result<Option<(String, u64)>> {
+/// write to all other tables, meanwhile.
+fn drop_join_subscription(store: &FdbStore, space: u64) -> Result<()> {
     let sub_name = join_subscription_name(space);
-    if store.db().subscription(&sub_name).is_none() {
-        return Ok(None);
+    if store.db().subscription(&sub_name).is_some() {
+        // Its source is a file of this device, so nobody else has to clean up.
+        store.db().drop_subscription(&sub_name, OnDrop::Drop)?;
     }
-    let slot = store.db().drop_subscription(&sub_name, OnDrop::Drop)?;
-    Ok(slot.map(|slot| (slot.slot_name, slot.generation)))
+    Ok(())
 }
 
 fn delete_partial_rows(store: &FdbStore, space: u64) -> Result<u64> {
@@ -536,127 +485,65 @@ fn delete_partial_rows(store: &FdbStore, space: u64) -> Result<u64> {
     Ok(deleted)
 }
 
-/// Join `space` on `joiner_store` by transferring an encrypted `fdb` `Subscription` snapshot from
-/// `donor_store`, reversing the donor's unconfirmed `frt_outbox`, importing into real tables in
-/// 5,000-row portions (smallest tables first), verifying `LtHash16`, installing space metadata,
-/// and cleaning up both temporary join tables and the donor's CDC slot.
+/// Join a space with both databases in this process: a [`SnapshotDonor`] and a [`SnapshotReceiver`]
+/// that hand messages to each other. Each folder is the one of its database.
+///
+/// If it fails, nothing remains on either side.
 pub fn join_from_donor(
-    donor_store: &FdbStore,
-    joiner_store: &FdbStore,
+    (donor_store, donor_folder): (&FdbStore, &Path),
+    (joiner_store, joiner_folder): (&FdbStore, &Path),
     joiner_secret: &DeviceSecret,
     response: &JoinResponse,
     mut hooks: JoinHooks<'_>,
 ) -> Result<JoinStats> {
     let space = response.space;
-    if !response.accepted {
-        return Err(Error::Device("join request was not accepted".into()));
+    let device = joiner_secret.public();
+    let mut receiver =
+        SnapshotReceiver::open(joiner_store, joiner_folder, joiner_secret, response.clone())?;
+    let mut donor = SnapshotDonor::open(donor_store, donor_folder)?
+        .with_frame_hook(hooks.on_donor_frame.take());
+    if let Some(bytes) = hooks.part_bytes {
+        donor = donor.with_part_bytes(bytes);
     }
-    let Some(pkg) = &response.key_package else {
-        return Err(Error::Device(
-            "accepted JoinResponse is missing EpochKeyPackage".into(),
-        ));
-    };
-    if pkg.space != space {
-        return Err(Error::Device(
-            "JoinResponse key package space mismatch".into(),
-        ));
-    }
-    let epoch_key = pkg
-        .open(joiner_secret)
-        .map_err(|err| Error::Device(format!("failed to unwrap join epoch key: {err}")))?;
-    let expected_epoch = pkg.epoch;
-    let joiner_device = joiner_secret.public();
 
-    if joiner_store.space(space).meta()?.is_some() {
-        return Err(Error::Device(format!("joiner already has space {space}")));
-    }
-    // Recover cleanly if a previous join attempt for this space crashed mid-way. Then the donor can
-    // still have its slot, whose name belongs to the joiner's database alone.
-    if let Some((slot_name, generation)) = drop_join_subscription(joiner_store, space)? {
-        drop_donor_slot(donor_store.db(), &slot_name, generation);
-    }
-    delete_partial_rows(joiner_store, space)?;
-
-    let sub_name = join_subscription_name(space);
-    let prefix = join_table_prefix(space);
-    let scope = snapshot_scope(donor_store.schema(), space);
-    let options = SubscriptionOptions {
-        scope,
-        name_prefix: prefix.clone(),
-    };
-
-    let slot_tracker = Arc::new(Mutex::new(None::<(String, u64)>));
-    let wire_stats = Arc::new(Mutex::new((0usize, 0u64)));
-    let source = EncryptedSnapshotSource {
-        inner: DatabaseSource::new(Arc::clone(donor_store.db())),
-        donor_db: Arc::clone(donor_store.db()),
-        joiner_db: Arc::clone(joiner_store.db()),
-        space,
-        epoch: expected_epoch,
-        space_tag: space_tag(&epoch_key, space),
-        epoch_key: epoch_key.clone(),
-        joiner_device,
-        slot_tracker: Arc::clone(&slot_tracker),
-        wire_stats: Arc::clone(&wire_stats),
-        on_donor_chunk: hooks.on_donor_chunk.take(),
-    };
-
-    // 1. Stream encrypted fdb::Frame snapshot into temporary `join_<space>_*` tables.
     let snap_start = Instant::now();
-    let sub_result = joiner_store
-        .db()
-        .create_subscription(&sub_name, Box::new(source), options);
-    let snapshot_time = snap_start.elapsed();
-
-    // Immediately drop the Subscription handle and the donor's CDC slot regardless of success or
-    // error, so the donor NEVER keeps a leaked CDC slot.
-    let subscription = match sub_result {
-        Ok(sub) => sub,
-        Err(err) => {
-            cleanup_donor_slot(donor_store.db(), &slot_tracker);
-            let _ = cleanup_partial_join(joiner_store, space);
-            return Err(Error::from(err));
-        }
-    };
-    drop(subscription);
-    cleanup_donor_slot(donor_store.db(), &slot_tracker);
-
-    let (frames_sent, encrypted_bytes) = *wire_stats.lock().unwrap();
-
-    // 2. Import from temporary tables into real tables, verify LtHash16, install metadata, and
-    //    always drop the temporary subscription afterwards.
-    let import_start = Instant::now();
-    let import_result = import_snapshot_tables(
-        joiner_store,
-        space,
-        &prefix,
-        response,
-        pkg,
-        &epoch_key,
-        joiner_device,
-        hooks.on_import_portion,
-    );
-    let import_time = import_start.elapsed();
-
-    match import_result {
-        Ok((rows_imported, portions_committed)) => {
-            if let Some((slot_name, generation)) = drop_join_subscription(joiner_store, space)? {
-                drop_donor_slot(donor_store.db(), &slot_name, generation);
+    let mut stats = JoinStats::default();
+    let mut transfer = || -> Result<()> {
+        for part in 0.. {
+            if let Some(hook) = hooks.on_part.as_deref_mut() {
+                hook(part)?;
             }
-            Ok(JoinStats {
-                frames_sent,
-                encrypted_bytes,
-                rows_imported,
-                portions_committed,
-                snapshot_time,
-                import_time,
-            })
+            match donor.answer(donor_store, space, device, &receiver.request(), 0)? {
+                Answer::Part(part) => {
+                    (stats.frames_sent, stats.encrypted_bytes) = donor.size();
+                    receiver.take(&part)?;
+                }
+                Answer::Done => break,
+                Answer::NotAMember => {
+                    return Err(Error::Device(
+                        "joiner is not an active member of this space".into(),
+                    ));
+                }
+                Answer::NotNow => {
+                    return Err(Error::Device("the donor cannot give a copy now".into()));
+                }
+            }
         }
-        Err(err) => {
-            let _ = cleanup_partial_join(joiner_store, space);
-            Err(err)
-        }
+        Ok(())
+    };
+    let transferred = transfer();
+    let closed = donor.close();
+    if let Err(err) = transferred.and(closed) {
+        let _ = receiver.give_up(joiner_store);
+        return Err(err);
     }
+    stats.snapshot_time = snap_start.elapsed();
+
+    let import_start = Instant::now();
+    (stats.rows_imported, stats.portions_committed) =
+        receiver.finish(joiner_store, hooks.on_import_portion)?;
+    stats.import_time = import_start.elapsed();
+    Ok(stats)
 }
 
 /// Complete an in-memory join (for `frt-sim` in-memory runs) using the exact same authorization,
@@ -669,22 +556,8 @@ pub fn join_in_memory(
     response: &JoinResponse,
 ) -> Result<()> {
     let space = response.space;
-    if !response.accepted {
-        return Err(Error::Device("join request was not accepted".into()));
-    }
-    let Some(pkg) = &response.key_package else {
-        return Err(Error::Device(
-            "accepted JoinResponse is missing EpochKeyPackage".into(),
-        ));
-    };
-    if pkg.space != space {
-        return Err(Error::Device(
-            "JoinResponse key package space mismatch".into(),
-        ));
-    }
-    let epoch_key = pkg
-        .open(joiner_secret)
-        .map_err(|err| Error::Device(format!("failed to unwrap join epoch key: {err}")))?;
+    let pkg = accepted_package(response)?;
+    let epoch_key = open_package(pkg, joiner_secret)?;
     let joiner_device = joiner_secret.public();
 
     if joiner_tx.meta()?.is_some() {
@@ -699,12 +572,12 @@ pub fn join_in_memory(
     let donor_outbox = donor_tx.outbox()?;
 
     validate_donor_snapshot(
-        space,
         &donor_meta,
         &donor_members,
         &donor_devices,
         response,
         pkg,
+        &epoch_key,
         joiner_device,
     )?;
 
@@ -773,10 +646,8 @@ pub fn join_in_memory(
     joiner_tx.write(&row_changes, &records)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn import_snapshot_tables(
+pub(crate) fn import_snapshot_tables(
     joiner_store: &FdbStore,
-    space: u64,
     prefix: &str,
     response: &JoinResponse,
     pkg: &EpochKeyPackage,
@@ -784,6 +655,7 @@ fn import_snapshot_tables(
     joiner_device: DeviceKey,
     mut on_import_portion: Option<&mut dyn FnMut(TableNo, usize) -> Result<()>>,
 ) -> Result<(u64, usize)> {
+    let space = response.space;
     let db = joiner_store.db();
     let schema = joiner_store.schema();
 
@@ -822,12 +694,12 @@ fn import_snapshot_tables(
             .collect::<Result<_>>()?;
 
     validate_donor_snapshot(
-        space,
         &donor_meta,
         &donor_members,
         &donor_devices,
         response,
         pkg,
+        epoch_key,
         joiner_device,
     )?;
 
@@ -954,14 +826,15 @@ fn import_snapshot_tables(
 }
 
 fn validate_donor_snapshot(
-    space: u64,
     donor_meta: &Meta,
     donor_members: &BTreeMap<PersonKey, Role>,
     donor_devices: &BTreeMap<DeviceKey, DeviceRecord>,
     response: &JoinResponse,
     pkg: &EpochKeyPackage,
+    epoch_key: &EpochKey,
     joiner_device: DeviceKey,
 ) -> Result<()> {
+    let space = response.space;
     if donor_meta.stopped.is_some() {
         return Err(Error::Device("donor space is stopped".into()));
     }
@@ -973,6 +846,11 @@ fn validate_donor_snapshot(
     if donor_meta.epoch != pkg.epoch {
         return Err(Error::Device(
             "donor epoch does not match JoinResponse epoch key".into(),
+        ));
+    }
+    if donor_meta.epoch_tag != space_tag(epoch_key, space) {
+        return Err(Error::Device(
+            "the epoch key does not belong to the log of the donor".into(),
         ));
     }
     if donor_meta.log_number > 0 {
@@ -993,15 +871,12 @@ fn validate_donor_snapshot(
     }
     let space_members = SpaceMembers::new(
         space,
+        donor_meta.home,
         donor_meta.epoch,
         donor_members.clone(),
         donor_devices.clone(),
     );
-    if !space_members.is_owner_person(pkg.owner) {
-        return Err(Error::Device(
-            "JoinResponse key package owner is not an active Owner in snapshot".into(),
-        ));
-    }
+    // Whoever has invited the device may not be an owner anymore. The log says that it was admitted.
     if !space_members.is_active_device(joiner_device) {
         return Err(Error::Device(
             "joiner device is not active in donor snapshot".into(),
@@ -1038,6 +913,7 @@ fn build_installed_records(
         home: donor_meta.home,
         term: donor_meta.term,
         epoch: donor_meta.epoch,
+        epoch_tag: donor_meta.epoch_tag,
         next_number: 1,
         log_number: donor_meta.log_number,
         log_hash: donor_meta.log_hash,
@@ -1066,31 +942,12 @@ fn build_installed_records(
     }
 }
 
-fn join_subscription_name(space: u64) -> String {
+pub(crate) fn join_subscription_name(space: u64) -> String {
     format!("frt_join_{space}")
 }
 
-fn join_table_prefix(space: u64) -> String {
+pub(crate) fn join_table_prefix(space: u64) -> String {
     format!("join_{space}_")
-}
-
-fn snapshot_scope(schema: &Schema, space: u64) -> ReplicationScope {
-    let mut tables = Vec::new();
-    for (_, table) in schema.tables() {
-        let space_col = &table.columns[usize::from(table.key[0].0)].name;
-        tables.push((table.name.clone(), Some(format!("{space_col} = {space}"))));
-    }
-    let pred = Some(format!("space = {space}"));
-    for meta_table in [
-        "frt_space",
-        "frt_outbox",
-        "frt_seen",
-        "frt_members",
-        "frt_devices",
-    ] {
-        tables.push((meta_table.to_owned(), pred.clone()));
-    }
-    ReplicationScope::Tables(tables)
 }
 
 fn scan_all_temp_rows(db: &Database, table_name: &str) -> Result<Vec<Vec<fdb::Value>>> {
@@ -1145,273 +1002,10 @@ fn read_temp_window(
     Ok((out, last_id))
 }
 
-/// Check directly against `donor_db` (latest committed MVCC state) whether `joiner_device` is
-/// currently an active device of an active member in `space`.
-fn is_joiner_active_on_donor(
-    donor_db: &Database,
-    space: u64,
-    joiner_device: DeviceKey,
-) -> fdb::Result<bool> {
-    let dev_table = donor_db.table_id("frt_devices")?;
-    let mem_table = donor_db.table_id("frt_members")?;
-    let dev_idx = donor_db
-        .list_indexes(dev_table)?
-        .into_iter()
-        .find(|i| i.name == "frt_devices_key")
-        .ok_or_else(|| fdb::Error::InvalidSchema("missing frt_devices_key".into()))?
-        .index_id;
-    let mem_idx = donor_db
-        .list_indexes(mem_table)?
-        .into_iter()
-        .find(|i| i.name == "frt_members_key")
-        .ok_or_else(|| fdb::Error::InvalidSchema("missing frt_members_key".into()))?
-        .index_id;
-
-    let txn = donor_db.begin_txn();
-    let dev_key = [
-        fdb::Value::UInt64(space),
-        fdb::Value::VarBytes(joiner_device.0.into()),
-    ];
-    let mut person_bytes: Option<Vec<u8>> = None;
-    for id in txn.index_get(dev_idx, &dev_key)? {
-        if let Some(row) = txn.get(dev_table, id)?
-            && row.values.starts_with(&dev_key)
-        {
-            if let [
-                _,
-                _,
-                fdb::Value::VarBytes(person),
-                _,
-                _,
-                fdb::Value::Bool(true),
-            ] = &row.values[..]
-            {
-                person_bytes = Some(person.clone());
-            }
-            break;
-        }
-    }
-    let Some(person_bytes) = person_bytes else {
-        return Ok(false);
-    };
-
-    let mem_key = [
-        fdb::Value::UInt64(space),
-        fdb::Value::VarBytes(person_bytes),
-    ];
-    let mut active_member = false;
-    for id in txn.index_get(mem_idx, &mem_key)? {
-        if let Some(row) = txn.get(mem_table, id)?
-            && row.values.starts_with(&mem_key)
-        {
-            active_member = true;
-            break;
-        }
-    }
-    Ok(active_member)
-}
-
-fn frame_aad(space_tag: SpaceTag, epoch: u64, seq: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(DOMAIN_JOIN_FRAME.len() + 32 + 8 + 8);
-    aad.extend_from_slice(DOMAIN_JOIN_FRAME.as_bytes());
-    aad.extend_from_slice(&space_tag.0);
-    aad.extend_from_slice(&epoch.to_le_bytes());
-    aad.extend_from_slice(&seq.to_le_bytes());
-    aad
-}
-
-fn cleanup_donor_slot(donor_db: &Database, tracker: &Arc<Mutex<Option<(String, u64)>>>) {
-    let tracked = tracker.lock().unwrap().take();
-    if let Some((slot_name, generation)) = tracked {
-        drop_donor_slot(donor_db, &slot_name, generation);
-    }
-}
-
-/// Does nothing if the slot is gone already. `generation` is 0 if the snapshot was not complete.
-fn drop_donor_slot(donor_db: &Database, slot_name: &str, generation: u64) {
-    for slot in donor_db.list_cdc_slots() {
-        if slot.name == slot_name && [0, slot.generation].contains(&generation) {
-            let _ = donor_db.drop_cdc_slot(&slot.name, slot.generation);
-        }
-    }
-}
-
-/// Encrypted, donor-authorized `ReplicationSource` wrapping `DatabaseSource` over AEAD-sealed
-/// `fdb::Frame` chunks.
-struct EncryptedSnapshotSource {
-    inner: DatabaseSource,
-    donor_db: Arc<Database>,
-    joiner_db: Arc<Database>,
-    space: u64,
-    epoch: u64,
-    space_tag: SpaceTag,
-    epoch_key: EpochKey,
-    joiner_device: DeviceKey,
-    slot_tracker: Arc<Mutex<Option<(String, u64)>>>,
-    wire_stats: Arc<Mutex<(usize, u64)>>,
-    on_donor_chunk: Option<Box<dyn FnMut(usize) -> Result<()> + Send>>,
-}
-
-impl EncryptedSnapshotSource {
-    fn verify_authorized(&mut self, chunk_idx: usize) -> fdb::Result<()> {
-        if let Some(hook) = self.on_donor_chunk.as_mut()
-            && let Err(err) = hook(chunk_idx)
-        {
-            return Err(fdb::Error::Io(std::io::Error::other(err.to_string())));
-        }
-        if !is_joiner_active_on_donor(&self.donor_db, self.space, self.joiner_device)? {
-            return Err(fdb::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "joiner is no longer an active member of this space",
-            )));
-        }
-        Ok(())
-    }
-
-    fn send_encrypted_frame(
-        &mut self,
-        decoder: &mut FrameDecoder,
-        seq: &mut u64,
-        raw_frame: &[u8],
-    ) -> fdb::Result<Frame> {
-        let chunk_idx = *seq as usize;
-        self.verify_authorized(chunk_idx)?;
-        let aad = frame_aad(self.space_tag, self.epoch, *seq);
-        let (nonce, ciphertext) = aead_seal(&self.epoch_key, &aad, raw_frame)
-            .map_err(|err| fdb::Error::Io(std::io::Error::other(err.to_string())))?;
-        *seq += 1;
-
-        {
-            let mut stats = self.wire_stats.lock().unwrap();
-            stats.0 += 1;
-            stats.1 += (nonce.0.len() + ciphertext.len()) as u64;
-        }
-
-        // Receiver decrypts and authenticates under the unwrapped epoch key, then feeds FrameDecoder.
-        let plaintext = aead_open(&self.epoch_key, nonce, &aad, &ciphertext)
-            .map_err(|err| fdb::Error::IngestFrameCorrupt(err.to_string()))?;
-        decoder.decode(&plaintext)
-    }
-}
-
-impl ReplicationSource for EncryptedSnapshotSource {
-    fn identity(&mut self) -> fdb::Result<SourceIdentity> {
-        self.inner.identity()
-    }
-
-    fn slot_state(&mut self, slot: &str) -> fdb::Result<Option<SourceSlotState>> {
-        self.inner.slot_state(slot)
-    }
-
-    fn snapshot(
-        &mut self,
-        slot: &str,
-        scope: &ReplicationScope,
-        sink: &mut dyn FnMut(SnapshotEvent) -> fdb::Result<()>,
-    ) -> fdb::Result<()> {
-        // Verify joiner authorization BEFORE opening any CDC slot on the donor.
-        if !is_joiner_active_on_donor(&self.donor_db, self.space, self.joiner_device)? {
-            return Err(fdb::Error::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "joiner is not an active member of this space",
-            )));
-        }
-        *self.slot_tracker.lock().unwrap() = Some((slot.to_owned(), 0));
-
-        // Capture inner source separately so `self` can encrypt/verify inside the callback.
-        let mut inner_source = DatabaseSource::new(Arc::clone(&self.donor_db));
-        let mut decoder = FrameDecoder::new(self.joiner_db.memory_manager());
-        let mut seq = 0u64;
-
-        let result = inner_source.snapshot(slot, scope, &mut |event| match event {
-            SnapshotEvent::Begin {
-                source_id,
-                slot_generation,
-                cut,
-                relations,
-            } => {
-                *self.slot_tracker.lock().unwrap() = Some((slot.to_owned(), slot_generation));
-                let raw = Frame::SnapshotBegin {
-                    source_id,
-                    slot_generation,
-                    cut,
-                    relations,
-                }
-                .encode()?;
-                let Frame::SnapshotBegin {
-                    source_id,
-                    slot_generation,
-                    cut,
-                    relations,
-                } = self.send_encrypted_frame(&mut decoder, &mut seq, &raw)?
-                else {
-                    return Err(fdb::Error::IngestFrameCorrupt(
-                        "expected SnapshotBegin frame".into(),
-                    ));
-                };
-                sink(SnapshotEvent::Begin {
-                    source_id,
-                    slot_generation,
-                    cut,
-                    relations,
-                })
-            }
-            SnapshotEvent::Rows { relation, rows } => {
-                encode_snapshot_rows(relation, &rows, MAX_SNAPSHOT_FRAME_BYTES, |raw| {
-                    let Frame::SnapshotRows { relation, rows } =
-                        self.send_encrypted_frame(&mut decoder, &mut seq, &raw)?
-                    else {
-                        return Err(fdb::Error::IngestFrameCorrupt(
-                            "expected SnapshotRows frame".into(),
-                        ));
-                    };
-                    sink(SnapshotEvent::Rows { relation, rows })
-                })
-            }
-            SnapshotEvent::End { rows } => {
-                let raw = Frame::SnapshotEnd { rows }.encode()?;
-                let Frame::SnapshotEnd { rows } =
-                    self.send_encrypted_frame(&mut decoder, &mut seq, &raw)?
-                else {
-                    return Err(fdb::Error::IngestFrameCorrupt(
-                        "expected SnapshotEnd frame".into(),
-                    ));
-                };
-                sink(SnapshotEvent::End { rows })
-            }
-        });
-
-        if result.is_err() {
-            cleanup_donor_slot(&self.donor_db, &self.slot_tracker);
-        }
-        result
-    }
-
-    fn complete_snapshot(&mut self, slot: &str, generation: u64) -> fdb::Result<()> {
-        self.inner.complete_snapshot(slot, generation)
-    }
-
-    fn resume(&mut self, slot: &str, generation: u64) -> fdb::Result<()> {
-        self.inner.resume(slot, generation)
-    }
-
-    fn next(&mut self, timeout: Duration) -> fdb::Result<Option<SourceEvent>> {
-        self.inner.next(timeout)
-    }
-
-    fn ack(&mut self, through_commit_ts: u64) -> fdb::Result<()> {
-        self.inner.ack(through_commit_ts)
-    }
-
-    fn drop_slot(&mut self, slot: &str, generation: u64) -> fdb::Result<()> {
-        *self.slot_tracker.lock().unwrap() = None;
-        self.inner.drop_slot(slot, generation)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
@@ -1426,6 +1020,10 @@ mod tests {
 
     /// The time at which the tests use their invitations.
     const NOW: u64 = 1_700_000_000;
+
+    fn new_session(member: Member<'_>, secret: DeviceSecret) -> Session {
+        Session::new(Arc::new(member.schema.clone()), member.space, secret)
+    }
 
     fn new_invitation(space_name: &str) -> NewInvitation {
         let sample = invitation();
@@ -1456,9 +1054,9 @@ mod tests {
 
     fn settle_pair(
         a_store: &FdbStore,
-        a_sess: &mut Session<'_>,
+        a_sess: &mut Session,
         b_store: &FdbStore,
-        b_sess: &mut Session<'_>,
+        b_sess: &mut Session,
         space: u64,
     ) {
         let a_id = a_sess.member().device;
@@ -1558,7 +1156,7 @@ mod tests {
                 EpochKey::from_bytes([0x99; 32]),
             )
             .unwrap();
-        let mut s_99 = Session::new(donor_99, donor_d.clone());
+        let mut s_99 = new_session(donor_99, donor_d.clone());
         let mut c99_step = insert(1, "s99");
         c99_step.key.0[0] = Value::UInt64(99);
         s_99.local(&mut donor_store.space(99), &make_change(vec![c99_step]))
@@ -1577,14 +1175,14 @@ mod tests {
                 EpochKey::from_bytes([0x42; 32]),
             )
             .unwrap();
-        let mut s_42 = Session::new(joiner_42, joiner_d.clone());
+        let mut s_42 = new_session(joiner_42, joiner_d.clone());
         let mut c42_step = insert(1, "s42");
         c42_step.key.0[0] = Value::UInt64(42);
         s_42.local(&mut joiner_store.space(42), &make_change(vec![c42_step]))
             .unwrap();
 
-        let mut home_sess = Session::new(home_member, home_d.clone());
-        let mut donor_sess = Session::new(donor_member, donor_d.clone());
+        let mut home_sess = new_session(home_member, home_d.clone());
+        let mut donor_sess = new_session(donor_member, donor_d.clone());
 
         // Populate space 7 with confirmed rows on Home and sync to Donor.
         for id in 1..=20u64 {
@@ -1627,7 +1225,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert!(admission.response.accepted);
+        assert!(admission.response.accepted());
 
         // Reusing the SAME invitation secret (even by another device) MUST fail!
         let attacker_p = PersonSecret::from_seed([9; 32]);
@@ -1646,7 +1244,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert!(!reuse.response.accepted);
+        assert!(!reuse.response.accepted());
 
         // Sync membership (AddMember + AddDevice) to Donor so Donor authorizes Joiner.
         settle_pair(
@@ -1686,8 +1284,8 @@ mod tests {
 
         // Joiner takes encrypted snapshot from Donor!
         let stats = join_from_donor(
-            &donor_store,
-            &joiner_store,
+            (&donor_store, d_donor.path()),
+            (&joiner_store, d_joiner.path()),
             &joiner_d,
             &admission.response,
             JoinHooks::default(),
@@ -1728,7 +1326,7 @@ mod tests {
             space: 7,
             device: joiner_d.public(),
         };
-        let mut joiner_sess = Session::new(joiner_member, joiner_d.clone());
+        let mut joiner_sess = new_session(joiner_member, joiner_d.clone());
         settle_pair(
             &home_store,
             &mut home_sess,
@@ -1812,7 +1410,7 @@ mod tests {
                 EpochKey::from_bytes([0x51; 32]),
             )
             .unwrap();
-        let mut home_sess = Session::new(home_member, home_d.clone());
+        let mut home_sess = new_session(home_member, home_d.clone());
         for id in 1..=10u64 {
             home_sess
                 .local(
@@ -1843,45 +1441,38 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert!(admission.response.accepted);
+        assert!(admission.response.accepted());
 
-        // Remove the joiner right after chunk 0 (SnapshotBegin) while the snapshot is in flight!
-        let donor_db = Arc::clone(home_store.db());
-        let schema_clone = schema.clone();
-        let home_d_clone = home_d.clone();
-        let owner_p_clone = owner_p.clone();
-        let joiner_pub = joiner_p.public();
-        let removed_once = Arc::new(AtomicBool::new(false));
-        let removed_flag = Arc::clone(&removed_once);
-
+        // Remove the joiner while the copy is on its way.
+        let mut removed_once = false;
+        let mut hook = |part| {
+            if part == 1 {
+                let mut s = new_session(home_member, home_d.clone());
+                remove_member(
+                    &mut s,
+                    &mut home_store.space(7),
+                    &owner_p,
+                    joiner_p.public(),
+                )?;
+                removed_once = true;
+            }
+            Ok(())
+        };
         let hooks = JoinHooks {
-            on_donor_chunk: Some(Box::new(move |chunk_idx| {
-                if chunk_idx == 1 && !removed_flag.swap(true, Ordering::SeqCst) {
-                    let store =
-                        FdbStore::open_unsynced(Arc::clone(&donor_db), schema_clone.clone())?;
-                    let m = Member {
-                        schema: &schema_clone,
-                        space: 7,
-                        device: home_d_clone.public(),
-                    };
-                    let mut s = Session::new(m, home_d_clone.clone());
-                    let _ = remove_member(&mut s, &mut store.space(7), &owner_p_clone, joiner_pub)?;
-                }
-                Ok(())
-            })),
-            on_import_portion: None,
+            on_part: Some(&mut hook),
+            part_bytes: Some(1_000),
+            ..JoinHooks::default()
         };
 
         let result = join_from_donor(
-            &home_store,
-            &joiner_store,
+            (&home_store, d_home.path()),
+            (&joiner_store, d_joiner.path()),
             &joiner_d,
             &admission.response,
             hooks,
         );
         assert!(result.is_err(), "mid-join removal must abort snapshot");
-        assert!(removed_once.load(Ordering::SeqCst));
-        // Donor CDC slot MUST be dropped and joiner must have no leftover space or temp tables!
+        assert!(removed_once);
         check_no_leftovers(&home_store, &joiner_store);
         assert!(joiner_store.space(7).meta().unwrap().is_none());
         drop(joiner_store);
@@ -1918,7 +1509,7 @@ mod tests {
         let mut step = insert(1, "keep");
         step.key.0[0] = Value::UInt64(42);
         let other_key = step.key.clone();
-        Session::new(other, device.clone())
+        new_session(other, device.clone())
             .local(&mut joiner_store.space(42), &make_change(vec![step]))
             .unwrap();
 
@@ -1927,7 +1518,7 @@ mod tests {
         member(7, &home)
             .create(&mut home_store.space(7), home.public(), cert, key)
             .unwrap();
-        let mut session = Session::new(member(7, &home), home.clone());
+        let mut session = new_session(member(7, &home), home.clone());
         let steps = (1..=50).map(|id| insert(id, &format!("t{id}"))).collect();
         session
             .local(&mut home_store.space(7), &make_change(steps))
@@ -1951,7 +1542,7 @@ mod tests {
         )
         .unwrap();
 
-        // The files of both devices during the snapshot, and after the first portion.
+        // The files of both devices while the donor writes its copy, and after the first portion.
         let from = Arc::clone(&dirs);
         let copy = move |number: usize| {
             crash_copy::crash_copy(from[0].0.path(), from[number].0.path());
@@ -1965,17 +1556,18 @@ mod tests {
             Ok(())
         };
         let hooks = JoinHooks {
-            on_donor_chunk: Some(Box::new(move |chunk| {
-                if chunk == 1 {
+            on_donor_frame: Some(Box::new(move |frame| {
+                if frame == 1 {
                     copy(1);
                 }
                 Ok(())
             })),
             on_import_portion: Some(&mut imported),
+            ..JoinHooks::default()
         };
         join_from_donor(
-            &home_store,
-            &joiner_store,
+            (&home_store, dirs[0].0.path()),
+            (&joiner_store, dirs[0].1.path()),
             &device,
             &admission.response,
             hooks,
@@ -1987,13 +1579,16 @@ mod tests {
             let (home_store, joiner_store) = (open(home_copy), open(joiner_copy));
             // Otherwise this would test nothing.
             assert_eq!(home_store.db().list_cdc_slots().len(), 1 - number);
-            assert!(joiner_store.db().subscription("frt_join_7").is_some());
+            assert_eq!(home_copy.path().join("frt_copy").exists(), number == 0);
+            let loading = joiner_store.db().subscription("frt_join_7").is_some();
+            assert_eq!(loading, number == 1);
+            assert_eq!(joiner_copy.path().join("frt_join_7").exists(), loading);
             let reading = joiner_store.space(42);
             assert!(reading.get(TASKS, &other_key).unwrap().is_some());
 
             let stats = join_from_donor(
-                &home_store,
-                &joiner_store,
+                (&home_store, home_copy.path()),
+                (&joiner_store, joiner_copy.path()),
                 &device,
                 &admission.response,
                 JoinHooks::default(),
@@ -2001,6 +1596,12 @@ mod tests {
             .unwrap();
             assert_eq!(stats.rows_imported, 50);
             check_no_leftovers(&home_store, &joiner_store);
+            for file in [
+                home_copy.path().join("frt_copy"),
+                joiner_copy.path().join("frt_join_7"),
+            ] {
+                assert!(!file.exists());
+            }
             assert!(reading.get(TASKS, &other_key).unwrap().is_some());
             drop(reading);
             drop(joiner_store);
@@ -2008,8 +1609,8 @@ mod tests {
             // It also goes on with new changes after opening it once more.
             let joiner_store = open(joiner_copy);
             check_no_leftovers(&home_store, &joiner_store);
-            let mut home_session = Session::new(member(7, &home), home.clone());
-            let mut joiner_session = Session::new(member(7, &device), device.clone());
+            let mut home_session = new_session(member(7, &home), home.clone());
+            let mut joiner_session = new_session(member(7, &device), device.clone());
             joiner_session
                 .local(
                     &mut joiner_store.space(7),
@@ -2063,7 +1664,7 @@ mod tests {
             EpochKey::from_bytes([0x42; 32]),
         )
         .unwrap();
-        let mut s42 = Session::new(j42, joiner_d.clone());
+        let mut s42 = new_session(j42, joiner_d.clone());
         let mut c42 = insert(1, "keep");
         c42.key.0[0] = Value::UInt64(42);
         s42.local(&mut joiner_store.space(42), &make_change(vec![c42]))
@@ -2082,7 +1683,7 @@ mod tests {
                 EpochKey::from_bytes([0x52; 32]),
             )
             .unwrap();
-        let mut home_sess = Session::new(home_m, home_d.clone());
+        let mut home_sess = new_session(home_m, home_d.clone());
         // Insert 5,500 rows (2 portions of 5,000 + 500) via batched changes.
         for batch in 0..11u64 {
             let steps: Vec<_> = (batch * 500 + 1..=(batch + 1) * 500)
@@ -2139,13 +1740,13 @@ mod tests {
             Ok(())
         };
         let err = join_from_donor(
-            &home_store,
-            &joiner_store,
+            (&home_store, d_home.path()),
+            (&joiner_store, d_joiner.path()),
             &joiner_d,
             &admission.response,
             JoinHooks {
-                on_donor_chunk: None,
                 on_import_portion: Some(&mut crash_hook),
+                ..JoinHooks::default()
             },
         );
         assert!(err.is_err());
@@ -2159,8 +1760,8 @@ mod tests {
 
         // Retrying join now succeeds cleanly across both portions (5,000 + 500)!
         let stats = join_from_donor(
-            &home_store,
-            &joiner_store,
+            (&home_store, d_home.path()),
+            (&joiner_store, d_joiner.path()),
             &joiner_d,
             &admission.response,
             JoinHooks::default(),
@@ -2249,15 +1850,15 @@ mod tests {
                 EpochKey::from_bytes([0x88; 32]),
             )
             .unwrap();
-        let mut s88 = Session::new(bob_88, bob_d.clone());
+        let mut s88 = new_session(bob_88, bob_d.clone());
         let mut c88 = insert(1, "s88");
         c88.key.0[0] = Value::UInt64(88);
         s88.local(&mut bob_store.space(88), &make_change(vec![c88]))
             .unwrap();
 
-        let mut home_sess = Session::new(home_m, home_d.clone());
-        let mut ana_sess = Session::new(ana_m, ana_d.clone());
-        let mut bob_sess = Session::new(bob_m, bob_d.clone());
+        let mut home_sess = new_session(home_m, home_d.clone());
+        let mut ana_sess = new_session(ana_m, ana_d.clone());
+        let mut bob_sess = new_session(bob_m, bob_d.clone());
 
         home_sess
             .local(
@@ -2276,10 +1877,7 @@ mod tests {
             bob_p.public(),
         )
         .unwrap();
-        assert_eq!(removal.new_epoch, 2);
-        // Key wraps MUST NOT include Bob!
-        assert!(removal.key_wraps.iter().all(|p| p.device != bob_d.public()));
-        assert!(removal.key_wraps.iter().any(|p| p.device == ana_d.public()));
+        assert!(removal.notices.keys().eq([&bob_d.public()]));
 
         settle_pair(&home_store, &mut home_sess, &ana_store, &mut ana_sess, 7);
         assert_eq!(ana_store.space(7).meta().unwrap().unwrap().epoch, 2);
@@ -2405,7 +2003,7 @@ mod tests {
                 EpochKey::from_bytes([0x71; 32]),
             )
             .unwrap();
-        let mut home_sess = Session::new(home_m, home_d.clone());
+        let mut home_sess = new_session(home_m, home_d.clone());
 
         // Populate 5 rows in `small` (TableNo(1)) and 5,200 rows in `big` (TableNo(0)).
         let small_steps: Vec<_> = (1..=5u64)
@@ -2509,13 +2107,13 @@ mod tests {
             Ok(())
         };
         let stats = join_from_donor(
-            &home_store,
-            &joiner_store,
+            (&home_store, d_home.path()),
+            (&joiner_store, d_joiner.path()),
             &joiner_d,
             &admission.response,
             JoinHooks {
-                on_donor_chunk: None,
                 on_import_portion: Some(&mut hook),
+                ..JoinHooks::default()
             },
         )
         .unwrap();
@@ -2546,12 +2144,12 @@ mod tests {
     }
 
     /// A space with one owner, whose device is the home.
-    fn found<'a, T: Tx>(
-        schema: &'a Schema,
+    fn found<T: Tx>(
+        schema: &Schema,
         tx: &mut T,
         owner: &PersonSecret,
         device: &DeviceSecret,
-    ) -> Session<'a> {
+    ) -> Session {
         let member = Member {
             schema,
             space: 7,
@@ -2560,7 +2158,7 @@ mod tests {
         let cert = DeviceCert::for_device(owner, device);
         let key = EpochKey::generate().unwrap();
         member.create(tx, device.public(), cert, key).unwrap();
-        Session::new(member, device.clone())
+        new_session(member, device.clone())
     }
 
     #[test]
@@ -2597,13 +2195,13 @@ mod tests {
         assert_eq!(tx.meta().unwrap(), before);
         let accepted = request(2, &invite);
         let accepted = redeem_invitation(&mut session, &mut tx, &owner, &accepted, end - 1);
-        assert!(accepted.unwrap().response.accepted);
+        assert!(accepted.unwrap().response.accepted());
         // Now it is used.
         let request = request(3, &invite);
         let used = redeem_invitation(&mut session, &mut tx, &owner, &request, NOW).unwrap();
         refused.push(used);
         for outcome in &refused {
-            assert!(!outcome.response.accepted);
+            assert!(!outcome.response.accepted());
             assert_eq!(outcome, &refused[0]);
         }
     }
@@ -2647,11 +2245,11 @@ mod tests {
         let cert = DeviceCert::for_device(&eva, &device);
         let request = JoinRequest::create(&invite, &device, cert).unwrap();
         let admitted = redeem_invitation(&mut session, &mut tx, &owner, &request, NOW).unwrap();
-        assert!(admitted.response.accepted);
+        assert!(admitted.response.accepted());
         drop(tx);
         let joined = join_from_donor(
-            &theirs,
-            &mine,
+            (&theirs, dirs[0].path()),
+            (&mine, dirs[1].path()),
             &device,
             &admitted.response,
             JoinHooks::default(),
@@ -2696,7 +2294,7 @@ mod tests {
                 EpochKey::from_bytes([0x81; 32]),
             )
             .unwrap();
-        let mut home_sess = Session::new(home_m, home_d.clone());
+        let mut home_sess = new_session(home_m, home_d.clone());
         home_sess
             .local(&mut home_tx, &make_change(vec![insert(1, "row1")]))
             .unwrap();
@@ -2714,7 +2312,7 @@ mod tests {
             JoinRequest::create(&inv, &ana_d2, DeviceCert::for_device(&ana_p, &ana_d2)).unwrap();
         let admission =
             redeem_invitation(&mut home_sess, &mut home_tx, &owner_p, &req, NOW).unwrap();
-        assert!(admission.response.accepted);
+        assert!(admission.response.accepted());
         join_in_memory(
             &home_tx,
             &mut ana2_tx,
@@ -2737,27 +2335,14 @@ mod tests {
             ana_d1.public(),
         )
         .unwrap();
-        assert_eq!(removal.new_epoch, 2);
-        assert!(
-            removal
-                .key_wraps
-                .iter()
-                .all(|p| p.device != ana_d1.public())
-        );
-        assert!(
-            removal
-                .key_wraps
-                .iter()
-                .any(|p| p.device == ana_d2.public())
-        );
+        assert!(removal.notices.keys().eq([&ana_d1.public()]));
+        assert_eq!(home_tx.meta().unwrap().unwrap().epoch, 2);
         assert!(!home_tx.devices().unwrap()[&ana_d1.public()].active);
         assert!(home_tx.devices().unwrap()[&ana_d2.public()].active);
     }
 
     #[test]
     fn join_succeeds_under_concurrent_writes_on_another_space() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let schema = schema();
         let owner_p = PersonSecret::from_seed([21; 32]);
         let joiner_p = PersonSecret::from_seed([22; 32]);
@@ -2785,7 +2370,7 @@ mod tests {
                 EpochKey::from_bytes([0x61; 32]),
             )
             .unwrap();
-        let mut donor_sess = Session::new(donor_m, donor_d.clone());
+        let mut donor_sess = new_session(donor_m, donor_d.clone());
         let steps: Vec<_> = (1..=200).map(|id| insert(id, &format!("t{id}"))).collect();
         donor_sess
             .local(&mut donor_store.space(7), &make_change(steps))
@@ -2813,7 +2398,7 @@ mod tests {
             NOW,
         )
         .unwrap();
-        assert!(admission.response.accepted);
+        assert!(admission.response.accepted());
 
         // Create space 99 on joiner and hammer it with concurrent writes while space 7 joins.
         let other_m = Member {
@@ -2874,8 +2459,8 @@ mod tests {
         };
         let before: Vec<_> = (1..=1_000).map(seen).collect();
         let stats = join_from_donor(
-            &donor_store,
-            &joiner_store,
+            (&donor_store, d_donor.path()),
+            (&joiner_store, d_joiner.path()),
             &joiner_d,
             &admission.response,
             JoinHooks::default(),

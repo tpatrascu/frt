@@ -119,6 +119,7 @@ impl Contact {
         if addresses.len() > MAX_ADDRESSES {
             return Err(Malformed::WrongCount(addresses.len()));
         }
+        Self::check_number(number)?;
         let cert = ConnectionCert::sign(device, connection);
         let sig_by_device = device.sign(
             DOMAIN_CONTACT,
@@ -130,6 +131,16 @@ impl Contact {
             number,
             sig_by_device,
         })
+    }
+
+    /// 0 stands for "none", and nothing could follow the highest one. Everybody tells others which
+    /// numbers they have, and a message with one of these two is refused as a whole. So a single
+    /// device could keep a space from exchanging anything.
+    fn check_number(number: u64) -> Result<(), Malformed> {
+        match number {
+            0 | u64::MAX => Err(Malformed::WrongNumber(number)),
+            _ => Ok(()),
+        }
     }
 
     pub fn device(&self) -> DeviceKey {
@@ -180,6 +191,7 @@ impl Contact {
             sig_by_device: Signature(rec.array()?),
         };
         rec.end()?;
+        Self::check_number(contact.number)?;
         Ok(contact)
     }
 

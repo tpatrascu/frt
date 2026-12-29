@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
+use frt_sync::contact::Contact;
 use frt_sync::crypto::{
-    ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+    ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, SpaceTag,
 };
 use frt_sync::errors::{Error, Result};
 use frt_sync::exchange::{Outgoing, Session};
@@ -17,9 +18,9 @@ use frt_sync::governance::{DeviceRecord, Role, SignedGovOp};
 use frt_sync::identity::{DeviceCert, INVITATION_SECS, JoinRequest, SpaceDatabase};
 use frt_sync::join::{
     AdmissionOutcome, JoinHooks, NewInvitation, RemovalOutcome, create_invitation, join_from_donor,
-    join_in_memory, redeem_invitation, remove_member,
+    join_in_memory, redeem_invitation, remove_with_key,
 };
-use frt_sync::message::{JoinResponse, WireMessage};
+use frt_sync::message::{JoinResponse, RemovedNotice, WireMessage};
 use frt_sync::ordered::Member;
 use frt_sync::schema::{IndexNo, Schema, TableNo};
 use frt_sync::tx::{
@@ -157,20 +158,37 @@ pub trait Files<'a>: Sized {
         op: &SignedGovOp,
     ) -> Result<(bool, Vec<Outgoing>)>;
 
-    fn invite_and_redeem(
+    /// The request of a device that `owner` has invited.
+    fn invite(
         &mut self,
-        session: &mut Session,
+        session: &Session,
         owner: &PersonSecret,
         joiner: &DeviceSecret,
         joiner_person: &PersonSecret,
         role: Role,
+    ) -> Result<JoinRequest>;
+
+    fn redeem(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        request: &JoinRequest,
     ) -> Result<AdmissionOutcome>;
+
+    /// The device says that it can be reached in another way. Returns the number of the contact.
+    fn new_contact(
+        &mut self,
+        session: &mut Session,
+        secret: &DeviceSecret,
+        now_secs: u64,
+    ) -> Result<(u64, Vec<Outgoing>)>;
 
     fn remove_member(
         &mut self,
         session: &mut Session,
         owner: &PersonSecret,
         target: PersonKey,
+        key: EpochKey,
     ) -> Result<RemovalOutcome>;
 
     fn join_from(
@@ -185,9 +203,45 @@ pub trait Files<'a>: Sized {
     fn members(&self) -> Result<BTreeMap<PersonKey, Role>>;
     fn devices(&self) -> Result<BTreeMap<DeviceKey, DeviceRecord>>;
     fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>>;
+    /// The number of each contact.
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>>;
+    /// For whom epoch keys wait.
+    fn new_keys(&self) -> Result<Vec<SpaceTag>>;
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>>;
     fn blocked(&self) -> Result<Vec<u64>>;
     fn content(&self) -> Result<Content>;
+}
+
+fn invite_to<T: Tx>(
+    tx: &mut T,
+    session: &Session,
+    owner: &PersonSecret,
+    joiner: &DeviceSecret,
+    joiner_person: &PersonSecret,
+    role: Role,
+) -> Result<JoinRequest> {
+    let device = session.member().device;
+    let invitation = create_invitation(tx, SPACE, owner.public(), device, new_invitation(role))?;
+    let cert = DeviceCert::for_device(joiner_person, joiner);
+    JoinRequest::create(&invitation, joiner, cert).map_err(|err| Error::Device(err.to_string()))
+}
+
+fn new_contact_in<T: Tx>(
+    tx: &mut T,
+    session: &mut Session,
+    secret: &DeviceSecret,
+    now_secs: u64,
+) -> Result<(u64, Vec<Outgoing>)> {
+    let number = session.next_contact_number(tx, now_secs)?;
+    let connection = ConnectionSecret::from_seed([number as u8; 32]).public();
+    let contact = Contact::sign(secret, connection, vec![], number)
+        .map_err(|err| Error::Device(err.to_string()))?;
+    Ok((number, session.set_contact(tx, contact)?))
+}
+
+fn contacts_of<T: Tx>(tx: &T) -> Result<BTreeMap<DeviceKey, u64>> {
+    let contacts = tx.contacts()?.into_iter();
+    Ok(contacts.map(|(device, c)| (device, c.number)).collect())
 }
 
 fn meta_of<T: Tx>(tx: &T) -> Result<Meta> {
@@ -269,25 +323,41 @@ impl<'a> Files<'a> for MemFiles<'a> {
         session.local_gov(&mut self.0, op)
     }
 
-    fn invite_and_redeem(
+    fn invite(
         &mut self,
-        session: &mut Session,
+        session: &Session,
         owner: &PersonSecret,
         joiner: &DeviceSecret,
         joiner_person: &PersonSecret,
         role: Role,
+    ) -> Result<JoinRequest> {
+        invite_to(&mut self.0, session, owner, joiner, joiner_person, role)
+    }
+
+    fn redeem(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        request: &JoinRequest,
     ) -> Result<AdmissionOutcome> {
-        let inv = create_invitation(
-            &mut self.0,
-            SPACE,
-            owner.public(),
-            session.member().device,
-            new_invitation(role),
-        )?;
-        let cert = DeviceCert::for_device(joiner_person, joiner);
-        let req = JoinRequest::create(&inv, joiner, cert)
-            .map_err(|err| Error::Device(err.to_string()))?;
-        redeem_invitation(session, &mut self.0, owner, &req, NOW_SECS)
+        redeem_invitation(session, &mut self.0, owner, request, NOW_SECS)
+    }
+
+    fn new_contact(
+        &mut self,
+        session: &mut Session,
+        secret: &DeviceSecret,
+        now_secs: u64,
+    ) -> Result<(u64, Vec<Outgoing>)> {
+        new_contact_in(&mut self.0, session, secret, now_secs)
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {
+        contacts_of(&self.0)
+    }
+
+    fn new_keys(&self) -> Result<Vec<SpaceTag>> {
+        Ok(self.0.new_keys()?.into_keys().collect())
     }
 
     fn remove_member(
@@ -295,8 +365,9 @@ impl<'a> Files<'a> for MemFiles<'a> {
         session: &mut Session,
         owner: &PersonSecret,
         target: PersonKey,
+        key: EpochKey,
     ) -> Result<RemovalOutcome> {
-        remove_member(session, &mut self.0, owner, target)
+        remove_with_key(session, &mut self.0, owner, target, None, key)
     }
 
     fn join_from(
@@ -384,6 +455,18 @@ impl Tx for Crashing<'_, '_> {
 
     fn invites(&self) -> Result<std::collections::BTreeMap<Hash, InviteRecord>> {
         self.tx.invites()
+    }
+
+    fn new_keys(&self) -> Result<std::collections::BTreeMap<SpaceTag, EpochKey>> {
+        self.tx.new_keys()
+    }
+
+    fn removals(&self) -> Result<std::collections::BTreeMap<DeviceKey, RemovedNotice>> {
+        self.tx.removals()
+    }
+
+    fn contacts(&self) -> Result<std::collections::BTreeMap<DeviceKey, Contact>> {
+        self.tx.contacts()
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
@@ -490,25 +573,54 @@ impl<'a> Files<'a> for FdbFiles {
         session.local_gov(&mut self.store.space(SPACE), op)
     }
 
-    fn invite_and_redeem(
+    fn invite(
         &mut self,
-        session: &mut Session,
+        session: &Session,
         owner: &PersonSecret,
         joiner: &DeviceSecret,
         joiner_person: &PersonSecret,
         role: Role,
-    ) -> Result<AdmissionOutcome> {
-        let inv = create_invitation(
+    ) -> Result<JoinRequest> {
+        invite_to(
             &mut self.store.space(SPACE),
-            SPACE,
-            owner.public(),
-            session.member().device,
-            new_invitation(role),
-        )?;
-        let cert = DeviceCert::for_device(joiner_person, joiner);
-        let req = JoinRequest::create(&inv, joiner, cert)
-            .map_err(|err| Error::Device(err.to_string()))?;
-        redeem_invitation(session, &mut self.store.space(SPACE), owner, &req, NOW_SECS)
+            session,
+            owner,
+            joiner,
+            joiner_person,
+            role,
+        )
+    }
+
+    fn redeem(
+        &mut self,
+        session: &mut Session,
+        owner: &PersonSecret,
+        request: &JoinRequest,
+    ) -> Result<AdmissionOutcome> {
+        redeem_invitation(
+            session,
+            &mut self.store.space(SPACE),
+            owner,
+            request,
+            NOW_SECS,
+        )
+    }
+
+    fn new_contact(
+        &mut self,
+        session: &mut Session,
+        secret: &DeviceSecret,
+        now_secs: u64,
+    ) -> Result<(u64, Vec<Outgoing>)> {
+        new_contact_in(&mut self.store.space(SPACE), session, secret, now_secs)
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {
+        contacts_of(&self.store.space(SPACE))
+    }
+
+    fn new_keys(&self) -> Result<Vec<SpaceTag>> {
+        Ok(self.store.space(SPACE).new_keys()?.into_keys().collect())
     }
 
     fn remove_member(
@@ -516,8 +628,16 @@ impl<'a> Files<'a> for FdbFiles {
         session: &mut Session,
         owner: &PersonSecret,
         target: PersonKey,
+        key: EpochKey,
     ) -> Result<RemovalOutcome> {
-        remove_member(session, &mut self.store.space(SPACE), owner, target)
+        remove_with_key(
+            session,
+            &mut self.store.space(SPACE),
+            owner,
+            target,
+            None,
+            key,
+        )
     }
 
     fn join_from(
@@ -528,8 +648,8 @@ impl<'a> Files<'a> for FdbFiles {
         response: &JoinResponse,
     ) -> Result<()> {
         join_from_donor(
-            &donor.store,
-            &self.store,
+            (&donor.store, donor.dir.path()),
+            (&self.store, self.dir.path()),
             joiner_secret,
             response,
             JoinHooks::default(),
@@ -539,6 +659,13 @@ impl<'a> Files<'a> for FdbFiles {
         }
         if !self.store.db().list_subscriptions()?.is_empty() {
             return Err(Error::Bug("joiner subscription leaked after join".into()));
+        }
+        for dir in [&donor.dir, &self.dir] {
+            for name in ["frt_copy".to_string(), format!("frt_join_{SPACE}")] {
+                if dir.path().join(&name).exists() {
+                    return Err(Error::Bug(format!("{name} is left after the join")));
+                }
+            }
         }
         Ok(())
     }

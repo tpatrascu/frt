@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use frt_sync::apply::{Outcome, Problem, Reason, apply_change};
 use frt_sync::change::Change;
-use frt_sync::crypto::DeviceKey;
+use frt_sync::crypto::{DeviceKey, SpaceTag};
 use frt_sync::errors::Stop;
 use frt_sync::governance::LogPayload;
 use frt_sync::hash::LtHash16;
@@ -165,6 +165,7 @@ impl Kept {
             home: DeviceKey::from_u64_id(rng.next()),
             term: 1,
             epoch: 1,
+            epoch_tag: SpaceTag([1; 32]),
             next_number: 1,
             log_number: 0,
             log_hash: Hash::default(),

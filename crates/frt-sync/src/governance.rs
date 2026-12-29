@@ -9,8 +9,8 @@ use std::fmt;
 
 use crate::change::{Change, MAX_CHANGE_BYTES, Malformed, Reader, Writer};
 use crate::crypto::{
-    CryptoError, DOMAIN_GOV_OP, DeviceKey, PersonKey, PersonSecret, Signature, X25519Public,
-    validate_ed25519_public,
+    CryptoError, DOMAIN_GOV_OP, DeviceKey, PersonKey, PersonSecret, Signature, SpaceTag,
+    X25519Public, validate_ed25519_public,
 };
 use crate::identity::DeviceCert;
 use crate::schema::Schema;
@@ -73,19 +73,36 @@ pub enum GovOp {
     AddMember { person: PersonKey, role: Role },
     /// Owner changes an active member's role (refused if it would leave zero owners).
     SetRole { person: PersonKey, role: Role },
-    /// Owner removes a member, deactivating all their devices and advancing the epoch.
-    RemoveMember { person: PersonKey, new_epoch: u64 },
+    /// Owner removes a member, deactivating all their devices and beginning the next epoch.
+    ///
+    /// `new_tag` is the [`SpaceTag`] of its key, so nobody can be given another key. The number of
+    /// the epoch is not in it. If two people remove somebody at the same time, both removals count,
+    /// one epoch after the other.
+    RemoveMember {
+        person: PersonKey,
+        new_tag: SpaceTag,
+    },
     /// Certifies a new device for an active member (by the member themselves or an owner).
     AddDevice { cert: DeviceCert },
-    /// Revokes an active device (by its owning person or an owner) and advances the epoch.
+    /// Revokes an active device (by its owning person or an owner) and begins the next epoch.
     RemoveDevice {
         person: PersonKey,
         device: DeviceKey,
-        new_epoch: u64,
+        new_tag: SpaceTag,
     },
 }
 
 impl GovOp {
+    /// The tag of the key that has to come with this, if it begins an epoch.
+    pub fn new_tag(&self) -> Option<SpaceTag> {
+        match self {
+            GovOp::RemoveMember { new_tag, .. } | GovOp::RemoveDevice { new_tag, .. } => {
+                Some(*new_tag)
+            }
+            _ => None,
+        }
+    }
+
     pub fn write_to(&self, out: &mut Writer) {
         match self {
             GovOp::AddMember { person, role } => {
@@ -100,11 +117,11 @@ impl GovOp {
                 out.bytes(&person.0);
                 out.number(role.as_u16());
             }
-            GovOp::RemoveMember { person, new_epoch } => {
+            GovOp::RemoveMember { person, new_tag } => {
                 out.number(2);
-                out.length(32 + 8);
+                out.length(32 + 32);
                 out.bytes(&person.0);
-                out.long(*new_epoch);
+                out.bytes(&new_tag.0);
             }
             GovOp::AddDevice { cert } => {
                 out.number(3);
@@ -114,13 +131,13 @@ impl GovOp {
             GovOp::RemoveDevice {
                 person,
                 device,
-                new_epoch,
+                new_tag,
             } => {
                 out.number(4);
-                out.length(32 + 32 + 8);
+                out.length(32 + 32 + 32);
                 out.bytes(&person.0);
                 out.bytes(&device.0);
-                out.long(*new_epoch);
+                out.bytes(&new_tag.0);
             }
         }
     }
@@ -147,8 +164,8 @@ impl GovOp {
             }
             2 => {
                 let person = PersonKey(rec.array()?);
-                let new_epoch = rec.long()?;
-                GovOp::RemoveMember { person, new_epoch }
+                let new_tag = SpaceTag(rec.array()?);
+                GovOp::RemoveMember { person, new_tag }
             }
             3 => {
                 let cert = DeviceCert::read_from(&mut rec)?;
@@ -157,11 +174,11 @@ impl GovOp {
             4 => {
                 let person = PersonKey(rec.array()?);
                 let device = DeviceKey(rec.array()?);
-                let new_epoch = rec.long()?;
+                let new_tag = SpaceTag(rec.array()?);
                 GovOp::RemoveDevice {
                     person,
                     device,
-                    new_epoch,
+                    new_tag,
                 }
             }
             other => return Err(Malformed::UnknownCase(other)),
@@ -400,7 +417,8 @@ pub struct GovDelta {
     /// `Some(role)` inserts/updates the member; `None` removes the member.
     pub members: BTreeMap<PersonKey, Option<Role>>,
     pub devices: BTreeMap<DeviceKey, DeviceRecord>,
-    pub new_epoch: Option<u64>,
+    /// The number of the epoch that begins, and the tag of its key.
+    pub new_epoch: Option<(u64, SpaceTag)>,
 }
 
 /// Why a [`SignedGovOp`] did not apply (deterministic across all devices).
@@ -416,7 +434,9 @@ pub enum GovRefusal {
     AlreadyMember,
     UnknownMember,
     LastOwner,
-    WrongEpoch,
+    LastEpoch,
+    /// The home has to move to another device first.
+    IsHome,
     BadCert,
     DeviceAlreadyKnown,
     UnknownOrInactiveDevice,
@@ -434,6 +454,8 @@ impl fmt::Display for GovRefusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaceMembers {
     pub space: u64,
+    /// The device that decides the order. Without it nothing goes on, so it cannot be removed.
+    pub home: DeviceKey,
     pub epoch: u64,
     pub members: BTreeMap<PersonKey, Role>,
     pub devices: BTreeMap<DeviceKey, DeviceRecord>,
@@ -442,12 +464,14 @@ pub struct SpaceMembers {
 impl SpaceMembers {
     pub fn new(
         space: u64,
+        home: DeviceKey,
         epoch: u64,
         members: BTreeMap<PersonKey, Role>,
         devices: BTreeMap<DeviceKey, DeviceRecord>,
     ) -> Self {
         Self {
             space,
+            home,
             epoch,
             members,
             devices,
@@ -545,7 +569,7 @@ impl SpaceMembers {
                 self.members.insert(*person, *role);
                 delta.members.insert(*person, Some(*role));
             }
-            GovOp::RemoveMember { person, new_epoch } => {
+            GovOp::RemoveMember { person, new_tag } => {
                 if !author_role.is_owner() {
                     return Err(GovRefusal::NotOwner);
                 }
@@ -554,12 +578,12 @@ impl SpaceMembers {
                     .get(person)
                     .copied()
                     .ok_or(GovRefusal::UnknownMember)?;
-                let expected_epoch = self.epoch.checked_add(1).ok_or(GovRefusal::WrongEpoch)?;
-                if *new_epoch != expected_epoch {
-                    return Err(GovRefusal::WrongEpoch);
-                }
+                let new_epoch = self.epoch.checked_add(1).ok_or(GovRefusal::LastEpoch)?;
                 if old_role.is_owner() && self.owner_count() <= 1 {
                     return Err(GovRefusal::LastOwner);
+                }
+                if (self.devices.get(&self.home)).is_some_and(|home| home.person == *person) {
+                    return Err(GovRefusal::IsHome);
                 }
                 self.members.remove(person);
                 delta.members.insert(*person, None);
@@ -569,8 +593,8 @@ impl SpaceMembers {
                         delta.devices.insert(dev.device, dev.clone());
                     }
                 }
-                self.epoch = *new_epoch;
-                delta.new_epoch = Some(*new_epoch);
+                self.epoch = new_epoch;
+                delta.new_epoch = Some((new_epoch, *new_tag));
             }
             GovOp::AddDevice { cert } => {
                 cert.verify().map_err(|_| GovRefusal::BadCert)?;
@@ -590,15 +614,15 @@ impl SpaceMembers {
             GovOp::RemoveDevice {
                 person,
                 device,
-                new_epoch,
+                new_tag,
             } => {
                 if signed.author != *person && !author_role.is_owner() {
                     return Err(GovRefusal::NotAuthorized);
                 }
-                let expected_epoch = self.epoch.checked_add(1).ok_or(GovRefusal::WrongEpoch)?;
-                if *new_epoch != expected_epoch {
-                    return Err(GovRefusal::WrongEpoch);
+                if *device == self.home {
+                    return Err(GovRefusal::IsHome);
                 }
+                let new_epoch = self.epoch.checked_add(1).ok_or(GovRefusal::LastEpoch)?;
                 let dev = self
                     .devices
                     .get_mut(device)
@@ -608,8 +632,8 @@ impl SpaceMembers {
                 }
                 dev.active = false;
                 delta.devices.insert(*device, dev.clone());
-                self.epoch = *new_epoch;
-                delta.new_epoch = Some(*new_epoch);
+                self.epoch = new_epoch;
+                delta.new_epoch = Some((new_epoch, *new_tag));
             }
         }
         Ok(delta)
@@ -667,13 +691,13 @@ mod tests {
             },
             GovOp::RemoveMember {
                 person: bob.public(),
-                new_epoch: 2,
+                new_tag: SpaceTag([2; 32]),
             },
             GovOp::AddDevice { cert },
             GovOp::RemoveDevice {
                 person: bob.public(),
                 device: bob_dev.public(),
-                new_epoch: 3,
+                new_tag: SpaceTag([3; 32]),
             },
         ];
 
@@ -708,6 +732,7 @@ mod tests {
 
         let mut state = SpaceMembers::new(
             7,
+            owner_dev.public(),
             1,
             BTreeMap::from([(owner.public(), Role::Owner)]),
             BTreeMap::from([(owner_dev.public(), DeviceRecord::from_cert(owner_cert))]),
@@ -735,7 +760,7 @@ mod tests {
             1,
             GovOp::RemoveMember {
                 person: owner.public(),
-                new_epoch: 2,
+                new_tag: SpaceTag([2; 32]),
             },
         );
         assert_eq!(
@@ -809,7 +834,7 @@ mod tests {
             GovOp::RemoveDevice {
                 person: bob.public(),
                 device: bob_dev2.public(),
-                new_epoch: 2,
+                new_tag: SpaceTag([2; 32]),
             },
         );
         state
@@ -862,7 +887,7 @@ mod tests {
             4,
             GovOp::RemoveMember {
                 person: bob.public(),
-                new_epoch: 3,
+                new_tag: SpaceTag([3; 32]),
             },
         );
         state.apply_gov(owner_dev.public(), 4, &remove_bob).unwrap();

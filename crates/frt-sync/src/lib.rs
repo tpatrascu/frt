@@ -20,6 +20,7 @@ pub mod message;
 pub mod ordered;
 pub mod rows;
 pub mod schema;
+pub mod snapshot;
 pub mod tx;
 pub mod tx_fdb;
 pub mod tx_mem;
@@ -30,7 +31,11 @@ mod bulk_tests;
 #[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]
+mod members_tests;
+#[cfg(test)]
 mod ordered_tests;
+#[cfg(test)]
+mod snapshot_tests;
 #[cfg(test)]
 mod test_tables;
 #[cfg(test)]

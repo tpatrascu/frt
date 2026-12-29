@@ -345,7 +345,8 @@ impl EpochKeyPackage {
 
     /// Strictly verify the owner's person-key signature over the package.
     ///
-    /// Callers must ALSO verify that `self.owner` holds `Role::Owner` in the space's membership.
+    /// This does not say who the owner is. Whoever has the invitation must compare `self.owner` with
+    /// the person who invited.
     pub fn verify_owner_sig(&self) -> Result<(), CryptoError> {
         if self.ciphertext.len() != EPOCH_KEY_CIPHERTEXT_LEN {
             return Err(CryptoError::InvalidSignature);
@@ -432,20 +433,80 @@ impl EpochKeyPackage {
     }
 }
 
-/// Seal a fresh epoch key to every active recipient device.
-pub fn wrap_epoch_key_for_devices(
-    space: u64,
-    epoch: u64,
-    epoch_key: &EpochKey,
-    owner: &PersonSecret,
-    recipients: &[(DeviceKey, X25519Public)],
-) -> Result<Vec<EpochKeyPackage>, CryptoError> {
-    recipients
-        .iter()
-        .map(|&(device, x25519)| {
-            EpochKeyPackage::seal(space, epoch, epoch_key, owner, device, x25519)
+/// The key of an epoch that a removal has begun, sealed for one device.
+///
+/// It needs no signature. The removal in the log says which `tag` belongs to the epoch, and only the
+/// right key has it. So whoever has the key can pass it on, and nobody can give out another one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrappedKey {
+    pub tag: SpaceTag,
+    pub enc_key: [u8; 32],
+    pub ciphertext: Vec<u8>,
+}
+
+impl WrappedKey {
+    pub const ENCODED_LEN: usize = 32 + 32 + 4 + EPOCH_KEY_CIPHERTEXT_LEN;
+
+    /// Not the number of a real epoch. The author does not know which one it will be.
+    const NO_EPOCH: u64 = 0;
+
+    fn aad(space: u64, tag: SpaceTag, device: DeviceKey) -> [u8; 72] {
+        let mut out = [0u8; 72];
+        out[0..8].copy_from_slice(&space.to_le_bytes());
+        out[8..40].copy_from_slice(&tag.0);
+        out[40..72].copy_from_slice(&device.0);
+        out
+    }
+
+    pub fn seal(
+        space: u64,
+        key: &EpochKey,
+        device: DeviceKey,
+        x25519: X25519Public,
+    ) -> Result<Self, CryptoError> {
+        let tag = space_tag(key, space);
+        let aad = Self::aad(space, tag, device);
+        let (enc_key, ciphertext) =
+            hpke_seal(x25519, space, Self::NO_EPOCH, device, &aad, key.as_bytes())?;
+        Ok(Self {
+            tag,
+            enc_key,
+            ciphertext,
         })
-        .collect()
+    }
+
+    /// Fails if it is for another device, or if the key does not have the tag.
+    pub fn open(&self, space: u64, secret: &DeviceSecret) -> Result<EpochKey, CryptoError> {
+        let aad = Self::aad(space, self.tag, secret.public());
+        let (enc, sealed) = (&self.enc_key, &self.ciphertext);
+        let raw = secret.hpke_open(space, Self::NO_EPOCH, enc, &aad, sealed)?;
+        let key: [u8; 32] = raw.try_into().map_err(|_| CryptoError::HpkeFailed)?;
+        let key = EpochKey::from_bytes(key);
+        if space_tag(&key, space) != self.tag {
+            return Err(CryptoError::InvalidKey);
+        }
+        Ok(key)
+    }
+
+    pub fn write_to(&self, out: &mut Writer) {
+        out.bytes(&self.tag.0);
+        out.bytes(&self.enc_key);
+        out.blob(&self.ciphertext);
+    }
+
+    pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let tag = SpaceTag(input.array()?);
+        let enc_key = input.array()?;
+        let ciphertext = input.blob()?;
+        if ciphertext.len() != EPOCH_KEY_CIPHERTEXT_LEN {
+            return Err(Malformed::WrongLength);
+        }
+        Ok(Self {
+            tag,
+            enc_key,
+            ciphertext: ciphertext.to_vec(),
+        })
+    }
 }
 
 /// Home-signed checkpoint committing to `(space_tag, term, log_number, log_hash)`.
@@ -989,20 +1050,24 @@ mod tests {
             (alice.public(), alice.x25519_public()),
             (bob.public(), bob.x25519_public()),
         ];
-        let packages = wrap_epoch_key_for_devices(7, 2, &key2, &owner, &recipients).unwrap();
-        assert_eq!(packages.len(), 2);
+        for ((device, x25519), secret) in recipients.into_iter().zip([&alice, &bob]) {
+            let package = EpochKeyPackage::seal(7, 2, &key2, &owner, device, x25519).unwrap();
+            assert_strictly_canonical(&package, EpochKeyPackage::encode, EpochKeyPackage::decode);
+            assert_eq!(package.open(secret).unwrap(), key2);
+            assert!(package.open(&removed).is_err());
 
-        for pkg in &packages {
-            assert_strictly_canonical(pkg, EpochKeyPackage::encode, EpochKeyPackage::decode);
+            let wrapped = WrappedKey::seal(7, &key2, device, x25519).unwrap();
+            assert_eq!(wrapped.tag, space_tag(&key2, 7));
+            assert_eq!(wrapped.open(7, secret).unwrap(), key2);
+            assert!(wrapped.open(7, &removed).is_err() && wrapped.open(8, secret).is_err());
+            // Whoever passes it on cannot say that it is the key of another epoch.
+            let mut other = wrapped.clone();
+            other.tag = space_tag(&key1, 7);
+            assert!(other.open(7, secret).is_err());
         }
-
-        // Remaining devices unwrap epoch 2 key.
-        assert_eq!(packages[0].open(&alice).unwrap(), key2);
-        assert_eq!(packages[1].open(&bob).unwrap(), key2);
-
-        // Removed device cannot open Alice's or Bob's package.
-        assert!(packages[0].open(&removed).is_err());
-        assert!(packages[1].open(&removed).is_err());
+        let package =
+            EpochKeyPackage::seal(7, 2, &key2, &owner, alice.public(), alice.x25519_public())
+                .unwrap();
 
         // New epoch envelope has different space_tag and cannot be opened with epoch 1 key.
         let env2 = Envelope::seal(7, 2, &key2, &alice, 1, &[b"post-removal".to_vec()]).unwrap();
@@ -1011,7 +1076,7 @@ mod tests {
         assert_eq!(env2.open(7, &key2).unwrap(), vec![b"post-removal".to_vec()]);
 
         // Tampering owner signature on KeyWrap fails.
-        let mut bad_pkg = packages[0].clone();
+        let mut bad_pkg = package.clone();
         bad_pkg.sig_by_owner.0[0] ^= 1;
         assert_eq!(bad_pkg.open(&alice), Err(CryptoError::InvalidSignature));
     }

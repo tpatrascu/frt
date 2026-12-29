@@ -10,14 +10,17 @@ use fdb::{CancelToken, Database, DbConfig, SqlSession};
 
 use crate::apply::{Outcome, apply_change};
 use crate::change::Change;
+use crate::contact::Contact;
 use crate::crypto::{
-    DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature, SpaceTag, space_tag,
+    ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature,
+    SpaceTag, space_tag,
 };
 use crate::envelope::HomeCheckpoint;
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
+use crate::message::RemovedNotice;
 use crate::rows::Rows;
 use crate::schema::{
     Column, ColumnNo, ColumnType, IndexNo, MAX_INDEX_ENTRY_BYTES, Schema, Table, TableNo,
@@ -105,6 +108,7 @@ fn meta(next_number: u64) -> Meta {
         home: DeviceKey([255; 32]),
         term: 1,
         epoch: 1,
+        epoch_tag: SpaceTag([6; 32]),
         next_number,
         log_number: 2,
         log_hash: Hash([1; 32]),
@@ -168,11 +172,38 @@ fn start() -> (Vec<RowChange>, Records) {
                 secret_hash: Hash([9; 32]),
                 role: Role::Writer,
                 expires: u64::MAX - 1,
-                used: false,
+                used_by: Some(dev_key(6)),
             },
         )]),
+        new_keys: [new_key(2), new_key(3)]
+            .map(|(tag, key)| (tag, Some(key)))
+            .into(),
+        removals: BTreeMap::from([(dev.public(), notice(2))]),
+        contacts: [2, 3]
+            .map(|n| (contact(n, 1).device(), Some(contact(n, 1))))
+            .into(),
     };
     (rows, records)
+}
+
+fn new_key(fill: u8) -> (SpaceTag, EpochKey) {
+    (SpaceTag([fill; 32]), EpochKey::from_bytes([fill; 32]))
+}
+
+fn notice(by: u8) -> RemovedNotice {
+    let device = DeviceSecret::from_seed([2; 32]).public();
+    RemovedNotice::sign(&PersonSecret::from_seed([by; 32]), SPACE, device)
+}
+
+fn contact(device: u8, number: u64) -> Contact {
+    let connection = ConnectionSecret::from_seed([9; 32]).public();
+    Contact::sign(
+        &DeviceSecret::from_seed([device; 32]),
+        connection,
+        vec![],
+        number,
+    )
+    .unwrap()
 }
 
 /// Whatever [`Tx`] can tell about the tasks 1 to 4 and the records.
@@ -187,6 +218,14 @@ type Content = (
     BTreeMap<DeviceKey, DeviceRecord>,
     BTreeMap<u64, EpochRecord>,
     BTreeMap<Hash, InviteRecord>,
+    ForOthers,
+);
+
+/// What waits for other devices, and where they are.
+type ForOthers = (
+    BTreeMap<SpaceTag, EpochKey>,
+    BTreeMap<DeviceKey, RemovedNotice>,
+    BTreeMap<DeviceKey, Contact>,
 );
 
 fn content(tx: &dyn Tx) -> Result<Content> {
@@ -207,6 +246,7 @@ fn content(tx: &dyn Tx) -> Result<Content> {
         tx.devices()?,
         tx.epochs()?,
         tx.invites()?,
+        (tx.new_keys()?, tx.removals()?, tx.contacts()?),
     ))
 }
 
@@ -239,6 +279,12 @@ fn rows_and_records_are_written_together() {
             ]),
             log: vec![entry(3)],
             seen: BTreeMap::from([(dev_key(3), 13), (dev_key(5), 0)]),
+            new_keys: BTreeMap::from([(new_key(2).0, None)]),
+            removals: BTreeMap::from([(dev.public(), notice(4))]),
+            contacts: BTreeMap::from([
+                (contact(2, 1).device(), None),
+                (contact(3, 2).device(), Some(contact(3, 2))),
+            ]),
             ..Records::default()
         };
         tx.write(&swap, &next).unwrap();
@@ -270,9 +316,14 @@ fn rows_and_records_are_written_together() {
                     secret_hash: Hash([9; 32]),
                     role: Role::Writer,
                     expires: u64::MAX - 1,
-                    used: false,
+                    used_by: Some(dev_key(6)),
                 },
             )]),
+            (
+                BTreeMap::from([new_key(3)]),
+                BTreeMap::from([(dev.public(), notice(4))]),
+                BTreeMap::from([(contact(3, 2).device(), contact(3, 2))]),
+            ),
         );
         assert_eq!(content(tx).unwrap(), expected);
         assert_eq!(tx.log(2, Limit::count(1)).unwrap(), [entry(2)]);

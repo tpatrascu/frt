@@ -4,9 +4,11 @@ use std::cell::{RefCell, RefMut};
 use std::collections::BTreeMap;
 
 use fdb::CancelToken;
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::contact::Contact;
+use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
 use frt_sync::errors::{Error, Result};
 use frt_sync::governance::{DeviceRecord, Role};
+use frt_sync::message::RemovedNotice;
 use frt_sync::schema::{IndexNo, TableNo};
 use frt_sync::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
@@ -155,6 +157,18 @@ impl<T: Tx> Tx for Seen<'_, T> {
 
     fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
         self.all.invites()
+    }
+
+    fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>> {
+        self.all.new_keys()
+    }
+
+    fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+        self.all.removals()
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
+        self.all.contacts()
     }
 
     fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {

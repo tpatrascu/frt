@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fdb::{CdcEntry, CdcReader, Database, DbConfig, SqlSession};
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::contact::Contact;
+use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
 use frt_sync::errors::{Error, Result};
 use frt_sync::governance::{DeviceRecord, Role};
+use frt_sync::message::RemovedNotice;
 use frt_sync::schema::{IndexNo, Schema, TableNo};
 use frt_sync::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
@@ -128,6 +130,21 @@ impl<T: Tx> Tx for Faulty<'_, T> {
     fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
         self.call()?;
         self.inner.invites()
+    }
+
+    fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>> {
+        self.call()?;
+        self.inner.new_keys()
+    }
+
+    fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+        self.call()?;
+        self.inner.removals()
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
+        self.call()?;
+        self.inner.contacts()
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {

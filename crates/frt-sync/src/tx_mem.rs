@@ -3,15 +3,29 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::crypto::{DeviceKey, PersonKey};
+use crate::contact::Contact;
+use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, Role};
+use crate::message::RemovedNotice;
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite, Records,
     RowChange, Tx,
 };
 use crate::value::{Key, Row, Value};
+
+fn put_or_delete<K: Ord + Clone, V: Clone>(
+    stored: &mut BTreeMap<K, V>,
+    written: &BTreeMap<K, Option<V>>,
+) {
+    for (key, value) in written {
+        match value {
+            Some(value) => stored.insert(key.clone(), value.clone()),
+            None => stored.remove(key),
+        };
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MemTx<'a> {
@@ -26,6 +40,9 @@ pub struct MemTx<'a> {
     devices: BTreeMap<DeviceKey, DeviceRecord>,
     epochs: BTreeMap<u64, EpochRecord>,
     invites: BTreeMap<Hash, InviteRecord>,
+    new_keys: BTreeMap<SpaceTag, EpochKey>,
+    removals: BTreeMap<DeviceKey, RemovedNotice>,
+    contacts: BTreeMap<DeviceKey, Contact>,
 }
 
 impl<'a> MemTx<'a> {
@@ -48,6 +65,9 @@ impl<'a> MemTx<'a> {
             devices: BTreeMap::new(),
             epochs: BTreeMap::new(),
             invites: BTreeMap::new(),
+            new_keys: BTreeMap::new(),
+            removals: BTreeMap::new(),
+            contacts: BTreeMap::new(),
         }
     }
 
@@ -152,6 +172,18 @@ impl Tx for MemTx<'_> {
         Ok(self.invites.clone())
     }
 
+    fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>> {
+        Ok(self.new_keys.clone())
+    }
+
+    fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+        Ok(self.removals.clone())
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
+        Ok(self.contacts.clone())
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.check(difference, records)?;
         // All old values go first, because another row of the same difference may take them.
@@ -221,6 +253,9 @@ impl Tx for MemTx<'_> {
         for (&secret_hash, record) in &records.invites {
             self.invites.insert(secret_hash, *record);
         }
+        put_or_delete(&mut self.new_keys, &records.new_keys);
+        self.removals.extend(records.removals.clone());
+        put_or_delete(&mut self.contacts, &records.contacts);
         Ok(())
     }
 }

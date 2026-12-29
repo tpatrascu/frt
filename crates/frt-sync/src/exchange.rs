@@ -16,22 +16,40 @@
 //!
 //! A hostile non-home device can therefore never stop a space on honest devices, freeze the home
 //! with fake log heights, or starve honest devices by flooding.
+//!
+//! **Survives a restart:** a [`Session`] holds only who is connected, what limits them and what they
+//! have said last. The own epoch keys, notices for removed devices and contacts are in the database.
+//!
+//! **Epoch keys:** a removal in the log names the tag of its key, so a key needs no signature. The
+//! device that decides gives it to the home together with the removal. From then on, whoever has it
+//! gives it to those who lack it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::apply::Outcome;
 use crate::change::Change;
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, SpaceTag, space_tag};
-use crate::envelope::{Envelope, EpochKeyPackage, OrderBatch};
+use crate::contact::Contact;
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, SpaceTag};
+use crate::envelope::{Envelope, OrderBatch, WrappedKey};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{LogPayload, SignedGovOp, SpaceMembers};
 use crate::hash::after_entry;
 use crate::limits::{FloodConfig, FloodDecision, FloodGuard};
 use crate::message::{
-    Changes, Entries, Have, KeyWrap, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
+    Changes, Contacts, Entries, Have, KeyWrap, MAX_CONTACTS, MAX_NOTICES, MESSAGE_LIMIT, Message,
+    RemovedNotice, WireMessage,
 };
-use crate::ordered::{Entry, Member, OrderSigRecord, Taken, decode_order_sig};
+use crate::ordered::{Entry, Member, OrderSigRecord, Rotation, Taken, decode_order_sig};
+use crate::schema::Schema;
 use crate::tx::{EpochRecord, Hash, Limit, Meta, Records, Tx};
+
+/// What a device says about all others in a [`Have`].
+#[derive(Debug, Clone)]
+struct Known {
+    seen: BTreeMap<DeviceKey, u64>,
+    contacts: BTreeMap<DeviceKey, u64>,
+}
 
 /// A signed wire message and the device that it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,52 +65,60 @@ pub struct Outgoing {
 ///
 /// An [`Error::Stop`] is saved. From then on, every call returns it, until the space is repaired.
 #[derive(Debug, Clone)]
-pub struct Session<'a> {
-    member: Member<'a>,
+pub struct Session {
+    schema: Arc<Schema>,
+    space: u64,
+    device: DeviceKey,
     secret: DeviceSecret,
     partners: BTreeSet<DeviceKey>,
     /// Only on the home: the highest home-checkpoint-verified log number reported by each peer.
     /// Updating only from home-verified checkpoints prevents a hostile peer from freezing the home
     /// with a spoofed high `log_number`.
     ends: BTreeMap<DeviceKey, u64>,
+    /// The epoch of each partner, as it has said last. It cannot recognize the tag of a later one.
+    epochs: BTreeMap<DeviceKey, u64>,
+    /// Only on the home: the last key that each device has sent for a removal of its own. Whether
+    /// it is the right one shows when the removal is ordered.
+    offered: BTreeMap<DeviceKey, BTreeMap<SpaceTag, EpochKey>>,
+    /// Only on the home: whose removal has come without its key.
+    without_key: BTreeSet<DeviceKey>,
     flood: FloodGuard,
-    /// HPKE epoch key packages queued for delivery or relaying, keyed by `(epoch, recipient)`.
-    pending_key_wraps: BTreeMap<(u64, DeviceKey), EpochKeyPackage>,
-    /// Owner-signed removal notices queued for delivery to removed devices.
-    pending_removals: BTreeMap<DeviceKey, RemovedNotice>,
-    /// Authenticated owner-signed removal notice received for this device/person, if any.
+    /// The authenticated notice that this device was removed, if any.
     received_removal: Option<RemovedNotice>,
 }
 
-impl<'a> Session<'a> {
-    pub fn new(member: Member<'a>, secret: DeviceSecret) -> Self {
-        Self::with_flood_config(member, secret, FloodConfig::default())
+impl Session {
+    pub fn new(schema: Arc<Schema>, space: u64, secret: DeviceSecret) -> Self {
+        Self::with_flood_config(schema, space, secret, FloodConfig::default())
     }
 
     pub fn with_flood_config(
-        member: Member<'a>,
+        schema: Arc<Schema>,
+        space: u64,
         secret: DeviceSecret,
         flood_config: FloodConfig,
     ) -> Self {
-        assert_eq!(
-            secret.public(),
-            member.device,
-            "Session DeviceSecret must match Member::device"
-        );
         Self {
-            member,
+            schema,
+            space,
+            device: secret.public(),
             secret,
             partners: BTreeSet::new(),
             ends: BTreeMap::new(),
+            epochs: BTreeMap::new(),
+            offered: BTreeMap::new(),
+            without_key: BTreeSet::new(),
             flood: FloodGuard::new(flood_config),
-            pending_key_wraps: BTreeMap::new(),
-            pending_removals: BTreeMap::new(),
             received_removal: None,
         }
     }
 
-    pub fn member(&self) -> Member<'a> {
-        self.member
+    pub fn member(&self) -> Member<'_> {
+        Member {
+            schema: &self.schema,
+            space: self.space,
+            device: self.device,
+        }
     }
 
     pub fn secret(&self) -> &DeviceSecret {
@@ -115,23 +141,7 @@ impl<'a> Session<'a> {
         &mut self.flood
     }
 
-    /// Queue HPKE-wrapped epoch keys to be delivered to partners when connected or catching up.
-    pub fn queue_key_wraps(&mut self, packages: impl IntoIterator<Item = EpochKeyPackage>) {
-        for pkg in packages {
-            if pkg.space == self.member.space {
-                self.pending_key_wraps.insert((pkg.epoch, pkg.device), pkg);
-            }
-        }
-    }
-
-    /// Queue an owner-signed removal notice to deliver to a removed device.
-    pub fn queue_removed_notice(&mut self, device: DeviceKey, notice: RemovedNotice) {
-        if notice.space == self.member.space {
-            self.pending_removals.insert(device, notice);
-        }
-    }
-
-    /// The authenticated owner-signed removal notice targeting this device/person, if received.
+    /// The authenticated notice that this device was removed, if it has received one.
     pub fn received_removal(&self) -> Option<&RemovedNotice> {
         self.received_removal.as_ref()
     }
@@ -139,22 +149,45 @@ impl<'a> Session<'a> {
     /// A device can be reached now. Also after the connection was interrupted for a moment, since
     /// messages may be lost.
     pub fn connect<T: Tx>(&mut self, tx: &T, partner: DeviceKey) -> Result<Vec<Outgoing>> {
-        let _meta = self.member.meta(tx)?;
-        if let Some(notice) = self.pending_removals.get(&partner) {
-            return Ok(vec![
-                self.sign_outgoing(partner, Message::RemovedNotice(notice.clone())),
-            ]);
+        let meta = self.member().meta(tx)?;
+        if self.removed(tx, &meta)?.contains(&partner) {
+            return self.notice(tx, partner);
         }
-        let have = self.have(tx)?;
         self.partners.insert(partner);
-        Ok(vec![Outgoing {
-            to: partner,
-            message: have,
-        }])
+        self.tell(tx, partner)
     }
 
     pub fn disconnect(&mut self, partner: DeviceKey) {
         self.partners.remove(&partner);
+    }
+
+    /// Say where this device can be reached from now on. `contact` is signed by it, with a higher
+    /// number than before, see [`Session::next_contact_number`].
+    pub fn set_contact<T: Tx>(&mut self, tx: &mut T, contact: Contact) -> Result<Vec<Outgoing>> {
+        self.member().meta(tx)?;
+        let known = tx.contacts()?;
+        if contact.device() != self.device || contact.verify().is_err() {
+            return Err(Error::Bug("this is not a contact of this device".into()));
+        }
+        if !contact.replaces(known.get(&self.device)) {
+            return Ok(vec![]);
+        }
+        let records = Records {
+            contacts: BTreeMap::from([(self.device, Some(contact))]),
+            ..Records::default()
+        };
+        tx.write(&[], &records)?;
+        self.tell_all(tx)
+    }
+
+    /// The number for the next contact of this device. `now_secs` is the Unix time.
+    ///
+    /// The time is in it because the device can have returned to an older copy of its files. It
+    /// must not use a number twice, or some would keep the one contact and some the other.
+    pub fn next_contact_number<T: Tx>(&self, tx: &T, now_secs: u64) -> Result<u64> {
+        let known = tx.contacts()?;
+        let last = known.get(&self.device).map_or(0, |known| known.number);
+        Ok(now_secs.max(last + 1))
     }
 
     /// Make a change on this device, see [`Member::local`].
@@ -169,7 +202,7 @@ impl<'a> Session<'a> {
         tx: &mut T,
         change: &Change,
     ) -> Result<(Outcome, Vec<Outgoing>)> {
-        let meta = self.member.meta(tx)?;
+        let meta = self.member().meta(tx)?;
         if self.has_lost_entries(&meta) {
             return Err(Error::Device(format!(
                 "the home first fetches the entries up to {}, which it has lost",
@@ -177,109 +210,89 @@ impl<'a> Session<'a> {
             )));
         }
         // Read before saving so nothing fails after commit.
-        let seen = tx.seen()?;
+        let known = self.known(tx, &meta)?;
         let epochs = tx.epochs()?;
-        if meta.home == self.member.device && !epochs.contains_key(&meta.epoch) {
+        if meta.home == self.device && !epochs.contains_key(&meta.epoch) {
             return Err(Error::Device(format!(
                 "waiting for epoch {} key before ordering local changes",
                 meta.epoch
             )));
         }
-        let (outcome, meta) = self.member.local_signed(tx, &self.secret, change)?;
-        let (have_epoch, tag) = best_epoch_in_map(&epochs, meta.epoch)?;
-        let is_home = meta.home == self.member.device;
+        let (outcome, meta) = self.member().local_signed(tx, &self.secret, change)?;
+        let is_home = meta.home == self.device;
         let messages = match outcome {
             Outcome::DoesNotApply(_) => vec![],
             // Only the home can do anything with a change that is not in the log.
             Outcome::Applied(_) => (self.partners.iter())
                 .filter(|&&partner| is_home || partner == meta.home)
-                .map(|&to| Outgoing {
-                    to,
-                    message: self.have_with(&meta, have_epoch, tag, seen.clone()),
-                })
-                .collect(),
+                .map(|&to| self.have_with(&meta, &epochs, to, known.clone()))
+                .collect::<Result<_>>()?,
         };
         Ok((outcome, messages))
     }
 
-    /// Submit a signed governance operation on this device, optionally storing a fresh epoch key
-    /// atomically when `op` rotates the epoch (`RemoveMember` / `RemoveDevice`).
+    /// Submit a signed governance operation on this device.
     pub fn local_gov<T: Tx>(
         &mut self,
         tx: &mut T,
         op: &SignedGovOp,
     ) -> Result<(bool, Vec<Outgoing>)> {
-        self.local_gov_with_epoch_key(tx, op, None)
+        self.local_gov_with_rotation(tx, op, None)
     }
 
-    pub fn local_gov_with_epoch_key<T: Tx>(
+    /// The same, with everything that belongs to the new epoch if `op` begins one (`RemoveMember` /
+    /// `RemoveDevice`).
+    pub fn local_gov_with_rotation<T: Tx>(
         &mut self,
         tx: &mut T,
         op: &SignedGovOp,
-        new_epoch_key: Option<EpochKey>,
+        rotation: Option<Rotation>,
     ) -> Result<(bool, Vec<Outgoing>)> {
-        let meta = self.member.meta(tx)?;
+        let meta = self.member().meta(tx)?;
         if self.has_lost_entries(&meta) {
             return Err(Error::Device(format!(
                 "the home first fetches the entries up to {}, which it has lost",
                 self.known_end()
             )));
         }
-        let seen = tx.seen()?;
-        let epochs = tx.epochs()?;
-        let new_tag = new_epoch_key
-            .as_ref()
-            .map(|k| space_tag(k, self.member.space));
+        // Read before saving so nothing fails after commit.
+        let known = self.known(tx, &meta)?;
+        let mut epochs = tx.epochs()?;
+        let (new_key, notices) = match rotation.clone() {
+            Some(rotation) => (Some(rotation.key), rotation.notices),
+            None => (None, BTreeMap::new()),
+        };
+        let before = meta.epoch;
         let (applied, meta) =
-            self.member
-                .local_gov_signed(tx, Some(&self.secret), op, new_epoch_key)?;
+            (self.member()).local_gov_signed(tx, Some(&self.secret), op, rotation)?;
         if !applied {
             return Ok((false, vec![]));
         }
-        let (have_epoch, tag) = match epochs.get(&meta.epoch) {
-            Some(rec) => (meta.epoch, rec.space_tag),
-            None => match new_tag {
-                Some(t) => (meta.epoch, t),
-                None => best_epoch_in_map(&epochs, meta.epoch)?,
-            },
+        let is_home = meta.home == self.device;
+        // On the home, the removal counts at once. Everybody else fetches it with the key.
+        let removed = if is_home && meta.epoch > before {
+            if let Some(key) = new_key {
+                let (epoch, space_tag) = (meta.epoch, meta.epoch_tag);
+                let record = EpochRecord {
+                    epoch,
+                    key,
+                    space_tag,
+                };
+                epochs.insert(epoch, record);
+            }
+            notices
+        } else {
+            BTreeMap::new()
         };
-        let is_home = meta.home == self.member.device;
         let mut messages = Vec::new();
         for &partner in &self.partners {
-            if !is_home && partner != meta.home {
-                continue;
-            }
-            if let Some(notice) = self.pending_removals.get(&partner) {
+            if let Some(notice) = removed.get(&partner) {
                 messages.push(self.sign_outgoing(partner, Message::RemovedNotice(notice.clone())));
-                continue;
+            } else if is_home || partner == meta.home {
+                messages.push(self.have_with(&meta, &epochs, partner, known.clone())?);
             }
-            let wrap_tag = epochs
-                .get(&have_epoch.saturating_sub(1))
-                .map_or(tag, |r| r.space_tag);
-            let mut pkgs: Vec<EpochKeyPackage> = self
-                .pending_key_wraps
-                .iter()
-                .filter(|&(&(e, dev), _)| {
-                    e == meta.epoch && (dev == partner || (!is_home && partner == meta.home))
-                })
-                .map(|(_, pkg)| pkg.clone())
-                .collect();
-            pkgs.sort_by_key(|p| p.device);
-            pkgs.dedup_by_key(|p| p.device);
-            if !pkgs.is_empty() {
-                messages.push(self.sign_outgoing(
-                    partner,
-                    Message::KeyWrap(KeyWrap {
-                        space_tag: wrap_tag,
-                        packages: pkgs,
-                    }),
-                ));
-            }
-            messages.push(Outgoing {
-                to: partner,
-                message: self.have_with(&meta, have_epoch, tag, seen.clone()),
-            });
         }
+        (self.partners).retain(|partner| !removed.contains_key(partner));
         Ok((true, messages))
     }
 
@@ -291,30 +304,26 @@ impl<'a> Session<'a> {
         ops: &[SignedGovOp],
         invites: BTreeMap<Hash, crate::tx::InviteRecord>,
     ) -> Result<(bool, Meta, Vec<Outgoing>)> {
-        let meta = self.member.meta(tx)?;
+        let meta = self.member().meta(tx)?;
         if self.has_lost_entries(&meta) {
             return Err(Error::Device(format!(
                 "the home first fetches the entries up to {}, which it has lost",
                 self.known_end()
             )));
         }
-        let seen = tx.seen()?;
+        let known = self.known(tx, &meta)?;
         let epochs = tx.epochs()?;
         let (applied, after_meta) =
-            self.member
+            self.member()
                 .local_gov_batch_signed(tx, Some(&self.secret), ops, invites)?;
         if !applied {
             return Ok((false, after_meta, vec![]));
         }
-        let (have_epoch, tag) = best_epoch_in_map(&epochs, after_meta.epoch)?;
-        let is_home = after_meta.home == self.member.device;
+        let is_home = after_meta.home == self.device;
         let messages = (self.partners.iter())
             .filter(|&&partner| is_home || partner == after_meta.home)
-            .map(|&to| Outgoing {
-                to,
-                message: self.have_with(&after_meta, have_epoch, tag, seen.clone()),
-            })
-            .collect();
+            .map(|&to| self.have_with(&after_meta, &epochs, to, known.clone()))
+            .collect::<Result<_>>()?;
         Ok((true, after_meta, messages))
     }
 
@@ -323,23 +332,23 @@ impl<'a> Session<'a> {
     /// Unauthenticated, forged, unknown-space, revoked-sender, or flood-exceeding messages are
     /// dropped cleanly without mutating state or stopping the space.
     pub fn handle<T: Tx>(&mut self, tx: &mut T, wire: &WireMessage) -> Result<Vec<Outgoing>> {
-        let meta = self.member.meta(tx)?;
+        let meta = self.member().meta(tx)?;
 
         // 1. Strictly verify wire signature BEFORE checking membership or debiting flood quotas.
         if wire.verify().is_err() {
             return Ok(vec![]);
         }
         let from = wire.from;
-        if from == self.member.device {
+        if from == self.device {
             return Ok(vec![]);
         }
 
-        // 2. RemovedNotice is authenticated by an active Owner's PersonKey.
+        // 2. RemovedNotice is authenticated by the PersonKey of whoever has decided it.
         if let Message::RemovedNotice(notice) = &wire.message {
-            return self.on_removed_notice(tx, &meta, notice);
+            return self.on_removed_notice(tx, notice);
         }
 
-        // JoinRequest / JoinResponse are handled by the join coordinator (Phase E).
+        // Whoever joins has no session yet, so these are handled elsewhere, see `crate::join`.
         if matches!(
             wire.message,
             Message::JoinRequest(_) | Message::JoinResponse(_)
@@ -348,15 +357,21 @@ impl<'a> Session<'a> {
         }
 
         // 3. Verify sender is an active certified device of an active member.
-        let space_members =
-            SpaceMembers::new(self.member.space, meta.epoch, tx.members()?, tx.devices()?);
+        let space_members = self.member().load_members(tx, &meta)?;
         if !space_members.is_active_device(from) {
-            // If we have a queued RemovedNotice for this removed device, send it and ignore.
-            if let Some(notice) = self.pending_removals.get(&from) {
-                return Ok(vec![
-                    self.sign_outgoing(from, Message::RemovedNotice(notice.clone())),
-                ]);
+            // Others may still be waiting for the entry that adds it, so only a device that is
+            // known to be removed is told so.
+            if space_members.devices.contains_key(&from) {
+                return self.notice(tx, from);
             }
+            return Ok(vec![]);
+        }
+
+        // The donor works on the whole database and not on one space, see `crate::snapshot`.
+        if matches!(
+            wire.message,
+            Message::SnapshotRequest(_) | Message::SnapshotPart(_)
+        ) {
             return Ok(vec![]);
         }
 
@@ -404,18 +419,25 @@ impl<'a> Session<'a> {
         }
 
         let result = match &wire.message {
-            Message::Have(have) => self.on_have(tx, &meta, &epochs, from, have),
-            Message::Changes(changes) => self.on_changes(tx, &meta, &epochs, from, changes),
+            Message::Have(have) => self.on_have(tx, &meta, &space_members, &epochs, from, have),
+            Message::Changes(changes) => {
+                self.on_changes(tx, &meta, &space_members, &epochs, from, changes)
+            }
             Message::Entries(entries) => {
                 self.on_entries(tx, &meta, from, &entries.batches[..verified_entries_prefix])
             }
             Message::KeyWrap(kw) => self.on_key_wrap(tx, &meta, &space_members, &epochs, from, kw),
-            Message::JoinRequest(_) | Message::JoinResponse(_) | Message::RemovedNotice(_) => {
+            Message::Contacts(contacts) => self.on_contacts(tx, &space_members, &contacts.contacts),
+            Message::JoinRequest(_)
+            | Message::JoinResponse(_)
+            | Message::RemovedNotice(_)
+            | Message::SnapshotRequest(_)
+            | Message::SnapshotPart(_) => {
                 unreachable!("handled above")
             }
         };
         if let Err(Error::Stop(stop)) = result {
-            self.member.stop(tx, stop)?;
+            self.member().stop(tx, stop)?;
         }
         result
     }
@@ -435,35 +457,100 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn best_epoch_tag<T: Tx>(&self, tx: &T, target_epoch: u64) -> Result<(u64, SpaceTag)> {
-        let epochs = tx.epochs()?;
-        best_epoch_in_map(&epochs, target_epoch)
+    /// The devices that were members once and are not anymore.
+    fn removed<T: Tx>(&self, tx: &T, meta: &Meta) -> Result<BTreeSet<DeviceKey>> {
+        let members = self.member().load_members(tx, meta)?;
+        let removed = members.devices.keys().copied();
+        Ok(removed.filter(|&d| !members.is_active_device(d)).collect())
+    }
+
+    /// The key of the next epoch for a partner that has the one of `epoch`, if this device has it.
+    ///
+    /// The partner takes it only after the removal that begins the epoch, so that comes first.
+    fn next_key(
+        &self,
+        meta: &Meta,
+        space_members: &SpaceMembers,
+        epochs: &BTreeMap<u64, EpochRecord>,
+        to: DeviceKey,
+        epoch: u64,
+        space_tag: SpaceTag,
+    ) -> Result<Option<Message>> {
+        let next = epochs.get(&epoch.saturating_add(1));
+        match next.filter(|next| next.epoch <= meta.epoch) {
+            Some(next) => self.wrap(space_members, &next.key, to, space_tag, vec![]),
+            None => Ok(None),
+        }
+    }
+
+    fn wrap(
+        &self,
+        space_members: &SpaceMembers,
+        key: &EpochKey,
+        to: DeviceKey,
+        space_tag: SpaceTag,
+        notices: Vec<RemovedNotice>,
+    ) -> Result<Option<Message>> {
+        let Some(device) = space_members.devices.get(&to).filter(|d| d.active) else {
+            return Ok(None);
+        };
+        let key = WrappedKey::seal(self.space, key, to, device.x25519)
+            .map_err(|err| Error::Device(format!("failed to wrap an epoch key: {err}")))?;
+        Ok(Some(Message::KeyWrap(KeyWrap {
+            space_tag,
+            key,
+            notices,
+        })))
+    }
+
+    /// The key for the first own removal after the change `last`, for the home. The removal goes
+    /// with the changes.
+    fn offer<T: Tx>(
+        &self,
+        tx: &T,
+        space_members: &SpaceMembers,
+        home: DeviceKey,
+        last: u64,
+        space_tag: SpaceTag,
+    ) -> Result<Option<Message>> {
+        let keys = tx.new_keys()?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let first = (tx.outbox()?.into_iter()).find_map(|own| match own.payload {
+            LogPayload::Governance(op) if own.number > last => op.op.new_tag(),
+            _ => None,
+        });
+        let Some(key) = first.and_then(|tag| keys.get(&tag)) else {
+            return Ok(None);
+        };
+        // Also those of later removals. They count only once the devices are removed.
+        let notices = (tx.removals()?.into_values())
+            .filter(|notice| space_members.is_active_device(notice.device))
+            .take(MAX_NOTICES)
+            .collect();
+        self.wrap(space_members, key, home, space_tag, notices)
+    }
+
+    /// What a removed device is told, if this device knows it.
+    fn notice<T: Tx>(&self, tx: &T, to: DeviceKey) -> Result<Vec<Outgoing>> {
+        let notice = tx.removals()?.remove(&to);
+        let message = |notice| self.sign_outgoing(to, Message::RemovedNotice(notice));
+        Ok(notice.map(message).into_iter().collect())
     }
 
     fn on_removed_notice<T: Tx>(
         &mut self,
         tx: &T,
-        meta: &Meta,
         notice: &RemovedNotice,
     ) -> Result<Vec<Outgoing>> {
-        if notice.space != self.member.space {
+        if notice.space != self.space || notice.device != self.device {
             return Ok(vec![]);
         }
-        let epochs = tx.epochs()?;
-        if !epochs.values().any(|rec| rec.space_tag == notice.space_tag) {
-            return Ok(vec![]);
-        }
-        let members = tx.members()?;
-        let is_owner = members
-            .get(&notice.owner)
-            .is_some_and(|role| role.is_owner());
-        if !is_owner || notice.verify().is_err() {
-            return Ok(vec![]);
-        }
-        let my_person = tx.devices()?.get(&self.member.device).map(|d| d.person);
-        let targets_me = notice.removed_device == Some(self.member.device)
-            || (my_person.is_some() && notice.removed_person == my_person);
-        if targets_me && notice.epoch > meta.epoch {
+        let me = tx.devices()?.remove(&self.device);
+        if let Some(me) = me
+            && notice.is_valid(me.person, &tx.members()?)
+        {
             self.received_removal = Some(notice.clone());
         }
         Ok(vec![])
@@ -471,22 +558,22 @@ impl<'a> Session<'a> {
 
     fn on_have<T: Tx>(
         &mut self,
-        tx: &T,
+        tx: &mut T,
         meta: &Meta,
+        space_members: &SpaceMembers,
         epochs: &BTreeMap<u64, EpochRecord>,
         from: DeviceKey,
         have: &Have,
     ) -> Result<Vec<Outgoing>> {
-        let me = self.member.device;
+        let me = self.device;
         if have.term != meta.term {
             return Ok(vec![]);
         }
-        // If we know `have.epoch`, its space_tag must match our record for that epoch.
-        if let Some(rec) = epochs.get(&have.epoch)
-            && rec.space_tag != have.space_tag
-        {
+        // The tag can be of an earlier epoch, because the partner did not know what we have.
+        if !(epochs.range(..=have.epoch)).any(|(_, rec)| rec.space_tag == have.space_tag) {
             return Ok(vec![]);
         }
+        self.epochs.insert(from, have.epoch);
 
         // Validate HomeCheckpoint strictly before using it for HistoriesDiffer, RowsDiffer, or ends.
         let verified_cp = if let Some(cp) = &have.checkpoint {
@@ -531,49 +618,51 @@ impl<'a> Session<'a> {
             self.ends.insert(from, verified_end);
         }
 
+        let tx = &*tx;
         let mut answers = Vec::new();
-        // Deliver queued HPKE epoch key wraps for the next newer epoch (one epoch per KeyWrap
-        // message, keeping KeyWrap's single-epoch wire invariant and avoiding out-of-order churn).
-        let max_known_epoch = epochs
-            .keys()
-            .copied()
-            .max()
-            .unwrap_or(meta.epoch)
-            .max(meta.epoch);
-        if have.epoch < max_known_epoch {
-            for epoch in (have.epoch + 1)..=max_known_epoch {
-                let pkgs: Vec<EpochKeyPackage> = if meta.home != me && from == meta.home {
-                    let mut epoch_pkgs: Vec<EpochKeyPackage> = self
-                        .pending_key_wraps
-                        .iter()
-                        .filter(|&(&(e, _), _)| e == epoch)
-                        .map(|(_, pkg)| pkg.clone())
-                        .collect();
-                    epoch_pkgs.sort_by_key(|p| p.device);
-                    epoch_pkgs
-                } else {
-                    self.pending_key_wraps
-                        .get(&(epoch, from))
-                        .cloned()
-                        .into_iter()
-                        .collect()
-                };
-                if !pkgs.is_empty() {
-                    answers.push(Message::KeyWrap(KeyWrap {
-                        space_tag: have.space_tag,
-                        packages: pkgs,
-                    }));
-                    break;
-                }
-            }
+
+        // Contacts do not depend on the log.
+        let contacts = self.contacts(tx, space_members)?;
+        let news = |contact: &&Contact| {
+            let theirs = have.contacts.get(&contact.device()).copied();
+            theirs.unwrap_or(0) < contact.number
+        };
+        let news: Vec<_> = (contacts.values().filter(news))
+            .take(MAX_CONTACTS)
+            .cloned()
+            .collect();
+        if !news.is_empty() {
+            answers.push(Message::Contacts(Contacts {
+                space_tag: have.space_tag,
+                contacts: news,
+            }));
         }
+        let lacks_contacts = have.contacts.iter().any(|(&device, &number)| {
+            let ours = contacts.get(&device).map_or(0, |contact| contact.number);
+            ours < number && space_members.is_active_device(device)
+        });
 
         let number = have.log_number;
+        let next_key = || {
+            self.next_key(
+                meta,
+                space_members,
+                epochs,
+                from,
+                have.epoch,
+                have.space_tag,
+            )
+        };
         if number < meta.log_number {
             if let Some(entries_msg) =
                 self.entries(tx, have.space_tag, have.log_number, have.epoch)?
             {
                 answers.push(entries_msg);
+            } else {
+                answers.extend(next_key()?);
+            }
+            if answers.is_empty() && lacks_contacts {
+                return self.tell(tx, from);
             }
             return Ok(answers
                 .into_iter()
@@ -581,27 +670,35 @@ impl<'a> Session<'a> {
                 .collect());
         }
 
+        // A device without the key cannot send its changes. It speaks when it has it, so asking now
+        // would only start a second conversation.
+        let key = next_key()?;
+        let has_key = key.is_none();
+        answers.extend(key);
         let ours_there = have.seen.get(&me).copied().unwrap_or(0);
         // Send pending Changes to home once we have caught up to home's log & epoch.
         if from == meta.home && number <= meta.log_number && have.epoch == meta.epoch {
-            answers.extend(self.changes(tx, meta, epochs, ours_there)?);
+            let changes = self.changes(tx, meta, epochs, ours_there)?;
+            if changes.is_some() {
+                answers.extend(self.offer(tx, space_members, from, ours_there, have.space_tag)?);
+            }
+            answers.extend(changes);
         }
         let last_change = have.seen.get(&from).copied().unwrap_or(0);
         let lacks_changes = meta.home == me
+            && has_key
             && !self.has_lost_entries(meta)
             && last_change > tx.seen()?.get(&from).copied().unwrap_or(0);
         let peer_ahead = number > meta.log_number;
-        let peer_needs_current_have =
-            have.epoch < meta.epoch && !answers.is_empty() && lacks_changes;
-        if peer_ahead || lacks_changes || peer_needs_current_have {
+        // Whatever is sent makes the partner speak again. Asking at the same time as well could go
+        // on forever, if each question overtakes the answer to the one before.
+        let asks_for_contacts = lacks_contacts && answers.is_empty();
+        if peer_ahead || lacks_changes || asks_for_contacts {
             let mut out: Vec<Outgoing> = answers
                 .into_iter()
                 .map(|m| self.sign_outgoing(from, m))
                 .collect();
-            out.push(Outgoing {
-                to: from,
-                message: self.have(tx)?,
-            });
+            out.push(self.have(tx, from)?);
             return Ok(out);
         }
         Ok(answers
@@ -614,16 +711,17 @@ impl<'a> Session<'a> {
         &mut self,
         tx: &mut T,
         meta: &Meta,
+        space_members: &SpaceMembers,
         epochs: &BTreeMap<u64, EpochRecord>,
         from: DeviceKey,
         changes: &Changes,
     ) -> Result<Vec<Outgoing>> {
-        let me = self.member.device;
+        let me = self.device;
         if meta.home != me || from == me || self.has_lost_entries(meta) {
             return Ok(vec![]);
         }
         let mut decrypted = Vec::with_capacity(changes.envelopes.len());
-        let mut stale_epoch = false;
+        let mut stale_epoch = None;
         for env in &changes.envelopes {
             if env.from != from {
                 return Ok(vec![]);
@@ -632,7 +730,7 @@ impl<'a> Session<'a> {
                 return Ok(vec![]);
             }
             if env.epoch < meta.epoch {
-                stale_epoch = true;
+                stale_epoch = Some(env.epoch);
                 break;
             }
             if env.epoch != meta.epoch {
@@ -641,12 +739,12 @@ impl<'a> Session<'a> {
             let Some(epoch_rec) = epochs.get(&env.epoch) else {
                 return Ok(vec![]);
             };
-            let Ok(raw_items) = env.open(self.member.space, &epoch_rec.key) else {
+            let Ok(raw_items) = env.open(self.space, &epoch_rec.key) else {
                 return Ok(vec![]);
             };
             let mut payloads = Vec::with_capacity(raw_items.len());
             for bytes in &raw_items {
-                let Ok(payload) = LogPayload::decode(self.member.schema, bytes) else {
+                let Ok(payload) = LogPayload::decode(&self.schema, bytes) else {
                     return Ok(vec![]);
                 };
                 payloads.push(payload);
@@ -654,25 +752,15 @@ impl<'a> Session<'a> {
             decrypted.push((env.clone(), payloads));
         }
 
-        // If the sender encrypted under a revoked older epoch, send it any pending key wraps and
-        // our Have so it updates to `meta.epoch` and re-encrypts under the current epoch key.
-        if stale_epoch {
-            let mut out = Vec::new();
-            for epoch in 1..=meta.epoch {
-                if let Some(pkg) = self.pending_key_wraps.get(&(epoch, from)) {
-                    out.push(self.sign_outgoing(
-                        from,
-                        Message::KeyWrap(KeyWrap {
-                            space_tag: changes.space_tag,
-                            packages: vec![pkg.clone()],
-                        }),
-                    ));
-                }
-            }
-            out.push(Outgoing {
-                to: from,
-                message: self.have(tx)?,
-            });
+        // If the sender encrypted under a revoked older epoch, send it the next key and our Have, so
+        // it updates to `meta.epoch` and re-encrypts under the current epoch key.
+        if let Some(epoch) = stale_epoch {
+            let tag = changes.space_tag;
+            let key = self.next_key(meta, space_members, epochs, from, epoch, tag)?;
+            let mut out: Vec<_> = (key.into_iter())
+                .map(|key| self.sign_outgoing(from, key))
+                .collect();
+            out.extend(self.tell(tx, from)?);
             return Ok(out);
         }
 
@@ -681,20 +769,22 @@ impl<'a> Session<'a> {
             .last()
             .map(|e| e.number + u64::from(e.count) - 1)
             .unwrap_or(0);
-        let mut taken = self
-            .member
-            .order_envelopes(tx, &self.secret, from, &decrypted)?;
+        let nothing = BTreeMap::new();
+        let offered = self.offered.get(&from).unwrap_or(&nothing);
+        let mut taken =
+            (self.member()).order_envelopes(tx, &self.secret, from, &decrypted, offered)?;
         while let Taken::UpTo(number) = taken
             && number < last
         {
             // Stop looping if a governance entry rotated the epoch (remaining envelopes in this
             // message were encrypted under the previous epoch and must be resent under the new one).
-            if self.member.meta(tx)?.epoch != meta.epoch {
+            if self.member().meta(tx)?.epoch != meta.epoch {
                 break;
             }
-            taken = self
-                .member
-                .order_envelopes(tx, &self.secret, from, &decrypted)?;
+            taken = (self.member()).order_envelopes(tx, &self.secret, from, &decrypted, offered)?;
+        }
+        if taken == Taken::NoKey {
+            self.without_key.insert(from);
         }
         self.after(tx, meta, from, taken)
     }
@@ -708,7 +798,7 @@ impl<'a> Session<'a> {
     ) -> Result<Vec<Outgoing>> {
         let mut need_tell_from = false;
         for batch in verified_batches {
-            let cur_meta = self.member.meta(tx)?;
+            let cur_meta = self.member().meta(tx)?;
             if batch.term != cur_meta.term {
                 break;
             }
@@ -761,7 +851,7 @@ impl<'a> Session<'a> {
                     missing_epoch = true;
                     break;
                 };
-                let Ok(raw_items) = item.envelope.open(self.member.space, &epoch_rec.key) else {
+                let Ok(raw_items) = item.envelope.open(self.space, &epoch_rec.key) else {
                     invalid_batch = true;
                     break;
                 };
@@ -772,7 +862,7 @@ impl<'a> Session<'a> {
                     break;
                 }
                 for (offset, bytes) in raw_items[start..end].iter().enumerate() {
-                    let Ok(payload) = LogPayload::decode(self.member.schema, bytes) else {
+                    let Ok(payload) = LogPayload::decode(&self.schema, bytes) else {
                         invalid_batch = true;
                         break;
                     };
@@ -824,11 +914,11 @@ impl<'a> Session<'a> {
             }
 
             let plain_entries: Vec<Entry> = decoded.into_iter().map(|(_, e)| e).collect();
-            let mut taken = self.member.receive_batch(tx, batch, &plain_entries)?;
+            let mut taken = self.member().receive_batch(tx, batch, &plain_entries)?;
             while let Taken::UpTo(number) = taken
                 && number < batch_last
             {
-                taken = self.member.receive_batch(tx, batch, &plain_entries)?;
+                taken = self.member().receive_batch(tx, batch, &plain_entries)?;
             }
             if matches!(taken, Taken::Gap { .. }) {
                 need_tell_from = true;
@@ -836,7 +926,7 @@ impl<'a> Session<'a> {
             }
         }
 
-        let after_meta = self.member.meta(tx)?;
+        let after_meta = self.member().meta(tx)?;
         if after_meta.log_number > before_meta.log_number {
             self.tell_all(tx)
         } else if need_tell_from {
@@ -849,112 +939,194 @@ impl<'a> Session<'a> {
     fn on_key_wrap<T: Tx>(
         &mut self,
         tx: &mut T,
-        _meta: &Meta,
+        meta: &Meta,
         space_members: &SpaceMembers,
         epochs: &BTreeMap<u64, EpochRecord>,
         from: DeviceKey,
         kw: &KeyWrap,
     ) -> Result<Vec<Outgoing>> {
-        let mut installed_new = false;
-        let mut records = Records::default();
-        for pkg in &kw.packages {
-            if pkg.space != self.member.space {
-                continue;
-            }
-            // Only an active Owner may sign epoch key wraps.
-            let is_owner = space_members.is_owner_person(pkg.owner);
-            if !is_owner || pkg.verify_owner_sig().is_err() {
-                continue;
-            }
-            if pkg.device == self.member.device {
-                if epochs.contains_key(&pkg.epoch) {
-                    continue;
-                }
-                let Ok(key) = pkg.open(&self.secret) else {
-                    continue;
-                };
-                let tag = space_tag(&key, self.member.space);
-                records.epochs.insert(
-                    pkg.epoch,
-                    EpochRecord {
-                        epoch: pkg.epoch,
-                        key,
-                        space_tag: tag,
-                    },
-                );
-                installed_new = true;
-            } else if space_members.is_active_device(pkg.device) {
-                self.pending_key_wraps
-                    .insert((pkg.epoch, pkg.device), pkg.clone());
-            }
+        let tag = kw.key.tag;
+        let missing = tag == meta.epoch_tag && !epochs.contains_key(&meta.epoch);
+        // Nobody else needs a key before its removal is in the log.
+        let offered =
+            meta.home == self.device && !epochs.values().any(|known| known.space_tag == tag);
+        if !missing && !offered {
+            return Ok(vec![]);
         }
-        if installed_new {
+        let Ok(key) = kw.key.open(self.space, &self.secret) else {
+            return Ok(vec![]);
+        };
+        if missing {
+            let record = EpochRecord {
+                epoch: meta.epoch,
+                key,
+                space_tag: tag,
+            };
+            let records = Records {
+                epochs: BTreeMap::from([(meta.epoch, record)]),
+                ..Records::default()
+            };
             tx.write(&[], &records)?;
-            // Let the sender know we now have the new epoch key so any waiting entries arrive.
+            // Now the waiting entries can come. Not only from the sender: others may have sent the
+            // same key, and will not hear anything about that.
+            return self.tell_all(tx);
+        }
+
+        let known = tx.removals()?;
+        let news = kw.notices.iter().filter(|notice| {
+            let device = space_members.devices.get(&notice.device);
+            notice.space == self.space
+                && known.get(&notice.device) != Some(notice)
+                && device.is_some_and(|d| notice.is_valid(d.person, &space_members.members))
+        });
+        let records = Records {
+            removals: news.map(|n| (n.device, n.clone())).collect(),
+            ..Records::default()
+        };
+        if records != Records::default() {
+            tx.write(&[], &records)?;
+        }
+        self.offered.insert(from, BTreeMap::from([(tag, key)]));
+        if self.without_key.remove(&from) {
+            // The removal has come before its key, so it has to come again.
             return self.tell(tx, from);
         }
         Ok(vec![])
     }
 
+    fn on_contacts<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        space_members: &SpaceMembers,
+        contacts: &[Contact],
+    ) -> Result<Vec<Outgoing>> {
+        let known = tx.contacts()?;
+        let mut news = BTreeMap::new();
+        for contact in contacts {
+            let device = contact.device();
+            if space_members.is_active_device(device)
+                && contact.replaces(known.get(&device))
+                && contact.verify().is_ok()
+            {
+                news.insert(device, Some(contact.clone()));
+            }
+        }
+        if news.is_empty() {
+            return Ok(vec![]);
+        }
+        let gone = known
+            .into_keys()
+            .filter(|&d| !space_members.is_active_device(d));
+        news.extend(gone.map(|device| (device, None)));
+        let records = Records {
+            contacts: news,
+            ..Records::default()
+        };
+        tx.write(&[], &records)?;
+        self.tell_all(tx)
+    }
+
+    /// The contacts of all active devices.
+    fn contacts<T: Tx>(
+        &self,
+        tx: &T,
+        space_members: &SpaceMembers,
+    ) -> Result<BTreeMap<DeviceKey, Contact>> {
+        let mut contacts = tx.contacts()?;
+        contacts.retain(|&device, _| space_members.is_active_device(device));
+        Ok(contacts)
+    }
+
     /// What to say after taking something. `meta` is from before.
     fn after<T: Tx>(
-        &self,
+        &mut self,
         tx: &T,
         meta: &Meta,
         from: DeviceKey,
         taken: Taken,
     ) -> Result<Vec<Outgoing>> {
+        if self.member().meta(tx)?.log_number > meta.log_number {
+            return self.tell_all(tx);
+        }
         match taken {
             Taken::Gap { .. } => self.tell(tx, from),
-            Taken::UpTo(_) if self.member.meta(tx)?.log_number == meta.log_number => Ok(vec![]),
-            Taken::UpTo(_) => self.tell_all(tx),
+            // The key comes with the change, and this device speaks when it has it. If the key is
+            // lost, the next `Have` of this device brings both again.
+            Taken::NoKey | Taken::UpTo(_) => Ok(vec![]),
         }
     }
 
     fn tell<T: Tx>(&self, tx: &T, to: DeviceKey) -> Result<Vec<Outgoing>> {
-        let message = self.have(tx)?;
-        Ok(vec![Outgoing { to, message }])
+        Ok(vec![self.have(tx, to)?])
     }
 
-    fn tell_all<T: Tx>(&self, tx: &T) -> Result<Vec<Outgoing>> {
-        let message = self.have(tx)?;
-        let to = |&to| Outgoing {
-            to,
-            message: message.clone(),
-        };
-        Ok(self.partners.iter().map(to).collect())
+    /// Tell all partners what this device has, and those that were removed meanwhile that they
+    /// were. They are no partners anymore.
+    fn tell_all<T: Tx>(&mut self, tx: &T) -> Result<Vec<Outgoing>> {
+        if self.partners.is_empty() {
+            return Ok(vec![]);
+        }
+        let meta = self.member().meta(tx)?;
+        let removed = self.removed(tx, &meta)?;
+        let (known, epochs) = (self.known(tx, &meta)?, tx.epochs()?);
+        let mut messages = Vec::new();
+        for &to in &self.partners {
+            if removed.contains(&to) {
+                messages.extend(self.notice(tx, to)?);
+            } else {
+                messages.push(self.have_with(&meta, &epochs, to, known.clone())?);
+            }
+        }
+        self.partners.retain(|partner| !removed.contains(partner));
+        Ok(messages)
     }
 
-    fn have<T: Tx>(&self, tx: &T) -> Result<WireMessage> {
-        let meta = self.member.meta(tx)?;
-        let (have_epoch, tag) = self.best_epoch_tag(tx, meta.epoch)?;
-        Ok(self.have_with(&meta, have_epoch, tag, tx.seen()?))
+    fn have<T: Tx>(&self, tx: &T, to: DeviceKey) -> Result<Outgoing> {
+        let meta = self.member().meta(tx)?;
+        self.have_with(&meta, &tx.epochs()?, to, self.known(tx, &meta)?)
     }
 
-    /// `seen` may be from before the last own change.
+    fn known<T: Tx>(&self, tx: &T, meta: &Meta) -> Result<Known> {
+        let mut contacts = tx.contacts()?;
+        if !contacts.is_empty() {
+            let members = self.member().load_members(tx, meta)?;
+            contacts.retain(|&device, _| members.is_active_device(device));
+        }
+        let number = |(device, contact): (DeviceKey, Contact)| (device, contact.number);
+        Ok(Known {
+            seen: tx.seen()?,
+            contacts: contacts.into_iter().map(number).collect(),
+        })
+    }
+
+    /// `known` may be from before the last own change.
     fn have_with(
         &self,
         meta: &Meta,
-        have_epoch: u64,
-        space_tag: SpaceTag,
-        mut seen: BTreeMap<DeviceKey, u64>,
-    ) -> WireMessage {
+        epochs: &BTreeMap<u64, EpochRecord>,
+        to: DeviceKey,
+        known: Known,
+    ) -> Result<Outgoing> {
+        let (epoch, _) = best_epoch_in_map(epochs, meta.epoch)?;
+        // Only the tag tells the partner which space this is about.
+        let theirs = self.epochs.get(&to).copied().unwrap_or(epoch);
+        let (_, space_tag) = best_epoch_in_map(epochs, theirs.min(epoch))?;
+        let Known { mut seen, contacts } = known;
         if meta.next_number > 1 {
-            seen.insert(self.member.device, meta.next_number - 1);
+            seen.insert(self.device, meta.next_number - 1);
         }
-        WireMessage::sign(
-            &self.secret,
-            Message::Have(Have {
-                space_tag,
-                term: meta.term,
-                epoch: have_epoch,
-                log_number: meta.log_number,
-                log_hash: meta.log_hash,
-                row_hash: meta.row_hash(),
-                checkpoint: meta.checkpoint,
-                seen,
-            }),
-        )
+        let have = Have {
+            space_tag,
+            term: meta.term,
+            epoch,
+            log_number: meta.log_number,
+            log_hash: meta.log_hash,
+            row_hash: meta.row_hash(),
+            checkpoint: meta.checkpoint,
+            seen,
+            contacts,
+        };
+        Ok(self.sign_outgoing(to, Message::Have(have)))
     }
 
     /// Collect home-signed [`OrderBatch`]es from `frt_log` following `after_log_number`.
@@ -1070,7 +1242,7 @@ impl<'a> Session<'a> {
             // Waiting for the rotated epoch's KeyWrap before encrypting new changes.
             return Ok(None);
         };
-        let device = self.member.device;
+        let device = self.device;
         let first = last + 1;
         if first == meta.next_number {
             return Ok(None);
@@ -1102,7 +1274,7 @@ impl<'a> Session<'a> {
             }));
         }
         let env = Envelope::seal(
-            self.member.space,
+            self.space,
             meta.epoch,
             &epoch_rec.key,
             &self.secret,
@@ -1124,9 +1296,7 @@ fn best_epoch_in_map(
     if let Some(rec) = epochs.get(&target_epoch) {
         return Ok((target_epoch, rec.space_tag));
     }
-    // Never advertise an epoch newer than `target_epoch` (e.g. if a newer KeyWrap arrived out of
-    // order before an intermediate epoch's KeyWrap): advertising the newer epoch would stop peers
-    // from sending the missing intermediate epoch key.
+    // The key is still missing. Whoever has it sees that from the older epoch.
     epochs
         .range(..=target_epoch)
         .next_back()

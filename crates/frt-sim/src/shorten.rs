@@ -255,6 +255,7 @@ pub fn rust_test(seed: u64, store: StoreKind, script: &Script) -> String {
         star,
         latest_first,
         unjoined,
+        owner,
         events,
     } = script;
     let store_name = store.name();
@@ -263,7 +264,7 @@ pub fn rust_test(seed: u64, store: StoreKind, script: &Script) -> String {
         out,
         "/// From seed {seed}.\n#[test]\nfn seed_{seed}_{store_name}() {{\n    \
          let script = Script {{ devices: {devices}, home: {home}, star: {star}, \
-         latest_first: {latest_first}, unjoined: {unjoined:?}, events: vec![\n"
+         latest_first: {latest_first}, unjoined: {unjoined:?}, owner: {owner:?}, events: vec![\n"
     );
     for event in events {
         let _ = match event {

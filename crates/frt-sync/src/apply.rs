@@ -291,9 +291,11 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
-    use crate::crypto::{DeviceKey, PersonKey};
+    use crate::contact::Contact;
+    use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
     use crate::errors::Error;
     use crate::governance::{DeviceRecord, Role};
+    use crate::message::RemovedNotice;
     use crate::schema::Schema;
     use crate::test_tables::{
         LARGE, NOTE, SMALL, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text,
@@ -597,6 +599,18 @@ mod tests {
         }
 
         fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
+            unreachable!()
+        }
+
+        fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>> {
+            unreachable!()
+        }
+
+        fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+            unreachable!()
+        }
+
+        fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
             unreachable!()
         }
 

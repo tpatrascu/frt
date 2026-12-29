@@ -27,7 +27,7 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 
 ## 3. People and devices
 
-- **A person** has a key pair. It signs only two things: which devices belong to the person, and decisions of an owner.
+- **A person** has a key pair. It signs only two things: which devices belong to the person, and decisions about members and devices.
 - **A device** has a key pair, signed by its person. It signs changes.
 - **The sync service** has a separate connection key, signed by the device. It faces the network, so it must not be able to sign changes.
 
@@ -42,7 +42,7 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 
 ## 4. Keys
 
-Contents are encrypted with a key that all devices of a space know. It has a number, the **epoch**. Whenever a member or device leaves, an owner's device creates a new key and sends it to each remaining device, encrypted for that device only (HPKE).
+Contents are encrypted with a key that all devices of a space know. It has a number, the **epoch**. Whenever a member or device is removed, the device that decides creates a new key and gives it to the home. Each remaining device gets it encrypted for that device only (HPKE), from anybody who has it.
 
 ```text
 Envelope {
@@ -64,7 +64,7 @@ Envelope {
 | Needs an order of changes of members | Yes, exists | Yes |
 | Complexity | Small | Considerable, with state that must not get lost |
 
-**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. It also works for hundreds of people: measured in Y2, rotating an epoch key for 1,000 devices (RFC 9180 HPKE + owner Ed25519 signature per device) takes **278 ms** and **232 KB** of wire bytes in total (232 bytes per device). **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
+**Recommendation: the shared key.** The advantage of MLS is protecting old messages. Here, every device holds the old data anyway, in its database. It also works for hundreds of people: measured in Y3, giving a new epoch key to 1,000 devices (RFC 9180 HPKE, one signed message per device) takes **235 ms** and **262 KB** in total (262 bytes per device). **The protocol should be reviewed by a specialist** before anybody relies on it. That applies to every encryption one puts together oneself.
 
 ## 5. The exchange
 
@@ -75,7 +75,8 @@ When two devices connect, each says what it has. Each then sends what the other 
 ```text
 Have  { space, epoch,
         log:  (term, number, hash),         // ordered changes: complete up to here
-        seen: [device -> number] }          // all other messages: complete up to here, per author
+        seen: [device -> number],           // all other messages: complete up to here, per author
+        contacts: [device -> number] }      // where each device can be reached, as far as known
 Send  { envelopes, log entries }
 Need  { object hash, range }
 ```
@@ -88,7 +89,11 @@ Need  { object hash, range }
 
 In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
-**Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed.
+**Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. The same is true for contacts, up to 32 in a message.
+
+**A removal in the log names the tag of its new key.** A device takes a key only if it has this tag, so it does not matter who sends it. The one who decides keeps the key in the transaction of the removal, and gives it to the home together with the removal. The home orders the removal only when it has the key. From then on, whoever sees in a `Have` that a partner lacks the key of the next epoch sends it, also after weeks. If two people remove somebody at the same time, there are two epochs, one after the other.
+
+**A device asks only if it has nothing to send.** Whatever it sends makes the other one speak again. Two devices that ask and answer at the same time could go on forever.
 
 ### 5.2 Who connects to whom
 
@@ -140,14 +145,17 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, epoch, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
+frt_space   (space, home, term, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
 frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
 frt_members (space, person_key, role)                               -- active members & roles
 frt_devices (space, device_key, person_key, x25519_key, cert, active) -- certified devices
 frt_epochs  (space, epoch, key, space_tag)                          -- retained epoch keys (decryption of older entries)
-frt_invites (space, secret_hash, role, expires, used)               -- one-time invitations, usually for 7 days
+frt_invites (space, secret_hash, role, expires, used_by)            -- one-time invitations, usually for 7 days
+frt_new_keys (space, space_tag, key)                                -- keys of own removals that the home has not confirmed
+frt_removals (space, device, notice)                                -- what a removed device is told
+frt_contacts (space, device, contact)                               -- where each device can be reached
 frt_receipt (space, device, log_number, seen)                       -- what other devices have saved (Y4)
 ```
 
@@ -291,9 +299,13 @@ Until then, a move between spaces is done in [two steps](frt_design_v1.md#117-ag
 | 100,000 | 0.83 s (8.52 MB) | 1.81 s (21 portions) | 2.72 s | 6.9 ms / 54.5 ms | 0 |
 | 1,000,000 | 7.58 s (86.17 MB) | 17.81 s (201 portions) | 25.58 s | 6.8 ms / 159.9 ms | 0 |
 
-Importing in **5,000-row portions** (small tables first) keeps concurrent writes on other spaces responsive (~7 ms median even during a 1,000,000-row join). After small tables finish, the space can be **read**, while writing stays locked until all portions and metadata (`frt_space`, `frt_members`, `frt_devices`, `frt_epochs`, `frt_seen`) are installed. The donor verifies joiner membership before opening the CDC slot and before every frame chunk (aborting immediately and dropping the slot if removed mid-copy). An interrupted join recovers cleanly without touching other spaces, and the donor's CDC slot is always dropped immediately after the snapshot ([10](frt_store.md#10-derived-databases)).
+Importing in **5,000-row portions** (small tables first) keeps concurrent writes on other spaces responsive (~7 ms median even during a 1,000,000-row join). After small tables finish, the space can be **read**, while writing stays locked until all portions and metadata (`frt_space`, `frt_members`, `frt_devices`, `frt_epochs`, `frt_seen`) are installed. An interrupted join recovers cleanly without touching other spaces ([10](frt_store.md#10-derived-databases)).
 
-**Leaving.** An owner removes a person or device with a signed governance log entry, rotates to a fresh epoch key (wrapped via HPKE only for remaining active devices), and emits an owner-signed `RemovedNotice`. The removed device deletes the space's rows in 5,000-row portions (leaving other spaces intact) when it learns about it. It could refuse, so local deletion is tidiness while epoch rotation and membership checks enforce protection.
+**The copy waits in a file on both sides.** The donor writes the encrypted copy to `frt_copy` and drops its slot at once, so a slow joiner never holds back its log. Then it sends parts of up to 1 MiB. The joiner asks for each one with its position, and the donor checks before each one that the joiner is still a member. The joiner saves the same bytes in `frt_join_<space>`, and fdb loads them from there while more arrive. After a broken connection or a restart, the joiner continues where its file ends. If the donor was restarted, its copy is a new one, and the joiner begins anew. A donor has one copy at a time, and deletes it at the end, after an hour without a request, and when it opens the database.
+
+**If the owner who invites is not the home,** the invitation counts only after the home has confirmed the new device. Until then the joiner is told to wait, and asks again. The same device can ask as often as it wants, and always gets the current key.
+
+**Removing.** An owner removes a person or a device with a signed entry in the log, which begins a new epoch. **Members remove their own devices without an owner,** for example a stolen laptop. The home and its person cannot be removed before the home has moved. Each removed device is told with a signed `RemovedNotice`. The removed device deletes the space's rows in 5,000-row portions (leaving other spaces intact) when it learns about it. It could refuse, so local deletion is tidiness while epoch rotation and membership checks enforce protection.
 
 **In large spaces, *Received by everyone* is rarely reached,** because somebody is always on holiday. The user therefore sees "received by 312 of 340", and a command can name the people it waits for instead of everyone.
 

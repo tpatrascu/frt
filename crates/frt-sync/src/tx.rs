@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use crate::contact::Contact;
 use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
 use crate::envelope::HomeCheckpoint;
 use crate::errors::{Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
+use crate::message::RemovedNotice;
 use crate::schema::{IndexNo, TableNo};
 use crate::value::{Key, Row, Value};
 
@@ -38,12 +40,13 @@ pub struct InviteRecord {
     pub role: Role,
     /// From this second on (Unix time), nobody can use it anymore.
     pub expires: u64,
-    pub used: bool,
+    /// The device that has used it. Only this one may ask again, because the answer can get lost.
+    pub used_by: Option<DeviceKey>,
 }
 
 impl InviteRecord {
     pub fn is_open(&self, now_secs: u64) -> bool {
-        !self.used && now_secs < self.expires
+        self.used_by.is_none() && now_secs < self.expires
     }
 }
 
@@ -56,6 +59,8 @@ pub struct Meta {
     pub term: u64,
     /// Current encryption epoch (starts at 1; incremented on member/device removal).
     pub epoch: u64,
+    /// The tag of its key. This device may not have the key yet, and takes no other one.
+    pub epoch_tag: SpaceTag,
     /// The number of the next own change. It must never be derived from the outbox, which is empty
     /// once everything is confirmed.
     pub next_number: u64,
@@ -164,6 +169,12 @@ pub struct Records {
     pub epochs: BTreeMap<u64, EpochRecord>,
     /// Invitation updates (upserts).
     pub invites: BTreeMap<Hash, InviteRecord>,
+    /// Keys of epochs that own removals will begin (`None` deletes).
+    pub new_keys: BTreeMap<SpaceTag, Option<EpochKey>>,
+    /// Notices for removed devices (upserts).
+    pub removals: BTreeMap<DeviceKey, RemovedNotice>,
+    /// Contacts of devices (`None` deletes).
+    pub contacts: BTreeMap<DeviceKey, Option<Contact>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,6 +218,17 @@ pub trait Tx {
 
     /// Owner's one-time invitations (`frt_invites`).
     fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>>;
+
+    /// The keys that belong to own removals which the home has not confirmed yet (`frt_new_keys`).
+    /// They have no epoch before that.
+    fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>>;
+
+    /// What removed devices will be told (`frt_removals`). A notice is here before the removal is
+    /// in the log, so it counts only once the device is no longer active.
+    fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>>;
+
+    /// Where the devices can be reached (`frt_contacts`), also this one.
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>>;
 
     /// Write and commit everything or nothing.
     ///

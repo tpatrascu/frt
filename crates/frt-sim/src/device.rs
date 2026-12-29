@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use frt_sync::apply::{Outcome, Reason};
 use frt_sync::change::Change;
-use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret};
+use frt_sync::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, space_tag};
 use frt_sync::errors::{Error, Result, Stop};
 use frt_sync::governance::{DeviceRecord, LogPayload, Role};
 use frt_sync::hash::{LtHash16, after_entry};
@@ -176,6 +176,7 @@ impl<'a> Model<'a> {
                 home: self.home,
                 term: 1,
                 epoch: 1,
+                epoch_tag: space_tag(&EpochKey::from_bytes([0x42; 32]), SPACE),
                 next_number: self.next_number,
                 log_number: self.log.len() as u64,
                 log_hash: self.log_hash(),
@@ -486,7 +487,7 @@ impl Counts {
                     self.add("changes of another space", 1);
                 }
             }
-            Ok(Did::Taken(Taken::Gap { .. })) => self.add("gaps", 1),
+            Ok(Did::Taken(Taken::Gap { .. } | Taken::NoKey)) => self.add("gaps", 1),
             Err(Error::Stop(Stop::NumberUsedTwice { .. })) => self.add("numbers used twice", 1),
             Err(Error::Stop(Stop::NumberMissing { .. })) => self.add("numbers missing", 1),
             Err(_) => {}

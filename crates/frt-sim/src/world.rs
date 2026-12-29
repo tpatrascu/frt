@@ -8,22 +8,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash as _, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
 use frt_sync::crypto::{
     DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature, SpaceTag, space_tag,
 };
-use frt_sync::envelope::{
-    Envelope, HomeCheckpoint, OrderBatch, OrderedItem, wrap_epoch_key_for_devices,
-};
+use frt_sync::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem};
 use frt_sync::errors::{Error, Stop};
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp, SpaceMembers};
 use frt_sync::hash::{LtHash16, after_entry};
-use frt_sync::identity::DeviceCert;
-use frt_sync::message::{Changes, Entries, Have, JoinResponse, Message, WireMessage};
+use frt_sync::identity::{DeviceCert, JoinRequest};
+use frt_sync::message::{
+    Changes, Entries, Have, JoinResponse, JoinStatus, Message, RemovedNotice, WireMessage,
+};
 use frt_sync::ordered::{Member, OrderSigRecord, decode_order_sig};
 use frt_sync::schema::Schema;
 use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
@@ -137,8 +137,10 @@ pub enum Event {
         target: usize,
         role: Role,
     },
-    /// Owner (home) creates and atomically redeems a one-time invitation for unjoined `joiner`.
+    /// The owner `by` invites `joiner`, which asks to join. After that, it only asks again. It has
+    /// to if `by` is not the home, and if the epoch has changed since the answer.
     Invite {
+        by: usize,
         joiner: usize,
         role: Role,
     },
@@ -147,10 +149,13 @@ pub enum Event {
         donor: usize,
         joiner: usize,
     },
-    /// Owner (home) removes `target`, rotating to a fresh epoch key and queuing HPKE wraps.
+    /// The owner `by` removes `target`, rotating to a fresh epoch key.
     RemoveMember {
+        by: usize,
         target: usize,
     },
+    /// The device can be reached in another way from now on.
+    Contact(usize),
     /// Rogue `attacker` sends a spoofed/malformed packet to `target`, which must never stop it.
     Hostile {
         attacker: usize,
@@ -169,6 +174,8 @@ pub struct Script {
     pub latest_first: bool,
     /// Optional device index that starts without the space and may join mid-run.
     pub unjoined: Option<usize>,
+    /// Another owner than the home.
+    pub owner: Option<usize>,
     pub events: Vec<Event>,
 }
 
@@ -190,7 +197,7 @@ struct Made {
 
 struct Device<'a, F: Files<'a>> {
     files: F,
-    session: Session<'a>,
+    session: Session,
     /// Whether this device currently holds the space (false before a mid-run join).
     joined: bool,
     /// Log number at which this device joined via snapshot (`0` for founding devices).
@@ -209,6 +216,7 @@ struct Device<'a, F: Files<'a>> {
 struct World<'a, F: Files<'a>> {
     schema: &'a Schema,
     home: usize,
+    owner: Option<usize>,
     initial_members: BTreeMap<PersonKey, Role>,
     initial_devices: BTreeMap<DeviceKey, DeviceRecord>,
     devices: Vec<Device<'a, F>>,
@@ -217,12 +225,19 @@ struct World<'a, F: Files<'a>> {
     letters: Vec<Letter>,
     /// Somebody has returned to older files, so contradictions are possible.
     returned: bool,
-    /// Devices that were removed by the owner (no longer expected to converge in new epochs).
+    /// Devices of which the home knows that they were removed. They do not have to agree with the
+    /// others anymore.
     removed: BTreeSet<usize>,
     /// Pending accepted `JoinResponse` for a device that was invited and has not joined yet.
     pending_joins: BTreeMap<usize, JoinResponse>,
-    /// Epoch keys created during this world run (for semantic fingerprinting across OS-random keys).
-    epoch_keys: BTreeMap<u64, EpochKey>,
+    /// Who has invited a device, and what the device asks for.
+    requests: BTreeMap<usize, (usize, JoinRequest)>,
+    /// The number of the last contact of each device.
+    contact_numbers: BTreeMap<usize, u64>,
+    /// Only goes forward, unlike the files of a device.
+    clock: u64,
+    /// All epoch keys of this run, in the order in which they were made, to read the messages.
+    epoch_keys: Vec<(SpaceTag, EpochKey)>,
     /// Over all messages that were sent.
     messages: DefaultHasher,
     happened: BTreeMap<&'static str, u64>,
@@ -247,7 +262,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             if script.unjoined == Some(i) {
                 continue;
             }
-            let role = if i == script.home {
+            let role = if i == script.home || script.owner == Some(i) {
                 Role::Owner
             } else {
                 Role::Writer
@@ -277,7 +292,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 };
                 Ok(Device {
                     files,
-                    session: Session::new(member, secret(i)),
+                    session: new_session(schema, i),
                     joined,
                     joined_at: 0,
                     kept: None,
@@ -291,6 +306,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok(Self {
             schema,
             home: script.home,
+            owner: script.owner,
             initial_members,
             initial_devices,
             devices,
@@ -299,7 +315,10 @@ impl<'a, F: Files<'a>> World<'a, F> {
             returned: false,
             removed: BTreeSet::new(),
             pending_joins: BTreeMap::new(),
-            epoch_keys: BTreeMap::from([(1, r.epoch1_key.clone())]),
+            requests: BTreeMap::new(),
+            contact_numbers: BTreeMap::new(),
+            clock: 0,
+            epoch_keys: vec![(space_tag(&r.epoch1_key, SPACE), r.epoch1_key.clone())],
             messages: DefaultHasher::new(),
             happened: BTreeMap::new(),
         })
@@ -382,14 +401,17 @@ impl<'a, F: Files<'a>> World<'a, F> {
             Event::SetRole { target, role } => {
                 self.set_role(*target, *role)?;
             }
-            Event::Invite { joiner, role } => {
-                self.invite(*joiner, *role)?;
+            Event::Invite { by, joiner, role } => {
+                self.invite(*by, *joiner, *role)?;
             }
             Event::Join { donor, joiner } => {
                 self.join_device(*donor, *joiner)?;
             }
-            Event::RemoveMember { target } => {
-                self.remove_member(*target)?;
+            Event::RemoveMember { by, target } => {
+                self.remove_member(*by, *target)?;
+            }
+            Event::Contact(device) => {
+                self.new_contact(*device)?;
             }
             Event::Hostile {
                 attacker,
@@ -442,38 +464,107 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok(())
     }
 
-    fn invite(&mut self, joiner: usize, role: Role) -> Result {
+    /// Look which removals by others have reached the home.
+    fn update_removed(&mut self) -> Result<()> {
+        let known = self.devices[self.home].files.devices().map_err(text)?;
+        let gone = |at: &usize| known.get(&dev(*at)).is_some_and(|device| !device.active);
+        self.removed.extend((0..self.devices.len()).filter(gone));
+        Ok(())
+    }
+
+    /// Whether the device is an owner that can decide now. If it is not the home, it knows all that
+    /// the home knows.
+    fn can_decide(&mut self, by: usize) -> Result<bool> {
+        self.update_removed()?;
+        if by >= self.devices.len() || !self.devices[by].joined || self.removed.contains(&by) {
+            return Ok(false);
+        }
+        let files = &self.devices[by].files;
+        let meta = files.meta().map_err(text)?;
+        let home = self.devices[self.home].files.meta().map_err(text)?;
+        let end = self.devices[by].ends.values().max().copied().unwrap_or(0);
+        let role = files.members().map_err(text)?.get(&person_key(by)).copied();
+        Ok(meta.stopped.is_none()
+            && home.stopped.is_none()
+            && (by != self.home || meta.log_number >= end)
+            && meta.log_number == home.log_number
+            && files.epochs().map_err(text)?.contains_key(&meta.epoch)
+            && role.is_some_and(|role| role.is_owner()))
+    }
+
+    fn invite(&mut self, by: usize, joiner: usize, role: Role) -> Result {
         if joiner >= self.devices.len()
             || self.devices[joiner].joined
-            || self.pending_joins.contains_key(&joiner)
+            || self.removed.contains(&joiner)
         {
             return Ok(());
         }
-        let home = self.home;
-        let meta = self.devices[home].files.meta().map_err(text)?;
-        if meta.stopped.is_some() {
+        let by = self.requests.get(&joiner).map_or(by, |(by, _)| *by);
+        if !self.can_decide(by)? {
             return Ok(());
         }
-        let end = self.devices[home].ends.values().max().copied().unwrap_or(0);
-        if meta.log_number < end {
-            return Ok(());
+        if !self.requests.contains_key(&joiner) {
+            let device = &mut self.devices[by];
+            let request = device.files.invite(
+                &device.session,
+                person_secret(by),
+                &secret(joiner),
+                person_secret(joiner),
+                role,
+            );
+            let request = request.map_err(|err| format!("invite failed: {err}"))?;
+            self.requests.insert(joiner, (by, request));
         }
-        let dev_home = &mut self.devices[home];
-        let outcome = match dev_home.files.invite_and_redeem(
-            &mut dev_home.session,
-            person_secret(home),
-            &secret(joiner),
-            person_secret(joiner),
-            role,
-        ) {
+        self.ask(joiner)
+    }
+
+    /// A device that is invited asks again.
+    fn ask(&mut self, joiner: usize) -> Result {
+        let (by, request) = self.requests[&joiner].clone();
+        let device = &mut self.devices[by];
+        let outcome = match (device.files).redeem(&mut device.session, person_secret(by), &request)
+        {
             Ok(outcome) => outcome,
             Err(Error::Device(_)) if self.returned => return Ok(()),
-            Err(err) => return Err(format!("invite failed: {err}")),
+            Err(err) => return Err(format!("the request to join failed: {err}")),
         };
-        if outcome.response.accepted {
-            self.pending_joins.insert(joiner, outcome.response);
-            self.post(home, outcome.outgoing);
+        match outcome.response.status {
+            JoinStatus::Accepted => {
+                if by != self.home {
+                    self.count("invitations by another owner");
+                }
+                self.pending_joins.insert(joiner, outcome.response);
+            }
+            JoinStatus::WaitingForHome if by != self.home => {
+                self.count("invitations wait for the home");
+            }
+            // The home did not accept the invitation, because its owner had lost the role.
+            JoinStatus::Refused if by != self.home => {}
+            status => return Err(format!("the home answers {status:?} to its own invitation")),
         }
+        self.post(by, outcome.outgoing);
+        Ok(())
+    }
+
+    fn new_contact(&mut self, at: usize) -> Result {
+        if !self.devices[at].joined {
+            return Ok(());
+        }
+        let device = &mut self.devices[at];
+        if device.files.meta().map_err(text)?.stopped.is_some() {
+            return Ok(());
+        }
+        self.clock += 1;
+        let (number, messages) = (device.files)
+            .new_contact(&mut device.session, &secret(at), self.clock)
+            .map_err(|err| format!("a new contact failed: {err}"))?;
+        if self.contact_numbers.insert(at, number) >= Some(number) {
+            return Err(format!(
+                "device {at} uses the number {number} of a contact twice"
+            ));
+        }
+        self.count("new contacts");
+        self.post(at, messages);
         Ok(())
     }
 
@@ -533,11 +624,13 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok(())
     }
 
-    fn remove_member(&mut self, target: usize) -> Result {
+    fn remove_member(&mut self, by: usize, target: usize) -> Result {
         if target == self.home
+            || target == by
             || target >= self.devices.len()
             || !self.devices[target].joined
             || self.removed.contains(&target)
+            || !self.can_decide(by)?
         {
             return Ok(());
         }
@@ -549,33 +642,40 @@ impl<'a, F: Files<'a>> World<'a, F> {
             return Ok(());
         }
         let home = self.home;
-        let meta = self.devices[home].files.meta().map_err(text)?;
-        if meta.stopped.is_some() {
-            return Ok(());
-        }
-        let end = self.devices[home].ends.values().max().copied().unwrap_or(0);
-        if meta.log_number < end {
-            return Ok(());
-        }
-        let members = self.devices[home].files.members().map_err(text)?;
+        let members = self.devices[by].files.members().map_err(text)?;
         if !members.contains_key(&person_key(target)) {
             return Ok(());
         }
-        let dev_home = &mut self.devices[home];
-        let outcome = match dev_home.files.remove_member(
-            &mut dev_home.session,
-            person_secret(home),
+        let number = self.epoch_keys.len() as u64 + 1;
+        let mut key = [0xe0; 32];
+        key[..8].copy_from_slice(&number.to_le_bytes());
+        let key = EpochKey::from_bytes(key);
+        let device = &mut self.devices[by];
+        let outcome = match device.files.remove_member(
+            &mut device.session,
+            person_secret(by),
             person_key(target),
+            key.clone(),
         ) {
             Ok(outcome) => outcome,
             Err(Error::Device(_)) => return Ok(()),
             Err(err) => return Err(format!("remove_member failed: {err}")),
         };
-        self.epoch_keys
-            .insert(outcome.new_epoch, outcome.new_epoch_key);
-        self.removed.insert(target);
+        self.epoch_keys.push((space_tag(&key, SPACE), key));
         self.count("members removed");
-        self.post(home, outcome.outgoing);
+        if by != home {
+            self.count("removals by another owner");
+        }
+        for at in (0..self.devices.len()).filter(|&at| at != by) {
+            // Its own removal has not reached the home yet.
+            if self.devices[at].joined
+                && !(self.devices[at].files.new_keys().map_err(text)?).is_empty()
+            {
+                self.count("removals by two at the same time");
+                break;
+            }
+        }
+        self.post(by, outcome.outgoing);
         Ok(())
     }
 
@@ -597,6 +697,17 @@ impl<'a, F: Files<'a>> World<'a, F> {
             return Ok(());
         };
         let tag = rec.space_tag;
+        // Whoever claims to have a key that it does not have never gets it. That only harms itself,
+        // but the attackers here are honest in the end.
+        let theirs = if self.devices[attacker].joined {
+            self.devices[attacker].files.epochs().map_err(text)?
+        } else {
+            BTreeMap::new()
+        };
+        let known = (epochs.values().rev())
+            .find(|known| known.epoch <= before.epoch && theirs.contains_key(&known.epoch));
+        let (have_epoch, have_tag) =
+            known.map_or((before.epoch, tag), |known| (known.epoch, known.space_tag));
         let atk_secret = secret(attacker);
         let wire = match kind % 5 {
             0 => {
@@ -611,14 +722,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 WireMessage::sign(
                     &atk_secret,
                     Message::Have(Have {
-                        space_tag: tag,
+                        space_tag: have_tag,
                         term: 1,
-                        epoch: before.epoch,
+                        epoch: have_epoch,
                         log_number: before.log_number.max(1),
                         log_hash: Hash([0x99; 32]),
                         row_hash: Hash([0x88; 32]),
                         checkpoint: Some(fake_cp),
                         seen: BTreeMap::from([(dev(target), 999)]),
+                        contacts: BTreeMap::from([(dev(target), 999)]),
                     }),
                 )
             }
@@ -627,14 +739,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 WireMessage::sign(
                     &atk_secret,
                     Message::Have(Have {
-                        space_tag: tag,
+                        space_tag: have_tag,
                         term: 1,
-                        epoch: before.epoch,
+                        epoch: have_epoch,
                         log_number: before.log_number,
                         log_hash: before.log_hash,
                         row_hash: Hash([0x77; 32]),
                         checkpoint: before.checkpoint,
                         seen: BTreeMap::from([(dev(target), 999)]),
+                        contacts: BTreeMap::from([(dev(target), 999)]),
                     }),
                 )
             }
@@ -643,14 +756,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 WireMessage::sign(
                     &atk_secret,
                     Message::Have(Have {
-                        space_tag: tag,
+                        space_tag: have_tag,
                         term: 1,
-                        epoch: before.epoch,
+                        epoch: have_epoch,
                         log_number: 999_999,
                         log_hash: Hash([0x55; 32]),
                         row_hash: Hash([0x55; 32]),
                         checkpoint: None,
                         seen: BTreeMap::new(),
+                        contacts: BTreeMap::new(),
                     }),
                 )
             }
@@ -784,31 +898,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn reopen(&mut self, at: usize, copy: F::Copy) -> Result {
         let device = &mut self.devices[at];
         device.files = F::open(self.schema, copy).map_err(text)?;
-        device.session = Session::new(member(self.schema, dev(at)), secret(at));
+        device.session = new_session(self.schema, at);
         device.ends.clear();
-        if at == self.home {
-            let meta = device.files.meta().map_err(text)?;
-            let epochs = device.files.epochs().map_err(text)?;
-            if epochs.keys().any(|&e| e > 1) {
-                let members = device.files.members().map_err(text)?;
-                let devices = device.files.devices().map_err(text)?;
-                let space_members = SpaceMembers::new(SPACE, meta.epoch, members, devices);
-                let recipients = space_members.active_devices();
-                for (&epoch, rec) in &epochs {
-                    if epoch > 1 {
-                        let wraps = wrap_epoch_key_for_devices(
-                            SPACE,
-                            epoch,
-                            &rec.key,
-                            person_secret(self.home),
-                            &recipients,
-                        )
-                        .map_err(|e| format!("re-wrap epoch {epoch} after reopen: {e}"))?;
-                        device.session.queue_key_wraps(wraps);
-                    }
-                }
-            }
-        }
         self.contacts.retain(|&(a, b)| a != at && b != at);
         Ok(())
     }
@@ -906,8 +997,10 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Err(format!("device {at}: {err}"))
     }
 
-    /// Everybody active is connected, and nothing is lost any more. Then everything must be equal.
-    fn finish(&mut self, script: &Script) -> Result<Vec<Option<Content>>> {
+    /// Connect all who are active until nobody has anything more to say. Returns them, and who is
+    /// connected with whom.
+    #[allow(clippy::type_complexity)]
+    fn meet_all(&mut self, script: &Script) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
         let active: Vec<usize> = (0..script.devices)
             .filter(|i| self.devices[*i].joined && !self.removed.contains(i))
             .collect();
@@ -934,7 +1027,21 @@ impl<'a, F: Files<'a>> World<'a, F> {
             }
             self.settle(script.latest_first)?;
         }
+        Ok((active, pairs))
+    }
 
+    /// Everybody active is connected, and nothing is lost any more. Then everything must be equal.
+    fn finish(&mut self, script: &Script) -> Result<Vec<Option<Content>>> {
+        // Some removals reach the home only now.
+        let (active, pairs) = loop {
+            self.update_removed()?;
+            let before = self.removed.len();
+            let result = self.meet_all(script)?;
+            self.update_removed()?;
+            if self.removed.len() == before {
+                break result;
+            }
+        };
         let contents: Vec<Option<Content>> = (self.devices.iter())
             .map(|device| {
                 if device.joined {
@@ -962,6 +1069,10 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let active_all_go_on = active.iter().all(|&i| stops[i].is_none());
         self.check(&active, &contents)?;
         if active_all_go_on {
+            self.check_contacts(&active)?;
+            if !self.returned {
+                self.check_requests()?;
+            }
             if self.returned {
                 self.count("equal in spite of older files");
             }
@@ -971,8 +1082,66 @@ impl<'a, F: Files<'a>> World<'a, F> {
             }
             let count = self.settle(script.latest_first)?;
             expect("number of messages at rest", &count, &(2 * pairs.len()))?;
+            self.check_keys(&active)?;
         }
         Ok(contents)
+    }
+
+    /// The home has heard from everybody after the last removal, so it keeps no key that arrived.
+    fn check_keys(&self, active: &[usize]) -> Result {
+        for &at in active {
+            let files = &self.devices[at].files;
+            if !files.new_keys().map_err(text)?.is_empty() {
+                return Err(format!(
+                    "device {at} keeps the key of a removal that is over"
+                ));
+            }
+            let meta = files.meta().map_err(text)?;
+            let epochs = files.epochs().map_err(text)?;
+            let tag = epochs.get(&meta.epoch).map(|epoch| epoch.space_tag);
+            expect("epoch key", &tag, &Some(meta.epoch_tag))
+                .map_err(|err| format!("device {at}: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Everybody knows how to reach everybody.
+    fn check_contacts(&self, active: &[usize]) -> Result {
+        let mut expected = None;
+        for &at in active {
+            let files = &self.devices[at].files;
+            let mut contacts = files.contacts().map_err(text)?;
+            contacts.retain(|device, _| active.iter().any(|&at| dev(at) == *device));
+            let expected = expected.get_or_insert_with(|| {
+                if self.returned {
+                    // A contact can be lost with the files, but everybody agrees.
+                    return contacts.clone();
+                }
+                (active.iter())
+                    .filter_map(|&at| Some((dev(at), *self.contact_numbers.get(&at)?)))
+                    .collect()
+            });
+            expect("contacts", &contacts, expected).map_err(|err| format!("device {at}: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whoever is in the log as a device gets an answer.
+    fn check_requests(&mut self) -> Result {
+        let known = self.devices[self.home].files.devices().map_err(text)?;
+        for (joiner, (by, _)) in self.requests.clone() {
+            if self.devices[joiner].joined || !known.contains_key(&dev(joiner)) {
+                continue;
+            }
+            if self.can_decide(by)? {
+                self.pending_joins.remove(&joiner);
+                self.ask(joiner)?;
+                if !self.pending_joins.contains_key(&joiner) {
+                    return Err(format!("device {joiner} is in the log, but gets no answer"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn settle(&mut self, latest_first: bool) -> Result<usize> {
@@ -1104,10 +1273,13 @@ impl<'a, F: Files<'a>> World<'a, F> {
         }
 
         // Verify removed devices never received the final rotated epoch key!
+        let final_tag = (contents[base].as_ref().and_then(|c| c.meta.as_ref()))
+            .expect("joined")
+            .epoch_tag;
         if !self.returned && going_on.contains(&self.home) {
             for &rem in &self.removed {
                 let rem_epochs = self.devices[rem].files.epochs().map_err(text)?;
-                if rem_epochs.contains_key(&final_members.epoch) {
+                if (rem_epochs.values()).any(|epoch| epoch.space_tag == final_tag) {
                     return Err(format!(
                         "removed device {rem} received rotated epoch {} key",
                         final_members.epoch
@@ -1123,6 +1295,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let mut rows = Reference::new(self.schema);
         let mut members = SpaceMembers::new(
             SPACE,
+            dev(self.home),
             1,
             self.initial_members.clone(),
             self.initial_devices.clone(),
@@ -1208,13 +1381,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok((rows, members))
     }
 
+    /// Which of the keys of this run it is, from 1.
     fn tag_to_epoch(&self, tag: SpaceTag) -> u64 {
-        for (&epoch, key) in &self.epoch_keys {
-            if space_tag(key, SPACE) == tag {
-                return epoch;
-            }
-        }
-        0
+        let at = self.epoch_keys.iter().position(|(known, _)| *known == tag);
+        at.map_or(0, |at| at as u64 + 1)
+    }
+
+    fn key_of(&self, tag: SpaceTag) -> &EpochKey {
+        let known = self.epoch_keys.iter().find(|(known, _)| *known == tag);
+        &known.expect("known epoch key").1
     }
 
     /// Deterministic semantic fingerprint of a signed encrypted wire letter.
@@ -1250,16 +1425,17 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     }
                     None => out.push(0),
                 }
-                for (d, n) in &have.seen {
+                for (d, n) in have.seen.iter().chain(&have.contacts) {
                     out.extend_from_slice(&d.0);
                     out.extend_from_slice(&n.to_le_bytes());
                 }
+                out.push(have.contacts.len() as u8);
             }
             Message::Changes(changes) => {
                 out.push(1);
                 out.extend_from_slice(&self.tag_to_epoch(changes.space_tag).to_le_bytes());
                 for env in &changes.envelopes {
-                    let key = self.epoch_keys.get(&env.epoch).expect("known epoch key");
+                    let key = self.key_of(env.space_tag);
                     out.extend_from_slice(&env.epoch.to_le_bytes());
                     out.extend_from_slice(&env.from.0);
                     out.extend_from_slice(&env.number.to_le_bytes());
@@ -1280,10 +1456,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     out.extend_from_slice(&batch.before_hash.0);
                     out.extend_from_slice(&batch.after_hash.0);
                     for item in &batch.entries {
-                        let key = self
-                            .epoch_keys
-                            .get(&item.envelope.epoch)
-                            .expect("known epoch key");
+                        let key = self.key_of(item.envelope.space_tag);
                         out.extend_from_slice(&item.skip.to_le_bytes());
                         out.extend_from_slice(&item.take.to_le_bytes());
                         out.extend_from_slice(&item.envelope.from.0);
@@ -1304,28 +1477,23 @@ impl<'a, F: Files<'a>> World<'a, F> {
             Message::KeyWrap(kw) => {
                 out.push(3);
                 out.extend_from_slice(&self.tag_to_epoch(kw.space_tag).to_le_bytes());
-                for pkg in &kw.packages {
-                    pkg.verify_owner_sig().expect("valid keywrap sig");
-                    out.extend_from_slice(&pkg.space.to_le_bytes());
-                    out.extend_from_slice(&pkg.epoch.to_le_bytes());
-                    out.extend_from_slice(&pkg.owner.0);
-                    out.extend_from_slice(&pkg.device.0);
+                out.extend_from_slice(&self.tag_to_epoch(kw.key.tag).to_le_bytes());
+                for notice in &kw.notices {
+                    out.extend(notice_fingerprint(notice));
                 }
             }
-            Message::RemovedNotice(rn) => {
+            Message::Contacts(contacts) => {
+                out.push(7);
+                out.extend_from_slice(&self.tag_to_epoch(contacts.space_tag).to_le_bytes());
+                for contact in &contacts.contacts {
+                    contact.verify().expect("valid contact");
+                    out.extend_from_slice(&contact.device().0);
+                    out.extend_from_slice(&contact.number.to_le_bytes());
+                }
+            }
+            Message::RemovedNotice(notice) => {
                 out.push(6);
-                rn.verify().expect("valid removed notice sig");
-                out.extend_from_slice(&rn.space.to_le_bytes());
-                out.extend_from_slice(&rn.epoch.to_le_bytes());
-                out.extend_from_slice(&rn.owner.0);
-                if let Some(p) = rn.removed_person {
-                    out.push(1);
-                    out.extend_from_slice(&p.0);
-                }
-                if let Some(d) = rn.removed_device {
-                    out.push(2);
-                    out.extend_from_slice(&d.0);
-                }
+                out.extend(notice_fingerprint(notice));
             }
             other => {
                 out.push(255);
@@ -1334,6 +1502,19 @@ impl<'a, F: Files<'a>> World<'a, F> {
         }
         out
     }
+}
+
+fn notice_fingerprint(notice: &RemovedNotice) -> Vec<u8> {
+    notice.verify().expect("valid notice of a removal");
+    let mut out = Vec::new();
+    out.extend_from_slice(&notice.space.to_le_bytes());
+    out.extend_from_slice(&notice.by.0);
+    out.extend_from_slice(&notice.device.0);
+    out
+}
+
+fn new_session(schema: &Schema, at: usize) -> Session {
+    Session::new(Arc::new(schema.clone()), SPACE, secret(at))
 }
 
 fn member(schema: &Schema, device: DeviceKey) -> Member<'_> {
@@ -1374,16 +1555,36 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
         };
     }
 
+    if rng.percent(3) {
+        return Event::Contact(device);
+    }
+    // Usually the other owner, if there is one.
+    let decider = |rng: &mut Rng| match world.owner {
+        Some(owner) if rng.percent(70) => owner,
+        _ => world.home,
+    };
+
     // Y2 events: invite, join mid-run (with concurrent writes!), role changes, removals, hostile packets.
     if !old_copies {
         if let Some((j, _)) = world.devices.iter().enumerate().find(|(_, d)| !d.joined) {
-            if !world.pending_joins.contains_key(&j) && rng.percent(18) {
+            // Later, it only asks again.
+            let chance = if world.pending_joins.contains_key(&j) {
+                5
+            } else {
+                18
+            };
+            if rng.percent(chance) {
                 let role = if rng.percent(25) {
                     Role::Reader
                 } else {
                     Role::Writer
                 };
-                return Event::Invite { joiner: j, role };
+                let by = decider(rng);
+                return Event::Invite {
+                    by,
+                    joiner: j,
+                    role,
+                };
             }
             if world.pending_joins.contains_key(&j) && rng.percent(28) {
                 // Prefer a non-home donor half the time to exercise outbox reversal!
@@ -1394,6 +1595,15 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
                 };
                 return Event::Join { donor, joiner: j };
             }
+        }
+        // Two owners who do not know of each other's removal are rare otherwise.
+        let waits =
+            |at: &Device<'a, MemFiles<'a>>| at.files.new_keys().is_ok_and(|keys| !keys.is_empty());
+        if device != world.home && rng.percent(30) && world.devices.iter().any(waits) {
+            return Event::RemoveMember {
+                by: world.home,
+                target: device,
+            };
         }
         match rng.below(100) {
             0..4 if device != world.home => {
@@ -1407,10 +1617,11 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
                     role,
                 };
             }
-            4..6 if device != world.home => {
-                return Event::RemoveMember { target: device };
+            4..7 if device != world.home => {
+                let by = decider(rng);
+                return Event::RemoveMember { by, target: device };
             }
-            6..10 if device != world.home && other != device => {
+            7..11 if device != world.home && other != device => {
                 return Event::Hostile {
                     attacker: device,
                     target: other,
@@ -1495,7 +1706,7 @@ fn random_world_change<'a>(
 /// far, also if it fails.
 fn make_up(schema: &Schema, rng: &mut Rng, old_copies: bool, script: &mut Script) -> Result<Ended> {
     let mut world = World::<MemFiles>::new(schema, script)?;
-    for _ in 0..20 + rng.below(40) {
+    for _ in 0..20 + rng.below(50) {
         let event = random_event(rng, &world, old_copies);
         script.events.push(event.clone());
         world.happen(&event)?;
@@ -1609,10 +1820,15 @@ const NAMES: [&str; 9] = [
     "crashes after the commit",
     "crashes before sending",
 ];
-const Y2_NAMES: [&str; 4] = [
+const Y2_NAMES: [&str; 9] = [
     "role changes",
     "mid-run joins",
     "members removed",
+    "removals by another owner",
+    "removals by two at the same time",
+    "invitations wait for the home",
+    "invitations by another owner",
+    "new contacts",
     "hostile packets rejected",
 ];
 const OLD_COPIES: [&str; 5] = [
@@ -1680,7 +1896,7 @@ fn without_panic<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
     })
 }
 
-/// 20 to 59 random events across 2 to 6 devices. A failure is shortened and printed as a test.
+/// 20 to 69 random events across 2 to 6 devices. A failure is shortened and printed as a test.
 pub fn run(
     store: StoreKind,
     schema: &Schema,
@@ -1701,9 +1917,12 @@ pub fn run(
     } else {
         None
     };
+    let owner = Some(rng.below(devices));
+    let owner = owner.filter(|&owner| owner != home && Some(owner) != unjoined && !old_copies);
     let mut script = Script {
         devices,
         home,
+        owner,
         star: rng.percent(30),
         latest_first: rng.percent(30),
         unjoined,
@@ -1823,6 +2042,7 @@ mod tests {
             star: false,
             latest_first: false,
             unjoined: None,
+            owner: None,
             events,
         };
         let (short, failure) = shorten(&schema, script, |script| {
@@ -1850,6 +2070,7 @@ mod tests {
             star: true,
             latest_first: false,
             unjoined: None,
+            owner: None,
             events: vec![
                 Event::Meet(0, 3),
                 Event::Change {
@@ -1882,6 +2103,7 @@ mod tests {
             star: true,
             latest_first: false,
             unjoined: None,
+            owner: None,
             events: vec![
                 Event::Keep(0),
                 Event::Change {
@@ -1945,6 +2167,7 @@ mod tests {
             star: false,
             latest_first: false,
             unjoined: None,
+            owner: None,
             events: vec![
                 Event::Meet(2, 1),
                 Event::Change {
@@ -2007,6 +2230,213 @@ mod tests {
         replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
     }
 
+    /// Both asked for what the other one was already sending, without an end.
+    #[test]
+    fn seed_32_questions_overtake_their_answers() {
+        let script = Script {
+            devices: 3,
+            home: 2,
+            star: false,
+            latest_first: true,
+            unjoined: Some(0),
+            owner: None,
+            events: vec![insert(2), Event::Contact(2)],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    /// The owner has told only the home about its new key.
+    ///
+    /// From seed 10291.
+    #[test]
+    fn seed_10291_memory() {
+        let script = Script {
+            devices: 4,
+            home: 2,
+            star: false,
+            latest_first: true,
+            unjoined: None,
+            owner: Some(1),
+            events: vec![
+                Event::Change {
+                    device: 2,
+                    change: change(vec![Step {
+                        table: TableNo(1),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(2)]),
+                        op: Op::Insert,
+                        set: vec![
+                            (ColumnNo(4), Value::Bool(false)),
+                            (ColumnNo(5), Value::Int64(1)),
+                        ],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Change {
+                    device: 1,
+                    change: change(vec![Step {
+                        table: TableNo(0),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(2)]),
+                        op: Op::Insert,
+                        set: vec![(ColumnNo(2), Value::Text("ä".into()))],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Meet(2, 1),
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: Some(Trouble::Failure(0)),
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::RemoveMember { by: 1, target: 3 },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 1,
+                    again: true,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 2,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 9,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Meet(0, 1),
+                Event::RemoveMember { by: 2, target: 1 },
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+    }
+
+    /// The home has got its own key, but not those of the others.
+    ///
+    /// From seed 14871.
+    #[test]
+    fn seed_14871_memory() {
+        let script = Script {
+            devices: 4,
+            home: 2,
+            star: true,
+            latest_first: true,
+            unjoined: None,
+            owner: Some(0),
+            events: vec![
+                Event::Contact(2),
+                Event::Meet(0, 2),
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Change {
+                    device: 0,
+                    change: change(vec![Step {
+                        table: TableNo(1),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(3)]),
+                        op: Op::Insert,
+                        set: vec![
+                            (ColumnNo(4), Value::Bool(false)),
+                            (ColumnNo(5), Value::Int64(2)),
+                        ],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Contact(0),
+                Event::RemoveMember { by: 0, target: 1 },
+                Event::Meet(2, 3),
+                Event::Change {
+                    device: 0,
+                    change: change(vec![Step {
+                        table: TableNo(1),
+                        key: Key(vec![Value::UInt64(1), Value::UInt64(3)]),
+                        op: Op::Delete,
+                        set: vec![],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 7,
+                    again: false,
+                    trouble: None,
+                },
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+    }
+
+    /// The home told everybody about the new epoch, but they did not have the key.
+    #[test]
+    fn seed_40071_everybody_gets_the_key_of_another_owner() {
+        let script = Script {
+            devices: 4,
+            home: 1,
+            star: true,
+            latest_first: false,
+            unjoined: None,
+            owner: Some(3),
+            events: vec![Event::RemoveMember { by: 3, target: 2 }],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    /// The home got the removal again and again before its key.
+    #[test]
+    fn seed_55_a_removal_overtakes_its_key() {
+        let script = Script {
+            devices: 5,
+            home: 1,
+            star: false,
+            latest_first: true,
+            unjoined: None,
+            owner: Some(0),
+            events: vec![Event::RemoveMember { by: 0, target: 2 }],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
     #[test]
     fn seed_3_snapshot_joiner_meets_lagging_peer() {
         let script = Script {
@@ -2015,8 +2445,10 @@ mod tests {
             star: false,
             latest_first: false,
             unjoined: Some(2),
+            owner: None,
             events: vec![
                 Event::Invite {
+                    by: 1,
                     joiner: 2,
                     role: Role::Writer,
                 },
@@ -2038,9 +2470,10 @@ mod tests {
             star: true,
             latest_first: true,
             unjoined: None,
+            owner: None,
             events: vec![
-                Event::RemoveMember { target: 2 },
-                Event::RemoveMember { target: 3 },
+                Event::RemoveMember { by: 0, target: 2 },
+                Event::RemoveMember { by: 0, target: 3 },
             ],
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
@@ -2055,8 +2488,10 @@ mod tests {
             star: false,
             latest_first: true,
             unjoined: Some(2),
+            owner: None,
             events: vec![
                 Event::Invite {
+                    by: 4,
                     joiner: 2,
                     role: Role::Writer,
                 },
@@ -2076,8 +2511,84 @@ mod tests {
                     donor: 4,
                     joiner: 2,
                 },
-                Event::RemoveMember { target: 2 },
+                Event::RemoveMember { by: 4, target: 2 },
             ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    /// The home sent the key and asked for the change at the same time. The question was faster,
+    /// and without the key there was only another question to answer it with.
+    ///
+    /// From seed 197.
+    #[test]
+    fn seed_197_no_questions_before_the_key_has_arrived() {
+        let script = Script {
+            devices: 4,
+            home: 0,
+            star: false,
+            latest_first: true,
+            unjoined: None,
+            owner: None,
+            events: vec![
+                Event::Contact(0),
+                Event::RemoveMember { by: 0, target: 1 },
+                Event::Change {
+                    device: 3,
+                    change: change(vec![Step {
+                        table: TableNo(2),
+                        key: Key(vec![Value::UInt64(1), Value::Text("\0".into())]),
+                        op: Op::Insert,
+                        set: vec![],
+                        add: vec![],
+                        expect: vec![],
+                    }]),
+                    trouble: None,
+                },
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    /// Whoever had invited the device was not an owner anymore when it joined, so it refused the
+    /// space.
+    ///
+    /// From seed 17686.
+    #[test]
+    fn seed_17686_the_one_who_invites_may_lose_the_role() {
+        let deliver = || Event::Deliver {
+            letter: 0,
+            again: false,
+            trouble: None,
+        };
+        let invite = || Event::Invite {
+            by: 2,
+            joiner: 5,
+            role: Role::Writer,
+        };
+        let mut events = vec![Event::Meet(2, 0), deliver(), deliver(), invite()];
+        events.extend((0..6).map(|_| deliver()));
+        events.extend([
+            invite(),
+            Event::SetRole {
+                target: 2,
+                role: Role::Reader,
+            },
+            Event::Join {
+                donor: 0,
+                joiner: 5,
+            },
+        ]);
+        let script = Script {
+            devices: 6,
+            home: 0,
+            star: true,
+            latest_first: false,
+            unjoined: Some(5),
+            owner: Some(2),
+            events,
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
         replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();

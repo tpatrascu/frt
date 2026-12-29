@@ -15,12 +15,14 @@ use fdb::{
 };
 
 use crate::change::{decode_effect, encode_effect};
+use crate::contact::Contact;
 use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag, X25519Public};
 use crate::envelope::HomeCheckpoint;
 use crate::errors::{Error, Result, Stop, committed};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
+use crate::message::RemovedNotice;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
@@ -83,8 +85,14 @@ struct OwnTables {
     devices: Ids,
     /// `(space, epoch, key, space_tag)`
     epochs: Ids,
-    /// `(space, secret_hash, role, used)`
+    /// `(space, secret_hash, role, expires, used_by)`
     invites: Ids,
+    /// `(space, epoch, device, package)`
+    new_keys: Ids,
+    /// `(space, device, notice)`
+    removals: Ids,
+    /// `(space, device, contact)`
+    contacts: Ids,
 }
 
 const LOG_PAYLOAD: usize = 6;
@@ -156,6 +164,7 @@ impl FdbStore {
                     ("home", DataType::VarBytes),
                     ("term", DataType::UInt64),
                     ("epoch", DataType::UInt64),
+                    ("epoch_tag", DataType::VarBytes),
                     ("next_number", DataType::UInt64),
                     ("log_number", DataType::UInt64),
                     ("log_hash", DataType::VarBytes),
@@ -246,7 +255,37 @@ impl FdbStore {
                     ("secret_hash", DataType::VarBytes),
                     ("role", DataType::Int32),
                     ("expires", DataType::UInt64),
-                    ("used", DataType::Bool),
+                    ("used_by", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            new_keys: open_own(
+                &db,
+                "frt_new_keys",
+                &[
+                    ("space", DataType::UInt64),
+                    ("space_tag", DataType::VarBytes),
+                    ("key", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            removals: open_own(
+                &db,
+                "frt_removals",
+                &[
+                    ("space", DataType::UInt64),
+                    ("device", DataType::VarBytes),
+                    ("notice", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            contacts: open_own(
+                &db,
+                "frt_contacts",
+                &[
+                    ("space", DataType::UInt64),
+                    ("device", DataType::VarBytes),
+                    ("contact", DataType::VarBytes),
                 ],
                 2,
             )?,
@@ -416,6 +455,9 @@ impl FdbStore {
             self.own.devices,
             self.own.epochs,
             self.own.invites,
+            self.own.new_keys,
+            self.own.removals,
+            self.own.contacts,
             self.own.space,
         ] {
             let mut row_ids = Vec::new();
@@ -531,7 +573,7 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                 ty,
                 matches!(
                     column,
-                    "effect" | "stopped" | "checkpoint_sig" | "order_sig" | "cert"
+                    "effect" | "stopped" | "checkpoint_sig" | "order_sig" | "cert" | "used_by"
                 ),
             )
         })
@@ -1046,6 +1088,7 @@ impl<'a> FdbTx<'a> {
                 VarBytes(meta.home.0.into()),
                 UInt64(meta.term),
                 UInt64(meta.epoch),
+                VarBytes(meta.epoch_tag.0.into()),
                 UInt64(meta.next_number),
                 UInt64(meta.log_number),
                 VarBytes(meta.log_hash.0.into()),
@@ -1136,11 +1179,54 @@ impl<'a> FdbTx<'a> {
             let others = vec![
                 Int32(rec.role.as_i32()),
                 UInt64(rec.expires),
-                Bool(rec.used),
+                (rec.used_by).map_or(Null, |device| VarBytes(device.0.into())),
             ];
             self.put_values(own.invites, &key, others)?;
         }
+        for (tag, new) in &records.new_keys {
+            let key = [UInt64(self.space), VarBytes(tag.0.into())];
+            match new {
+                Some(new) => {
+                    self.put_values(own.new_keys, &key, vec![VarBytes(new.as_bytes().to_vec())])?;
+                }
+                None => self.delete_values(own.new_keys, &key)?,
+            }
+        }
+        for (device, notice) in &records.removals {
+            let key = [UInt64(self.space), VarBytes(device.0.into())];
+            self.put_values(own.removals, &key, vec![VarBytes(notice.encode())])?;
+        }
+        for (device, contact) in &records.contacts {
+            let key = [UInt64(self.space), VarBytes(device.0.into())];
+            match contact {
+                Some(contact) => {
+                    self.put_values(own.contacts, &key, vec![VarBytes(contact.encode())])?;
+                }
+                None => self.delete_values(own.contacts, &key)?,
+            }
+        }
         Ok(())
+    }
+}
+
+impl FdbTx<'_> {
+    /// The rows of an own table `(space, device, value)`.
+    fn of_devices<V>(
+        &self,
+        ids: Ids,
+        table: &str,
+        decode: impl Fn(&[u8]) -> Option<V>,
+    ) -> Result<BTreeMap<DeviceKey, V>> {
+        let value = |row: Vec<fdb::Value>| {
+            let [_, fdb::Value::VarBytes(device), fdb::Value::VarBytes(value)] = &row[..] else {
+                return None;
+            };
+            Some((DeviceKey(bytes32(device)?), decode(value)?))
+        };
+        let rows = self.own_space_rows(ids)?;
+        (rows.into_iter())
+            .map(|row| value(row).ok_or_else(|| damaged(table)))
+            .collect()
     }
 }
 
@@ -1271,7 +1357,7 @@ impl Tx for FdbTx<'_> {
     }
 
     fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>> {
-        use fdb::Value::{Bool, Int32, UInt64, VarBytes};
+        use fdb::Value::{Int32, Null, UInt64, VarBytes};
 
         let rows = self.own_space_rows(self.store.own.invites)?;
         (rows.into_iter())
@@ -1281,24 +1367,58 @@ impl Tx for FdbTx<'_> {
                     VarBytes(secret_hash),
                     Int32(role),
                     UInt64(expires),
-                    Bool(used),
+                    used_by,
                 ] = &row[..]
                 else {
                     return Err(damaged("frt_invites"));
                 };
                 let secret_hash = Hash(bytes32(secret_hash).ok_or_else(|| damaged("frt_invites"))?);
                 let role = Role::from_i32(*role).ok_or_else(|| damaged("frt_invites"))?;
+                let used_by = match used_by {
+                    Null => None,
+                    VarBytes(device) => Some(DeviceKey(
+                        bytes32(device).ok_or_else(|| damaged("frt_invites"))?,
+                    )),
+                    _ => return Err(damaged("frt_invites")),
+                };
                 Ok((
                     secret_hash,
                     InviteRecord {
                         secret_hash,
                         role,
                         expires: *expires,
-                        used: *used,
+                        used_by,
                     },
                 ))
             })
             .collect()
+    }
+
+    fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>> {
+        use fdb::Value::VarBytes;
+
+        let new_key = |row: Vec<fdb::Value>| {
+            let [_, VarBytes(tag), VarBytes(key)] = &row[..] else {
+                return None;
+            };
+            Some((SpaceTag(bytes32(tag)?), EpochKey::from_bytes(bytes32(key)?)))
+        };
+        let rows = self.own_space_rows(self.store.own.new_keys)?;
+        (rows.into_iter())
+            .map(|row| new_key(row).ok_or_else(|| damaged("frt_new_keys")))
+            .collect()
+    }
+
+    fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+        self.of_devices(self.store.own.removals, "frt_removals", |bytes| {
+            RemovedNotice::decode(bytes).ok()
+        })
+    }
+
+    fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
+        self.of_devices(self.store.own.contacts, "frt_contacts", |bytes| {
+            Contact::decode(bytes).ok()
+        })
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
@@ -1328,6 +1448,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         VarBytes(home),
         UInt64(term),
         UInt64(epoch),
+        VarBytes(epoch_tag),
         UInt64(next_number),
         UInt64(log_number),
         VarBytes(log),
@@ -1342,6 +1463,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         home: DeviceKey(bytes32(home).ok_or_else(|| damaged("frt_space"))?),
         term: *term,
         epoch: *epoch,
+        epoch_tag: SpaceTag(bytes32(epoch_tag).ok_or_else(|| damaged("frt_space"))?),
         next_number: *next_number,
         log_number: *log_number,
         log_hash: Hash(bytes32(log).ok_or_else(|| damaged("frt_space"))?),

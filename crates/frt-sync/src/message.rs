@@ -5,18 +5,23 @@
 //! before touching any space state or per-device flood quota.
 //!
 //! Space messages carry an epoch-bound [`SpaceTag`] rather than a plaintext `space: u64` (except
-//! for the join handshake messages `JoinRequest`/`JoinResponse` and owner-signed `RemovedNotice`).
+//! for the join handshake messages `JoinRequest`/`JoinResponse` and the signed `RemovedNotice`).
+//! The parts of a snapshot are encrypted before they get here.
 //! Because `Changes` and `Entries` carry encrypted [`Envelope`]s and home-signed [`OrderBatch`]es,
 //! decoding a [`WireMessage`] requires no [`Schema`](crate::schema::Schema).
 
 use std::collections::BTreeMap;
 
 use crate::change::{MAX_CHANGE_BYTES, Malformed, Reader, Writer};
+use crate::contact::Contact;
 use crate::crypto::{
     CryptoError, DOMAIN_REMOVED_NOTICE, DOMAIN_WIRE_MESSAGE, DeviceKey, DeviceSecret, PersonKey,
     PersonSecret, Signature, SpaceTag,
 };
-use crate::envelope::{ENVELOPE_HEADER_LEN, Envelope, EpochKeyPackage, HomeCheckpoint, OrderBatch};
+use crate::envelope::{
+    ENVELOPE_HEADER_LEN, Envelope, EpochKeyPackage, HomeCheckpoint, OrderBatch, WrappedKey,
+};
+use crate::governance::Role;
 use crate::identity::JoinRequest;
 use crate::tx::{Hash, Limit};
 
@@ -32,8 +37,14 @@ pub const MAX_MESSAGE_BYTES: usize = MAX_CHANGE_BYTES + 512 * 1024;
 /// Maximum entries in a `Have.seen` map.
 pub const MAX_SEEN_DEVICES: usize = 4_096;
 
-/// Maximum `EpochKeyPackage` items in one `KeyWrap` message.
-pub const MAX_KEY_WRAP_PACKAGES: usize = 2_048;
+/// The most notices in one `KeyWrap` message.
+pub const MAX_NOTICES: usize = 2_048;
+
+/// Maximum contacts in one `Contacts` message. The others follow after the next `Have`.
+pub const MAX_CONTACTS: usize = 32;
+
+/// The most bytes of a snapshot in one message.
+pub const MAX_PART_BYTES: usize = 1024 * 1024;
 
 const LENGTH: usize = 4;
 const NUMBER: usize = 8;
@@ -110,6 +121,9 @@ pub enum Message {
     JoinRequest(JoinRequest),
     JoinResponse(JoinResponse),
     RemovedNotice(RemovedNotice),
+    Contacts(Contacts),
+    SnapshotRequest(SnapshotRequest),
+    SnapshotPart(SnapshotPart),
 }
 
 /// What a device has safely on its disk. Whoever gets it answers with what is missing.
@@ -127,6 +141,8 @@ pub struct Have {
     pub checkpoint: Option<HomeCheckpoint>,
     /// The number of the last change of each device, for the sender including its outbox.
     pub seen: BTreeMap<DeviceKey, u64>,
+    /// The number of the contact of each active device that the sender knows.
+    pub contacts: BTreeMap<DeviceKey, u64>,
 }
 
 /// Signed, encrypted envelopes of one device for the home, without a place in the log yet.
@@ -145,182 +161,155 @@ pub struct Entries {
     pub batches: Vec<OrderBatch>,
 }
 
-/// HPKE-wrapped epoch keys distributed by an owner or relayed by peers.
+/// The key of the next epoch, for the receiver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyWrap {
     pub space_tag: SpaceTag,
-    pub packages: Vec<EpochKeyPackage>,
+    pub key: WrappedKey,
+    /// Only for the home, with a removal that it still has to confirm: what the removed devices
+    /// will be told. It passes that on once the removal is in the log.
+    pub notices: Vec<RemovedNotice>,
+}
+
+/// Contacts that the receiver does not have yet. Each is signed by its own device, so any member
+/// can pass them on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contacts {
+    pub space_tag: SpaceTag,
+    /// `1..=MAX_CONTACTS`, by device.
+    pub contacts: Vec<Contact>,
+}
+
+/// Which copy of a space it is. Random, so a donor that has begun anew is noticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CopyId(pub [u8; 16]);
+
+/// A joining device asks a donor for the next part of the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotRequest {
+    pub space_tag: SpaceTag,
+    /// The copy that the device has begun, `None` before the first part.
+    pub copy: Option<CopyId>,
+    /// How many bytes of it are saved. If these are all, the donor can delete its copy.
+    pub from: u64,
+}
+
+/// Some bytes of an encrypted snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotPart {
+    pub space_tag: SpaceTag,
+    /// Another one than in the request means that the donor has begun anew.
+    pub copy: CopyId,
+    pub from: u64,
+    /// The length of the whole copy.
+    pub total: u64,
+    /// At most [`MAX_PART_BYTES`], and never empty.
+    pub bytes: Vec<u8>,
+}
+
+/// What an owner says to a [`JoinRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinStatus {
+    /// Always the same, whatever the reason.
+    Refused,
+    /// The owner agrees, but the home has not confirmed it yet. Ask again later.
+    WaitingForHome,
+    Accepted,
 }
 
 /// Owner's response to a [`JoinRequest`], delivering the wrapped epoch key on acceptance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinResponse {
     pub space: u64,
-    pub accepted: bool,
+    pub status: JoinStatus,
     pub home: DeviceKey,
+    /// Only if accepted.
     pub key_package: Option<EpochKeyPackage>,
     pub checkpoint: Option<HomeCheckpoint>,
 }
 
-/// Owner-signed notification telling a removed member or device that it has been removed.
+impl JoinResponse {
+    pub fn accepted(&self) -> bool {
+        self.status == JoinStatus::Accepted
+    }
+}
+
+/// Tells a device that it was removed. Signed by whoever has decided that: an owner, or the person
+/// of the device.
+///
+/// A device that was removed never comes back, so an old notice can do no harm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemovedNotice {
     pub space: u64,
-    /// Space tag of the epoch prior to removal so the removed device matches its local space.
-    pub space_tag: SpaceTag,
-    /// New epoch number after removal.
-    pub epoch: u64,
-    pub owner: PersonKey,
-    pub removed_person: Option<PersonKey>,
-    pub removed_device: Option<DeviceKey>,
-    pub sig_by_owner: Signature,
+    pub by: PersonKey,
+    pub device: DeviceKey,
+    pub sig: Signature,
 }
 
 impl RemovedNotice {
-    fn signable_bytes(
-        space: u64,
-        space_tag: SpaceTag,
-        epoch: u64,
-        owner: PersonKey,
-        removed_person: Option<PersonKey>,
-        removed_device: Option<DeviceKey>,
-    ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 32 + 8 + 32 + 1 + 32 + 1 + 32);
+    pub const ENCODED_LEN: usize = LENGTH + 8 + 32 + 32 + SIG_LEN;
+
+    fn signable_bytes(space: u64, by: PersonKey, device: DeviceKey) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 32 + 32);
         out.extend_from_slice(&space.to_le_bytes());
-        out.extend_from_slice(&space_tag.0);
-        out.extend_from_slice(&epoch.to_le_bytes());
-        out.extend_from_slice(&owner.0);
-        match removed_person {
-            Some(p) => {
-                out.push(1);
-                out.extend_from_slice(&p.0);
-            }
-            None => out.push(0),
-        }
-        match removed_device {
-            Some(d) => {
-                out.push(1);
-                out.extend_from_slice(&d.0);
-            }
-            None => out.push(0),
-        }
+        out.extend_from_slice(&by.0);
+        out.extend_from_slice(&device.0);
         out
     }
 
-    pub fn sign(
-        owner: &PersonSecret,
-        space: u64,
-        space_tag: SpaceTag,
-        epoch: u64,
-        removed_person: Option<PersonKey>,
-        removed_device: Option<DeviceKey>,
-    ) -> Result<Self, CryptoError> {
-        if removed_person.is_none() && removed_device.is_none() {
-            return Err(CryptoError::InvalidSignature);
+    pub fn sign(by: &PersonSecret, space: u64, device: DeviceKey) -> Self {
+        let body = Self::signable_bytes(space, by.public(), device);
+        Self {
+            space,
+            by: by.public(),
+            device,
+            sig: by.sign(DOMAIN_REMOVED_NOTICE, &body),
         }
-        let owner_pub = owner.public();
-        let body = Self::signable_bytes(
-            space,
-            space_tag,
-            epoch,
-            owner_pub,
-            removed_person,
-            removed_device,
-        );
-        let sig_by_owner = owner.sign(DOMAIN_REMOVED_NOTICE, &body);
-        Ok(Self {
-            space,
-            space_tag,
-            epoch,
-            owner: owner_pub,
-            removed_person,
-            removed_device,
-            sig_by_owner,
-        })
     }
 
-    /// Strictly verify the owner's person-key signature over this removal notice.
+    /// Whether this really comes from somebody who may remove the device, which belongs to `person`.
+    pub fn is_valid(&self, person: PersonKey, members: &BTreeMap<PersonKey, Role>) -> bool {
+        let owner = members.get(&self.by).is_some_and(|role| role.is_owner());
+        (owner || self.by == person) && self.verify().is_ok()
+    }
+
+    /// Only the signature, not whether `by` may do this, see [`RemovedNotice::is_valid`].
     pub fn verify(&self) -> Result<(), CryptoError> {
-        if self.removed_person.is_none() && self.removed_device.is_none() {
-            return Err(CryptoError::InvalidSignature);
-        }
-        let body = Self::signable_bytes(
-            self.space,
-            self.space_tag,
-            self.epoch,
-            self.owner,
-            self.removed_person,
-            self.removed_device,
-        );
-        self.owner
-            .verify(DOMAIN_REMOVED_NOTICE, &body, &self.sig_by_owner)
+        let body = Self::signable_bytes(self.space, self.by, self.device);
+        self.by.verify(DOMAIN_REMOVED_NOTICE, &body, &self.sig)
     }
 
     pub fn write_to(&self, out: &mut Writer) {
-        let body_len = 8
-            + 32
-            + 8
-            + 32
-            + 1
-            + self.removed_person.map_or(0, |_| 32)
-            + 1
-            + self.removed_device.map_or(0, |_| 32)
-            + SIG_LEN;
-        out.length(body_len);
+        out.length(Self::ENCODED_LEN - LENGTH);
         out.long(self.space);
-        out.bytes(&self.space_tag.0);
-        out.long(self.epoch);
-        out.bytes(&self.owner.0);
-        match self.removed_person {
-            Some(p) => {
-                out.bytes(&[1]);
-                out.bytes(&p.0);
-            }
-            None => out.bytes(&[0]),
-        }
-        match self.removed_device {
-            Some(d) => {
-                out.bytes(&[1]);
-                out.bytes(&d.0);
-            }
-            None => out.bytes(&[0]),
-        }
-        out.bytes(&self.sig_by_owner.0);
+        out.bytes(&self.by.0);
+        out.bytes(&self.device.0);
+        out.bytes(&self.sig.0);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer(Vec::new());
+        self.write_to(&mut out);
+        out.0
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut input = Reader(bytes);
+        let notice = Self::read_from(&mut input)?;
+        input.end()?;
+        Ok(notice)
     }
 
     pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
         let mut rec = input.record()?;
-        let space = rec.long()?;
-        let space_tag = SpaceTag(rec.array()?);
-        let epoch = rec.long()?;
-        if epoch == 0 {
-            return Err(Malformed::WrongNumber(epoch));
-        }
-        let owner = PersonKey(rec.array()?);
-        let removed_person = match rec.array::<1>()?[0] {
-            0 => None,
-            1 => Some(PersonKey(rec.array()?)),
-            other => return Err(Malformed::UnknownMessage(u16::from(other))),
+        let notice = Self {
+            space: rec.long()?,
+            by: PersonKey(rec.array()?),
+            device: DeviceKey(rec.array()?),
+            sig: Signature(rec.array()?),
         };
-        let removed_device = match rec.array::<1>()?[0] {
-            0 => None,
-            1 => Some(DeviceKey(rec.array()?)),
-            other => return Err(Malformed::UnknownMessage(u16::from(other))),
-        };
-        if removed_person.is_none() && removed_device.is_none() {
-            return Err(Malformed::WrongCount(0));
-        }
-        let sig_by_owner = Signature(rec.array()?);
         rec.end()?;
-        Ok(Self {
-            space,
-            space_tag,
-            epoch,
-            owner,
-            removed_person,
-            removed_device,
-            sig_by_owner,
-        })
+        Ok(notice)
     }
 }
 
@@ -331,8 +320,10 @@ impl Message {
             Message::Changes(changes) => Some(changes.space_tag),
             Message::Entries(entries) => Some(entries.space_tag),
             Message::KeyWrap(kw) => Some(kw.space_tag),
-            Message::RemovedNotice(notice) => Some(notice.space_tag),
-            Message::JoinRequest(_) | Message::JoinResponse(_) => None,
+            Message::Contacts(contacts) => Some(contacts.space_tag),
+            Message::SnapshotRequest(request) => Some(request.space_tag),
+            Message::SnapshotPart(part) => Some(part.space_tag),
+            Message::JoinRequest(_) | Message::JoinResponse(_) | Message::RemovedNotice(_) => None,
         }
     }
 
@@ -354,12 +345,8 @@ impl Message {
                     }
                     None => out.bytes(&[0]),
                 }
-                out.length(have.seen.len());
-                for (device, number) in &have.seen {
-                    out.length(KEY_LEN + NUMBER);
-                    out.bytes(&device.0);
-                    out.long(*number);
-                }
+                write_numbers(&have.seen, out);
+                write_numbers(&have.contacts, out);
                 0u16
             }
             Message::Changes(changes) => {
@@ -380,9 +367,10 @@ impl Message {
             }
             Message::KeyWrap(kw) => {
                 out.bytes(&kw.space_tag.0);
-                out.length(kw.packages.len());
-                for pkg in &kw.packages {
-                    pkg.write_to(out);
+                kw.key.write_to(out);
+                out.length(kw.notices.len());
+                for notice in &kw.notices {
+                    notice.write_to(out);
                 }
                 3u16
             }
@@ -391,28 +379,40 @@ impl Message {
                 4u16
             }
             Message::JoinResponse(resp) => {
-                out.long(resp.space);
-                out.bytes(&[u8::from(resp.accepted)]);
-                out.bytes(&resp.home.0);
-                match &resp.key_package {
-                    Some(pkg) => {
-                        out.bytes(&[1]);
-                        pkg.write_to(out);
-                    }
-                    None => out.bytes(&[0]),
-                }
-                match &resp.checkpoint {
-                    Some(cp) => {
-                        out.bytes(&[1]);
-                        cp.write_to(out);
-                    }
-                    None => out.bytes(&[0]),
-                }
+                resp.write_to(out);
                 5u16
             }
             Message::RemovedNotice(notice) => {
                 notice.write_to(out);
                 6u16
+            }
+            Message::Contacts(contacts) => {
+                out.bytes(&contacts.space_tag.0);
+                out.length(contacts.contacts.len());
+                for contact in &contacts.contacts {
+                    contact.write_to(out);
+                }
+                7u16
+            }
+            Message::SnapshotRequest(request) => {
+                out.bytes(&request.space_tag.0);
+                match request.copy {
+                    Some(copy) => {
+                        out.byte(1);
+                        out.bytes(&copy.0);
+                    }
+                    None => out.byte(0),
+                }
+                out.long(request.from);
+                8u16
+            }
+            Message::SnapshotPart(part) => {
+                out.bytes(&part.space_tag.0);
+                out.bytes(&part.copy.0);
+                out.long(part.from);
+                out.long(part.total);
+                out.blob(&part.bytes);
+                9u16
             }
         };
         let mut message = Writer(Vec::with_capacity(2 + LENGTH + content.0.len()));
@@ -440,10 +440,108 @@ impl Message {
             4 => Message::JoinRequest(JoinRequest::read_from(input)?),
             5 => Message::JoinResponse(JoinResponse::decode(input)?),
             6 => Message::RemovedNotice(RemovedNotice::read_from(input)?),
+            7 => Message::Contacts(Contacts::decode(input)?),
+            8 => Message::SnapshotRequest(SnapshotRequest::decode(input)?),
+            9 => Message::SnapshotPart(SnapshotPart::decode(input)?),
             other => return Err(Malformed::UnknownMessage(other)),
         };
         content.end()?;
         Ok(message)
+    }
+}
+
+fn write_numbers(numbers: &BTreeMap<DeviceKey, u64>, out: &mut Writer) {
+    out.length(numbers.len());
+    for (device, number) in numbers {
+        out.length(KEY_LEN + NUMBER);
+        out.bytes(&device.0);
+        out.long(*number);
+    }
+}
+
+/// One number for each device, by device.
+fn read_numbers(input: &mut Reader<'_>) -> Result<BTreeMap<DeviceKey, u64>, Malformed> {
+    let count = input.length()?;
+    if count > MAX_SEEN_DEVICES {
+        return Err(Malformed::WrongCount(count));
+    }
+    let list = input.list(count, LENGTH + KEY_LEN + NUMBER, |input| {
+        let mut input = input.record()?;
+        let device = DeviceKey(input.array()?);
+        let number = input.long()?;
+        input.end()?;
+        Ok((device, number))
+    })?;
+    let mut numbers = BTreeMap::new();
+    for (device, number) in list {
+        if number == 0 || number == u64::MAX {
+            return Err(Malformed::WrongNumber(number));
+        }
+        if (numbers.last_key_value()).is_some_and(|(last, _)| *last >= device) {
+            return Err(Malformed::DeviceOrder(device));
+        }
+        numbers.insert(device, number);
+    }
+    Ok(numbers)
+}
+
+impl Contacts {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let space_tag = SpaceTag(input.array()?);
+        let count = input.length()?;
+        if count == 0 || count > MAX_CONTACTS {
+            return Err(Malformed::WrongCount(count));
+        }
+        let contacts = input.list(count, LENGTH + SIG_LEN, Contact::read_from)?;
+        for pair in contacts.windows(2) {
+            if pair[0].device() >= pair[1].device() {
+                return Err(Malformed::DeviceOrder(pair[1].device()));
+            }
+        }
+        Ok(Self {
+            space_tag,
+            contacts,
+        })
+    }
+}
+
+impl SnapshotRequest {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let space_tag = SpaceTag(input.array()?);
+        let copy = match input.byte()? {
+            0 => None,
+            1 => Some(CopyId(input.array()?)),
+            other => return Err(Malformed::UnknownCase(other.into())),
+        };
+        let from = input.long()?;
+        if copy.is_none() && from != 0 {
+            return Err(Malformed::WrongNumber(from));
+        }
+        Ok(Self {
+            space_tag,
+            copy,
+            from,
+        })
+    }
+}
+
+impl SnapshotPart {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let part = Self {
+            space_tag: SpaceTag(input.array()?),
+            copy: CopyId(input.array()?),
+            from: input.long()?,
+            total: input.long()?,
+            bytes: input.blob()?.to_vec(),
+        };
+        if part.bytes.is_empty() || part.bytes.len() > MAX_PART_BYTES {
+            return Err(Malformed::WrongLength);
+        }
+        let end = part.from.checked_add(part.bytes.len() as u64);
+        if end.is_none_or(|end| end > part.total) {
+            return Err(Malformed::WrongNumber(part.from));
+        }
+        Ok(part)
     }
 }
 
@@ -469,30 +567,8 @@ impl Have {
             1 => Some(HomeCheckpoint::read_from(input)?),
             other => return Err(Malformed::UnknownMessage(u16::from(other))),
         };
-        let count = input.length()?;
-        if count > MAX_SEEN_DEVICES {
-            return Err(Malformed::WrongCount(count));
-        }
-        let list = input.list(count, LENGTH + KEY_LEN + NUMBER, |input| {
-            let mut input = input.record()?;
-            let device = DeviceKey(input.array()?);
-            let number = input.long()?;
-            input.end()?;
-            Ok((device, number))
-        })?;
-        let mut seen = BTreeMap::new();
-        for (device, number) in list {
-            if number == 0 || number == u64::MAX {
-                return Err(Malformed::WrongNumber(number));
-            }
-            if seen
-                .last_key_value()
-                .is_some_and(|(last, _)| *last >= device)
-            {
-                return Err(Malformed::DeviceOrder(device));
-            }
-            seen.insert(device, number);
-        }
+        let seen = read_numbers(input)?;
+        let contacts = read_numbers(input)?;
         Ok(Self {
             space_tag,
             term,
@@ -502,6 +578,7 @@ impl Have {
             row_hash,
             checkpoint,
             seen,
+            contacts,
         })
     }
 }
@@ -600,37 +677,57 @@ impl Entries {
 impl KeyWrap {
     fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
         let space_tag = SpaceTag(input.array()?);
+        let key = WrappedKey::read_from(input)?;
         let count = input.length()?;
-        if count == 0 || count > MAX_KEY_WRAP_PACKAGES {
+        if count > MAX_NOTICES {
             return Err(Malformed::WrongCount(count));
         }
-        let packages = input.list(
-            count,
-            EpochKeyPackage::ENCODED_LEN,
-            EpochKeyPackage::read_from,
-        )?;
-        let (space, epoch) = (packages[0].space, packages[0].epoch);
-        for (i, pkg) in packages.iter().enumerate() {
-            if pkg.space != space || pkg.epoch != epoch {
-                return Err(Malformed::WrongNumber(pkg.epoch));
-            }
-            if i > 0 && packages[i - 1].device >= pkg.device {
-                return Err(Malformed::DeviceOrder(pkg.device));
-            }
+        let notices = input.list(count, RemovedNotice::ENCODED_LEN, RemovedNotice::read_from)?;
+        if let Some(two) = notices
+            .windows(2)
+            .find(|two| two[0].device >= two[1].device)
+        {
+            return Err(Malformed::DeviceOrder(two[1].device));
         }
         Ok(Self {
             space_tag,
-            packages,
+            key,
+            notices,
         })
     }
 }
 
 impl JoinResponse {
-    fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+    pub(crate) fn write_to(&self, out: &mut Writer) {
+        out.long(self.space);
+        out.byte(match self.status {
+            JoinStatus::Refused => 0,
+            JoinStatus::Accepted => 1,
+            JoinStatus::WaitingForHome => 2,
+        });
+        out.bytes(&self.home.0);
+        match &self.key_package {
+            Some(pkg) => {
+                out.byte(1);
+                pkg.write_to(out);
+            }
+            None => out.byte(0),
+        }
+        match &self.checkpoint {
+            Some(cp) => {
+                out.byte(1);
+                cp.write_to(out);
+            }
+            None => out.byte(0),
+        }
+    }
+
+    pub(crate) fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
         let space = input.long()?;
-        let accepted = match input.array::<1>()?[0] {
-            0 => false,
-            1 => true,
+        let status = match input.byte()? {
+            0 => JoinStatus::Refused,
+            1 => JoinStatus::Accepted,
+            2 => JoinStatus::WaitingForHome,
             other => return Err(Malformed::UnknownMessage(u16::from(other))),
         };
         let home = DeviceKey(input.array()?);
@@ -644,7 +741,7 @@ impl JoinResponse {
             1 => Some(HomeCheckpoint::read_from(input)?),
             other => return Err(Malformed::UnknownMessage(u16::from(other))),
         };
-        if accepted {
+        if status == JoinStatus::Accepted {
             let Some(pkg) = &key_package else {
                 return Err(Malformed::WrongCount(0));
             };
@@ -656,7 +753,7 @@ impl JoinResponse {
         }
         Ok(Self {
             space,
-            accepted,
+            status,
             home,
             key_package,
             checkpoint,
@@ -668,7 +765,7 @@ impl JoinResponse {
 mod tests {
     use super::*;
     use crate::change::Change;
-    use crate::crypto::{EpochKey, space_tag};
+    use crate::crypto::{ConnectionSecret, EpochKey, space_tag};
     use crate::envelope::OrderedItem;
     use crate::governance::LogPayload;
     use crate::identity::{DeviceCert, invitation};
@@ -698,8 +795,26 @@ mod tests {
         let inv = invitation();
         let cert = DeviceCert::for_device(&owner, &ana);
         let join_req = JoinRequest::create(&inv, &ana, cert).unwrap();
-        let removed = RemovedNotice::sign(&owner, 7, tag, 2, None, Some(ana.public())).unwrap();
+        let removed = RemovedNotice::sign(&owner, 7, ana.public());
 
+        let connection = ConnectionSecret::from_seed([4; 32]).public();
+        let contact = Contact::sign(&ana, connection, vec![], 3).unwrap();
+        let refused = |status| {
+            Message::JoinResponse(JoinResponse {
+                space: 7,
+                status,
+                home: home.public(),
+                key_package: None,
+                checkpoint: None,
+            })
+        };
+        let request = |copy, from| {
+            Message::SnapshotRequest(SnapshotRequest {
+                space_tag: tag,
+                copy,
+                from,
+            })
+        };
         let msgs = vec![
             Message::Have(Have {
                 space_tag: tag,
@@ -710,6 +825,7 @@ mod tests {
                 row_hash: Hash([2; 32]),
                 checkpoint: Some(cp),
                 seen: BTreeMap::from([(DeviceKey::from_u64_id(1), 2), (DeviceKey([255; 32]), 5)]),
+                contacts: BTreeMap::from([(ana.public(), 3)]),
             }),
             Message::Changes(Changes {
                 space_tag: tag,
@@ -721,24 +837,33 @@ mod tests {
             }),
             Message::KeyWrap(KeyWrap {
                 space_tag: tag,
-                packages: vec![pkg.clone()],
+                key: WrappedKey::seal(7, &key, ana.public(), ana.x25519_public()).unwrap(),
+                notices: vec![removed.clone()],
             }),
             Message::JoinRequest(join_req),
             Message::JoinResponse(JoinResponse {
                 space: 7,
-                accepted: true,
+                status: JoinStatus::Accepted,
                 home: home.public(),
                 key_package: Some(pkg),
                 checkpoint: Some(cp),
             }),
-            Message::JoinResponse(JoinResponse {
-                space: 7,
-                accepted: false,
-                home: home.public(),
-                key_package: None,
-                checkpoint: None,
-            }),
+            refused(JoinStatus::Refused),
+            refused(JoinStatus::WaitingForHome),
             Message::RemovedNotice(removed),
+            Message::Contacts(Contacts {
+                space_tag: tag,
+                contacts: vec![contact],
+            }),
+            request(None, 0),
+            request(Some(CopyId([5; 16])), 1 << 40),
+            Message::SnapshotPart(SnapshotPart {
+                space_tag: tag,
+                copy: CopyId([5; 16]),
+                from: 10,
+                total: 13,
+                bytes: vec![1, 2, 3],
+            }),
         ];
 
         msgs.into_iter()
@@ -797,7 +922,8 @@ mod tests {
             log_hash: Hash::default(),
             row_hash: Hash::default(),
             checkpoint: None,
-            seen: BTreeMap::from([(d1, 5), (d2, 5)]),
+            seen: BTreeMap::new(),
+            contacts: BTreeMap::from([(d1, 5), (d2, 5)]),
         });
         let bytes = have.encode();
         let last_device_start = bytes.len() - (KEY_LEN + NUMBER);
@@ -850,21 +976,29 @@ mod tests {
     }
 
     #[test]
-    fn removed_notice_verifies_owner_signature_strictly() {
-        let owner = PersonSecret::from_seed([1; 32]);
-        let attacker = PersonSecret::from_seed([9; 32]);
-        let target = DeviceSecret::from_seed([3; 32]);
-        let tag = SpaceTag([0xaa; 32]);
+    fn a_notice_counts_only_from_an_owner_or_the_person_of_the_device() {
+        let [owner, ana, bob] = [1, 2, 3].map(|seed| PersonSecret::from_seed([seed; 32]));
+        let device = DeviceSecret::from_seed([4; 32]).public();
+        let members = BTreeMap::from([
+            (owner.public(), Role::Owner),
+            (ana.public(), Role::Reader),
+            (bob.public(), Role::Writer),
+        ]);
+        let valid = |notice: &RemovedNotice| notice.is_valid(ana.public(), &members);
+        assert!(valid(&RemovedNotice::sign(&owner, 7, device)));
+        assert!(valid(&RemovedNotice::sign(&ana, 7, device)));
+        let forged = RemovedNotice::sign(&bob, 7, device);
+        assert!(forged.verify().is_ok() && !valid(&forged));
 
-        let notice = RemovedNotice::sign(&owner, 7, tag, 2, None, Some(target.public())).unwrap();
-        notice.verify().unwrap();
-
-        let mut spoofed = notice.clone();
-        spoofed.owner = attacker.public();
-        assert!(spoofed.verify().is_err());
-
-        let mut altered_epoch = notice;
-        altered_epoch.epoch = 3;
-        assert!(altered_epoch.verify().is_err());
+        let notice = RemovedNotice::sign(&owner, 7, device);
+        for change in [
+            |n: &mut RemovedNotice| n.by = PersonSecret::from_seed([2; 32]).public(),
+            |n: &mut RemovedNotice| n.space = 8,
+            |n: &mut RemovedNotice| n.device.0[0] ^= 1,
+        ] {
+            let mut altered = notice.clone();
+            change(&mut altered);
+            assert!(!valid(&altered));
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::apply::{Outcome, Reason};
 use crate::change::{Change, Step};
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret};
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
 use crate::hash::LtHash16;
@@ -614,7 +614,7 @@ fn last_owner_protected_and_self_device_add_revoke_works_without_owner() {
         1,
         GovOp::RemoveMember {
             person: home.roster.home_person.public(),
-            new_epoch: 2,
+            new_tag: SpaceTag([2; 32]),
         },
     );
     assert!(!home.member.local_gov(&mut home.tx, &remove_last).unwrap());
@@ -651,7 +651,7 @@ fn last_owner_protected_and_self_device_add_revoke_works_without_owner() {
         GovOp::RemoveDevice {
             person: home.roster.me_person.public(),
             device: me_dev2.public(),
-            new_epoch: 2,
+            new_tag: SpaceTag([2; 32]),
         },
     );
 
