@@ -28,7 +28,7 @@ use frt_sync::crypto::{
 use frt_sync::envelope::EpochKeyPackage;
 use frt_sync::governance::{GovOp, SignedGovOp};
 use frt_sync::identity::DeviceCert;
-use frt_sync::message::RemovedNotice;
+use frt_sync::message::{LeaveRequest, RemovedNotice};
 
 use crate::state::BROKER_FILE_MODE;
 
@@ -67,6 +67,11 @@ impl Person {
     /// Tell a device that this person has removed it from a space.
     pub fn removed(&self, space: u64, device: DeviceKey) -> RemovedNotice {
         RemovedNotice::sign(&self.0, space, device)
+    }
+
+    /// Ask somebody else to remove this device from a space. This can never be taken back.
+    pub fn leave(&self, space: u64, device: DeviceKey) -> LeaveRequest {
+        LeaveRequest::sign(&self.0, space, device)
     }
 
     /// Give the key of an epoch to a device, which alone can open the package.

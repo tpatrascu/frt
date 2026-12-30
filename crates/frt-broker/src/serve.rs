@@ -11,6 +11,8 @@
 //! - Suspends and freezes hidden apps. Nothing here waits for an app, so messages to a frozen one stay
 //!   in its socket.
 
+mod sync;
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -42,7 +44,11 @@ use crate::proto::broker::{
     Call as BrokerCall, Event as BrokerEvent, Reply as BrokerReply, VERSION as BROKER_VERSION,
 };
 use crate::proto::store_control::{Call as StoreControlCall, Reply as StoreControlReply};
-use crate::proto::{BrokerRequestDatabaseReply, GrantObject, StoreControlAddAppReply};
+use crate::proto::{
+    BrokerRequestDatabaseReply, GrantObject, NetworkRecord, StoreControlAddAppReply,
+};
+
+pub(crate) use sync::{Power, SyncSettings};
 
 /// Upper bound on notifications drained from one listener FD per `epoll_wait` tick so a flooding
 /// app can never monopolize the broker thread before honest IPC channels are serviced.
@@ -61,6 +67,7 @@ const KIND_APP_CH: u64 = 1 << KIND_SHIFT;
 const KIND_STORE_CH: u64 = 2 << KIND_SHIFT;
 const KIND_LISTENER: u64 = 3 << KIND_SHIFT;
 const KIND_PROCESS: u64 = 4 << KIND_SHIFT;
+const KIND_SYNC_CH: u64 = 5 << KIND_SHIFT;
 const ID_MASK: u64 = (1 << KIND_SHIFT) - 1;
 
 const HANGUP: u32 = (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR) as u32;
@@ -80,6 +87,7 @@ pub struct AppRefusedStats {
 pub enum ListenerOwner {
     App(u64),
     Store(String),
+    Sync,
 }
 
 /// Initial channels, listeners, and grant table handed to [`BrokerLoop::spawn`].
@@ -110,6 +118,7 @@ pub(crate) struct Launch {
 enum Endpoint {
     Store { index: u64, db: Option<DatabaseId> },
     App(Launch),
+    Sync { run: u64 },
 }
 
 /// The loop itself answers at once. Only a broken one takes longer.
@@ -173,6 +182,54 @@ impl LoopControl {
             process,
             socket,
             listener,
+            reply,
+        })
+    }
+
+    pub fn attach_sync(
+        &self,
+        run: u64,
+        process: Arc<Process>,
+        socket: Socket,
+        listener: SeccompListener,
+    ) -> io::Result<()> {
+        self.request(|reply| ControlCmd::Attach {
+            endpoint: Endpoint::Sync { run },
+            process,
+            socket,
+            listener,
+            reply,
+        })
+    }
+
+    /// Starting has failed. If the process is attached, the loop ends it.
+    pub fn sync_failed(&self, run: u64, reason: String) {
+        self.0.push(ControlCmd::SyncFailed { run, reason });
+    }
+
+    pub fn sync_status(&self) -> io::Result<StoreStatus> {
+        self.request(|reply| ControlCmd::SyncStatus { reply })
+    }
+
+    pub fn set_network(&self, network: NetworkRecord) {
+        self.0.push(ControlCmd::SetNetwork(network));
+    }
+
+    pub fn set_power(&self, power: Power) {
+        self.0.push(ControlCmd::SetPower(power));
+    }
+
+    /// The list of spaces was changed by somebody else than a store.
+    pub fn spaces_changed(&self) {
+        self.0.push(ControlCmd::SpacesChanged);
+    }
+
+    /// How others can reach this computer. Starts the sync service for this if necessary. Empty if
+    /// it does not find out in time.
+    pub fn addresses(&self, timeout: Duration) -> io::Result<Vec<String>> {
+        let until = Instant::now() + timeout;
+        self.request_within(timeout + LOOP_TIMEOUT, |reply| ControlCmd::Addresses {
+            until,
             reply,
         })
     }
@@ -308,6 +365,7 @@ pub(crate) struct Management {
     pub worker: std::sync::mpsc::Sender<Work>,
     pub numbers: Arc<AtomicU64>,
     pub memory: Memory,
+    pub sync: SyncSettings,
 }
 
 /// Who waits for a store.
@@ -321,6 +379,8 @@ enum Waiter {
     },
     /// With the number of its request.
     Worker(u64),
+    /// The sync service.
+    Sync,
 }
 
 enum ControlCmd {
@@ -355,6 +415,20 @@ enum ControlCmd {
         db: DatabaseId,
         run: u64,
         reason: String,
+    },
+    SyncFailed {
+        run: u64,
+        reason: String,
+    },
+    SyncStatus {
+        reply: Response<StoreStatus>,
+    },
+    SetNetwork(NetworkRecord),
+    SetPower(Power),
+    SpacesChanged,
+    Addresses {
+        until: Instant,
+        reply: Response<Vec<String>>,
     },
     Serving {
         db: DatabaseId,
@@ -416,6 +490,9 @@ enum ControlCmd {
     },
     GetStoreStats {
         name: String,
+        reply: Arc<(Mutex<Option<Option<AppRefusedStats>>>, Condvar)>,
+    },
+    GetSyncStats {
         reply: Arc<(Mutex<Option<Option<AppRefusedStats>>>, Condvar)>,
     },
     RevokeGrant {
@@ -542,6 +619,10 @@ impl BrokerLoop {
     pub fn thread_tid(&self) -> Option<i32> {
         let t = self.shared.tid.load(Ordering::Acquire);
         (t > 0).then_some(t)
+    }
+
+    pub fn sync_stats(&self) -> Option<AppRefusedStats> {
+        self.shared.call(|reply| ControlCmd::GetSyncStats { reply })
     }
 
     pub fn app_stats(&self, app_id: u64) -> Option<AppRefusedStats> {
@@ -783,6 +864,7 @@ fn flush_store_channel(epfd: RawFd, store_idx: u64, entry: &mut StoreChEntry) ->
 enum Who {
     App(u64),
     Store(u64),
+    Sync(u64),
 }
 
 struct Watched {
@@ -840,6 +922,8 @@ struct Loop {
     orders: Orders,
     /// Only for databases of packages. Those of a fixed configuration start once.
     lives: BTreeMap<DatabaseId, StoreLife<Waiter>>,
+    /// `None` for a fixed configuration, whose spaces are never shared.
+    sync: Option<sync::Sync>,
     /// Somebody waits until all apps have ended, but not longer than this.
     apps_end: Option<(Instant, Response<()>)>,
     recv_buf: Box<[u8; frt_ipc::MAX_MESSAGE_BYTES]>,
@@ -886,6 +970,9 @@ fn run_broker_loop(
     let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
     shared.tid.store(tid, Ordering::Release);
 
+    let mut management = management;
+    let sync = (management.as_mut())
+        .map(|m| sync::Sync::new(m.sync.clone(), &times, Arc::clone(&m.numbers)));
     let mut state = Loop {
         ep: epfd.as_raw_fd(),
         times,
@@ -905,6 +992,7 @@ fn run_broker_loop(
         management,
         orders,
         lives: BTreeMap::new(),
+        sync,
         apps_end: None,
         recv_buf: Box::new([0u8; frt_ipc::MAX_MESSAGE_BYTES]),
     };
@@ -964,6 +1052,8 @@ fn run_broker_loop(
         let now = Instant::now();
         // First the stores, so that an app that waits for one learns that it is unavailable.
         state.tick_stores(now);
+        state.tick_sync(now);
+        state.tell_visible();
         state.expire_calls(now);
         state.tick_apps(now);
         state.kill_silent(now);
@@ -1000,6 +1090,7 @@ fn run_broker_loop(
             match token & !ID_MASK {
                 KIND_APP_CH => state.app_event(id, mask, now),
                 KIND_STORE_CH => state.store_event(id, mask, now),
+                KIND_SYNC_CH => state.sync_event(id, mask, now),
                 KIND_PROCESS => state.process_ended(id, now),
                 _ if token == MEMORY_TOKEN => {
                     if (state.management.as_mut()).is_some_and(|m| m.memory.event()) {
@@ -1030,6 +1121,9 @@ fn run_broker_loop(
     // Dropping the state closes all broker-side sockets and the timer, so child stores and apps see
     // the end. From here on, somebody who waits for a process has to look at it directly.
     shared.events.close();
+    if let Some(sync) = &state.sync {
+        sync.directory.log().close();
+    }
     *shared.cmds.lock().unwrap() = None;
     for watched in state.watched.values() {
         watched.process.unwatch();
@@ -1132,6 +1226,9 @@ impl Loop {
         let kill_at = match who {
             Who::App(id) if !self.apps.contains_key(&id) => Some(self.times.app_end),
             Who::Store(id) if !self.stores.contains_key(&id) => Some(self.times.store_end),
+            Who::Sync(id) if !self.sync.as_ref().is_some_and(|sync| sync.has_channel(id)) => {
+                Some(self.times.app_end)
+            }
             _ => None,
         }
         .map(|grace| Instant::now() + grace);
@@ -1164,6 +1261,12 @@ impl Loop {
                 }
                 (Who::App(launch.run), ListenerOwner::App(launch.id))
             }
+            &Endpoint::Sync { run } => {
+                if !self.sync_is_starting(run) {
+                    return Err(io::Error::other("nobody waits for the sync service"));
+                }
+                (Who::Sync(run), ListenerOwner::Sync)
+            }
         };
         // The database may no longer want this start.
         if let Endpoint::Store {
@@ -1183,6 +1286,9 @@ impl Loop {
         let result = match endpoint {
             Endpoint::Store { index, db } => self
                 .add_store(index, db, socket)
+                .and_then(|()| self.watch(who, process, Some(listener))),
+            Endpoint::Sync { run } => self
+                .add_sync(run, socket)
                 .and_then(|()| self.watch(who, process, Some(listener))),
             Endpoint::App(launch) => {
                 let id = launch.id;
@@ -1262,6 +1368,7 @@ impl Loop {
         let lives = self.lives.values().filter_map(StoreLife::next_due);
         let saving = self.apps.values().filter_map(|a| a.life.next_due());
         apps.chain(stores)
+            .chain(self.sync.as_ref().and_then(sync::Sync::next_due))
             .chain(kills)
             .chain(saving)
             .chain(self.apps_end.as_ref().map(|(until, _)| *until))
@@ -1359,10 +1466,12 @@ impl Loop {
                         number,
                         result: Ok(run),
                     }),
+                    Waiter::Sync => self.serve_sync(db, run),
                 },
                 Action::Refuse(Waiter::App { app_run, call, .. }) => {
                     self.answer(app_run, call, BrokerRequestDatabaseReply::Unavailable);
                 }
+                Action::Refuse(Waiter::Sync) => self.refuse_sync(db),
                 Action::Refuse(Waiter::Worker(number)) => {
                     let life = self.lives.get(&db);
                     let reason = life.and_then(|l| l.last_failure());
@@ -1390,11 +1499,13 @@ impl Loop {
     fn note_use(&mut self, run: u64, now: Instant) {
         if let Some(entry) = self.stores.get(&run)
             && let Some(db) = entry.db_id
+            && let is_busy = self.is_busy_away(db)
             && let Some(life) = self.lives.get_mut(&db)
         {
             let used = !entry.pending.is_empty()
                 || !entry.management.is_empty()
-                || self.grants.has_channels(db);
+                || self.grants.has_channels(db)
+                || is_busy;
             life.used(run, used, now);
         }
     }
@@ -1738,6 +1849,7 @@ impl Loop {
                     let actions = life.ready(run, now);
                     self.act(db, actions);
                     self.note_use(run, now);
+                    self.sync_store_ready(db, run, now);
                 }
             }
             ControlCmd::StoreFailed { db, run, reason } => {
@@ -1749,6 +1861,14 @@ impl Loop {
                     }
                 }
             }
+            ControlCmd::SyncFailed { run, reason } => self.sync_failed(run, reason),
+            ControlCmd::SyncStatus { reply } => {
+                let _ = reply.send(Ok(self.sync_status()));
+            }
+            ControlCmd::SetNetwork(network) => self.set_network(network),
+            ControlCmd::SetPower(power) => self.set_power(power),
+            ControlCmd::SpacesChanged => self.sync_changed(Instant::now()),
+            ControlCmd::Addresses { until, reply } => self.ask_addresses(until, reply),
             ControlCmd::Serving { db, reply } => {
                 let life = self.lives.get(&db);
                 let running = life.filter(|l| l.phase() == Phase::Running);
@@ -1762,6 +1882,7 @@ impl Loop {
                 self.kill_store(run);
             }
             ControlCmd::Forget { db, reply } => {
+                self.sync_forget(db);
                 if let Some(mut life) = self.lives.remove(&db) {
                     let waiting = life.withdraw(|_| true);
                     self.act(db, waiting.into_iter().map(Action::Refuse).collect());
@@ -1770,12 +1891,7 @@ impl Loop {
                 let _ = reply.send(Ok(()));
             }
             ControlCmd::StoreStatus { db, reply } => {
-                let life = self.lives.get(&db);
-                let _ = reply.send(Ok(StoreStatus {
-                    phase: life.map_or(Phase::Stopped, StoreLife::phase),
-                    failures: life.map_or(0, StoreLife::failures),
-                    last_failure: life.and_then(StoreLife::last_failure).map(str::to_owned),
-                }));
+                let _ = reply.send(Ok(sync::status(self.lives.get(&db))));
             }
             ControlCmd::SetWeight { app, weight, reply } => {
                 let mut runs = Vec::new();
@@ -1844,6 +1960,9 @@ impl Loop {
             }
             ControlCmd::GetStoreStats { name, reply } => {
                 send_reply(&reply, self.refused(&ListenerOwner::Store(name)));
+            }
+            ControlCmd::GetSyncStats { reply } => {
+                send_reply(&reply, self.refused(&ListenerOwner::Sync));
             }
             ControlCmd::RevokeGrant { grant_id, reply } => {
                 let outcome = self.grants.revoke(grant_id);
@@ -1960,11 +2079,13 @@ impl Loop {
                     handles,
                 }) => {
                     use crate::proto::store_control::Event;
-                    if let Some(db) = entry.db_id
-                        && let Ok(Event::ChannelClosed { number }) =
-                            Event::decode(1, event_id, &payload, handles)
-                    {
-                        self.grants.remove_channel(db, number);
+                    let event = Event::decode(1, event_id, &payload, handles);
+                    match (entry.db_id, event) {
+                        (Some(db), Ok(Event::ChannelClosed { number })) => {
+                            self.grants.remove_channel(db, number);
+                        }
+                        (Some(db), Ok(event)) => self.store_says(db, id, event, now),
+                        _ => {}
                     }
                 }
                 Incoming::Event(_) => {}
@@ -1983,6 +2104,13 @@ impl Loop {
     /// Forget a channel, and give its process some time to end by itself.
     fn close(&mut self, who: Who) {
         let grace = match who {
+            Who::Sync(run) => {
+                if !self.sync.as_ref().is_some_and(|sync| sync.has_channel(run)) {
+                    return;
+                }
+                self.sync_closed(run);
+                self.times.app_end
+            }
             Who::App(id) => {
                 let Some(mut entry) = self.apps.remove(&id) else {
                     return;
@@ -2041,6 +2169,7 @@ impl Loop {
                         let actions = life.closed(id, now);
                         self.act(db, actions);
                     }
+                    self.sync_store_closed(db, id);
                     for (_, p) in entry.pending.drain() {
                         if self.management.is_some() {
                             let who = Waiter::App {
@@ -2072,6 +2201,7 @@ impl Loop {
         match watched.who {
             Who::App(id) => self.read_app(id, now),
             Who::Store(id) => self.read_store(id, now),
+            Who::Sync(id) => self.read_sync(id, now),
         };
         self.close(watched.who);
         if let Some(listener) = watched.listener {
@@ -2081,6 +2211,7 @@ impl Loop {
         let exit = watched.process.exit();
         match watched.who {
             Who::Store(run) => self.store_ended(run, &why_ended(exit)),
+            Who::Sync(run) => self.sync_ended(run, &why_ended(exit)),
             Who::App(run) => self.app_ended(run, exit.map_or(ExitReason::Closed, |e| e.reason)),
         }
     }

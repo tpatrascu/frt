@@ -388,6 +388,7 @@ impl Process {
 #[derive(Default)]
 pub struct ProcessTable {
     stores: HashMap<String, Arc<Process>>,
+    sync: Option<Arc<Process>>,
     apps: HashMap<u64, Arc<Process>>,
 }
 
@@ -402,6 +403,16 @@ impl ProcessTable {
         let process = Process::new(process);
         self.apps.insert(app_id, Arc::clone(&process));
         process
+    }
+
+    pub(crate) fn insert_sync(&mut self, process: ManagedProcess) -> Arc<Process> {
+        Arc::clone(self.sync.insert(Process::new(process)))
+    }
+
+    /// The last sync service.
+    #[must_use]
+    pub fn sync(&self) -> Option<Arc<Process>> {
+        self.sync.clone()
     }
 
     #[must_use]
@@ -426,6 +437,7 @@ impl ProcessTable {
     pub fn stop_all(&mut self) {
         let all: Vec<_> = (self.apps.drain().map(|(_, p)| p))
             .chain(self.stores.drain().map(|(_, p)| p))
+            .chain(self.sync.take())
             .collect();
         for process in &all {
             let _ = process.kill(ExitReason::Closed);
@@ -481,6 +493,46 @@ pub fn spawn_package_store(
         None,
         stdio,
     )
+}
+
+/// Start the sync service, which waits for `Configure` before it uses the network. It sees nothing but
+/// its own folder.
+pub fn spawn_sync(
+    paths: &crate::BrokerPaths,
+    dir: &Path,
+) -> io::Result<(ManagedProcess, Socket, SeccompListener)> {
+    let (broker_sock, sync_sock) = ChannelPair::service_to_app()?;
+    let mut target_args = vec![OsString::from("--serve"), OsString::from("/sync")];
+    target_args.extend_from_slice(&paths.sync_args);
+    let spec = BwrapSpec {
+        bwrap_path: paths.bwrap_path.clone(),
+        launch_bin: paths.launch_bin.clone(),
+        profile: Profile::Sync,
+        layout: MountLayout::Sync {
+            host_binary: paths.sync_bin.clone(),
+            sync_dir: dir.to_path_buf(),
+        },
+        max_keep_fd: 3,
+        boot_fd: Some(4),
+        extra_ro_binds: Vec::new(),
+        target_args,
+    };
+    let unit = unique_unit_name("sync");
+    let launched = spawn_sandboxed(
+        &unit,
+        Limits::SYNC_DEFAULT,
+        &spec,
+        &[sync_sock.as_raw_fd()],
+        paths.sync_stdio,
+        Duration::from_secs(10),
+    )?;
+    let pid = launched.scoped.pid();
+    let process = ManagedProcess {
+        unit_name: unit,
+        scoped: launched.scoped,
+        pid,
+    };
+    Ok((process, broker_sock, launched.listener))
 }
 
 /// The checker gets only the executable mount and FD 3, with no database access.

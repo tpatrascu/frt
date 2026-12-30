@@ -21,7 +21,7 @@
 //! 2. **Filter 2** ([`build_filter2`]):
 //!    - Unconditionally blocks every `SyscallRule::DenyInFilter2` syscall for the profile with
 //!      `SECCOMP_RET_ERRNO | EPERM` (5 instructions for `App`/`AppJit`: `sendmsg` + `seccomp`;
-//!      4 instructions for `Store`: `seccomp`), and allows everything else (deferring to Filter 1).
+//!      4 instructions for `Store` and `Sync`: `seccomp`), and allows everything else (deferring to Filter 1).
 
 use std::io;
 
@@ -43,6 +43,7 @@ const OFF_ARG0_HI: u32 = 20;
 const OFF_ARG1_LO: u32 = 24;
 const OFF_ARG1_HI: u32 = 28;
 const OFF_ARG2_LO: u32 = 32;
+const OFF_ARG2_HI: u32 = 36;
 
 /// `AUDIT_ARCH_X86_64` from `<linux/audit.h>`.
 pub const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
@@ -405,16 +406,22 @@ pub fn build_filter1(
     let has_ioctl_server = entries
         .iter()
         .any(|e| e.rule == SyscallRule::IoctlServerNet);
+    let has_socket_udp = entries
+        .iter()
+        .any(|e| e.rule == SyscallRule::SocketUdpAndRoute);
+    let has_ioctl_non_blocking = entries
+        .iter()
+        .any(|e| e.rule == SyscallRule::IoctlNonBlockingOnly);
     if has_clone {
         asm.jeq_to(libc::SYS_clone as u32, lbl_clone);
     }
     if has_prctl_set_name {
         asm.jeq_to(libc::SYS_prctl as u32, lbl_prctl);
     }
-    if has_socket_ip {
+    if has_socket_ip || has_socket_udp {
         asm.jeq_to(libc::SYS_socket as u32, lbl_socket);
     }
-    if has_ioctl_server {
+    if has_ioctl_server || has_ioctl_non_blocking {
         asm.jeq_to(libc::SYS_ioctl as u32, lbl_ioctl);
     }
     if mdwe {
@@ -434,6 +441,8 @@ pub fn build_filter1(
             | SyscallRule::PrctlSetNameOnly
             | SyscallRule::SocketIpAndNetlink
             | SyscallRule::IoctlServerNet
+            | SyscallRule::SocketUdpAndRoute
+            | SyscallRule::IoctlNonBlockingOnly
             | SyscallRule::ErrNo(_) => false,
         };
         if should_allow {
@@ -489,6 +498,55 @@ pub fn build_filter1(
         asm.ret(default_action.to_seccomp_ret());
     }
 
+    // 7e. `socket` check (Sync profile): UDP over IPv4 and IPv6, and NETLINK_ROUTE.
+    if has_socket_udp {
+        let flags = (libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC) as u32;
+        let lbl_route = asm.new_label();
+        let lbl_udp = asm.new_label();
+        asm.bind(lbl_socket);
+        for high in [OFF_ARG0_HI, OFF_ARG1_HI, OFF_ARG2_HI] {
+            asm.ld_w(high);
+            asm.jne_to(0, lbl_default);
+        }
+        asm.ld_w(OFF_ARG0_LO);
+        asm.jeq_to(libc::AF_INET as u32, lbl_udp);
+        asm.jeq_to(libc::AF_INET6 as u32, lbl_udp);
+        asm.jeq_to(libc::AF_NETLINK as u32, lbl_route);
+        asm.ret(default_action.to_seccomp_ret());
+
+        // Protocol 0 means UDP here. SOCK_DGRAM can also be ICMP.
+        asm.bind(lbl_udp);
+        let lbl_dgram = asm.new_label();
+        asm.ld_w(OFF_ARG2_LO);
+        asm.jeq_to(0, lbl_dgram);
+        asm.jne_to(libc::IPPROTO_UDP as u32, lbl_default);
+        asm.bind(lbl_dgram);
+        asm.ld_w(OFF_ARG1_LO);
+        asm.and_k(!flags);
+        asm.jne_to(libc::SOCK_DGRAM as u32, lbl_default);
+        asm.ret(SECCOMP_RET_ALLOW);
+
+        // The kernel treats SOCK_RAW and SOCK_DGRAM alike here.
+        asm.bind(lbl_route);
+        asm.ld_w(OFF_ARG2_LO);
+        asm.jne_to(libc::NETLINK_ROUTE as u32, lbl_default);
+        asm.ld_w(OFF_ARG1_LO);
+        asm.and_k(!flags);
+        asm.jeq_to(libc::SOCK_RAW as u32, lbl_allow);
+        asm.jeq_to(libc::SOCK_DGRAM as u32, lbl_allow);
+        asm.ret(default_action.to_seccomp_ret());
+    }
+
+    // 7f. `ioctl` check (Sync profile): allow ONLY FIONBIO.
+    if has_ioctl_non_blocking {
+        asm.bind(lbl_ioctl);
+        asm.ld_w(OFF_ARG1_HI);
+        asm.jne_to(0, lbl_default);
+        asm.ld_w(OFF_ARG1_LO);
+        asm.jne_to(libc::FIONBIO as u32, lbl_default);
+        asm.ret(SECCOMP_RET_ALLOW);
+    }
+
     // 8. MDWE checks on `mmap` and `mprotect` (only reachable when `mdwe` is true).
     if mdwe {
         let rwx_mask = (libc::PROT_WRITE | libc::PROT_EXEC) as u32;
@@ -523,7 +581,7 @@ pub fn build_filter1(
 /// Build Filter 2 for `profile`, blocking every [`SyscallRule::DenyInFilter2`] call with `EPERM`.
 ///
 /// - For `App` / `AppJit`: 5 instructions blocking `sendmsg` and `seccomp`.
-/// - For `Store`: 4 instructions blocking `seccomp` (while leaving `sendmsg` allowed).
+/// - For `Store` and `Sync`: 4 instructions blocking `seccomp` (while leaving `sendmsg` allowed).
 #[must_use]
 pub fn build_filter2(profile: Profile) -> BpfProgram {
     let deny_nrs: Vec<u32> = profile_entries(profile)
@@ -648,6 +706,47 @@ mod tests {
         | libc::CLONE_PARENT_SETTID
         | libc::CLONE_CHILD_CLEARTID) as u64;
 
+    /// Arguments of `socket`, and whether the sync service may use them.
+    fn socket_calls() -> Vec<([u64; 6], bool)> {
+        use libc::{AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_UNIX, AF_VSOCK};
+        use libc::{SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM};
+        let flags = libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+        let mut calls = Vec::new();
+        for domain in [
+            0, AF_UNIX, AF_INET, AF_INET6, AF_NETLINK, AF_PACKET, AF_VSOCK,
+        ] {
+            for ty in [0, SOCK_STREAM, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET, 1 << 8] {
+                for protocol in [
+                    0,
+                    libc::IPPROTO_ICMP,
+                    libc::IPPROTO_TCP,
+                    libc::IPPROTO_UDP,
+                    libc::IPPROTO_ICMPV6,
+                    libc::NETLINK_NETFILTER,
+                    libc::IPPROTO_UDPLITE,
+                ] {
+                    let allowed = match domain {
+                        AF_INET | AF_INET6 => {
+                            ty == SOCK_DGRAM && [0, libc::IPPROTO_UDP].contains(&protocol)
+                        }
+                        AF_NETLINK => [SOCK_DGRAM, SOCK_RAW].contains(&ty) && protocol == 0,
+                        _ => false,
+                    };
+                    for ty in [ty, ty | flags] {
+                        let args = [domain as u64, ty as u64, protocol as u64, 0, 0, 0];
+                        calls.push((args, allowed));
+                        for high in 0..3 {
+                            let mut args = args;
+                            args[high] |= 1 << 32;
+                            calls.push((args, false));
+                        }
+                    }
+                }
+            }
+        }
+        calls
+    }
+
     #[test]
     fn filter2_instruction_counts_are_minimal() {
         let app_f2 = build_filter2(Profile::App);
@@ -656,6 +755,7 @@ mod tests {
         assert_eq!(app_f2.len(), 5, "App Filter 2 should be 5 instructions");
         assert_eq!(jit_f2.len(), 5, "AppJit Filter 2 should be 5 instructions");
         assert_eq!(store_f2.len(), 4, "Store Filter 2 should be 4 instructions");
+        assert_eq!(build_filter2(Profile::Sync).len(), 4);
     }
 
     #[test]
@@ -666,6 +766,7 @@ mod tests {
             Profile::Store,
             Profile::Server,
             Profile::Ui,
+            Profile::Sync,
         ] {
             let f1 = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
@@ -705,6 +806,7 @@ mod tests {
             Profile::Store,
             Profile::Server,
             Profile::Ui,
+            Profile::Sync,
         ] {
             let f1_boot = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
@@ -804,6 +906,38 @@ mod tests {
                                 eval_stack(&[&f1_boot, &f2], &bad_hi),
                                 SECCOMP_RET_USER_NOTIF
                             );
+                        }
+                    }
+                    Some(SyscallRule::SocketUdpAndRoute) => {
+                        for (args, allowed) in socket_calls() {
+                            let call = SeccompData::x86_64(nr, args);
+                            let (stacked, alone) = if allowed {
+                                (SECCOMP_RET_ALLOW, SECCOMP_RET_ALLOW)
+                            } else {
+                                let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+                                (SECCOMP_RET_USER_NOTIF, eperm)
+                            };
+                            let result = eval_stack(&[&f1_boot, &f2], &call);
+                            assert_eq!(result, stacked, "socket{args:?}");
+                            assert_eq!(eval_filter(&f1_standalone, &call), alone);
+                        }
+                    }
+                    Some(SyscallRule::IoctlNonBlockingOnly) => {
+                        assert_eq!(stacked_res, SECCOMP_RET_USER_NOTIF);
+                        let ask = |request| {
+                            let call = SeccompData::x86_64(nr, [0, request, 0, 0, 0, 0]);
+                            eval_stack(&[&f1_boot, &f2], &call)
+                        };
+                        assert_eq!(ask(libc::FIONBIO), SECCOMP_RET_ALLOW);
+                        let others = [
+                            libc::FIONREAD,
+                            libc::TIOCSTI,
+                            libc::SIOCGIFINDEX,
+                            libc::SIOCGIFMTU,
+                            (1 << 32) | libc::FIONBIO,
+                        ];
+                        for other in others {
+                            assert_eq!(ask(other), SECCOMP_RET_USER_NOTIF, "0x{other:x}");
                         }
                     }
                     Some(SyscallRule::ErrNo(errno)) => {
@@ -937,7 +1071,13 @@ mod tests {
         let w = libc::PROT_WRITE as u64;
         let x = libc::PROT_EXEC as u64;
 
-        for profile in [Profile::App, Profile::Store, Profile::Server, Profile::Ui] {
+        for profile in [
+            Profile::App,
+            Profile::Store,
+            Profile::Server,
+            Profile::Ui,
+            Profile::Sync,
+        ] {
             let f1 = build_filter1(profile, DefaultAction::UserNotif, true);
             let f2 = build_filter2(profile);
 

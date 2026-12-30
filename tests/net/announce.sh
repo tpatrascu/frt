@@ -82,6 +82,8 @@ for part in a b; do ip netns exec "$prefix-loss-$part" tc qdisc add dev eth1 roo
 new_case stranger
 
 ip netns exec "$prefix-route-switch" tcpdump -tt -n -l -i switch1 udp port 47271 >"$out/packets" 2>/dev/null &
+# The kernel first checks for two seconds that nobody else has an IPv6 address.
+sleep 2.5
 begin=$(date +%s)
 for case in route no-route other-route ipv6; do start "$case" a 1 66 2; start "$case" b 2 66 1; done
 start loss a 1 30 2; start loss b 2 30 1
@@ -111,11 +113,10 @@ both() {
 both route 10.77.1.2 10.77.1.1 2000
 both no-route 10.77.1.2 10.77.1.1 2000
 both other-route 10.77.1.2 10.77.1.1 2000
-# Only finding. iroh 1.7.0 cannot answer a link-local address, unless its socket is bound to one.
-within ipv6 a "found 2" "[fe80::" 0 5000
-within ipv6 b "found 1" "[fe80::" 0 5000
+both ipv6 "[fe80::" "[fe80::" 5000
 both loss 10.77.1.2 10.77.1.1 10000
-within late a "found 2" 10.77.1.2 42000 44000
+# "b" starts after 42 s. The clock of "a" begins a little later than that of this script.
+within late a "found 2" 10.77.1.2 41500 44000
 within late b "found 1" 10.77.1.1 0 2000
 within late b "connected 1" 10.77.1.1 0 2000
 within moved a "found 2" 10.77.2.2 10000 13000

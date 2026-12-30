@@ -95,6 +95,8 @@ Live queries are a list of their own in the package. The store prepares each que
 
 **fdb must be able to keep a live query up to date.** Time, random values and `ORDER BY` without `LIMIT` are refused. The installer finds that out too, without a database.
 
+**Plans follow the size of the tables.** fdb chooses indexes only when it prepares a query, and at the installation the tables are mostly empty. For an empty table, it can choose an index that begins with `space` and then finds all rows of the space for a single key. With 10,000 rows, reading one then took 14 ms instead of 0.07 ms. So the store prepares queries again after 64 new rows in a table, whenever their number has doubled, after a new index, and after cleaning. After joining a space it always does, because all rows of the copy are new.
+
 **The store does not ask for a key.** Only the app needs one, to see that an old and a new row belong together, so [`live_query!`](frt_app.md#3-queries) demands it. A wrong key harms only the app that declares it.
 
 ### 4.2 One view for many parameters
@@ -262,6 +264,8 @@ Until the app has the change in its live view, with a disk sync ([results](../pl
 **One writer thread** handles changes of apps, changes from other devices and the writes of housekeeping, one after the other. `VACUUM`, checkpoints and creating indexes run on another thread, because fdb lets others write meanwhile ([section 11](#11-lifetime)). This avoids conflicts between them and makes the order clear. About 600 changes per second are possible with one disk sync each, far more than people cause. Programs that import data put up to 2,000 rows into one batch.
 
 **Turns go by used time,** not by batches. Next is whoever would have used the least after their turn, judging by their long ones lately. So an app with short batches waits for at most the one that is running, also if several apps send batches of 0.5 s all the time. Only their first ones can add up.
+
+**While somebody is let in or removed, apps wait for the signature.** The broker signs such a decision with the next number of this device, and each own change of an app would take that number. So the store holds back batches until the decision arrives, at most 100 ms. The broker usually needs about one. Otherwise nobody could join while an app writes all the time.
 
 ### 6.2 SQL statements
 
@@ -462,7 +466,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **Start.** Open fdb, recover if needed, create views when apps ask for them. About 27 ms for a small database.
 
-**End.** After some minutes without an app or messages. A last checkpoint makes the next start faster.
+**End.** After 2 minutes without an app or messages. Before that, the store gives the sync service its last `Have` of each space, so that the service knows whether a message is worth a start. If the service has only just been connected, the store first waits up to a second until it has said which spaces there are. A last checkpoint makes the next start faster.
 
 **Crash.** Everything committed is there again. Live queries start with a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 

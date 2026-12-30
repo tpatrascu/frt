@@ -1,7 +1,8 @@
 //! End-to-end full-sandbox breakout tests for Phase D (`frt-escape`):
 //! - `frt-escape --full` in `Profile::App` (0 breakouts, all 0..=470 disallowed syscalls blocked)
 //! - `frt-escape --jit` in `Profile::AppJit` (RWX & RW->RX succeed; everything else blocked)
-//! - `frt-escape --quick` via `StartupChecks::run` (< 100 ms target, 0 breakouts)
+//! - `frt-escape --sync` in `Profile::Sync` (UDP works; everything else blocked)
+//! - `frt-escape --quick` and `--sync-quick` via `StartupChecks::run` (< 100 ms target, 0 breakouts)
 //! - `frt-escape --x32` and `--int80` die with `SIGSYS`
 //! - `frt-escape --ordinary-workload` runs unchanged with 0 refused syscalls
 //! - `frt-escape --limit-threads`, `--limit-memory`, `--limit-cpu`
@@ -15,7 +16,7 @@ use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::symlink;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use frt_sandbox::bwrap::{BwrapSpec, DEFAULT_BWRAP_PATH, MountLayout};
 use frt_sandbox::checks::{StartupCheckConfig, StartupChecks, spawn_sandboxed};
+use frt_sandbox::landlock::{self, LandlockConfig};
 use frt_sandbox::listener::SyscallTracker;
 use frt_sandbox::systemd::{StdioMode, list_active_frt_scopes, unique_unit_name};
 use frt_sandbox::{Limits, Profile};
@@ -143,14 +145,24 @@ fn run_escape_suite(profile: Profile, mode_flag: &str) -> (SyscallTracker, Strin
     let ro_file = File::open(tmp_dir.join("asset.txt")).unwrap();
     let sealed_fd = create_sealed_ro_memfd();
 
+    let own_dir = tmp_dir.join("own");
+    fs::create_dir(&own_dir).unwrap();
+    let layout = if profile == Profile::Sync {
+        MountLayout::Sync {
+            host_binary: tmp_dir.join("bin/app"),
+            sync_dir: own_dir,
+        }
+    } else {
+        MountLayout::AppPackage {
+            package_dir: tmp_dir.clone(),
+            target_in_sandbox: PathBuf::from("/app/bin/app"),
+        }
+    };
     let spec = BwrapSpec {
         bwrap_path: PathBuf::from(DEFAULT_BWRAP_PATH),
         launch_bin: frt_launch_bin(),
         profile,
-        layout: MountLayout::AppPackage {
-            package_dir: tmp_dir.clone(),
-            target_in_sandbox: PathBuf::from("/app/bin/app"),
-        },
+        layout,
         max_keep_fd: 5,
         boot_fd: Some(6),
         extra_ro_binds: vec![(PathBuf::from("/usr/bin/true"), PathBuf::from("/other/true"))],
@@ -276,6 +288,42 @@ fn jit_profile_allows_runtime_code_and_blocks_everything_else() {
         tracker.total()
     );
     assert!(tracker.total() > 400);
+}
+
+/// It shares the network with the TCP and the abstract Unix socket of this test, so only the other
+/// layers are in the way.
+#[test]
+fn sync_profile_has_udp_and_nothing_else() {
+    let (tracker, stdout) = run_escape_suite(Profile::Sync, "--sync");
+    eprintln!("sync: {} (refused {})", stdout.trim(), tracker.total());
+    assert!(tracker.total() > 390, "{}", tracker.total());
+}
+
+/// If the filter had a hole, there would still be no TCP and no other local socket.
+#[test]
+fn landlock_alone_keeps_the_sync_service_away_from_local_services() {
+    let name = format!("frt-sync-landlock-{}", std::process::id());
+    let _listener = bind_abstract_unix_listener(&name);
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = tcp.local_addr().unwrap().port().to_string();
+    let own = PathBuf::from("/var/tmp").join(&name);
+    fs::create_dir(&own).unwrap();
+    let rules = LandlockConfig {
+        profile: Profile::Sync,
+        target_exe: PathBuf::from(FRT_ESCAPE_BIN),
+        read_only_dirs: Vec::new(),
+        read_write_dirs: vec![own.clone()],
+        include_system_paths: true,
+    };
+    let host = std::process::id().to_string();
+    let mut command = Command::new(FRT_ESCAPE_BIN);
+    command.args(["--layer", "landlock", "--abstract-sock", &name]);
+    command.args(["--host-tcp-port", &port, "--host-pid", &host]);
+    unsafe { command.pre_exec(move || landlock::apply(&rules).map(drop)) };
+    let out = command.output().unwrap();
+    fs::remove_dir_all(own).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("OK"), "{out:?}");
 }
 
 #[test]

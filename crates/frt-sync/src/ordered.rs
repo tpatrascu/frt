@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::apply::{Outcome, Reason, apply_change};
+use crate::apply::{Outcome, Reason, Refusal, apply_change};
 use crate::change::Change;
 use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag, space_tag};
 use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem};
@@ -414,8 +414,7 @@ impl Member<'_> {
                 &mut records,
                 entry_epoch,
                 &entry,
-                true,
-                &[],
+                Some(&[]),
                 None,
             );
             if let Some(secret) = home_secret {
@@ -477,8 +476,7 @@ impl Member<'_> {
                     &mut records,
                     entry_epoch,
                     &entry,
-                    true,
-                    &[],
+                    Some(&[]),
                     None,
                 );
             } else {
@@ -530,8 +528,7 @@ impl Member<'_> {
                 &mut records,
                 entry_epoch,
                 &entry,
-                true,
-                &effect,
+                Some(&effect),
                 None,
             );
         } else {
@@ -656,7 +653,7 @@ impl Member<'_> {
                     payload: payload.clone(),
                 };
                 let entry_epoch = meta.epoch;
-                let (applied, effect) = self.apply_entry(
+                let outcome = self.apply_entry(
                     &mut rows,
                     &mut space_members,
                     &mut meta,
@@ -669,8 +666,7 @@ impl Member<'_> {
                     &mut records,
                     entry_epoch,
                     &entry,
-                    applied,
-                    &effect,
+                    outcome.as_deref().ok(),
                     None,
                 );
                 // Finish this OrderBatch immediately if a governance op rotated the epoch.
@@ -756,7 +752,7 @@ impl Member<'_> {
                 payload: payload.clone(),
             };
             let entry_epoch = meta.epoch;
-            let (applied, effect) = self.apply_entry(
+            let outcome = self.apply_entry(
                 &mut rows,
                 &mut space_members,
                 &mut meta,
@@ -769,8 +765,7 @@ impl Member<'_> {
                 &mut records,
                 entry_epoch,
                 &entry,
-                applied,
-                &effect,
+                outcome.as_deref().ok(),
                 order_sig.clone(),
             );
         }
@@ -863,7 +858,7 @@ impl Member<'_> {
             }
             seen.insert(entry.device, entry.device_number);
             let entry_epoch = meta.epoch;
-            let (applied, effect) = self.apply_entry(
+            let outcome = self.apply_entry(
                 &mut rows,
                 &mut space_members,
                 &mut meta,
@@ -890,12 +885,13 @@ impl Member<'_> {
                 &mut records,
                 entry_epoch,
                 entry,
-                applied,
-                &effect,
+                outcome.as_deref().ok(),
                 order_sig,
             );
-            if entry.device == self.device && !applied {
-                records.refused.insert(entry.device_number);
+            if entry.device == self.device
+                && let Err(reason) = outcome
+            {
+                records.refused.insert(entry.device_number, reason);
             }
             if let Some(batch) = batches.peek()
                 && batch.last_number() == Some(number)
@@ -1007,16 +1003,17 @@ impl Member<'_> {
         records: &mut Records,
         new_keys: &BTreeMap<SpaceTag, EpochKey>,
         entry: &Entry,
-    ) -> Result<(bool, Vec<RowChange>)> {
+    ) -> Result<std::result::Result<Vec<RowChange>, Option<Refusal>>> {
         match &entry.payload {
             LogPayload::Data(change) => {
+                let refused = |reason| Some(Refusal::new(self.schema, change, reason));
                 if !space_members.can_write(entry.device) {
-                    return Ok((false, Vec::new()));
+                    return Ok(Err(refused(Reason::NotAllowed)));
                 }
-                match self.apply(rows, change)? {
-                    Outcome::Applied(effect) => Ok((true, effect)),
-                    Outcome::DoesNotApply(_) => Ok((false, Vec::new())),
-                }
+                Ok(match self.apply(rows, change)? {
+                    Outcome::Applied(effect) => Ok(effect),
+                    Outcome::DoesNotApply(reason) => Err(refused(reason)),
+                })
             }
             LogPayload::Governance(op) => {
                 let known = op.op.new_tag().and_then(|tag| new_keys.get_key_value(&tag));
@@ -1029,9 +1026,9 @@ impl Member<'_> {
                 match space_members.apply_gov(entry.device, entry.device_number, op) {
                     Ok(delta) => {
                         apply_gov_delta(meta, records, delta, known.map(|(_, key)| key.clone()));
-                        Ok((true, Vec::new()))
+                        Ok(Ok(Vec::new()))
                     }
-                    Err(_) => Ok((false, Vec::new())),
+                    Err(_) => Ok(Err(None)),
                 }
             }
         }
@@ -1142,8 +1139,8 @@ fn append(
     records: &mut Records,
     entry_epoch: u64,
     entry: &Entry,
-    applied: bool,
-    effect: &[RowChange],
+    // `None` if it did not apply.
+    effect: Option<&[RowChange]>,
     order_sig: Option<Vec<u8>>,
 ) {
     meta.log_number += 1;
@@ -1155,7 +1152,7 @@ fn append(
         entry.device_number,
         &entry.payload.encode(),
     );
-    if applied && !effect.is_empty() {
+    if let Some(effect) = effect.filter(|effect| !effect.is_empty()) {
         meta.row_lthash.change(effect);
     }
     records.log.push(LogEntry {
@@ -1165,7 +1162,7 @@ fn append(
         device: entry.device,
         device_number: entry.device_number,
         payload: entry.payload.clone(),
-        applied,
+        applied: effect.is_some(),
         hash: meta.log_hash,
         order_sig,
     });

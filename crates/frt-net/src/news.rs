@@ -25,7 +25,9 @@ pub fn is_news(last: &Have, message: &Message) -> bool {
         | Message::JoinResponse(_)
         | Message::RemovedNotice(_)
         | Message::SnapshotRequest(_)
-        | Message::SnapshotPart(_) => true,
+        | Message::SnapshotPart(_)
+        | Message::Preview(_)
+        | Message::LeaveRequest(_) => true,
     }
 }
 

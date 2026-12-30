@@ -77,6 +77,13 @@ impl Limits {
         tasks_max: 64,
         cpu_weight: 200,
     };
+
+    /// Limits of the sync service from `specs/frt_broker.md#63-limits-and-ending`.
+    pub const SYNC_DEFAULT: Self = Self {
+        memory_max_bytes: 256 * 1024 * 1024, // 256 MiB
+        tasks_max: 32,
+        cpu_weight: 50,
+    };
 }
 
 /// Set `PR_SET_NO_NEW_PRIVS` on the calling thread (required for unprivileged Landlock,
@@ -102,7 +109,7 @@ pub fn enable_mdwe() -> io::Result<()> {
     }
 }
 
-/// Apply `PR_SET_MDWE` when required by `profile` (`App` and `Store`, skipped for `AppJit`).
+/// Apply `PR_SET_MDWE` when required by `profile` (all but `AppJit`).
 ///
 /// Called by both `frt-launch` and single-layer MDWE tests so any regression disabling MDWE for
 /// `Profile::App` is caught independently of seccomp.

@@ -15,6 +15,7 @@ fn all_profiles_have_unique_syscalls_and_non_empty_reasons() {
         Profile::Store,
         Profile::Server,
         Profile::Ui,
+        Profile::Sync,
     ] {
         let entries = profile_entries(profile);
         let mut seen_nrs = HashSet::new();
@@ -101,6 +102,26 @@ fn app_profile_matches_exact_54_unconditional_syscalls() {
         }
     }
 
+    // The sync service has UDP, but nothing of the above without a check of the arguments, and no
+    // way to share memory or to accept connections.
+    let sync = profile_entries(Profile::Sync);
+    let sync_allows = |nr: i64| {
+        let mut entries = sync.iter();
+        entries.any(|e| e.nr == nr as u32 && e.rule == SyscallRule::Allow)
+    };
+    let used_for_udp = [libc::SYS_bind, libc::SYS_connect];
+    let others = never_allow_in_any.iter().copied();
+    for nr in others.filter(|nr| !used_for_udp.contains(nr)).chain([
+        libc::SYS_accept4,
+        libc::SYS_memfd_create,
+        libc::SYS_execveat,
+        libc::SYS_prctl,
+        libc::SYS_link,
+        libc::SYS_symlink,
+    ]) {
+        assert!(!sync_allows(nr), "syscall {nr} must not be allowed in Sync");
+    }
+
     // Server must never unconditionally allow program execution, memfd_create, socketpair, ioctl,
     // ptrace, namespaces, or unrestricted socket/prctl.
     let server_entries = profile_entries(Profile::Server);
@@ -147,6 +168,7 @@ fn generated_profile_markdown_contains_every_entry() {
         Profile::Store,
         Profile::Server,
         Profile::Ui,
+        Profile::Sync,
     ] {
         let md = render_profile_markdown(profile);
         assert!(md.contains(&format!("Profile `{}`", profile.as_str())));

@@ -8,7 +8,8 @@
 //! 3. Verifies kernel Landlock ABI >= 6 (`SCOPE`).
 //! 4. Verifies `systemd --user` is running and can create a scope in `frt.slice`.
 //! 5. When `escape_bin` and `launch_bin` are configured, runs `frt-escape --quick` inside a full
-//!    App sandbox and refuses startup if any breakout succeeds or the check fails.
+//!    App sandbox, next to it `frt-escape --sync-quick` inside the one of the sync service, and
+//!    refuses startup if any breakout succeeds or a check fails.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -86,7 +87,7 @@ impl fmt::Display for StartupCheckError {
                 write!(f, "escape_bin configured without launch_bin")
             }
             Self::QuickEscapeFailed(msg) => {
-                write!(f, "frt-escape --quick startup check failed: {msg}")
+                write!(f, "frt-escape startup check failed: {msg}")
             }
         }
     }
@@ -127,12 +128,23 @@ impl StartupChecks {
                 .as_ref()
                 .ok_or(StartupCheckError::QuickEscapeMissingLauncher)?;
             let t0 = Instant::now();
-            run_quick_escape(
-                &cfg.bwrap_path,
-                launch_bin,
-                escape_bin,
-                cfg.quick_escape_timeout,
-            )?;
+            let run = |sandbox| {
+                run_quick_escape(
+                    &cfg.bwrap_path,
+                    launch_bin,
+                    escape_bin,
+                    cfg.quick_escape_timeout,
+                    sandbox,
+                )
+            };
+            // At the same time, because every start of the broker waits for both. Each thread lives
+            // as long as its process.
+            thread::scope(|scope| {
+                let sync = scope.spawn(|| run(QuickEscape::Sync));
+                run(QuickEscape::App)?;
+                let sync = sync.join();
+                sync.unwrap_or_else(|_| Err(failed("the check has panicked".to_owned())))
+            })?;
             (true, Some(t0.elapsed()))
         } else {
             warnings.push("frt-escape --quick skipped (no escape_bin configured)".to_owned());
@@ -268,11 +280,40 @@ pub fn spawn_sandboxed(
     Ok(SandboxedProcess { scoped, listener })
 }
 
+/// The sandbox that is tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickEscape {
+    App,
+    Sync,
+}
+
+fn failed(text: String) -> StartupCheckError {
+    StartupCheckError::QuickEscapeFailed(text)
+}
+
+/// An empty folder that is removed again.
+struct EmptyDir(PathBuf);
+
+impl EmptyDir {
+    fn new(name: &str) -> io::Result<Self> {
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for EmptyDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn run_quick_escape(
     bwrap_path: &Path,
     launch_bin: &Path,
     escape_bin: &Path,
     timeout: Duration,
+    sandbox: QuickEscape,
 ) -> Result<(), StartupCheckError> {
     // Give `frt-escape --quick` a dummy channel on FD 3 (with SO_PASSRIGHTS=0 on parent end) so
     // it can also test handle-sending and ioctl attacks on FD 3.
@@ -290,20 +331,39 @@ fn run_quick_escape(
         )
     };
 
+    let unit = unique_unit_name(match sandbox {
+        QuickEscape::App => "escape-quick",
+        QuickEscape::Sync => "escape-sync",
+    });
+    let host_binary = escape_bin.to_path_buf();
+    // Lives until the process has ended.
+    let mut own_dir = None;
+    let (profile, layout, mode) = match sandbox {
+        QuickEscape::App => {
+            let layout = MountLayout::AppBinary { host_binary };
+            (Profile::App, layout, "--quick")
+        }
+        QuickEscape::Sync => {
+            let dir = EmptyDir::new(&unit).map_err(|e| failed(format!("no folder: {e}")))?;
+            let sync_dir = own_dir.insert(dir).0.clone();
+            let layout = MountLayout::Sync {
+                host_binary,
+                sync_dir,
+            };
+            (Profile::Sync, layout, "--sync-quick")
+        }
+    };
     let spec = BwrapSpec {
         bwrap_path: bwrap_path.to_path_buf(),
         launch_bin: launch_bin.to_path_buf(),
-        profile: Profile::App,
-        layout: MountLayout::AppBinary {
-            host_binary: escape_bin.to_path_buf(),
-        },
+        profile,
+        layout,
         max_keep_fd: 3,
         boot_fd: Some(4),
         extra_ro_binds: Vec::new(),
-        target_args: vec![OsString::from("--quick")],
+        target_args: vec![OsString::from(mode)],
     };
 
-    let unit = unique_unit_name("escape-quick");
     let limits = Limits {
         memory_max_bytes: 128 * 1024 * 1024,
         tasks_max: 16,
@@ -365,9 +425,9 @@ fn run_quick_escape(
                 if Instant::now() >= deadline {
                     let _ = proc.scoped.stop();
                     let _ = listener_handle.join();
-                    return Err(StartupCheckError::QuickEscapeFailed(
-                        "frt-escape --quick timed out".to_owned(),
-                    ));
+                    return Err(StartupCheckError::QuickEscapeFailed(format!(
+                        "frt-escape {mode} timed out"
+                    )));
                 }
                 thread::sleep(Duration::from_millis(2));
             }
@@ -391,10 +451,11 @@ fn run_quick_escape(
     }
     drop(parent_ch);
     let _ = listener_handle.join();
+    drop(own_dir);
 
     if !status.success() || !stdout_str.contains("0 breakouts") {
         return Err(StartupCheckError::QuickEscapeFailed(format!(
-            "exited with {status}; stdout={stdout_str:?}; stderr={stderr_str:?}"
+            "{mode} exited with {status}; stdout={stdout_str:?}; stderr={stderr_str:?}"
         )));
     }
     Ok(())

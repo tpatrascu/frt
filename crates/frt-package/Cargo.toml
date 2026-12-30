@@ -13,6 +13,9 @@ frt-ipc.workspace = true
 getrandom = "0.4.4"
 libc = "0.2"
 
+[dev-dependencies]
+toml_edit = { version = "0.25.22", default-features = false, features = ["parse"] }
+
 [build-dependencies]
 frt-ipc-gen.workspace = true
 

@@ -28,3 +28,7 @@ libc = "0.2"
 [features]
 # A store in the same process, only for tests. An app never contains the store.
 in-process-store = ["dep:frt-store", "dep:frt-sync"]
+
+[[example]]
+name = "channel_times"
+required-features = ["in-process-store"]

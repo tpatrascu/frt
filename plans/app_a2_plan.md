@@ -3,9 +3,9 @@
 - **Specification:** [library for apps](../specs/frt_app.md), sections [2](../specs/frt_app.md#2-an-app) and [9](../specs/frt_app.md#9-testing-and-tools), and step A2 of its [order of work](../specs/frt_app.md#10-order-of-work). Packages: [broker](../specs/frt_broker.md#31-content)
 - **Depends on:** phases A to C: A1 and B2, which are built, so they **can begin now**. Phases D and E: [phase C of Y3](sync_y3_plan.md#7-c--the-store-signs-sends-and-receives). Phase F: [phase D of S2](store_s2_plan.md#8-d--regions-and-channels)
 - **Overlaps:** `frt-app` with A3. Phase A of Y3 renames `Person`, which a test of `frt-app` uses
-- **Results:** are in [app_a2_results.md](app_a2_results.md). Phases A to C and F are built. Of point 6 of phase F, `frt-b1-app` still has to be replaced once Y3 is merged
+- **Results:** are in [app_a2_results.md](app_a2_results.md). All phases are built. Of point 6 of phase F, `frt-b1-app` still has to be replaced once Y3 is merged
 - **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-28, D2 and D3 with changes
-- **Waiting on you:** nothing
+- **Waiting on you:** nothing. The [four limits of phase H](app_a2_results.md#decisions-of-phase-h) that were exceeded are decided
 
 ## 1. Goal
 
@@ -315,7 +315,7 @@ In a release build on this computer.
 | Finding and shortening a failure | More than 15 s |
 | `frt build` of the example after a change | More than 60 s |
 | The package of the example, without UI | More than 10 MB |
-| Reading a row through the channel | More than 0.2 ms (p99) |
+| Reading a row through the channel | More than 0.5 ms (p99). It was 0.2 ms until the [decision](app_a2_results.md#decisions-of-phase-h) on 2026-12-30 |
 | Command, through the channel, until the row is in the `LiveTable` | More than 8 ms (p99) |
 | Additional time in the UI thread compared with a store in the same process | More than 0.1 ms per bundle |
 

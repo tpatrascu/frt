@@ -87,6 +87,7 @@ counts! {
     ignored: "messages that no store was told of",
     waited: "messages that waited for room",
     stalled: "messages that were never complete",
+    rests: "connections that rested to save energy",
     unknown_tags: "messages with a tag that is not known yet",
     connected_pairs: "pairs that were connected in the end",
     crowded: "pairs that had to wait for a place",
@@ -213,6 +214,8 @@ struct Conn {
     ends: [End; 2],
     /// Nothing arrives anymore.
     cut: bool,
+    /// Whoever has ended it saves energy, and has said so.
+    rests: bool,
 }
 
 #[derive(Debug)]
@@ -384,6 +387,7 @@ fn request(space: u64, device: DeviceKey) -> Message {
     };
     Message::JoinRequest(JoinRequest {
         space,
+        is_look: false,
         cert,
         invite_mac: [0; 32],
         sig_by_device: GENUINE,
@@ -606,6 +610,7 @@ impl World {
                 self.conns.push(Conn {
                     ends: [end(Some(c), key, Some(link)), end(Some(other), to, None)],
                     cut: false,
+                    rests: false,
                 });
                 let goal = address(other, self.computers[other].contact);
                 let reachable = !self.walls.contains(&(c, other)) && addresses.contains(&goal);
@@ -625,7 +630,14 @@ impl World {
                     self.close_end(conn, side);
                 }
             }
-            Action::Send { link, message } => {
+            Action::Rest(link) => {
+                self.counts.rests += 1;
+                let (conn, side) = self.computers[c].ends[&link];
+                self.conns[conn].rests = true;
+                self.close_end(conn, side);
+            }
+            Action::Refused(voice) => return Err(format!("{voice:?} has not asked anybody")),
+            Action::Send { link, message, .. } => {
                 let (conn, side) = self.computers[c].ends[&link];
                 if matches!(message.message, Message::RemovedNotice(_)) {
                     self.counts.notices += 1;
@@ -757,6 +769,10 @@ impl World {
             stalls: false,
             garbled: false,
         };
+        let end = &self.conns[conn].ends[side];
+        if let (Some(c), Some(link)) = (end.computer, end.link) {
+            self.computers[c].links.sent(link, self.now);
+        }
         self.transmit_packet(conn, side, packet);
     }
 
@@ -864,8 +880,13 @@ impl World {
                 let (computer, link) = (end.computer, end.link);
                 self.forget_end(conn, side);
                 if let (Some(c), Some(link)) = (computer, link) {
-                    self.computers[c].watch.gone(self.now, link);
-                    self.call(c, |links, now| links.closed(link, now))?;
+                    if self.conns[conn].rests && !self.conns[conn].cut {
+                        self.computers[c].watch.rested(self.now, link);
+                        self.call(c, |links, now| links.rested(link, now))?;
+                    } else {
+                        self.computers[c].watch.gone(self.now, link);
+                        self.call(c, |links, now| links.closed(link, now))?;
+                    }
                 }
             }
             Event::Packet(conn, side, stream, packet) => {
@@ -1173,6 +1194,7 @@ impl World {
                     .collect(),
                 removed: removed.collect(),
                 invited_until: state.invited_until,
+                host: None,
             };
             let watch = &mut self.computers[c].watch;
             watch.set_space(self.now, id, number, Some(space.clone()));
@@ -1442,7 +1464,7 @@ impl World {
         let other = (c + 1 + self.rng.below(count - 1)) % count;
         let store = self.rng.below(self.computers[c].stores.len());
         // Leaving out trouble makes a failure easier to understand.
-        match if calm { 0 } else { self.rng.below(17) } {
+        match if calm { 0 } else { self.rng.below(19) } {
             0..=2 => {
                 let own = &mut self.computers[c].stores[store];
                 let spaces = own.states.iter().filter(|(_, state)| !state.left);
@@ -1497,6 +1519,13 @@ impl World {
             }
             12 => self.stranger(c),
             13 | 14 => self.odd_message(c),
+            17 | 18 => {
+                // On battery, or not anymore.
+                let saves = self.rng.percent(70);
+                if self.computers[c].up {
+                    self.call(c, |links, now| links.set_saving(saves, now))?;
+                }
+            }
             15 => {
                 // Everybody can say anything there.
                 let right = address(other, self.computers[other].contact);
@@ -1573,7 +1602,11 @@ impl World {
             end(None, ConnectionKey(key)),
             end(Some(c), self.computers[c].key),
         ];
-        self.conns.push(Conn { ends, cut: false });
+        self.conns.push(Conn {
+            ends,
+            cut: false,
+            rests: false,
+        });
         self.later(1, Event::Arrives(conn));
         self.conns[conn].ends[1].last_arrival = self.now + 1;
         let device = DeviceKey(key);
@@ -1650,6 +1683,12 @@ impl World {
         }
         if self.rng.percent(60) {
             self.walls.clear();
+        }
+        // Everybody looks at an app again. Otherwise the connections would rest most of the time.
+        for c in 0..self.computers.len() {
+            if self.computers[c].up {
+                self.call(c, |links, now| links.set_saving(false, now))?;
+            }
         }
         for c in 0..self.computers.len() {
             for store in 0..self.computers[c].stores.len() {
@@ -1850,6 +1889,8 @@ enum Note {
     Dial(LinkId, ConnectionKey),
     Up(LinkId, ConnectionKey),
     End(LinkId),
+    /// It has ended because one side saves energy.
+    Rest(LinkId),
     /// Everybody that the spaces list now.
     Listed(BTreeMap<ConnectionKey, BTreeSet<Address>>),
     Heard(ConnectionKey, Address),
@@ -1893,6 +1934,8 @@ struct Relation {
     heard: Option<(Address, u64)>,
     failures: u32,
     ended: Option<u64>,
+    /// One of both sides saves energy, and nobody has to try before.
+    rests_until: u64,
     refreshed: Option<u64>,
     /// Since when, or none during an attempt.
     links: BTreeMap<LinkId, Option<u64>>,
@@ -1944,6 +1987,13 @@ impl Watch {
     fn gone(&mut self, at: u64, link: LinkId) {
         if self.all_links().contains_key(&link) {
             self.note(at, Note::End(link));
+        }
+        self.forget_messages(link);
+    }
+
+    fn rested(&mut self, at: u64, link: LinkId) {
+        if self.all_links().contains_key(&link) {
+            self.note(at, Note::Rest(link));
         }
         self.forget_messages(link);
     }
@@ -2050,7 +2100,7 @@ impl Watch {
             match note {
                 Note::Dial(link, key) => drop(links.insert(*link, (*key, None))),
                 Note::Up(link, key) => drop(links.insert(*link, (*key, Some(*at)))),
-                Note::End(link) => drop(links.remove(link)),
+                Note::End(link) | Note::Rest(link) => drop(links.remove(link)),
                 _ => {}
             }
         }
@@ -2141,6 +2191,14 @@ impl Watch {
                 Note::Up(link, other) if *other == key => {
                     now.links.insert(*link, Some(at));
                 }
+                Note::Rest(link) => {
+                    if now.links.remove(link).is_some() {
+                        // It is no failure, but nobody comes back in the same second.
+                        now.failures = 0;
+                        now.ended = Some(at);
+                        now.rests_until = at + self.rules.rest_ms * 5 / 4;
+                    }
+                }
                 Note::End(link) => {
                     let Some(since) = now.links.remove(link) else {
                         continue;
@@ -2206,6 +2264,7 @@ impl Watch {
                     self.check_dial(now, *to, addresses)?;
                     self.note(now, Note::Dial(*link, *to));
                 }
+                Action::Rest(link) => self.rested(now, *link),
                 Action::Close(link) => {
                     // One that lost against another connection was not a failure. So this must be
                     // known before it is written down that it has ended.
@@ -2246,7 +2305,7 @@ impl Watch {
                         return Err(format!("sends something to {link:?}, which is gone"));
                     }
                 }
-                Action::Refuse(_) | Action::Reached(_) | Action::Lost(_) => {}
+                Action::Refuse(_) | Action::Refused(_) | Action::Reached(_) | Action::Lost(_) => {}
             }
         }
         // More than what is counted here may be in use: small ones count as more, and messages that
@@ -2378,6 +2437,7 @@ impl Watch {
                 let relation = self.relation(key);
                 let pause = self.pause(self.rules.pause_ms, relation.failures);
                 let latest = relation.ended.map_or(0, |ended| ended + pause + pause / 4);
+                let latest = latest.max(relation.rests_until);
                 if relation.links.is_empty() && !self.addresses(key).is_empty() && latest < now {
                     return Err(format!(
                         "nobody was tried since {latest} ms, after {} failures",

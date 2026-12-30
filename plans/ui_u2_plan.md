@@ -228,6 +228,7 @@ interface Pane @1 {
 6. **`Shown`** has the number of the frame that is visible, from `wp_presentation`. Clicks carry it, and `FrameDriver` already uses it to find the row.
 7. **Colour layers** are one pixel large and stretched with `wp_viewporter`.
 8. **Scale:** buffers have the real pixels of the screen, also at 150% (`wp_fractional_scale_v1`). If a window lies on two screens, the higher scale counts.
+9. **Asking early** ([decided](app_a2_results.md#decisions-of-phase-h) on 2026-12-30, after measuring): when `Changed` arrives, the app sends `Take` together with `RequestFrame`, and picks up the bundle after `Frame`. It asks once per frame.
 
 **Exit check.** An app with 20 layers changes all of them at once, 10,000 times. No picture shows two states. An app that needs 200 ms per frame does not slow down the pane next to it. A single changed row reaches the screen in the next frame.
 

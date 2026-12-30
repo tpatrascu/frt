@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::change::{Change, Op, Step};
 use crate::errors::Result;
 use crate::rows::Rows;
-use crate::schema::{Column, ColumnNo, ColumnType, IndexNo, Table, TableNo};
+use crate::schema::{Column, ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{RowChange, Tx};
 use crate::value::{Key, Row, Value, row_bytes};
 
@@ -56,6 +56,100 @@ pub enum Problem {
     AddToNull(ColumnNo),
     AddOverflow(ColumnNo),
 }
+
+/// Why an own change has not applied at its final place, for whoever has made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    pub reason: Reason,
+    /// Of the step or index in `reason`.
+    pub table: Option<TableNo>,
+}
+
+impl Refusal {
+    pub fn new(schema: &Schema, change: &Change, reason: Reason) -> Self {
+        let table = match reason {
+            Reason::Step { step, .. }
+            | Reason::RowsTooLarge { step }
+            | Reason::OtherSpace { step } => change.steps().get(step).map(|step| step.table),
+            Reason::UniqueTaken(index) => schema.index(index).map(|index| index.table),
+            Reason::NotAllowed => None,
+        };
+        Self { reason, table }
+    }
+
+    /// `kind | problem | column or index, u16 | table, u16 | step, u32`, all numbers little-endian.
+    pub fn encode(&self) -> [u8; Self::ENCODED_LEN] {
+        let (kind, problem, no, step) = match self.reason {
+            Reason::Step { step, problem } => {
+                let (problem, column) = match problem {
+                    Problem::RowMissing => (0, ColumnNo(0)),
+                    Problem::RowExists => (1, ColumnNo(0)),
+                    Problem::NotExpected(no) => (2, no),
+                    Problem::WrongType(no) => (3, no),
+                    Problem::TooLong(no) => (4, no),
+                    Problem::NullNotAllowed(no) => (5, no),
+                    Problem::AddToNull(no) => (6, no),
+                    Problem::AddOverflow(no) => (7, no),
+                };
+                (0, problem, column.0, step)
+            }
+            Reason::RowsTooLarge { step } => (1, 0, 0, step),
+            Reason::UniqueTaken(index) => (2, 0, index.0, 0),
+            Reason::OtherSpace { step } => (3, 0, 0, step),
+            Reason::NotAllowed => (4, 0, 0, 0),
+        };
+        let table = self.table.map_or(NO_TABLE, |table| table.0);
+        let mut bytes = [0; Self::ENCODED_LEN];
+        bytes[0] = kind;
+        bytes[1] = problem;
+        bytes[2..4].copy_from_slice(&no.to_le_bytes());
+        bytes[4..6].copy_from_slice(&table.to_le_bytes());
+        // A change never has more steps.
+        bytes[6..].copy_from_slice(&u32::try_from(step).unwrap_or(u32::MAX).to_le_bytes());
+        bytes
+    }
+
+    pub const ENCODED_LEN: usize = 10;
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let [kind, problem, n0, n1, t0, t1, s0, s1, s2, s3] = *bytes else {
+            return None;
+        };
+        let (no, table) = (u16::from_le_bytes([n0, n1]), u16::from_le_bytes([t0, t1]));
+        let step = u32::from_le_bytes([s0, s1, s2, s3]) as usize;
+        let column = ColumnNo(no);
+        let reason = match kind {
+            0 => Reason::Step {
+                step,
+                problem: match problem {
+                    0 => Problem::RowMissing,
+                    1 => Problem::RowExists,
+                    2 => Problem::NotExpected(column),
+                    3 => Problem::WrongType(column),
+                    4 => Problem::TooLong(column),
+                    5 => Problem::NullNotAllowed(column),
+                    6 => Problem::AddToNull(column),
+                    7 => Problem::AddOverflow(column),
+                    _ => return None,
+                },
+            },
+            1 => Reason::RowsTooLarge { step },
+            2 => Reason::UniqueTaken(IndexNo(no)),
+            3 => Reason::OtherSpace { step },
+            4 => Reason::NotAllowed,
+            _ => return None,
+        };
+        let refusal = Self {
+            reason,
+            table: (table != NO_TABLE).then_some(TableNo(table)),
+        };
+        // Whatever does not belong to the reason must be zero.
+        (refusal.encode() == *bytes).then_some(refusal)
+    }
+}
+
+/// No schema has so many tables.
+const NO_TABLE: u16 = u16::MAX;
 
 /// The rows that a change has written so far. `None` stands for a deleted row.
 type Layer = BTreeMap<TableNo, BTreeMap<Key, Option<Row>>>;
@@ -641,6 +735,45 @@ mod tests {
             // The same change succeeds afterwards.
             let again = apply_change(&mut rows, &change).unwrap();
             assert!(matches!(again, Outcome::Applied(effect) if effect.len() == 3));
+        }
+    }
+
+    #[test]
+    fn a_refusal_stays_the_same_as_bytes() {
+        let no = ColumnNo(7);
+        let problems = [
+            Problem::RowMissing,
+            Problem::RowExists,
+            Problem::NotExpected(no),
+            Problem::WrongType(no),
+            Problem::TooLong(no),
+            Problem::NullNotAllowed(no),
+            Problem::AddToNull(no),
+            Problem::AddOverflow(no),
+        ];
+        let steps = problems.map(|problem| Reason::Step {
+            step: 70_000,
+            problem,
+        });
+        let others = [
+            Reason::RowsTooLarge { step: 3 },
+            Reason::UniqueTaken(IndexNo(300)),
+            Reason::OtherSpace { step: 1 },
+            Reason::NotAllowed,
+        ];
+        for reason in steps.into_iter().chain(others) {
+            for table in [None, Some(TableNo(0)), Some(TableNo(9))] {
+                let refusal = Refusal { reason, table };
+                let bytes = refusal.encode();
+                assert_eq!(Refusal::decode(&bytes), Some(refusal));
+                assert_eq!(Refusal::decode(&bytes[1..]), None);
+                // Every other value says something else, or nothing.
+                for at in 0..bytes.len() {
+                    let mut changed = bytes;
+                    changed[at] ^= 0x15;
+                    assert_ne!(Refusal::decode(&changed), Some(refusal));
+                }
+            }
         }
     }
 }

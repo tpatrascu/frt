@@ -38,6 +38,7 @@ pub const DOMAIN_GOV_OP: &str = "frt v1 governance op";
 pub const DOMAIN_WIRE_MESSAGE: &str = "frt v1 wire message";
 pub const DOMAIN_REMOVED_NOTICE: &str = "frt v1 removed notice";
 pub const DOMAIN_JOIN_REQUEST: &str = "frt v1 join request";
+pub const DOMAIN_LEAVE_REQUEST: &str = "frt v1 leave request";
 pub const DOMAIN_JOIN_FRAME: &str = "frt v1 join frame";
 pub const DOMAIN_SPACE_TAG: &str = "frt v1 space tag";
 pub const DOMAIN_PAIRING_CODE: &str = "frt v1 pairing code";
@@ -416,6 +417,10 @@ impl ConnectionSecret {
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
         Self { seed }
+    }
+
+    pub fn to_seed(&self) -> [u8; 32] {
+        self.seed
     }
 
     pub fn public(&self) -> ConnectionKey {

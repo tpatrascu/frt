@@ -6,6 +6,7 @@
 **Builds on:** fdb's [Z-set ingestion](../../fdb/specs/zset_ingestion.md), which is implemented since commit `0f5f564` ([12.1](#121-what-the-design-uses-from-z-set-ingestion)).
 **Also builds on:** fdb's [users and permissions](../../fdb/specs/users_permissions.md), which are complete at commit `7017bb2` ([12.2](#122-what-the-design-needs-from-users-and-permissions)).
 **New in this revision:** fdb has the [improvements for FRT](../../fdb/specs/frt_improvements.md) FI-1 to FI-12 at commit `867cf71`. The split of fdb (FI-13) is built and checked since 2026-12-25, so step 1 can begin with views in the app ([12.3](#123-improvements-for-frt)). Nothing was measured again for this document.
+**Changed on 2026-12-29:** moving the home, and when log entries are deleted ([11.5](#115-ordered-changes)), after the [decisions for Y4](../plans/sync_y4_plan.md#4-decisions).
 **Changed on 2026-12-26:** how the store follows live queries ([9.4](#94-where-dbsp-runs)), and who needs a key ([7.3](#73-the-data-structure-apps-use)), after the decisions D1 to D4 of the [plan for live queries](../plans/store_s2_plan.md#4-decisions-and-one-change-in-fdb).
 **Waiting on you:** nothing. Your decisions are in [section 1.1](#11-what-is-decided).
 
@@ -713,7 +714,9 @@ A private space has a single member. Every space can be shared later by adding m
 | **Received by everyone** | Every member has it stored on at least one device | Waits for each member | Important notices, handing work over, deleting the only original |
 | **Agreed by everyone** | All said yes *before* it takes effect (2PC) | Waits, can be cancelled | Joint approval |
 
-These are your two meanings of "synced", plus one level on each side. All algorithms report these same levels. The system tracks *Confirmed* and *Received* for every change without extra work for the app. Tracking receipts is cheap: each device reports the last log entry it has stored and, for merged data, the last message from each other device. A command declares with `done_when` which level it needs before the app may treat it as finished.
+These are your two meanings of "synced", plus one level on each side. All algorithms report these same levels. The system tracks *Confirmed* and *Received* for every change without extra work for the app. Tracking receipts is cheap: each device reports, with its signature, the last log entry it has stored and, for merged data, the last message from each other device. A command declares with `done_when` which level it needs before the app may treat it as finished.
+
+**One exception:** if the home is lost and an owner [names another one](frt_sync.md#65-changing-the-home) without it, a few *Confirmed* changes can be open again. The owner is warned before, and apps and users are told.
 
 This is simpler than my first draft. Things that must not happen twice do not need 2PC, because one home per space already decides them.
 
@@ -772,11 +775,11 @@ This is the default for tables. One device or the server is the **home** of a sp
 
 If the home is offline, everybody can continue to work. Changes stay *Saved*. Synchronization is done by the stores and the sync service, so it does not need the app to run.
 
-Log entries are deleted once every member has received them, because the rows contain their result.
+Each device deletes log entries once every device that is not [absent for long](frt_sync.md#9-joining-leaving-long-absence) has confirmed them, because the rows contain their result.
 
 **Checking that devices agree.** For each space, the store keeps a sum of the hashes of its rows and updates it with each delta. Devices compare it at the same log number. A difference reveals a bug or damage early.
 
-**Moving the home.** The owner signs an entry that names the new home and a higher term number. Changes that the old home numbered after that point count as unconfirmed again.
+**Moving the home.** An owner signs a [record](frt_sync.md#65-changing-the-home) that names the new home and a higher term number. It is not an entry in the log, because a home that is gone cannot order one. If the old home helps, nothing is lost. Otherwise, changes that it numbered and that the new home does not have count as unconfirmed again.
 
 ### 11.6 Merging (CRDT)
 
@@ -859,6 +862,7 @@ stateDiagram-v2
     Saved --> Conflict: does not apply at its place in the order
     Blocked --> Conflict: does not apply at its place in the order
     Blocked --> Confirmed: applies there after all
+    Confirmed --> Saved: home was replaced without the old one
     Conflict --> Saved: user edits or retries
     Conflict --> [*]: user discards
 ```

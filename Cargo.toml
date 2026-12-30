@@ -46,6 +46,7 @@ frt-package = { path = "crates/frt-package" }
 frt-sandbox = { path = "crates/frt-sandbox" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }
+frt-test = { path = "crates/frt-test" }
 frt-ui = { path = "crates/frt-ui" }
 frt-shell = { path = "crates/frt-shell" }
 # Always the latest commit: run `cargo update fdb` before the checks.
@@ -60,7 +61,8 @@ sqlparser = { version = "0.64", features = ["visitor"] }
 [profile.release]
 overflow-checks = true
 
-# Otherwise a password takes seconds in tests.
+# Otherwise a password takes seconds in tests, and signatures need most of the time of each test with
+# several devices.
 [profile.dev.package]
 argon2 = { opt-level = 3 }
 blake2 = { opt-level = 3 }
@@ -71,3 +73,6 @@ fearless_simd = { opt-level = 3 }
 kurbo = { opt-level = 3 }
 skrifa = { opt-level = 3 }
 read-fonts = { opt-level = 3 }
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+sha2 = { opt-level = 3 }

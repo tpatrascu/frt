@@ -365,3 +365,211 @@ In the three cases, the package sent no packet at all. It uses the interface of 
 | Tests of `frt-sync` | 160 pass in a release build |
 
 Not run: the tests of the other crates and the random runs. The only change outside of `frt-net` is a new constant in `crypto.rs`.
+
+## E, steps 2 to 6 — Connections with iroh
+
+**Built** on 2026-12-29 on the branch `worktree-sync-y3-phase-e`, after phases C and D.
+
+| Exit check | Result |
+| --- | --- |
+| 10,000 messages of 100 bytes to 4.5 MB while connections break at random | Each arrives complete and in order, or not at all: with 24 breaks, 70 messages were lost |
+| After killing one side, the other notices within 15 s | 9.1 s after `kill -9` in a test network. 13.0 s if its process hangs. The settings allow 14 s |
+| A partner that reads nothing costs at most its 4 MB | **More in one direction.** What it sends costs at most 4.5 MB, plus 2 MB in QUIC. What it does not read costs at most 9 MB, plus 2 MB in QUIC, and then the connection ends. Other partners do not notice |
+
+**Why 9 MB:** the largest message has 4.5 MB. With room for only one, the next small change would already end the connection while a large one is on its way. For all partners together, at most 64 MB wait.
+
+### What there is now
+
+- **`endpoint.rs`** is the only place that creates an endpoint for the sync service, with the settings of the plan. It also gets a resolver that knows no names, because iroh would otherwise read the servers for names of the computer. Tests check the settings, the source code of all crates and the features of iroh. The [mailbox](../crates/frt-server/src/node.rs) has an endpoint of its own, because it is another program on a server. It must not contain `presets::N0` either.
+- **`node.rs`** does what `links.rs` decides. One task has all state, and everything that waits for the network has a task of its own.
+- **`wire.rs`** has the streams of [D4](sync_y3_plan.md#4-decisions): one for each space and direction, up to six, and one for copies. Memory for a message is reserved only when the rules have agreed to its length.
+- **`addresses.rs`** has the own addresses. `Event::Addresses` comes when they were stable for 5 s. Temporary IPv6 addresses are only used if there is no other one.
+- **`wake.rs`** notices sleep, see below.
+- **`tests/net/node.sh`** tests nine cases with two whole nodes in network namespaces, in 50 s. It needs root and removes everything at the end.
+
+### Decided while building
+
+- **A farewell before closing.** QUIC throws away what the other side has not read yet when a connection is closed. So a notice of removal could get lost. The side that closes first says that nothing follows, and waits up to 5 s until the other one has read it.
+- **Silence of 9 s, and a sign of life every 5 s.** The first one without an answer starts the time again, so 14 s pass at most. With 14 s of silence, it took 18 s.
+- **Sleep is noticed with a timer of the kernel,** because `netwatch` compares with a clock that stands still during sleep on Linux. After 9 s of sleep or more, all connections begin again at once.
+- **At most 64 strangers prove their key at the same time.** From 16 on, they first have to show that they are at the address they claim.
+
+### Found by the tests
+
+- **iroh forgets the interface of every address, also when it begins a connection.** Phase E, step 1 knew this only for answers. Without a remedy, the first packet left from the port for all other addresses, the next one from the port for link-local ones, and the connection opened without a single message arriving. Trying only to connect did not show this.
+- **The remedy has a gap:** with several interfaces, iroh begins all link-local connections at the first one. Answers work at all of them. Interfaces that have nothing but link-local addresses come first, because the devices at others are reachable with IPv4. **Two devices do not find a way only if** both have several networks with nothing but link-local addresses, and the one they share is the first for neither.
+- **Connections begin again within 1.3 to 3.5 s** after moving to another network. A cable that is unplugged for 5 s ends none.
+- **A new link-local address ends all connections for about a second,** because iroh cannot add a socket later. This happens when a network cable or Wi-Fi is connected, and up to 2 s after the start of the computer.
+
+### What iroh does that we do not want
+
+**It looks for more ways between two computers, and this cannot be switched off** in 1.7.0: the setting `max_remote_nat_traversal_addresses` ignores values below 8. I read the following in its code and did not measure it:
+
+- Whoever connects learns all addresses of this computer, including those of Docker. Strangers do too, before the rules send them away.
+- A partner can name addresses to which this computer then sends a few small packets, also some that `Address` forbids.
+
+In the test network, packets only went to the other device. A relay (O1) needs this function. Without one, iroh would have to allow 0.
+
+### Open for the next phases
+
+- **F:** the sandbox has to allow `timerfd_create`, `timerfd_settime`, `getrandom` and the settings for multicast.
+- **F:** save the port in `sync/` and pass it as `Settings::port`, so that contacts stay valid. After it was opened again, `Event::Addresses` has the port of now, and `Node::port` that of the start.
+- **F:** pass `Event::Addresses` to `Store::set_reachable`, and `SyncEvent::Partners` and `Message` to `Node`.
+- **G:** `Event::Refused` is the answer to a request to join that was not accepted.
+- **Not checked:** real sleep, real Wi-Fi, and firewalls. Sleep is tested by calling `Node::slept`, and its detection with invented times.
+
+### Verification (E, steps 2 to 6)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| Tests of `frt-net` | 61 pass in a debug build, in about a minute. They use only loopback |
+| `tests/net/node.sh`, `tests/net/announce.sh` | Pass |
+| 13 planted mistakes, each in a copy | All found, and the unchanged copy has none |
+| 60,000 random runs of `links.rs` (`--test net`) | Pass |
+| 50,000 random runs in memory of each kind: `changes`, `device`, `world`, `old-copies` | Pass |
+| 500 random runs with fdb of each kind, and `sync-hostile` | Pass |
+| Tests of `frt-store` (270) and `frt-sim` (54) in a release build | Pass |
+| Tests of all other crates in a debug build | Pass, except for the one below |
+
+**The first try found only 12 of the 13 mistakes.** Nothing checked that a message is forgotten if its database is removed before the store has taken it. The code was right, and now a test checks it.
+
+`the_broker_starts_a_new_app_with_exactly_its_needs` of `frt-cli` fails if the build folder is inside the repository, as in [phase C](#verification-c). It passes with the build folder outside.
+
+Not run: the tests that are ignored by default, and `frt-store` in a debug build, where its time limits are known to be too short.
+
+## F — Sandbox and broker
+
+**Built** on 2026-12-29 on the branch `sync-y3-phase-f`. Two computers that share a space now stay equal with real processes: app, store, broker and sync service, each in its sandbox. They still cannot get into a space over the network. Tests write the second member into the files, and tell each service the loopback address of the other one, because a contact must not contain such an address.
+
+| Exit check | Result |
+| --- | --- |
+| `frt-escape --sync` achieves nothing | Yes: 520 attempts blocked, none succeeded. The check at the start of the broker includes it and takes 15 ms on a quiet computer, 66 ms next to other tests |
+| App, store, broker and service synchronize two brokers on one computer, over loopback | Yes, in both directions, and the service has no refused call |
+| Each process is killed 20 times during writes, and both copies are equal afterwards | Yes. Service, store and app: 20 times on each side. Broker: 20 times on one side. Equal means the same log, the same rows and the same numbers seen |
+| A stopped store starts for a message, saves it and ends again | Yes |
+| Revoking a grant and removing an app work as before | Yes, also while the other side sends |
+
+**Not done: `Leave`.** The plan has it in [3.1](sync_y3_plan.md#31-what-other-plans-can-build-on), but a device cannot remove itself since phase B, because it would make the key that shuts it out. It needs a request that somebody else carries out. Until then, an owner removes the person.
+
+### What there is now
+
+- **`Profile::Sync`** with a [list of calls](../specs/frt_sandbox.md#5-system-calls-for-apps) of its own, `frt-escape --sync`, and a short version of it at each start of the broker.
+- **`frt-net`** is also a program. `service.rs` connects the rules, the node and the channels, and `interfaces/sync.frt` is what it says. It has the connection key and the last port, and no other file.
+- **`serve/sync.rs`** in the broker starts and ends the service, and gives it and a store a channel to each other. After that, both talk without the broker.
+- **`space_sync.rs`** is the part in the process of the store. What waits for the service is limited to 64 MiB. If it does not read, its channel ends.
+- **`broker/spaces`** has the last list of members of each space, so `members` needs no store. If the file is lost or damaged, the stores say it again.
+- **`sharing.rs`** has the calls: `invite`, `remove_member`, `members`, `was_removed`, `spaces`, `space_state`, `space_events` and `set_network`.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| The service also runs while somebody can still come with an invitation | Otherwise nobody answers the first one who joins |
+| After each start of the service, every store with a shared space opens once, at most four at a time | The service saves nothing, so it knows no partner before that |
+| `was_removed`, a new call. The broker keeps it in `broker/spaces` | The store forgets a removal when it closes. The service would then run forever for a space in which nobody answers |
+| A store names the members of its spaces before it says that it is open | See below |
+| `Invite` waits a short time for the own addresses | Without them, an invitation works only in the same local network |
+
+### Found by the tests
+
+- **A broker that was killed at the wrong moment never synchronized again.** It had noted a new store as open, but had not heard of its members yet. After the next start, it believed that there was nobody to talk to. Now it hears of them first. One of three runs of the test with 20 kills found this, and none of the nine runs after the change.
+- **The first list of system calls lacked `uname` and `statx`,** and the second one `prctl`. Nothing failed without them, but iroh sent each packet with a call of its own. The tests now demand that no call is refused.
+
+### Open for the next phases
+
+- **Leaving a space,** see above. A device could ask, and an owner or another device of the person would carry it out.
+- **G:** `Look` and `Join`, admitting somebody through the service, and `SetPower`. The broker already knows which databases are visible, and tells their stores.
+- **G: joining a space again** after a removal. The broker keeps `was_removed` for good, so `Join` has to reset it.
+- **G or U2: a refused removal** is in `space_state`, but nobody tells the user.
+- **H:** `--test net-hostile` does not exist yet. The [list of checks](sync_y3_plan.md#14-checks-for-every-phase) names it from this phase on, but [phase H](sync_y3_plan.md#12-h--prove-that-it-holds) describes and builds it, and half of its attempts need joining.
+- **Not checked:** two computers. With announcements, two sides were connected once by hand in a network namespace, and there is no automatic test of it with a broker.
+
+### Verification (F)
+
+| Check | Result |
+| --- | --- |
+| `cargo update fdb` | Not needed, `ef91c6e` is still the latest `main` |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| `tests/sync.rs` of the broker: 8 tests with two brokers | Pass. Five times in a row before the last small changes, three times after that |
+| Tests of all other crates in a debug build | Pass, except for the one below |
+| Tests of `frt-store` (271) and `frt-sim` (54) in a release build | Pass |
+| 50,000 random runs in memory and 500 with fdb of each kind: `changes`, `device`, `world`, `old-copies` | Pass, in 14 parts with different first seeds |
+| `sync-hostile`, 500 runs of `--test net` | Pass |
+| `tests/net/node.sh` | Passes |
+| `tests/net/announce.sh` | Passes four times out of five. Once, a connection with 30% loss was not opened in time |
+| Memory of the service in the tests, debug build | 29 MB with 2 threads. The limits are 256 MiB and 32 |
+
+- **`hostile_apps_cannot_keep_running_or_disrupt_other_clients` failed once** next to the random runs, and passed in all other runs. The broker reported `Crashed` for an app that had used up its memory. If systemd has already removed the group of the app, the broker compares a number that all brokers of a process share, and another test can end at the same moment. This phase has not changed that code.
+- **A test of phase F depended on the order of two threads** and failed once under load. It now waits, and passed 30 times in a row.
+
+Not run: the tests that are ignored by default, which are mostly measurements, and `frt-store` and `frt-sim` in a debug build. How long a change takes that has to start a store first was not measured, that is part of phase I.
+
+## G — Joining over the network, and energy
+
+**Built** on 2026-12-30 on the branch `sync-y3-phase-g`. A person can now look at an invitation, join the space over the network, and leave it again, with real processes on both sides. On battery, connections rest.
+
+| Exit check | Result |
+| --- | --- |
+| Join with 100,000 rows while the donor writes, with a connection that breaks 20 times | Yes. Services and stores of both sides were killed in turn, 20 times while the copy was on its way. The test uses 300,000 rows, because with 100,000 the copy is sometimes done before the last break. Three runs were complete after 67 to 72 s, and both sides were equal. It began anew five times in each, always because the donor's store was the one that was killed. All other breaks went on where the file ended |
+| Wrong, expired, used and changed invitations get the same answer | Yes, also for looking. The service says only "no", without a message of the store |
+| With one idle partner on battery, the service wakes up less than once in 2 s on average over 10 minutes | Yes, but narrowly: 0.49 and 0.47 times per second on the two sides, against 1.6 while connected. The first 30 s, still connected, are included |
+| A device that leaves while no owner is online is removed once one is | Yes, also if it leaves directly after joining, and after a restart in between |
+
+### What there is now
+
+- **`look`, `join`, `away`, `leave` and `set_power`** in `sharing.rs`. Joining returns at once, and `away` and the events say how far it is. It goes on by itself after a restart of the broker.
+- **`outside.rs`** in `frt-store` does everything for spaces that are not here: looking, joining, leaving and deleting. It has its own thread, and `frt_outside` remembers in the database what was begun.
+- **The broker admits.** It has its own list of open invitations with their roles, and signs for a new member only what the user has offered. The store cannot invite anybody.
+- **The service** tells a store who the host of a space is, asks one host after the other, and answers strangers only while an invitation is open.
+- **Resting:** the side that ends an unused connection says so. The other side does not try to connect until the 5 minutes are over, unless somebody looks at an app.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| Whoever has left or was removed cannot come back with the same database. `join` says `WasRemoved` before it asks anybody | The key of a device counts only once in a space. This replaces the open point of phase F to reset `was_removed` |
+| `join` compares the app and the schema before it connects | The invitation has the hash of the schema. The user hears "needs version 1 of Tasks" at once |
+| A new member shows its invitation again on each connection until the host knows how to reach it | Until then, the host cannot recognize it. The same holds for leaving directly after joining |
+| The first own addresses count after 1 s instead of 5 s | See below |
+| A used invitation keeps the service running only as long as its device is a member that has not yet said how to reach it | Otherwise the service of a space with one member would go on for days after somebody has left |
+
+### Found by the tests
+
+- **The first invitation after a start had no address.** Phase F waits 5 s until an address is stable, but an invitation waited only 3 s for it. It would have worked only in the same local network.
+- **A restarted service could stay without a store.** If a store was about to end when it got the new channel, the service never heard of its spaces, and the broker believed that it had. Nobody connected until an app was opened. The mistake is from phase F. Now the new channel counts as use, and a store that ends first says which spaces it has.
+- **Giving up a join could take a new one with it.** `leave` answered before everything was done. A join that began right after it lost its record, and one that was given up came back after a restart. Now `leave` waits.
+- **An answer that came too late was lost.** If the joiner's store fell asleep while it waited, the service dropped the answer, and asked again only after 5 minutes. Now the answer starts the store.
+- **The broker could hear old news after a reply.** A reply of the store overtook what its other threads had said during the call. So a join that was given up could show up again for a moment. Replies and messages now go out in one line.
+- **Nobody could join while an app of the owner was writing.** Each own change takes a number, and so the signature of the broker always came too late. It gave up after 20 attempts without a word, and the device asked again after 30 s: in 5 of 6 runs, a join began only after 30 to 90 s. Removing somebody had the same problem. Now apps wait for the signature for at most 100 ms, and a join begins after about 0.1 s.
+- **A partner that crashed soon after connecting was shut out for up to 15 s.** Its new connection looked like one of two that had begun at the same time, and was closed again and again. The mistake is from phase D. Now this happens only once, because a partner has only one attempt at a time.
+- **Whoever was left alone by a resting partner stayed alone** for up to 6 minutes, even when the user opened an app.
+- **After an attempt had failed, saving energy skipped its pauses.** The random runs found this.
+
+### Open for the next phases
+
+- **Own changes that nobody has yet are lost by leaving.** The interface has to warn (U2).
+- **A join that is given up after the host has accepted it** leaves the device in the list of members. An owner can remove it.
+- **A notice of removal can get lost.** If the connection breaks at that moment and nobody else is in the space, the service of the owner ends, and the device that has left goes on asking. Its rows are gone already. I concluded this from the code, no test shows it.
+- **Two stores that fall asleep faster than the other one starts** can miss each other again and again. This happened in tests with 0.6 s against more than one second, on an overloaded computer. The real values are 2 minutes and about 60 ms.
+- **If the donor's store crashes,** the copy begins anew, as decided in Y2.
+- **When the service of the host crashes,** a joining device notices it only after about 10 s, once the connection is silent. The host cannot connect by itself, because it does not know the address yet.
+- **Energy has almost no reserve.** Without any connection, iroh still wakes up about once in 4 s. H or I should find out what for.
+- **H:** `--test net-hostile`, and joins and removals in the random runs with real stores.
+- **I:** two computers, and a real battery. Nothing outside the tests calls `set_power` before U2.
+
+### Verification (G)
+
+| Check | Result |
+| --- | --- |
+| `cargo update fdb` | Not needed, `ef91c6e` is still the latest `main` |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| `cargo test`, all crates | Pass: 1,066 tests in 21 crates. `frt-store` and `frt-sim` in release |
+| The sync tests of the broker, two copies next to each other | 8 of 8 runs passed before the last two corrections, and all complete runs after them |
+| Killing a broker 20 times, four copies next to each other | 145 of 145. Before the correction, 4 of about 70 failed |
+| `frt-sim`, 50,000 runs in memory and 500 with fdb of each of `changes`, `device`, `world` and `old-copies` | Pass. Not repeated after the last corrections, which did not change `frt-sync` |
+| `frt-sim --test net`, 500 runs | Pass |
+| `frt-sim`: `apps` 300 runs, `twins` 2,000, `crashes` 100 with fdb, `sync-hostile` | Pass |
+| `tests/net/node.sh` | 27 of 27. It now expects the first addresses after 1 s |
+| `tests/net/announce.sh` | 30 of 30, twice. In one earlier run, a connection timed out with 30% packet loss, as in phase F |
+| Two real computers | Not tested |

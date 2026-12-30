@@ -155,6 +155,8 @@ fn broker(home: &Path) -> Broker {
         program("frt-launch"),
         program("frt-escape"),
         program("frt-store-host"),
+        // No space has a second device here.
+        "frt-net",
     );
     Broker::open(home, paths).unwrap()
 }

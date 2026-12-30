@@ -166,6 +166,12 @@ impl Session {
     }
 
     /// The devices that this one tells what it has.
+    /// The members once all own decisions count.
+    pub fn expected_members<T: Tx>(&self, tx: &T) -> Result<SpaceMembers> {
+        let meta = (tx.meta()?).ok_or_else(|| Error::Device("no such space".into()))?;
+        self.member().expected_members(tx, &meta)
+    }
+
     pub fn partners(&self) -> &BTreeSet<DeviceKey> {
         &self.partners
     }
@@ -286,6 +292,12 @@ impl Session {
         }
         let meta = self.member().meta(tx)?;
         self.tell_who_cares(&meta, &tx.epochs()?, &self.known(tx, &meta)?)
+    }
+
+    /// What this device has, for whoever asks while its store does not run. Everybody who knows the
+    /// current epoch can read it.
+    pub fn last_have<T: Tx>(&self, tx: &T) -> Result<WireMessage> {
+        Ok(self.have(tx, self.device)?.message)
     }
 
     /// Only the home can do anything with a change that is not in the log.
@@ -445,10 +457,14 @@ impl Session {
             return self.on_removed_notice(tx, notice).map(Handled::Done);
         }
 
-        // Whoever joins has no session yet, so these are handled elsewhere, see `crate::join`.
+        // Whoever joins has no session yet, and whoever leaves has none anymore. So these are handled
+        // elsewhere, see `crate::outside`.
         if matches!(
             wire.message,
-            Message::JoinRequest(_) | Message::JoinResponse(_)
+            Message::JoinRequest(_)
+                | Message::JoinResponse(_)
+                | Message::Preview(_)
+                | Message::LeaveRequest(_)
         ) {
             return nothing();
         }
@@ -520,6 +536,8 @@ impl Session {
             Message::Contacts(contacts) => self.on_contacts(tx, &space_members, &contacts.contacts),
             Message::JoinRequest(_)
             | Message::JoinResponse(_)
+            | Message::Preview(_)
+            | Message::LeaveRequest(_)
             | Message::RemovedNotice(_)
             | Message::SnapshotRequest(_)
             | Message::SnapshotPart(_) => {

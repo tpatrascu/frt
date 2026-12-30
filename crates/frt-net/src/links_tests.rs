@@ -12,8 +12,8 @@ use frt_sync::crypto::{
 };
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::{
-    Have, JoinResponse, JoinStatus, MAX_MESSAGE_BYTES, Message, RemovedNotice, SnapshotRequest,
-    WireMessage,
+    Have, JoinResponse, JoinStatus, LeaveRequest, MAX_MESSAGE_BYTES, Message, Preview,
+    RemovedNotice, SnapshotRequest, WireMessage,
 };
 use frt_sync::tx::Hash;
 
@@ -63,6 +63,14 @@ fn voice(number: u8) -> Voice {
     }
 }
 
+fn send(link: LinkId, message: Arc<WireMessage>) -> Action {
+    Action::Send {
+        link,
+        about: (DB, SPACE),
+        message,
+    }
+}
+
 fn wire(from: u8, message: Message) -> WireMessage {
     WireMessage::sign(&DeviceSecret::from_seed([from; 32]), message)
 }
@@ -96,6 +104,7 @@ fn join_request(from: u8, space: u64) -> WireMessage {
     };
     let request = JoinRequest {
         space,
+        is_look: false,
         cert,
         invite_mac: [0; 32],
         sig_by_device: Signature([0; 64]),
@@ -365,6 +374,22 @@ fn if_both_begin_the_connection_of_the_smaller_key_stays() {
     }
 }
 
+/// It connects, crashes and comes back, all within the time in which both can have begun.
+#[test]
+fn a_partner_that_crashes_directly_after_connecting_is_refused_only_once() {
+    for partner in (1..=20).filter(|&partner| key(partner) > key(0)) {
+        let (mut links, actions) = links_with(&[partner]);
+        let old = connect(&mut links, &actions, 0);
+        let (first, actions) = links.accepted(key(partner), SECOND);
+        assert_eq!(actions, [Action::Close(first)]);
+        let (second, actions) = links.accepted(key(partner), 2 * SECOND);
+        assert!(actions.contains(&Action::Close(old)), "{actions:?}");
+        // The store says again what it has.
+        assert!(actions.contains(&Action::Reached(voice(partner))));
+        assert_eq!(links.link_to(voice(partner)), Some(second));
+    }
+}
+
 #[test]
 fn a_later_connection_replaces_one_that_the_partner_has_lost() {
     for partner in 1..=20 {
@@ -452,7 +477,7 @@ fn the_service_speaks_for_a_store_that_sleeps() {
     let (link, _) = dials(&actions)[0];
     let message = Arc::new(wire(0, have(5)));
     let actions = links.connected(link, 2 * MINUTE + 5 * SECOND);
-    assert_eq!(actions, [Action::Send { link, message }]);
+    assert_eq!(actions, [send(link, message)]);
 }
 
 #[test]
@@ -639,7 +664,7 @@ fn whoever_is_accepted_can_speak_before_its_contact_is_known() {
     receive(&mut links, link, &join_request(9, SPACE), 0);
     let message = join_response(JoinStatus::Accepted);
     let actions = links.answered(voice(9), Arc::clone(&message), 1);
-    let expected = [Action::Send { link, message }, Action::Reached(voice(9))];
+    let expected = [send(link, message), Action::Reached(voice(9))];
     assert_eq!(actions, expected);
     assert_eq!(links.next_due(), None);
     let ask = Message::SnapshotRequest(SnapshotRequest {
@@ -712,16 +737,16 @@ fn whoever_was_removed_from_one_space_can_be_told_later() {
     let (without, message) = without_the_first(&[]);
     links.set_space(DB, SPACE, without, SECOND);
     // The first notice was lost, because its store could not take it.
-    let send = Action::Send { link, message };
+    let reminder = send(link, message);
     let late = wire(1, have(1));
     let actions = receive(&mut links, link, &late, 20 * SECOND);
-    assert_eq!(actions.iter().filter(|a| **a == send).count(), 1);
+    assert_eq!(actions.iter().filter(|a| **a == reminder).count(), 1);
     assert!(!(actions.iter()).any(|action| matches!(action, Action::Deliver { .. })));
     // Not with every message.
     let actions = receive(&mut links, link, &late, 21 * SECOND);
-    assert!(!actions.contains(&send));
+    assert!(!actions.contains(&reminder));
     let actions = receive(&mut links, link, &late, 31 * SECOND);
-    assert!(actions.contains(&send));
+    assert!(actions.contains(&reminder));
 }
 
 #[test]
@@ -733,10 +758,7 @@ fn whoever_was_removed_gets_only_the_notice() {
     }
     let link_of = |number| ids.iter().find(|(_, to)| *to == key(number)).unwrap().0;
     let (without, notice) = without_the_first(&[2]);
-    let send = |link| Action::Send {
-        link,
-        message: Arc::clone(&notice),
-    };
+    let send = |link| send(link, Arc::clone(&notice));
     let link = link_of(1);
     let actions = links.set_space(DB, SPACE, without, SECOND);
     let expected = [send(link), Action::Lost(voice(1)), Action::Close(link)];
@@ -827,4 +849,314 @@ fn a_database_that_is_deleted_is_forgotten() {
     let actions = links.remove_database(DB, SECOND);
     assert!(actions.contains(&Action::Close(link)));
     assert_eq!((links.used_bytes(), links.next_due()), (0, None));
+}
+
+// Joining and leaving, from the side of the device that does it.
+
+const OTHER: u64 = 8;
+
+fn voice_in(space: u64) -> Voice {
+    Voice { space, ..voice(1) }
+}
+
+/// Device 1 has invited this one.
+fn hosted(partners: &[u8]) -> Space {
+    Space {
+        host: Some(Partner::host(device(1), key(1), vec![address(1, 1)])),
+        ..space(partners)
+    }
+}
+
+fn answer_for(space: u64, status: JoinStatus) -> WireMessage {
+    let response = JoinResponse {
+        space,
+        status,
+        home: device(1),
+        key_package: None,
+        checkpoint: None,
+    };
+    wire(1, Message::JoinResponse(response))
+}
+
+/// This device wants to join both spaces, and is connected with the host.
+fn two_joins() -> (Links, LinkId) {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    links.set_space(DB, SPACE, hosted(&[]), 0);
+    // One call for both.
+    let first = links.set_space(DB, OTHER, hosted(&[]), 0);
+    assert_eq!(dials(&first), []);
+    let link = LinkId(1);
+    let actions = links.connected(link, 0);
+    assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
+    (links, link)
+}
+
+/// The store of the host may have to start first, which can take longer than the other one stays.
+#[test]
+fn an_awaited_answer_starts_the_store_that_has_asked() {
+    for is_asleep in [false, true] {
+        let (mut links, link) = two_joins();
+        if !is_asleep {
+            // Nobody has asked anymore, and so nobody is woken up.
+            links.refused(link, 1);
+            links.refused(link, 1);
+        }
+        links.ended(DB, Ending::InOrder(BTreeMap::new()), 2);
+        let yes = answer_for(SPACE, JoinStatus::Accepted);
+        let actions = receive(&mut links, link, &yes, 10 * SECOND);
+        assert_eq!(starts(&actions), is_asleep, "{actions:?}");
+        if is_asleep {
+            let actions = links.opened(DB, 11 * SECOND);
+            assert_eq!(actions[0], Action::Reached(voice_in(SPACE)));
+            let is_answer = |action: &Action| matches!(action, Action::Deliver { .. });
+            assert!(actions.iter().any(is_answer), "{actions:?}");
+        }
+    }
+    // Without an answer, the others have their turn.
+    let (mut links, link) = two_joins();
+    links.ended(DB, Ending::InOrder(BTreeMap::new()), 2);
+    let until = links.next_due().unwrap();
+    assert!(until <= MINUTE, "{until}");
+    links.tick(until);
+    let late = answer_for(SPACE, JoinStatus::Accepted);
+    assert!(!starts(&receive(&mut links, link, &late, until + 1)));
+}
+
+#[test]
+fn stores_ask_a_host_one_after_the_other() {
+    let (mut links, link) = two_joins();
+    assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
+    assert_eq!(links.link_to(voice_in(OTHER)), None);
+    let yes = answer_for(SPACE, JoinStatus::Accepted);
+    let actions = receive(&mut links, link, &yes, 1);
+    assert!(matches!(actions[0], Action::Deliver { .. }));
+    assert_eq!(actions[1..], [Action::Reached(voice_in(OTHER))]);
+    // The first one goes on, and the second one hears no.
+    let no = links.refused(link, 2);
+    let lost = [
+        Action::Refused(voice_in(OTHER)),
+        Action::Lost(voice_in(OTHER)),
+    ];
+    assert_eq!(no, lost);
+    assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
+    // Somebody who has asked for nothing cannot be refused.
+    assert_eq!(links.refused(link, 3), []);
+}
+
+#[test]
+fn a_host_that_does_not_answer_is_asked_again_later() {
+    let (mut links, _) = two_joins();
+    let (now, actions) = wait(&mut links);
+    assert_eq!(now, 40 * SECOND);
+    let next = [
+        Action::Lost(voice_in(SPACE)),
+        Action::Reached(voice_in(OTHER)),
+    ];
+    assert_eq!(actions, next);
+    let (now, actions) = wait(&mut links);
+    assert_eq!(now, 80 * SECOND);
+    let next = [
+        Action::Lost(voice_in(OTHER)),
+        Action::Reached(voice_in(SPACE)),
+    ];
+    assert_eq!(actions, next);
+}
+
+#[test]
+fn a_host_is_called_every_five_minutes_at_least() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let actions = links.set_space(DB, SPACE, hosted(&[]), 0);
+    let (mut link, mut now, mut longest) = (dials(&actions)[0].0, 0, 0);
+    for _ in 0..13 {
+        links.closed(link, now);
+        let (due, actions) = wait(&mut links);
+        longest = longest.max(due - now);
+        (link, now) = (dials(&actions)[0].0, due);
+    }
+    assert_eq!(longest, 5 * MINUTE);
+}
+
+/// A partner in another space is connected all the time, so the turn has to come back by itself.
+#[test]
+fn whoever_waits_for_the_home_asks_a_partner_again() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let actions = links.set_space(DB, SPACE, space(&[1]), 0);
+    let link = connect(&mut links, &actions, 0);
+    let actions = links.set_space(DB, OTHER, hosted(&[]), 0);
+    assert_eq!(actions, [Action::Reached(voice_in(OTHER))]);
+    let waits = answer_for(OTHER, JoinStatus::WaitingForHome);
+    let actions = receive(&mut links, link, &waits, SECOND);
+    assert!(actions.contains(&Action::Lost(voice_in(OTHER))));
+    let again = (31 * SECOND, vec![Action::Reached(voice_in(OTHER))]);
+    assert_eq!(wait(&mut links), again);
+    // A store that sleeps is started for that, but not as often.
+    let more = receive(&mut links, link, &waits, 32 * SECOND);
+    for action in actions.into_iter().chain(more) {
+        if let Action::Deliver { message, database } = action {
+            links.taken(message, database, 32 * SECOND);
+        }
+    }
+    links.ended(DB, in_order(1), 33 * SECOND);
+    let (now, actions) = wait(&mut links);
+    assert!(starts(&actions), "{actions:?}");
+    assert_eq!(now, 62 * SECOND + 5 * MINUTE);
+    let actions = links.opened(DB, now + 1);
+    assert!(actions.contains(&Action::Reached(voice_in(OTHER))));
+}
+
+#[test]
+fn a_host_that_knows_this_device_is_a_partner_like_all_others() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let actions = links.set_space(DB, SPACE, hosted(&[1]), 0);
+    let link = connect(&mut links, &actions, 0);
+    receive(
+        &mut links,
+        link,
+        &answer_for(SPACE, JoinStatus::Accepted),
+        0,
+    );
+    assert_eq!(links.set_space(DB, SPACE, space(&[1]), 1), []);
+    assert_eq!(links.link_to(voice(1)), Some(link));
+    // Without the space, nobody needs the connection.
+    let actions = links.remove_space(DB, SPACE, 2);
+    let gone = [Action::Lost(voice(1)), Action::Close(link)];
+    assert_eq!(actions, gone);
+    assert_eq!(links.next_due(), None);
+}
+
+/// The helper has the space, and its store sleeps.
+#[test]
+fn a_request_to_leave_starts_the_store_that_can_do_it() {
+    let (mut links, actions) = links_with(&[1]);
+    let link = connect(&mut links, &actions, 0);
+    links.ended(DB, in_order(1), 0);
+    let person = PersonSecret::from_seed([1; 32]);
+    let request = |space| Message::LeaveRequest(LeaveRequest::sign(&person, space, device(1)));
+    let actions = receive(&mut links, link, &wire(1, request(OTHER)), MINUTE);
+    assert!(!starts(&actions));
+    let actions = receive(&mut links, link, &wire(1, request(SPACE)), MINUTE);
+    assert!(starts(&actions));
+}
+
+#[test]
+fn whoever_was_removed_already_and_asks_to_leave_gets_the_notice() {
+    let (mut links, actions) = links_with(&[1]);
+    links.set_space(DB, OTHER, space(&[1]), 0);
+    let link = connect(&mut links, &actions, 0);
+    let (without, notice) = without_the_first(&[]);
+    links.set_space(DB, SPACE, without, 1);
+    let person = PersonSecret::from_seed([1; 32]);
+    let request = LeaveRequest::sign(&person, SPACE, device(1));
+    let actions = receive(
+        &mut links,
+        link,
+        &wire(1, Message::LeaveRequest(request)),
+        2,
+    );
+    assert_eq!(actions[0], send(link, notice));
+}
+
+// Energy.
+
+#[test]
+fn on_battery_a_connection_that_nobody_needs_rests() {
+    let (mut links, actions) = links_with(&[1]);
+    let link = connect(&mut links, &actions, 0);
+    links.sent(link, 10 * SECOND);
+    assert_eq!(links.set_saving(true, 20 * SECOND), []);
+    let (now, actions) = wait(&mut links);
+    assert_eq!(now, 40 * SECOND);
+    let rests = [Action::Rest(link), Action::Lost(voice(1))];
+    assert_eq!(actions, rests);
+    // It is no failure, and so it goes on.
+    let (now, actions) = wait(&mut links);
+    assert_eq!(now, 40 * SECOND + 5 * MINUTE);
+    let link = connect(&mut links, &actions, now);
+    let (now, actions) = wait(&mut links);
+    assert_eq!(
+        (now, &actions[0]),
+        (70 * SECOND + 5 * MINUTE, &Action::Rest(link))
+    );
+    // Somebody looks at an app again.
+    let actions = links.set_saving(false, now + 2 * SECOND);
+    let link = connect(&mut links, &actions, now + 2 * SECOND);
+    assert_eq!(links.link_to(voice(1)), Some(link));
+    assert_eq!(links.next_due(), None);
+}
+
+#[test]
+fn the_other_side_leaves_the_one_that_rests_alone() {
+    let (mut links, actions) = links_with(&[1]);
+    let link = connect(&mut links, &actions, 0);
+    links.rested(link, 30 * SECOND);
+    // If the other one does not come back, this one tries it.
+    assert_eq!(
+        links.next_due(),
+        Some(30 * SECOND + 5 * MINUTE + 75 * SECOND)
+    );
+    // It comes back.
+    let (link, _) = links.accepted(key(1), 30 * SECOND + 5 * MINUTE);
+    assert_eq!(links.link_to(voice(1)), Some(link));
+    assert_eq!(links.next_due(), None);
+}
+
+/// Both save energy, and the other one was the first to rest.
+#[test]
+fn whoever_was_left_alone_connects_as_soon_as_somebody_looks() {
+    let (mut links, actions) = links_with(&[1]);
+    let link = connect(&mut links, &actions, 0);
+    links.set_saving(true, 0);
+    links.rested(link, 20 * SECOND);
+    let actions = links.set_saving(false, 40 * SECOND);
+    let link = connect(&mut links, &actions, 40 * SECOND);
+    assert_eq!(links.link_to(voice(1)), Some(link));
+}
+
+#[test]
+fn a_join_goes_on_while_saving_energy() {
+    let (mut links, link) = two_joins();
+    links.set_saving(true, 0);
+    receive(
+        &mut links,
+        link,
+        &answer_for(SPACE, JoinStatus::Accepted),
+        1,
+    );
+    receive(
+        &mut links,
+        link,
+        &answer_for(OTHER, JoinStatus::Accepted),
+        1,
+    );
+    assert_eq!(links.next_due(), None);
+    // And so it does on the side of the host.
+    let mut links = new_links();
+    links.opened(DB, 0);
+    links.set_saving(true, 0);
+    invited(&mut links, &[], MINUTE, 0);
+    let (link, _) = links.accepted(key(9), 0);
+    receive(&mut links, link, &join_request(9, SPACE), 0);
+    links.answered(voice(9), join_response(JoinStatus::Accepted), 1);
+    assert_eq!(links.next_due(), None);
+}
+
+#[test]
+fn a_preview_is_all_that_a_look_gets() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    invited(&mut links, &[], MINUTE, 0);
+    let (link, _) = links.accepted(key(9), 0);
+    receive(&mut links, link, &join_request(9, SPACE), 0);
+    let preview = Preview {
+        space: SPACE,
+        members: 2,
+        rows: 3,
+    };
+    let preview = Arc::new(wire(0, Message::Preview(preview)));
+    let actions = links.answered(voice(9), Arc::clone(&preview), 1);
+    assert_eq!(actions, [send(link, preview), Action::Close(link)]);
 }

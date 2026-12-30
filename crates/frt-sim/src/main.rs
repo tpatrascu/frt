@@ -3,6 +3,7 @@
 mod app_table;
 mod app_views;
 mod app_window;
+mod app_world;
 mod apps;
 mod bytes;
 mod crash_copy;
@@ -36,7 +37,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|ui-runs|shell|net] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|net] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -68,6 +69,8 @@ enum Test {
     AppTable,
     /// Views in an app over live queries and staged changes, compared with fdb.
     AppViews,
+    /// Tests of an app with several devices, as a developer writes them, compared with a simple model.
+    AppWorld,
     /// Random headless UI runs comparing `frt-ui` against a reference model.
     UiRuns,
     /// Windows, tabs and panes of the UI service.
@@ -77,7 +80,7 @@ enum Test {
 }
 
 impl Test {
-    const ALL: [Test; 17] = [
+    const ALL: [Test; 18] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -92,6 +95,7 @@ impl Test {
         Test::IpcRuns,
         Test::AppTable,
         Test::AppViews,
+        Test::AppWorld,
         Test::UiRuns,
         Test::Shell,
         Test::Net,
@@ -114,6 +118,7 @@ impl Test {
             Test::IpcRuns => "ipc-runs",
             Test::AppTable => "app-table",
             Test::AppViews => "app-views",
+            Test::AppWorld => "app-world",
             Test::UiRuns => "ui-runs",
             Test::Shell => "shell",
             Test::Net => "net",
@@ -157,7 +162,7 @@ fn options(mut arguments: impl Iterator<Item = String>) -> Result<Options, Strin
     }
     if matches!(
         options.tests[..],
-        [Test::Apps | Test::Statements | Test::Twins | Test::Live]
+        [Test::Apps | Test::Statements | Test::Twins | Test::Live | Test::AppWorld]
     ) {
         options.store = StoreKind::Fdb;
     }
@@ -220,6 +225,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut ipc_runs = ipc_runs::RunCounts::default();
     let mut app_table = app_table::Counts::default();
     let mut app_views = app_views::Counts::default();
+    let mut app_world = app_world::Counts::default();
     let mut ui_runs = ui::Counts::default();
     let mut shell_runs = shell::Counts::default();
     let mut net = net::Counts::default();
@@ -245,6 +251,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::IpcRuns => ipc_runs::run_protocol(seed, &mut ipc_runs),
             Test::AppTable => app_table::run(seed, &mut app_table),
             Test::AppViews => app_views::run(seed, &mut app_views),
+            Test::AppWorld => app_world::run(seed, &mut app_world),
             Test::UiRuns => ui::run(seed, &mut ui_runs),
             Test::Shell => shell::run(seed, &mut shell_runs),
             Test::Net => net::run(seed, &mut net),
@@ -274,6 +281,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::IpcRuns => (ipc_runs.steps, ipc_runs.all(), ipc_runs.too_rare()),
         Test::AppTable => (app_table.steps, app_table.all(), app_table.too_rare()),
         Test::AppViews => (app_views.steps, app_views.all(), app_views.too_rare()),
+        Test::AppWorld => (app_world.steps, app_world.all(), app_world.too_rare()),
         Test::UiRuns => (ui_runs.steps, ui_runs.all(), ui_runs.too_rare()),
         Test::Shell => (shell_runs.steps, shell_runs.all(), shell_runs.too_rare()),
         Test::Net => (net.steps, net.all(), net.too_rare()),

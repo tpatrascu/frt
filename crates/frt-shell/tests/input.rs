@@ -651,6 +651,11 @@ fn turn_for(
     let mut wishes = Vec::new();
     while start.elapsed() < time {
         pane.turn(source).unwrap();
+        // What was written into an element is not a shortcut of the app as well.
+        for it in pane.keys() {
+            let is_letter = matches!(it.key, Key::Character(_)) && it.state.is_down();
+            assert!(!is_letter || it.modifiers.ctrl(), "{it:?}");
+        }
         wishes.extend(pane.take_commands());
         thread::sleep(Duration::from_millis(1));
     }
@@ -661,6 +666,7 @@ fn turn_for(
 #[test]
 fn elements_of_an_app_get_what_the_user_does() {
     const PAUSE: Duration = Duration::from_millis(400);
+    const QUIET: Duration = Duration::from_millis(200);
     let refresh = Duration::from_micros(16_667);
     let mut setup = Setup::new(Desktop::with_refresh(None, refresh));
     let raw = setup.pane("Tasks");
@@ -680,13 +686,13 @@ fn elements_of_an_app_get_what_the_user_does() {
 
     // A click into the field, then letters, an accent, a text of an input method, and a paste.
     setup.desktop.desktop().click(1, at(60.0, 15.0));
-    turn_for(&mut pane, &mut source, PAUSE);
-    setup
-        .desktop
-        .until("there is something to write into", |it| {
-            it.writer.field.is_on
-        });
-    assert_eq!(setup.desktop.desktop().user.shape, Some(Shape::Text));
+    let end = Instant::now() + LONG;
+    while !setup.desktop.desktop().writer.field.is_on
+        || setup.desktop.desktop().user.shape != Some(Shape::Text)
+    {
+        assert!(Instant::now() < end, "there is nothing to write into");
+        turn_for(&mut pane, &mut source, QUIET);
+    }
     {
         let mut desktop = setup.desktop.desktop();
         desktop.strike(KEY_A);
@@ -699,10 +705,13 @@ fn elements_of_an_app_get_what_the_user_does() {
         desktop.copied_elsewhere(&Other::new(&[TEXT], "👩‍🚀!"));
         desktop.strike_with_control(KEY_V);
     }
-    let wishes = turn_for(&mut pane, &mut source, PAUSE);
-    assert!(pane.keys().is_empty());
+    let mut wishes = turn_for(&mut pane, &mut source, PAUSE);
     let expected = Wish::Text("aé日本👩‍🚀!".into());
-    assert_eq!(wishes.last(), Some(&expected), "{wishes:?}");
+    let end = Instant::now() + LONG;
+    while wishes.last() != Some(&expected) {
+        assert!(Instant::now() < end, "{wishes:?}");
+        wishes.extend(turn_for(&mut pane, &mut source, QUIET));
+    }
 
     // A shortcut of the app writes nothing, and the app hears of it.
     setup.desktop.desktop().strike_with_control(KEY_E);
@@ -729,6 +738,17 @@ fn elements_of_an_app_get_what_the_user_does() {
                 .desktop()
                 .wheel(f64::from(step * 19 % 60) + 5.0);
             thread::sleep(PAUSE);
+            // On a busy computer, the list may still be moving.
+            let commits = || setup.desktop.desktop().commits;
+            let mut before = commits();
+            loop {
+                thread::sleep(QUIET);
+                let now = commits();
+                if now == before {
+                    break;
+                }
+                before = now;
+            }
             let y = 100.0 + f64::from(step * 37 % 400);
             setup.desktop.desktop().click(1, at(30.0, y));
             y
@@ -744,7 +764,17 @@ fn elements_of_an_app_get_what_the_user_does() {
             source.push_commit(version, part(change));
             pane.driver_mut().notify_changed();
         }
-        let wishes = turn_for(&mut pane, &mut source, PAUSE);
+        let mut wishes = turn_for(&mut pane, &mut source, PAUSE);
+        // Until the app has heard of everything.
+        loop {
+            let place =
+                |pane: &RemotePane<Wish>| pane.driver().list::<Task>(QUERY).unwrap().scroll_y();
+            let before = place(&pane);
+            wishes.extend(turn_for(&mut pane, &mut source, QUIET));
+            if place(&pane) == before {
+                break;
+            }
+        }
         if is_changed {
             first -= 3;
         }

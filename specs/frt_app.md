@@ -1,6 +1,6 @@
 # FRT: app library, V1
 
-**Status:** draft for discussion, 2026-12-23. Of the [order of work](#10-order-of-work), step A1 is implemented ([results](../plans/app_a1_results.md)), and the beginning of A2 ([results](../plans/app_a2_results.md)). The rest is not.
+**Status:** draft for discussion, 2026-12-23. Of the [order of work](#10-order-of-work), steps A1 ([results](../plans/app_a1_results.md)) and A2 ([results](../plans/app_a2_results.md)) are implemented. The rest is not.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 7 and 8. Everything visible is in the [UI document](frt_ui.md).
 **Based on:** measurements of the implemented parts ([appendix A](#appendix-a-measurements)).
 **Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
@@ -316,6 +316,8 @@ Each area is separate, so two forms can be committed independently. Changes by k
 | Rejected | Shows the reason | Handle it |
 | Waiting for `done_when` | Shows "Waiting for Bob and Eva" after two seconds | Draw it differently |
 
+**`Confirmed` can be taken back in one case:** if the home of a space is lost and an owner [names another one](frt_sync.md#65-changing-the-home) without it. The app is told which changes are open again.
+
 **Repeating is off by default.** Whoever switches it on states that the checks in the command are complete. Such a command must have no effects outside of `tx`, because it can run several times. `frt check` lists commands that could be repeated but never check anything.
 
 ### 5.3 Undo
@@ -366,17 +368,55 @@ The library handles most of it. These cases reach the app, and the compiler dema
 
 ```rust
 #[frt::test]
-fn two_people_claim_the_same_task(t: &mut Test) {
-    let (ana, bob) = t.two_devices("Project X");
+fn two_people_claim_the_same_task(t: &mut Test) -> frt::Result<()> {
+    let (ana, bob) = t.two_devices("Project X");  // Ana's device is the home
+    let id = TaskId { space: ana.space, id: 1 };
+    ana.run(CreateTask { id, title: "Paint".into() })?;
+    t.settle();                                   // everything has arrived
+
     t.disconnect(&bob);
-    ana.run(ClaimTask { id: 1, me: ana.id });
-    bob.run(ClaimTask { id: 1, me: bob.id });
+    ana.run(ClaimTask { id, me: ana.id })?;
+    bob.run(ClaimTask { id, me: bob.id })?;
     t.connect(&bob);
     assert_eq!(t.conflicts(&bob).len(), 1);       // Ana was first
+    Ok(())
 }
 ```
 
-`t.shuffle()` repeats a test with other orders of messages, delays and crashes. Clicks and texts can be simulated through the element tree.
+**Each device has a real store with real keys,** and the devices exchange the real messages. Only the network and the clock are simulated. Time passes only when the test says so, so without `settle` the other device still shows the older rows.
+
+| Call | Does |
+| --- | --- |
+| `device(person)`, `two_devices(space)`, `invite(space, person, role)` | A person has one device. `invite` is a real join with a copy of all rows |
+| `run`, `table`, `read` of a device | The same as in the app |
+| `disconnect`, `connect`, `stop`, `start`, `wait(time)`, `settle()` | What the test wants to happen. `settle` lets time pass until nothing is on its way and nobody waits for a certain moment |
+| `conflicts(device)` | The commands that finally did not count, with their values and the reason. It settles before |
+| `state(device)` | The [state of the space](frt_sync.md). It settles before |
+| `set_role`, `remove` | What the home decides about a member |
+| `always(rule)` | A rule that is checked after every message |
+| `same_everywhere()` | All devices have the same rows. This happens at the end of each test by itself, after everybody is connected, unless the test calls `may_end_different()` |
+| `app::<Reports>(&ana)` | Another app at the same store, with the needs that it names. So a developer notices a missing right |
+
+**`#[frt::test]` runs each test 20 times,** `#[frt::test(runs = 1000)]` or `FRT_RUNS=1000` more often. The first run is always the simple one. In all others, something is disturbed: time passes between two lines, messages come later or twice, connections break for a moment, stores end and start again, and clocks are wrong by up to a day. Most runs disturb only a little.
+
+- **A disturbance never contradicts the test.** A device that the test has disconnected or stopped stays so. But between two lines, everything can happen: whoever needs that a message has not arrived yet must disconnect the device.
+- **`t.shuffle()`** in a test means that everything before it stays undisturbed.
+- **A run that fails is made as short as possible,** until each remaining disturbance is necessary. Its story says what happened, and how to repeat exactly this run:
+
+```text
+looks_whether_a_title_is_free failed in run 2 of 1000
+
+  Ana          create_task(id: TaskId { space: 1, id: 1 }, title: "Paint")   saved as 1
+  Ana -> Bob   log 1                                                         arrives 868 ms later
+  Bob          create_task(id: TaskId { space: 1, id: 2 }, title: "Paint")   saved as 1
+  assertion `left == right` failed: two tasks have the same title, left: 2, right: 1        tests/claims.rs:203
+
+Repeat: FRT_SEED=0x293038df cargo test looks_whether_a_title_is_free
+```
+
+**`frt test`** runs `cargo test`, shares the runs of a test between several processes, and writes a summary. `--runs 1000` and `--seed 0x293038df` do the same as the variables. The result does not depend on the number of processes.
+
+Clicks and texts will be simulated through the element tree.
 
 | Command | Does |
 | --- | --- |
@@ -463,3 +503,12 @@ All rows move here. If they keep their place in the list, it takes about half as
 **Compile time** of a small app after a change in `schema.sql`, or in its code: `cargo check` 0.2 s, a debug build 5.6 s. Nearly all of the latter is linking the 276 MB with debug information, on a network drive.
 
 **Not included:** bindings, layout, and the way between processes.
+
+**Through the channels,** with a store in its sandbox and 10,000 rows, measured on 2026-12-30 in a virtual machine on an i5-1240P ([results](../plans/app_a2_results.md#phase-h--measure-and-decide)):
+
+| | Median | p99 |
+| --- | --- | --- |
+| Read a row | 0.13 ms | 0.37 ms |
+| A command, until its row is in the `LiveTable` | 4 ms | 12 ms, of which the disk alone needs 6 to 9 ms |
+| The same without a disk | 1.6 ms | 6.7 ms |
+| `take` in the UI thread, waiting included | 0.16 ms | 0.3 to 2 ms |

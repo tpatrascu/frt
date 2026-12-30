@@ -1,7 +1,8 @@
 //! What the rules need from a database.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
+use crate::apply::Refusal;
 use crate::contact::Contact;
 use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
 use crate::envelope::HomeCheckpoint;
@@ -175,8 +176,9 @@ pub struct Records {
     pub removals: BTreeMap<DeviceKey, RemovedNotice>,
     /// Contacts of devices (`None` deletes).
     pub contacts: BTreeMap<DeviceKey, Option<Contact>>,
-    /// The numbers of own changes that have got their place in the log and did not apply.
-    pub refused: BTreeSet<u64>,
+    /// The own changes that have got their place in the log and did not apply, and why. A decision
+    /// about members has no reason.
+    pub refused: BTreeMap<u64, Option<Refusal>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

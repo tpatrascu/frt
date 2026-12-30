@@ -9,6 +9,12 @@ frt = { path = "{{frt}}/crates/frt" }
 [dev-dependencies]
 frt-test = { path = "{{frt}}/crates/frt-test" }
 
+# Tests with several devices make many signatures, which need very long without optimization.
+[profile.dev.package]
+curve25519-dalek = { opt-level = 3 }
+ed25519-dalek = { opt-level = 3 }
+sha2 = { opt-level = 3 }
+
 # `frt build` uses this one. It keeps only what the app can reach, so that the app asks for nothing
 # that it does not use.
 [profile.frt-package]

@@ -3,7 +3,8 @@
 
 use Action::*;
 use frt_broker::life::{
-    Action, AppAction, AppLife, AppPhase, Phase, Rules, StoreLife, longest_hidden,
+    Action, AppAction, AppLife, AppPhase, Phase, Rules, StoreLife, SyncAction, SyncLife,
+    longest_hidden,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -77,6 +78,72 @@ fn an_idle_store_stops_without_counting_as_a_failure() {
     now += SEC;
     assert_eq!(life.ended(1, "", now), [Start(2)]);
     assert_eq!((life.failures(), life.last_failure()), (0, None));
+}
+
+#[test]
+fn a_message_keeps_a_store_open_that_nobody_else_uses() {
+    let mut life = life();
+    let begin = Instant::now();
+    life.request(1, begin + SEC, begin);
+    life.ready(1, begin);
+    life.used(1, false, begin);
+    life.touched(1, begin + 100 * SEC);
+    // Not an earlier one, and not a store with a channel.
+    life.touched(0, begin + 110 * SEC);
+    assert_eq!(life.next_due(), Some(begin + 220 * SEC));
+    assert_eq!(life.tick(begin + 219 * SEC), []);
+    life.used(1, true, begin + 219 * SEC);
+    life.touched(1, begin + 220 * SEC);
+    assert_eq!(life.next_due(), None);
+    life.used(1, false, begin + 300 * SEC);
+    assert_eq!(life.tick(begin + 420 * SEC), [Stop(1)]);
+}
+
+#[test]
+fn the_sync_service_runs_while_it_is_wanted() {
+    let mut sync = SyncLife::new(Rules::default(), Arc::new(AtomicU64::new(0)));
+    let mut now = Instant::now();
+    assert_eq!(sync.want(false, now), []);
+    assert_eq!(sync.want(true, now), [SyncAction::Start(1)]);
+    // Asking again changes nothing.
+    assert_eq!(sync.want(true, now), []);
+    // It cannot begin, so it starts again: at once, and later with the pauses of a store.
+    assert_eq!(sync.failed(1, "no key".into(), now), []);
+    assert_eq!(sync.ended(1, "", now), [SyncAction::Start(2)]);
+    assert_eq!(sync.life().failure_of(1), Some("no key"));
+    assert_eq!(sync.closed(2, now), []);
+    assert_eq!(sync.ended(2, "crashed", now), []);
+    assert_eq!(sync.next_due(), Some(now + SEC));
+    now += SEC;
+    assert_eq!(sync.tick(now), [SyncAction::Start(3)]);
+    assert_eq!(sync.ready(3, now), []);
+    // Then it stays, however long nothing happens.
+    assert_eq!(sync.next_due(), None);
+    now += 1_000 * SEC;
+    assert_eq!(sync.closed(3, now), []);
+    assert_eq!(sync.ended(3, "crashed", now), [SyncAction::Start(4)]);
+    assert_eq!(sync.ready(4, now), []);
+
+    // When nobody is left, others have time to hear of it.
+    assert_eq!(sync.want(false, now), []);
+    assert_eq!(sync.tick(now + 119 * SEC), []);
+    assert_eq!(sync.want(true, now + 119 * SEC), []);
+    now += 200 * SEC;
+    assert_eq!(sync.want(false, now), []);
+    now += 120 * SEC;
+    assert_eq!(sync.tick(now), [SyncAction::Stop(4)]);
+    // Wanted again before its process has ended.
+    assert_eq!(sync.want(true, now), []);
+    assert_eq!(sync.want(false, now), []);
+    assert_eq!(sync.want(true, now), []);
+    assert_eq!(sync.ended(4, "", now), [SyncAction::Start(5)]);
+    // Not wanted while it starts: it still begins, and then ends after a while.
+    assert_eq!(sync.want(false, now), []);
+    assert_eq!(sync.ready(5, now), []);
+    assert_eq!(sync.tick(now + 120 * SEC), [SyncAction::Stop(5)]);
+    assert_eq!(sync.ended(5, "", now + 121 * SEC), []);
+    assert_eq!(sync.life().phase(), Phase::Stopped);
+    assert_eq!(sync.next_due(), None);
 }
 
 #[test]

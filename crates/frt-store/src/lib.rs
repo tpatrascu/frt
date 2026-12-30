@@ -22,6 +22,7 @@ mod lists;
 pub mod live;
 mod lives;
 mod message;
+pub mod outside;
 pub mod own;
 pub mod proto;
 pub mod reader;

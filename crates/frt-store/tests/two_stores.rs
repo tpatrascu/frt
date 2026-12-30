@@ -2,9 +2,11 @@
 
 mod stores;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use fdb::{Database, DbConfig};
 use frt_store::answer::Answer;
@@ -366,6 +368,62 @@ fn a_problem_of_this_device_is_over_after_a_pause() {
     world.assert_equal();
 }
 
+/// Without waiting for the signature, every one of these decisions would come too late.
+#[test]
+fn an_app_that_writes_all_the_time_does_not_prevent_decisions() {
+    let mut world = World::new(&[Role::Owner, Role::Writer]);
+    world.settle();
+    let app = world.devices[0].app();
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let writes = scope.spawn(|| {
+            let mut waiting = VecDeque::new();
+            let mut number = 0;
+            while !is_done.load(Ordering::Relaxed) {
+                number += 1;
+                let steps = vec![insert(SPACE, 1_000 + number, "x")];
+                waiting.push_back(app.submit(9, number, ChangeBatch { steps }).unwrap());
+                // So that there is always one that waits.
+                if waiting.len() > 4 {
+                    let answer = waiting.pop_front().unwrap().wait();
+                    assert!(
+                        matches!(answer, Ok(Submitted::Committed { .. })),
+                        "{answer:?}"
+                    );
+                }
+            }
+            number
+        });
+        thread::sleep(Duration::from_millis(50));
+        let decisions: Vec<_> = (0..20)
+            .map(|n| {
+                let role = if n % 2 == 0 {
+                    Role::Reader
+                } else {
+                    Role::Writer
+                };
+                let wish = Wish::SetRole {
+                    person: person(1).public(),
+                    role,
+                };
+                let draft = world.store(0).draft(SPACE, wish).unwrap();
+                // The way to the broker and back.
+                thread::sleep(Duration::from_millis(5));
+                world.store(0).decide(draft.clone(), draft.sign(&person(0)))
+            })
+            .collect();
+        // First, or the other thread would go on after a failure.
+        is_done.store(true, Ordering::Relaxed);
+        assert!(writes.join().unwrap() > 20);
+        for decision in decisions {
+            assert!(
+                matches!(decision, Ok(Decision::Saved { .. })),
+                "{decision:?}"
+            );
+        }
+    });
+}
+
 fn govern(world: &World, at: usize, wish: Wish) -> Decision {
     let decision = world.store(at).govern(SPACE, &wish, &person(at));
     decision.unwrap()
@@ -507,18 +565,23 @@ fn the_host_learns_what_is_new() {
         SyncEvent::Members {
             space: SPACE,
             members,
+            invited_until: None,
+            is_removed: false,
         },
         SyncEvent::Partners {
             space: SPACE,
             tags,
             contacts,
+            removed,
+            invited_until: None,
+            host: None,
         },
     ] = &news[..]
     else {
         panic!("{news:?}");
     };
     assert_eq!(members.len(), 2);
-    assert_eq!((tags.len(), contacts.len()), (1, 0));
+    assert_eq!((tags.len(), contacts.len(), removed.len()), (1, 0, 0));
     let state = world.state(1, SPACE);
     assert_eq!(state.devices.len(), 1);
     assert_eq!(state.devices[0].device, world.device(0));
@@ -555,6 +618,74 @@ fn the_host_learns_what_is_new() {
     // The same again is nothing new.
     world.store(0).set_reachable(key, vec![address]);
     assert_eq!(world.settle(), 0);
+}
+
+/// Whoever has the connections can answer for a store that has ended, and needs to know who else can
+/// come.
+#[test]
+fn a_store_that_ends_leaves_what_others_ask_for() {
+    let mut world = World::new(&[Role::Writer, Role::Writer]);
+    let key = ConnectionKey([9; 32]);
+    for at in 0..3 {
+        world.store(at).set_reachable(key, vec![]);
+    }
+    world.link(0, 1);
+    world.link(0, 2);
+    world.settle();
+    world.news(0);
+    let haves = world.store(0).last_haves().unwrap();
+    let Message::Have(before) = &haves[&SPACE].message else {
+        panic!("{haves:?}");
+    };
+    haves[&SPACE].verify().unwrap();
+    world.commit(0, vec![insert(SPACE, 1, "x")]);
+    // The others hear of it at once, and only then does the pause begin.
+    world.wait(0);
+    // Nobody has heard of this one yet, so the last word has to wait.
+    world.commit(0, vec![insert(SPACE, 2, "y")]);
+    assert!(world.store(0).last_haves().unwrap().is_empty());
+    world.store(0).hurry();
+    world.wait(0);
+    let haves = world.store(0).last_haves().unwrap();
+    let Message::Have(after) = &haves[&SPACE].message else {
+        panic!("{haves:?}");
+    };
+    assert_eq!(after.log_number, before.log_number + 2);
+    world.settle();
+    world.assert_equal();
+
+    // Somebody else has the connections now.
+    world.news(0);
+    world.store(0).connect_anew();
+    let news = world.news(0);
+    let told = |event: &SyncEvent| matches!(event, SyncEvent::Partners { space: SPACE, .. });
+    assert!(news.iter().any(told), "{news:?}");
+    assert!((world.state(0, SPACE).devices.iter()).all(|device| !device.connected));
+    world.link(0, 1);
+
+    // Who was removed can still be told, and whom to expect with an invitation is known.
+    let wish = Wish::RemoveMember { person: key_of(2) };
+    assert!(matches!(govern(&world, 0, wish), Decision::Saved { .. }));
+    let last = world.news(0).into_iter().rfind(told).unwrap();
+    let SyncEvent::Partners {
+        removed, contacts, ..
+    } = last
+    else {
+        unreachable!()
+    };
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].device, world.device(2));
+    assert_eq!(removed[0].connection, Some(key));
+    removed[0].notice.verify().unwrap();
+    let new = invitation(Role::Writer);
+    let expires = new.expires;
+    world.store(0).invite(SPACE, new).unwrap();
+    let news = world.news(0);
+    assert!(news.iter().any(|event| matches!(event,
+        SyncEvent::Partners { invited_until: Some(until), .. } if *until == expires)));
+    assert!(news.iter().any(|event| matches!(event,
+        SyncEvent::Members { invited_until: Some(until), .. } if *until == expires)));
 }
 
 /// An app finds its change in the state by this number, also if it has to ask again.
@@ -686,6 +817,7 @@ fn invitation(role: Role) -> NewInvitation {
             app: "Tasks".into(),
             database: "tasks".into(),
             schema_hash: [2; 32],
+            version: 1,
         },
         connection: ConnectionKey([3; 32]),
         addresses: Vec::new(),

@@ -14,6 +14,7 @@ use fdb::{
     Action, CancelToken, DataType, Database, DbConfig, InMemoryViewOptions, RightsStatement,
     SqlResult, SqlSession, StatementKind, VacuumStep, ViewReader, ViewRows,
 };
+use frt_sync::apply::Refusal;
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{
     CryptoError, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, SpaceTag,
@@ -22,10 +23,14 @@ use frt_sync::errors::{Error as SyncError, Result as SyncResult};
 use frt_sync::governance::DeviceRecord;
 pub use frt_sync::governance::Role;
 use frt_sync::identity::DeviceCert;
+use frt_sync::join::{preview_space, purge_space};
 use frt_sync::message::{JoinResponse, RemovedNotice, SnapshotRequest};
 use frt_sync::ordered::{Computed, Member};
+use frt_sync::outside::Outside;
 use frt_sync::schema::{IndexNo, TableNo};
-use frt_sync::snapshot::{Answer as CopyAnswer, SnapshotDonor, unfinished_joins};
+use frt_sync::snapshot::{
+    Answer as CopyAnswer, SnapshotDonor, SnapshotReceiver, forget_join, unfinished_joins,
+};
 use frt_sync::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
 };
@@ -287,6 +292,32 @@ struct Dead {
     commits: u64,
 }
 
+/// After so many new rows in a table, statements are prepared again, and then each time their number
+/// has doubled. With fewer rows, it does not matter how they are found.
+const GROWN_ROWS: u64 = 64;
+
+/// New rows in each table since [`Own::renew_plans`], and at which number the plans are renewed next.
+#[derive(Default)]
+struct Grown(BTreeMap<TableNo, (u64, u64)>);
+
+impl Grown {
+    /// Whether a table has now grown so much that other plans can be better.
+    fn count(&mut self, changes: &[RowChange]) -> bool {
+        let mut much = false;
+        for change in changes {
+            if change.old.is_none() && change.new.is_some() {
+                let (rows, due) = self.0.entry(change.table).or_insert((0, GROWN_ROWS));
+                *rows += 1;
+                if rows >= due {
+                    *due *= 2;
+                    much = true;
+                }
+            }
+        }
+        much
+    }
+}
+
 /// Held while rights change.
 struct Alone<'a> {
     /// Only `None` while this is dropped.
@@ -346,6 +377,7 @@ pub(crate) struct Own {
     must_reopen: OnceLock<String>,
     writer: OnceLock<Weak<Writer>>,
     dead: Mutex<Dead>,
+    grown: Mutex<Grown>,
     /// See [`Own::plans`].
     plans: AtomicU64,
     /// The number of the last view for a live query.
@@ -481,6 +513,7 @@ impl Own {
             must_reopen: OnceLock::new(),
             writer: OnceLock::new(),
             dead: Mutex::default(),
+            grown: Mutex::default(),
             plans: AtomicU64::new(0),
             views: AtomicU64::new(0),
             write_hook: Mutex::new(None),
@@ -1051,12 +1084,14 @@ impl Own {
     }
 
     /// Changes when a statement that was prepared before could be computed faster now, because fdb
-    /// chooses indexes only while preparing it.
+    /// chooses indexes only while preparing it. An app is installed while its tables are empty, and
+    /// then fdb can choose an index that finds all rows of a space for a single key.
     pub(crate) fn plans(&self) -> u64 {
         self.plans.load(Ordering::Acquire)
     }
 
     pub(crate) fn renew_plans(&self) {
+        *lock(&self.grown) = Grown::default();
         self.plans.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1219,6 +1254,79 @@ impl Own {
         self.observe_write(unfinished_joins(&self.store, &self.folder))
     }
 
+    /// How many rows a space has. Reads all of them.
+    pub(crate) fn count_rows(&self, space: u64) -> SyncResult<u64> {
+        Ok(preview_space(&self.store, space, "")?.approx_rows)
+    }
+
+    // Spaces that are not here. Only their own thread calls these, except `leave_space`.
+
+    pub(crate) fn outside(&self) -> SyncResult<BTreeMap<u64, Outside>> {
+        self.store.outside()
+    }
+
+    pub(crate) fn set_outside(&self, space: u64, record: Option<&Outside>) -> SyncResult<()> {
+        self.writable()?;
+        self.observe_write(self.store.set_outside(space, record))
+    }
+
+    /// From now on, the space is not here anymore. Only the thread that writes calls this.
+    pub(crate) fn leave_space(&self, space: u64, record: &Outside) -> SyncResult<()> {
+        self.save(&[], || self.store.leave(space, record))
+    }
+
+    /// Delete everything of a space that is not here anymore, unless `stop` is set.
+    pub(crate) fn delete_space(&self, space: u64, stop: &AtomicBool) -> SyncResult<()> {
+        self.writable()?;
+        let deleted = purge_space(&self.store, space, &mut |table, rows| {
+            *lock(&self.dead).rows.entry(table).or_default() += rows as u64;
+            self.go_on_unless(stop)
+        });
+        self.observe_write(deleted.map(drop))
+    }
+
+    /// Begin to receive the copy of a space, or continue.
+    pub(crate) fn receive_copy(&self, response: JoinResponse) -> SyncResult<SnapshotReceiver> {
+        self.writable()?;
+        let secret = self.identity.secret();
+        let opened = SnapshotReceiver::open(&self.store, &self.folder, secret, response);
+        self.observe_write(opened)
+    }
+
+    /// Turn a complete copy into the space, unless `stop` is set.
+    pub(crate) fn finish_copy(
+        &self,
+        receiver: SnapshotReceiver,
+        stop: &AtomicBool,
+    ) -> SyncResult<()> {
+        self.writable()?;
+        let mut on_portion = |_, _| self.go_on_unless(stop);
+        let finished = receiver.finish(&self.store, Some(&mut on_portion));
+        self.observe_write(finished.map(drop))?;
+        // All its rows are new, and [`Own::save`] has not counted them.
+        self.renew_plans();
+        Ok(())
+    }
+
+    pub(crate) fn give_up_join(
+        &self,
+        space: u64,
+        receiver: Option<SnapshotReceiver>,
+    ) -> SyncResult<()> {
+        self.writable()?;
+        self.observe_write(match receiver {
+            Some(receiver) => receiver.give_up(&self.store),
+            None => forget_join(&self.store, &self.folder, space),
+        })
+    }
+
+    fn go_on_unless(&self, stop: &AtomicBool) -> SyncResult<()> {
+        if stop.load(Ordering::Acquire) {
+            return Err(SyncError::Stopped);
+        }
+        self.writable()
+    }
+
     /// Saving a batch or creating a space takes several calls into fdb. Stop
     /// between them, but never turn a completed commit into a failure.
     fn guarded_tx(&self, space: u64) -> FdbTx<'_> {
@@ -1332,6 +1440,9 @@ impl Own {
         self.doubtful.store(false, Ordering::Release);
         self.count_dead(difference);
         lock(&self.dead).commits += 1;
+        if result.is_ok() && lock(&self.grown).count(difference) {
+            self.plans.fetch_add(1, Ordering::AcqRel);
+        }
         result
     }
 
@@ -1511,7 +1622,7 @@ pub(crate) struct ExchangeTx<'a> {
 }
 
 impl ExchangeTx<'_> {
-    pub(crate) fn refused(&self) -> SyncResult<Vec<u64>> {
+    pub(crate) fn refused(&self) -> SyncResult<BTreeMap<u64, Option<Refusal>>> {
         self.tx.refused()
     }
 }

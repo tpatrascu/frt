@@ -5,7 +5,8 @@
 //! before touching any space state or per-device flood quota.
 //!
 //! Space messages carry an epoch-bound [`SpaceTag`] rather than a plaintext `space: u64` (except
-//! for the join handshake messages `JoinRequest`/`JoinResponse` and the signed `RemovedNotice`).
+//! for those of a join, `JoinRequest`, `Preview` and `JoinResponse`, and the signed `LeaveRequest` and
+//! `RemovedNotice`).
 //! The parts of a snapshot are encrypted before they get here.
 //! Because `Changes` and `Entries` carry encrypted [`Envelope`]s and home-signed [`OrderBatch`]es,
 //! decoding a [`WireMessage`] requires no [`Schema`](crate::schema::Schema).
@@ -15,8 +16,8 @@ use std::collections::BTreeMap;
 use crate::change::{MAX_CHANGE_BYTES, Malformed, Reader, Writer};
 use crate::contact::Contact;
 use crate::crypto::{
-    CryptoError, DOMAIN_REMOVED_NOTICE, DOMAIN_WIRE_MESSAGE, DeviceKey, DeviceSecret, PersonKey,
-    PersonSecret, Signature, SpaceTag,
+    CryptoError, DOMAIN_LEAVE_REQUEST, DOMAIN_REMOVED_NOTICE, DOMAIN_WIRE_MESSAGE, DeviceKey,
+    DeviceSecret, PersonKey, PersonSecret, Signature, SpaceTag,
 };
 use crate::envelope::{
     ENVELOPE_HEADER_LEN, Envelope, EpochKeyPackage, HomeCheckpoint, OrderBatch, WrappedKey,
@@ -124,6 +125,8 @@ pub enum Message {
     Contacts(Contacts),
     SnapshotRequest(SnapshotRequest),
     SnapshotPart(SnapshotPart),
+    Preview(Preview),
+    LeaveRequest(LeaveRequest),
 }
 
 /// What a device has safely on its disk. Whoever gets it answers with what is missing.
@@ -234,6 +237,84 @@ impl JoinResponse {
     }
 }
 
+/// The answer to a [`JoinRequest`] that only looks. The name of the space is in the invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Preview {
+    pub space: u64,
+    pub members: u32,
+    /// How many rows would be copied.
+    pub rows: u64,
+}
+
+/// A device asks to be removed. It cannot remove itself, because it would make the key that shuts it
+/// out. An owner's device carries it out, or another one of the same person.
+///
+/// Signed by the person of the device, and it holds forever: a device that has left cannot come back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaveRequest {
+    pub space: u64,
+    pub person: PersonKey,
+    pub device: DeviceKey,
+    pub sig: Signature,
+}
+
+impl LeaveRequest {
+    pub const ENCODED_LEN: usize = LENGTH + 8 + 32 + 32 + SIG_LEN;
+
+    fn signable_bytes(space: u64, person: PersonKey, device: DeviceKey) -> Vec<u8> {
+        [&space.to_le_bytes()[..], &person.0, &device.0].concat()
+    }
+
+    pub fn sign(person: &PersonSecret, space: u64, device: DeviceKey) -> Self {
+        let body = Self::signable_bytes(space, person.public(), device);
+        Self {
+            space,
+            person: person.public(),
+            device,
+            sig: person.sign(DOMAIN_LEAVE_REQUEST, &body),
+        }
+    }
+
+    /// Only the signature, not whether the device belongs to `person`.
+    pub fn verify(&self) -> Result<(), CryptoError> {
+        let body = Self::signable_bytes(self.space, self.person, self.device);
+        self.person.verify(DOMAIN_LEAVE_REQUEST, &body, &self.sig)
+    }
+
+    pub fn write_to(&self, out: &mut Writer) {
+        out.length(Self::ENCODED_LEN - LENGTH);
+        out.long(self.space);
+        out.bytes(&self.person.0);
+        out.bytes(&self.device.0);
+        out.bytes(&self.sig.0);
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Writer(Vec::new());
+        self.write_to(&mut out);
+        out.0
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
+        let mut input = Reader(bytes);
+        let request = Self::read_from(&mut input)?;
+        input.end()?;
+        Ok(request)
+    }
+
+    pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let mut rec = input.record()?;
+        let request = Self {
+            space: rec.long()?,
+            person: PersonKey(rec.array()?),
+            device: DeviceKey(rec.array()?),
+            sig: Signature(rec.array()?),
+        };
+        rec.end()?;
+        Ok(request)
+    }
+}
+
 /// Tells a device that it was removed. Signed by whoever has decided that: an owner, or the person
 /// of the device.
 ///
@@ -323,7 +404,11 @@ impl Message {
             Message::Contacts(contacts) => Some(contacts.space_tag),
             Message::SnapshotRequest(request) => Some(request.space_tag),
             Message::SnapshotPart(part) => Some(part.space_tag),
-            Message::JoinRequest(_) | Message::JoinResponse(_) | Message::RemovedNotice(_) => None,
+            Message::JoinRequest(_)
+            | Message::JoinResponse(_)
+            | Message::RemovedNotice(_)
+            | Message::Preview(_)
+            | Message::LeaveRequest(_) => None,
         }
     }
 
@@ -414,6 +499,16 @@ impl Message {
                 out.blob(&part.bytes);
                 9u16
             }
+            Message::Preview(preview) => {
+                out.long(preview.space);
+                out.long(preview.members.into());
+                out.long(preview.rows);
+                10u16
+            }
+            Message::LeaveRequest(request) => {
+                request.write_to(out);
+                11u16
+            }
         };
         let mut message = Writer(Vec::with_capacity(2 + LENGTH + content.0.len()));
         message.number(case);
@@ -443,6 +538,17 @@ impl Message {
             7 => Message::Contacts(Contacts::decode(input)?),
             8 => Message::SnapshotRequest(SnapshotRequest::decode(input)?),
             9 => Message::SnapshotPart(SnapshotPart::decode(input)?),
+            10 => {
+                let (space, members) = (input.long()?, input.long()?);
+                Message::Preview(Preview {
+                    space,
+                    members: members
+                        .try_into()
+                        .map_err(|_| Malformed::WrongNumber(members))?,
+                    rows: input.long()?,
+                })
+            }
+            11 => Message::LeaveRequest(LeaveRequest::read_from(input)?),
             other => return Err(Malformed::UnknownMessage(other)),
         };
         content.end()?;
@@ -864,6 +970,16 @@ mod tests {
                 total: 13,
                 bytes: vec![1, 2, 3],
             }),
+            Message::Preview(Preview {
+                space: 7,
+                members: 3,
+                rows: 100_000,
+            }),
+            Message::LeaveRequest(LeaveRequest::sign(
+                &PersonSecret::from_seed([2; 32]),
+                7,
+                DeviceKey([3; 32]),
+            )),
         ];
 
         msgs.into_iter()

@@ -7,9 +7,9 @@
 use std::io;
 
 use frt_sync::crypto::{DeviceKey, DeviceSecret, PersonKey, SpaceTag};
-use frt_sync::decide::{Signed, Wish};
+use frt_sync::decide::{Signed, Wish, admitting};
 use frt_sync::governance::{Role, SignedGovOp};
-use frt_sync::identity::DeviceCert;
+use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::RemovedNotice;
 
 use crate::person::Person;
@@ -96,6 +96,12 @@ pub(crate) struct Missing {
     pub removed: Vec<Vec<u8>>,
 }
 
+/// The arguments of `Decide`.
+pub(crate) struct Signatures {
+    pub ops: Vec<Vec<u8>>,
+    pub notices: Vec<Vec<u8>>,
+}
+
 /// Sign what the user has decided about `space`, for the database with this device key.
 pub(crate) fn sign(
     person: &Person,
@@ -103,7 +109,7 @@ pub(crate) fn sign(
     space: u64,
     wish: &Wish,
     missing: &Missing,
-) -> io::Result<(Vec<u8>, Vec<Vec<u8>>)> {
+) -> io::Result<Signatures> {
     let wrong = |text: &str| io::Error::other(format!("the store wants a signature for {text}"));
     let new_tag = (missing.new_tag.as_deref())
         .map(|tag| tag.try_into().map(SpaceTag))
@@ -130,14 +136,39 @@ pub(crate) fn sign(
     let notices = removed
         .iter()
         .map(|&gone| person.removed(space, gone).encode());
-    Ok((op.encode(), notices.collect()))
+    Ok(Signatures {
+        ops: vec![op.encode()],
+        notices: notices.collect(),
+    })
+}
+
+/// Sign that a device joins, because the user has invited somebody with this role. The store says
+/// only the number of the first change, and whether the person is new.
+pub(crate) fn admit(
+    person: &Person,
+    device: &DeviceSecret,
+    request: &JoinRequest,
+    role: Role,
+    number: u64,
+    adds_member: bool,
+) -> Signatures {
+    let ops = admitting(&request.cert, role, adds_member).into_iter();
+    let ops = ops.zip(number..).map(|(op, number)| {
+        let op = person.decide(request.space, device.public(), number, op);
+        op.encode()
+    });
+    Signatures {
+        ops: ops.collect(),
+        notices: vec![],
+    }
 }
 
 /// The other end of it, in the store.
-pub(crate) fn signed(op: &[u8], notices: &[Vec<u8>]) -> Result<Signed, String> {
+pub(crate) fn signed(ops: &[Vec<u8>], notices: &[Vec<u8>]) -> Result<Signed, String> {
+    let ops = ops.iter().map(|op| SignedGovOp::decode(op));
     let notices = notices.iter().map(|notice| RemovedNotice::decode(notice));
     Ok(Signed {
-        ops: vec![SignedGovOp::decode(op).map_err(|err| err.to_string())?],
+        ops: (ops.collect::<Result<_, _>>()).map_err(|err| err.to_string())?,
         removed: notices
             .collect::<Result<_, _>>()
             .map_err(|err| err.to_string())?,

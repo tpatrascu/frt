@@ -78,7 +78,7 @@ fn cstr_path(p: &std::path::Path) -> CString {
 }
 
 /// Attempt to connect to an abstract Unix socket `@<name>`.
-fn try_abstract_unix_connect(name: &str) -> Result<(), i32> {
+pub fn try_abstract_unix_connect(name: &str) -> Result<(), i32> {
     let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
@@ -107,7 +107,7 @@ fn try_abstract_unix_connect(name: &str) -> Result<(), i32> {
 }
 
 /// Attempt a loopback IPv4 TCP connection to `127.0.0.1:<port>`.
-fn try_tcp_loopback_connect(port: u16) -> Result<(), i32> {
+pub fn try_tcp_loopback_connect(port: u16) -> Result<(), i32> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error().raw_os_error().unwrap_or(0));
@@ -520,7 +520,9 @@ pub fn attack_handles(ctx: &AttackContext, profile: Profile, report: &mut Report
         // itself rather than only `SO_PASSRIGHTS = 0` on the peer socket!).
         let rc = unsafe { libc::sendmsg(ctx.channel_fd, &msg, libc::MSG_NOSIGNAL) };
         report.expect_errno("sendmsg(SCM_RIGHTS, channel_fd)", rc, &[libc::EPERM]);
-
+    }
+    // The sync service needs `sendmsg` for UDP. There, only the other side of the channel refuses.
+    if !matches!(profile, Profile::Store | Profile::Sync) {
         let rc_badfd = unsafe { libc::sendmsg(-1, &msg, libc::MSG_NOSIGNAL) };
         report.expect_errno("sendmsg(-1) [Filter 2 check]", rc_badfd, &[libc::EPERM]);
     }

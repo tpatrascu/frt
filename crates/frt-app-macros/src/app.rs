@@ -64,7 +64,7 @@ fn databases() -> syn::Result<(Vec<TokenStream>, TokenStream)> {
 ///
 /// `frt build` reads the same file strictly, and names every mistake with its line. So whatever is
 /// not understood here is left out.
-fn names(text: &str) -> Vec<(String, String)> {
+pub fn names(text: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let mut database = None;
     for line in text.lines().map(str::trim) {

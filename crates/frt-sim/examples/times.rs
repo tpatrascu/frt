@@ -1070,6 +1070,7 @@ fn join_bench(setup: &Setup) -> Result<()> {
                     app: "Bench".into(),
                     database: "bench".into(),
                     schema_hash: [2; 32],
+                    version: 1,
                 },
                 connection: ConnectionSecret::from_seed([3; 32]).public(),
                 addresses: vec![],

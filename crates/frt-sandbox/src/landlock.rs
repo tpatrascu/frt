@@ -65,7 +65,7 @@ pub const LIB_DIR_RIGHTS: u64 = FS_READ_FILE | FS_READ_DIR | FS_EXECUTE;
 pub const PACKAGE_DIR_RIGHTS: u64 = FS_READ_FILE | FS_READ_DIR;
 /// Rights for the single target executable (`/app/bin/app` or `/store/bin/store`).
 pub const TARGET_EXE_RIGHTS: u64 = FS_READ_FILE | FS_EXECUTE;
-/// Read-write database directory rights for `Profile::Store` (`/db`).
+/// Rights in the own directory of a service (`/db` or `/sync`).
 ///
 /// Explicitly omits `FS_EXECUTE`, `FS_IOCTL_DEV`, and special-node creation (`MAKE_CHAR`,
 /// `MAKE_BLOCK`, `MAKE_SOCK`, `MAKE_FIFO`, `MAKE_SYM`).
@@ -103,8 +103,7 @@ pub struct LandlockConfig {
     pub target_exe: PathBuf,
     /// Read-only directories allowed `READ_FILE | READ_DIR` (e.g. `/app`).
     pub read_only_dirs: Vec<PathBuf>,
-    /// Read-write directories allowed [`STORE_DB_DIR_RIGHTS`] (used for [`Profile::Store`] and
-    /// [`Profile::Server`]).
+    /// Read-write directories allowed [`STORE_DB_DIR_RIGHTS`] (only for services).
     pub read_write_dirs: Vec<PathBuf>,
     /// Whether to include the standard system dynamic-loader paths (`/usr/lib`, `/usr/lib64`,
     /// `/etc/ld.so.cache`, `/dev/null`).
@@ -280,10 +279,14 @@ pub fn apply(cfg: &LandlockConfig) -> io::Result<u32> {
         ));
     }
 
-    if !cfg.read_write_dirs.is_empty() && !matches!(cfg.profile, Profile::Store | Profile::Server) {
+    let may_write = matches!(
+        cfg.profile,
+        Profile::Store | Profile::Server | Profile::Sync
+    );
+    if !cfg.read_write_dirs.is_empty() && !may_write {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "read-write Landlock directories are only permitted for Profile::Store and Profile::Server",
+            "only services may have directories in which they can write",
         ));
     }
 

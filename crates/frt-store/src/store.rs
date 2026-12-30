@@ -6,12 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use fdb::DbConfig;
+use frt_sync::apply::Refusal;
 use frt_sync::contact::Address;
 use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey};
-use frt_sync::decide::{Draft, Signed, Signer, Wish};
+use frt_sync::decide::{Admission, Draft, Signed, Signer, Wish};
 use frt_sync::identity::{Invitation, JoinRequest};
 use frt_sync::join::NewInvitation;
-use frt_sync::message::JoinResponse;
+use frt_sync::message::{JoinResponse, JoinStatus, LeaveRequest, Message, WireMessage};
+use frt_sync::outside::CannotLeave;
 
 use crate::app::{App, Package, Shared};
 use crate::batch::MAX_ROW_BYTES;
@@ -20,6 +22,7 @@ use crate::follow::Follower;
 use crate::grant::{AppId, Grant};
 use crate::housekeeping::{Held, Housekeeping, Housekept, Times};
 use crate::limits::Rate;
+use crate::outside::Stage;
 use crate::own::{Identity, Own, Role, TestSpace, UnlimitedJob, WriteHook};
 use crate::reader::Reader;
 use crate::schema::StoreSchema;
@@ -374,6 +377,60 @@ impl Store {
         Ok(self.sync.admit(request, signer)?)
     }
 
+    /// What to do with a request to join, if the signer is in another process. `None` if there is no
+    /// such space.
+    pub fn admission(&self, request: JoinRequest) -> Result<Option<Admission>> {
+        Ok(self.sync.admission(request)?)
+    }
+
+    /// Send the answer to a request to join, as [`SyncEvent::Answer`](crate::sync::SyncEvent::Answer).
+    pub fn answer(&self, to: DeviceKey, response: JoinResponse) {
+        let space = response.space;
+        self.sync.answer(space, to, Message::JoinResponse(response));
+    }
+
+    /// Answer a request to join with no, as [`Store::answer`]. Nobody says why.
+    pub fn turn_away(&self, request: &JoinRequest) {
+        let response = JoinResponse {
+            space: request.space,
+            status: JoinStatus::Refused,
+            home: self.sync.own().identity().device(),
+            key_package: None,
+            checkpoint: None,
+        };
+        self.answer(request.cert.device, response);
+    }
+
+    /// Ask what a space is, without joining it. [`Stage::Preview`](crate::outside::Stage) or
+    /// `Refused` comes as an event, or nothing as long as nobody can be reached.
+    pub fn look(&self, invitation: Invitation) -> Result<()> {
+        Ok(self.sync.look_at_invitation(invitation)?)
+    }
+
+    /// Get the space of this invitation, for as long as it takes. It goes on when the store is opened
+    /// again. How far it is comes as events, see [`Stage`](crate::outside::Stage).
+    pub fn join(&self, invitation: Invitation) -> Result<()> {
+        Ok(self.sync.join(invitation)?)
+    }
+
+    /// Leave a space, or give up looking at it or joining it. From now on it is not here anymore, with
+    /// all changes that nobody else has got. If somebody else had removed this device, only the
+    /// copy is deleted. The request is signed by the person of this device.
+    pub fn leave(&self, request: LeaveRequest) -> Result<std::result::Result<(), CannotLeave>> {
+        Ok(self.sync.leave(request)?)
+    }
+
+    /// The device that has invited this one to a space says no.
+    pub fn refused(&self, space: u64) {
+        self.sync.outside().refused(&self.sync, space);
+    }
+
+    /// All spaces that are not here, or not quite yet, and how far they are.
+    pub fn outside(&self) -> BTreeMap<u64, Stage> {
+        let seen = self.sync.outside().all_seen().into_iter();
+        seen.map(|(space, seen)| (space, seen.stage)).collect()
+    }
+
     /// Copies of spaces that this device had begun to fetch when the store was opened. They can
     /// continue once it is closed. Everything else that was left of them is deleted.
     pub fn unfinished_joins(&self) -> &[JoinResponse] {
@@ -408,6 +465,25 @@ impl Store {
         self.sync.set_reachable(key, addresses);
     }
 
+    /// Somebody else makes the connections from now on, and knows nothing yet. All devices are
+    /// [lost](Store::lost), and [`SyncEvent::Partners`](crate::sync::SyncEvent::Partners) comes again
+    /// for each space.
+    pub fn connect_anew(&self) {
+        self.sync.connect_anew();
+    }
+
+    /// The store is about to end, so do at once what waits for a better moment.
+    pub fn hurry(&self) {
+        self.sync.hurry();
+    }
+
+    /// What this device has of each space, signed. Whoever has the connections can show it to others
+    /// while the store does not run. A space is missing if something in it still waits. Waits for
+    /// the thread that writes.
+    pub fn last_haves(&self) -> Result<BTreeMap<u64, WireMessage>> {
+        Ok(self.sync.last_haves()?)
+    }
+
     /// Do everything whose time has come. The store does this by itself, except with
     /// [`Clock::Manual`].
     pub fn sync_now(&self) {
@@ -415,10 +491,28 @@ impl Store {
     }
 
     /// Whether the exchange has nothing to do until somebody calls the store, or until the time of
-    /// something comes. Only for tests.
-    #[doc(hidden)]
+    /// something comes.
     pub fn sync_is_quiet(&self) -> bool {
         self.sync.is_quiet()
+    }
+
+    /// When [`Store::sync_now`] has something to do next, as unix time in milliseconds of this
+    /// device. Only for tests with [`Clock::Manual`], once [`Store::sync_is_quiet`].
+    #[doc(hidden)]
+    pub fn next_sync_ms(&self) -> Option<u64> {
+        self.sync.next_ms()
+    }
+
+    /// How often statements had to be prepared again. Only for tests.
+    #[doc(hidden)]
+    pub fn plans(&self) -> u64 {
+        self.own.plans()
+    }
+
+    /// Why each own change in [`SpaceState::refused`] did not apply at its final place. A decision
+    /// about members has no reason. Waits for the thread that writes.
+    pub fn refusals(&self, space: u64) -> Result<BTreeMap<u64, Option<Refusal>>> {
+        Ok(self.sync.refusals(space)?)
     }
 
     /// `None` if there is no such space.

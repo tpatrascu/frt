@@ -8,6 +8,7 @@ mod new;
 mod package;
 mod program;
 mod terminal;
+mod test;
 
 use std::process::ExitCode;
 
@@ -17,6 +18,9 @@ frt build                 Compile an app, find out what it needs, and sign its p
           --locked        Fail if frt.lock or Cargo.lock is not up to date
           --again         Replace a package of the same version, or make one of a lower one
           --verify <file> Compare this package with the source, and write nothing
+frt test [<name>]         Run the tests of an app, with several processes for those with devices
+         --runs <number>  How many orders each of them tries
+         --seed <seed>    Only the order that has failed
 frt key show              Show the key that your packages are signed with, not its secret
 frt key new [--password]  Create the key. The first `frt build` does this too
 frt key backup            Write the key as 24 words, to keep on paper
@@ -43,6 +47,7 @@ fn main() -> ExitCode {
         }
         ["new", rest @ ..] => new::run(rest),
         ["build", rest @ ..] => build::run(rest),
+        ["test", rest @ ..] => test::run(rest),
         ["key", rest @ ..] => key::run(rest),
         [other, ..] => Err(format!("there is no command `{other}`\n\n{HELP}")),
     })

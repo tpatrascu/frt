@@ -1273,9 +1273,13 @@ dependencies = [
 name = "frt-net"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "frt-ipc",
+ "frt-ipc-gen",
  "frt-sync",
  "getrandom 0.4.4",
  "iroh",
+ "libc",
  "n0-watcher",
  "netwatch",
  "socket2",
@@ -1293,6 +1297,7 @@ dependencies = [
  "frt-items",
  "getrandom 0.4.4",
  "libc",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1353,6 +1358,7 @@ dependencies = [
  "frt-shell",
  "frt-store",
  "frt-sync",
+ "frt-test",
  "frt-ui",
  "libc",
  "masonry",
@@ -1394,8 +1400,13 @@ dependencies = [
 name = "frt-test"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "fdb",
  "frt-app",
+ "frt-app-macros",
  "frt-app-schema",
+ "frt-items",
+ "frt-package",
  "frt-store",
  "frt-sync",
 ]

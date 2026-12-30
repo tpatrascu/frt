@@ -1,6 +1,6 @@
 # FRT: sandbox, V1
 
-**Status:** App, App+JIT, and Store profiles, `frt-launch`, and `frt-escape` implemented and verified in step B1 ([results](../plans/sandbox_broker_b1_results.md)), 2026-12-26. GPU, sync service, UI service, and connector profiles follow with those services.
+**Status:** App, App+JIT, and Store profiles, `frt-launch`, and `frt-escape` implemented and verified in step B1 ([results](../plans/sandbox_broker_b1_results.md)), 2026-12-26. The sync service has its profile since step Y3 ([results](../plans/sync_y3_results.md#f--sandbox-and-broker)), 2026-12-29. GPU, UI service, and connector profiles follow with those services.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 3.3 to 3.5.
 **Based on:** B1 implementation and measurements on this machine ([appendix A](#appendix-a-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 9](#9-decided).
@@ -51,7 +51,7 @@ Two consequences for developers:
 | --- | --- | --- | --- | --- | --- | --- |
 | Files | Package, libraries, read-only | Driver files, only while starting | Own database folder | Own small folder | Fonts and libraries, read-only | Folder of the runtime |
 | Network | No | No | No | **Yes** | No | No |
-| Sockets it may create | None | None | None | IP | None. Its connections are opened before the lock | Unix, to systemd |
+| Sockets it may create | None | None | None | UDP, and one to ask the kernel for the own addresses | None. Its connections are opened before the lock | Unix, to systemd |
 | Devices | None | The GPU | None | None | None | None |
 | Sends file handles | No | To the UI service | To apps | No | To apps and the desktop | To all |
 | Executes programs | Only itself | No | No | No | No | Only the launcher |
@@ -59,7 +59,7 @@ Two consequences for developers:
 
 **The services are locked in too.** They process input from apps or from the network, so one of them could be taken over. A store that was taken over reaches one database and nothing else. A sync service that was taken over sees encrypted messages.
 
-**A [connector](frt_broker.md#45-connectors-to-outside-services)** has the profile of the sync service, with one difference: Landlock allows TCP connections only to the port of its server. The address itself is checked by the connector's own code.
+**A [connector](frt_broker.md#45-connectors-to-outside-services)** has the profile of the sync service, with one difference: it may use TCP, and Landlock allows connections only to the port of its server. The address itself is checked by the connector's own code.
 
 The profile of the GPU process is described in the [UI document](frt_ui.md#63-the-gpu-process).
 
@@ -87,6 +87,8 @@ Details that are easy to get wrong:
 **Refused calls return an error** instead of ending the app, because many libraries try something and then use another way (for example, Rust's `std::fs::read_to_string` probes `statx` and falls back cleanly to `fstat`). The broker counts them via `SECCOMP_RET_USER_NOTIF` using two stacked seccomp filters (Filter 1 passes the listener FD to the broker; Filter 2 then blocks `sendmsg` and `seccomp` in kernel with `EPERM`, and blocks `seccomp` for stores). An app that tries many different refused calls (> 8 distinct) triggers a warning, and a flooder (> 1,000/s) is stopped promptly.
 
 **Store profile delta (verified empirically under `strace` with real `frt-store` + `fdb`):** adds `sendmsg`, `memfd_create`, `ftruncate`, `pwrite64`, `fsync`, `fdatasync`, `sync_file_range`, `rename`, `mkdir`, `unlink`, `getdents64`, `flock`, `statx`, `readlink`, and `prctl(PR_SET_NAME)` only (all other `prctl` operations rejected). fdb only uses `sync_file_range` if a checkpoint finds more than 64 changed pages (2 MiB), or after evicting 1 MiB of them. If it is refused, fdb accepts no more writes, so the self-test of the store writes enough for such a checkpoint. No network, socket, `ioctl`, `io_uring`, or `ptrace` calls are allowed, and Landlock restricts writes strictly to `/db`.
+
+**Sync profile delta (verified under `strace` with the running service, and in tests with two brokers):** adds `socket`, `bind`, `connect`, `getsockname`, `setsockopt`, `getsockopt`, `sendmsg`, `recvmmsg`, `ioctl(FIONBIO)` only, `uname`, `statx`, `rename`, and `prctl(PR_SET_NAME)` only. `socket` opens nothing but UDP over IPv4 and IPv6, and `NETLINK_ROUTE`, which tells the own addresses and their changes. TCP is refused twice, by the filter and by Landlock. The service keeps the network of the computer (`--share-net`), so abstract Unix sockets of other programs would be in reach: the filter has no Unix sockets, and Landlock forbids them too. Its only folder is `/sync`. Without `uname`, iroh does not know the version of the kernel and sends each packet with a call of its own.
 
 **Linux 6.15+/7.0 note:** the kernel exempts `uretprobe` (335) and `uprobe` (336) from seccomp so host uprobes still work; direct user calls outside the kernel's uprobe trampoline are terminated with `SIGILL` (`uretprobe`) or rejected with `EPROTO` (`uprobe`), verified by `frt-escape`.
 
@@ -162,11 +164,12 @@ Initial probe made on 2026-12-23; full B1 implementation and verification comple
 - `frt-escape --full` (`App`): 470 attempts blocked, 0 breakouts; `--x32` and `--int80` die with `SIGSYS`; `--uretprobe` dies with `SIGILL`.
 - `frt-escape --jit` (`AppJit`): `mmap(RWX)` and `mprotect(RW -> RX)` succeed; 467 other attempts blocked, 0 breakouts.
 - `frt-escape --store` (`Store`): 447 attempts blocked, 0 breakouts; real `frt-store` + `fdb` (`sync_on_commit = true`, batches, SQL, index build, `VACUUM`, checkpoint, reopen) succeeded with **0 refused syscalls**.
+- `frt-escape --sync` (`Sync`, since step Y3): 520 attempts blocked, 0 breakouts. Among them: TCP to a service on the same computer, Unix sockets with and without a file, raw sockets, and changing addresses and routes.
 - All 6 layers (namespaces, mounts, Landlock, `PR_SET_MDWE`, seccomp, cgroups) verified individually in `tests/layers.rs`, and all 16 planted-mistake checks (18 mutations) caught with 0 findings in the control copy.
 
 `bubblewrap` leaves a loopback interface in the new network namespace. It leads nowhere, since no other process is in this namespace, and an app cannot create a socket for it.
 
-**Not tested yet:** GPU, sync service, UI service and connector profiles, and Fedora/Debian/Arch distributions.
+**Not tested yet:** GPU, UI service and connector profiles, and Fedora/Debian/Arch distributions.
 
 ## Appendix B: sources
 

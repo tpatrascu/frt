@@ -71,6 +71,7 @@ impl Home {
             program("frt-launch"),
             program("frt-escape"),
             program("frt-store-host"),
+            program("frt-net"),
         );
         paths.ui = Some(UiPaths {
             shell_bin,

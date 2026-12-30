@@ -34,8 +34,8 @@ use frt_broker::proto::broker::{
 use frt_broker::proto::store_control::{Call as StoreControlCall, Reply as StoreControlReply};
 use frt_broker::proto::{
     AppLimits, AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, GrantChoices,
-    GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp, PublisherRecord,
-    StoreControlAddAppReply, StoredTableGrant,
+    GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp, NetworkRecord,
+    PublisherRecord, StoreControlAddAppReply, StoredTableGrant,
 };
 use frt_broker::serve::{BrokerLoop, InitialBrokerState};
 use frt_broker::state::{
@@ -265,6 +265,10 @@ fn rich_sample_state() -> BrokerState {
                 },
             },
         ],
+        network: NetworkRecord {
+            announce: false,
+            entered: Some("203.0.113.9:4000".into()),
+        },
         layout: Vec::new(),
     }
 }

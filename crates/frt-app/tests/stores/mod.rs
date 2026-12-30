@@ -57,8 +57,9 @@ impl TempDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("frt_app_{}_{number}", std::process::id());
-        // The sandbox has a `/tmp` of its own.
-        let path = Path::new("/var/tmp").join(name);
+        // The sandbox has a `/tmp` of its own. Measurements can choose a folder without a disk.
+        let folder = std::env::var_os("FRT_TEST_FOLDER").unwrap_or("/var/tmp".into());
+        let path = Path::new(&folder).join(name);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -379,6 +380,8 @@ impl There {
             program("frt-launch"),
             program("frt-escape"),
             program("frt-store-host"),
+            // No space has a second device here.
+            "frt-net",
         );
         let folder = folder.to_owned();
         let started = on_lasting_thread(move || {
