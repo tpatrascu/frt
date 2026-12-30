@@ -288,6 +288,32 @@ struct Dead {
     commits: u64,
 }
 
+/// After so many new rows in a table, statements are prepared again, and then each time their number
+/// has doubled. With fewer rows, it does not matter how they are found.
+const GROWN_ROWS: u64 = 64;
+
+/// New rows in each table since [`Own::renew_plans`], and at which number the plans are renewed next.
+#[derive(Default)]
+struct Grown(BTreeMap<TableNo, (u64, u64)>);
+
+impl Grown {
+    /// Whether a table has now grown so much that other plans can be better.
+    fn count(&mut self, changes: &[RowChange]) -> bool {
+        let mut much = false;
+        for change in changes {
+            if change.old.is_none() && change.new.is_some() {
+                let (rows, due) = self.0.entry(change.table).or_insert((0, GROWN_ROWS));
+                *rows += 1;
+                if rows >= due {
+                    *due *= 2;
+                    much = true;
+                }
+            }
+        }
+        much
+    }
+}
+
 /// Held while rights change.
 struct Alone<'a> {
     /// Only `None` while this is dropped.
@@ -347,6 +373,7 @@ pub(crate) struct Own {
     must_reopen: OnceLock<String>,
     writer: OnceLock<Weak<Writer>>,
     dead: Mutex<Dead>,
+    grown: Mutex<Grown>,
     /// See [`Own::plans`].
     plans: AtomicU64,
     /// The number of the last view for a live query.
@@ -482,6 +509,7 @@ impl Own {
             must_reopen: OnceLock::new(),
             writer: OnceLock::new(),
             dead: Mutex::default(),
+            grown: Mutex::default(),
             plans: AtomicU64::new(0),
             views: AtomicU64::new(0),
             write_hook: Mutex::new(None),
@@ -1052,12 +1080,14 @@ impl Own {
     }
 
     /// Changes when a statement that was prepared before could be computed faster now, because fdb
-    /// chooses indexes only while preparing it.
+    /// chooses indexes only while preparing it. An app is installed while its tables are empty, and
+    /// then fdb can choose an index that finds all rows of a space for a single key.
     pub(crate) fn plans(&self) -> u64 {
         self.plans.load(Ordering::Acquire)
     }
 
     pub(crate) fn renew_plans(&self) {
+        *lock(&self.grown) = Grown::default();
         self.plans.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -1333,6 +1363,9 @@ impl Own {
         self.doubtful.store(false, Ordering::Release);
         self.count_dead(difference);
         lock(&self.dead).commits += 1;
+        if result.is_ok() && lock(&self.grown).count(difference) {
+            self.plans.fetch_add(1, Ordering::AcqRel);
+        }
         result
     }
 

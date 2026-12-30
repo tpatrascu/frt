@@ -178,6 +178,8 @@ sequenceDiagram
 
 The app takes the changes at the **start of the frame**, not when they arrive. A burst of 500 commits costs one message, one bundle and one drawing, and the window still shows the newest state.
 
+**Decided on 2026-12-30, not built yet:** the app sends `Take` as soon as it gets `Changed`, together with its request for a frame, and uses the bundle when the frame starts. Otherwise the UI thread waits for the store in each frame: 0.14 to 0.17 ms instead of 0.07 ms ([measured](../plans/app_a2_results.md#phase-h--measure-and-decide)). It asks once per frame, so a burst still costs one bundle for each frame. What is saved after the question is shown one frame later. The window loop of U2 has to do this.
+
 Live queries of one app on one database form a **group** that moves forward together. This changes the interface of the [runtime design](frt_design_v1.md#53-the-transport), which I have updated:
 
 ```text

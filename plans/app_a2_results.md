@@ -1,6 +1,6 @@
 # App library A2 results
 
-Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). Phases A to G are described here. H is not implemented.
+Belongs to the [plan](app_a2_plan.md) and the [app library specification](../specs/frt_app.md). All phases are described here. Four limits of phase H are exceeded. What follows from that was [decided](#decisions-of-phase-h) on 2026-12-30.
 
 ## Phase A — Tool, new project, key
 
@@ -209,3 +209,73 @@ The package has 9.7 MB. Linking needs 1.8 GB of memory.
 ### Open
 
 - **`app-world` takes 0.4 s per run,** so the 2,000 runs of [section 13](app_a2_plan.md#13-checks-for-every-phase) need several minutes. A process that is pinned to one processor is nearly twice as fast (`taskset`). The reason was not examined.
+
+## Phase H — Measure and decide
+
+Measured on 2026-12-30 in a virtual machine with 14 processors of an i5-1240P. Nothing else was running except the desktop.
+
+### Limits of the plan
+
+| | Limit | Measured | |
+| --- | --- | --- | --- |
+| The example, 1,000 runs, all processors | 60 s | 14 to 15 s. 53 s in a debug build with `frt test --runs 1000` | Kept |
+| `cargo test` of a new project, second time | 10 s | 3.2 s. 14 s after a change in a command | Kept |
+| A seed that does not repeat | None | None in 1,000 repeats of one seed, and in 2,040 random programs of phase G | Kept |
+| Finding and shortening a failure | 15 s | 0.6 to 3.5 s for the ten typical mistakes, 1.5 to 11.7 s in a debug build. All ten were searched at the same time | Kept |
+| `frt build` of the example after a change | 60 s | **67 to 70 s.** 337 s the first time | **Exceeded** |
+| The package of the example, without UI | 10 MB | 9.9 MB, and that is with the UI | Kept |
+| Reading a row through the channel, p99 | 0.2 ms | **0.33 to 0.37 ms.** Median 0.12 to 0.13 ms, p95 0.19 to 0.21 ms | **Exceeded** |
+| Command until the row is in the `LiveTable`, p99 | 8 ms | **11.1 to 11.7 ms,** median 3.9 to 4.1 ms. Without a disk 6.2 to 6.7 ms | **Exceeded** with this disk |
+| Additional time in the UI thread for each bundle | 0.1 ms | **Median 0.14 to 0.17 ms** for one changed row, 0.23 ms for 100 | **Exceeded** |
+
+The last three come from [`channel_times`](../crates/frt-app/examples/channel_times.rs). It uses the whole way of an installed app: `CommandRunner`, `Remote`, `LiveQueries` and a `LiveTable` with 200 rows, and a store in its real sandbox.
+
+### What it found: a mistake in the store
+
+**A row was read by its key in 14 ms instead of 0.07 ms,** with 10,000 rows, until nobody had written for 10 s. A command that reads a row first took 18 ms.
+
+- The store prepares the queries of an app when it is installed, so for empty tables. For an empty table, fdb expects 0 rows from any index that begins with `space`, and 1 row from the complete key. So with `UNIQUE (space, title)`, it chose the index of the titles, which finds all rows of the space.
+- The store prepared them again only after its housekeeping, which waits for a pause.
+- **Corrected in [`own.rs`](../crates/frt-store/src/own.rs):** it prepares them again after 64 new rows in a table, and whenever their number has doubled. A [test](../crates/frt-store/src/housekeeping_tests.rs) counts this. The median of that command is now 4.5 ms.
+- A1 did not notice it, because its table has no second index.
+- **fdb could avoid the cause:** an index of which the complete key is known should always win over one of which only a part is known. That would be a small change in `pick_index`. Not done, because it belongs to fdb.
+
+### Where the time goes
+
+| | Median | p95 | p99 |
+| --- | --- | --- | --- |
+| Read a row, store in the same process | 0.065 ms | 0.10 ms | 0.15 to 0.18 ms |
+| Read a row, through the channel | 0.12 to 0.13 ms | 0.19 to 0.21 ms | 0.33 to 0.37 ms |
+| The same with 100,000 rows, one run | 0.12 ms | 0.23 ms | 0.96 ms |
+| Add to a column, until it is in the table | 3.9 to 4.1 ms | 8.7 to 9.4 ms | 11.1 to 11.7 ms |
+| Read, check and update | 4.5 ms | 9.5 to 10.7 ms | 11.3 to 14.2 ms |
+| Change 100 rows in SQL | 10.7 ms | 18.6 ms | 24.0 ms |
+| Add to a column, without a disk | 1.6 ms | 4.6 to 5.3 ms | 6.2 to 6.7 ms |
+| Read, check and update, without a disk | 2.0 ms | 6.8 ms | 9.0 ms |
+| The disk alone: write 4 KB and sync | 1.8 to 2.1 ms | 3.5 to 6.1 ms | 5.7 to 13.2 ms |
+
+**The UI thread mostly waits.** For one changed row, `take` needs 0.14 to 0.17 ms, of which it computes only 0.06 ms. The rest is the way to the store and back. Applying rows from the shared memory takes as long as applying rows of the own process.
+
+### Decisions of phase H
+
+The plan says that the design has to change before A3 if a limit is exceeded. Decided on 2026-12-30:
+
+1. **UI thread: ask as soon as the store tells of a change, not when the frame begins.** Then the bundle is there when the frame needs it. Measured this way, the additional time is 0.07 ms, p95 0.12 ms and p99 0.17 ms. `take` with a time of zero can do that already. What is missing is a call of it in the loop of the window, so it belongs to U2 ([UI document](../specs/frt_ui.md#42-one-frame)). The price: what is saved between asking and the frame is shown one frame later.
+2. **Commands: accepted.** The disk is the reason, as in [S1](store_s1_results.md#accepted-after-verification), where up to 11.0 ms was accepted. Without it, a command that reads a row first is still at 9.0 ms p99.
+3. **Reading a row: accepted, and the limit is now 0.5 ms.** A command reads few rows, and saving takes many times longer. It also runs outside of the UI thread.
+4. **`frt build`: accepted.** Nearly all of the time is one thread that optimizes the whole program, and only this makes the needs exact. Only packages need it.
+
+### Other results
+
+- **The specs of the [broker](../specs/frt_broker.md#31-content) and the [app library](../specs/frt_app.md) already agreed with the code,** because phases A to F had changed them. New are the measurements, and [when the store plans again](../specs/frt_store.md#41-at-installation).
+- **The package is close to its limit,** and it grew from 9.7 MB in phase C. `frt build` only gives a hint above 30 MB.
+
+### Verification
+
+- **After the change in the store,** all checks of [section 13](app_a2_plan.md#13-checks-for-every-phase) ran again: 490 tests of `frt-store`, `frt-sync` and `frt-sim` in a release build, 617 others in a debug build, 101 of `frt-app` with a store in its process, 2,000 runs of `app-views`, and 2,000 of `app-world` in two processes. `fmt` and `clippy` have no findings.
+- **One test failed once:** `every_end_is_noticed_at_once_with_its_reason` of `frt-broker`. It then passed 27 times.
+
+### Open
+
+- **The broker once called an app `Crashed` that had run out of memory.** That is what the failed test showed. It reads the counter of the kernel only after the process has ended, and systemd soon removes that counter. Whether this is the reason was not examined. The app ends in both cases, but the user would see the wrong reason.
+- **`frt-b1-app`** still has to be replaced once Y3 is merged, see [phase F](#phase-f--the-channel-to-the-store).

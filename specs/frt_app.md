@@ -1,6 +1,6 @@
 # FRT: app library, V1
 
-**Status:** draft for discussion, 2026-12-23. Of the [order of work](#10-order-of-work), step A1 is implemented ([results](../plans/app_a1_results.md)), and the beginning of A2 ([results](../plans/app_a2_results.md)). The rest is not.
+**Status:** draft for discussion, 2026-12-23. Of the [order of work](#10-order-of-work), steps A1 ([results](../plans/app_a1_results.md)) and A2 ([results](../plans/app_a2_results.md)) are implemented. The rest is not.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 7 and 8. Everything visible is in the [UI document](frt_ui.md).
 **Based on:** measurements of the implemented parts ([appendix A](#appendix-a-measurements)).
 **Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
@@ -501,3 +501,12 @@ All rows move here. If they keep their place in the list, it takes about half as
 **Compile time** of a small app after a change in `schema.sql`, or in its code: `cargo check` 0.2 s, a debug build 5.6 s. Nearly all of the latter is linking the 276 MB with debug information, on a network drive.
 
 **Not included:** bindings, layout, and the way between processes.
+
+**Through the channels,** with a store in its sandbox and 10,000 rows, measured on 2026-12-30 in a virtual machine on an i5-1240P ([results](../plans/app_a2_results.md#phase-h--measure-and-decide)):
+
+| | Median | p99 |
+| --- | --- | --- |
+| Read a row | 0.13 ms | 0.37 ms |
+| A command, until its row is in the `LiveTable` | 4 ms | 12 ms, of which the disk alone needs 6 to 9 ms |
+| The same without a disk | 1.6 ms | 6.7 ms |
+| `take` in the UI thread, waiting included | 0.16 ms | 0.3 to 2 ms |

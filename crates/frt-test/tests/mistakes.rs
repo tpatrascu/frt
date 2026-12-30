@@ -3,7 +3,7 @@
 
 mod app;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use app::*;
 use frt_test::private::{Database, Failure, Outcome, Setup, find};
@@ -226,9 +226,14 @@ type Mistake = (&'static str, fn(&mut Test));
 const RUNS: u32 = 1_000;
 
 fn found<T: Outcome>(name: &'static str, test: fn(&mut Test) -> T) -> Failure {
+    let begin = Instant::now();
     let found = find(&setup(name), RUNS, test);
     let found = found.unwrap_or_else(|| panic!("{name} was not found in {RUNS} runs"));
-    println!("{}: {} disturbances", found.text, found.disturbances);
+    let (disturbances, time) = (found.disturbances, begin.elapsed());
+    println!(
+        "{}: {disturbances} disturbances, after {time:.1?}",
+        found.text
+    );
     assert!(found.run > 1, "{name} fails without a disturbance");
     let lines = found.story.lines().count();
     assert!(lines <= 10, "the story has {lines} lines");
