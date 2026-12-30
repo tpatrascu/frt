@@ -10,7 +10,7 @@ use crate::proto::{PointerKind, Within};
 use crate::screen::Held;
 use crate::service::Service;
 
-const LEFT: u32 = 0x110;
+pub(crate) const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 const MIDDLE: u32 = 0x112;
 /// In points. A hand is never completely still.
@@ -27,7 +27,7 @@ const WHEEL_LINE: f64 = 15.0;
 const WHEEL_STEP: f64 = 50.0;
 
 /// The number of a button for apps, and its bit. They are those of the web.
-fn button_of(code: u32) -> Option<(u8, u8)> {
+pub(crate) fn button_of(code: u32) -> Option<(u8, u8)> {
     Some(match code {
         LEFT => (0, 1),
         MIDDLE => (1, 4),
@@ -95,6 +95,9 @@ impl Service {
         };
         if let Some(edge) = edge(it.size, at) {
             return Spot::Edge(edge);
+        }
+        if let Some(spot) = self.prompt_spot(window, at) {
+            return spot;
         }
         if it.fullscreen.is_some()
             && (screen.wants_banner || screen.banner_until.is_some())
@@ -193,14 +196,27 @@ impl Service {
 
     fn tell_pointer(&mut self, window: WindowNo, pane: PaneNo, kind: PointerKind) {
         let at = self.screens.get(&window).and_then(|screen| screen.pointer);
-        let place = at.and_then(|at| self.place_in(window, pane, at));
+        if let Some(place) = at.and_then(|at| self.place_in(window, pane, at)) {
+            self.tell_pointer_at(pane, None, place, kind);
+        }
+    }
+
+    /// The same for a place in a popup, or in the pane itself.
+    pub(crate) fn tell_pointer_at(
+        &mut self,
+        pane: PaneNo,
+        popup: Option<u32>,
+        (x, y): (f64, f64),
+        kind: PointerKind,
+    ) {
         let modifiers = self.typing.modifiers(pane);
-        let (Some(open), Some((x, y))) = (self.panes.get_mut(&pane), place) else {
+        let Some(open) = self.panes.get_mut(&pane) else {
             return;
         };
-        let within = open.scrolled_at((x, y)).map(|layer| {
+        let within = open.scrolled_at(popup, (x, y)).map(|layer| {
             let mut offsets = open.seen.offsets.iter();
-            let seen = offsets.find(|(it, _)| *it == layer);
+            // Popups have pictures of their own, and the last one of them is on the screen already.
+            let seen = offsets.find(|(it, _)| *it == layer && popup.is_none());
             let now = open.scrolls.get(&layer).map_or(0.0, |it| it.offset);
             Within {
                 layer,
@@ -210,6 +226,7 @@ impl Service {
         open.hears(Event::Pointer {
             frame: open.seen.frame,
             kind,
+            popup,
             x: x as f32,
             y: y as f32,
             within,
@@ -414,6 +431,10 @@ impl Service {
             return;
         };
         let spot = self.spot(window, at);
+        // This click only closes them, wherever it goes.
+        if self.close_every_popup() {
+            return;
+        }
         let last = self
             .screens
             .get_mut(&window)
@@ -463,7 +484,7 @@ impl Service {
                 let open = self.panes.get_mut(pane);
                 press = place
                     .zip(open)
-                    .and_then(|(place, open)| open.take_bar(*pane, place, Instant::now()))
+                    .and_then(|(place, open)| open.take_bar(*pane, None, place, Instant::now()))
                     .map(Press::Bar);
                 if press.is_none() {
                     self.on_app_down(window, *pane, (0, 1), if is_double { 2 } else { 1 });
@@ -472,6 +493,11 @@ impl Service {
             Spot::Tab(tab) => {
                 self.layout.show_tab(*tab);
                 press = Some(Press::Tab(*tab, at));
+            }
+            // What cannot be pressed now cannot be released later either.
+            Spot::Prompt(control) => {
+                let control = control.filter(|control| self.takes_press(*control));
+                press = control.map(|_| Press::Click(spot.clone()));
             }
             Spot::Border(way, direction) => press = Some(Press::Border(way.clone(), *direction)),
             Spot::Nothing => {}
@@ -512,6 +538,7 @@ impl Service {
             Spot::ClosePane(pane) => self.close_pane(pane),
             Spot::FullPane(pane) => self.toggle_fullscreen(pane),
             Spot::Banner => self.layout.leave_fullscreen(window),
+            Spot::Prompt(Some(control)) => self.press_prompt(control),
             Spot::Line(pane, line) => {
                 self.layout.focus_pane(pane);
                 self.click_line(pane, line);
@@ -542,6 +569,10 @@ impl Service {
 
     pub(crate) fn toggle_fullscreen(&mut self, pane: PaneNo) {
         let window = self.layout.find(pane).map(|(window, _)| window);
+        if window.is_some() && window == self.asks_in() {
+            // The title bar has to stay visible.
+            return;
+        }
         let is_full = window
             .and_then(|window| self.layout.window(window))
             .is_some_and(|window| window.fullscreen == Some(pane));
@@ -567,6 +598,17 @@ impl Service {
         let Some((x, at_y)) = screen.pointer else {
             return;
         };
+        if self.prompt_spot(window, (x, at_y)).is_some() {
+            let step = if turn.has_fingers {
+                1.0
+            } else {
+                WHEEL_STEP / Turn::STEP
+            };
+            if let Some(asked) = &mut self.asked {
+                asked.question.scroll(turn.y * step);
+            }
+            return;
+        }
         let mut panes = screen.places.panes.iter();
         let Some(it) = panes.find(|it| it.content.contains(x, at_y)) else {
             return;
@@ -580,12 +622,16 @@ impl Service {
             return;
         }
         let place = (x - f64::from(it.content.x), at_y - f64::from(it.content.y));
-        let pane = it.pane;
+        self.turn(it.pane, None, place, turn);
+    }
+
+    /// The user scrolls at this place of a pane, or of one of its popups.
+    pub(crate) fn turn(&mut self, pane: PaneNo, popup: Option<u32>, place: (f64, f64), turn: Turn) {
         let Some(open) = self.panes.get_mut(&pane) else {
             return;
         };
         let layer = open
-            .scrolled_at(place)
+            .scrolled_at(popup, place)
             .filter(|_| turn.y != 0.0 || turn.x == 0.0);
         let Some(scroll) = layer.and_then(|layer| open.scrolls.get_mut(&layer)) else {
             if (turn.x, turn.y) != (0.0, 0.0) {
@@ -595,7 +641,7 @@ impl Service {
                     WHEEL_STEP / Turn::STEP
                 };
                 let (dx, dy) = ((turn.x * scale) as f32, (turn.y * scale) as f32);
-                self.tell_pointer(window, pane, PointerKind::Wheel { dx, dy });
+                self.tell_pointer_at(pane, popup, place, PointerKind::Wheel { dx, dy });
             }
             return;
         };

@@ -108,13 +108,16 @@ fn cut(whole: Edges, clip: Edges, source: &PixelRect, moves: bool) -> Option<Sho
 /// All layers of a pane from behind to the front, with what is visible of each. A layer is in front
 /// of its parent, and cut by the clips of all that it belongs to.
 ///
+/// `root` is a popup, or `None` for the pane itself, and `size` is its size.
+///
 /// `offsets` says how far the content of a layer has moved, if it can.
 ///
 /// The layers have passed the checks of [`crate::pane`], so there is no circle.
 pub fn arrange(
     layers: &HashMap<u32, Layer>,
+    root: Option<u32>,
     offsets: impl Fn(u32) -> f64,
-    pane: (i32, i32),
+    size: (i32, i32),
 ) -> Vec<(u32, Option<Shown>)> {
     let mut children: HashMap<Option<u32>, Vec<&Layer>> = HashMap::new();
     for layer in layers.values() {
@@ -124,14 +127,14 @@ pub fn arrange(
         // The first one is taken from the end.
         list.sort_unstable_by_key(|layer| std::cmp::Reverse((layer.order, layer.id)));
     }
-    let all = [0.0, 0.0, f64::from(pane.0), f64::from(pane.1)];
+    let all = [0.0, 0.0, f64::from(size.0), f64::from(size.1)];
     let mut found = Vec::with_capacity(layers.len());
     let mut next: Vec<(&Layer, (f64, f64), Edges, bool)> = Vec::new();
     let mut add = |next: &mut Vec<_>, parent, corner, clip, moves| {
         let list = children.remove(&parent).unwrap_or_default();
         next.extend(list.into_iter().map(|layer| (layer, corner, clip, moves)));
     };
-    add(&mut next, None, (0.0, 0.0), all, false);
+    add(&mut next, root, (0.0, 0.0), all, false);
     while let Some((layer, from, clip, moves)) = next.pop() {
         const ONE: PixelRect = PixelRect {
             x: 0,
@@ -213,7 +216,7 @@ mod tests {
                 [source.x, source.y, source.width, source.height],
             )
         };
-        let all = arrange(&layers, |_| offset, (200, 100)).into_iter();
+        let all = arrange(&layers, None, |_| offset, (200, 100)).into_iter();
         all.map(|(id, shown)| (id, shown.map(numbers))).collect()
     }
 

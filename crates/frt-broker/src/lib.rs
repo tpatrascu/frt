@@ -15,6 +15,7 @@ pub mod install;
 pub mod life;
 mod names;
 pub mod offer;
+mod page;
 mod reconcile;
 mod sharing;
 pub use sharing::{InvitationText, Joining, Looked, Obstacle, Preview};

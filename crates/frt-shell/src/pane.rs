@@ -21,6 +21,11 @@ pub const MAX_COMMITS_PER_SECOND: u32 = 200;
 /// A pane that is refused more often than this in a second is stopped.
 pub const MAX_REFUSED_PER_SECOND: u32 = 100;
 
+/// That the app has opened and not closed itself.
+pub const MAX_POPUPS: usize = 8;
+/// Popups are named like layers, and have the numbers from here on.
+const FIRST_POPUP: u32 = 1 << 31;
+
 /// Each one is a file and a mapping.
 pub const MAX_BUFFERS: usize = 256;
 const BYTES_PER_PIXEL: u64 = 4;
@@ -88,6 +93,9 @@ pub struct Pane {
     layers: HashMap<u32, Layer>,
     buffers: HashMap<u32, Size>,
     next_buffer: u32,
+    /// Until the app says that it does not need them anymore.
+    popups: HashSet<u32>,
+    last_popup: u32,
     /// The last frame that the app was asked to draw.
     asked: u64,
     commits: PerSecond,
@@ -131,6 +139,30 @@ impl Pane {
             return false;
         }
         self.buffers.remove(&id).is_some()
+    }
+
+    /// The number for a new popup, if there are not too many.
+    pub fn add_popup(&mut self) -> Option<u32> {
+        if self.popups.len() >= MAX_POPUPS {
+            return None;
+        }
+        self.last_popup = self.last_popup.checked_add(1)?;
+        let id = FIRST_POPUP.checked_add(self.last_popup)?;
+        self.popups.insert(id);
+        Some(id)
+    }
+
+    /// Returns its layers, which are gone now.
+    pub fn close_popup(&mut self, id: u32) -> Vec<Layer> {
+        self.popups.remove(&id);
+        let layers = &self.layers;
+        let gone = layers
+            .keys()
+            .filter(|layer| root_of(layers, **layer) == Some(id));
+        let gone: Vec<_> = gone.copied().collect();
+        gone.iter()
+            .filter_map(|id| self.layers.remove(id))
+            .collect()
     }
 
     /// The last frame that the app was asked to draw.
@@ -192,12 +224,15 @@ impl Pane {
         if after.len() > MAX_LAYERS {
             return Err(Why::TooManyLayers);
         }
-        check_parents(&after)?;
+        check_parents(&after, &self.popups)?;
         Ok(after)
     }
 
     fn check_layer(&self, layer: &Layer) -> Result<(), Why> {
         let id = layer.id;
+        if id >= FIRST_POPUP {
+            return Err(Why::WrongId { layer: id });
+        }
         let is_fine = |rect: &Rect| {
             let place = |at: f64| at.is_finite() && at.abs() <= MAX_POINTS;
             let length = |length: f64| place(length) && length >= 0.0;
@@ -232,8 +267,16 @@ impl Pane {
     }
 }
 
+/// The popup in which a layer is, or `None` if it is in the pane itself.
+pub fn root_of(layers: &HashMap<u32, Layer>, mut layer: u32) -> Option<u32> {
+    while let Some(at) = layers.get(&layer) {
+        layer = at.parent?;
+    }
+    Some(layer)
+}
+
 /// Each layer has a parent that exists, and none is above itself.
-fn check_parents(layers: &HashMap<u32, Layer>) -> Result<(), Why> {
+fn check_parents(layers: &HashMap<u32, Layer>, popups: &HashSet<u32>) -> Result<(), Why> {
     let mut fine = HashSet::new();
     for &start in layers.keys() {
         let mut way = Vec::new();
@@ -246,6 +289,7 @@ fn check_parents(layers: &HashMap<u32, Layer>) -> Result<(), Why> {
             match layers[&at].parent {
                 None => break,
                 Some(parent) if layers.contains_key(&parent) => at = parent,
+                Some(parent) if popups.contains(&parent) => break,
                 Some(_) => return Err(Why::UnknownParent { layer: at }),
             }
         }

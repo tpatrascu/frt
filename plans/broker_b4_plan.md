@@ -131,7 +131,7 @@ Fixed, so that U2 can be built at the same time. Names can still change, the con
 interface Shell @1 {
   // Prompts. At most one is open. Prompt() returns the same one until it is answered or gone.
   Prompt() -> Some(Prompt) | None
-  Answer(number, Allow(spaces: [u64]) | Deny | Close) -> Ok | TooEarly | Gone
+  Answer(number, Allow(spaces: [u64]) | Install(items) | Deny | Close) -> Ok | TooEarly | Gone
   event PromptsChanged() @coalesce
 
   // Panes. The app gets the other end of the channel.
@@ -143,7 +143,7 @@ interface Shell @1 {
   Dropped(launch: u64, files: [text])           // addresses of files that were dropped on an app. Like picked ones
 
   // For the settings and the bar at the bottom
-  Apps() -> stream AppInfo
+  Apps() -> stream AppInfo                      // with its limits, its rights, and what was refused
   Grants(app: u64) -> stream GrantInfo
   Paths() -> stream Path
   Revoke(grant: u64)
@@ -155,15 +155,18 @@ interface Shell @1 {
 }
 
 record Prompt {
-  number: u64, app: AppName, launch: u64,
+  number: u64, app: AppName, publisher: bytes, launch: u64?,   // nobody has started an app that is new
   kind:   Item(needs: text, spaces: [SpaceName])      // Request
-        | Grows(space: SpaceName, who: PersonName, own: bool),   // somebody joins
+        | Grows(space: SpaceName, who: PersonName, own: bool)    // somebody joins
+        | Install(version, previous, is_new_publisher, items: [InstallItem], unavailable: [text]),
   reason: text?,                                      // of the app, at most 200 characters
   paths:  [Path], more: u32,                          // at most 5, and how many others
+  may_miss_paths: bool,
 }
 record Path { from: SpaceName, to: SpaceName, through: [AppName], seen_by: [PersonName], more: u32 }
 ```
 
+- **`Install`, the limits and the rights** were [added in phase F of U2](ui_u2_results.md#f--popups-prompts-and-settings), which draws them.
 - **The calls of Y3** (`Invite`, `Look`, `Join`, `Leave`, `RemoveMember`, `Members`, `SpaceState`, `SetNetwork`, `SetPower`) and its two events are on the same channel.
 - **`AppName`, `SpaceName` and `PersonName`** contain the text and where it comes from: chosen by this user, by the owner of the space, or by the person or app itself. The UI service shows the difference.
 - **Everything survives an end of the UI service.** A new one calls `Prompt()` and gets the open question again. Prompts are not stored: if the broker ends, so do the apps that asked.

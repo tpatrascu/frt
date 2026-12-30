@@ -24,14 +24,15 @@ use frt_sandbox::systemd::{ScopedChild, StdioMode, has_exited, spawn_in_scope, u
 
 use crate::ask::{Answered, Asks};
 use crate::flow::settled;
-use crate::install::{Manager, Work, manage, revoke};
+use crate::install::{Manager, Work, limits_of, manage, revoke};
 use crate::names::{app_name, fit};
+use crate::page::rights_text;
 use crate::process::ExitReason;
 use crate::proto::broker::Event as BrokerEvent;
 use crate::serve::LoopControl;
 use crate::shell_proto::shell::{self, Event, Server, VERSION};
 use crate::shell_proto::{
-    AppInfo, AppName, Choice, GrantInfo, Path as FlowPath, Prompt, ShellAnswerReply,
+    AppInfo, AppLimits, AppName, Choice, GrantInfo, Path as FlowPath, Prompt, ShellAnswerReply,
     ShellPromptReply, ShellStartReply,
 };
 use crate::ui_life::UiLife;
@@ -474,6 +475,14 @@ impl Host {
     }
 }
 
+fn limits(limits: &Limits) -> AppLimits {
+    AppLimits {
+        memory_bytes: limits.memory_max_bytes,
+        threads: limits.tasks_max,
+        cpu_weight: limits.cpu_weight,
+    }
+}
+
 /// Answers the UI service.
 struct Calls {
     control: LoopControl,
@@ -568,7 +577,12 @@ impl Server for Calls {
                 let installed = app.installed.as_ref()?;
                 Some(AppInfo {
                     app: app_name(app.id, &app.name),
+                    publisher: app.publisher.to_vec(),
                     launch: running.get(&app.id).copied(),
+                    limits: limits(&limits_of(app)),
+                    rights: rights_text(installed.allow_jit, installed.allow_background),
+                    // Nothing is remembered before phase C of B4.
+                    refused: vec![],
                     version: installed.version,
                 })
             });

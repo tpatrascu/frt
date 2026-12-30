@@ -63,6 +63,8 @@ use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
 use wayland_protocols::xdg::shell::client::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{Anchor, ConstraintAdjustment, Gravity, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
@@ -105,6 +107,10 @@ pub enum SurfaceId {
     Own(WindowId, crate::chrome::Part),
     /// Where something would go that is dragged now.
     Target(WindowId),
+    /// Below all layers of a popup of this pane.
+    Popup(PaneNo, u32),
+    /// Over everything but the title bar, while the user is asked something.
+    Shade(WindowId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -238,7 +244,7 @@ pub enum DeskEvent {
         window: WindowId,
         scale: f64,
     },
-    /// The user wants to close it.
+    /// The user wants to close it. A popup is closed already.
     Close(WindowId),
     /// It has the keyboard now.
     Keys(WindowId),
@@ -331,10 +337,16 @@ struct Globals {
     text: Option<ZwpTextInputV3>,
 }
 
+enum Role {
+    Window(XdgToplevel),
+    /// Belongs to another window or popup, and goes with it.
+    Popup(XdgPopup, WindowId),
+}
+
 struct Window {
     surface: WlSurface,
     shell: XdgSurface,
-    toplevel: XdgToplevel,
+    role: Role,
     viewport: WpViewport,
     scale: Option<WpFractionalScaleV1>,
     /// Behind the body and larger than it, so that the user can take the edges.
@@ -411,6 +423,8 @@ struct Heard {
     entered: u32,
     /// The last input, by which the desktop knows that the user wants something.
     serial: u32,
+    /// The last button or key that went down. A popup needs it.
+    acted: u32,
     /// The last time that a button went down.
     pressed: u32,
     keyboard: Option<WlKeyboard>,
@@ -570,6 +584,70 @@ impl Desk {
         let toplevel = shell.get_toplevel(ask, id);
         toplevel.set_title(title.into());
         toplevel.set_app_id("frt".into());
+        self.dress(id, surface, shell, Role::Window(toplevel), [around, pixel]);
+        Ok(id)
+    }
+
+    /// Open a popup below this area of a window, or next to it. The desktop moves it if there is too
+    /// little space. It closes as soon as the user does something elsewhere. `None` if there is no such
+    /// window. The first [`DeskEvent::Configure`] follows here too.
+    pub fn open_popup(
+        &mut self,
+        parent: WindowId,
+        anchor: Area<i32>,
+        size: (i32, i32),
+        is_below: bool,
+    ) -> io::Result<Option<WindowId>> {
+        let Some(above) = self.windows.get(&parent) else {
+            return Ok(None);
+        };
+        let (around, pixel) = (self.color_buffer(0)?, self.color_buffer(0)?);
+        let id = WindowId(self.next_window);
+        self.next_window += 1;
+        let (all, ask) = (&self.globals, &self.ask);
+        let place = all.shell.create_positioner(ask, ());
+        place.set_size(size.0.max(1), size.1.max(1));
+        place.set_anchor_rect(
+            anchor.x,
+            anchor.y,
+            anchor.width.max(1),
+            anchor.height.max(1),
+        );
+        place.set_anchor(if is_below {
+            Anchor::BottomLeft
+        } else {
+            Anchor::TopRight
+        });
+        place.set_gravity(Gravity::BottomRight);
+        type To = ConstraintAdjustment;
+        place.set_constraint_adjustment(To::FlipX | To::FlipY | To::SlideX | To::SlideY);
+        let surface = all.compositor.create_surface(ask, ());
+        let shell = all.shell.get_xdg_surface(&surface, ask, id);
+        let popup = shell.get_popup(Some(&above.shell), &place, ask, id);
+        place.destroy();
+        if let Some(seat) = &all.seat {
+            popup.grab(seat, self.heard.acted);
+        }
+        self.dress(
+            id,
+            surface,
+            shell,
+            Role::Popup(popup, parent),
+            [around, pixel],
+        );
+        Ok(Some(id))
+    }
+
+    /// Everything that a window has besides its role.
+    fn dress(
+        &mut self,
+        id: WindowId,
+        surface: WlSurface,
+        shell: XdgSurface,
+        role: Role,
+        [around, pixel]: [WlBuffer; 2],
+    ) {
+        let (all, ask) = (&self.globals, &self.ask);
         let body = self.silent_surface();
         let body = Body {
             place: all.subcompositor.get_subsurface(&body, &surface, ask, ()),
@@ -592,7 +670,7 @@ impl Desk {
             scale: scales.map(|scales| scales.get_fractional_scale(&surface, ask, id)),
             surface,
             shell,
-            toplevel,
+            role,
             around,
             body,
             front,
@@ -606,7 +684,14 @@ impl Desk {
         window.surface.commit();
         self.heard.whose.insert(window.surface.id(), (id, 0));
         self.windows.insert(id, window);
-        Ok(id)
+    }
+
+    /// `None` for a popup, which has none of all this.
+    fn toplevel(&self, id: WindowId) -> Option<&XdgToplevel> {
+        match &self.windows.get(&id)?.role {
+            Role::Window(toplevel) => Some(toplevel),
+            Role::Popup(..) => None,
+        }
     }
 
     /// Without a region for input, everything goes to the window, and we find out ourselves what is
@@ -620,15 +705,15 @@ impl Desk {
     }
 
     pub fn set_title(&mut self, id: WindowId, title: &str) {
-        if let Some(window) = self.windows.get(&id) {
-            window.toplevel.set_title(title.into());
+        if let Some(window) = self.toplevel(id) {
+            window.set_title(title.into());
         }
     }
 
     /// The desktop does not make it smaller than this.
     pub fn set_min_size(&mut self, id: WindowId, size: (i32, i32)) {
-        if let Some(window) = self.windows.get(&id) {
-            window.toplevel.set_min_size(size.0, size.1);
+        if let Some(window) = self.toplevel(id) {
+            window.set_min_size(size.0, size.1);
         }
     }
 
@@ -697,6 +782,13 @@ impl Desk {
         }
     }
 
+    /// Whether something would be different after a [`commit`](Self::commit).
+    pub fn has_changes(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|window| {
+            window.is_body_dirty || !window.dirty.is_empty() || !window.gone.is_empty()
+        })
+    }
+
     /// Whether the desktop has not taken the last picture of this window yet.
     pub fn waits_for_frame(&self, id: WindowId) -> bool {
         self.windows.get(&id).is_some_and(|it| it.waits_for_frame)
@@ -758,7 +850,14 @@ impl Desk {
         Some(window.commits)
     }
 
+    /// Its popups go first, because the desktop does not allow anything else.
     pub fn close_window(&mut self, id: WindowId) {
+        let is_in = |window: &Window| matches!(window.role, Role::Popup(_, parent) if parent == id);
+        let popups = self.windows.iter().filter(|(_, window)| is_in(window));
+        let popups: Vec<_> = popups.map(|(&id, _)| id).collect();
+        popups
+            .into_iter()
+            .for_each(|popup| self.close_window(popup));
         let inside = self.surfaces.iter().filter(|(_, at)| at.window == id);
         let inside: Vec<_> = inside.map(|(&id, _)| id).collect();
         for surface in inside {
@@ -782,7 +881,10 @@ impl Desk {
                 .iter()
                 .for_each(|(_, buffer)| buffer.destroy());
             window.viewport.destroy();
-            window.toplevel.destroy();
+            match &window.role {
+                Role::Window(toplevel) => toplevel.destroy(),
+                Role::Popup(popup, _) => popup.destroy(),
+            }
             window.shell.destroy();
             window.surface.destroy();
             window.around.destroy();
@@ -798,8 +900,8 @@ impl Desk {
     // --- What the user does with a window
 
     fn with_seat(&self, id: WindowId, act: impl FnOnce(&XdgToplevel, &WlSeat, u32)) {
-        if let (Some(window), Some(seat)) = (self.windows.get(&id), &self.globals.seat) {
-            act(&window.toplevel, seat, self.heard.serial);
+        if let (Some(window), Some(seat)) = (self.toplevel(id), &self.globals.seat) {
+            act(window, seat, self.heard.serial);
         }
     }
 
@@ -832,23 +934,23 @@ impl Desk {
     }
 
     pub fn minimize(&self, id: WindowId) {
-        if let Some(window) = self.windows.get(&id) {
-            window.toplevel.set_minimized();
+        if let Some(window) = self.toplevel(id) {
+            window.set_minimized();
         }
     }
 
     pub fn set_maximized(&self, id: WindowId, is_maximized: bool) {
-        match self.windows.get(&id) {
-            Some(window) if is_maximized => window.toplevel.set_maximized(),
-            Some(window) => window.toplevel.unset_maximized(),
+        match self.toplevel(id) {
+            Some(window) if is_maximized => window.set_maximized(),
+            Some(window) => window.unset_maximized(),
             None => {}
         }
     }
 
     pub fn set_fullscreen(&self, id: WindowId, is_fullscreen: bool) {
-        match self.windows.get(&id) {
-            Some(window) if is_fullscreen => window.toplevel.set_fullscreen(None),
-            Some(window) => window.toplevel.unset_fullscreen(),
+        match self.toplevel(id) {
+            Some(window) if is_fullscreen => window.set_fullscreen(None),
+            Some(window) => window.unset_fullscreen(),
             None => {}
         }
     }
@@ -1085,8 +1187,7 @@ impl Desk {
         let (Some((manager, device)), Some(drags)) = (&all.drags, &all.window_drags) else {
             return false;
         };
-        let (Some(from), Some(window)) = (self.windows.get(&from), self.windows.get(&window))
-        else {
+        let (Some(from), Some(window)) = (self.windows.get(&from), self.toplevel(window)) else {
             return false;
         };
         if self.heard.drag.is_some() {
@@ -1097,7 +1198,7 @@ impl Desk {
         source.set_actions(DndAction::Move);
         let hangs = drags.get_xdg_toplevel_drag(&source, &self.ask, ());
         device.start_drag(Some(&source), &from.surface, None, self.heard.pressed);
-        hangs.attach(&window.toplevel, at.0, at.1);
+        hangs.attach(window, at.0, at.1);
         self.heard.drag = Some(Drag {
             source,
             window: hangs,
@@ -1564,6 +1665,22 @@ impl Dispatch<XdgToplevel, WindowId> for Heard {
     }
 }
 
+impl Dispatch<XdgPopup, WindowId> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &XdgPopup,
+        event: xdg_popup::Event,
+        &window: &WindowId,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Where it is does not matter to us, and it always gets the size that we have asked for.
+        if let xdg_popup::Event::PopupDone = event {
+            heard.events.push_back(DeskEvent::Close(window));
+        }
+    }
+}
+
 impl Dispatch<XdgSurface, WindowId> for Heard {
     fn event(
         heard: &mut Self,
@@ -1735,6 +1852,7 @@ impl Dispatch<WlPointer, ()> for Heard {
             } => {
                 if state == wl_pointer::ButtonState::Pressed {
                     (heard.serial, heard.pressed) = (serial, serial);
+                    heard.acted = serial;
                     heard.pointer(|_| PointerEvent::Down(button, time));
                 } else {
                     heard.pointer(|_| PointerEvent::Up(button));
@@ -1922,7 +2040,7 @@ impl Dispatch<WlKeyboard, ()> for Heard {
             } => {
                 let is_down = state == wl_keyboard::KeyState::Pressed;
                 if is_down {
-                    heard.serial = serial;
+                    (heard.serial, heard.acted) = (serial, serial);
                 }
                 let key = if is_down {
                     keys.pressed(code)
@@ -2166,6 +2284,7 @@ impl Dispatch<WlDataSource, ()> for Heard {
 }
 
 delegate_noop!(Heard: WlCompositor);
+delegate_noop!(Heard: XdgPositioner);
 delegate_noop!(Heard: WlSubcompositor);
 delegate_noop!(Heard: WlSubsurface);
 delegate_noop!(Heard: WlRegion);

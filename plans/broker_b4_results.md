@@ -32,7 +32,7 @@ More than the exit check asks for:
 - **Giving `Shell` to an app** (18 in the plan) was not planted. An app has no way to it that one changed line would open. The test with the other program would notice it.
 - **Nobody asks yet.** `Request` comes with phase C. Until then, only tests put a prompt into the queue.
 - **`SetFocus`, `AllowAgain`, `Dropped` and `WindowHandle`** do nothing yet. They belong to phases C and E.
-- **The two stand-ins were not run against each other.** The [plan](broker_b4_plan.md#14-main-risks) wants that. The real broker and the real UI service do run together, in the desktop tests, but no prompt is drawn before phase F of U2.
+- **The two stand-ins were not run against each other,** as the [plan](broker_b4_plan.md#14-main-risks) wanted. Since [phase F of U2](ui_u2_results.md#f--popups-prompts-and-settings), the real broker asks through the real UI service on GNOME instead.
 
 **Planted mistakes,** one after the other in a copy. All were found, and the unchanged copy passes.
 

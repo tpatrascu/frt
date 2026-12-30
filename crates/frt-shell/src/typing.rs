@@ -3,7 +3,7 @@
 //! Only the pane with the focus hears of the keyboard. What was copied somewhere is not mentioned to
 //! any app until the user pastes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use frt_ipc::ServiceHandle;
@@ -65,6 +65,8 @@ pub(crate) struct Typing {
     focus: Option<PaneNo>,
     /// Keys that are down, and the pane that has heard of it.
     held: HashMap<u32, PaneNo>,
+    /// All keys that are down.
+    down: HashSet<u32>,
     repeat: Option<Repeat>,
     /// The pane in which the input method writes.
     writes_in: Option<PaneNo>,
@@ -84,6 +86,7 @@ impl Typing {
             modifiers: NONE,
             focus: None,
             held: HashMap::new(),
+            down: HashSet::new(),
             repeat: None,
             writes_in: None,
             contents: HashMap::new(),
@@ -101,6 +104,16 @@ impl Typing {
         } else {
             NONE
         }
+    }
+
+    /// This pane has the keyboard, and knows it.
+    pub fn has_focus(&self, pane: PaneNo) -> bool {
+        self.focus == Some(pane)
+    }
+
+    /// Whether any key is down.
+    pub fn has_keys(&self) -> bool {
+        !self.down.is_empty()
     }
 
     pub fn next_time(&self) -> Option<Instant> {
@@ -202,8 +215,11 @@ impl Open {
 impl Service {
     /// The pane that has the keyboard. It can be one of our own pages.
     pub(crate) fn focused(&self) -> Option<PaneNo> {
-        let screen = self.screens.get(&self.layout.current()?)?;
-        self.layout.focus().filter(|_| screen.state.is_active)
+        let window = self.layout.current()?;
+        let is_asked = self.asks_in() == Some(window);
+        let screen = self.screens.get(&window)?;
+        let has_keys = screen.state.is_active && !is_asked;
+        self.layout.focus().filter(|_| has_keys)
     }
 
     /// Tell the panes who has the focus. Always before the input that belongs to it.
@@ -216,6 +232,7 @@ impl Service {
         self.let_keys_go();
         self.desk.forget_accent();
         if let Some(open) = old.and_then(|pane| self.panes.get_mut(&pane)) {
+            open.close_all_popups(&mut self.desk);
             if std::mem::take(&mut open.composes) {
                 let step = ComposeStep::Preedit {
                     text: String::new(),
@@ -236,6 +253,21 @@ impl Service {
         self.typing.repeat = None;
     }
 
+    /// The keyboard is somewhere else, so nobody knows which keys are down.
+    pub(crate) fn no_keys(&mut self) {
+        self.let_keys_go();
+        self.typing.down.clear();
+        self.after_keys();
+    }
+
+    fn after_keys(&mut self) {
+        if !self.typing.has_keys()
+            && let Some(asked) = &mut self.asked
+        {
+            asked.question.keys_up();
+        }
+    }
+
     pub(crate) fn on_modifiers(&mut self, modifiers: Modifiers) {
         self.typing.modifiers = modifiers;
     }
@@ -250,6 +282,12 @@ impl Service {
         {
             self.typing.repeat = None;
         }
+        if is_down {
+            self.typing.down.insert(code);
+        } else {
+            self.typing.down.remove(&code);
+            self.after_keys();
+        }
         if !is_down {
             // Whoever does not know that it was down does not hear that it goes up either.
             if let Some(pane) = self.typing.held.remove(&code) {
@@ -259,6 +297,10 @@ impl Service {
         }
         if let Some(shortcut) = shortcut(&key, &self.typing.modifiers) {
             return self.on_shortcut(shortcut);
+        }
+        if self.asks_in().is_some() && self.asks_in() == self.layout.current() {
+            let shift = self.typing.modifiers.shift;
+            return self.key_in_prompt(&key, shift);
         }
         let focus = self.layout.focus();
         self.follow_focus(focus);
@@ -554,6 +596,13 @@ impl Service {
             }
             CarryEvent::Out => self.typing.over = None,
             CarryEvent::Dropped => self.on_dropped(),
+        }
+    }
+
+    /// What is dragged now does not go to the pane that it is over, wherever the pointer stays.
+    pub(crate) fn stop_carrying(&mut self) {
+        if self.typing.over.take().is_some() {
+            self.desk.accept(None);
         }
     }
 

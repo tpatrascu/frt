@@ -264,6 +264,8 @@ impl<C: 'static> RemotePane<C> {
             Event::Pointer {
                 frame,
                 kind,
+                // This pane opens none.
+                popup: None,
                 x,
                 y,
                 within,
@@ -308,7 +310,7 @@ impl<C: 'static> RemotePane<C> {
                 let at = Point::new(x.into(), y.into());
                 self.received.extend(Received::new(kind, Some(at), content));
             }
-            // Popups and screen readers come with the phases F and H.
+            // Popups, which this pane does not open, and screen readers, which come with phase H.
             _ => {}
         }
     }

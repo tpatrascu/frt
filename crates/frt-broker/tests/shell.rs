@@ -151,7 +151,8 @@ fn prompt(spaces: &[u64]) -> Prompt {
             text: "Tasks".into(),
             by: NamedBy::Itself,
         },
-        launch: 1,
+        publisher: vec![1; 32],
+        launch: Some(1),
         kind: PromptKind::Item {
             needs: "read history".into(),
             spaces: spaces.iter().map(space).collect(),
@@ -159,6 +160,7 @@ fn prompt(spaces: &[u64]) -> Prompt {
         reason: None,
         paths: vec![],
         more: 0,
+        may_miss_paths: false,
     }
 }
 
@@ -527,4 +529,104 @@ fn the_settings_show_a_way_through_two_apps() {
 
     broker.remove_app(viewer).unwrap();
     assert_eq!(shell.ask("paths"), "[]");
+}
+
+/// Both agree and disagree on the page of an app that uses the data of another one.
+#[test]
+fn an_app_is_installed_only_as_the_user_has_chosen() {
+    let desk = Desk::new("install");
+    let broker = desk.open("");
+    desk.install(&broker);
+    let db = broker.state().unwrap().databases[0].id;
+    let [private, shared] = [0; 2].map(|_| broker.create_space(db).unwrap());
+    let bea = PersonSecret::from_seed([2; 32]);
+    let (person, role) = (bea.public(), Role::Writer);
+    broker
+        .govern(db, shared, Wish::AddMember { person, role })
+        .unwrap();
+    until(|| broker.members(db, shared).unwrap().unwrap().len() == 2);
+    assert!(broker.open_ui());
+    let shell = desk.shell();
+
+    let needs = uses().replace(
+        "read tasks(space, id) where not archived\"",
+        "read tasks(space, id, title) where not archived\", \"update tasks(title)\"",
+    );
+    let rights = "[rights]\noptional = [\"background\", \"3d\"]\n\
+                  [reasons]\n\"update tasks\" = \"To correct them.\"\n";
+    let package = desk.home.pack("Reports", 1, &(needs + rights), QUERY);
+    let apps = || broker.state().unwrap().apps.len();
+    // Ask, answer once it may be answered, and return what was shown and what came of it.
+    let install = |package: &Path, answer: &str| {
+        thread::scope(|scope| {
+            let installed = scope.spawn(|| broker.install(package));
+            // The end of the question before says that something has changed too.
+            let shown = loop {
+                shell.until("! prompts");
+                let shown = shell.ask("prompt");
+                if shown.contains("number: ") {
+                    break shown;
+                }
+            };
+            let number = shown.split_once("number: ").unwrap().1;
+            let number = number.split_once(',').unwrap().0;
+            let early = shell.ask(&format!("answer {number} install+0"));
+            assert_eq!(early, "Ok(TooEarly)");
+            assert!(!installed.is_finished());
+            thread::sleep(TOO_EARLY);
+            assert_eq!(shell.ask(&format!("answer {number} {answer}")), "Ok(Ok)");
+            (shown, installed.join().unwrap())
+        })
+    };
+
+    for no in ["deny", "close"] {
+        let (shown, installed) = install(&package, no);
+        assert_eq!(installed.unwrap(), None);
+        assert_eq!(apps(), 1);
+        for part in [
+            "text: \"Reports\"",
+            "is_new_publisher: false",
+            "previous: None",
+            "tasks of Tasks: read tasks(space, id, title) where not archived; update tasks(title)",
+            "reason: Some(\"To correct them.\")",
+            "what: \"go on while nobody sees it\", reason: None, optional: true, chosen: false",
+            "right '3d'",
+            // Bea is only in one of the two spaces.
+            "through: [AppName",
+            "may_miss_paths: false",
+        ] {
+            assert!(shown.contains(part), "{part} is not in {shown}");
+        }
+    }
+    assert_eq!(shell.ask("paths"), "[]");
+
+    let (_, installed) = install(&package, &format!("install+0={private}"));
+    let app = installed.unwrap().unwrap();
+    let state = broker.state().unwrap();
+    let grant = state.grants.iter().find(|grant| grant.holder == app);
+    assert_eq!(grant.unwrap().choices.spaces, Some(vec![private]));
+    let installed = |state: &frt_broker::proto::BrokerState| {
+        let app = state.apps.iter().find(|it| it.id == app).unwrap();
+        app.installed.clone().unwrap()
+    };
+    assert!(!installed(&state).allow_background);
+    // Only the private one is in it, so nothing can get to Bea.
+    assert_eq!(shell.ask("paths"), "[]");
+
+    // An update that needs more shows what the user has chosen before.
+    let more = uses().replace("id)", "id, title)") + "[rights]\nneeds = [\"background\"]\n";
+    let package = desk.home.pack("Reports", 2, &more, QUERY);
+    let (shown, updated) = install(&package, &format!("install+0={private}+1"));
+    assert_eq!(updated.unwrap(), Some(app));
+    assert!(shown.contains("previous: Some(1)"), "{shown}");
+    let first = format!("first: Some([{private}])");
+    assert!(shown.contains(&first), "{shown}");
+    let state = broker.state().unwrap();
+    assert!(installed(&state).allow_background);
+    assert_eq!(installed(&state).version, 2);
+    assert!(
+        shell
+            .ask("apps")
+            .contains("rights: [\"go on while nobody sees it\"]")
+    );
 }

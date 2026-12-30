@@ -211,7 +211,7 @@ A **capability** is a channel that was opened because of a grant. One grant can 
 | A single file | No prompt. Picking the file is the consent |
 | Denied | The app gets `Denied`. After the second time it cannot ask again until the user changes it in the settings |
 
-Prompts are drawn by the UI service outside the area of the app, one at a time. The buttons become active after half a second, so that a click meant for something else does not hit them. The text that an app adds is shown as a quotation of that app.
+Prompts are drawn by the UI service outside the area of the app, one at a time. The buttons become active after half a second, so that a click meant for something else does not hit them. This time begins again if the question changes, if the window has just got the keyboard, or if a key was down. `Enter` never means yes. A page that is longer than the window has to be scrolled to its end before a yes. The text that an app adds is shown as a quotation of that app.
 
 ### 4.3 Passing on and revoking
 

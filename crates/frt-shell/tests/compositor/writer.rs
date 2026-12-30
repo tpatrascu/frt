@@ -34,6 +34,11 @@ pub const KEY_T: u32 = 20;
 pub const KEY_A: u32 = 30;
 pub const KEY_C: u32 = 46;
 pub const KEY_V: u32 = 47;
+pub const KEY_ESCAPE: u32 = 1;
+pub const KEY_TAB: u32 = 15;
+pub const KEY_ENTER: u32 = 28;
+pub const KEY_SPACE: u32 = 57;
+pub const KEY_DOWN: u32 = 108;
 pub const KEY_ACCENT: u32 = 13;
 pub const KEY_CONTROL: u32 = 29;
 /// Bits of modifiers.
@@ -192,7 +197,12 @@ impl Desktop {
         let Some(window) = self.writer.has_keys.take() else {
             return;
         };
-        self.set_active(window, false);
+        // Whoever has a popup in front looks as if it had the keyboard.
+        let mut whole = window;
+        while let Some(popup) = self.popup(whole) {
+            whole = popup.parent;
+        }
+        self.set_active(whole, false);
         let surface = self.surface_of(window);
         let serial = self.next_serial();
         self.writer
@@ -205,8 +215,36 @@ impl Desktop {
         }
     }
 
+    /// The keyboard goes to a popup, whose window still looks as if it had it.
+    pub fn move_keys(&mut self, window: usize) {
+        let Some(old) = self.writer.has_keys.replace(window) else {
+            self.writer.has_keys = None;
+            return;
+        };
+        let (old, new) = (self.surface_of(old), self.surface_of(window));
+        let serial = self.next_serial();
+        let keyboard = self.writer.keyboard.as_ref().unwrap();
+        keyboard.leave(serial, &old);
+        keyboard.enter(serial, &new, Vec::new());
+        keyboard.modifiers(serial, 0, 0, 0, 0);
+        if let Some(text) = &self.writer.text {
+            text.leave(&old);
+            text.enter(&new);
+        }
+    }
+
+    /// The popup that has it is gone.
+    pub fn take_keys_back(&mut self, popup: usize, parent: usize) {
+        if self.writer.has_keys == Some(popup) {
+            self.move_keys(parent);
+        }
+    }
+
     pub fn key(&mut self, code: u32, is_down: bool) {
         let serial = self.next_serial();
+        if is_down {
+            self.user.acted = serial;
+        }
         let state = if is_down {
             KeyState::Pressed
         } else {

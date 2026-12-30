@@ -7,7 +7,7 @@ use masonry_core::core::{BrushIndex, render_text};
 use masonry_core::imaging::Painter;
 use masonry_core::imaging::record::Scene;
 use masonry_core::kurbo::{Affine, Line, RoundedRect, Stroke};
-pub use masonry_core::kurbo::{Point, Rect};
+pub use masonry_core::kurbo::{Point, Rect, Vec2};
 use masonry_core::peniko::Brush;
 pub use masonry_core::peniko::Color;
 use parley::fontique::{Collection, CollectionOptions, FallbackKey, Script, SourceCache};

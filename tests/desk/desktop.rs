@@ -30,8 +30,11 @@ pub fn shell(object: &str, method: &str, arguments: &[&str]) -> String {
 /// It begins with an overview of all windows, in which none is active.
 fn leave_overview() {
     let end = Instant::now() + LONG;
+    // A new window is transparent and tiny at first, and grows for a moment.
     let script = "Main.overview.hide(); \
-                  !Main.overview.visible && global.display.focus_window !== null";
+                  const actor = global.display.focus_window?.get_compositor_private(); \
+                  !Main.overview.visible && !!actor && actor.mapped && actor.opacity === 255 \
+                      && actor.scale_x === 1 && actor.scale_y === 1";
     while !shell("org.gnome.Shell", "Eval", &[script]).contains("true, 'true'") {
         assert!(Instant::now() < end, "no window becomes active");
         thread::sleep(Duration::from_millis(50));
@@ -41,11 +44,20 @@ fn leave_overview() {
 /// Colours at places of the active window, counted from its corner, as the desktop shows them.
 pub fn colors(places: &[(usize, usize)]) -> Vec<String> {
     leave_overview();
+    picture("ScreenshotWindow", &["false", "false", "false"], places)
+}
+
+/// The same at places of the screen, with everything that is on it.
+pub fn screen_colors(places: &[(usize, usize)]) -> Vec<String> {
+    picture("Screenshot", &["false", "false"], places)
+}
+
+fn picture(method: &str, how: &[&str], places: &[(usize, usize)]) -> Vec<String> {
     let folder = env::temp_dir().join(format!("frt-desk-test-{}", process::id()));
     fs::create_dir_all(&folder).unwrap();
     let path = folder.join("window.png");
-    let arguments = ["false", "false", "false", path.to_str().unwrap()];
-    let answer = shell("org.gnome.Shell.Screenshot", "ScreenshotWindow", &arguments);
+    let arguments = [how, &[path.to_str().unwrap()]].concat();
+    let answer = shell("org.gnome.Shell.Screenshot", method, &arguments);
     assert!(answer.contains("true"), "no picture: {answer}");
     if let Some(keep) = env::var_os("FRT_TEST_PICTURES") {
         // For whoever wants to look at them.

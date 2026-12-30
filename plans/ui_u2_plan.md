@@ -166,7 +166,8 @@ interface Pane @1 {
   event Paste(kind, handle<region>), Drop(x, y, kind, handle<region>)
 
   // The rest
-  Popup(anchor, size) -> Popup(id) | NotAllowed     // its layers have the popup as parent
+  Popup(parent, anchor, size, pastes) -> Opened(id, size) | NotAllowed   // its layers have the popup as parent
+  ClosePopup(id)
   event PopupClosed(id)
   Fonts() -> [FontInfo], Font(id) -> handle<file>
   AccessTree(buffer), event AccessWanted(bool), event AccessAction(...)
@@ -265,7 +266,7 @@ interface Pane @1 {
 3. **Buttons are inactive for 500 ms,** and again if the prompt changes, if the window has just got the focus, or if a key was down when it appeared. `Enter` never means yes.
 4. **Paths** as sentences: "Data from **Private notes** (only you) could reach **Eva** and 3 others in **Project X**, through Reports and Tasks."
 5. **Installing** uses the same page, with the content of the [offer](../specs/frt_broker.md#32-installing-and-updating).
-6. **Settings:** apps with their grants, limits and refused questions. Spaces with members. All possible paths. Network, own name, devices.
+6. **Settings:** apps with their grants, rights, limits and refused questions. All possible paths. Spaces with members, network, own name and devices come with phase G.
 
 **Exit check.** With the stand-in of B4: every kind of prompt is drawn and answered. A test clicks 100 times during the first 500 ms and nothing happens. An app that imitates a prompt in its pane can only do so inside its frame, below its own title.
 

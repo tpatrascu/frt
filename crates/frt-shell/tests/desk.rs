@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desktop::{colors, eval, keys, point, wakeups};
+use desktop::{button, colors, eval, keys, place, point, screen_colors, wakeups, windows};
 use frt_ipc::handle::Handle;
 use frt_ipc::{
     AppChannel, AppLoop, ChannelFd, ChannelId, ChannelMode, ChannelPair, HandleSet, IncomingCall,
@@ -24,8 +24,8 @@ use frt_shell::layout::PaneNo;
 use frt_shell::pane::Size;
 use frt_shell::place::{Area, Shown};
 use frt_shell::proto::{
-    ComposeStep, Content, Layer, PaneCommitReply, PaneCopyReply, PaneNewBufferReply, PixelRect,
-    Purpose, Rect, Why, pane,
+    ComposeStep, Content, Layer, PaneCommitReply, PaneCopyReply, PaneNewBufferReply,
+    PanePopupReply, PixelRect, PointerKind, Purpose, Rect, Why, pane,
 };
 use frt_shell::shell_proto::{AppName, NamedBy, shell};
 use wayland_client::Connection;
@@ -564,4 +564,125 @@ fn text_goes_through_the_desktop_and_back() {
         }
         assert!(Instant::now() < end, "the desktop does not get it");
     }
+}
+
+/// A menu that is larger than what is left of its window.
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn a_popup_leaves_its_window_and_closes_with_a_click_elsewhere() {
+    // As for the pointer of a user, it was there before the window.
+    point((5, 1_070));
+    let started = Started::new();
+    let client = pane::Client::new(started.app.clone());
+    let until = |find: &mut dyn FnMut(pane::Event) -> bool| while !find(started.event()) {};
+    let mut size = (0.0, 0.0);
+    until(&mut |event| {
+        let pane::Event::Configure { width, height, .. } = event else {
+            return false;
+        };
+        size = (width, height);
+        true
+    });
+    let fill = |id: u32, parent, rgba| {
+        client.request_frame().unwrap();
+        let mut frame = 0;
+        until(&mut |event| {
+            let pane::Event::Frame { number, .. } = event else {
+                return false;
+            };
+            frame = number;
+            true
+        });
+        let layer = Layer {
+            id,
+            parent,
+            order: 0,
+            position: rect(0.0, 0.0, 4_000.0, 4_000.0),
+            clip: None,
+            scroll: None,
+            content: Content::Color { rgba },
+        };
+        let reply = client.commit(frame, vec![layer], vec![]).unwrap();
+        assert_eq!(reply, PaneCommitReply::Ok);
+        until(&mut |event| matches!(event, pane::Event::Shown { number, .. } if number >= frame));
+    };
+    fill(1, None, 0xffff_0000);
+    colors(&[(30, 92)]);
+    let (title, _) = windows().remove(0);
+    place(&title, (100, 100));
+    let end = Instant::now() + LONG;
+    let [x, y, width, height] = loop {
+        let at = windows().remove(0).1;
+        if (at[0], at[1]) == (100, 100) {
+            break at;
+        }
+        assert!(Instant::now() < end, "the window does not move: {at:?}");
+        thread::sleep(Duration::from_millis(20));
+    };
+    thread::sleep(Duration::from_millis(500));
+    let click = |at: (i32, i32)| {
+        point(at);
+        thread::sleep(Duration::from_millis(100));
+        button(true);
+        button(false);
+    };
+    let is_up = |event: &pane::Event| {
+        matches!(
+            event,
+            pane::Event::Pointer {
+                kind: PointerKind::Up { .. },
+                ..
+            }
+        )
+    };
+    click((x + 200, y + 200));
+    until(&mut |event| is_up(&event));
+
+    // It hangs at the right end of the pane, near its lower edge.
+    let anchor = rect(
+        f64::from(size.0) - 40.0,
+        f64::from(size.1) - 60.0,
+        30.0,
+        20.0,
+    );
+    let open = |parent, anchor: &Rect| {
+        let opened = client.popup(parent, anchor.clone(), 200.0, 150.0, false);
+        match opened.unwrap() {
+            PanePopupReply::Opened { id, .. } => id,
+            PanePopupReply::NotAllowed => panic!("it is not allowed"),
+        }
+    };
+    let first = open(None, &anchor);
+    fill(7, Some(first), 0xff00_80ff);
+    thread::sleep(Duration::from_millis(300));
+    let inside = ((x + width + 60) as usize, (y + height + 20) as usize);
+    let seen = screen_colors(&[inside, ((x + 20) as usize, (y + 200) as usize)]);
+    assert_eq!(
+        seen,
+        ["ff8000", "0000ff"],
+        "the popup is not outside of its window"
+    );
+
+    // One in it, after a click. The app hears of the first one meanwhile.
+    click((inside.0 as i32, inside.1 as i32));
+    until(&mut |event| {
+        is_up(&event) && matches!(event, pane::Event::Pointer { popup, .. } if popup == Some(first))
+    });
+    let second = open(Some(first), &rect(0.0, 0.0, 200.0, 20.0));
+    fill(8, Some(second), 0xff00_ff00);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(screen_colors(&[(inside.0 + 200, inside.1)]), ["00ff00"]);
+
+    // The user goes to the empty desktop.
+    click((1_700, 900));
+    let mut closed = Vec::new();
+    until(&mut |event| {
+        if let pane::Event::PopupClosed { id } = event {
+            closed.push(id);
+        }
+        closed.len() == 2
+    });
+    assert_eq!(closed, [second, first]);
+    thread::sleep(Duration::from_millis(300));
+    assert_ne!(screen_colors(&[inside]), ["ff8000"]);
 }

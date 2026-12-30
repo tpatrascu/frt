@@ -1,6 +1,6 @@
 # Results: UI service with windows, tabs and panes (U2)
 
-Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to E, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
+Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to F, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
 
 ## What GNOME does
 
@@ -248,6 +248,94 @@ More than the exit check asks for:
 | Library of the broker | `a_store_learns_nothing_about_the_key_of_the_person` looks for two bytes of the key in a certificate of random bytes, and finds them by chance in about 2 of 100 runs. Passed when repeated. The test is older than U2 |
 | Library of `frt-sync` | `portions_of_a_new_space_give_views_more_time` exceeded its limit next to other work, as in phase B. All 163 passed alone |
 | `build` and `needs` of `frt-cli` | `/tmp` was full. Passed with enough space |
+
+## F — Popups, prompts and settings
+
+New in `frt-shell`: `popup.rs`, `prompt.rs` (the page of a question, without Wayland), `asking.rs` (where it appears, and when a click counts), `settings.rs`. In `frt-broker`: `page.rs`, which turns an offer into a question and the answer into choices.
+
+| Exit check | Result |
+| --- | --- |
+| Every kind of prompt is drawn and answered | Passed with the stand-in for the broker: a right with and without spaces to choose from, a person who joins (let in by this user, or by somebody else), and installing. Yes, no, "not now", and a yes to only a part |
+| 100 clicks during the first 500 ms do nothing | Passed, also for a second question that takes the place of the first and looks the same |
+| An app that imitates a prompt can only do so in its frame, below its own title | Passed: not one of its pixels is outside. A real question begins above the title of the app, and the rest of the window is dark |
+
+More than the exit check asks for:
+
+- **The real broker asks through the real UI service,** on GNOME: `Broker::install` shows the package, `Enter` does nothing, the space bar on "Install" installs it with the option that was chosen, and the settings show the app.
+- **A menu leaves its window** on GNOME, with a second one next to it. A click on the empty desktop closes both.
+- **Nothing gets through to the app behind a question:** no key, no click, no wheel, no popup, and nothing that is dropped.
+
+**Found by these tests, and corrected:**
+
+- **A click counted by when it was processed, and not by when it was made.** If the service or the whole computer hung for a moment, clicks of the first half second were read after it, and counted. Now the time is that of the last look at the desktop, before which the click cannot have been made. One test stops the service for 700 ms.
+- **The app below a question** heard the pointer leave and enter after each redraw.
+- **Something that already hung over a pane** when the question appeared could still be dropped there.
+- **The settings said "It may use no data" about an app that may go on in the background.** They now list such rights as well.
+
+| Decided while building | Why |
+| --- | --- |
+| **Three additions to the [contract](broker_b4_plan.md#31-the-contract-with-the-ui-service):** the prompt kind `Install`, and limits and rights in `AppInfo` | Without them, installing and half of the settings could not be drawn |
+| `Broker::install` waits for the user, and an update without new needs asks nothing | The offer keeps its unpacked files until then, so nobody can exchange the package in between |
+| Popups are closed by us and by the desktop, whichever is first. The click that closes one does nothing else | GNOME does not close a popup if the click goes into another window of the same program |
+| Popups have numbers from 2^31. A layer in a closed one is no mistake until the app calls `ClosePopup` | The app may not know yet that it is closed |
+| **"Paste" is a line of ours in the popup** (`pastes`) | A click on it is a paste by the user. An app that only says so cannot read the clipboard |
+| A question also leaves fullscreen, and goes to the window of the app that asks | In fullscreen, there is no title bar that an app could not imitate |
+| A yes needs the whole page: if it is longer than the window, it has to be scrolled to its end | Otherwise, a long reason could hide the ways that data can take |
+| Spaces are chosen from the beginning only if there is just one | A yes should name them |
+| Names that an app or a person has chosen itself are in quotation marks | [`NamedBy`](broker_b4_plan.md#31-the-contract-with-the-ui-service) says where a name comes from, and the user should see it |
+| Taking a right away needs two clicks | The app does not get it back by itself |
+
+**Planted mistakes,** each in a copy outside of the repository. The unchanged copy has none.
+
+| Mistake | Found by |
+| --- | --- |
+| A popup stays when the focus has left (10 in the plan) | `a_popup_goes_with_the_focus_and_gives_its_buffers_back` |
+| Buttons count at once (12 in the plan) | `a_hundred_clicks_in_the_first_half_second_do_nothing` and 4 more |
+| A new question keeps the 500 ms of the old one (13 in the plan) | `a_hundred_clicks_in_the_first_half_second_do_nothing` and one more |
+| A click counts by when it is processed | `an_early_click_does_not_count_because_we_hear_of_it_late` |
+| The time goes on while the window does not have the keyboard | `the_time_begins_again_with_the_focus_and_after_keys` |
+| A key that was down does not matter | The same, and `whoever_is_typing_has_not_read_it` |
+| `Enter` presses a button | `the_keyboard_answers_but_never_with_enter` and one more |
+| Yes counts before the end of the page was seen | `a_long_page_has_to_be_seen_before_yes` |
+| The app behind a question gets the keys | `no_app_hears_or_draws_anything_meanwhile` |
+| A redraw forgets that a question is below the pointer | `no_app_hears_or_draws_anything_meanwhile` |
+| What is dragged falls through a question | `what_hangs_at_the_pointer_does_not_fall_through_a_question` |
+| An app can end its quotation | `the_user_installs_with_less` |
+| A question leaves the pane over the whole screen | `the_title_bar_comes_back_for_a_question` |
+| An answer that came too early for the broker is lost | `a_question_stays_until_it_is_answered` |
+| A closed window leaves its question open | `a_question_stays_until_it_is_answered` |
+| One click takes a right away | `the_user_takes_a_right_away_and_lets_an_app_ask_again` |
+| A popup is as large as the app wants | `a_hostile_app_gets_no_more_than_its_pane` |
+| A popup opens without an input | `a_popup_hangs_below_its_place_in_our_frame` |
+| A popup opens without the focus | `an_app_without_the_focus_opens_nothing` and 2 more |
+| The click that closes a popup reaches the app | `the_pointer_over_a_popup_belongs_to_it`. **Not found at first,** so the test looks at every event now |
+| Buffers for a closed popup never come back | `a_popup_goes_with_the_focus_and_gives_its_buffers_back` |
+| A layer takes the number of a popup | `a_hostile_app_gets_no_more_than_its_pane` |
+| A popup stays when its pane moves | `a_popup_moves_with_nothing` |
+
+One more was not found: without the line that closes all popups when a question appears, nothing changed, because the focus leaves then, and closes them. The line is gone.
+
+**Open:**
+
+- **`frt-ui` opens no popups yet.** The UI service and the contract have them, but menus of the toolkit are still drawn inside of the pane.
+- **"(only you)"** behind the source of a way, as in the plan, is missing: the contract does not say who sees the source.
+- **Spaces with members, network, own name and devices** are not in the settings. They need [Y4](sync_y4_plan.md#6-b--names-of-people-and-spaces) and come with phase G.
+- **Refused questions** can be shown and allowed again, but the broker remembers none before [phase C of B4](broker_b4_plan.md#7-c--asking).
+- **Nobody calls `Broker::install` yet** except for tests. There is no way for the user to open a package.
+- **Popups were tried on GNOME only.** Other desktops may place them differently.
+
+**Tests of the whole workspace:** `cargo fmt`, `cargo clippy` without a warning, 2,000 `ui-runs`, 20,000 runs of `shell` in `frt-sim`, and the idle minute of the broker. The desktop tests on GNOME (5 in `frt`, 5 in `frt-shell`) passed with the final code, after a correction in their helper: it took pictures while a new window was still transparent, because GNOME lets it grow for about 140 ms. Two tests failed because of that. The 7 programs of `frt-cli` passed in a copy outside of the repository, and `frt-app-macros` through `cargo test`. Of the other 106 test programs, 100 passed in the first run, three at a time. After it, only `frt-shell` was changed, and all of its programs passed again with the final code. The remaining 6:
+
+| Test | What happened |
+| --- | --- |
+| `a_hundred_clicks_in_the_first_half_second_do_nothing`, in `prompts` of `frt-shell` | A mistake in the test: it took the picture of the question before for that of the new one. Looking for the reason led to the clicks that counted by when they were processed. Passed 36 times out of 36 since, three at a time |
+| `a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time`, in `b3` of the broker | Too slow next to other programs. Passed three times alone |
+| `account_a_saturating_its_share…`, in `fair_use` of `frt-server` | Next to other programs, the flood did not reach its limit. Passed three times alone |
+| `a_receiver_that_never_reads_is_limited`, in the library of `frt-store` | As before. Passed three times alone |
+| `portions_of_a_new_space_give_views_more_time`, in the library of `frt-sync` | As before. Passed three times alone |
+| `hostile` of `frt-store` | **Still fails,** also when nothing else is running: 3 or 4 of its 6 tests in each of four runs. Writes took between 0.9 and 1.5 s, and the limit is 800 ms. It was 814 to 862 ms before. Nothing that it is built from was changed here, and the reason is open |
+
+**One failure is not explained:** one of the 8 tests in `popups` waited in vain for 10 s, once, in the copy for the planted mistakes. Its name was not kept. After that, the program passed about 590 times in a row, also with 14 at a time.
 
 ## Asking early
 

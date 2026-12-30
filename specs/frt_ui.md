@@ -472,11 +472,11 @@ So viewers and charts decide the design, and games use the same path. Compatibil
 | **Text input** | The UI service talks to the desktop's input method. The app gets composed and finished text | Needed for many languages, accents and emoji |
 | **Screen readers** | The app sends a tree of names and roles ([AccessKit](https://github.com/AccessKit/accesskit)), only while a screen reader is active. The UI service publishes it | Apps have no access to the desktop's message bus |
 | **Clipboard, drag and drop** | Reading only after paste or drop. Copying only in the 5 seconds after an input, and dragging only while the button is down in the pane. Dropped files go to the broker, as if they had been picked | Clipboard often contains secrets. An app must not replace what the user has copied |
-| **Popups and menus** | The UI service places them, attached to their window, and closes them when the focus leaves | An app must not cover other windows |
+| **Popups and menus** | The UI service places them, attached to their window, and closes them when the focus leaves. They open only in the 5 seconds after an input, are never larger than their pane, and have a frame that the UI service draws. A line "Paste" is one of ours | An app must not cover other windows, or draw something that looks like one |
 | **Mouse pointer** | Chosen from a list of standard shapes | A fake pointer image could mislead clicks |
 | **Fonts** | Read-only memory from the UI service. The app can bring its own, which only it reads | No access to files |
 | **Fullscreen** | The user chooses it for any pane, in its title. An app that asks for it needs its own right. For 3 s, and whenever the pointer is at the upper edge, the UI service shows the name of the app and the way back | An app could imitate the desktop |
-| **Prompts, synchronization status** | Drawn by the UI service, outside the area of the app | An app could fake them otherwise |
+| **Prompts, synchronization status** | Drawn by the UI service, outside the area of the app. A prompt hangs from the title bar, over the titles of all panes, and everything around it is dark. No app gets any input in this window meanwhile | An app could fake them otherwise |
 
 ## 8. Order of work
 

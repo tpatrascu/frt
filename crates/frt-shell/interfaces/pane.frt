@@ -3,7 +3,8 @@
 // The app draws into buffers of the UI service and never sends a handle. Positions and sizes are in
 // points, those inside of a buffer in pixels. Each input names the frame that was visible then.
 
-// Chosen by the app. It stays the same for as long as the layer exists.
+// Chosen by the app, and smaller than 2^31. It stays the same for as long as the layer exists. Popups
+// get larger numbers from the UI service.
 type LayerId = u32
 // Counted for each pane by the UI service. Never used again.
 type BufferId = u32
@@ -70,6 +71,8 @@ union Why {
     OutsideOfBuffer(layer: LayerId),
     WrongSize(layer: LayerId),
     WrongFrame,
+    // It belongs to the popups.
+    WrongId(layer: LayerId),
 }
 
 union Cursor {
@@ -161,8 +164,16 @@ interface Pane @1 {
     Copy(kinds: [text], buffer: BufferId, length: u32) -> Ok | NotAllowed
     // The same, but it hangs at the pointer, whose button is still down. The picture is ours.
     Drag(kinds: [text], buffer: BufferId, length: u32) -> Ok | NotAllowed
-    // The layers of a popup have it as their parent.
-    Popup(anchor: Rect, width: f32, height: f32) -> Opened(id: LayerId) | NotAllowed
+    // A menu or something like it, which can leave the window. Only in the 5 seconds after the user has
+    // done something in this pane, and while it has the focus. It goes below the anchor, which is a part
+    // of the pane, or next to it, if the anchor is a part of another popup. Then `parent` is that one.
+    // All others close. The size is cut to that of the pane, and the frame around it is ours.
+    //
+    // The layers of a popup have it as their parent. With `pastes`, its first line says "Paste". That
+    // line is ours, and a click on it pastes into the pane.
+    Popup(parent: LayerId?, anchor: Rect, width: f32, height: f32, pastes: bool)
+        -> Opened(id: LayerId, width: f32, height: f32) | NotAllowed
+    // Also after PopupClosed. Until then, commits may still name it. Its layers are gone afterwards.
     ClosePopup(id: LayerId)
 
     Fonts() -> [FontInfo]
@@ -183,9 +194,10 @@ interface Pane @1 {
     // one that the UI service knew. If the app has moved the content since then, it adds that.
     event Scrolled(frame: FrameId, layer: LayerId, offset: f64, wanted_from: f64, wanted_to: f64)
 
-    // In `buttons`, 1 is the left button, 2 the right one and 4 the middle one.
-    event Pointer(frame: FrameId, kind: PointerKind, x: f32, y: f32, within: Within?, buttons: u8,
-                  modifiers: Modifiers)
+    // In `buttons`, 1 is the left button, 2 the right one and 4 the middle one. Over a popup, the place
+    // is counted from its corner.
+    event Pointer(frame: FrameId, kind: PointerKind, popup: LayerId?, x: f32, y: f32, within: Within?,
+                  buttons: u8, modifiers: Modifiers)
     // `key` has the name that the web uses for it. Only the pane with the focus gets any. When it loses
     // the focus, all keys are up.
     event Key(frame: FrameId, key: text, text: text?, modifiers: Modifiers, down: bool, repeated: bool)
@@ -196,6 +208,7 @@ interface Pane @1 {
     event Paste(kind: text, length: u64, content: handle<region>)
     // The user has dropped it here. Files come through the broker instead, like picked ones.
     event Drop(x: f32, y: f32, kind: text, length: u64, content: handle<region>)
+    // The user has clicked somewhere else, or the pane has lost the focus or its place.
     event PopupClosed(id: LayerId)
 
     event AccessWanted(wanted: bool)

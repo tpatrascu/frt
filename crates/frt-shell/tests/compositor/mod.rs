@@ -29,8 +29,8 @@ use wayland_protocols::wp::viewporter::server::{
     wp_viewporter::{self, WpViewporter},
 };
 use wayland_protocols::xdg::shell::server::{
-    xdg_popup::XdgPopup,
-    xdg_positioner::XdgPositioner,
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, Anchor, Gravity, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
@@ -127,6 +127,7 @@ struct Window {
     surface: Option<ObjectId>,
     shell: Option<XdgSurface>,
     toplevel: Option<XdgToplevel>,
+    popup: Option<Popup>,
     title: String,
     /// Left, top, width, height, without the margin.
     pub inside: [i32; 4],
@@ -135,6 +136,41 @@ struct Window {
     sent: Vec<u32>,
     is_acked: bool,
     has_first_commit: bool,
+}
+
+/// What a window is if it belongs to another one.
+#[derive(Debug, Clone)]
+pub struct Popup {
+    resource: XdgPopup,
+    pub parent: usize,
+    /// Counted from the corner of the parent, without its margin.
+    pub place: [i32; 4],
+    /// It gets the keyboard, and closes when the user does something elsewhere.
+    pub has_grab: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Positioner {
+    size: (i32, i32),
+    anchor_rect: [i32; 4],
+    anchor: Option<Anchor>,
+    gravity: Option<Gravity>,
+}
+
+impl Positioner {
+    /// The screen is large enough for everything.
+    fn place(&self) -> [i32; 4] {
+        let [x, y, width, height] = self.anchor_rect;
+        let (is_right, is_below) = match self.anchor {
+            Some(Anchor::BottomLeft) => (false, true),
+            Some(Anchor::TopRight) => (true, false),
+            Some(Anchor::BottomRight) => (true, true),
+            _ => (false, false),
+        };
+        let x = x + if is_right { width } else { 0 };
+        let y = y + if is_below { height } else { 0 };
+        [x, y, self.size.0, self.size.1]
+    }
 }
 
 struct Pool {
@@ -205,6 +241,7 @@ pub struct Desktop {
     pub commits: u64,
     surfaces: HashMap<ObjectId, Surface>,
     windows: BTreeMap<usize, Window>,
+    positioners: HashMap<ObjectId, Positioner>,
     buffers: HashMap<ObjectId, Memory>,
     subsurfaces: HashMap<ObjectId, ObjectId>,
     /// The size for new windows. The client may choose with none.
@@ -279,6 +316,28 @@ impl Desktop {
             toplevel.configure(width, height, states.collect());
             shell.configure(serial);
             window.sent.push(serial);
+        }
+    }
+
+    /// `None` for a window of its own.
+    pub fn popup(&self, number: usize) -> Option<&Popup> {
+        self.windows.get(&number)?.popup.as_ref()
+    }
+
+    /// From the first one, which others belong to.
+    pub fn popups(&self) -> Vec<usize> {
+        let popups = self.windows.iter();
+        let popups = popups.filter(|(_, window)| window.popup.is_some());
+        popups.map(|(number, _)| *number).collect()
+    }
+
+    /// The user does something in another program, so all popups that have the keyboard close.
+    pub fn end_popups(&self) {
+        for popup in self.popups().into_iter().rev() {
+            let popup = self.windows[&popup].popup.as_ref().unwrap();
+            if popup.has_grab {
+                popup.resource.popup_done();
+            }
         }
     }
 
@@ -509,9 +568,22 @@ impl Desktop {
         if !entry.has_first_commit {
             entry.has_first_commit = true;
             entry.state = vec![xdg_toplevel::State::Activated];
+            let popup = entry.popup.clone();
             let size = self.size;
             if has_buffer {
                 self.mistake("a window shows something in its first commit");
+            }
+            if let Some(popup) = popup {
+                self.serial += 1;
+                let [x, y, width, height] = popup.place;
+                popup.resource.configure(x, y, width, height);
+                let window = self.windows.get_mut(&number).unwrap();
+                window.shell.as_ref().unwrap().configure(self.serial);
+                window.sent.push(self.serial);
+                if popup.has_grab {
+                    self.move_keys(number);
+                }
+                return;
             }
             self.configure(number, size);
             return;
@@ -977,6 +1049,12 @@ asked!(WlBuffer, (), |seen, it, request, known, init| {
 });
 
 asked!(XdgWmBase, (), |seen, it, request, known, init| {
+    if let xdg_wm_base::Request::CreatePositioner { id } = request {
+        let positioner = init.init(id, ());
+        let new = Positioner::default();
+        seen.desktop().positioners.insert(positioner.id(), new);
+        return;
+    }
     if let xdg_wm_base::Request::GetXdgSurface { id, surface } = request {
         let mut desktop = seen.desktop();
         let number = desktop.windows.keys().last().map_or(1, |last| last + 1);
@@ -1005,6 +1083,34 @@ asked!(XdgSurface, usize, |seen, it, request, known, init| {
             }
             desktop.windows.get_mut(known).expect("it exists").toplevel = Some(toplevel);
         }
+        xdg_surface::Request::GetPopup {
+            id,
+            parent,
+            positioner,
+        } => {
+            let popup = init.init(id, *known);
+            let parent: usize = *parent.expect("it has a parent").data().unwrap();
+            let positioner = desktop.positioners[&positioner.id()].clone();
+            let place = positioner.place();
+            let [x, y, width, height] = positioner.anchor_rect;
+            let [_, _, all_width, all_height] = desktop.windows[&parent].inside;
+            if width < 1 || height < 1 || place[2] < 1 || place[3] < 1 {
+                desktop.mistake("a popup has no size or no place");
+            }
+            if x < 0 || y < 0 || x + width > all_width || y + height > all_height {
+                desktop.mistake("a popup is not at its window");
+            }
+            if positioner.gravity != Some(Gravity::BottomRight) {
+                desktop.mistake("this desktop does not know such a popup");
+            }
+            let window = desktop.windows.get_mut(known).expect("it exists");
+            window.popup = Some(Popup {
+                resource: popup,
+                parent,
+                place,
+                has_grab: false,
+            });
+        }
         xdg_surface::Request::AckConfigure { serial } => {
             let window = desktop.windows.get_mut(known).expect("it exists");
             match window.sent.iter().position(|sent| *sent == serial) {
@@ -1030,7 +1136,8 @@ asked!(XdgSurface, usize, |seen, it, request, known, init| {
         }
         xdg_surface::Request::Destroy => {
             let window = desktop.windows.remove(known);
-            if window.is_some_and(|window| window.toplevel.is_some()) {
+            let has_role = |window: Window| window.toplevel.is_some() || window.popup.is_some();
+            if window.is_some_and(has_role) {
                 desktop.mistake("a window goes in the wrong order");
             }
         }
@@ -1043,7 +1150,13 @@ asked!(XdgToplevel, usize, |seen, it, request, known, init| {
     let window = desktop.windows.get_mut(known).expect("it exists");
     match request {
         xdg_toplevel::Request::SetTitle { title } => window.title = title,
-        xdg_toplevel::Request::Destroy => window.toplevel = None,
+        xdg_toplevel::Request::Destroy => {
+            window.toplevel = None;
+            let mut popups = desktop.windows.values().filter_map(|it| it.popup.as_ref());
+            if popups.any(|popup| popup.parent == *known) {
+                desktop.mistake("a window goes before its popups");
+            }
+        }
         xdg_toplevel::Request::SetMinSize { width, height } => window.min_size = (width, height),
         xdg_toplevel::Request::SetMaximized => desktop.ask(*known, "maximize"),
         xdg_toplevel::Request::UnsetMaximized => desktop.ask(*known, "unmaximize"),
@@ -1059,8 +1172,61 @@ asked!(XdgToplevel, usize, |seen, it, request, known, init| {
     }
 });
 
-asked!(XdgPopup, (), |seen, it, request, known, init| {});
-asked!(XdgPositioner, (), |seen, it, request, known, init| {});
+asked!(XdgPopup, usize, |seen, it, request, known, init| {
+    let mut desktop = seen.desktop();
+    match request {
+        xdg_popup::Request::Grab { serial, .. } => {
+            let parent = desktop.windows[known].popup.as_ref().unwrap().parent;
+            let others = desktop.popups().into_iter().filter(|other| other != known);
+            // Only the one in front can have another one.
+            let mut last = others.filter(|other| desktop.popup(*other).unwrap().has_grab);
+            if last.next_back().is_some_and(|last| last != parent) {
+                desktop.mistake("a popup is not in the one in front");
+            }
+            if desktop.windows[known].has_first_commit {
+                desktop.mistake("a popup wants the keyboard too late");
+            }
+            if desktop.user.acted != serial {
+                desktop.mistake("a popup opens without an input");
+            }
+            let window = desktop.windows.get_mut(known).unwrap();
+            window.popup.as_mut().unwrap().has_grab = true;
+        }
+        xdg_popup::Request::Destroy => {
+            let mut popups = desktop.windows.values().filter_map(|it| it.popup.as_ref());
+            if popups.any(|popup| popup.parent == *known) {
+                desktop.mistake("a popup goes before those in it");
+            }
+            let window = desktop.windows.get_mut(known).unwrap();
+            let popup = window.popup.take().unwrap();
+            if popup.has_grab {
+                desktop.take_keys_back(*known, popup.parent);
+            }
+        }
+        _ => {}
+    }
+});
+
+asked!(XdgPositioner, (), |seen, it, request, known, init| {
+    let mut desktop = seen.desktop();
+    if let xdg_positioner::Request::Destroy = request {
+        desktop.positioners.remove(&it.id());
+        return;
+    }
+    let to = desktop.positioners.entry(it.id()).or_default();
+    match request {
+        xdg_positioner::Request::SetSize { width, height } => to.size = (width, height),
+        xdg_positioner::Request::SetAnchorRect {
+            x,
+            y,
+            width,
+            height,
+        } => to.anchor_rect = [x, y, width, height],
+        xdg_positioner::Request::SetAnchor { anchor } => to.anchor = anchor.into_result().ok(),
+        xdg_positioner::Request::SetGravity { gravity } => to.gravity = gravity.into_result().ok(),
+        _ => {}
+    }
+});
 
 asked!(WpViewporter, (), |seen, it, request, known, init| {
     if let wp_viewporter::Request::GetViewport { id, surface } = request {

@@ -14,8 +14,8 @@ use frt_ui::LayerBuffer;
 use crate::chrome::{self, BACKGROUND, Named, Part, Spot, Strip};
 use crate::clock::Clock;
 use crate::desk::{BufferKey, Pointer, SurfaceId, WindowId, WindowState};
-use crate::layout::{Arranged, PaneNo, Placed, Rect, WindowNo};
-use crate::pane::Size;
+use crate::layout::{Arranged, BAR, PaneNo, Placed, Rect, WindowNo};
+use crate::pane::{Size, root_of};
 use crate::place::{Area, Shown, arrange};
 use crate::proto::{Content, PixelRect};
 use crate::scroll::{Content as Rows, Scroller};
@@ -24,6 +24,8 @@ use crate::still::{Source, reduce};
 
 /// How long a pane that covers the screen shows whose it is.
 const BANNER_TIME: Duration = Duration::from_secs(3);
+/// Black that lets a third of what is behind it through.
+const SHADE_COLOR: u32 = 0xaa00_0000;
 /// Half red, green and blue: it is multiplied by its opacity.
 const TARGET_COLOR: u32 = 0x8075_5031;
 
@@ -39,6 +41,30 @@ pub(crate) struct Own {
     size: Size,
     /// The desktop may still read it.
     is_used: bool,
+}
+
+/// What we have drawn ourselves in a window.
+#[derive(Default)]
+pub(crate) struct Drawn {
+    strips: HashMap<Part, Painted>,
+    buffers: HashMap<u64, Own>,
+}
+
+impl Drawn {
+    pub fn released(&mut self, buffer: u64) {
+        if let Some(own) = self.buffers.get_mut(&buffer) {
+            own.is_used = false;
+        }
+    }
+
+    /// Whether this buffer may be needed again.
+    pub fn shows(&self, buffer: u64) -> bool {
+        self.buffers.contains_key(&buffer)
+    }
+
+    pub fn buffers(self) -> impl Iterator<Item = u64> {
+        self.buffers.into_keys()
+    }
 }
 
 /// A window of the layout on the desktop.
@@ -58,11 +84,14 @@ pub(crate) struct Screen {
     min_size: (i32, i32),
     /// Size, edges.
     body: Option<((i32, i32), bool)>,
-    strips: HashMap<Part, Painted>,
-    buffers: HashMap<u64, Own>,
+    pub drawn: Drawn,
+    /// The page with a question of the broker. It is in front of everything else.
+    pub asks: Drawn,
     frames: HashMap<PaneNo, (Rect, u32)>,
     contents: HashMap<PaneNo, Rect>,
     target: Option<Rect>,
+    /// The part that is dark while the user is asked something.
+    shade: Option<Rect>,
     order: Vec<SurfaceId>,
     /// Whether the desktop was asked for fullscreen, and whether it has done that.
     asked_full: bool,
@@ -95,11 +124,12 @@ impl Screen {
             title: String::new(),
             min_size: (0, 0),
             body: None,
-            strips: HashMap::new(),
-            buffers: HashMap::new(),
+            drawn: Drawn::default(),
+            asks: Drawn::default(),
             frames: HashMap::new(),
             contents: HashMap::new(),
             target: None,
+            shade: None,
             order: Vec::new(),
             asked_full: false,
             was_full: false,
@@ -132,15 +162,9 @@ impl Screen {
         has_left
     }
 
-    pub fn released(&mut self, buffer: u64) {
-        if let Some(own) = self.buffers.get_mut(&buffer) {
-            own.is_used = false;
-        }
-    }
-
-    /// Whether this buffer may be needed again.
-    pub fn shows(&self, buffer: u64) -> bool {
-        self.buffers.contains_key(&buffer)
+    /// Whether the desktop has a question of the broker in this window.
+    pub fn shows_prompt(&self) -> bool {
+        self.shade.is_some()
     }
 
     pub fn next_time(&self) -> Option<Instant> {
@@ -148,7 +172,7 @@ impl Screen {
     }
 }
 
-fn whole(place: Rect, source: (f64, f64)) -> Shown {
+pub(crate) fn whole(place: Rect, source: (f64, f64)) -> Shown {
     Shown {
         place: Area {
             x: place.x,
@@ -233,9 +257,9 @@ pub(crate) struct Held {
 impl Open {
     /// All surfaces from behind to the front. The lines are right in front of the layer to which they
     /// belong, and the bar is in front of everything in it.
-    fn order(&self, number: PaneNo) -> Vec<SurfaceId> {
+    fn order(&self, number: PaneNo, shown: &[(u32, Option<Shown>)]) -> Vec<SurfaceId> {
         let layers = self.pane.layers();
-        let mut order = Vec::with_capacity(self.layers.len());
+        let mut order = Vec::with_capacity(shown.len());
         // The lists in which the current layer is.
         let mut around: Vec<u32> = Vec::new();
         let is_within = |mut layer: u32, list: u32| {
@@ -248,7 +272,7 @@ impl Open {
             false
         };
         let bar = |list| SurfaceId::Bar(number, list);
-        for &(id, _) in &self.layers {
+        for &(id, _) in shown {
             while let Some(list) = around.pop_if(|list| !is_within(id, *list)) {
                 order.push(bar(list));
             }
@@ -262,10 +286,30 @@ impl Open {
         order
     }
 
-    /// The user takes the bar of a list at this place of the pane, if there is one. Next to the bar, it
-    /// comes to the pointer.
-    pub fn take_bar(&mut self, pane: PaneNo, (x, y): (f64, f64), now: Instant) -> Option<Held> {
-        let layer = self.scrolled_at((x, y))?;
+    /// The layers of a popup, or of the pane itself.
+    fn layers_of(&self, popup: Option<u32>) -> &[(u32, Option<Shown>)] {
+        match popup {
+            None => &self.layers,
+            Some(id) => self.popup(id).map_or(&[], |popup| &popup.layers),
+        }
+    }
+
+    /// Whether the content of one of these layers is on its way.
+    pub(crate) fn is_moving(&self, layers: &[(u32, Option<Shown>)]) -> bool {
+        let mut scrolls = layers.iter().filter_map(|(id, _)| self.scrolls.get(id));
+        scrolls.any(Scrolled::is_moving)
+    }
+
+    /// The user takes the bar of a list at this place of the pane or popup, if there is one. Next to the
+    /// bar, it comes to the pointer.
+    pub fn take_bar(
+        &mut self,
+        pane: PaneNo,
+        popup: Option<u32>,
+        (x, y): (f64, f64),
+        now: Instant,
+    ) -> Option<Held> {
+        let layer = self.scrolled_at(popup, (x, y))?;
         let scroll = self.scrolls.get(&layer)?;
         let bar = scroll.bar?.place;
         let right = f64::from(bar.x + bar.width + BAR_SPACE);
@@ -290,7 +334,9 @@ impl Open {
     }
 
     pub fn move_bar(&mut self, held: Held, y: f64, now: Instant) {
-        let seen = self.layers.iter().find(|(layer, _)| *layer == held.layer);
+        let popups = self.popups.iter().flat_map(|popup| &popup.layers);
+        let mut layers = self.layers.iter().chain(popups);
+        let seen = layers.find(|(layer, _)| *layer == held.layer);
         let place = seen.and_then(|(_, shown)| *shown).map(|shown| shown.place);
         if let (Some(place), Some(scroll)) = (place, self.scrolls.get_mut(&held.layer)) {
             let (top, track) = track(place);
@@ -301,7 +347,7 @@ impl Open {
     }
 
     /// The layer in front at this place whose content can be moved.
-    pub fn scrolled_at(&self, (x, y): (f64, f64)) -> Option<u32> {
+    pub fn scrolled_at(&self, popup: Option<u32>, (x, y): (f64, f64)) -> Option<u32> {
         let is_here = |shown: &Shown| {
             let place = shown.place;
             let is_in = |at: f64, from: i32, length: i32| {
@@ -309,7 +355,7 @@ impl Open {
             };
             is_in(x, place.x, place.width) && is_in(y, place.y, place.height)
         };
-        let from_front = self.layers.iter().rev();
+        let from_front = self.layers_of(popup).iter().rev();
         let here = from_front.filter(|(_, shown)| shown.as_ref().is_some_and(is_here));
         let mut here = here.map(|(id, _)| *id);
         here.find(|id| {
@@ -319,14 +365,17 @@ impl Open {
         })
     }
 
-    /// Bring the moved layers to what the app has said, and if there is a new picture, to the time at
-    /// which it will be seen. Returns whether one of them has moved.
-    fn scroll(&mut self, scale: f64, next: Option<Instant>) -> bool {
+    /// Bring the moved layers in this popup, or in the pane itself, to what the app has said, and if there
+    /// is a new picture, to the time at which it will be seen. Returns whether one of them has moved.
+    fn scroll(&mut self, root: Option<u32>, scale: f64, next: Option<Instant>) -> bool {
         let layers = self.pane.layers();
         self.scrolls
             .retain(|id, _| layers.get(id).is_some_and(|layer| layer.scroll.is_some()));
         let mut has_moved = false;
-        for (id, layer) in layers {
+        for (id, layer) in layers
+            .iter()
+            .filter(|(id, _)| root_of(layers, **id) == root)
+        {
             let Some(rows) = &layer.scroll else { continue };
             let view = layer.position.height;
             let moved = self.moved.remove(id).unwrap_or(0.0);
@@ -369,7 +418,8 @@ impl Open {
                 scroll.wanted.set((self.last_frame, wanted));
             }
         }
-        self.moved.clear();
+        self.moved
+            .retain(|id, _| layers.contains_key(id) && root_of(layers, *id) != root);
         has_moved
     }
 }
@@ -408,7 +458,7 @@ impl Service {
             self.detach_all(|_, open| open.window == Some(id));
             if let Some(screen) = self.screens.remove(&number) {
                 self.desk.close_window(id);
-                for buffer in screen.buffers.into_keys() {
+                for buffer in screen.drawn.buffers().chain(screen.asks.buffers()) {
                     self.desk.remove_buffer(BufferKey::Own(buffer));
                 }
             }
@@ -440,6 +490,55 @@ impl Service {
         Ok(())
     }
 
+    /// The page with the question of the broker, over everything but the title bar.
+    fn update_prompt(
+        &mut self,
+        number: WindowNo,
+        window: &crate::layout::Window,
+        screen: &mut Screen,
+        order: &mut Vec<SurfaceId>,
+        now: Instant,
+    ) -> io::Result<bool> {
+        let id = screen.id;
+        let mut strips = Vec::new();
+        let mut shade = None;
+        if let Some(asked) = self.asked.as_mut().filter(|it| it.window == Some(number)) {
+            let painter = &mut self.painter;
+            asked
+                .question
+                .lay_out(window.size, &mut |text, size, bold| {
+                    painter.width(text, size, bold)
+                });
+            let hover = match (&screen.hover, screen.pointer) {
+                (Spot::Prompt(_), Some(at)) => asked.question.control_at(at),
+                _ => None,
+            };
+            strips.push(asked.question.strip(hover, now));
+            let (width, height) = window.size;
+            shade = Some(Rect::new(0, BAR, width, (height - BAR).max(1)));
+        }
+        let mut has_changed = false;
+        if shade != screen.shade {
+            let shown = shade.map(|area| whole(area, (1.0, 1.0)));
+            self.desk
+                .fill(SurfaceId::Shade(id), id, shown, SHADE_COLOR)?;
+            screen.shade = shade;
+            has_changed = true;
+        }
+        if shade.is_some() {
+            order.push(SurfaceId::Shade(id));
+        }
+        let (scale, drawn) = (screen.scale, &mut screen.asks);
+        has_changed |= self.update_strips(strips, id, scale, drawn, order)?;
+        Ok(has_changed)
+    }
+
+    fn waits_for_prompt(&self, number: WindowNo, screen: &Screen) -> bool {
+        let asked = self.asked.as_ref();
+        let asked = asked.filter(|it| it.window == Some(number));
+        screen.state.is_active && asked.is_some_and(|it| it.question.is_unseen())
+    }
+
     fn detach_all(&mut self, is_it: impl Fn(&PaneNo, &Open) -> bool) {
         let mut panes = mem::take(&mut self.panes);
         for (&number, open) in &mut panes {
@@ -452,6 +551,7 @@ impl Service {
 
     /// The desktop shows the pane no longer. The app does not notice.
     pub(crate) fn detach(&mut self, number: PaneNo, open: &mut Open) {
+        open.close_all_popups(&mut self.desk);
         let Some(window) = open.window.take() else {
             return;
         };
@@ -532,7 +632,9 @@ impl Service {
         let places = screen.places.clone();
         if let Some(at) = screen.pointer {
             // What is below the pointer may have changed without the pointer.
-            screen.hover = chrome::spot(&places, |pane| self.named(pane), at);
+            let spot = self.prompt_spot(number, at);
+            screen.hover =
+                spot.unwrap_or_else(|| chrome::spot(&places, |pane| self.named(pane), at));
         }
 
         let mut order = Vec::new();
@@ -569,7 +671,9 @@ impl Service {
         for it in &places.panes {
             if let Some(mut open) = self.panes.remove(&it.pane) {
                 let changed = self.update_pane(it, &mut open, screen);
+                let popups = self.update_popups(it.pane, &mut open, id, it.content, screen.scale);
                 self.panes.insert(it.pane, open);
+                popups?;
                 has_changed |= changed?;
                 order.push(SurfaceId::Pane(it.pane));
             }
@@ -596,7 +700,8 @@ impl Service {
                 &screen.hover,
             ));
         }
-        has_changed |= self.update_strips(strips, screen, &mut order)?;
+        let (scale, drawn) = (screen.scale, &mut screen.drawn);
+        has_changed |= self.update_strips(strips, id, scale, drawn, &mut order)?;
 
         // Where something would go that is dragged.
         let drag = self.drag.as_ref().and_then(|drag| drag.target);
@@ -612,6 +717,7 @@ impl Service {
         if self.desk.has_surface(SurfaceId::Target(id)) {
             order.push(SurfaceId::Target(id));
         }
+        has_changed |= self.update_prompt(number, window, screen, &mut order, now)?;
         if order != screen.order {
             self.desk.stack(&order);
             screen.order = order;
@@ -625,7 +731,7 @@ impl Service {
             let Some(open) = self.panes.get_mut(&it.pane) else {
                 continue;
             };
-            has_to_wait |= open.to_show.is_some() || open.scrolls.values().any(Scrolled::is_moving);
+            has_to_wait |= open.to_show.is_some() || open.is_moving(&open.layers);
             if !open.wants_frame {
                 continue;
             }
@@ -637,6 +743,7 @@ impl Service {
             let seen_at = self.desk.now().map_or(0, |now| screen.clock.next(now));
             open.frame.set((open.pane.ask(), seen_at));
         }
+        has_to_wait |= self.waits_for_prompt(number, screen);
         // The desktop answers only to a commit.
         if has_to_wait && self.desk.want_frame(id) {
             has_changed = true;
@@ -712,18 +819,46 @@ impl Service {
         }
         // The content moves once for each picture, however often the fingers do.
         let next = (!self.desk.waits_for_frame(window)).then_some(screen.next_picture);
-        has_changed |= open.scroll(shape.scale, next);
+        let mut shown = mem::take(&mut open.layers);
+        let done = self.show_layers(number, open, window, None, shape.size, next, &mut shown);
+        open.layers = shown;
+        has_changed |= done?;
+        // Whatever belongs to a popup waits for that.
+        let layers = open.pane.layers();
+        open.changed.retain(|id, _| root_of(layers, *id).is_some());
+        Ok(has_changed || open.to_show.is_some())
+    }
+
+    /// Bring the layers of a popup, or of the pane itself, to what the app has said. `seen` is what the
+    /// desktop has of them. Returns whether something has changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show_layers(
+        &mut self,
+        number: PaneNo,
+        open: &mut Open,
+        window: WindowId,
+        root: Option<u32>,
+        size: (i32, i32),
+        next: Option<Instant>,
+        seen: &mut Vec<(u32, Option<Shown>)>,
+    ) -> io::Result<bool> {
+        let surface = match root {
+            None => SurfaceId::Pane(number),
+            Some(popup) => SurfaceId::Popup(number, popup),
+        };
+        let scale = open.shape.map_or(1.0, |shape| shape.scale);
+        let mut has_changed = open.scroll(root, scale, next);
         let layers = open.pane.layers();
         let offset = |layer| open.scrolls.get(&layer).map_or(0.0, |it| it.offset);
-        let arranged = arrange(layers, offset, shape.size);
+        let arranged = arrange(layers, root, offset, size);
         let is_there: HashSet<_> = arranged.iter().map(|(layer, _)| *layer).collect();
-        for (layer, _) in &open.layers {
+        for (layer, _) in &*seen {
             if !is_there.contains(layer) {
                 self.desk.remove_surface(SurfaceId::Layer(number, *layer));
                 has_changed = true;
             }
         }
-        let before: HashMap<_, _> = open.layers.iter().copied().collect();
+        let before: HashMap<_, _> = seen.iter().copied().collect();
         let mut has_new = false;
         // The desktop never gets these, so it will not release them.
         let mut unseen = Vec::new();
@@ -772,42 +907,41 @@ impl Service {
             let areas: Vec<_> = areas.iter().map(area).collect();
             self.desk.show(layer_surface, *shown, picture, &areas)?;
         }
-        open.changed.clear();
         unseen.into_iter().for_each(|buffer| open.release(buffer));
-        let is_same_order = open
-            .layers
-            .iter()
-            .map(|(id, _)| id)
-            .eq(arranged.iter().map(|(id, _)| id));
-        open.layers = arranged;
-        let (has_moved, is_new) = self.update_scrolls(number, open, window)?;
+        let old = seen.iter().map(|(id, _)| id);
+        let is_same_order = old.eq(arranged.iter().map(|(id, _)| id));
+        *seen = arranged;
+        let (has_moved, is_new) = self.update_scrolls(number, open, window, surface, seen)?;
         has_changed |= has_moved;
         if has_new || is_new || !is_same_order {
-            self.desk.stack(&open.order(number));
+            self.desk.stack(&open.order(number, seen));
             has_changed = true;
         }
-        Ok(has_changed || open.to_show.is_some())
+        Ok(has_changed)
     }
 
-    /// Bring the grey lines and the bars of all lists up to date. Returns whether something has changed,
+    /// Bring the grey lines and the bars of the lists among these layers up to date. Returns whether something has changed,
     /// and whether there is a new surface.
     fn update_scrolls(
         &mut self,
         number: PaneNo,
         open: &mut Open,
         window: WindowId,
+        parent: SurfaceId,
+        layers: &[(u32, Option<Shown>)],
     ) -> io::Result<(bool, bool)> {
-        let parent = SurfaceId::Pane(number);
         let (mut has_changed, mut has_new) = (false, false);
         for (&id, scroll) in &mut open.scrolls {
+            let Some((_, shown)) = layers.iter().find(|(layer, _)| *layer == id) else {
+                continue;
+            };
             let rows = open
                 .pane
                 .layers()
                 .get(&id)
                 .and_then(|it| it.scroll.as_ref());
             let row = f64::from(rows.map_or(36.0, |rows| rows.row));
-            let seen = open.layers.iter().find(|(layer, _)| *layer == id);
-            let place = seen.and_then(|(_, shown)| *shown).map(|shown| shown.place);
+            let place = shown.map(|shown| shown.place);
 
             let bar = place.and_then(|place| bar_place(&scroll.scroller, place));
             let bar = bar.map(|place| Shown {
@@ -893,16 +1027,17 @@ impl Service {
         Ok((has_changed, has_new))
     }
 
-    fn update_strips(
+    pub(crate) fn update_strips(
         &mut self,
         strips: Vec<Strip>,
-        screen: &mut Screen,
+        window: WindowId,
+        scale: f64,
+        drawn: &mut Drawn,
         order: &mut Vec<SurfaceId>,
     ) -> io::Result<bool> {
-        let window = screen.id;
         let mut has_changed = false;
         let parts: HashSet<_> = strips.iter().map(|strip| strip.part).collect();
-        screen.strips.retain(|part, _| {
+        drawn.strips.retain(|part, _| {
             let stays = parts.contains(part);
             if !stays {
                 self.desk.remove_surface(SurfaceId::Own(window, *part));
@@ -913,8 +1048,7 @@ impl Service {
         for strip in strips {
             let surface = SurfaceId::Own(window, strip.part);
             order.push(surface);
-            let old = screen.strips.get(&strip.part);
-            let scale = screen.scale;
+            let old = drawn.strips.get(&strip.part);
             let is_same_picture = old.is_some_and(|old| {
                 let size = |place: &Rect| (place.width, place.height);
                 old.strip.marks == strip.marks
@@ -927,9 +1061,9 @@ impl Service {
             has_changed = true;
             let buffer = match old {
                 Some(old) if is_same_picture => old.buffer,
-                _ => self.paint(&strip, scale, &mut screen.buffers)?,
+                _ => self.paint(&strip, scale, &mut drawn.buffers)?,
             };
-            let size = screen.buffers[&buffer].size;
+            let size = drawn.buffers[&buffer].size;
             if !self.desk.has_surface(surface) {
                 self.desk.add_surface(surface, window, None);
             }
@@ -942,10 +1076,10 @@ impl Service {
             };
             let picture = crate::desk::Picture::Buffer {
                 key: BufferKey::Own(buffer),
-                opaque: strip.part != Part::Banner,
+                opaque: !matches!(strip.part, Part::Banner | Part::Prompt),
             };
             self.desk.show(surface, Some(shown), picture, &[all])?;
-            if let Some(own) = screen.buffers.get_mut(&buffer) {
+            if let Some(own) = drawn.buffers.get_mut(&buffer) {
                 own.is_used = true;
             }
             let painted = Painted {
@@ -953,19 +1087,19 @@ impl Service {
                 scale,
                 buffer,
             };
-            screen.strips.insert(painted.strip.part, painted);
+            drawn.strips.insert(painted.strip.part, painted);
         }
         if has_changed {
-            let shown: HashSet<_> = screen.strips.values().map(|it| it.buffer).collect();
-            let sizes: HashSet<_> = screen
+            let shown: HashSet<_> = drawn.strips.values().map(|it| it.buffer).collect();
+            let sizes: HashSet<_> = drawn
                 .strips
                 .values()
                 .map(|it| (it.strip.place.width, it.strip.place.height))
                 .collect();
             // One spare buffer for each size that is still in use, so that hovering makes no new ones.
             let mut spare = HashSet::new();
-            screen.buffers.retain(|number, own| {
-                let points = |pixels: u32| (f64::from(pixels) / screen.scale).round() as i32;
+            drawn.buffers.retain(|number, own| {
+                let points = |pixels: u32| (f64::from(pixels) / scale).round() as i32;
                 let size = (points(own.size.width), points(own.size.height));
                 let stays = shown.contains(number)
                     || own.is_used
@@ -1047,7 +1181,7 @@ impl Service {
             }
         };
         let offset = |layer| open.scrolls.get(&layer).map_or(0.0, |it| it.offset);
-        let seen = arrange(layers, offset, shape.size);
+        let seen = arrange(layers, None, offset, shape.size);
         let seen = seen
             .iter()
             .filter_map(|(id, shown)| Some(((*shown)?, source(id)?)));

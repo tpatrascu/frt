@@ -53,6 +53,7 @@ impl Shown {
         let mut picture = vec![[0; 4]; (width * height) as usize];
         for (id, shown) in arrange(
             self.pane.layers(),
+            None,
             |id| self.offsets[&id],
             (size.0 as i32, size.1 as i32),
         ) {
@@ -194,9 +195,11 @@ impl wire::Server for App<'_> {
 
     fn popup(
         &mut self,
+        _: Option<u32>,
         _: frt_shell::proto::Rect,
         _: f32,
         _: f32,
+        _: bool,
     ) -> Result<frt_shell::proto::PanePopupReply, Error> {
         Err(Error::NotFound)
     }

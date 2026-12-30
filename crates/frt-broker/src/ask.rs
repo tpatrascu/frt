@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::names::fit;
-use crate::shell_proto::{Choice, Prompt, PromptKind};
+use crate::shell_proto::{Choice, InstallChoice, InstallItem, Prompt, PromptKind, SpaceName};
 
 /// Nobody has read a question that is so new. A click in this time was meant for something else.
 pub const TOO_EARLY: Duration = Duration::from_millis(500);
@@ -83,13 +83,13 @@ impl<W> Asks<W> {
         if open.prompt.number != number {
             return Answered::Gone;
         }
-        if let Choice::Allow { spaces } = &choice {
+        if let Choice::Allow { .. } | Choice::Install { .. } = &choice {
             let is_early = |since: Instant| now.duration_since(since) < TOO_EARLY;
             // Nobody can answer a question that this UI service does not have.
             if open.since.is_none_or(is_early) {
                 return Answered::TooEarly;
             }
-            if !offers(&open.prompt.kind, spaces) {
+            if !offers(&open.prompt.kind, &choice) {
                 return Answered::Wrong;
             }
         }
@@ -120,15 +120,37 @@ impl<W> Asks<W> {
     }
 }
 
-/// Whether the user could choose these spaces. If there are any, at least one is needed, because an
-/// empty list must never be taken for all of them.
-fn offers(kind: &PromptKind, chosen: &[u64]) -> bool {
-    match kind {
-        PromptKind::Item { spaces, .. } => {
-            let is_offered = |id| spaces.iter().any(|space| space.id == id);
-            chosen.is_empty() == spaces.is_empty() && chosen.iter().all(|&id| is_offered(id))
+/// Whether the user could choose this. If there are spaces, at least one is needed, because an empty
+/// list must never be taken for all of them.
+fn offers(kind: &PromptKind, choice: &Choice) -> bool {
+    let is_among = |spaces: &[SpaceName], chosen: &[u64]| {
+        let is_offered = |id| spaces.iter().any(|space| space.id == id);
+        chosen.is_empty() == spaces.is_empty() && chosen.iter().all(|&id| is_offered(id))
+    };
+    match (kind, choice) {
+        (PromptKind::Item { spaces, .. }, Choice::Allow { spaces: chosen }) => {
+            is_among(spaces, chosen)
         }
-        PromptKind::Grows { .. } => chosen.is_empty(),
+        (PromptKind::Grows { .. }, Choice::Allow { spaces }) => spaces.is_empty(),
+        (PromptKind::Install { items, .. }, Choice::Install { items: chosen }) => {
+            let mut numbers: Vec<_> = chosen.iter().map(|chosen| chosen.number).collect();
+            numbers.sort_unstable();
+            let is_new = numbers.is_sorted_by(|one, next| one < next);
+            let is_known = |number| items.iter().any(|item| item.number == number);
+            let is_right = |item: &InstallItem| match chosen
+                .iter()
+                .find(|chosen| chosen.number == item.number)
+            {
+                None => item.optional,
+                Some(InstallChoice { spaces: None, .. }) => true,
+                Some(InstallChoice {
+                    spaces: Some(chosen),
+                    ..
+                }) => !chosen.is_empty() && is_among(&item.spaces, chosen),
+            };
+            is_new && numbers.into_iter().all(is_known) && items.iter().all(is_right)
+        }
+        _ => false,
     }
 }
 
@@ -143,7 +165,8 @@ mod tests {
         Prompt {
             number: 0,
             app: app_name(1, "Tasks"),
-            launch: 1,
+            publisher: vec![1; 32],
+            launch: Some(1),
             kind: PromptKind::Item {
                 needs: "read history".into(),
                 spaces: spaces.collect(),
@@ -151,6 +174,7 @@ mod tests {
             reason: None,
             paths: vec![],
             more: 0,
+            may_miss_paths: false,
         }
     }
 
@@ -213,6 +237,75 @@ mod tests {
         assert_eq!(asks.answer(2, allow(&[]), now), Answered::TooEarly);
         let done = Answered::Done((), Choice::Close);
         assert_eq!(asks.answer(2, Choice::Close, now), done);
+    }
+
+    #[test]
+    fn only_what_is_on_the_page_can_be_installed() {
+        let line = |number, optional, spaces: &[u64]| InstallItem {
+            number,
+            what: "read tasks(id)".into(),
+            reason: None,
+            optional,
+            chosen: false,
+            spaces: spaces.iter().map(|&id| space_name("tasks", id)).collect(),
+            first: None,
+        };
+        let page = Prompt {
+            kind: PromptKind::Install {
+                version: 1,
+                previous: None,
+                is_new_publisher: true,
+                items: vec![line(0, false, &[4, 5]), line(1, true, &[])],
+                unavailable: vec![],
+            },
+            ..item(&[])
+        };
+        let all = |number| (number, None);
+        let some = |number, spaces: &[u64]| (number, Some(spaces.to_vec()));
+        for (chosen, is_right) in [
+            (vec![all(0)], true),
+            (vec![all(1), all(0)], true),
+            (vec![some(0, &[5]), all(1)], true),
+            // The first line is needed.
+            (vec![], false),
+            (vec![all(1)], false),
+            (vec![some(0, &[])], false),
+            (vec![some(0, &[6])], false),
+            (vec![all(0), some(1, &[4])], false),
+            (vec![all(0), some(1, &[])], false),
+            (vec![all(0), all(2)], false),
+            (vec![all(0), some(0, &[5])], false),
+        ] {
+            let items = chosen.iter().cloned();
+            let items = items.map(|(number, spaces)| InstallChoice { number, spaces });
+            let choice = Choice::Install {
+                items: items.collect(),
+            };
+            let now = Instant::now();
+            let mut asks = Asks::default();
+            asks.add(page.clone(), ());
+            asks.hand_out(now);
+            let early = asks.answer(1, choice.clone(), now);
+            assert_eq!(early, Answered::TooEarly);
+            // The words for another question say nothing about this one.
+            let answered = asks.answer(1, allow(&[]), now + TOO_EARLY);
+            assert_eq!(answered, Answered::Wrong);
+            let answered = asks.answer(1, choice.clone(), now + TOO_EARLY);
+            let expected = match is_right {
+                true => Answered::Done((), choice),
+                false => Answered::Wrong,
+            };
+            assert_eq!(answered, expected, "{chosen:?}");
+        }
+        let mut asks = Asks::default();
+        asks.add(item(&[]), ());
+        asks.hand_out(Instant::now());
+        let answered = asks.answer(
+            1,
+            Choice::Install { items: vec![] },
+            Instant::now() + TOO_EARLY,
+        );
+        assert_eq!(answered, Answered::Wrong);
     }
 
     #[test]

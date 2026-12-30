@@ -75,7 +75,7 @@ fn own_device(db: &DatabaseRecord) -> DeviceKey {
     DeviceSecret::from_seed(db.device_seed.0).public()
 }
 
-fn limits_of(app: &AppRecord) -> Limits {
+pub(crate) fn limits_of(app: &AppRecord) -> Limits {
     (app.limits.as_ref()).map_or(Limits::APP_DEFAULT, |l| Limits {
         memory_max_bytes: l.memory,
         tasks_max: l.threads,

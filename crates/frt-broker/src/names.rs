@@ -176,6 +176,10 @@ impl Named for Prompt {
                 change(&mut space.text);
                 change(&mut who.text);
             }
+            PromptKind::Install { items, .. } => {
+                let spaces = items.iter_mut().flat_map(|item| &mut item.spaces);
+                spaces.for_each(|space| change(&mut space.text));
+            }
         }
         for path in &mut self.paths {
             path.for_each_name(change);
@@ -190,8 +194,14 @@ impl Named for Prompt {
         if let Some(reason) = &mut self.reason {
             cut(reason, MAX_REASON);
         }
-        if let PromptKind::Item { needs, .. } = &mut self.kind {
-            cut(needs, MAX_NEEDS);
+        match &mut self.kind {
+            PromptKind::Item { needs, .. } => cut(needs, MAX_NEEDS),
+            PromptKind::Grows { .. } => {}
+            // Whatever the user agrees to is on the page. If that is too much, there is no page.
+            PromptKind::Install { items, .. } => {
+                let reasons = items.iter_mut().filter_map(|item| item.reason.as_mut());
+                reasons.for_each(|reason| cut(reason, MAX_REASON));
+            }
         }
     }
 
@@ -250,7 +260,8 @@ mod tests {
         Prompt {
             number: 1,
             app: app_name(1, &long()),
-            launch: 1,
+            publisher: vec![1; 32],
+            launch: Some(1),
             kind: PromptKind::Item {
                 needs: long(),
                 spaces: (0..spaces as u64).map(space).collect(),
@@ -258,6 +269,7 @@ mod tests {
             reason: Some(long()),
             paths: vec![path(apps, 30); paths],
             more: 0,
+            may_miss_paths: false,
         }
     }
 

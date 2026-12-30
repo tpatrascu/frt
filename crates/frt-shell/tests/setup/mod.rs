@@ -22,8 +22,8 @@ use frt_shell::proto::pane::{Client, Event};
 use frt_shell::proto::{Content, Layer, PaneCommitReply, PaneNewBufferReply, PixelRect, Rect};
 use frt_shell::service::Service;
 use frt_shell::shell_proto::{
-    AppInfo, AppName, Choice, GrantInfo, NamedBy, Path as FlowPath, ShellAnswerReply,
-    ShellPromptReply, ShellStartReply, shell,
+    AppInfo, AppLimits, AppName, Choice, GrantInfo, NamedBy, Path as FlowPath, Prompt,
+    ShellAnswerReply, ShellPromptReply, ShellStartReply, shell,
 };
 use wayland_client::Connection;
 
@@ -45,17 +45,40 @@ pub struct Known {
     pub focus: Option<u64>,
     /// Files that were dropped on an app.
     pub dropped: Vec<(u64, Vec<String>)>,
+    /// The question that is open.
+    pub prompt: Option<Prompt>,
+    /// The next answer comes too early for the broker.
+    pub is_early: bool,
+    pub answers: Vec<(u64, Choice)>,
+    pub grants: Vec<GrantInfo>,
+    pub paths: Vec<FlowPath>,
+    /// What the user has refused for good, for every app.
+    pub refused: Vec<String>,
 }
 
 pub struct StandIn(Arc<Mutex<Known>>);
 
 impl shell::Server for StandIn {
     fn prompt(&mut self) -> Result<ShellPromptReply, Error> {
-        Ok(ShellPromptReply::None)
+        Ok(match &self.0.lock().unwrap().prompt {
+            Some(prompt) => ShellPromptReply::Open {
+                prompt: prompt.clone(),
+            },
+            None => ShellPromptReply::None,
+        })
     }
 
-    fn answer(&mut self, _: u64, _: Choice) -> Result<ShellAnswerReply, Error> {
-        Ok(ShellAnswerReply::Gone)
+    fn answer(&mut self, number: u64, choice: Choice) -> Result<ShellAnswerReply, Error> {
+        let mut known = self.0.lock().unwrap();
+        if std::mem::take(&mut known.is_early) {
+            return Ok(ShellAnswerReply::TooEarly);
+        }
+        known.answers.push((number, choice));
+        if known.prompt.as_ref().map(|prompt| prompt.number) != Some(number) {
+            return Ok(ShellAnswerReply::Gone);
+        }
+        known.prompt = None;
+        Ok(ShellAnswerReply::Ok)
     }
 
     fn pane_closed(&mut self, pane: u64) -> Result<(), Error> {
@@ -74,10 +97,20 @@ impl shell::Server for StandIn {
     }
 
     fn apps(&mut self, sink: &mut dyn FnMut(AppInfo) -> Result<(), Error>) -> Result<(), Error> {
-        let apps = self.0.lock().unwrap().apps.clone();
+        let known = self.0.lock().unwrap();
+        let (apps, refused) = (known.apps.clone(), known.refused.clone());
+        drop(known);
         let mut infos = apps.into_iter().map(|app| AppInfo {
             app,
+            publisher: vec![0xab; 32],
             version: 1,
+            limits: AppLimits {
+                memory_bytes: 1 << 30,
+                threads: 64,
+                cpu_weight: 100,
+            },
+            rights: vec![],
+            refused: refused.clone(),
             launch: None,
         });
         infos.try_for_each(sink)
@@ -85,21 +118,30 @@ impl shell::Server for StandIn {
 
     fn grants(
         &mut self,
-        _: u64,
-        _: &mut dyn FnMut(GrantInfo) -> Result<(), Error>,
+        app: u64,
+        sink: &mut dyn FnMut(GrantInfo) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        let grants = self.0.lock().unwrap().grants.clone();
+        let mut grants = grants.into_iter().filter(|grant| grant.app == app);
+        grants.try_for_each(sink)
+    }
+
+    fn paths(&mut self, sink: &mut dyn FnMut(FlowPath) -> Result<(), Error>) -> Result<(), Error> {
+        let paths = self.0.lock().unwrap().paths.clone();
+        paths.into_iter().try_for_each(sink)
+    }
+
+    fn revoke(&mut self, id: u64) -> Result<(), Error> {
+        self.0.lock().unwrap().grants.retain(|grant| grant.id != id);
         Ok(())
     }
 
-    fn paths(&mut self, _: &mut dyn FnMut(FlowPath) -> Result<(), Error>) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn revoke(&mut self, _: u64) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn allow_again(&mut self, _: u64, _: String) -> Result<(), Error> {
+    fn allow_again(&mut self, _: u64, item: String) -> Result<(), Error> {
+        self.0
+            .lock()
+            .unwrap()
+            .refused
+            .retain(|other| *other != item);
         Ok(())
     }
 
@@ -208,6 +250,36 @@ impl Setup {
         let mut lines = status.lines();
         let waits = lines.find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
         waits.unwrap().trim().parse().unwrap()
+    }
+
+    /// The broker has a question for the user, or none anymore.
+    pub fn ask(&self, prompt: Option<Prompt>) {
+        self.known.lock().unwrap().prompt = prompt;
+        self.tell(shell::Event::PromptsChanged);
+    }
+
+    /// The UI service does nothing for 700 ms, as if the computer was too busy.
+    pub fn stall(&self) {
+        extern "C" fn wait(_: libc::c_int) {
+            let time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 700_000_000,
+            };
+            // SAFETY: this may be called in a signal handler, and only reads `time`.
+            unsafe { libc::nanosleep(&time, std::ptr::null_mut()) };
+        }
+        let thread = self.status.parent().unwrap().file_name().unwrap();
+        let thread: libc::c_long = thread.to_str().unwrap().parse().unwrap();
+        // SAFETY: the handler does nothing that is not allowed there, and the thread belongs to this
+        // process.
+        unsafe {
+            libc::signal(libc::SIGUSR1, wait as *const () as libc::sighandler_t);
+            let own = libc::getpid();
+            assert_eq!(
+                libc::syscall(libc::SYS_tgkill, own, thread, libc::SIGUSR1),
+                0
+            );
+        }
     }
 
     pub fn tell(&self, event: shell::Event) {

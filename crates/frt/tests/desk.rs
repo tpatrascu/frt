@@ -9,7 +9,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desktop::{button, colors, eval, place, point, wakeups, windows};
+use desktop::{button, colors, eval, keys, place, point, wakeups, windows};
 
 use frt_broker::life::AppPhase;
 use frt_broker::process::ExitReason;
@@ -81,6 +81,12 @@ impl Home {
     }
 
     fn install(&self, broker: &Broker, name: &str) -> u64 {
+        let offer = broker.offer(self.pack(name, "")).unwrap();
+        broker.accept(offer, Choices::default()).unwrap()
+    }
+
+    /// A package of the test app, with more in its manifest.
+    fn pack(&self, name: &str, more: &str) -> PathBuf {
         let app = program("examples/desk_app");
         let small = self.0.join("app");
         let strip = Command::new("strip")
@@ -91,7 +97,8 @@ impl Home {
         let key = SigningKey::from_bytes(&[12; 32]);
         let publisher = format_publisher_key(&key.verifying_key().to_bytes());
         let manifest = format!(
-            "[app]\nname = \"{name}\"\npublisher = \"{publisher}\"\nversion = 1\nruntime = 1\n"
+            "[app]\nname = \"{name}\"\npublisher = \"{publisher}\"\nversion = 1\nruntime = 1\n\
+             {more}"
         );
         let program = fs::read(small).unwrap();
         let entries = [
@@ -101,8 +108,7 @@ impl Home {
         let (bytes, _) = package::pack_entries_to_vec(&entries, &key).unwrap();
         let path = self.0.join("package");
         fs::write(&path, bytes).unwrap();
-        let offer = broker.offer(path).unwrap();
-        broker.accept(offer, Choices::default()).unwrap()
+        path
     }
 }
 
@@ -367,4 +373,78 @@ fn an_app_is_started_from_the_page_and_its_window_comes_back() {
     until_drawn();
     assert_eq!(windows().len(), 1, "it has another window");
     broker.shutdown();
+}
+
+/// The broker asks, and the user answers with the keyboard and the pointer. Neither is a stand-in.
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn the_user_installs_an_app_and_finds_it_in_the_settings() {
+    const TAB: u32 = 15;
+    const ENTER: u32 = 28;
+    const SPACE: u32 = 57;
+    let desktop = env::var_os("FRT_TEST_DESKTOP").expect("start this with tests/desk/run.sh");
+    point((960, 1_070));
+    keys(&[]);
+    let home = Home::new("ask");
+    let broker = home.open(Path::new(&desktop));
+    assert!(broker.open_ui());
+    until("there is no page", || is_open("New tab"));
+    colors(&[(4, 4)]);
+    let package = home.pack(
+        "Hello",
+        "[rights]\noptional = [\"background\", \"notifications\"]\n\
+         [reasons]\nbackground = \"To say hello later as well.\"\n",
+    );
+    let strike = |key: u32| {
+        keys(&[(key, true), (key, false)]);
+        thread::sleep(Duration::from_millis(50));
+    };
+    let apps = || broker.state().unwrap().apps;
+    thread::scope(|scope| {
+        let installed = scope.spawn(|| broker.install(&package));
+        // The part next to the page is dark as long as it is there.
+        let edge = colors(&[(6, 300)]);
+        until("nobody asks", || colors(&[(6, 300)]) != edge || is_dark());
+        thread::sleep(Duration::from_secs(1));
+        colors(&[(4, 4)]);
+        // It has one line to choose, and the buttons "Decline" and "Install".
+        strike(ENTER);
+        for key in [TAB, SPACE, TAB, TAB, ENTER] {
+            strike(key);
+        }
+        thread::sleep(Duration::from_millis(300));
+        colors(&[(4, 4)]);
+        assert!(apps().is_empty(), "nobody has said yes");
+        strike(SPACE);
+        let app = installed.join().unwrap().unwrap().expect("it was declined");
+        let [found] = apps().try_into().unwrap();
+        assert_eq!(found.id, app);
+        assert!(found.installed.unwrap().allow_background);
+    });
+
+    // "Apps", "Hello", "More", "Settings", and then "Back", "What each app may do", "Hello"
+    let click = |line: i32| {
+        let (_, [x, y, width, _]) = windows().into_iter().next().unwrap();
+        point((x + width / 2, y + 64 + 24 + 34 * line + 17));
+        thread::sleep(Duration::from_millis(200));
+        button(true);
+        button(false);
+        thread::sleep(Duration::from_millis(300));
+        colors(&[(4, 4)]);
+    };
+    until("the page does not show it", || {
+        click(3);
+        is_open("Settings")
+    });
+    click(2);
+    broker.shutdown();
+}
+
+/// Whether something dark lies over the content of the only window.
+fn is_dark() -> bool {
+    let seen = colors(&[(6, 300)]);
+    let parts = seen[0].as_bytes().chunks(2);
+    parts
+        .map(|part| u8::from_str_radix(std::str::from_utf8(part).unwrap(), 16).unwrap())
+        .all(|part| part < 0x14)
 }

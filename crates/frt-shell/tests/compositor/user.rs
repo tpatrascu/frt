@@ -39,6 +39,8 @@ pub struct User {
     /// With which number the pointer came to it, and the last button went down.
     entered: u32,
     pressed: Option<u32>,
+    /// The number of the last button or key that went down.
+    pub acted: u32,
     time: u32,
     pub shape: Option<Shape>,
     /// The client has hidden the pointer.
@@ -129,7 +131,7 @@ impl Desktop {
     pub fn press(&mut self, button: u32) {
         let serial = self.next_serial();
         self.user.time += 10;
-        self.user.pressed = Some(serial);
+        (self.user.pressed, self.user.acted) = (Some(serial), serial);
         if let Some(pointer) = &self.user.pointer {
             pointer.button(serial, self.user.time, button, ButtonState::Pressed);
             pointer.frame();

@@ -12,7 +12,8 @@
 //!
 //! With answers, it also answers prompts by itself, one after the other from this list. The last one
 //! counts for all that follow. Each is `MS:CHOICE`: so long after it got the prompt, it answers with
-//! `allow`, `allow+SPACE+SPACE`, `deny` or `close`. It says so with a line that begins with `#`.
+//! `allow`, `allow+SPACE+SPACE`, `install+ITEM+ITEM=SPACE,SPACE`, `deny` or `close`. It says so with a
+//! line that begins with `#`.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -26,7 +27,7 @@ use std::thread;
 use std::time::Duration;
 
 use frt_broker::shell_proto::shell::{Client, Event, VERSION};
-use frt_broker::shell_proto::{Choice, Path, ShellAnswerReply, ShellPromptReply};
+use frt_broker::shell_proto::{Choice, InstallChoice, Path, ShellAnswerReply, ShellPromptReply};
 use frt_ipc::{AppChannel, AppLoop, ChannelMode, Socket};
 
 const STREAM_BYTES: u32 = 1024 * 1024;
@@ -46,11 +47,26 @@ impl Test {
     }
 }
 
+fn install(text: &str) -> InstallChoice {
+    let (number, spaces) = match text.split_once('=') {
+        Some((number, spaces)) => (number, Some(spaces)),
+        None => (text, None),
+    };
+    let spaces = spaces.map(|spaces| spaces.split(',').map(|id| id.parse().unwrap()));
+    InstallChoice {
+        number: number.parse().unwrap(),
+        spaces: spaces.map(Iterator::collect),
+    }
+}
+
 fn choice(text: &str) -> Choice {
     let mut words = text.split('+');
     match words.next() {
         Some("allow") => Choice::Allow {
             spaces: words.map(|space| space.parse().unwrap()).collect(),
+        },
+        Some("install") => Choice::Install {
+            items: words.map(install).collect(),
         },
         Some("deny") => Choice::Deny,
         Some("close") => Choice::Close,

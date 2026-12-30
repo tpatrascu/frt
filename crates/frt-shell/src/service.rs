@@ -16,6 +16,7 @@ use frt_ipc::{
 use frt_ui::paint::MarkPainter;
 
 use crate::ask::{Answer, Broker, Question};
+use crate::asking::Asked;
 use crate::chrome::{Line, clean};
 use crate::desk::{BufferKey, Desk, DeskError, DeskEvent, WindowId};
 use crate::fonts::Fonts;
@@ -23,6 +24,7 @@ use crate::layout::{Layout, Node, PaneNo, Place, WindowNo};
 use crate::newest::Newest;
 use crate::pane::{Outcome, Pane, Size};
 use crate::place::Shown;
+use crate::popup::{Popup, cut_anchor};
 use crate::proto::pane::{self as wire, Event, Server};
 use crate::proto::{
     Content, Cursor, FontInfo, Layer, PaneCommitReply, PaneCopyReply, PaneDragReply, PaneFontReply,
@@ -30,8 +32,9 @@ use crate::proto::{
 };
 use crate::screen::Screen;
 use crate::scroll::{Scroller, Wanted};
+use crate::settings::{Act, Paths, View};
 use crate::shell_proto::shell::{Call, Event as BrokerEvent};
-use crate::shell_proto::{AppInfo, AppName};
+use crate::shell_proto::{AppInfo, GrantInfo};
 use crate::stored::{MAX_CLOSED, Slot, Stored, StoredWindow};
 use crate::typing::{Input, Typing, Why as Reason};
 
@@ -106,6 +109,8 @@ pub(crate) struct Open {
     pub moved: HashMap<u32, f64>,
     /// What the desktop has of each layer, from behind to the front.
     pub layers: Vec<(u32, Option<Shown>)>,
+    /// From the first one, which others were opened from.
+    pub popups: Vec<Popup>,
     /// The window in which the desktop has it.
     pub window: Option<WindowId>,
     pub hidden_since: Option<Instant>,
@@ -152,22 +157,19 @@ pub(crate) struct Lines {
     pub scale: f64,
 }
 
-/// What a line of a page does.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Act {
-    Nothing,
-    Start(AppName),
-    /// Of a pane that has the app already.
-    Go(PaneNo),
-    /// A window that was closed.
-    Reopen(usize),
-}
-
 /// A pane that we draw ourselves.
 pub(crate) struct Page {
     pub name: String,
     /// The app that was here, and is not running.
     pub slot: Option<Slot>,
+    pub view: View,
+    /// Of its pane.
+    pub width: i32,
+    /// Of the app that the page is about, if the broker has said.
+    pub grants: Option<Vec<GrantInfo>>,
+    /// The user has pressed once to take this one away.
+    pub revokes: Option<u64>,
+    pub paths: Option<Paths>,
     /// The app that the user has started here.
     pub starts: Option<u64>,
     /// Why the app is not running, if there is something to say.
@@ -183,7 +185,7 @@ pub struct Service {
     pub(crate) desk: Desk,
     fonts: Fonts,
     events: AppChannel,
-    broker: Broker,
+    pub(crate) broker: Broker,
     handle: ServiceHandle,
     /// Why the loop has ended, if it was not the broker.
     ended: std::sync::mpsc::Sender<DeskError>,
@@ -195,10 +197,19 @@ pub struct Service {
     channels: HashMap<ChannelId, PaneNo>,
     next_page: u64,
     pub(crate) next_buffer: u64,
-    apps: Vec<AppInfo>,
+    pub(crate) apps: Vec<AppInfo>,
+    /// The question of the broker.
+    pub(crate) asked: Option<Asked>,
+    /// The last one that the user has answered.
+    pub(crate) answered: Option<u64>,
+    /// When we have last looked for something from the desktop.
+    looked_at: Instant,
+    /// Whatever the user does in this turn, they did not do it before this. If this program or the whole
+    /// computer hangs for a moment, that is long before we hear of it.
+    pub(crate) heard_since: Instant,
     /// Windows from before that nobody has opened again yet. `None` until the broker has said.
     waiting: Option<Vec<StoredWindow>>,
-    closed: Vec<StoredWindow>,
+    pub(crate) closed: Vec<StoredWindow>,
     saved: Vec<u8>,
     can_save: bool,
     save_at: Option<Instant>,
@@ -221,6 +232,8 @@ impl Service {
     ) -> io::Result<Self> {
         let broker = Broker::new(events.clone(), handle.clone())?;
         broker.ask(Question::Layout);
+        // There may be one from before.
+        broker.ask(Question::Prompt);
         Ok(Self {
             painter: MarkPainter::new(fonts.own()),
             desk,
@@ -238,6 +251,10 @@ impl Service {
             next_page: FIRST_PAGE,
             next_buffer: 0,
             apps: Vec::new(),
+            asked: None,
+            answered: None,
+            looked_at: Instant::now(),
+            heard_since: Instant::now(),
             waiting: None,
             closed: Vec::new(),
             saved: Vec::new(),
@@ -296,7 +313,8 @@ impl Service {
                 }
             }
             BrokerEvent::Opened => self.show_all(),
-            BrokerEvent::PromptsChanged | BrokerEvent::StatusChanged => {}
+            BrokerEvent::PromptsChanged => self.broker.ask(Question::Prompt),
+            BrokerEvent::StatusChanged => self.read_pages_again(),
         }
     }
 
@@ -381,6 +399,16 @@ impl Service {
                 }
                 self.write_pages();
             }
+            Answer::Prompt(prompt) => self.on_prompt(prompt.map(|prompt| *prompt)),
+            Answer::Said(said) => self.on_said(said),
+            Answer::Grants(app, grants) => {
+                self.on_grants(app, grants);
+                self.write_pages();
+            }
+            Answer::Paths(paths, is_complete) => {
+                self.on_paths(&paths, is_complete);
+                self.write_pages();
+            }
         }
     }
 
@@ -394,6 +422,11 @@ impl Service {
                 .as_ref()
                 .map_or("New tab".into(), |slot| slot.name.clone()),
             slot,
+            view: View::Start,
+            width: 0,
+            grants: None,
+            revokes: None,
+            paths: None,
             starts: None,
             message: None,
             lines: Vec::new(),
@@ -415,66 +448,6 @@ impl Service {
             return;
         }
         self.broker.ask(Question::Apps);
-    }
-
-    /// Bring what is on all pages up to date.
-    fn write_pages(&mut self) {
-        let of_app = |app: u64| {
-            let mut panes = self.panes.iter().filter(|(_, open)| open.slot.app == app);
-            panes.next().map(|(&number, _)| number)
-        };
-        for page in self.pages.values_mut() {
-            let mut lines = Vec::new();
-            let mut acts = Vec::new();
-            let mut add = |text: &str, note: &str, act: Act| {
-                lines.push(Line {
-                    text: text.into(),
-                    note: note.into(),
-                    is_button: act != Act::Nothing,
-                });
-                acts.push(act);
-            };
-            if let Some(message) = &page.message {
-                add(message, "", Act::Nothing);
-            }
-            let note = |app| {
-                if page.starts == Some(app) {
-                    "is starting"
-                } else {
-                    ""
-                }
-            };
-            if let Some(slot) = &page.slot {
-                add(&slot.name, "is not running", Act::Nothing);
-                let app = AppName {
-                    id: slot.app,
-                    text: slot.name.clone(),
-                    by: crate::shell_proto::NamedBy::Itself,
-                };
-                add("Start it", note(slot.app), Act::Start(app));
-            } else {
-                add("Apps", "", Act::Nothing);
-                if self.apps.is_empty() {
-                    add("None is installed", "", Act::Nothing);
-                }
-                for app in &self.apps {
-                    let name = clean(&app.app.text);
-                    match of_app(app.app.id) {
-                        Some(pane) => add(&name, "is open", Act::Go(pane)),
-                        None => add(&name, note(app.app.id), Act::Start(app.app.clone())),
-                    }
-                }
-                if !self.closed.is_empty() {
-                    add("Closed windows", "", Act::Nothing);
-                }
-                for (at, window) in self.closed.iter().enumerate() {
-                    let names: Vec<_> = window.slots().into_iter().map(|it| it.name).collect();
-                    add(&names.join(", "), "", Act::Reopen(at));
-                }
-            }
-            (page.lines, page.acts) = (lines, acts);
-            page.first = page.first.min(page.lines.len().saturating_sub(1));
-        }
     }
 
     pub(crate) fn click_line(&mut self, pane: PaneNo, line: usize) {
@@ -499,7 +472,8 @@ impl Service {
                 self.close_pane(pane);
                 self.restore(&window);
             }
-            _ => {}
+            Some(act) => self.act_in_settings(pane, act),
+            None => {}
         }
         self.write_pages();
     }
@@ -526,6 +500,8 @@ impl Service {
         let Some(old) = self.layout.window(window) else {
             return;
         };
+        let old = old.clone();
+        self.close_prompt_in(window);
         let panes: Vec<_> = old.tabs.iter().flat_map(|tab| tab.root.panes()).collect();
         if let Some(stored) = self.stored(window) {
             self.closed.insert(0, stored);
@@ -610,17 +586,22 @@ impl Service {
                 repeats,
             } => return self.on_key(code, key, is_down, repeats),
             DeskEvent::Modifiers(modifiers) => return self.on_modifiers(modifiers),
-            DeskEvent::NoKeys => return self.let_keys_go(),
+            DeskEvent::NoKeys => return self.no_keys(),
             DeskEvent::Compose(steps) => return self.on_compose(steps),
             DeskEvent::Wanted { content, to } => return self.wanted(content, to),
             DeskEvent::Unused(content) => return self.unused(content),
         };
         let mut screens = self.screens.iter_mut();
         let Some((&number, screen)) = screens.find(|(_, screen)| screen.id == window) else {
-            return;
+            return self.on_popup(window, event);
         };
         match event {
             DeskEvent::Configure { size, state, .. } => {
+                if screen.state.is_active != state.is_active
+                    && let Some(asked) = self.asked.as_mut().filter(|it| it.window == Some(number))
+                {
+                    asked.question.begin_again();
+                }
                 screen.on_configure(state);
                 if let Some((width, height)) = size {
                     let size = (width as i32, height as i32);
@@ -641,6 +622,12 @@ impl Service {
             DeskEvent::Scale { scale, .. } => screen.scale = scale,
             DeskEvent::Frame(_) => {
                 self.desk.frame_came(window);
+                if screen.state.is_active
+                    && screen.shows_prompt()
+                    && let Some(asked) = self.asked.as_mut().filter(|it| it.window == Some(number))
+                {
+                    asked.question.shown(Instant::now());
+                }
                 let here = self
                     .panes
                     .values_mut()
@@ -688,10 +675,18 @@ impl Service {
             }
             BufferKey::Own(number) => {
                 for screen in self.screens.values_mut() {
-                    screen.released(number);
+                    screen.drawn.released(number);
+                    screen.asks.released(number);
                 }
+                let popups = self.panes.values_mut().flat_map(|open| &mut open.popups);
+                popups.for_each(|popup| popup.released(number));
                 // One that was replaced is not needed anymore.
-                let is_shown = self.screens.values().any(|screen| screen.shows(number))
+                let mut popups = self.panes.values().flat_map(|open| &open.popups);
+                let is_shown = self
+                    .screens
+                    .values()
+                    .any(|screen| screen.drawn.shows(number) || screen.asks.shows(number))
+                    || popups.any(|popup| popup.shows(number))
                     || self
                         .panes
                         .values()
@@ -765,12 +760,21 @@ impl Service {
                 self.on_broker(event, ctx);
             }
         }
+        self.heard_since = std::mem::replace(&mut self.looked_at, Instant::now());
+        self.desk.read()?;
         while let Some(event) = self.desk.next_event() {
             self.on_desk(event);
         }
         self.on_arrived();
         let now = Instant::now();
         self.repeat(now);
+        // Without the layout, it is not known whether there will be a window.
+        if self.waiting.is_some() {
+            self.place_prompt();
+        }
+        // Before anything is drawn, because whoever loses the focus loses its popups as well.
+        self.follow_focus(self.focused());
+        self.measure_pages();
         self.update(now).map_err(lost)?;
         self.tell_who_is_seen(now);
         self.follow_pointer();
@@ -801,7 +805,10 @@ impl Service {
         let rests = self.panes.values();
         let rests = rests.filter_map(|open| open.rests_at(self.rest_after));
         let screens = self.screens.values().filter_map(Screen::next_time);
-        let rests = rests.chain(screens).chain(self.save_at);
+        let asked = self.asked.as_ref();
+        // Before we have looked after this time, no click counts.
+        let asked = asked.and_then(|it| it.question.next_time(self.looked_at));
+        let rests = rests.chain(screens).chain(self.save_at).chain(asked);
         rests.chain(self.typing.next_time()).min()
     }
 }
@@ -830,6 +837,7 @@ impl Open {
             scrolls: HashMap::new(),
             moved: HashMap::new(),
             layers: Vec::new(),
+            popups: Vec::new(),
             window: None,
             hidden_since: None,
             still: None,
@@ -1183,14 +1191,54 @@ impl Server for App<'_> {
         })
     }
 
-    // This comes with phase F, and until then an app gets a clear answer.
-
-    fn popup(&mut self, _: Rect, _: f32, _: f32) -> Result<PanePopupReply, Error> {
-        Ok(PanePopupReply::NotAllowed)
+    fn popup(
+        &mut self,
+        parent: Option<u32>,
+        anchor: Rect,
+        width: f32,
+        height: f32,
+        pastes: bool,
+    ) -> Result<PanePopupReply, Error> {
+        let numbers = [anchor.x, anchor.y, anchor.width, anchor.height];
+        let is_length = |it: f64| it.is_finite() && it >= 0.0;
+        let lengths = [anchor.width, anchor.height, width.into(), height.into()];
+        if !numbers.iter().all(|it| it.is_finite()) || !lengths.into_iter().all(is_length) {
+            return Err(Error::Invalid);
+        }
+        let open = &mut *self.open;
+        let is_allowed = open.was_used_just_now() && self.typing.has_focus(self.number);
+        let around = match parent {
+            None => open.shape.map(|shape| shape.size),
+            Some(id) => {
+                let parent = open.popup(id).filter(|popup| !popup.is_closed);
+                parent.map(|popup| popup.size)
+            }
+        };
+        let (Some(around), Some(shape), true) = (around, open.shape, is_allowed) else {
+            return Ok(PanePopupReply::NotAllowed);
+        };
+        let Some(id) = open.pane.add_popup() else {
+            return Ok(PanePopupReply::NotAllowed);
+        };
+        open.close_other_popups(self.desk, parent);
+        // No app gets something that is larger than its own place.
+        let side = |wanted: f32, all: i32| (wanted.ceil() as i32).clamp(1, all.max(1));
+        let size = (side(width, shape.size.0), side(height, shape.size.1));
+        let anchor = cut_anchor(&anchor, around);
+        open.popups
+            .push(Popup::new(id, parent, anchor, size, pastes));
+        Ok(PanePopupReply::Opened {
+            id,
+            width: size.0 as f32,
+            height: size.1 as f32,
+        })
     }
 
-    fn close_popup(&mut self, _: u32) -> Result<(), Error> {
-        Err(Error::NotFound)
+    fn close_popup(&mut self, id: u32) -> Result<(), Error> {
+        match self.open.forget_popup(self.desk, id) {
+            true => Ok(()),
+            false => Err(Error::NotFound),
+        }
     }
 
     fn fonts(&mut self) -> Result<Vec<FontInfo>, Error> {

@@ -16,10 +16,12 @@ for program in gnome-shell dbus-run-session; do
 done
 
 # Always the same selection, because cargo compiles much of it again for another one.
-tests=(cargo test --locked --no-fail-fast -p frt-shell -p frt -p frt-broker -p frt-net -p frt-launch -p frt-escape
-    --bins --examples --test desk)
+packages=(-p frt-shell -p frt -p frt-broker -p frt-net -p frt-launch -p frt-escape)
+tests=(cargo test --locked --no-fail-fast "${packages[@]}" --bins --examples --test desk)
 # Built before the desktop starts, so that it does not wait for the compiler.
 "${tests[@]}" --no-run
+# The line above makes only tests of the examples, and not the app that is one of them.
+cargo build --locked "${packages[@]}" --examples
 
 folder=$(mktemp -d "${TMPDIR:-/tmp}/frt-desk.XXXXXX")
 mkdir -m 700 "$folder/run" "$folder/home"

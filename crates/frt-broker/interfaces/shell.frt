@@ -40,34 +40,82 @@ record Path {
     more: u32,
 }
 
+// A line of the page on which the user installs an app.
+record InstallItem {
+    // Counted from 0.
+    number: u32,
+    what: text,
+    // Of the developer.
+    reason: text?,
+    // The user can leave it out.
+    optional: bool,
+    // The user has it already, from the version before.
+    chosen: bool,
+    // The user can choose among these.
+    spaces: [SpaceName],
+    // What counts at first. Without a list, all of them, also those that come later.
+    first: [u64]?,
+}
+
 union PromptKind {
     // The app asks for something in its manifest.
     Item(needs: text, spaces: [SpaceName]),
-    // Somebody joins a space, and sees more than the space itself.
+    // Somebody joins a space, and sees more than the space itself. If it is not `own`, it has happened
+    // already.
     Grows(space: SpaceName, who: PersonName, own: bool),
+    // The user has opened a package. `unavailable` is what this version of FRT does not have.
+    Install(version: u64, previous: u64?, is_new_publisher: bool, items: [InstallItem],
+            unavailable: [text]),
 }
 
 record Prompt {
     number: u64,
     app: AppName,
-    launch: u64,
+    // The key of whoever has signed it.
+    publisher: bytes,
+    // The process that asks, if there is one.
+    launch: u64?,
     kind: PromptKind,
     // Of the app, at most 200 characters.
     reason: text?,
-    // At most 5.
+    // At most 5. They are possible if the user allows everything that is offered here. Whoever chooses
+    // less may still make some of them possible, in another way.
     paths: [Path],
     more: u32,
+    // Some of them are not counted, because a store has not said yet who is in its spaces.
+    may_miss_paths: bool,
+}
+
+record InstallChoice {
+    number: u32,
+    // Without a list, all of them.
+    spaces: [u64]?,
 }
 
 union Choice {
     Allow(spaces: [u64]),
+    // For Install. Whatever is not in it is left out.
+    Install(items: [InstallChoice]),
     Deny,
     Close,
 }
 
+record AppLimits {
+    memory_bytes: u64,
+    threads: u32,
+    // Compared with other apps. Usually 100.
+    cpu_weight: u32,
+}
+
 record AppInfo {
     app: AppName,
+    publisher: bytes,
     version: u64,
+    limits: AppLimits,
+    // What else it may do, in the words of the page on which it was installed.
+    rights: [text],
+    // What the user has refused for good, as AllowAgain needs it.
+    refused: [text],
     // The number of its process, if it runs.
     launch: u64?,
 }

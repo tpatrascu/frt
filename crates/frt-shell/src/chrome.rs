@@ -9,23 +9,25 @@ use crate::desk::Edge;
 use crate::layout::{Arranged, BUTTON, Direction, PaneNo, Rect, TabNo, Window};
 
 const BAR_COLOR: Color = Color::from_rgb8(0x18, 0x18, 0x1a);
-const FRONT_COLOR: Color = Color::from_rgb8(0x34, 0x34, 0x3a);
-const HOVER_COLOR: Color = Color::from_rgb8(0x45, 0x45, 0x4c);
-const PAGE_COLOR: Color = Color::from_rgb8(0x20, 0x20, 0x22);
-const TEXT_COLOR: Color = Color::from_rgb8(0xf0, 0xf0, 0xf0);
-const QUIET_COLOR: Color = Color::from_rgb8(0xa8, 0xa8, 0xb0);
-const ACCENT: Color = Color::from_rgb8(0x62, 0xa0, 0xea);
+pub(crate) const FRONT_COLOR: Color = Color::from_rgb8(0x34, 0x34, 0x3a);
+pub(crate) const HOVER_COLOR: Color = Color::from_rgb8(0x45, 0x45, 0x4c);
+pub(crate) const PAGE_COLOR: Color = Color::from_rgb8(0x20, 0x20, 0x22);
+pub(crate) const TEXT_COLOR: Color = Color::from_rgb8(0xf0, 0xf0, 0xf0);
+pub(crate) const QUIET_COLOR: Color = Color::from_rgb8(0xa8, 0xa8, 0xb0);
+pub(crate) const ACCENT: Color = Color::from_rgb8(0x62, 0xa0, 0xea);
 /// The frame of a pane. The lowest byte is red.
 pub const FRAME_COLOR: u32 = 0xff3a_3434;
 pub const FOCUS_COLOR: u32 = 0xffea_a062;
 /// Between the panes, and wherever nothing else is.
 pub const BACKGROUND: u32 = 0xff22_2020;
 
-const TEXT: f32 = 13.0;
+pub(crate) const TEXT: f32 = 13.0;
 /// The part of a tab or title with the cross.
 const CROSS: i32 = 26;
 const ROW: i32 = 34;
 const PAGE_WIDTH: i32 = 480;
+/// Between the text of a line and the edges of the page.
+const PAGE_INSET: i32 = 14;
 const PAGE_TOP: i32 = 24;
 
 /// What can be at a place in a window.
@@ -50,6 +52,8 @@ pub enum Spot {
     /// What the pane itself shows, or a line of our own page.
     Pane(PaneNo),
     Line(PaneNo, usize),
+    /// The page with a question of the broker, or everything that is dark around it.
+    Prompt(Option<crate::prompt::Control>),
     Nothing,
 }
 
@@ -78,6 +82,10 @@ pub enum Part {
     Title(PaneNo),
     Page(PaneNo),
     Banner,
+    /// The page with a question of the broker.
+    Prompt,
+    /// The first line of a popup.
+    Paste,
 }
 
 /// A picture of ours, and where it is in the window.
@@ -97,6 +105,11 @@ fn lines(size: (i32, i32), count: usize, first: usize) -> impl Iterator<Item = (
         .take(visible)
         .enumerate()
         .map(move |(at, line)| (line, Rect::new(x, PAGE_TOP + ROW * at as i32, width, ROW)))
+}
+
+/// The space for the text of a line, in a pane with this width.
+pub fn text_width(pane: i32) -> f64 {
+    f64::from((PAGE_WIDTH.min(pane - 16) - 2 * PAGE_INSET).max(40))
 }
 
 /// How far a page can be scrolled.
@@ -442,6 +455,21 @@ pub fn banner(window: (i32, i32), name: &str, hover: &Spot) -> Strip {
     }
 }
 
+/// The first line of a popup that lets the user paste.
+pub fn paste_line((width, height): (i32, i32), is_hovered: bool) -> Strip {
+    let all = Exact::new(0.0, 0.0, width.into(), height.into());
+    let inner = Exact::new(12.0, 0.0, f64::from(width) - 8.0, height.into());
+    let color = if is_hovered { HOVER_COLOR } else { FRONT_COLOR };
+    Strip {
+        part: Part::Paste,
+        place: Rect::new(0, 0, width, height),
+        marks: vec![
+            area(all, color, 0.0),
+            text(inner, "Paste", false, TEXT_COLOR),
+        ],
+    }
+}
+
 /// What hangs at the pointer when something is dragged out of an app.
 pub fn carried(name: &str) -> Strip {
     let (width, height) = (180, 32);
@@ -513,14 +541,23 @@ pub fn target_area(places: &Arranged, target: Target) -> Option<Rect> {
     }
 }
 
+fn is_fine(c: char) -> bool {
+    !c.is_control()
+        && !matches!(c as u32, 0x061c | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff)
+}
+
+/// The same for a longer text. Its lines become one.
+pub fn clean_text(text: &str) -> String {
+    let words = text.split(|c: char| c.is_control() || c.is_whitespace());
+    let words = words.map(|word| word.chars().filter(|c| is_fine(*c)).collect::<String>());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ")
+}
+
 /// A name as others have chosen it: without anything that changes the direction or place of the text
 /// around it, and not longer than anybody reads.
 pub fn clean(name: &str) -> String {
-    let is_fine = |c: &char| {
-        !c.is_control()
-            && !matches!(*c as u32, 0x061c | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff)
-    };
-    let name: String = name.chars().filter(is_fine).take(64).collect();
+    let name: String = name.chars().filter(|c| is_fine(*c)).take(64).collect();
     let name = name.trim();
     if name.is_empty() {
         "?".into()

@@ -4,6 +4,7 @@
 //! be hostile, and moves the layers itself while the user scrolls.
 
 mod ask;
+mod asking;
 pub mod carry;
 pub mod chrome;
 pub mod clock;
@@ -15,9 +16,12 @@ pub mod layout;
 pub mod newest;
 pub mod pane;
 pub mod place;
+mod popup;
+pub mod prompt;
 mod screen;
 pub mod scroll;
 pub mod service;
+mod settings;
 mod still;
 pub mod stored;
 mod typing;
