@@ -4,6 +4,7 @@
 //! be hostile, and moves the layers itself while the user scrolls.
 
 mod ask;
+pub mod carry;
 pub mod chrome;
 pub mod clock;
 pub mod desk;
@@ -19,6 +20,7 @@ pub mod scroll;
 pub mod service;
 mod still;
 pub mod stored;
+mod typing;
 
 /// From `interfaces/pane.frt`. The app has the other end.
 #[allow(clippy::all, dead_code, unreachable_pub)]

@@ -15,11 +15,12 @@ use masonry_core::accesskit::{ActionRequest, Node, Role, TreeUpdate};
 use masonry_core::app::{
     RenderRoot, RenderRootOptions, RenderRootSignal, VisualLayerPlan, WindowSizePolicy,
 };
+use masonry_core::core::keyboard::Key;
 use masonry_core::core::{
     AccessCtx, ChildrenIds, ComposeCtx, CursorIcon, DefaultProperties, ErasedAction, FromDynWidget,
-    Handled, Ime, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PointerEvent,
-    PropertiesRef, RegisterCtx, SubwindowId, SubwindowType, TextEvent, UpdateCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod, WidgetRef, WidgetTag, WindowEvent,
+    Handled, Ime, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
+    PointerEvent, PropertiesRef, RegisterCtx, SubwindowId, SubwindowType, TextEvent, UpdateCtx,
+    Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef, WidgetTag, WindowEvent,
 };
 use masonry_core::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use masonry_core::imaging::Painter;
@@ -76,6 +77,19 @@ impl HostConfig {
         self.default_properties = Some(Arc::new(properties));
         self
     }
+}
+
+/// A letter that writes nothing because of a modifier, and that Masonry does not know either.
+fn is_command(key: &KeyboardEvent) -> bool {
+    let Key::Character(letter) = &key.key else {
+        return false;
+    };
+    let held = key.modifiers;
+    // What it does with a selection: cut, copy, everything.
+    let known = ["x", "c", "a"].iter();
+    let is_known = held.ctrl() && !held.alt() && !held.meta();
+    let is_known = is_known && known.clone().any(|it| letter.eq_ignore_ascii_case(it));
+    (held.ctrl() || held.alt() || held.meta()) && !is_known
 }
 
 /// A whole font file (TTF, OTF or TTC). A mapped file exists only once, however many apps use it.
@@ -298,6 +312,12 @@ pub struct MasonryHost {
     ime_composing: bool,
     ime_widget: Option<WidgetId>,
     last_ime_area: Option<(LogicalPosition<f64>, LogicalSize<f64>)>,
+    /// The focused element is one to write into.
+    takes_text: bool,
+    /// What the user has copied, until somebody takes it.
+    copied: Option<String>,
+    /// Keys that no element wanted.
+    unused_keys: Vec<KeyboardEvent>,
 }
 
 impl MasonryHost {
@@ -357,6 +377,9 @@ impl MasonryHost {
             ime_composing: false,
             ime_widget: None,
             last_ime_area: None,
+            takes_text: false,
+            copied: None,
+            unused_keys: Vec::new(),
         };
         host.drain_raw_signals(false);
         host
@@ -416,6 +439,28 @@ impl MasonryHost {
     /// Returns the most recently reported IME cursor area, if any.
     pub fn last_ime_area(&self) -> Option<(LogicalPosition<f64>, LogicalSize<f64>)> {
         self.last_ime_area
+    }
+
+    /// Where the user writes, if the focused element is one to write into.
+    pub fn text_area(&self) -> Option<Rect> {
+        let widget = self.focused_widget().filter(|_| self.takes_text)?;
+        match self.last_ime_area {
+            Some((at, size)) => Some(Rect::from_origin_size(
+                (at.x, at.y),
+                (size.width, size.height),
+            )),
+            None => self.widget_window_rect(widget),
+        }
+    }
+
+    /// Keys that no element wanted since the last call. For shortcuts of the app.
+    pub fn take_unused_keys(&mut self) -> Vec<KeyboardEvent> {
+        std::mem::take(&mut self.unused_keys)
+    }
+
+    /// What the user has copied since the last call.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.copied.take()
     }
 
     /// Returns whether Masonry has pending visual or accessibility changes that require a redraw.
@@ -536,6 +581,11 @@ impl MasonryHost {
                 let handled = self.root.handle_text_event(TextEvent::Ime(Ime::Disabled));
                 self.drain_raw_signals(true);
                 handled
+            }
+            // Masonry 0.5 writes every letter, also with `Ctrl`. The app gets it instead.
+            TextEvent::Keyboard(key) if is_command(&key) => {
+                self.unused_keys.push(key);
+                Handled::No
             }
             other => {
                 let handled = self.root.handle_text_event(other);
@@ -748,11 +798,13 @@ impl MasonryHost {
                     self.signals.push(HostSignal::RequestAnimFrame);
                 }
                 RenderRootSignal::StartIme => {
+                    (self.takes_text, self.last_ime_area) = (true, None);
                     self.signals.push(HostSignal::StartIme);
                 }
                 RenderRootSignal::EndIme => {
                     self.ime_composing = false;
                     self.ime_widget = None;
+                    self.takes_text = false;
                     self.signals.push(HostSignal::EndIme);
                 }
                 RenderRootSignal::ImeMoved(position, size) => {
@@ -763,7 +815,11 @@ impl MasonryHost {
                     self.signals.push(HostSignal::SetCursor(cursor));
                 }
                 RenderRootSignal::ClipboardStore(text) => {
+                    self.copied = Some(text.clone());
                     self.signals.push(HostSignal::ClipboardStore(text));
+                }
+                RenderRootSignal::UnhandledTextEvent(TextEvent::Keyboard(key)) => {
+                    self.unused_keys.push(key);
                 }
                 RenderRootSignal::UnhandledTextEvent(event) => {
                     self.signals.push(HostSignal::UnhandledTextEvent(event));

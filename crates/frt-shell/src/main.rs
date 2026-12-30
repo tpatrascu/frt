@@ -10,7 +10,6 @@ use std::sync::mpsc;
 use frt_ipc::{AppLoop, ChannelMode, ServiceConfig, ServiceLoop, Socket};
 use frt_shell::desk::{Desk, DeskError};
 use frt_shell::fonts::Fonts;
-use frt_shell::keys;
 use frt_shell::service::{Service, VERSION};
 
 /// Where the broker puts its channel.
@@ -26,9 +25,6 @@ fn main() -> ExitCode {
         Ok(desk) => desk,
         Err(why) => return failed(&why),
     };
-    if !keys::load() {
-        return failed(&DeskError::TooOld("libxkbcommon".into()));
-    }
     let fonts = Fonts::open(Path::new(FONTS));
     // SAFETY: nothing else in this process knows about it, and `from_owned_fd` checks what it is.
     let broker = unsafe { OwnedFd::from_raw_fd(BROKER) };

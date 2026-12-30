@@ -3,6 +3,7 @@
 pub mod binding;
 pub mod elements;
 pub mod frame;
+mod heard;
 pub mod host;
 pub mod layer;
 pub mod list;
@@ -27,6 +28,7 @@ pub use frame::{
     GroupBundlePart, RegisteredTable, TakeOutcome,
 };
 pub use frt_app::Version;
+pub use heard::Received;
 pub use host::{Font, HostConfig, HostSignal, HostStats, MasonryHost};
 pub use layer::{
     BufferSource, Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, RgbaBufferId, Scroll,
@@ -36,9 +38,11 @@ pub use list::{
     RowTextHandler, RowToggleHandler, ScrollAnchor,
 };
 pub use masonry::theme::BACKGROUND_COLOR;
+pub use masonry_core::core::KeyboardEvent;
+pub use masonry_core::core::keyboard::{Key, NamedKey};
 pub use paint::{Mark, MarkPainter};
 pub use parley::GenericFamily;
-pub use remote::{PANE_VERSION, PaneError, RemotePane};
+pub use remote::{PANE_VERSION, PaneError, Purpose, RemotePane};
 pub use render::{
     CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelMemory, PixelRect, RasterResult,
     RenderError, rasterize_root_layer, render_scene_reference,

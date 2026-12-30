@@ -107,7 +107,8 @@ frt/crates/
     src/pane.rs              one app: checks its messages, its layers, its limits
     src/scroll.rs            moves layers, asks for more rows. Pure
     src/input.rs, keys.rs    pointer, keyboard, shortcuts, input method
-    src/clip.rs              clipboard, drag and drop
+    src/typing.rs            who gets keys and text, clipboard, drag and drop
+    src/carry.rs             large contents from and to other programs, in threads of their own
     src/frame/               what we draw ourselves: tabs, status, prompts, settings, with frt-ui
     src/access.rs            screen readers
   frt-ui/src/
@@ -154,14 +155,14 @@ interface Pane @1 {
   event Scrolled(frame, layer, offset, wanted_from, wanted_to)
 
   // Input. Each event names the frame that was visible then
-  event Pointer(frame, kind, x, y, buttons, modifiers, wheel)
+  event Pointer(frame, kind, x, y, within?, buttons, modifiers)   // within: how far a list was moved
   event Key(frame, key, text?, modifiers, down, repeated)
-  event Compose(Preedit(text, cursor) | Commit(text) | DeleteAround(before, after))
+  event Compose(Preedit(text, cursor) | Commit(text))
   event Focus(bool)
   SetCursor(shape), SetTextArea(rect?, purpose)
 
   // Clipboard and drag
-  Copy(kinds, buffer)
+  Copy(kinds, buffer, length), Drag(kinds, buffer, length)   -> Ok | NotAllowed
   event Paste(kind, handle<region>), Drop(x, y, kind, handle<region>)
 
   // The rest

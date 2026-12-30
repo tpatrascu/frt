@@ -50,6 +50,7 @@ use wayland_server::protocol::{
 use wayland_server::{
     Client, DataInit, Dispatch, Display, DisplayHandle, GlobalDispatch, New, Resource,
 };
+use writer::Writer;
 
 /// What a client asks of one kind of object.
 macro_rules! asked {
@@ -70,6 +71,7 @@ macro_rules! asked {
 }
 
 pub mod user;
+pub mod writer;
 
 #[derive(Debug, Clone, Default)]
 struct State {
@@ -127,7 +129,7 @@ struct Window {
     toplevel: Option<XdgToplevel>,
     title: String,
     /// Left, top, width, height, without the margin.
-    inside: [i32; 4],
+    pub inside: [i32; 4],
     min_size: (i32, i32),
     state: Vec<xdg_toplevel::State>,
     sent: Vec<u32>,
@@ -220,6 +222,7 @@ pub struct Desktop {
     pub refresh: Option<Duration>,
     client: Option<Client>,
     pub user: User,
+    pub writer: Writer,
     /// What the client has asked of windows, with their numbers.
     pub asked: Vec<(usize, String)>,
 }
@@ -290,6 +293,11 @@ impl Desktop {
             window.state = state;
         }
         self.configure(number, size);
+    }
+
+    /// Left, top, width and height of a window without its margin.
+    pub fn inside(&self, number: usize) -> [i32; 4] {
+        self.windows[&number].inside
     }
 
     pub fn min_size(&self, number: usize) -> (i32, i32) {
@@ -492,7 +500,7 @@ impl Desktop {
             return;
         }
         let Some(number) = window else {
-            if has_buffer {
+            if has_buffer && self.user.icon.as_ref() != Some(id) {
                 self.mistake("a surface that is not in a window shows something");
             }
             return;
@@ -631,6 +639,7 @@ impl Compositor {
         handle.create_global::<Seen, WpViewporter, ()>(1, ());
         handle.create_global::<Seen, WpPresentation, ()>(1, ());
         user::create_globals(&handle);
+        writer::create_globals(&handle);
         if desktop.scale.is_some() {
             handle.create_global::<Seen, WpFractionalScaleManagerV1, ()>(1, ());
         }

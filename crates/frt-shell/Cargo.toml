@@ -23,5 +23,5 @@ arrow-schema = "60.2.0"
 fdb-query.workspace = true
 frt-app.workspace = true
 png = "0.18"
-wayland-protocols = { version = "0.32.13", features = ["server", "staging"] }
+wayland-protocols = { version = "0.32.13", features = ["server", "staging", "unstable"] }
 wayland-server = "0.31.14"

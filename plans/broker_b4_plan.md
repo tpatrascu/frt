@@ -140,6 +140,7 @@ interface Shell @1 {
   PaneClosed(pane: u64)
   SetVisible(launch: u64, visible: bool)
   SetFocus(launch: u64?)
+  Dropped(launch: u64, files: [text])           // addresses of files that were dropped on an app. Like picked ones
 
   // For the settings and the bar at the bottom
   Apps() -> stream AppInfo

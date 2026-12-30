@@ -92,6 +92,22 @@ pub fn button(is_down: bool) {
     assert!(eval(&script).contains("(true, 'true')"));
 }
 
+/// Press and release keys of a keyboard that only this desktop has. The numbers are those of Linux.
+pub fn keys(steps: &[(u32, bool)]) {
+    let steps = steps.iter().map(|(key, is_down)| {
+        let state = if *is_down { "PRESSED" } else { "RELEASED" };
+        format!("frtKeyboard.notify_key(now, {key}, Clutter.KeyState.{state});")
+    });
+    let steps: String = steps.collect();
+    let script = format!(
+        "{{ const {{ Clutter, GLib }} = imports.gi; \
+         globalThis.frtKeyboard ??= Clutter.get_default_backend().get_default_seat() \
+             .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE); \
+         const now = GLib.get_monotonic_time(); {steps} true }}"
+    );
+    assert!(eval(&script).contains("(true, 'true')"));
+}
+
 /// The title and the place of each window: left, top, width, height.
 pub fn windows() -> Vec<(String, [i32; 4])> {
     let answer = eval(

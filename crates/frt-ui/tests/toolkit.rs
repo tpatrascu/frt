@@ -1362,6 +1362,7 @@ fn frame_driver_2ms_budget_lets_input_proceed_and_applies_bundle_next_frame() {
             coalesced: Vec::new(),
             predicted: Vec::new(),
         }),
+        None,
         &mut outbox,
     );
     driver.on_pointer_event(
@@ -1371,6 +1372,7 @@ fn frame_driver_2ms_budget_lets_input_proceed_and_applies_bundle_next_frame() {
             pointer: info,
             state: pointer_state(cx, cy, true),
         }),
+        None,
         &mut outbox,
     );
     driver.on_pointer_event(
@@ -1380,6 +1382,7 @@ fn frame_driver_2ms_budget_lets_input_proceed_and_applies_bundle_next_frame() {
             pointer: info,
             state: pointer_state(cx, cy, false),
         }),
+        None,
         &mut outbox,
     );
     assert_eq!(outbox.take_all(), vec![TaskCmd::Toggle(0, false)]);
@@ -1466,7 +1469,7 @@ fn frame_driver_click_tagged_with_displayed_frame_hits_original_row_after_shift(
 
     // Sanity check: on Frame 3, (click_x, click_y) is physically over row key 1, NOT row 10!
     let hit_f3 = driver
-        .resolve_row_hit(3, masonry_core::kurbo::Point::new(click_x, click_y))
+        .resolve_row_hit(3, masonry_core::kurbo::Point::new(click_x, click_y), None)
         .expect("row at f3");
     assert_eq!(hit_f3.1, RowKeyId::I64(1));
 
@@ -1481,6 +1484,7 @@ fn frame_driver_click_tagged_with_displayed_frame_hits_original_row_after_shift(
             pointer: info,
             state: pointer_state(click_x, click_y, true),
         }),
+        None,
         &mut outbox,
     );
     assert_eq!(resolved, Some((TASKS_QUERY, RowKeyId::I64(10))));
@@ -1491,6 +1495,7 @@ fn frame_driver_click_tagged_with_displayed_frame_hits_original_row_after_shift(
             pointer: info,
             state: pointer_state(click_x, click_y, false),
         }),
+        None,
         &mut outbox,
     );
 

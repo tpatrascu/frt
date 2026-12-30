@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -43,6 +43,8 @@ pub struct Known {
     /// Each change of what is visible.
     pub visible: Vec<(u64, bool)>,
     pub focus: Option<u64>,
+    /// Files that were dropped on an app.
+    pub dropped: Vec<(u64, Vec<String>)>,
 }
 
 pub struct StandIn(Arc<Mutex<Known>>);
@@ -126,6 +128,11 @@ impl shell::Server for StandIn {
         Ok(())
     }
 
+    fn dropped(&mut self, launch: u64, files: Vec<String>) -> Result<(), Error> {
+        self.0.lock().unwrap().dropped.push((launch, files));
+        Ok(())
+    }
+
     fn window_handle(&mut self, _: String) -> Result<(), Error> {
         Ok(())
     }
@@ -158,6 +165,8 @@ pub struct Setup {
     pub next: u64,
     pub service: ServiceHandle,
     pub thread: Option<JoinHandle<()>>,
+    /// What Linux says about the thread of the UI service.
+    status: PathBuf,
 }
 
 impl Setup {
@@ -173,7 +182,13 @@ impl Setup {
         let (broker_end, shell_end) = ChannelPair::service_to_service().unwrap();
         let channel = broker.add_channel(broker_end, ChannelMode::ServiceToService);
         let (started, handle) = mpsc::channel();
-        let thread = thread::spawn(move || serve(client, shell_end, &started, rests_after));
+        let (told, status) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let own = std::fs::read_link("/proc/thread-self").unwrap();
+            told.send(Path::new("/proc").join(own).join("status"))
+                .unwrap();
+            serve(client, shell_end, &started, rests_after);
+        });
         Self {
             desktop,
             broker,
@@ -183,7 +198,16 @@ impl Setup {
             next: 1,
             service: handle.recv().unwrap(),
             thread: Some(thread),
+            status: status.recv().unwrap(),
         }
+    }
+
+    /// How often the UI service has waited for something, and was woken up.
+    pub fn wakes(&self) -> u64 {
+        let status = std::fs::read_to_string(&self.status).unwrap();
+        let mut lines = status.lines();
+        let waits = lines.find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+        waits.unwrap().trim().parse().unwrap()
     }
 
     pub fn tell(&self, event: shell::Event) {

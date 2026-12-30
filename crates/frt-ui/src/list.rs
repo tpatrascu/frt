@@ -30,6 +30,22 @@ use crate::elements::WhenSlot;
 use crate::host::{HostSignal, MasonryHost};
 use crate::pages::ListRows;
 
+/// Where all rows of a list are in the window.
+pub(crate) struct RowPlaces<K> {
+    pub widget_id: WidgetId,
+    pub list: Rect,
+    pub placed_at: f64,
+    pub rows: Vec<(K, Rect)>,
+}
+
+/// The list is somewhere else for a moment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Visit {
+    known: f64,
+    from: f64,
+    to: f64,
+}
+
 /// Far more than there are on their way at the same time.
 const KNOWN_COMMITS: usize = 32;
 
@@ -1341,6 +1357,54 @@ impl<R: Row, C> KeyedList<R, C> {
         let later = self.commits.iter().filter(|(number, _)| *number > frame);
         self.known_offset = offset + later.map(|(_, moved)| moved).sum::<f64>();
         self.scroll_to_px(self.known_offset + waiting, table, frame_state, host);
+    }
+
+    /// Every row that can be drawn, with its place in the window. Many of them are outside of the list.
+    pub(crate) fn row_places(&self, host: &MasonryHost) -> Option<RowPlaces<R::Key>> {
+        let list = host.widget_window_rect(self.widget_id)?;
+        let bound = self.slots.iter().filter(|it| !it.stashed);
+        let place = |y: f64| {
+            let y = list.y0 + y;
+            Rect::new(list.x0, y, list.x1, y + self.config.row_height)
+        };
+        let rows = bound.filter_map(|slot| Some((slot.bound_key.clone()?, place(slot.y_px))));
+        Some(RowPlaces {
+            widget_id: self.widget_id,
+            list,
+            placed_at: self.placed_at(),
+            rows: rows.collect(),
+        })
+    }
+
+    /// Go for a moment to where the user has seen the list, and return the way back.
+    pub(crate) fn visit(
+        &mut self,
+        frame: u64,
+        offset: f64,
+        table: &LiveTable<R>,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> Visit {
+        let (known, from) = (self.known_offset, self.scroll_y);
+        self.follow(frame, offset, table, frame_state, host);
+        Visit {
+            known,
+            from,
+            to: self.scroll_y,
+        }
+    }
+
+    pub(crate) fn leave(
+        &mut self,
+        visit: Visit,
+        table: &LiveTable<R>,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) {
+        self.known_offset = visit.known;
+        // Whoever was clicked may have moved the list on purpose.
+        let way = self.scroll_y - visit.to;
+        self.scroll_to_px(visit.from + way, table, frame_state, host);
     }
 
     /// Whether the next frame may look different.

@@ -62,7 +62,7 @@ A window works like a modern terminal: it has tabs, and each tab can be split in
 
 - **The row of tabs is the title bar of the window.** Its empty part moves the window, and the buttons to minimize, maximize and close are at its right end. GNOME draws no title bars for others, and a second row would only take space.
 - **The UI service is the "terminal".** It draws tabs, borders, the title of each pane and the synchronization status, and it decides sizes. An app only knows the size of its own pane, not which other panes exist.
-- **One pane has the focus** and gets the keyboard. The UI service marks it. Shortcuts for tabs and panes never reach an app, so no app can block or imitate them.
+- **One pane has the focus** and gets the keyboard. The UI service marks it. Shortcuts for tabs and panes never reach an app, so no app can block or imitate them: everything with `Ctrl+Alt`, and `Ctrl+T`, `Ctrl+W` and `Ctrl+Tab`.
 - **An app can ask for another pane**, for example for details. The user or the current layout decides where it goes. The same app can run in several panes.
 - **There can be several windows,** from the first version on. A tab or pane can be dragged into another window or out into a new one, for example the 3D view to a second screen. The app keeps running and only gets a new size, scale and refresh rate.
   - All windows belong to the same UI service. There is one focus for all, and connected panes work across windows.
@@ -469,7 +469,7 @@ So viewers and charts decide the design, and games use the same path. Compatibil
 | **Gamepads, sound** | A capability each, only while the pane is visible | The same as for other devices |
 | **Text input** | The UI service talks to the desktop's input method. The app gets composed and finished text | Needed for many languages, accents and emoji |
 | **Screen readers** | The app sends a tree of names and roles ([AccessKit](https://github.com/AccessKit/accesskit)), only while a screen reader is active. The UI service publishes it | Apps have no access to the desktop's message bus |
-| **Clipboard, drag and drop** | Reading only after paste or drop | Clipboard often contains secrets |
+| **Clipboard, drag and drop** | Reading only after paste or drop. Copying only in the 5 seconds after an input, and dragging only while the button is down in the pane. Dropped files go to the broker, as if they had been picked | Clipboard often contains secrets. An app must not replace what the user has copied |
 | **Popups and menus** | The UI service places them, attached to their window, and closes them when the focus leaves | An app must not cover other windows |
 | **Mouse pointer** | Chosen from a list of standard shapes | A fake pointer image could mislead clicks |
 | **Fonts** | Read-only memory from the UI service. The app can bring its own, which only it reads | No access to files |

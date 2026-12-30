@@ -192,7 +192,11 @@ fn a_tab_moves_between_windows_and_its_app_does_not_notice() {
     // All windows have the same size, so there is nothing to draw.
     while let Some(event) = panes[0].channel.try_recv_event() {
         let event = Event::decode(1, event.event_id, &event.payload, event.handles).unwrap();
-        assert!(matches!(event, Event::Shown { .. }), "{event:?}");
+        let is_input = matches!(event, Event::Focus { .. } | Event::Pointer { .. });
+        assert!(
+            is_input || matches!(event, Event::Shown { .. }),
+            "{event:?}"
+        );
     }
     setup.no_mistakes();
 }

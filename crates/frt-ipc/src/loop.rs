@@ -468,6 +468,12 @@ impl<'a> ServiceContext<'a> {
         res
     }
 
+    /// The other side has not read what it was sent before.
+    pub fn is_behind(&self, channel: ChannelId) -> bool {
+        let entry = self.channels.get(&channel);
+        entry.is_some_and(|entry| entry.state.has_pending_outbound())
+    }
+
     pub fn send_event(
         &mut self,
         channel: ChannelId,

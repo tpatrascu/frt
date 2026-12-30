@@ -12,18 +12,20 @@ use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desktop::{colors, eval, point, wakeups};
+use desktop::{colors, eval, keys, point, wakeups};
 use frt_ipc::handle::Handle;
 use frt_ipc::{
     AppChannel, AppLoop, ChannelFd, ChannelId, ChannelMode, ChannelPair, HandleSet, IncomingCall,
-    ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop, WritableStaging,
+    MappedRegion, RegionId, ServiceConfig, ServiceContext, ServiceHandler, ServiceLoop,
+    WritableStaging,
 };
 use frt_shell::desk::{BufferKey, Desk, DeskEvent, Picture, SurfaceId, WindowId};
 use frt_shell::layout::PaneNo;
 use frt_shell::pane::Size;
 use frt_shell::place::{Area, Shown};
 use frt_shell::proto::{
-    Content, Layer, PaneCommitReply, PaneNewBufferReply, PixelRect, Rect, Why, pane,
+    ComposeStep, Content, Layer, PaneCommitReply, PaneCopyReply, PaneNewBufferReply, PixelRect,
+    Purpose, Rect, Why, pane,
 };
 use frt_shell::shell_proto::{AppName, NamedBy, shell};
 use wayland_client::Connection;
@@ -468,4 +470,98 @@ fn a_list_moves_in_every_refresh() {
         // GNOME alone, with a square of its own that moves, misses as many: 12 of 3,595.
         assert!(used as f64 > all * 0.99, "too many were not used");
     });
+}
+
+/// What the app hears of the user until one of them is `last`.
+fn hears(started: &Started, last: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    while all.last().is_none_or(|it| it != last) {
+        all.extend(match started.event() {
+            pane::Event::Key {
+                text: Some(text),
+                down: true,
+                repeated: false,
+                ..
+            } => Some(text),
+            pane::Event::Compose {
+                step: ComposeStep::Commit { text },
+            } => Some(format!("composed {text}")),
+            pane::Event::Paste { content, .. } => {
+                let size = content.size();
+                let content = MappedRegion::map(RegionId(0), content, size, false).unwrap();
+                let text = String::from_utf8_lossy(content.as_slice()).into_owned();
+                Some(format!("pasted {text}"))
+            }
+            _ => None,
+        });
+    }
+    all
+}
+
+/// The keyboard, the input method and the clipboard of GNOME.
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn text_goes_through_the_desktop_and_back() {
+    // As for the pointer: a keyboard has to be there before the window.
+    keys(&[]);
+    let started = Started::new();
+    let client = pane::Client::new(started.app.clone());
+    colors(&[(30, 92)]);
+    let area = rect(20.0, 20.0, 2.0, 16.0);
+    client.set_text_area(Some(area), Purpose::Text).unwrap();
+
+    const A: u32 = 30;
+    const C: u32 = 46;
+    const V: u32 = 47;
+    const SHIFT: u32 = 42;
+    const CONTROL: u32 = 29;
+    keys(&[(A, true), (A, false)]);
+    keys(&[(SHIFT, true), (A, true), (A, false), (SHIFT, false)]);
+    assert_eq!(hears(&started, "A"), ["a", "A"]);
+
+    // The desktop knows only a moment later that something is written here.
+    let end = Instant::now() + LONG;
+    while !eval("Main.inputMethod.currentFocus !== null").contains("(true, 'true')") {
+        assert!(Instant::now() < end, "nothing to write into");
+        thread::sleep(Duration::from_millis(50));
+    }
+    eval("Main.inputMethod.commit('日本 é 👩‍🚀')");
+    assert_eq!(
+        hears(&started, "composed 日本 é 👩‍🚀"),
+        ["composed 日本 é 👩‍🚀"]
+    );
+
+    let clipboard = "const St = imports.gi.St; const board = St.Clipboard.get_default();";
+    eval(&format!(
+        "{{ {clipboard} board.set_text(St.ClipboardType.CLIPBOARD, 'Grüße'); true }}"
+    ));
+    thread::sleep(Duration::from_millis(200));
+    let paste = [(CONTROL, true), (V, true), (V, false), (CONTROL, false)];
+    keys(&paste);
+    assert_eq!(hears(&started, "pasted Grüße"), ["pasted Grüße"]);
+
+    // The app copies, and the desktop reads it.
+    keys(&[(CONTROL, true), (C, true), (C, false), (CONTROL, false)]);
+    thread::sleep(Duration::from_millis(200));
+    let text = "aus der App ✓";
+    let reply = client.new_buffer(64, 1).unwrap();
+    let PaneNewBufferReply::Buffer { id, area } = reply else {
+        panic!("{reply:?}")
+    };
+    let mut memory = WritableStaging::from_fd(area, 256).unwrap();
+    memory.as_mut_slice()[..text.len()].copy_from_slice(text.as_bytes());
+    let copied = client.copy(vec!["text/plain".into()], id, text.len() as u32);
+    assert_eq!(copied.unwrap(), PaneCopyReply::Ok);
+    let end = Instant::now() + LONG;
+    loop {
+        eval(&format!(
+            "{{ {clipboard} board.get_text(St.ClipboardType.CLIPBOARD, \
+             (_, text) => {{ globalThis.frtText = text; }}); true }}"
+        ));
+        thread::sleep(Duration::from_millis(100));
+        if eval("globalThis.frtText").contains(text) {
+            break;
+        }
+        assert!(Instant::now() < end, "the desktop does not get it");
+    }
 }

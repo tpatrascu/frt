@@ -89,6 +89,9 @@ interface Shell @1 {
     PaneClosed(pane: u64)
     SetVisible(launch: u64, visible: bool)
     SetFocus(launch: u64?)
+    // The user has dropped files on a pane of this process. These are their addresses. The app gets them
+    // as if it had asked for them and the user had picked them.
+    Dropped(launch: u64, files: [text])
 
     Apps() -> stream AppInfo
     Grants(app: u64) -> stream GrantInfo

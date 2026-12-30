@@ -61,7 +61,7 @@ New in `frt-shell`: `layout.rs`, `chrome.rs`, `still.rs` and `stored.rs`, which 
 | Exit check | Result |
 | --- | --- |
 | 100,000 random sequences of operations on the layout | Passed: 4,000,000 steps. Nothing overlaps, nothing is lost, one focus. Storing and reading a window is part of it |
-| Three windows on GNOME, a tab is moved between them ten times. The app gets no `Suspend` and draws only when its size changes | Passed (`frt/tests/desk.rs`), with a pointer that drags the tab out and drops it in the other row. **The app does not even wake up** |
+| Three windows on GNOME, a tab is moved between them ten times. The app gets no `Suspend` and draws only when its size changes | Passed (`frt/tests/desk.rs`), with a pointer that drags the tab out and drops it in the other row. **The app does not even wake up.** Since phase E, it hears that the focus leaves and comes back |
 
 More than the exit check asks for:
 
@@ -181,3 +181,70 @@ In these 60 s, the app drew 612 frames on our compositor and 274 on GNOME. In 1,
 | `no_limit_can_be_exceeded_alone`, in `hostile` of `frt-store` | **Still fails,** as in phase C: 860 ms, and 893 ms alone, and the limit is 800 ms |
 | Library of `frt-store`, library of `frt-sync` | Four tests and one test exceeded their time next to other work. All 233 and 163 passed alone |
 | `broken`, `new` and `needs` of `frt-cli` | `/tmp` was full. Passed with enough space |
+
+## E — Input, input methods, clipboard
+
+New in `frt-shell`: `keys.rs` (what a key writes), `typing.rs` (who gets it, shortcuts, clipboard, dropped things), `carry.rs` (large contents, in threads of their own). In `frt-ui`: `heard.rs`, which translates input for Masonry. `Drag` in the contract of apps, and `Dropped` in that of the broker.
+
+| Exit check | Result |
+| --- | --- |
+| Texts in Japanese, with accents, and an emoji arrive as typed | Passed: from an input method, a German accent key and a Russian layout, up to a text field of `frt-ui`. On GNOME as well |
+| An app without the focus gets no key, and not even the information that there was one | Passed. The modifiers in the events of its pointer are empty too |
+| A paste of 50 MB drops no frame of another pane | Passed: 0 of 620 refreshes missed in five runs. The paste itself took 36 to 70 ms |
+| With no key pressed, nothing wakes up | Passed: not one wakeup in 2 s after a key was held down, and nothing is drawn. Once in about 30 runs, the system counted two, and the reason was not found: the service had received nothing |
+
+More than the exit check asks for:
+
+- **On GNOME, with the locked UI service:** letters, a text from its input method, pasting what another program has copied, and copying into another program.
+- **A click hits what the user has seen.** The user moves a list and clicks before the app hears of either, and rows arrive above at the same time: 12 of 12 clicks reach the right row. Where there were only grey lines, nothing is clicked.
+- **A program that never finishes writing** holds up only its own paste, which ends after 5 s. The pane goes on drawing meanwhile.
+
+| Decided while building | Why |
+| --- | --- |
+| **The UI service pastes, and not the app:** with `Ctrl+V`, `Shift+Insert` and the middle button | The app cannot ask for the clipboard at all, so it cannot read it at a moment that the user did not choose |
+| What is typed after a paste waits for the paste | Otherwise, a large text would arrive in the middle of the next word |
+| Apps get the kind of a paste only with the paste, and text if there is any | Nobody has to tell an app before what there is |
+| `DeleteAround` is gone | The app never sends the text around the cursor, so an input method cannot ask to delete some of it |
+| Copying goes through a buffer of the pane | An app cannot send a handle. The UI service takes its own copy before the app can change it |
+| A click names how far a list was moved (`within`), and the app looks for the row there | The UI service moves lists without the app, so the frame number alone does not say what was below the pointer |
+| **Letters with `Ctrl` or `Alt` never get into a text field.** Apps read them from `RemotePane::keys` | Masonry 0.5 writes them: `Ctrl+S` would write an "s" |
+| Shortcuts also with `H`, `J`, `K`, `L` | GNOME keeps `Ctrl+Alt` with the arrows left and right for its workspaces |
+
+**A tab that is moved wakes its app now:** GNOME takes the keyboard away when a tab is pulled out and when it is dropped, and gives it back each time. The app hears these four changes of the focus for each move, and nothing else: no new size, no request to draw. In phase B, nobody told apps about the focus, so the test on GNOME asked for no wakeup at all. It now allows 90. The focus needs 80 of them in ten moves, each time. A message that arrives together with one of these does not wake the app once more, so only the test on our own compositor sees that there is none.
+
+**Planted mistakes,** each in a copy of its own. The unchanged copy has none.
+
+| Mistake | Found by |
+| --- | --- |
+| Keys go to all visible panes (3 in the plan) | `an_app_without_the_focus_hears_nothing_of_the_keyboard` |
+| `Ctrl+T` reaches the app (4 in the plan) | `shortcuts_never_reach_an_app` and one more |
+| A click names the newest frame, and not the visible one (5 in the plan) | `a_click_names_what_was_visible` |
+| An app hears that the clipboard has changed (11 in the plan) | `nobody_knows_what_was_copied_until_the_user_pastes` |
+| A key repeats after it is up (14 in the plan) | `elements_of_an_app_get_what_the_user_does`, and the test of a key that stays down never ends |
+| An app without the focus knows which modifiers are down | `an_app_without_the_focus_hears_nothing_of_the_keyboard` |
+| An app copies whenever it wants | `an_app_copies_only_just_after_an_input` |
+| What is typed after a paste comes before it | `nobody_knows_what_was_copied_until_the_user_pastes` and one more |
+| A paste is read in the loop of the service | 6 tests, among them `a_large_paste_drops_no_frame_of_the_app_next_to_it` |
+| An app gets the addresses of dropped files | `what_is_dropped_arrives_where_it_was_dropped` |
+| A click ignores how far the list was moved | `elements_of_an_app_get_what_the_user_does` |
+| Letters are written with `Ctrl` | `elements_of_an_app_get_what_the_user_does` |
+| A pane gets another size when its tab is moved, so the app draws | `a_tab_moves_between_three_windows_and_its_app_does_not_notice`, on GNOME: 225 wakeups |
+| The service wakes up every second | `a_key_that_stays_down_comes_again_and_nothing_wakes_up_afterwards` |
+
+**Open:**
+
+- **Dropped files** reach the broker, but it answers `NotFound` until [B4](broker_b4_plan.md) can hand them to an app.
+- **Pasting from a menu** comes with popups, in phase F.
+- **Input methods** were tested with the one of GNOME and one of our own. Programs such as IBus with a Japanese dictionary were not.
+- **A rare internal error in `frt-store`,** see below. It has nothing to do with the UI service.
+
+**Tests of the whole workspace,** in a copy of this phase outside of the repository: 100 test programs, the desktop tests on GNOME (4 in `frt`, 4 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning, 2,000 `ui-runs`, 20,000 `shell` runs. 93 programs passed at the first attempt, and four more when they were repeated. **The other three did not pass as a whole again, or only sometimes.** U2 has not changed `frt-store` or `frt-sync` at all:
+
+| Test | What happened |
+| --- | --- |
+| `hostile` of `frt-store` | **Still fails,** as in phases C and D: `no_limit_can_be_exceeded_alone` took 862 and 883 ms, and the limit is 800 ms. In one of two runs, `a_hostile_app_does_not_stop_another_one` took 932 ms |
+| Library of `frt-store` | **One test failed in each of six runs,** and each of the two passes alone. Five times, `a_receiver_that_never_reads_is_limited` exceeded its limit of 500 ms (5 of 5 passed alone). **Once, `nobody_fails_during_housekeeping` got the answer `Internal`.** That is no time limit. It did not happen again in 12 runs alone and four with all others, and the reason is open |
+| `memory_pressure_ends_the_apps_that_were_hidden_longest`, in `b3` of the broker | Timed out in three of four runs next to the other tests of its program, as in phase A. Passed three times out of three alone |
+| Library of the broker | `a_store_learns_nothing_about_the_key_of_the_person` looks for two bytes of the key in a certificate of random bytes, and finds them by chance in about 2 of 100 runs. Passed when repeated. The test is older than U2 |
+| Library of `frt-sync` | `portions_of_a_new_space_give_views_more_time` exceeded its limit next to other work, as in phase B. All 163 passed alone |
+| `build` and `needs` of `frt-cli` | `/tmp` was full. Passed with enough space |

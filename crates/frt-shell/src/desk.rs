@@ -5,8 +5,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+use std::time::Duration;
 
 use frt_ipc::handle::{Handle, STAGING_REQUIRED_SEALS, add_seals, create_memfd};
 use frt_ipc::{HandleError, StagingFd, WritableStaging};
@@ -20,6 +24,7 @@ use wayland_client::protocol::{
     wl_data_device_manager::{DndAction, WlDataDeviceManager},
     wl_data_offer::{self, WlDataOffer},
     wl_data_source::{self, WlDataSource},
+    wl_keyboard::{self, WlKeyboard},
     wl_pointer::{self, WlPointer},
     wl_region::WlRegion,
     wl_registry::WlRegistry,
@@ -45,6 +50,15 @@ use wayland_protocols::wp::presentation_time::client::{
     wp_presentation::{self, WpPresentation},
     wp_presentation_feedback::{self, WpPresentationFeedback},
 };
+use wayland_protocols::wp::primary_selection::zv1::client::{
+    zwp_primary_selection_device_manager_v1::ZwpPrimarySelectionDeviceManagerV1,
+    zwp_primary_selection_device_v1::{self, ZwpPrimarySelectionDeviceV1},
+    zwp_primary_selection_offer_v1::{self, ZwpPrimarySelectionOfferV1},
+};
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -57,9 +71,11 @@ use wayland_protocols::xdg::toplevel_drag::v1::client::{
     xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, xdg_toplevel_drag_v1::XdgToplevelDragV1,
 };
 
+use crate::keys::{Key, Keys};
 use crate::layout::PaneNo;
 use crate::pane::Size;
 use crate::place::{Area, Shown};
+use crate::proto::{ComposeStep, Cursor, Modifiers, Purpose};
 
 /// What the desktop scales are counted in.
 const SCALE_STEPS: f64 = 120.0;
@@ -132,10 +148,11 @@ pub enum Edge {
     BottomRight,
 }
 
-/// The shapes of the pointer that we need ourselves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Pointer {
     Arrow,
+    /// Over an app, which has chosen it.
+    App(Cursor),
     Edge(Edge),
     /// Between two panes that are next to each other.
     Across,
@@ -184,7 +201,32 @@ pub enum DragEvent {
     Ended,
 }
 
+/// Something that is dragged, but not a tab or a pane of ours.
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CarryEvent {
+    Over(WindowId, f64, f64),
+    Out,
+    /// Released over the last window. It stays there until [`Desk::end_drop`].
+    Dropped,
+}
+
+/// Where a program keeps what it has copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    Clipboard,
+    /// What is marked somewhere. The middle button pastes it.
+    Marked,
+}
+
+/// Where the user writes, in points of a window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextPlace {
+    pub window: WindowId,
+    pub area: Area<i32>,
+    pub purpose: Purpose,
+}
+
+#[derive(Debug)]
 pub enum DeskEvent {
     /// The window has this size in points, unless the desktop leaves it to us.
     Configure {
@@ -198,6 +240,8 @@ pub enum DeskEvent {
     },
     /// The user wants to close it.
     Close(WindowId),
+    /// It has the keyboard now.
+    Keys(WindowId),
     /// It is a good time to draw the next frame.
     Frame(WindowId),
     /// The commit with this number was on the screen at this time.
@@ -212,6 +256,26 @@ pub enum DeskEvent {
     Released(BufferKey),
     Pointer(WindowId, PointerEvent),
     Drag(DragEvent),
+    Carry(CarryEvent),
+    /// The number of the key, and what it does with the modifiers that were down before.
+    Key {
+        code: u32,
+        key: Key,
+        is_down: bool,
+        repeats: bool,
+    },
+    Modifiers(Modifiers),
+    /// Another program has the keyboard, so nobody will tell when a key goes up.
+    NoKeys,
+    /// From the input method, all for the same moment.
+    Compose(Vec<ComposeStep>),
+    /// Another program wants the content with this number, which we have offered.
+    Wanted {
+        content: u64,
+        to: OwnedFd,
+    },
+    /// Nobody can ask for the content with this number anymore.
+    Unused(u64),
 }
 
 /// Why there is no desktop, or no longer.
@@ -264,6 +328,7 @@ struct Globals {
     shapes: Option<WpCursorShapeManagerV1>,
     drags: Option<(WlDataDeviceManager, WlDataDevice)>,
     window_drags: Option<XdgToplevelDragManagerV1>,
+    text: Option<ZwpTextInputV3>,
 }
 
 struct Window {
@@ -317,7 +382,8 @@ struct Surface {
 /// A buffer with its memory. Writing to it is always possible, so nobody else gets it.
 struct Buffer {
     buffer: WlBuffer,
-    memory: WritableStaging,
+    /// Whoever copies something out of it has it as well for a moment.
+    memory: Arc<WritableStaging>,
     size: Size,
 }
 
@@ -345,16 +411,56 @@ struct Heard {
     entered: u32,
     /// The last input, by which the desktop knows that the user wants something.
     serial: u32,
+    /// The last time that a button went down.
+    pressed: u32,
+    keyboard: Option<WlKeyboard>,
+    keys: Option<Keys>,
+    modifiers: Option<Modifiers>,
+    /// How long a key has to be down before it repeats, and how often it does then.
+    repeats: Option<(Duration, Duration)>,
     /// The window below the pointer, and its margin.
     below: Option<(WindowId, i32)>,
     /// What the user has scrolled since the last complete event.
     turn: Option<Turn>,
-    /// Whether an offer from the desktop is a tab of ours.
-    offers: HashMap<ObjectId, bool>,
+    /// The kinds of everything that the desktop has offered.
+    offers: HashMap<ObjectId, Vec<String>>,
+    clipboard: Option<WlDataOffer>,
+    marked: Option<ZwpPrimarySelectionOfferV1>,
     /// What is dragged over a window of ours now.
-    offer: Option<WlDataOffer>,
+    offer: Option<Offered>,
     over: Option<(WindowId, i32)>,
     drag: Option<Drag>,
+    /// What we offer to others, by its number.
+    sources: HashMap<ObjectId, Source>,
+    text: Writing,
+}
+
+struct Offered {
+    offer: WlDataOffer,
+    serial: u32,
+    is_tab: bool,
+    /// What we have told the desktop.
+    accepted: Option<bool>,
+}
+
+struct Source {
+    source: WlDataSource,
+    content: u64,
+    /// What hangs at the pointer, if it is dragged.
+    icon: Option<(WlSurface, WpViewport)>,
+}
+
+/// What the input method knows, and what it has said since its last complete event.
+#[derive(Default)]
+struct Writing {
+    is_here: bool,
+    place: Option<TextPlace>,
+    /// Whoever writes now has begun with this commit. Whatever is older belongs to another pane.
+    since: u32,
+    commits: u32,
+    preedit: Option<(String, Option<u32>)>,
+    commit: Option<String>,
+    has_preedit: bool,
 }
 
 pub struct Desk {
@@ -368,6 +474,7 @@ pub struct Desk {
     buffers: HashMap<BufferKey, Buffer>,
     next_window: u32,
     pointer: Option<(u32, Pointer)>,
+    icon: Option<ObjectId>,
 }
 
 impl Desk {
@@ -381,7 +488,10 @@ impl Desk {
         let (list, mut queue) = registry_queue_init::<Heard>(&connection).map_err(lost)?;
         let ask = queue.handle();
         let globals = Globals::bind(&list, &ask)?;
-        let mut heard = Heard::default();
+        let mut heard = Heard {
+            keys: Some(Keys::load().ok_or(DeskError::TooOld("libxkbcommon".into()))?),
+            ..Heard::default()
+        };
         // The formats of buffers come now.
         queue.roundtrip(&mut heard).map_err(lost)?;
         if !heard.has_rgba {
@@ -400,6 +510,7 @@ impl Desk {
             buffers: HashMap::new(),
             next_window: 1,
             pointer: None,
+            icon: None,
         })
     }
 
@@ -745,7 +856,14 @@ impl Desk {
     /// The shape counts until the pointer enters the next window.
     pub fn set_pointer(&mut self, pointer: Pointer) {
         let entered = self.heard.entered;
-        if self.pointer == Some((entered, pointer)) {
+        let new = Some((entered, pointer));
+        if self.pointer == new {
+            return;
+        }
+        let Some((_, pointer)) = &new else { return };
+        if let (Pointer::App(Cursor::Hidden), Some(seat)) = (pointer, &self.heard.pointer) {
+            seat.set_cursor(entered, None, 0, 0);
+            self.pointer = new;
             return;
         }
         if self.heard.shape.is_none()
@@ -756,11 +874,20 @@ impl Desk {
         let Some(device) = &self.heard.shape else {
             return;
         };
-        self.pointer = Some((entered, pointer));
         device.set_shape(
             entered,
             match pointer {
                 Pointer::Arrow => Shape::Default,
+                Pointer::App(cursor) => match cursor {
+                    Cursor::Arrow | Cursor::Hidden => Shape::Default,
+                    Cursor::Hand => Shape::Pointer,
+                    Cursor::Text => Shape::Text,
+                    Cursor::Wait => Shape::Wait,
+                    Cursor::Move => Shape::Move,
+                    Cursor::NotAllowed => Shape::NotAllowed,
+                    Cursor::ResizeColumn => Shape::ColResize,
+                    Cursor::ResizeRow => Shape::RowResize,
+                },
                 Pointer::Across => Shape::ColResize,
                 Pointer::Down => Shape::RowResize,
                 Pointer::Edge(edge) => match edge {
@@ -775,6 +902,180 @@ impl Desk {
                 },
             },
         );
+        self.pointer = new;
+    }
+
+    // --- Keys and text
+
+    /// How long a key has to be down before it repeats, and how often it does then.
+    pub fn repeats(&self) -> Option<(Duration, Duration)> {
+        self.heard.repeats
+    }
+
+    /// Another pane has the keyboard now, so an accent does not wait any longer.
+    pub fn forget_accent(&mut self) {
+        if let Some(keys) = &mut self.heard.keys {
+            keys.forget();
+        }
+    }
+
+    /// Where the user writes. Without a place, the input method rests, and all keys come as they are.
+    /// `is_same` says that it is still the same pane, and only its cursor has moved.
+    pub fn set_text_place(&mut self, place: Option<TextPlace>, is_same: bool) {
+        let writing = &mut self.heard.text;
+        if writing.place == place && (is_same || place.is_none()) {
+            return;
+        }
+        let had_place = writing.place.is_some();
+        writing.place = place;
+        if !is_same && writing.is_here && had_place {
+            writing.preedit = None;
+            self.tell_text(false, false);
+        }
+        self.tell_text(true, !(is_same && had_place));
+    }
+
+    fn tell_text(&mut self, is_on: bool, is_new: bool) {
+        let margin = |window| self.windows.get(&window).map_or(0, |it| it.margin);
+        let place = self.heard.text.place.clone().filter(|_| is_on);
+        let margin = place.as_ref().map_or(0, |it| margin(it.window));
+        if let Some(input) = &self.globals.text {
+            self.heard.text.tell(input, place, margin, is_new);
+        }
+    }
+
+    // --- What is copied, pasted and dropped
+
+    /// The kinds of what another program has copied.
+    pub fn kept(&self, place: Kept) -> &[String] {
+        let id = match place {
+            Kept::Clipboard => self.heard.clipboard.as_ref().map(Proxy::id),
+            Kept::Marked => self.heard.marked.as_ref().map(Proxy::id),
+        };
+        let kinds = id.and_then(|id| self.heard.offers.get(&id));
+        kinds.map_or(&[], Vec::as_slice)
+    }
+
+    /// Let the other program write it into this pipe.
+    pub fn receive(&self, place: Kept, kind: &str, to: &OwnedFd) {
+        match place {
+            Kept::Clipboard => {
+                if let Some(offer) = &self.heard.clipboard {
+                    offer.receive(kind.into(), to.as_fd());
+                }
+            }
+            Kept::Marked => {
+                if let Some(offer) = &self.heard.marked {
+                    offer.receive(kind.into(), to.as_fd());
+                }
+            }
+        }
+    }
+
+    /// The content with this number, which is ours, if the user pastes now.
+    pub fn own_content(&self) -> Option<u64> {
+        let copied = self.heard.sources.values().filter(|it| it.icon.is_none());
+        copied.map(|it| it.content).max()
+    }
+
+    fn offer(&mut self, content: u64, kinds: &[String]) -> Option<(WlDataSource, WlDataDevice)> {
+        let (manager, device) = self.globals.drags.clone()?;
+        let source = manager.create_data_source(&self.ask, ());
+        for kind in kinds {
+            source.offer(kind.clone());
+        }
+        let own = Source {
+            source: source.clone(),
+            content,
+            icon: None,
+        };
+        self.heard.sources.insert(source.id(), own);
+        Some((source, device))
+    }
+
+    /// The user has copied something in an app.
+    pub fn copy(&mut self, content: u64, kinds: &[String]) {
+        if let Some((source, device)) = self.offer(content, kinds) {
+            device.set_selection(Some(&source), self.heard.serial);
+        }
+    }
+
+    /// The user drags something out of an app. This picture hangs at the pointer, in points.
+    pub fn carry(
+        &mut self,
+        from: WindowId,
+        content: u64,
+        kinds: &[String],
+        picture: BufferKey,
+        size: (i32, i32),
+    ) {
+        let Some((source, device)) = self.offer(content, kinds) else {
+            return;
+        };
+        source.set_actions(DndAction::Copy);
+        let icon = self.silent_surface();
+        let viewport = self.globals.viewporter.get_viewport(&icon, &self.ask, ());
+        if let Some(from) = self.windows.get(&from) {
+            let serial = self.heard.pressed;
+            device.start_drag(Some(&source), &from.surface, Some(&icon), serial);
+        }
+        if let Some(buffer) = self.buffers.get(&picture) {
+            viewport.set_destination(size.0, size.1);
+            icon.attach(Some(&buffer.buffer), 0, 0);
+            icon.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        }
+        icon.commit();
+        self.icon = Some(source.id());
+        if let Some(own) = self.heard.sources.get_mut(&source.id()) {
+            own.icon = Some((icon, viewport));
+        }
+    }
+
+    /// The content that we drag ourselves, if that is what is over our window.
+    pub fn carried(&self) -> Option<u64> {
+        let source = self.icon.as_ref().and_then(|id| self.heard.sources.get(id));
+        source.map(|it| it.content)
+    }
+
+    /// The kinds of what is over our window.
+    pub fn offered(&self) -> &[String] {
+        let offer = self.heard.offer.as_ref().map(|it| it.offer.id());
+        let kinds = offer.and_then(|id| self.heard.offers.get(&id));
+        kinds.map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether it could be dropped here, which the pointer shows.
+    pub fn accept(&mut self, kind: Option<&str>) {
+        if let Some(offered) = &mut self.heard.offer
+            && offered.accepted != Some(kind.is_some())
+        {
+            offered.accepted = Some(kind.is_some());
+            offered.offer.accept(offered.serial, kind.map(Into::into));
+            let action = if kind.is_some() {
+                DndAction::Copy
+            } else {
+                DndAction::empty()
+            };
+            offered.offer.set_actions(action, action);
+        }
+    }
+
+    pub fn receive_dropped(&self, kind: &str, to: &OwnedFd) {
+        if let Some(offered) = &self.heard.offer {
+            offered.offer.receive(kind.into(), to.as_fd());
+        }
+    }
+
+    /// We have it completely, or do not want it.
+    pub fn end_drop(&mut self) {
+        if let Some(offered) = self.heard.offer.take() {
+            // To finish something that was not accepted is a mistake for the desktop.
+            if offered.accepted == Some(true) {
+                offered.offer.finish();
+            }
+            self.heard.offers.remove(&offered.offer.id());
+            offered.offer.destroy();
+        }
     }
 
     /// Hang a window at the pointer, whose button is down in `from`. The place in the window stays below
@@ -795,7 +1096,7 @@ impl Desk {
         source.offer(TAB_KIND.into());
         source.set_actions(DndAction::Move);
         let hangs = drags.get_xdg_toplevel_drag(&source, &self.ask, ());
-        device.start_drag(Some(&source), &from.surface, None, self.heard.serial);
+        device.start_drag(Some(&source), &from.surface, None, self.heard.pressed);
         hangs.attach(&window.toplevel, at.0, at.1);
         self.heard.drag = Some(Drag {
             source,
@@ -1008,7 +1309,7 @@ impl Desk {
         let buffer = self.make_buffer(&file, size, key)?;
         let new = Buffer {
             buffer,
-            memory,
+            memory: Arc::new(memory),
             size,
         };
         if let Some(old) = self.buffers.insert(key, new) {
@@ -1023,6 +1324,11 @@ impl Desk {
         }
     }
 
+    /// The memory of a buffer, for another thread.
+    pub fn memory(&self, key: BufferKey) -> Option<Arc<WritableStaging>> {
+        Some(Arc::clone(&self.buffers.get(&key)?.memory))
+    }
+
     /// What is in a buffer now.
     pub fn pixels(&self, key: BufferKey) -> Option<(&[u8], Size)> {
         let buffer = self.buffers.get(&key)?;
@@ -1031,7 +1337,7 @@ impl Desk {
 
     /// Change it. Only while the desktop does not read it.
     pub fn pixels_mut(&mut self, key: BufferKey) -> Option<&mut [u8]> {
-        Some(self.buffers.get_mut(&key)?.memory.as_mut_slice())
+        Some(Arc::get_mut(&mut self.buffers.get_mut(&key)?.memory)?.as_mut_slice())
     }
 
     /// Give its memory back. The buffer remains, but everything in it is 0.
@@ -1039,10 +1345,10 @@ impl Desk {
         let Some(buffer) = self.buffers.get_mut(&key) else {
             return Ok(());
         };
-        let memory = buffer.memory.as_mut_slice();
+        let memory = buffer.memory.as_slice();
+        let start = memory.as_ptr().cast_mut().cast();
         // SAFETY: the memory is ours and shared, and any value is fine for a byte.
-        let done =
-            unsafe { libc::madvise(memory.as_mut_ptr().cast(), memory.len(), libc::MADV_REMOVE) };
+        let done = unsafe { libc::madvise(start, memory.len(), libc::MADV_REMOVE) };
         if done == 0 {
             Ok(())
         } else {
@@ -1098,6 +1404,11 @@ impl Globals {
         };
         // From version 5 on, events of the pointer come in groups.
         let seat: Option<WlSeat> = list.bind(ask, 5..=8, ()).ok();
+        let marks = list.bind::<ZwpPrimarySelectionDeviceManagerV1, _, _>(ask, 1..=1, ());
+        if let (Ok(marks), Some(seat)) = (marks, &seat) {
+            // We only listen to it.
+            marks.get_device(seat, ask, ());
+        }
         Ok(Self {
             // From version 4 on, damage can be given in the pixels of the buffer.
             compositor: list
@@ -1123,6 +1434,11 @@ impl Globals {
                     (manager, device)
                 }),
             window_drags: list.bind(ask, 1..=1, ()).ok(),
+            text: list
+                .bind::<ZwpTextInputManagerV3, _, _>(ask, 1..=1, ())
+                .ok()
+                .zip(seat.as_ref())
+                .map(|(manager, seat)| manager.get_text_input(seat, ask, ())),
             seat,
         })
     }
@@ -1359,6 +1675,13 @@ impl Dispatch<WlSeat, ()> for Heard {
                     heard.events.push_back(event);
                 }
             }
+            let has_keyboard = has.contains(wl_seat::Capability::Keyboard);
+            if has_keyboard && heard.keyboard.is_none() {
+                heard.keyboard = Some(seat.get_keyboard(ask, ()));
+            } else if !has_keyboard && let Some(keyboard) = heard.keyboard.take() {
+                keyboard.release();
+                heard.events.push_back(DeskEvent::NoKeys);
+            }
         }
     }
 }
@@ -1411,7 +1734,7 @@ impl Dispatch<WlPointer, ()> for Heard {
                 state: WEnum::Value(state),
             } => {
                 if state == wl_pointer::ButtonState::Pressed {
-                    heard.serial = serial;
+                    (heard.serial, heard.pressed) = (serial, serial);
                     heard.pointer(|_| PointerEvent::Down(button, time));
                 } else {
                     heard.pointer(|_| PointerEvent::Up(button));
@@ -1449,6 +1772,195 @@ impl Dispatch<WlPointer, ()> for Heard {
     }
 }
 
+impl Writing {
+    /// `is_new` begins from the start, for another pane or another kind of field.
+    fn tell(
+        &mut self,
+        input: &ZwpTextInputV3,
+        place: Option<TextPlace>,
+        margin: i32,
+        is_new: bool,
+    ) {
+        if !self.is_here {
+            return;
+        }
+        match place {
+            Some(place) => {
+                if is_new {
+                    input.enable();
+                }
+                let (hint, purpose) = match place.purpose {
+                    Purpose::Text => (ContentHint::None, ContentPurpose::Normal),
+                    Purpose::ManyLines => (ContentHint::Multiline, ContentPurpose::Normal),
+                    Purpose::Password => (
+                        ContentHint::HiddenText | ContentHint::SensitiveData,
+                        ContentPurpose::Password,
+                    ),
+                    Purpose::Number => (ContentHint::None, ContentPurpose::Number),
+                    Purpose::Email => (ContentHint::None, ContentPurpose::Email),
+                    Purpose::Address => (ContentHint::None, ContentPurpose::Url),
+                };
+                input.set_content_type(hint, purpose);
+                let area = place.area;
+                let (x, y) = (area.x + margin, area.y + margin);
+                input.set_cursor_rectangle(x, y, area.width, area.height);
+            }
+            None => input.disable(),
+        }
+        input.commit();
+        self.commits = self.commits.wrapping_add(1);
+        if is_new {
+            self.since = self.commits;
+        }
+    }
+
+    /// Everything that the input method has said since the last time.
+    fn done(&mut self) -> Vec<ComposeStep> {
+        let mut steps = Vec::new();
+        if let Some(text) = self.commit.take() {
+            steps.push(ComposeStep::Commit { text });
+        }
+        let preedit = self.preedit.take().filter(|(text, _)| !text.is_empty());
+        // Without a new one, the old one is gone.
+        if preedit.is_some() || self.has_preedit {
+            self.has_preedit = preedit.is_some();
+            let (text, cursor) = preedit.unwrap_or_default();
+            steps.push(ComposeStep::Preedit { text, cursor });
+        }
+        steps
+    }
+}
+
+impl Dispatch<ZwpTextInputV3, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        input: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let writing = &mut heard.text;
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => {
+                writing.is_here = true;
+                if let Some(place) = writing.place.clone() {
+                    let of = |(window, margin): &(WindowId, i32)| {
+                        (*window == place.window).then_some(*margin)
+                    };
+                    let margin = heard.whose.values().find_map(of).unwrap_or(0);
+                    writing.tell(input, Some(place), margin, true);
+                }
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                writing.tell(input, None, 0, true);
+                writing.is_here = false;
+                (writing.preedit, writing.commit) = (None, None);
+                let steps = writing.done();
+                if !steps.is_empty() {
+                    heard.events.push_back(DeskEvent::Compose(steps));
+                }
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text, cursor_begin, ..
+            } => {
+                let cursor = u32::try_from(cursor_begin).ok();
+                writing.preedit = Some((text.unwrap_or_default(), cursor));
+            }
+            zwp_text_input_v3::Event::CommitString { text } => writing.commit = text,
+            zwp_text_input_v3::Event::Done { serial } => {
+                let steps = writing.done();
+                let is_old = (serial.wrapping_sub(writing.since) as i32) < 0;
+                if !steps.is_empty() && !is_old && writing.place.is_some() {
+                    heard.events.push_back(DeskEvent::Compose(steps));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Larger than any map of a keyboard.
+const MAX_MAP: u32 = 4 * 1024 * 1024;
+
+impl Dispatch<WlKeyboard, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(keys) = &mut heard.keys else { return };
+        match event {
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } if size <= MAX_MAP => {
+                let mut text = vec![0; size as usize];
+                let read = File::from(fd).read_exact_at(&mut text, 0);
+                if read.is_err() || !keys.set_map(&text) {
+                    eprintln!("frt-shell: the map of the keyboard cannot be read");
+                }
+            }
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                heard.serial = serial;
+                if let Some((window, _)) = heard.whose.get(&surface.id()) {
+                    heard.events.push_back(DeskEvent::Keys(*window));
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => heard.events.push_back(DeskEvent::NoKeys),
+            wl_keyboard::Event::Key {
+                serial,
+                key: code,
+                state: WEnum::Value(state),
+                ..
+            } => {
+                let is_down = state == wl_keyboard::KeyState::Pressed;
+                if is_down {
+                    heard.serial = serial;
+                }
+                let key = if is_down {
+                    keys.pressed(code)
+                } else {
+                    keys.released(code)
+                };
+                heard.events.push_back(DeskEvent::Key {
+                    code,
+                    key,
+                    is_down,
+                    repeats: is_down && keys.repeats(code),
+                });
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                keys.set_modifiers(mods_depressed, mods_latched, mods_locked, group);
+                let now = keys.modifiers();
+                if heard.modifiers.as_ref() != Some(&now) {
+                    heard.modifiers = Some(now.clone());
+                    heard.events.push_back(DeskEvent::Modifiers(now));
+                }
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                heard.repeats = (rate > 0).then(|| {
+                    let delay = Duration::from_millis(delay.max(1) as u64);
+                    (delay, Duration::from_secs(1) / rate.min(200) as u32)
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<WlDataDevice, ()> for Heard {
     fn event(
         heard: &mut Self,
@@ -1459,15 +1971,18 @@ impl Dispatch<WlDataDevice, ()> for Heard {
         _: &QueueHandle<Self>,
     ) {
         let over = |heard: &mut Self, x: f64, y: f64| {
-            if let Some((window, margin)) = heard.over {
-                let margin = f64::from(margin);
-                let event = DragEvent::Over(window, x - margin, y - margin);
-                heard.events.push_back(DeskEvent::Drag(event));
+            if let (Some((window, margin)), Some(offered)) = (heard.over, &heard.offer) {
+                let (x, y) = (x - f64::from(margin), y - f64::from(margin));
+                heard.events.push_back(if offered.is_tab {
+                    DeskEvent::Drag(DragEvent::Over(window, x, y))
+                } else {
+                    DeskEvent::Carry(CarryEvent::Over(window, x, y))
+                });
             }
         };
         match event {
             wl_data_device::Event::DataOffer { id } => {
-                heard.offers.insert(id.id(), false);
+                heard.offers.insert(id.id(), Vec::new());
             }
             wl_data_device::Event::Enter {
                 serial,
@@ -1477,37 +1992,58 @@ impl Dispatch<WlDataDevice, ()> for Heard {
                 id: Some(offer),
             } => {
                 // Another program could use the same name, so it only counts while we drag.
-                let is_tab = heard.offers.remove(&offer.id()) == Some(true);
-                if is_tab && heard.drag.is_some() {
+                let kinds = heard.offers.get(&offer.id());
+                let has_name = kinds.is_some_and(|kinds| kinds.iter().any(|it| it == TAB_KIND));
+                let is_tab = has_name && heard.drag.is_some();
+                if is_tab {
                     offer.accept(serial, Some(TAB_KIND.into()));
                     offer.set_actions(DndAction::Move, DndAction::Move);
-                    heard.over = heard.whose.get(&surface.id()).copied();
-                    heard.offer = Some(offer);
-                    over(heard, x, y);
-                } else {
-                    offer.destroy();
                 }
+                if let Some(old) = heard.offer.take() {
+                    heard.offers.remove(&old.offer.id());
+                    old.offer.destroy();
+                }
+                heard.over = heard.whose.get(&surface.id()).copied();
+                heard.offer = Some(Offered {
+                    offer,
+                    serial,
+                    is_tab,
+                    accepted: None,
+                });
+                over(heard, x, y);
             }
             wl_data_device::Event::Motion { x, y, .. } => over(heard, x, y),
             wl_data_device::Event::Leave => {
-                heard.over = None;
-                if let Some(offer) = heard.offer.take() {
-                    offer.destroy();
-                    heard.events.push_back(DeskEvent::Drag(DragEvent::Out));
+                // After a drop, the desktop says so as well, and then it is still ours.
+                if heard.over.take().is_some()
+                    && let Some(old) = heard.offer.take()
+                {
+                    heard.offers.remove(&old.offer.id());
+                    old.offer.destroy();
+                    heard.events.push_back(if old.is_tab {
+                        DeskEvent::Drag(DragEvent::Out)
+                    } else {
+                        DeskEvent::Carry(CarryEvent::Out)
+                    });
                 }
             }
             wl_data_device::Event::Drop => {
                 heard.over = None;
-                if let Some(offer) = heard.offer.take() {
-                    offer.finish();
-                    offer.destroy();
+                if let Some(old) = heard.offer.take_if(|it| it.is_tab) {
+                    old.offer.finish();
+                    heard.offers.remove(&old.offer.id());
+                    old.offer.destroy();
                     heard.events.push_back(DeskEvent::Drag(DragEvent::Dropped));
+                } else if heard.offer.is_some() {
+                    let event = DeskEvent::Carry(CarryEvent::Dropped);
+                    heard.events.push_back(event);
                 }
             }
-            // The clipboard, which we do not use yet.
-            wl_data_device::Event::Selection { id: Some(offer) } => {
-                heard.offers.remove(&offer.id());
-                offer.destroy();
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut heard.clipboard, id) {
+                    heard.offers.remove(&old.id());
+                    old.destroy();
+                }
             }
             _ => {}
         }
@@ -1516,6 +2052,19 @@ impl Dispatch<WlDataDevice, ()> for Heard {
     event_created_child!(Heard, WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, ()),
     ]);
+}
+
+/// No program offers more than this for a good reason.
+const MAX_KINDS: usize = 64;
+
+impl Heard {
+    fn offered(&mut self, offer: &ObjectId, kind: String) {
+        if let Some(kinds) = self.offers.get_mut(offer)
+            && kinds.len() < MAX_KINDS
+        {
+            kinds.push(kind);
+        }
+    }
 }
 
 impl Dispatch<WlDataOffer, ()> for Heard {
@@ -1527,11 +2076,51 @@ impl Dispatch<WlDataOffer, ()> for Heard {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_data_offer::Event::Offer { mime_type } = event
-            && mime_type == TAB_KIND
-            && let Some(is_tab) = heard.offers.get_mut(&offer.id())
-        {
-            *is_tab = true;
+        if let wl_data_offer::Event::Offer { mime_type } = event {
+            heard.offered(&offer.id(), mime_type);
+        }
+    }
+}
+
+impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &ZwpPrimarySelectionDeviceV1,
+        event: zwp_primary_selection_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_primary_selection_device_v1::Event::DataOffer { offer } => {
+                heard.offers.insert(offer.id(), Vec::new());
+            }
+            zwp_primary_selection_device_v1::Event::Selection { id } => {
+                if let Some(old) = std::mem::replace(&mut heard.marked, id) {
+                    heard.offers.remove(&old.id());
+                    old.destroy();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    event_created_child!(Heard, ZwpPrimarySelectionDeviceV1, [
+        zwp_primary_selection_device_v1::EVT_DATA_OFFER_OPCODE => (ZwpPrimarySelectionOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<ZwpPrimarySelectionOfferV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        offer: &ZwpPrimarySelectionOfferV1,
+        event: zwp_primary_selection_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_primary_selection_offer_v1::Event::Offer { mime_type } = event {
+            heard.offered(&offer.id(), mime_type);
         }
     }
 }
@@ -1549,7 +2138,20 @@ impl Dispatch<WlDataSource, ()> for Heard {
             event,
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished
         );
-        if is_over
+        if let wl_data_source::Event::Send { fd, .. } = event {
+            if let Some(own) = heard.sources.get(&source.id()) {
+                let content = own.content;
+                let event = DeskEvent::Wanted { content, to: fd };
+                heard.events.push_back(event);
+            }
+        } else if is_over && let Some(own) = heard.sources.remove(&source.id()) {
+            own.source.destroy();
+            if let Some((surface, viewport)) = own.icon {
+                viewport.destroy();
+                surface.destroy();
+            }
+            heard.events.push_back(DeskEvent::Unused(own.content));
+        } else if is_over
             && heard
                 .drag
                 .as_ref()
@@ -1577,3 +2179,5 @@ delegate_noop!(Heard: WpCursorShapeDeviceV1);
 delegate_noop!(Heard: WlDataDeviceManager);
 delegate_noop!(Heard: XdgToplevelDragManagerV1);
 delegate_noop!(Heard: XdgToplevelDragV1);
+delegate_noop!(Heard: ZwpPrimarySelectionDeviceManagerV1);
+delegate_noop!(Heard: ZwpTextInputManagerV3);

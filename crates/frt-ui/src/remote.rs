@@ -2,28 +2,34 @@
 //! made, and tells it what has changed.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::rc::Rc;
+use std::time::Instant;
 
 use frt_ipc::staging::WritableStaging;
 use frt_ipc::{AppChannel, CallError, Error};
-use masonry_core::core::WindowEvent;
+use masonry_core::core::{KeyboardEvent, TextEvent, WidgetId, WindowEvent};
 use masonry_core::dpi::PhysicalSize;
+use masonry_core::kurbo::Point;
 
+use crate::binding::CommandOutbox;
 use crate::frame::{FrameDriver, FrameError, FrameSource};
+use crate::heard::{self, Received};
 use crate::host::Font;
 use crate::layer::{self, BufferSource, LayerCommit, LayerContent, RgbaBufferId};
 use crate::render::{LayerBuffer, PixelRect, RenderError};
 use proto::pane::{Client, Event};
 use proto::{
-    Content, FontPurpose, Layer, PaneCommitReply, PaneFontReply, PaneNewBufferReply, Rect, Scroll,
-    Why,
+    Content, Cursor, FontPurpose, Layer, PaneCommitReply, PaneCopyReply, PaneDragReply,
+    PaneFontReply, PaneNewBufferReply, Rect, Scroll, Why,
 };
+
+pub use proto::Purpose;
 
 /// From `crates/frt-shell/interfaces/pane.frt`.
 #[allow(clippy::all, dead_code, unreachable_pub)]
-mod proto {
+pub(crate) mod proto {
     include!(concat!(env!("OUT_DIR"), "/ipc_pane.rs"));
 }
 
@@ -101,6 +107,15 @@ pub struct RemotePane<C: 'static> {
     due: Option<(u64, u64)>,
     /// Buffers that the desktop may still read.
     in_use: HashSet<u32>,
+    /// What the user wants, from the elements that they have used.
+    outbox: CommandOutbox<C>,
+    received: Vec<Received>,
+    keys: Vec<KeyboardEvent>,
+    purposes: HashMap<WidgetId, Purpose>,
+    /// What the UI service knows.
+    cursor: Cursor,
+    text: Option<(masonry_core::kurbo::Rect, Purpose)>,
+    started: Instant,
 }
 
 impl<C: 'static> RemotePane<C> {
@@ -113,6 +128,13 @@ impl<C: 'static> RemotePane<C> {
             is_asked: false,
             due: None,
             in_use: HashSet::new(),
+            outbox: CommandOutbox::new(),
+            received: Vec::new(),
+            keys: Vec::new(),
+            purposes: HashMap::new(),
+            cursor: Cursor::Arrow,
+            text: None,
+            started: Instant::now(),
         };
         pane.reconnect(channel);
         pane
@@ -129,6 +151,7 @@ impl<C: 'static> RemotePane<C> {
         (self.has_size, self.is_asked) = (false, false);
         self.due = None;
         self.in_use.clear();
+        (self.cursor, self.text) = (Cursor::Arrow, None);
     }
 
     pub fn driver(&self) -> &FrameDriver<C> {
@@ -137,6 +160,27 @@ impl<C: 'static> RemotePane<C> {
 
     pub fn driver_mut(&mut self) -> &mut FrameDriver<C> {
         &mut self.driver
+    }
+
+    /// What the user has done with the elements of the pane since the last call.
+    pub fn take_commands(&mut self) -> Vec<C> {
+        self.outbox.take_all()
+    }
+
+    /// What the user has pasted or dropped since the last call. Text that was pasted while an element
+    /// had the focus is in there already.
+    pub fn take_received(&mut self) -> Vec<Received> {
+        std::mem::take(&mut self.received)
+    }
+
+    /// Keys of the last [`turn`](Self::turn) that no element wanted. For shortcuts of the app.
+    pub fn keys(&self) -> &[KeyboardEvent] {
+        &self.keys
+    }
+
+    /// What is written into this element. A password is never given to an input method that learns.
+    pub fn set_purpose(&mut self, element: WidgetId, purpose: Purpose) {
+        self.purposes.insert(element, purpose);
     }
 
     /// Do whatever is to be done now. Call it when the channel has woken the app, or its rows have
@@ -152,6 +196,7 @@ impl<C: 'static> RemotePane<C> {
         if self.channel.is_closed() {
             return Err(PaneError::Closed);
         }
+        self.tell()?;
         // Writing into a buffer that the desktop still reads would tear the picture.
         if self.in_use.is_empty()
             && let Some((number, shown_at_ns)) = self.due.take()
@@ -214,9 +259,139 @@ impl<C: 'static> RemotePane<C> {
             } => self
                 .driver
                 .follow(frame, layer::LayerId(layer.into()), offset),
-            // Input comes with phase E.
+            Event::Pointer {
+                frame,
+                kind,
+                x,
+                y,
+                within,
+                buttons,
+                modifiers,
+            } => {
+                let scale = self.driver.host().scale_factor();
+                let time = self.started.elapsed().as_nanos() as u64;
+                let within = within.map(|it| (layer::LayerId(it.layer.into()), it.offset));
+                for event in heard::pointer(kind, (x, y), buttons, &modifiers, scale, time) {
+                    let outbox = &mut self.outbox;
+                    self.driver.on_pointer_event(frame, event, within, outbox);
+                }
+            }
+            Event::Key {
+                key,
+                text,
+                modifiers,
+                down,
+                repeated,
+                ..
+            } => self.write(heard::key(&key, text, &modifiers, down, repeated)),
+            Event::Compose { step } => self.write(heard::compose(step)),
+            Event::Focus { focused } => self.write(TextEvent::WindowFocusChange(focused)),
+            Event::Paste { kind, content, .. } => {
+                let Some(new) = Received::new(kind, None, content) else {
+                    return;
+                };
+                if new.is_text() && self.driver.host().text_area().is_some() {
+                    self.write(TextEvent::ClipboardPaste(new.text()));
+                } else {
+                    self.received.push(new);
+                }
+            }
+            Event::Drop {
+                x,
+                y,
+                kind,
+                content,
+                ..
+            } => {
+                let at = Point::new(x.into(), y.into());
+                self.received.extend(Received::new(kind, Some(at), content));
+            }
+            // Popups and screen readers come with the phases F and H.
             _ => {}
         }
+    }
+
+    fn write(&mut self, event: TextEvent) {
+        self.driver.on_text_event(event, &mut self.outbox);
+    }
+
+    /// Tell the UI service what has changed because of the user.
+    fn tell(&mut self) -> Result<(), PaneError> {
+        self.keys = self.driver.host_mut().take_unused_keys();
+        let client = Client::new(self.channel.clone());
+        let cursor = heard::cursor(self.driver.host().cursor_icon());
+        if cursor != self.cursor {
+            self.cursor = cursor.clone();
+            client.set_cursor(cursor).map_err(|err| self.failed(err))?;
+        }
+        let host = self.driver.host();
+        let purpose = host.focused_widget().and_then(|it| self.purposes.get(&it));
+        let purpose = purpose.cloned().unwrap_or(Purpose::Text);
+        let text = host.text_area().map(|area| (area, purpose));
+        if text != self.text {
+            self.text.clone_from(&text);
+            let (area, purpose) = text.unzip();
+            let area = area.map(rect);
+            let told = client.set_text_area(area, purpose.unwrap_or(Purpose::Text));
+            told.map_err(|err| self.failed(err))?;
+        }
+        if let Some(text) = self.driver.host_mut().take_copied() {
+            self.copy(vec!["text/plain".into()], text.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Put something on the clipboard. The UI service allows it only just after the user has done
+    /// something in this pane, and returns false otherwise.
+    pub fn copy(&mut self, kinds: Vec<String>, content: &[u8]) -> Result<bool, PaneError> {
+        let Some((client, buffer, length)) = self.fill(content)? else {
+            return Ok(false);
+        };
+        let done = client.copy(kinds, buffer, length);
+        let done = done.map_err(|err| self.failed(err))?;
+        client.free_buffer(buffer).map_err(|err| self.failed(err))?;
+        Ok(done == PaneCopyReply::Ok)
+    }
+
+    /// Hang something at the pointer, whose button is down in this pane. Whatever the user drops it on
+    /// gets it.
+    pub fn drag(&mut self, kinds: Vec<String>, content: &[u8]) -> Result<bool, PaneError> {
+        let Some((client, buffer, length)) = self.fill(content)? else {
+            return Ok(false);
+        };
+        let done = client.drag(kinds, buffer, length);
+        let done = done.map_err(|err| self.failed(err))?;
+        client.free_buffer(buffer).map_err(|err| self.failed(err))?;
+        Ok(done == PaneDragReply::Ok)
+    }
+
+    /// A buffer with this content. An app cannot send a handle, so large contents go this way.
+    fn fill(
+        &mut self,
+        content: &[u8],
+    ) -> Result<Option<(Client<AppChannel>, u32, u32)>, PaneError> {
+        /// In pixels of 4 bytes.
+        const LINE: usize = 4096;
+        let Ok(length) = u32::try_from(content.len()) else {
+            return Ok(None);
+        };
+        if content.is_empty() {
+            return Ok(None);
+        }
+        let pixels = content.len().div_ceil(4);
+        let (width, height) = (pixels.min(LINE), pixels.div_ceil(LINE));
+        let client = Client::new(self.channel.clone());
+        let made = client.new_buffer(width as u32, height as u32);
+        let made = made.map_err(|err| self.failed(err))?;
+        let PaneNewBufferReply::Buffer { id, area } = made else {
+            return Ok(None);
+        };
+        let bytes = area.size();
+        let Ok(mut memory) = WritableStaging::from_fd(area, bytes) else {
+            return Ok(None);
+        };
+        memory.as_mut_slice()[..content.len()].copy_from_slice(content);
+        Ok(Some((client, id, length)))
     }
 
     fn commit(&mut self, commit: LayerCommit) -> Result<(), PaneError> {
@@ -249,13 +424,16 @@ impl<C: 'static> RemotePane<C> {
     }
 }
 
-fn to_wire(layer: &layer::Layer) -> Layer {
-    let rect = |rect: masonry_core::kurbo::Rect| Rect {
+fn rect(rect: masonry_core::kurbo::Rect) -> Rect {
+    Rect {
         x: rect.x0,
         y: rect.y0,
         width: rect.width(),
         height: rect.height(),
-    };
+    }
+}
+
+fn to_wire(layer: &layer::Layer) -> Layer {
     let content = match &layer.content {
         LayerContent::Pixels {
             size,

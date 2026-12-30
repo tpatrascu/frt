@@ -3,12 +3,12 @@
 //! Whatever happens changes the [`Layout`] or a pane. Afterwards, [`crate::screen`] brings the desktop
 //! to what they say, all at once.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
-use frt_ipc::handle::Handle;
+use frt_ipc::handle::{Handle, MAX_REGION_BYTES};
 use frt_ipc::{
     AppChannel, ChannelId, ChannelMode, Error, IncomingCall, ServiceContext, ServiceHandle,
     ServiceHandler, Socket, Wait,
@@ -25,14 +25,15 @@ use crate::pane::{Outcome, Pane, Size};
 use crate::place::Shown;
 use crate::proto::pane::{self as wire, Event, Server};
 use crate::proto::{
-    Content, Cursor, FontInfo, Layer, PaneCommitReply, PaneCopyReply, PaneFontReply,
-    PaneNewBufferReply, PanePopupReply, PixelRect, Purpose, Rect,
+    Content, Cursor, FontInfo, Layer, PaneCommitReply, PaneCopyReply, PaneDragReply, PaneFontReply,
+    PaneNewBufferReply, PanePopupReply, PixelRect, PointerKind, Purpose, Rect,
 };
 use crate::screen::Screen;
 use crate::scroll::{Scroller, Wanted};
 use crate::shell_proto::shell::{Call, Event as BrokerEvent};
 use crate::shell_proto::{AppInfo, AppName};
 use crate::stored::{MAX_CLOSED, Slot, Stored, StoredWindow};
+use crate::typing::{Input, Typing, Why as Reason};
 
 /// Of both interfaces.
 pub const VERSION: u16 = 1;
@@ -61,6 +62,14 @@ pub(crate) struct Still {
     pub asked: u64,
 }
 
+/// What the user saw of a pane at some time.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct Seen {
+    pub frame: u64,
+    /// How far the content of each layer was moved.
+    pub offsets: Vec<(u32, f64)>,
+}
+
 /// A pane that shows an app.
 pub(crate) struct Open {
     pub channel: ChannelId,
@@ -77,8 +86,11 @@ pub(crate) struct Open {
     pub wants_frame: bool,
     /// It has drawn already, or does so now, for the picture that the desktop puts together next.
     pub has_frame: bool,
-    /// Commits of its window that are not on the screen yet, with the frame of the app in them.
-    pub on_the_way: Vec<(u64, u64)>,
+    /// Commits of its window that are not on the screen yet, with what the user will see then.
+    pub on_the_way: Vec<(u64, Seen)>,
+    /// What is on the screen, and what the desktop was given last.
+    pub seen: Seen,
+    pub given: Seen,
     /// The last frame that the app has drawn, if its window has not committed it yet.
     pub to_show: Option<u64>,
     /// Buffers that the app has shown and not got back. When a pane moves, we show its buffers again,
@@ -102,6 +114,16 @@ pub(crate) struct Open {
     pub redraw: bool,
     /// The app was stopped.
     pub is_closed: bool,
+    /// What the user has done here, as long as the app has not been told.
+    pub input: VecDeque<Input>,
+    pub last_input: Option<Instant>,
+    /// The buttons that went down here, and are not up again.
+    pub buttons: u8,
+    pub cursor: Cursor,
+    /// Where the user writes.
+    pub text: Option<(Rect, Purpose)>,
+    /// The input method shows something here that is not finished.
+    pub composes: bool,
 }
 
 /// The content of a layer that the user moves.
@@ -185,6 +207,7 @@ pub struct Service {
     visible: BTreeSet<u64>,
     focus: Option<u64>,
     pub(crate) drag: Option<crate::input::Dragged>,
+    pub(crate) typing: Typing,
     rest_after: Duration,
 }
 
@@ -204,6 +227,7 @@ impl Service {
             fonts,
             events,
             broker,
+            typing: Typing::new(handle.clone()),
             handle,
             ended,
             layout: Layout::default(),
@@ -480,6 +504,10 @@ impl Service {
         self.write_pages();
     }
 
+    pub(crate) fn tell_broker(&self, call: Call) {
+        self.broker.tell(call);
+    }
+
     // --- Closing
 
     /// The user has closed a pane.
@@ -568,11 +596,24 @@ impl Service {
             DeskEvent::Configure { window, .. }
             | DeskEvent::Scale { window, .. }
             | DeskEvent::Close(window)
+            | DeskEvent::Keys(window)
             | DeskEvent::Frame(window)
             | DeskEvent::Shown { window, .. }
             | DeskEvent::Pointer(window, _) => window,
             DeskEvent::Released(key) => return self.released(key),
             DeskEvent::Drag(event) => return self.on_drag(event),
+            DeskEvent::Carry(event) => return self.on_carry(event),
+            DeskEvent::Key {
+                code,
+                key,
+                is_down,
+                repeats,
+            } => return self.on_key(code, key, is_down, repeats),
+            DeskEvent::Modifiers(modifiers) => return self.on_modifiers(modifiers),
+            DeskEvent::NoKeys => return self.let_keys_go(),
+            DeskEvent::Compose(steps) => return self.on_compose(steps),
+            DeskEvent::Wanted { content, to } => return self.wanted(content, to),
+            DeskEvent::Unused(content) => return self.unused(content),
         };
         let mut screens = self.screens.iter_mut();
         let Some((&number, screen)) = screens.find(|(_, screen)| screen.id == window) else {
@@ -621,19 +662,20 @@ impl Service {
                     .filter(|it| it.window == Some(window));
                 for open in here {
                     // Those before it were replaced before anybody saw them.
-                    let seen = open
-                        .on_the_way
-                        .iter()
-                        .filter(|(number, _)| *number <= commit);
-                    if let Some(frame) = seen.map(|(_, frame)| *frame).max() {
-                        open.shown.set((frame, at_ns));
+                    let later = open.on_the_way.iter().position(|(at, _)| *at > commit);
+                    let count = later.unwrap_or(open.on_the_way.len());
+                    if let Some((_, seen)) = open.on_the_way.drain(..count).next_back() {
+                        if seen.frame != open.seen.frame {
+                            open.shown.set((seen.frame, at_ns));
+                        }
+                        open.seen = seen;
                     }
-                    open.on_the_way.retain(|(number, _)| *number > commit);
                 }
             }
             DeskEvent::Close(_) => self.close_window(number),
             DeskEvent::Pointer(_, event) => self.on_pointer(number, event),
-            DeskEvent::Released(_) | DeskEvent::Drag(_) => {}
+            DeskEvent::Keys(_) => self.layout.activate(number),
+            _ => {}
         }
     }
 
@@ -699,9 +741,8 @@ impl Service {
             }
         }
         self.visible = visible;
-        let current = self.layout.current().and_then(|it| self.screens.get(&it));
-        let has_keys = current.is_some_and(|screen| screen.state.is_active);
-        let focus = self.layout.focus().filter(|_| has_keys);
+        let focus = self.focused();
+        self.follow_focus(focus);
         let focus = focus.and_then(|pane| Some(self.panes.get(&pane)?.launch));
         if focus != self.focus {
             self.focus = focus;
@@ -727,9 +768,13 @@ impl Service {
         while let Some(event) = self.desk.next_event() {
             self.on_desk(event);
         }
+        self.on_arrived();
         let now = Instant::now();
+        self.repeat(now);
         self.update(now).map_err(lost)?;
         self.tell_who_is_seen(now);
+        self.follow_pointer();
+        self.follow_text();
         self.rest(now).map_err(lost)?;
         self.save(now);
         let closed: Vec<_> = self.panes.values().filter(|open| open.is_closed).collect();
@@ -756,7 +801,8 @@ impl Service {
         let rests = self.panes.values();
         let rests = rests.filter_map(|open| open.rests_at(self.rest_after));
         let screens = self.screens.values().filter_map(Screen::next_time);
-        rests.chain(screens).chain(self.save_at).min()
+        let rests = rests.chain(screens).chain(self.save_at);
+        rests.chain(self.typing.next_time()).min()
     }
 }
 
@@ -775,6 +821,8 @@ impl Open {
             wants_frame: false,
             has_frame: false,
             on_the_way: Vec::new(),
+            seen: Seen::default(),
+            given: Seen::default(),
             to_show: None,
             waits_for: HashSet::new(),
             released: Vec::new(),
@@ -787,6 +835,12 @@ impl Open {
             still: None,
             redraw: false,
             is_closed: false,
+            input: VecDeque::new(),
+            last_input: None,
+            buttons: 0,
+            cursor: Cursor::Arrow,
+            text: None,
+            composes: false,
         }
     }
 
@@ -849,6 +903,27 @@ impl Open {
         if let Some((number, at_ns)) = self.shown.take() {
             send(ctx, id, Event::Shown { number, at_ns });
         }
+        // An app that does not listen at all must not be buried in what does not matter later.
+        let is_behind = ctx.is_behind(id);
+        while let Some(input) = self.input.pop_front() {
+            match input {
+                Input::Awaits(number) => {
+                    self.input.push_front(Input::Awaits(number));
+                    break;
+                }
+                Input::Event(event) if is_behind && is_optional(&event) => {}
+                Input::Event(event) => send(ctx, id, event),
+            }
+        }
+    }
+}
+
+/// The app misses nothing without it, because there will be another one.
+fn is_optional(event: &Event) -> bool {
+    match event {
+        Event::Pointer { kind, .. } => *kind == PointerKind::Move,
+        Event::Key { repeated, .. } => *repeated,
+        _ => false,
     }
 }
 
@@ -879,6 +954,7 @@ impl ServiceHandler for Service {
             open,
             desk: &mut self.desk,
             fonts: &self.fonts,
+            typing: &mut self.typing,
         };
         let done = wire::dispatch_call(
             &mut app,
@@ -963,6 +1039,38 @@ struct App<'a> {
     open: &'a mut Open,
     desk: &'a mut Desk,
     fonts: &'a Fonts,
+    typing: &'a mut Typing,
+}
+
+/// More kinds than any app needs, and the length of their names.
+const MAX_KINDS: usize = 16;
+const MAX_KIND: usize = 200;
+
+impl App<'_> {
+    /// Copy a content out of a buffer. Returns false if the app may not do that now.
+    fn take(&mut self, why: Reason, kinds: Vec<String>, buffer: u32, length: u32) -> bool {
+        let is_kind = |kind: &String| {
+            (1..=MAX_KIND).contains(&kind.len()) && kind.bytes().all(|it| it.is_ascii_graphic())
+        };
+        // An empty content is none, and must not replace what the user has copied before.
+        let is_fine = self.open.was_used_just_now()
+            && (1..=MAX_KINDS).contains(&kinds.len())
+            && kinds.iter().all(is_kind)
+            && (1..=MAX_REGION_BYTES).contains(&length.into());
+        if !is_fine {
+            return false;
+        }
+        let Some(memory) = self.desk.memory(BufferKey::Layer(self.number, buffer)) else {
+            return false;
+        };
+        if memory.len() < length as usize {
+            return false;
+        }
+        let kinds = crate::carry::names(&kinds);
+        let done = self.typing.carrier.copy(why, kinds, memory, length.into());
+        self.typing.ready.extend(done);
+        true
+    }
 }
 
 impl Server for App<'_> {
@@ -1029,19 +1137,53 @@ impl Server for App<'_> {
         Ok(PaneCommitReply::Ok)
     }
 
-    // These come with phase E, and until then an app gets a clear answer.
-
-    fn set_cursor(&mut self, _: Cursor) -> Result<(), Error> {
+    fn set_cursor(&mut self, cursor: Cursor) -> Result<(), Error> {
+        self.open.cursor = cursor;
         Ok(())
     }
 
-    fn set_text_area(&mut self, _: Option<Rect>, _: Purpose) -> Result<(), Error> {
+    fn set_text_area(&mut self, area: Option<Rect>, purpose: Purpose) -> Result<(), Error> {
+        let is_number = |it: &Rect| {
+            [it.x, it.y, it.width, it.height]
+                .iter()
+                .all(|it| it.is_finite())
+        };
+        if !area.as_ref().is_none_or(is_number) {
+            return Err(Error::Invalid);
+        }
+        self.open.text = area.map(|area| (area, purpose));
         Ok(())
     }
 
-    fn copy(&mut self, _: Vec<String>, _: u32, _: u32) -> Result<PaneCopyReply, Error> {
-        Ok(PaneCopyReply::NotAllowed)
+    fn copy(
+        &mut self,
+        kinds: Vec<String>,
+        buffer: u32,
+        length: u32,
+    ) -> Result<PaneCopyReply, Error> {
+        Ok(
+            match self.take(Reason::Copy(self.number), kinds, buffer, length) {
+                true => PaneCopyReply::Ok,
+                false => PaneCopyReply::NotAllowed,
+            },
+        )
     }
+
+    fn drag(
+        &mut self,
+        kinds: Vec<String>,
+        buffer: u32,
+        length: u32,
+    ) -> Result<PaneDragReply, Error> {
+        let is_held = self.open.buttons != 0;
+        let why = Reason::Carry(self.number);
+        Ok(match is_held && self.take(why, kinds, buffer, length) {
+            true => PaneDragReply::Ok,
+            false => PaneDragReply::NotAllowed,
+        })
+    }
+
+    // This comes with phase F, and until then an app gets a clear answer.
 
     fn popup(&mut self, _: Rect, _: f32, _: f32) -> Result<PanePopupReply, Error> {
         Ok(PanePopupReply::NotAllowed)

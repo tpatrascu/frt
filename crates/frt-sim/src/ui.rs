@@ -970,6 +970,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                             pointer: info,
                             state: pointer_state(cx, cy, true),
                         }),
+                        None,
                         &mut outbox,
                     );
                     driver.on_pointer_event(
@@ -979,6 +980,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                             pointer: info,
                             state: pointer_state(cx, cy, false),
                         }),
+                        None,
                         &mut outbox,
                     );
                     if hit != Some((TASKS_QUERY, RowKeyId::I64(target_key))) {

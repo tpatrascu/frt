@@ -442,6 +442,22 @@ pub fn banner(window: (i32, i32), name: &str, hover: &Spot) -> Strip {
     }
 }
 
+/// What hangs at the pointer when something is dragged out of an app.
+pub fn carried(name: &str) -> Strip {
+    let (width, height) = (180, 32);
+    let place = Rect::new(0, 0, width, height);
+    let all = Exact::new(0.0, 0.0, width.into(), height.into());
+    let inner = Exact::new(12.0, 0.0, f64::from(width) - 12.0, height.into());
+    Strip {
+        part: Part::Banner,
+        place,
+        marks: vec![
+            area(all, FRONT_COLOR, 8.0),
+            text(inner, &format!("From {name}"), false, TEXT_COLOR),
+        ],
+    }
+}
+
 /// Where something that is dragged over a window would go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {

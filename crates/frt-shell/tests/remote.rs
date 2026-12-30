@@ -183,6 +183,15 @@ impl wire::Server for App<'_> {
         Err(Error::NotFound)
     }
 
+    fn drag(
+        &mut self,
+        _: Vec<String>,
+        _: u32,
+        _: u32,
+    ) -> Result<frt_shell::proto::PaneDragReply, Error> {
+        Err(Error::NotFound)
+    }
+
     fn popup(
         &mut self,
         _: frt_shell::proto::Rect,

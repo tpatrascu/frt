@@ -98,12 +98,23 @@ union PointerKind {
     Enter,
     Leave,
     Move,
-    Down(button: u8),
+    // 0 is the left button, 1 the middle one, 2 the right one. The second click of a double click has 2
+    // in `clicks`.
+    Down(button: u8, clicks: u8),
+    // Comes to the pane in which the button went down, wherever the pointer is now.
     Up(button: u8),
     // In points. For whatever the UI service does not move itself.
     Wheel(dx: f32, dy: f32),
 }
 
+// The pointer is over a layer whose content the user moves. This is how far it was moved in the frame
+// that the event names.
+record Within {
+    layer: LayerId,
+    offset: f64,
+}
+
+// Those of the keyboard. A pane without the focus never hears of them.
 record Modifiers {
     shift: bool,
     control: bool,
@@ -115,8 +126,6 @@ union ComposeStep {
     // The cursor counts bytes in the text. Without one, it is hidden.
     Preedit(text: text, cursor: u32?),
     Commit(text: text),
-    // In bytes around the cursor.
-    DeleteAround(before: u32, after: u32),
 }
 
 // Every pane needs the first three. Others only for letters that those do not have.
@@ -147,8 +156,11 @@ interface Pane @1 {
     SetCursor(cursor: Cursor)
     // Where text is being written, for input methods. Without a place, there is nothing to write into.
     SetTextArea(area: Rect?, purpose: Purpose)
-    // Only just after the user has done something in this pane.
+    // Only in the 5 seconds after the user has done something in this pane. It is the same content for
+    // all of these kinds.
     Copy(kinds: [text], buffer: BufferId, length: u32) -> Ok | NotAllowed
+    // The same, but it hangs at the pointer, whose button is still down. The picture is ours.
+    Drag(kinds: [text], buffer: BufferId, length: u32) -> Ok | NotAllowed
     // The layers of a popup have it as their parent.
     Popup(anchor: Rect, width: f32, height: f32) -> Opened(id: LayerId) | NotAllowed
     ClosePopup(id: LayerId)
@@ -171,13 +183,18 @@ interface Pane @1 {
     // one that the UI service knew. If the app has moved the content since then, it adds that.
     event Scrolled(frame: FrameId, layer: LayerId, offset: f64, wanted_from: f64, wanted_to: f64)
 
-    event Pointer(frame: FrameId, kind: PointerKind, x: f32, y: f32, buttons: u8, modifiers: Modifiers)
-    // `key` has the name that the web uses for it.
+    // In `buttons`, 1 is the left button, 2 the right one and 4 the middle one.
+    event Pointer(frame: FrameId, kind: PointerKind, x: f32, y: f32, within: Within?, buttons: u8,
+                  modifiers: Modifiers)
+    // `key` has the name that the web uses for it. Only the pane with the focus gets any. When it loses
+    // the focus, all keys are up.
     event Key(frame: FrameId, key: text, text: text?, modifiers: Modifiers, down: bool, repeated: bool)
     event Compose(step: ComposeStep)
     event Focus(focused: bool)
 
+    // The user has pasted. Before, the app cannot find out what there is, or that there is anything.
     event Paste(kind: text, length: u64, content: handle<region>)
+    // The user has dropped it here. Files come through the broker instead, like picked ones.
     event Drop(x: f32, y: f32, kind: text, length: u64, content: handle<region>)
     event PopupClosed(id: LayerId)
 

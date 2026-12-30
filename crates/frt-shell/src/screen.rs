@@ -19,7 +19,7 @@ use crate::pane::Size;
 use crate::place::{Area, Shown, arrange};
 use crate::proto::{Content, PixelRect};
 use crate::scroll::{Content as Rows, Scroller};
-use crate::service::{Lines, Open, Scrolled, Service, Shape, Still};
+use crate::service::{Lines, Open, Scrolled, Seen, Service, Shape, Still};
 use crate::still::{Source, reduce};
 
 /// How long a pane that covers the screen shows whose it is.
@@ -35,7 +35,7 @@ struct Painted {
 }
 
 /// A buffer of ours. They are used again, because tabs and titles keep their size mostly.
-struct Own {
+pub(crate) struct Own {
     size: Size,
     /// The desktop may still read it.
     is_used: bool,
@@ -74,7 +74,11 @@ pub(crate) struct Screen {
     pub hover: Spot,
     pub pointer: Option<(f64, f64)>,
     pub press: Option<crate::input::Press>,
-    pub last_click: Option<(Spot, u32)>,
+    pub last_click: Option<(Spot, u32, (f64, f64))>,
+    /// The app that knows the pointer is over it.
+    pub inside: Option<PaneNo>,
+    /// The app in which a button went down. It hears of the pointer until all of them are up.
+    pub holds: Option<PaneNo>,
 }
 
 impl Screen {
@@ -106,6 +110,8 @@ impl Screen {
             pointer: None,
             press: None,
             last_click: None,
+            inside: None,
+            holds: None,
         }
     }
 
@@ -465,6 +471,7 @@ impl Service {
         }
         // Nobody will tell when they were seen.
         open.on_the_way.clear();
+        open.seen = open.given.clone();
         open.has_frame = false;
     }
 
@@ -636,10 +643,17 @@ impl Service {
         }
         if has_changed && let Some(commit) = self.desk.commit(id) {
             for it in &places.panes {
-                if let Some(open) = self.panes.get_mut(&it.pane)
-                    && let Some(frame) = open.to_show.take()
-                {
-                    open.on_the_way.push((commit, frame));
+                let Some(open) = self.panes.get_mut(&it.pane) else {
+                    continue;
+                };
+                let offsets = open.scrolls.iter();
+                let given = Seen {
+                    frame: open.to_show.take().unwrap_or(open.given.frame),
+                    offsets: offsets.map(|(layer, it)| (*layer, it.offset)).collect(),
+                };
+                if given != open.given {
+                    open.given = given.clone();
+                    open.on_the_way.push((commit, given));
                 }
             }
         }
@@ -966,7 +980,7 @@ impl Service {
     }
 
     /// Paint a strip into a buffer that nobody reads. Returns its number.
-    fn paint(
+    pub(crate) fn paint(
         &mut self,
         strip: &Strip,
         scale: f64,

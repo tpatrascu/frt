@@ -1,5 +1,8 @@
 //! What a user does with the pointer, and what the client may ask for because of that.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use wayland_protocols::wp::cursor_shape::v1::server::{
     wp_cursor_shape_device_v1::{self, Shape, WpCursorShapeDeviceV1},
     wp_cursor_shape_manager_v1::{self, WpCursorShapeManagerV1},
@@ -8,16 +11,18 @@ use wayland_protocols::xdg::toplevel_drag::v1::server::{
     xdg_toplevel_drag_manager_v1::{self, XdgToplevelDragManagerV1},
     xdg_toplevel_drag_v1::{self, XdgToplevelDragV1},
 };
+use wayland_server::backend::ObjectId;
 use wayland_server::protocol::{
     wl_data_device::{self, WlDataDevice},
     wl_data_device_manager::{self, DndAction, WlDataDeviceManager},
     wl_data_offer::{self, WlDataOffer},
     wl_data_source::{self, WlDataSource},
-    wl_pointer::{Axis, AxisSource, ButtonState, WlPointer},
+    wl_pointer::{self, Axis, AxisSource, ButtonState, WlPointer},
     wl_seat::{self, WlSeat},
 };
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
+use super::writer::{From, Other};
 use super::{Desktop, Seen};
 
 pub const LEFT: u32 = 0x110;
@@ -26,9 +31,9 @@ pub const MIDDLE: u32 = 0x112;
 
 #[derive(Default)]
 pub struct User {
-    display: Option<DisplayHandle>,
+    pub display: Option<DisplayHandle>,
     pointer: Option<WlPointer>,
-    device: Option<WlDataDevice>,
+    pub device: Option<WlDataDevice>,
     /// The window below the pointer.
     below: Option<usize>,
     /// With which number the pointer came to it, and the last button went down.
@@ -36,12 +41,23 @@ pub struct User {
     pressed: Option<u32>,
     time: u32,
     pub shape: Option<Shape>,
-    kinds: Vec<String>,
+    /// The client has hidden the pointer.
+    pub is_hidden: bool,
+    kinds: HashMap<ObjectId, Vec<String>>,
     drag: Option<Drag>,
+    /// Something hangs at the pointer while the client drags.
+    pub icon: Option<ObjectId>,
+}
+
+impl User {
+    pub fn kinds_of(&self, source: &WlDataSource) -> Vec<String> {
+        self.kinds.get(&source.id()).cloned().unwrap_or_default()
+    }
 }
 
 struct Drag {
-    source: WlDataSource,
+    from: From,
+    kinds: Vec<String>,
     /// Over which window it is, and what the client was offered there.
     over: Option<(usize, WlDataOffer)>,
     is_accepted: bool,
@@ -55,7 +71,7 @@ pub fn create_globals(display: &DisplayHandle) {
 }
 
 impl Desktop {
-    fn next_serial(&mut self) -> u32 {
+    pub fn next_serial(&mut self) -> u32 {
         self.serial += 1;
         self.serial
     }
@@ -129,7 +145,9 @@ impl Desktop {
             if drag.over.is_some() && drag.is_accepted {
                 self.user.device.as_ref().unwrap().drop();
             } else {
-                drag.source.cancelled();
+                if let From::Client(source) = &drag.from {
+                    source.cancelled();
+                }
                 if drag.over.is_some() {
                     self.user.device.as_ref().unwrap().leave();
                 }
@@ -176,6 +194,21 @@ impl Desktop {
         }
     }
 
+    /// Another program drags something, and the pointer is still outside of our windows.
+    pub fn drag_elsewhere(&mut self, other: &Arc<Other>) {
+        self.leave();
+        self.user.drag = Some(Drag {
+            from: From::Other(Arc::clone(other)),
+            kinds: other.kinds.clone(),
+            over: None,
+            is_accepted: false,
+        });
+    }
+
+    pub fn is_accepted(&self) -> bool {
+        self.user.drag.as_ref().is_some_and(|drag| drag.is_accepted)
+    }
+
     pub fn is_dragging(&self) -> bool {
         self.user.drag.is_some()
     }
@@ -197,10 +230,11 @@ impl Desktop {
             device.leave();
         }
         let display = user.display.as_ref().unwrap();
-        let offer = client.create_resource::<WlDataOffer, _, Seen>(display, 3, ());
+        let from = drag.from.clone();
+        let offer = client.create_resource::<WlDataOffer, _, Seen>(display, 3, from);
         let offer = offer.unwrap();
         device.data_offer(&offer);
-        for kind in &user.kinds {
+        for kind in &drag.kinds {
             offer.offer(kind.clone());
         }
         offer.source_actions(DndAction::Move);
@@ -244,16 +278,26 @@ impl GlobalDispatch<WlSeat, ()> for Seen {
     ) {
         seen.desktop().user.display = Some(display.clone());
         init.init(new, ())
-            .capabilities(wl_seat::Capability::Pointer);
+            .capabilities(wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard);
     }
 }
 
 asked!(WlSeat, (), |seen, it, request, known, init| {
-    if let wl_seat::Request::GetPointer { id } = request {
-        seen.desktop().user.pointer = Some(init.init(id, ()));
+    match request {
+        wl_seat::Request::GetPointer { id } => {
+            seen.desktop().user.pointer = Some(init.init(id, ()));
+        }
+        wl_seat::Request::GetKeyboard { id } => {
+            seen.desktop().writer.keyboard = Some(init.init(id, ()));
+        }
+        _ => {}
     }
 });
-asked!(WlPointer, (), |seen, it, request, known, init| {});
+asked!(WlPointer, (), |seen, it, request, known, init| {
+    if let wl_pointer::Request::SetCursor { surface, .. } = request {
+        seen.desktop().user.is_hidden = surface.is_none();
+    }
+});
 
 asked!(WlDataDeviceManager, (), |seen, it, request, known, init| {
     match request {
@@ -267,36 +311,59 @@ asked!(WlDataDeviceManager, (), |seen, it, request, known, init| {
 
 asked!(WlDataSource, (), |seen, it, request, known, init| {
     if let wl_data_source::Request::Offer { mime_type } = request {
-        seen.desktop().user.kinds = vec![mime_type];
+        let mut desktop = seen.desktop();
+        desktop
+            .user
+            .kinds
+            .entry(it.id())
+            .or_default()
+            .push(mime_type);
     }
 });
 
 asked!(WlDataDevice, (), |seen, it, request, known, init| {
-    if let wl_data_device::Request::StartDrag { source, serial, .. } = request {
+    if let wl_data_device::Request::SetSelection { source, .. } = &request {
+        seen.desktop().copied_by_client(source.clone());
+    }
+    if let wl_data_device::Request::StartDrag {
+        source,
+        serial,
+        icon,
+        ..
+    } = request
+    {
         let mut desktop = seen.desktop();
         if desktop.user.pressed != Some(serial) {
             desktop.mistake("something is dragged without a button");
             return;
         }
         desktop.leave();
+        desktop.user.icon = icon.map(|it| it.id());
+        let kinds = source.as_ref().map(|it| desktop.user.kinds_of(it));
         desktop.user.drag = source.map(|source| Drag {
-            source,
+            from: From::Client(source),
+            kinds: kinds.unwrap_or_default(),
             over: None,
             is_accepted: false,
         });
     }
 });
 
-asked!(WlDataOffer, (), |seen, it, request, known, init| {
+asked!(WlDataOffer, From, |seen, it, request, known, init| {
     let mut desktop = seen.desktop();
     match request {
+        wl_data_offer::Request::Receive { mime_type, fd } => known.write(mime_type, fd),
         wl_data_offer::Request::Accept { mime_type, .. } => {
             if let Some(drag) = &mut desktop.user.drag {
                 drag.is_accepted = mime_type.is_some();
             }
         }
         wl_data_offer::Request::Finish => match desktop.user.drag.take() {
-            Some(drag) => drag.source.dnd_finished(),
+            Some(drag) => {
+                if let From::Client(source) = &drag.from {
+                    source.dnd_finished();
+                }
+            }
             None => desktop.mistake("a drag is finished twice"),
         },
         _ => {}
@@ -325,6 +392,7 @@ asked!(
             let mut desktop = seen.desktop();
             if serial == desktop.user.entered {
                 desktop.user.shape = shape.into_result().ok();
+                desktop.user.is_hidden = false;
             }
         }
     }

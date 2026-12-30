@@ -275,6 +275,8 @@ pub struct WritableStaging {
 }
 
 unsafe impl Send for WritableStaging {}
+// SAFETY: with `&self`, it can only be read.
+unsafe impl Sync for WritableStaging {}
 
 impl WritableStaging {
     /// Validate size and resize seals, then map `PROT_READ | PROT_WRITE, MAP_SHARED`.

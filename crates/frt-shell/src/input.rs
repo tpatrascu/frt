@@ -1,10 +1,12 @@
-//! What the user does with tabs, borders and windows. Input for apps comes with phase E.
+//! What the user does with the pointer: with tabs, borders and windows, and in apps.
 
 use std::time::Instant;
 
 use crate::chrome::{self, Spot, Target};
-use crate::desk::{DragEvent, Edge, PointerEvent, Turn};
+use crate::desk::{DragEvent, Edge, Kept, Pointer, PointerEvent, Turn};
 use crate::layout::{BAR, Direction, Node, PaneNo, Place, TabNo, WindowNo};
+use crate::proto::pane::Event;
+use crate::proto::{PointerKind, Within};
 use crate::screen::Held;
 use crate::service::Service;
 
@@ -21,6 +23,21 @@ const DOUBLE: u32 = 400;
 const CORNER: f64 = 16.0;
 /// How far a page is scrolled for each line, in points of the wheel.
 const WHEEL_LINE: f64 = 15.0;
+/// How far a step of the wheel goes in an app that moves its content itself. As in browsers, about.
+const WHEEL_STEP: f64 = 50.0;
+
+/// The number of a button for apps, and its bit. They are those of the web.
+fn button_of(code: u32) -> Option<(u8, u8)> {
+    Some(match code {
+        LEFT => (0, 1),
+        MIDDLE => (1, 4),
+        RIGHT => (2, 2),
+        // At the side of the mouse, for the last and the next page.
+        0x113 | 0x116 => (3, 8),
+        0x114 | 0x115 => (4, 16),
+        _ => return None,
+    })
+}
 
 /// What the pressed button holds.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +88,7 @@ fn edge(size: (i32, i32), (x, y): (f64, f64)) -> Option<Edge> {
 }
 
 impl Service {
-    fn spot(&self, window: WindowNo, at: (f64, f64)) -> Spot {
+    pub(crate) fn spot(&self, window: WindowNo, at: (f64, f64)) -> Spot {
         let (Some(screen), Some(it)) = (self.screens.get(&window), self.layout.window(window))
         else {
             return Spot::Nothing;
@@ -92,6 +109,8 @@ impl Service {
         match event {
             PointerEvent::At(x, y) => self.on_move(window, (x, y)),
             PointerEvent::Left => {
+                self.let_buttons_go(window);
+                self.go_inside(window, None);
                 if let Some(screen) = self.screens.get_mut(&window) {
                     screen.pointer = None;
                     screen.hover = Spot::Nothing;
@@ -104,8 +123,17 @@ impl Service {
                 }
             }
             PointerEvent::Down(button, time) => self.on_down(window, button, time),
-            PointerEvent::Up(LEFT) => self.on_up(window),
-            PointerEvent::Up(_) => {}
+            PointerEvent::Up(button) => {
+                if self
+                    .screens
+                    .get(&window)
+                    .is_some_and(|it| it.holds.is_some())
+                {
+                    self.on_app_up(window, button);
+                } else if button == LEFT {
+                    self.on_up(window);
+                }
+            }
             PointerEvent::Wheel(turn) => self.on_wheel(window, turn),
         }
     }
@@ -141,7 +169,153 @@ impl Service {
                 }
             }
             Some(_) => {}
-            None => self.desk.set_pointer(Self::pointer_for(&spot)),
+            None => {
+                let pane = screen.holds.or(match spot {
+                    Spot::Pane(pane) => Some(pane),
+                    _ => None,
+                });
+                if self
+                    .screens
+                    .get(&window)
+                    .is_some_and(|it| it.inside == pane)
+                {
+                    if let Some(pane) = pane {
+                        self.tell_pointer(window, pane, PointerKind::Move);
+                    }
+                } else {
+                    self.go_inside(window, pane);
+                }
+            }
+        }
+    }
+
+    // --- In apps
+
+    fn tell_pointer(&mut self, window: WindowNo, pane: PaneNo, kind: PointerKind) {
+        let at = self.screens.get(&window).and_then(|screen| screen.pointer);
+        let place = at.and_then(|at| self.place_in(window, pane, at));
+        let modifiers = self.typing.modifiers(pane);
+        let (Some(open), Some((x, y))) = (self.panes.get_mut(&pane), place) else {
+            return;
+        };
+        let within = open.scrolled_at((x, y)).map(|layer| {
+            let mut offsets = open.seen.offsets.iter();
+            let seen = offsets.find(|(it, _)| *it == layer);
+            let now = open.scrolls.get(&layer).map_or(0.0, |it| it.offset);
+            Within {
+                layer,
+                offset: seen.map_or(now, |(_, offset)| *offset),
+            }
+        });
+        open.hears(Event::Pointer {
+            frame: open.seen.frame,
+            kind,
+            x: x as f32,
+            y: y as f32,
+            within,
+            buttons: open.buttons,
+            modifiers,
+        });
+    }
+
+    /// The pointer is over this app now, or over none.
+    fn go_inside(&mut self, window: WindowNo, pane: Option<PaneNo>) {
+        let pane = pane.filter(|pane| self.panes.contains_key(pane));
+        let Some(screen) = self.screens.get_mut(&window) else {
+            return;
+        };
+        let old = std::mem::replace(&mut screen.inside, pane);
+        if old == pane {
+            return;
+        }
+        if let Some(old) = old {
+            self.tell_pointer(window, old, PointerKind::Leave);
+        }
+        if let Some(pane) = pane {
+            self.tell_pointer(window, pane, PointerKind::Enter);
+        }
+    }
+
+    /// What is below the pointer may change without the pointer, for example with another tab.
+    pub(crate) fn follow_pointer(&mut self) {
+        let screens = self.screens.iter().filter(|(_, it)| it.pointer.is_some());
+        let windows: Vec<_> = screens.map(|(&window, _)| window).collect();
+        for window in windows {
+            let Some(screen) = self.screens.get_mut(&window) else {
+                continue;
+            };
+            let is_there = |pane: &PaneNo| screen.places.panes.iter().any(|it| it.pane == *pane);
+            let is_gone = screen.holds.is_some_and(|pane| !is_there(&pane));
+            let hover = screen.hover.clone();
+            if is_gone {
+                self.let_buttons_go(window);
+            }
+            let Some(screen) = self.screens.get(&window) else {
+                continue;
+            };
+            if screen.press.is_some() {
+                continue;
+            }
+            let pane = match (screen.holds, &hover) {
+                (Some(pane), _) | (None, &Spot::Pane(pane)) => Some(pane),
+                _ => None,
+            };
+            self.go_inside(window, pane);
+            let pointer = match pane.and_then(|pane| self.panes.get(&pane)) {
+                Some(open) => Pointer::App(open.cursor.clone()),
+                None => Self::pointer_for(&hover),
+            };
+            self.desk.set_pointer(pointer);
+        }
+    }
+
+    fn on_app_down(&mut self, window: WindowNo, pane: PaneNo, (button, bit): (u8, u8), clicks: u8) {
+        let Some(open) = self.panes.get_mut(&pane) else {
+            return;
+        };
+        open.buttons |= bit;
+        open.acted();
+        if let Some(screen) = self.screens.get_mut(&window) {
+            screen.holds = Some(pane);
+        }
+        // Before the click, the app hears that it has the focus.
+        if self.focused().is_some() {
+            self.follow_focus(self.layout.focus());
+        }
+        self.go_inside(window, Some(pane));
+        self.tell_pointer(window, pane, PointerKind::Down { button, clicks });
+    }
+
+    fn on_app_up(&mut self, window: WindowNo, code: u32) {
+        let holds = self.screens.get(&window).and_then(|screen| screen.holds);
+        let (Some(pane), Some((button, bit))) = (holds, button_of(code)) else {
+            return;
+        };
+        let Some(open) = self.panes.get_mut(&pane).filter(|it| it.buttons & bit != 0) else {
+            return;
+        };
+        open.buttons &= !bit;
+        let is_over = open.buttons == 0;
+        self.tell_pointer(window, pane, PointerKind::Up { button });
+        if let Some(screen) = self.screens.get_mut(&window).filter(|_| is_over) {
+            screen.holds = None;
+        }
+    }
+
+    /// Nobody will tell when a button goes up.
+    pub(crate) fn let_buttons_go(&mut self, window: WindowNo) {
+        let holds = self.screens.get_mut(&window).and_then(|it| it.holds.take());
+        let Some(pane) = holds else { return };
+        for (button, bit) in [LEFT, MIDDLE, RIGHT, 0x113, 0x114]
+            .into_iter()
+            .filter_map(button_of)
+        {
+            if let Some(open) = self.panes.get_mut(&pane)
+                && open.buttons & bit != 0
+            {
+                open.buttons &= !bit;
+                self.tell_pointer(window, pane, PointerKind::Up { button });
+            }
         }
     }
 
@@ -244,14 +418,31 @@ impl Service {
             .screens
             .get_mut(&window)
             .and_then(|it| it.last_click.take());
-        let is_double =
-            last.is_some_and(|(before, then)| before == spot && time.wrapping_sub(then) <= DOUBLE);
+        let is_double = last.is_some_and(|(before, then, from)| {
+            let is_near = (at.0 - from.0).hypot(at.1 - from.1) <= MOVES_AFTER;
+            before == spot && is_near && time.wrapping_sub(then) <= DOUBLE
+        });
+        let holds = self.screens.get(&window).and_then(|screen| screen.holds);
+        if let (Some(pane), Some(button)) = (holds, button_of(button)) {
+            // Another button in the same app, wherever the pointer is now.
+            return self.on_app_down(window, pane, button, 1);
+        }
         match (button, &spot) {
             (LEFT, _) => {}
             (MIDDLE, Spot::Tab(tab) | Spot::CloseTab(tab)) => return self.close_tab(*tab),
             (RIGHT, Spot::Bar | Spot::Tab(_)) => return self.desk.show_menu(id, at),
-            (_, Spot::Pane(pane) | Spot::Title(pane)) => {
+            (_, Spot::Title(pane)) => {
                 self.layout.focus_pane(*pane);
+                return;
+            }
+            (_, Spot::Pane(pane)) => {
+                self.layout.focus_pane(*pane);
+                if let Some(number) = button_of(button) {
+                    self.on_app_down(window, *pane, number, 1);
+                }
+                if button == MIDDLE && self.panes.contains_key(pane) {
+                    self.paste(*pane, Kept::Marked);
+                }
                 return;
             }
             _ => return,
@@ -274,6 +465,9 @@ impl Service {
                     .zip(open)
                     .and_then(|(place, open)| open.take_bar(*pane, place, Instant::now()))
                     .map(Press::Bar);
+                if press.is_none() {
+                    self.on_app_down(window, *pane, (0, 1), if is_double { 2 } else { 1 });
+                }
             }
             Spot::Tab(tab) => {
                 self.layout.show_tab(*tab);
@@ -285,7 +479,7 @@ impl Service {
         }
         if let Some(screen) = self.screens.get_mut(&window) {
             screen.press = press;
-            screen.last_click = (!is_double).then_some((spot, time));
+            screen.last_click = (!is_double).then_some((spot, time, at));
         }
     }
 
@@ -299,7 +493,6 @@ impl Service {
             Some(Press::Title(..)) => self.drop_it(),
             _ => {}
         }
-        self.desk.set_pointer(Self::pointer_for(&hover));
     }
 
     fn on_click(&mut self, window: WindowNo, spot: Spot) {
@@ -327,7 +520,7 @@ impl Service {
         }
     }
 
-    fn close_tab(&mut self, tab: TabNo) {
+    pub(crate) fn close_tab(&mut self, tab: TabNo) {
         let Some((window, at)) = self.layout.find_tab(tab) else {
             return;
         };
@@ -347,7 +540,7 @@ impl Service {
         }
     }
 
-    fn toggle_fullscreen(&mut self, pane: PaneNo) {
+    pub(crate) fn toggle_fullscreen(&mut self, pane: PaneNo) {
         let window = self.layout.find(pane).map(|(window, _)| window);
         let is_full = window
             .and_then(|window| self.layout.window(window))
@@ -356,7 +549,12 @@ impl Service {
     }
 
     /// A place of a window, from the corner of what a pane shows.
-    fn place_in(&self, window: WindowNo, pane: PaneNo, at: (f64, f64)) -> Option<(f64, f64)> {
+    pub(crate) fn place_in(
+        &self,
+        window: WindowNo,
+        pane: PaneNo,
+        at: (f64, f64),
+    ) -> Option<(f64, f64)> {
         let mut panes = self.screens.get(&window)?.places.panes.iter();
         let content = panes.find(|it| it.pane == pane)?.content;
         Some((at.0 - f64::from(content.x), at.1 - f64::from(content.y)))
@@ -382,13 +580,23 @@ impl Service {
             return;
         }
         let place = (x - f64::from(it.content.x), at_y - f64::from(it.content.y));
-        let Some(open) = self.panes.get_mut(&it.pane) else {
+        let pane = it.pane;
+        let Some(open) = self.panes.get_mut(&pane) else {
             return;
         };
-        let Some(layer) = open.scrolled_at(place) else {
-            return;
-        };
-        let Some(scroll) = open.scrolls.get_mut(&layer) else {
+        let layer = open
+            .scrolled_at(place)
+            .filter(|_| turn.y != 0.0 || turn.x == 0.0);
+        let Some(scroll) = layer.and_then(|layer| open.scrolls.get_mut(&layer)) else {
+            if (turn.x, turn.y) != (0.0, 0.0) {
+                let scale = if turn.has_fingers {
+                    1.0
+                } else {
+                    WHEEL_STEP / Turn::STEP
+                };
+                let (dx, dy) = ((turn.x * scale) as f32, (turn.y * scale) as f32);
+                self.tell_pointer(window, pane, PointerKind::Wheel { dx, dy });
+            }
             return;
         };
         let (scroller, now) = (&mut scroll.scroller, Instant::now());

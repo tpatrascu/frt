@@ -11,9 +11,9 @@ use frt_app::{
 };
 use masonry_core::accesskit::TreeUpdate;
 use masonry_core::app::VisualLayerPlan;
-use masonry_core::core::{Handled, PointerEvent, TextEvent, WindowEvent};
+use masonry_core::core::{Handled, PointerEvent, TextEvent, WidgetId, WindowEvent};
 use masonry_core::dpi::PhysicalPosition;
-use masonry_core::kurbo::{Point, Rect};
+use masonry_core::kurbo::{Point, Rect, Vec2};
 use masonry_core::ui_events::pointer::{PointerButtonEvent, PointerUpdate};
 
 use crate::binding::{
@@ -22,7 +22,7 @@ use crate::binding::{
 };
 use crate::host::{HostSignal, MasonryHost};
 use crate::layer::{BufferSource, LayerCommit, LayerCompositor, LayerId};
-use crate::list::KeyedList;
+use crate::list::{KeyedList, Visit};
 use crate::pages::ListRows;
 use crate::render::{CpuLayerRenderer, DirtyRectTracker, LayerBuffer, RasterResult};
 
@@ -197,6 +197,17 @@ pub struct FrameHitRow {
 #[derive(Debug, Clone)]
 struct FrameHitSnapshot {
     frame_no: u64,
+    lists: Vec<FrameHitList>,
+}
+
+/// Where the rows of a list were. Those outside of it count as well: the user may have moved them into
+/// it without the app.
+#[derive(Debug, Clone)]
+struct FrameHitList {
+    widget_id: WidgetId,
+    area: Rect,
+    /// The offset at which the rows have these places.
+    placed_at: f64,
     rows: Vec<FrameHitRow>,
 }
 
@@ -297,7 +308,7 @@ trait ManagedTable<C> {
     /// Whoever shows the list has moved it. Returns false if it is another one.
     fn follow_list(
         &mut self,
-        widget: masonry_core::core::WidgetId,
+        widget: WidgetId,
         frame: u64,
         offset: f64,
         frame_state: &FrameStateStore,
@@ -306,7 +317,18 @@ trait ManagedTable<C> {
 
     fn insert_into_lookup<'a>(&'a self, lookup: &mut TableLookup<'a>);
 
-    fn snapshot_visible_hits(&self, host: &MasonryHost, out: &mut Vec<FrameHitRow>);
+    fn hits(&self, host: &MasonryHost) -> Option<FrameHitList>;
+
+    fn visit(
+        &mut self,
+        widget: WidgetId,
+        frame: u64,
+        offset: f64,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> Option<Visit>;
+
+    fn leave(&mut self, visit: Visit, frame_state: &FrameStateStore, host: &mut MasonryHost);
 
     fn current_row_rect(&self, key: &RowKeyId, host: &MasonryHost) -> Option<Rect>;
 
@@ -452,7 +474,7 @@ where
 
     fn follow_list(
         &mut self,
-        widget: masonry_core::core::WidgetId,
+        widget: WidgetId,
         frame: u64,
         offset: f64,
         frame_state: &FrameStateStore,
@@ -470,27 +492,45 @@ where
         lookup.insert(self.query_id, &self.table);
     }
 
-    fn snapshot_visible_hits(&self, host: &MasonryHost, out: &mut Vec<FrameHitRow>) {
-        let Some(list) = self.list.as_ref() else {
-            return;
-        };
-        for (key, rect) in list.visible_row_window_rects(host) {
-            out.push(FrameHitRow {
-                query_id: self.query_id,
-                row_key: key.to_row_key_id(),
-                rect,
-            });
+    fn hits(&self, host: &MasonryHost) -> Option<FrameHitList> {
+        let places = self.list.as_ref()?.row_places(host)?;
+        let rows = places.rows.into_iter().map(|(key, rect)| FrameHitRow {
+            query_id: self.query_id,
+            row_key: key.to_row_key_id(),
+            rect,
+        });
+        Some(FrameHitList {
+            widget_id: places.widget_id,
+            area: places.list,
+            placed_at: places.placed_at,
+            rows: rows.collect(),
+        })
+    }
+
+    fn visit(
+        &mut self,
+        widget: WidgetId,
+        frame: u64,
+        offset: f64,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> Option<Visit> {
+        let list = self.list.as_mut().filter(|it| it.widget_id() == widget)?;
+        Some(list.visit(frame, offset, &self.table, frame_state, host))
+    }
+
+    fn leave(&mut self, visit: Visit, frame_state: &FrameStateStore, host: &mut MasonryHost) {
+        if let Some(list) = &mut self.list {
+            list.leave(visit, &self.table, frame_state, host);
         }
     }
 
     fn current_row_rect(&self, target_key: &RowKeyId, host: &MasonryHost) -> Option<Rect> {
-        let list = self.list.as_ref()?;
-        for (key, rect) in list.visible_row_window_rects(host) {
-            if &key.to_row_key_id() == target_key {
-                return Some(rect);
-            }
-        }
-        None
+        let places = self.list.as_ref()?.row_places(host)?;
+        let mut rows = places.rows.into_iter();
+        let (_, rect) = rows.find(|(key, _)| &key.to_row_key_id() == target_key)?;
+        // Outside of the list, nobody can see it.
+        (rect.y0 < places.list.y1 && rect.y1 > places.list.y0).then_some(rect)
     }
 
     fn dispatch_list_signals(&self, signals: &[HostSignal], outbox: &mut CommandOutbox<C>) {
@@ -518,8 +558,6 @@ pub struct FrameDriver<C: 'static> {
     displayed_version: Option<Version>,
     last_frame_no: Option<u64>,
     hit_history: VecDeque<FrameHitSnapshot>,
-    /// Tracks active pointer remap between Down -> Move -> Up for a click started on frame N.
-    active_pointer_remap: Option<(f64, f64)>,
     stats: FrameDriverStats,
 }
 
@@ -546,7 +584,6 @@ impl<C: 'static> FrameDriver<C> {
             displayed_version: None,
             last_frame_no: None,
             hit_history: VecDeque::with_capacity(CLICK_FRAME_HISTORY),
-            active_pointer_remap: None,
             stats: FrameDriverStats::default(),
         }
     }
@@ -776,118 +813,114 @@ impl<C: 'static> FrameDriver<C> {
         handled
     }
 
-    /// Resolve which list row was at `logical_point` on `displayed_frame` (using the 8-frame
-    /// history ring buffer, falling back to the most recent frame if older than 8 frames).
+    /// Which list row was at `point` on `displayed_frame`, and its place then. Uses the last 8 frames,
+    /// and the newest one if the frame is older.
+    ///
+    /// `within` is how far the user had moved the list below the pointer. Without it, the list was
+    /// where the app has drawn it.
     pub fn resolve_row_hit(
         &self,
         displayed_frame: u64,
-        logical_point: Point,
+        point: Point,
+        within: Option<(LayerId, f64)>,
     ) -> Option<(LiveQueryId, RowKeyId, Rect)> {
-        let snapshot = self
-            .hit_history
-            .iter()
-            .rev()
-            .find(|s| s.frame_no == displayed_frame)
+        let mut frames = self.hit_history.iter().rev();
+        let snapshot = frames
+            .find(|it| it.frame_no == displayed_frame)
             .or_else(|| self.hit_history.back())?;
-        snapshot
-            .rows
-            .iter()
-            .find(|r| r.rect.contains(logical_point))
-            .map(|r| (r.query_id, r.row_key.clone(), r.rect))
+        let list = snapshot.lists.iter().find(|it| it.area.contains(point))?;
+        let moved =
+            within.filter(|(layer, _)| self.compositor.list_of(*layer) == Some(list.widget_id));
+        let by = Vec2::new(
+            0.0,
+            moved.map_or(0.0, |(_, offset)| offset - list.placed_at),
+        );
+        let row = list.rows.iter().find(|row| row.rect.contains(point + by))?;
+        Some((row.query_id, row.row_key.clone(), row.rect - by))
     }
 
-    /// Deliver a pointer event tagged with the `displayed_frame` that the user saw (spec 4.3,
-    /// rule 4).
+    /// Deliver a pointer event with the frame that the user saw ([4.3](specs/frt_ui.md), rule 4).
     ///
-    /// If the pointer hit a list row on `displayed_frame` and that row has since shifted to a new
-    /// screen position, the pointer event coordinates are remapped onto the row's current position
-    /// so the user hits the exact row they saw — never an unrelated row that moved underneath.
+    /// If it was over a list row, and this row is somewhere else now, the event moves with it. So the
+    /// user hits what they saw, and never a row that has come to this place since then. For `within`,
+    /// see [`resolve_row_hit`](Self::resolve_row_hit).
     ///
-    /// Returns the resolved `(LiveQueryId, RowKeyId)` if the pointer targeted a list row.
+    /// Returns the row, if the pointer was over one.
     pub fn on_pointer_event(
         &mut self,
         displayed_frame: u64,
         event: PointerEvent,
+        within: Option<(LayerId, f64)>,
         outbox: &mut CommandOutbox<C>,
     ) -> Option<(LiveQueryId, RowKeyId)> {
         let scale = self.host.scale_factor();
-        let phys_pos = pointer_position(&event);
+        let at = pointer_position(&event).map(|pos| Point::new(pos.x / scale, pos.y / scale));
+        let seen = at.and_then(|at| self.resolve_row_hit(displayed_frame, at, within));
+        let is_button = matches!(event, PointerEvent::Down(_) | PointerEvent::Up(_));
 
-        let mut resolved_hit = None;
-        let mapped_event = match (&event, phys_pos) {
-            (PointerEvent::Down(_), Some(pos)) => {
-                let logical = Point::new(pos.x / scale, pos.y / scale);
-                if let Some((qid, row_key, old_rect)) =
-                    self.resolve_row_hit(displayed_frame, logical)
-                {
-                    resolved_hit = Some((qid, row_key.clone()));
-                    let idx = self.table_indices[&qid];
-                    if let Some(curr_rect) = self.tables[idx].current_row_rect(&row_key, &self.host)
-                    {
-                        let dx = (curr_rect.x0 - old_rect.x0) * scale;
-                        let dy = (curr_rect.y0 - old_rect.y0) * scale;
-                        if dx.abs() > 0.5 || dy.abs() > 0.5 {
-                            self.stats.clicks_remapped += 1;
-                            self.active_pointer_remap = Some((dx, dy));
-                            // Ensure Masonry's hover target is updated to the remapped row first.
-                            let move_ev = synthetic_move_from_button(&event, dx, dy);
-                            self.host.handle_pointer_event(move_ev);
-                            Some(translate_pointer_event(event, dx, dy))
-                        } else {
-                            self.active_pointer_remap = None;
-                            Some(event)
-                        }
-                    } else {
-                        // The row the user saw is no longer visible (removed or scrolled off):
-                        // do NOT accidentally click whichever different row now occupies (x, y).
-                        self.active_pointer_remap = None;
-                        None
+        // The app may not have heard yet that the list was moved, or may have heard of more already. A
+        // click only works on what is visible, so the list goes there for a moment.
+        let mut visit = None;
+        if is_button
+            && seen.is_some()
+            && let Some((layer, offset)) = within
+            && let Some(widget) = self.compositor.list_of(layer)
+        {
+            for (at, table) in self.tables.iter_mut().enumerate() {
+                let (state, host) = (&self.frame_state, &mut self.host);
+                if let Some(there) = table.visit(widget, displayed_frame, offset, state, host) {
+                    visit = Some((at, there));
+                }
+            }
+        }
+
+        let now = seen.as_ref().and_then(|(query, row, _)| {
+            self.tables[self.table_indices[query]].current_row_rect(row, &self.host)
+        });
+        let event = match (&seen, now) {
+            (Some((_, _, old)), Some(now)) => {
+                let way = (now.origin() - old.origin()) * scale;
+                if way.hypot() > 0.5 {
+                    if is_button {
+                        self.stats.clicks_remapped +=
+                            u64::from(matches!(event, PointerEvent::Down(_)));
+                        // The row has to be below the pointer before it can be clicked.
+                        let first = synthetic_move_from_button(&event, way.x, way.y);
+                        self.host.handle_pointer_event(first);
                     }
+                    Some(translate_pointer_event(event, way.x, way.y))
                 } else {
-                    self.active_pointer_remap = None;
                     Some(event)
                 }
             }
-            (PointerEvent::Up(_), _) => {
-                let remap = self.active_pointer_remap.take();
-                if let Some(pos) = phys_pos {
-                    let logical = Point::new(pos.x / scale, pos.y / scale);
-                    if let Some((qid, row_key, _)) = self.resolve_row_hit(displayed_frame, logical)
-                    {
-                        resolved_hit = Some((qid, row_key));
-                    }
-                }
-                match remap {
-                    Some((dx, dy)) => Some(translate_pointer_event(event, dx, dy)),
-                    None => Some(event),
-                }
+            // The row is gone. Whatever is there now is not what the user has clicked. That a button is
+            // up again counts anyway.
+            (Some(_), None) if !matches!(event, PointerEvent::Up(_)) => None,
+            // There was no row yet when the user clicked.
+            (None, _)
+                if matches!(event, PointerEvent::Down(_))
+                    && at.is_some_and(|at| self.is_row(at)) =>
+            {
+                None
             }
-            (PointerEvent::Move(_), _) => match self.active_pointer_remap {
-                Some((dx, dy)) => Some(translate_pointer_event(event, dx, dy)),
-                None => Some(event),
-            },
             _ => Some(event),
         };
 
-        if let Some(ev) = mapped_event {
+        if let Some(event) = event {
             let was_dirty = self.host.needs_redraw();
-            self.host.handle_pointer_event(ev);
+            self.host.handle_pointer_event(event);
             self.drain_commands_and_dirty_focused(outbox);
             if !was_dirty && self.host.needs_redraw() {
-                let row = resolved_hit.as_ref().and_then(|(query, row)| {
-                    let table = &self.tables[*self.table_indices.get(query)?];
-                    table.current_row_rect(row, &self.host)
-                });
-                let near = phys_pos.map(|pos| {
-                    let at = Point::new(pos.x / scale, pos.y / scale);
-                    Rect::from_center_size(at, (64.0, 64.0))
-                });
-                if let Some(area) = row.or(near) {
+                let near = at.map(|at| Rect::from_center_size(at, (64.0, 64.0)));
+                if let Some(area) = now.or(near) {
                     self.touch(area);
                 }
             }
         }
-        resolved_hit
+        if let Some((at, visit)) = visit {
+            self.tables[at].leave(visit, &self.frame_state, &mut self.host);
+        }
+        seen.map(|(query, row, _)| (query, row))
     }
 
     /// Execute one frame tick:
@@ -1089,17 +1122,13 @@ impl<C: 'static> FrameDriver<C> {
         );
 
         // Record displayed-frame row geometry into the 8-frame ring buffer.
-        let mut hit_rows = Vec::new();
-        for table in &self.tables {
-            table.snapshot_visible_hits(&self.host, &mut hit_rows);
-        }
+        let lists = self.tables.iter();
+        let lists = lists.filter_map(|table| table.hits(&self.host)).collect();
         if self.hit_history.len() == CLICK_FRAME_HISTORY {
             self.hit_history.pop_front();
         }
-        self.hit_history.push_back(FrameHitSnapshot {
-            frame_no,
-            rows: hit_rows,
-        });
+        self.hit_history
+            .push_back(FrameHitSnapshot { frame_no, lists });
 
         self.last_frame_no = Some(frame_no);
         self.stats.frames_committed += 1;
@@ -1138,6 +1167,12 @@ impl<C: 'static> FrameDriver<C> {
         {
             self.touch(rect);
         }
+    }
+
+    /// Whether a row of a list is there now.
+    fn is_row(&self, at: Point) -> bool {
+        let mut lists = self.tables.iter().filter_map(|it| it.hits(&self.host));
+        lists.any(|it| it.area.contains(at) && it.rows.iter().any(|row| row.rect.contains(at)))
     }
 
     /// Something looks different in this part of the window.

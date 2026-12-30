@@ -446,6 +446,11 @@ impl Server for Calls {
         Err(Error::NotFound)
     }
 
+    // Files that the user has picked come with B4 as well. Until then they reach nobody.
+    fn dropped(&mut self, _: u64, _: Vec<String>) -> Result<(), Error> {
+        Err(Error::NotFound)
+    }
+
     fn window_handle(&mut self, _: String) -> Result<(), Error> {
         Ok(())
     }
