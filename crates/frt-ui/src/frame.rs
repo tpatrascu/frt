@@ -60,6 +60,10 @@ pub enum TakeOutcome {
 
 /// Headless data source driving a [`FrameDriver`] (matches `LiveGroup::Take` in `frt_ui.md#42`).
 pub trait FrameSource {
+    /// Ask for everything that has changed, without waiting, so that it is there when the frame begins.
+    /// Returns whether the next `take` may find something. Asking again before that does nothing.
+    fn ask(&mut self, released: &[BatchId]) -> bool;
+
     fn take(&mut self, released: &[BatchId], deadline: Duration) -> TakeOutcome;
 }
 
@@ -706,6 +710,21 @@ impl<C: 'static> FrameDriver<C> {
         self.stats.change_notifications += 1;
     }
 
+    /// Ask the store for what has changed, before the frame begins that shows it. Then the frame does not
+    /// wait for the answer. Call it whenever the app wakes up, and after each frame: the store may have
+    /// told of a change that came too late for it.
+    pub fn ask(&mut self, source: &mut impl FrameSource) {
+        // Nothing is taken before these rows are visible. Asking later brings newer ones.
+        if self.tables.iter().any(|table| table.has_preparation()) {
+            return;
+        }
+        let mut released = Vec::new();
+        for table in &mut self.tables {
+            released.extend(table.take_released());
+        }
+        self.pending_data |= source.ask(&released);
+    }
+
     /// True if data changes or visual redraws are waiting for the next frame.
     pub fn frame_requested(&self) -> bool {
         self.pending_data
@@ -1238,11 +1257,12 @@ fn synthetic_move_from_button(event: &PointerEvent, dx: f64, dy: f64) -> Pointer
 /// In-memory coalescing [`FrameSource`] useful for headless tests, simulations, and benchmarks.
 ///
 /// Multiple commits pushed between two frames are merged into a single [`GroupBundle`] delivered
-/// on the next `take()`, and an optional simulated latency triggers [`TakeOutcome::TimedOut`]
-/// whenever it exceeds the frame's `deadline`.
+/// on the next `take()`. After an `ask()`, it has only what was pushed before that. An optional
+/// simulated latency triggers [`TakeOutcome::TimedOut`] whenever it exceeds the frame's `deadline`.
 #[derive(Debug, Default)]
 pub struct CoalescingFrameSource {
     pending: Option<GroupBundle>,
+    asked: Option<GroupBundle>,
     simulated_delay: Duration,
     released_log: Vec<BatchId>,
     take_count: u64,
@@ -1288,7 +1308,7 @@ impl CoalescingFrameSource {
     }
 
     pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.asked.is_some()
     }
 
     pub fn take_count(&self) -> u64 {
@@ -1301,16 +1321,24 @@ impl CoalescingFrameSource {
 }
 
 impl FrameSource for CoalescingFrameSource {
+    fn ask(&mut self, released: &[BatchId]) -> bool {
+        self.released_log.extend_from_slice(released);
+        if self.asked.is_none() {
+            self.asked = self.pending.take();
+        }
+        self.asked.is_some()
+    }
+
     fn take(&mut self, released: &[BatchId], deadline: Duration) -> TakeOutcome {
         self.take_count += 1;
         self.released_log.extend_from_slice(released);
-        if self.pending.is_none() {
+        if !self.has_pending() {
             return TakeOutcome::NoChanges;
         }
         if self.simulated_delay > deadline {
             return TakeOutcome::TimedOut;
         }
-        match self.pending.take() {
+        match self.asked.take().or_else(|| self.pending.take()) {
             Some(bundle) => TakeOutcome::Ready(bundle),
             None => TakeOutcome::NoChanges,
         }

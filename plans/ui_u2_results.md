@@ -1,6 +1,6 @@
 # Results: UI service with windows, tabs and panes (U2)
 
-Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to E. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
+Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to E, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
 
 ## What GNOME does
 
@@ -248,3 +248,38 @@ More than the exit check asks for:
 | Library of the broker | `a_store_learns_nothing_about_the_key_of_the_person` looks for two bytes of the key in a certificate of random bytes, and finds them by chance in about 2 of 100 runs. Passed when repeated. The test is older than U2 |
 | Library of `frt-sync` | `portions_of_a_new_space_give_views_more_time` exceeded its limit next to other work, as in phase B. All 163 passed alone |
 | `build` and `needs` of `frt-cli` | `/tmp` was full. Passed with enough space |
+
+## Asking early
+
+[Decided in phase H of A2](app_a2_results.md#decisions-of-phase-h), after phase C was built: the app asks its store as soon as it hears of a change, and not when the frame begins.
+
+- **`LiveQueries::ask`** sends `Take` and does not wait. The frame picks up the answer with `take`. Asking again before that does nothing, so there is one question for each frame.
+- **`RemotePane::turn`** asks each time the app wakes up, before it requests a frame. Both answers are then on their way at the same time.
+- **It asks again after each frame.** The store tells of a change only once. If that happens between the question and the frame, nothing else would wake the app, and the change would stay invisible until the next one.
+- Nothing is asked for while a second thread prepares a large bundle. The question after that brings newer rows.
+
+**Measured** with [`channel_times`](../crates/frt-app/examples/channel_times.rs) on 2026-12-30, one changed row, 400 commands in each run, three runs of each kind one after the other. "Asked early" pauses for 2 ms where the app would wait for its frame:
+
+| Additional time in the UI thread | Median | p95 | p99 |
+| --- | --- | --- | --- |
+| Asked when the frame begins | 0.28 ms | 0.36 to 0.37 ms | 0.39 to 0.41 ms |
+| Asked early | 0.07 ms | 0.13 to 0.15 ms | 0.17 ms |
+
+The limit of A2 is 0.1 ms, and the median now keeps it. The first line was 0.14 to 0.17 ms when A2 measured it. Why it was slower this time was not examined.
+
+| New check | What it shows |
+| --- | --- |
+| `whoever_asks_early_asks_once_and_misses_nothing`, in `frt-app` | One `Take` for each frame, the answer is there without waiting, a later change is not lost, and old batches go back with the next question |
+| `what_changes_after_the_question_is_in_the_frame_after_the_next`, in `frt-shell` | The same with the real UI service: 30 times, a row changes after the question, and it is in the following frame. Two frames, two bundles |
+| `ui-runs` asks at a random moment in half of its bursts | 2,000 runs. In 1,317 bursts, more changes came after the question |
+
+**Planted mistakes,** each found: the app never asks early, it asks twice, it forgets a change that came while it waited for the answer, and it does not ask again after a frame.
+
+**Tests of the whole workspace,** in a copy outside of the repository: 99 test programs, the desktop tests on GNOME (4 in `frt`, 4 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning. In the first run, the disk for the copy was full, so most programs had to be repeated. **In the end, 97 programs had passed as a whole. The library of `frt-store` and its `hostile` had not,** but each of their tests had passed at least once. The last two rows do not use any of the changed code, not even in their tests:
+
+| Test | What happened |
+| --- | --- |
+| `a_large_paste_drops_no_frame_of_the_app_next_to_it`, in `input` of `frt-shell` | Missed 2 of 129 frames next to other test programs, and 1 is allowed. Passed alone |
+| `a_batch_keeps_its_number_until_somebody_answers`, in `remote` of `frt-app` | Counted one connection too many next to other test programs. Passed 40 times out of 40 when repeated. It does not follow any rows |
+| Library of `frt-net` | **Failed in 3 of 7 runs, also when nothing else was running,** each time in another test: `messages_arrive_complete_and_in_order_or_not_at_all`, `a_port_is_used_again_unless_somebody_has_it`, `a_removed_device_gets_its_notice_before_the_connection_ends`. The first one had also failed when Y3 was merged. The reasons are open |
+| `frt-store` | `a_receiver_that_never_reads_is_limited` took 590 and 674 ms next to the other tests of the library, and the limit is 500 ms. In `hostile`, writes took 814 and 836 ms in one run, and the limit is 800 ms. In the other one, `overlapping_queries_do_not_hold_back_housekeeping` got a `Timeout`. The first and the last one passed alone, three and two times |

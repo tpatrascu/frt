@@ -565,11 +565,11 @@ sequenceDiagram
     A->>S: Submit(change)
     S->>S: Check rights, commit, DBSP updates the views
     S->>A: Changed (once, then silence)
-    A->>U: Request a frame
-    Note over S: More changes add up here
-    U->>A: Frame
     A->>S: Take(released batches)
+    A->>U: Request a frame
     S-->>A: One merged bundle for all live queries
+    Note over S: More changes add up here for the next frame
+    U->>A: Frame
     A->>A: Update each LiveTable, set changed properties, redraw them
     A->>U: Changed layers
     Note over A: Sleep until the next message
@@ -579,7 +579,7 @@ The commit with a disk sync until the view change can be read takes **1.5 ms med
 
 ### 9.2 What saves energy
 
-1. **The UI pulls.** The store only reports that something changed. The app takes the changes at the start of its next frame. Until then the store adds them together, and opposite changes cancel out. A burst of 500 commits becomes one update.
+1. **The UI pulls.** The store only reports that something changed. The app asks for the changes once per frame, and applies them when the frame begins ([UI document](frt_ui.md#42-one-frame)). In between, the store adds them together, and opposite changes cancel out. A burst of 500 commits becomes one update for each frame.
 2. **Hidden apps are frozen** by the broker. This is enforced, so a hostile app cannot drain the battery in the background. Their changes wait in the store. If these grow larger than a snapshot, they are dropped and the app gets a snapshot when it returns.
 3. **The delta is already the diff.** No virtual tree is compared. The toolkit looks up the key, finds the widget and sets the properties whose columns changed.
 4. **Only visible rows have widgets.** Changes to other rows only update the two indexes.

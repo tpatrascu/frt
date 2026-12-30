@@ -261,7 +261,7 @@ The last three come from [`channel_times`](../crates/frt-app/examples/channel_ti
 
 The plan says that the design has to change before A3 if a limit is exceeded. Decided on 2026-12-30:
 
-1. **UI thread: ask as soon as the store tells of a change, not when the frame begins.** Then the bundle is there when the frame needs it. Measured this way, the additional time is 0.07 ms, p95 0.12 ms and p99 0.17 ms. `take` with a time of zero can do that already. What is missing is a call of it in the loop of the window, so it belongs to U2 ([UI document](../specs/frt_ui.md#42-one-frame)). The price: what is saved between asking and the frame is shown one frame later.
+1. **UI thread: ask as soon as the store tells of a change, not when the frame begins.** Then the bundle is there when the frame needs it. Measured this way, the additional time is 0.07 ms, p95 0.12 ms and p99 0.17 ms. `take` with a time of zero can do that already. What was missing is a call of it in the loop of the window, so it belonged to U2 ([UI document](../specs/frt_ui.md#42-one-frame)), which has [built it](ui_u2_results.md#asking-early). The price: what is saved between asking and the frame is shown one frame later.
 2. **Commands: accepted.** The disk is the reason, as in [S1](store_s1_results.md#accepted-after-verification), where up to 11.0 ms was accepted. Without it, a command that reads a row first is still at 9.0 ms p99.
 3. **Reading a row: accepted, and the limit is now 0.5 ms.** A command reads few rows, and saving takes many times longer. It also runs outside of the UI thread.
 4. **`frt build`: accepted.** Nearly all of the time is one thread that optimizes the whole program, and only this makes the needs exact. Only packages need it.

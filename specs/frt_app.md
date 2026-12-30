@@ -136,7 +136,7 @@ $ frt build
 
 **Threads.** The library has three: for the UI, for the channels, and for commands. Long calculations belong on another one (`cx.background`). They write their result to a table or return it to the UI thread.
 
-- **The UI thread never waits for the store.** It takes the changes that have arrived. If there are none yet, it draws without them and is woken later. Connecting happens on a thread that exists only as long as there is no connection.
+- **The UI thread never waits for the store.** It asks for changes as soon as it hears of them (`LiveQueries::ask`), and takes what has arrived when a frame begins. If there is nothing yet after 2 ms, it draws without it and shows it in the next frame. Connecting happens on a thread that exists only as long as there is no connection.
 - **Work at the start** has a thread of its own: `app.on_start(|running| …)`. `running.database(&SCHEMA)` is the database with these tables. It runs commands, reads a `query!` once, and gives out the live queries. If this work panics, the app ends.
 - **`read` copies the rows** of a `query!`. Only live queries use the shared memory in place.
 - When the runtime stops the app, commands that were already started are still saved, within the time that the runtime gives.

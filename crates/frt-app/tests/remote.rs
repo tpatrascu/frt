@@ -797,6 +797,69 @@ fn the_user_interface_never_waits() {
 }
 
 #[test]
+fn whoever_asks_early_asks_once_and_misses_nothing() {
+    let (script, _remote, mut live) = Script::start(|| Ok(()));
+    let key = live.add(&Tasks { space: SPACE }).unwrap();
+    let end = Instant::now() + LONG;
+    let add = loop {
+        assert!(Instant::now() < end);
+        assert!(!live.ask(&[]), "nothing has changed");
+        if let Ok(call) = script.calls.try_recv() {
+            break call;
+        }
+        thread::sleep(Duration::from_millis(1));
+    };
+    let added = proto::LiveGroupAddReply::Added { live: 1 };
+    script.answer(&add, &live_group::Reply::Add(added));
+    let ask = |live: &mut LiveQueries, released: &[BatchId]| {
+        let end = Instant::now() + LONG;
+        while !live.ask(released) {
+            assert!(Instant::now() < end, "it does not ask");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let released = |call: &Called| {
+        assert_eq!(call.2, live_group::METHOD_TAKE);
+        let call = live_group::Call::decode(1, call.2, &call.3, HandleSet::new()).unwrap();
+        match call {
+            live_group::Call::Take { released } => released,
+            other => panic!("{other:?}"),
+        }
+    };
+    script.tell_changed(add.0);
+    ask(&mut live, &[]);
+    let first = script.next();
+    assert_eq!(released(&first), []);
+    // More changes come before the frame. The question is still the same one.
+    script.tell_changed(add.0);
+    thread::sleep(Duration::from_millis(20));
+    let batch = BatchId(1 << 48 | 7);
+    for released in [&[batch][..], &[], &[]] {
+        assert!(live.ask(released));
+    }
+    script.answer(&first, &bundle(3, false, vec![part(1, PartKind::Snapshot)]));
+    thread::sleep(Duration::from_millis(20));
+    assert!(live.ask(&[]), "the answer is still to be taken");
+    assert!(script.calls.try_recv().is_err(), "it has asked twice");
+
+    // It is there when the frame begins.
+    let Taken::Bundle(found) = live.take(&[], Duration::ZERO) else {
+        panic!("the frame has to wait");
+    };
+    assert_eq!((found.version, found.parts[0].key), (Version(3), key));
+    // The store tells only once, and that was before. So asking has to find it.
+    assert!(live.ask(&[]), "the later change is lost");
+    let second = script.next();
+    assert_eq!(released(&second), [7]);
+    script.answer(
+        &second,
+        &bundle(4, false, vec![part(1, PartKind::Snapshot)]),
+    );
+    assert_eq!(wait_for(&mut live).version, Version(4));
+    assert!(!live.ask(&[]));
+}
+
+#[test]
 fn messages_of_one_bundle_are_applied_together() {
     let (script, _remote, mut live) = Script::start(|| Ok(()));
     let space = SPACE;

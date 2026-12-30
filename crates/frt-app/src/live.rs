@@ -269,6 +269,27 @@ impl LiveQueries {
         }
     }
 
+    /// Ask for everything that has changed, without waiting for it. The next [`take`](Self::take) picks
+    /// it up. Returns whether there will be something to take.
+    ///
+    /// Until then, asking again does nothing. What has changed since the question comes with the next
+    /// one, so whoever has taken something should ask again: the store tells of a change only once.
+    pub fn ask(&mut self, released: &[BatchId]) -> bool {
+        self.release(released);
+        if !self.has_news() {
+            return false;
+        }
+        if self.has_changes
+            && self.taking.is_none()
+            && self.arrived.is_none()
+            && let Some(link) = self.link.clone()
+        {
+            // If it cannot be sent, `take` finds out as well, and closes the link if it has to.
+            _ = self.send_take(&link);
+        }
+        true
+    }
+
     /// Everything that has changed since the last call, if it arrives in this time. `released` are the
     /// batches that the tables [no longer use](crate::LiveTable::take_released). They count whatever
     /// the result is.
@@ -312,9 +333,9 @@ impl LiveQueries {
         }
     }
 
-    /// Whether [`take`](LiveQueries::take) would find something, or something is on its way. If there
-    /// is no store, this also goes on looking for one.
-    pub fn has_news(&mut self) -> bool {
+    /// Whether `take` would find something, or something is on its way. If there is no store, this also
+    /// goes on looking for one.
+    fn has_news(&mut self) -> bool {
         self.go_on();
         let is_reset = |part: &LivePart| matches!(part.change, Change::Reset);
         if self.parts.iter().any(is_reset) {
@@ -473,6 +494,20 @@ impl LiveQueries {
         Taken::Bundle(LiveBundle { version, parts })
     }
 
+    /// Returns false if it cannot be sent now.
+    fn send_take(&mut self, link: &Link) -> Result<bool, String> {
+        let released = self.released.clone();
+        let call = send(link, Call::Take { released });
+        let Some(call) = call.map_err(|err| err.to_string())? else {
+            return Ok(false);
+        };
+        self.released.clear();
+        // Whatever the store tells from now on may not be in the reply.
+        self.has_changes = false;
+        self.taking = Some(call);
+        Ok(true)
+    }
+
     /// `None` if there is nothing to take, or the link has closed.
     fn take_from(&mut self, link: &Link, end: Instant) -> Result<Option<Taken>, String> {
         let left = || end.saturating_duration_since(Instant::now());
@@ -483,15 +518,9 @@ impl LiveQueries {
                     if !self.has_changes {
                         return Ok(None);
                     }
-                    let released = self.released.clone();
-                    let call = send(link, Call::Take { released });
-                    let Some(call) = call.map_err(|err| err.to_string())? else {
+                    if !self.send_take(link)? {
                         return Ok(Some(Taken::Later));
-                    };
-                    self.released.clear();
-                    // Whatever the store tells from now on may not be in the reply.
-                    self.has_changes = false;
-                    self.taking = Some(call);
+                    }
                 }
                 let Some(call) = &mut self.taking else {
                     return Ok(None);

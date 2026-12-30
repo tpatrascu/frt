@@ -256,16 +256,19 @@ fn commands<C: Command>(
             let seen = channels.count();
             let (begin, before) = (Instant::now(), computed());
             let released = table.take_released();
-            let mut taken = live.take(&released, if early { Duration::ZERO } else { FRAME });
-            let asked = begin.elapsed();
-            if early && matches!(taken, Taken::Later) {
+            let taken = if early && live.ask(&released) {
+                taking += begin.elapsed();
                 // The next frame is not due yet. When it comes, the reply is there already.
                 thread::sleep(FRAME);
                 let begin = Instant::now();
-                taken = live.take(&[], Duration::ZERO);
+                let taken = live.take(&[], FRAME);
                 taking += begin.elapsed();
-            }
-            taking += asked;
+                taken
+            } else {
+                let taken = live.take(&released, FRAME);
+                taking += begin.elapsed();
+                taken
+            };
             computing += computed() - before;
             match taken {
                 Taken::Bundle(mut bundle) => {

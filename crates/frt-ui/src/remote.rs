@@ -206,6 +206,8 @@ impl<C: 'static> RemotePane<C> {
                 self.commit(output.commit)?;
             }
         }
+        // Before the frame is asked for, so that both answers are on their way at the same time.
+        self.driver.ask(source);
         if self.has_size && !self.is_asked && self.driver.frame_requested() {
             let asked = Client::new(self.channel.clone()).request_frame();
             asked.map_err(|err| self.failed(err))?;

@@ -358,6 +358,66 @@ fn a_changed_row_is_in_the_next_picture() {
     setup.no_mistakes();
 }
 
+/// The app asks its store when it hears of a change, and not when the frame begins.
+#[test]
+fn what_changes_after_the_question_is_in_the_frame_after_the_next() {
+    let mut setup = Setup::new(Desktop::with_refresh(
+        Some((500, 400)),
+        Duration::from_millis(16),
+    ));
+    let window = setup.pane("Tasks");
+    let mut pane = RemotePane::new(driver((1, 1)), window.channel.clone());
+    let mut source = CoalescingFrameSource::new();
+    let mut title = "Task in version 1".to_owned();
+    let all = rows([(0, title.as_str())]);
+    source.push_commit(Version(1), part(Bundle::snapshot(Version(1), all)));
+    let mut push = |source: &mut CoalescingFrameSource, version: u64| {
+        let new = format!("Task in version {version}");
+        let change = rows([(0, title.as_str()), (0, new.as_str())]);
+        let change = ExecBatch::with_weights(change, Int64Array::from(vec![-1, 1]));
+        let change = Bundle::delta(Version(version), Batch::from(change.unwrap()));
+        source.push_commit(Version(version), part(change));
+        title = new;
+    };
+    let shown = |pane: &RemotePane<()>| pane.driver().displayed_version();
+    // Nobody but the store tells the pane of a change.
+    let until = |pane: &mut RemotePane<()>, source: &mut _, version: u64| {
+        let end = Instant::now() + LONG;
+        while shown(pane) != Some(Version(version)) {
+            assert!(Instant::now() < end, "version {version} is not shown");
+            let before = shown(pane);
+            pane.turn(source).unwrap();
+            if shown(pane) != before {
+                assert_eq!(shown(pane), Some(Version(version)));
+            }
+            thread::sleep(Duration::from_micros(100));
+        }
+    };
+    until(&mut pane, &mut source, 1);
+    for round in 1..=30 {
+        let version = round * 2;
+        push(&mut source, version);
+        let before = pane.driver().stats();
+        // It asks at once, and the frame has not begun.
+        pane.turn(&mut source).unwrap();
+        assert_eq!(pane.driver().stats().delta_since(before).take_calls, 0);
+        push(&mut source, version + 1);
+        until(&mut pane, &mut source, version);
+        // The store does not tell of it again, so the pane may not go to sleep now.
+        assert!(pane.driver().frame_requested(), "a change is lost");
+        until(&mut pane, &mut source, version + 1);
+        let end = Instant::now() + LONG;
+        while pane.driver().frame_requested() {
+            assert!(Instant::now() < end, "it never rests");
+            pane.turn(&mut source).unwrap();
+            thread::sleep(Duration::from_micros(100));
+        }
+        let taken = pane.driver().stats().delta_since(before).take_calls;
+        assert_eq!(taken, 2, "one bundle for each frame");
+    }
+    setup.no_mistakes();
+}
+
 /// The time that an app gets with its frame is when its picture is seen.
 #[test]
 fn a_frame_says_when_it_will_be_seen() {

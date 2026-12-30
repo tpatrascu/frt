@@ -64,6 +64,7 @@ counts! {
     frames_offscreen_noop: "off-screen-only frames skipped (0 work)",
     bursts: "multi-commit bursts coalesced",
     commits_coalesced: "individual commits merged into bursts",
+    asked_early: "bursts that went on after the app had asked",
     visible_edits: "visible row edits",
     offscreen_edits: "off-screen row edits",
     inserts_above_anchor: "inserts above scroll anchor verified",
@@ -660,6 +661,9 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
             } else {
                 2 + rng.below(20)
             };
+            // The app asks at some moment of the burst, or only when the frame begins.
+            let asks_after = rng.percent(50).then(|| rng.below(burst_len));
+            let mut asked = None;
             let s0 = driver.stats();
             for b in 0..burst_len {
                 let old_count = model.len() as i64;
@@ -705,6 +709,10 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 if b == 0 {
                     driver.notify_changed();
                 }
+                if asks_after == Some(b) {
+                    driver.ask(&mut source);
+                    asked = Some(version);
+                }
             }
             // Nothing applied yet before on_frame!
             if driver.stats().delta_since(s0).take_calls != 0 {
@@ -723,6 +731,24 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
             }
             if out.is_some() {
                 counts.frames_committed += 1;
+            }
+            // Whatever came after the question is in the next frame, although nobody tells of it again.
+            if let Some(asked) = asked
+                && asked != version
+            {
+                if driver.displayed_version() != Some(Version(asked)) {
+                    return Err("the frame does not show what was asked for".into());
+                }
+                driver.ask(&mut source);
+                if !driver.frame_requested() {
+                    return Err("what came after the question is lost".into());
+                }
+                frame_no += 1;
+                let out = driver
+                    .on_frame(frame_no, frame_no * 16_000_000, &mut source)
+                    .map_err(|e| format!("second burst frame error: {e}"))?;
+                counts.frames_committed += u64::from(out.is_some());
+                counts.asked_early += 1;
             }
             counts.bursts += 1;
             counts.commits_coalesced += burst_len as u64;

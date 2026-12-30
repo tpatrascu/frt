@@ -1261,6 +1261,10 @@ fn frame_driver_list_and_counter_agree_across_1000_random_mutations_and_reject_m
     // Mismatched versions inside one GroupBundle MUST be rejected (rule 1: 1 version/frame).
     struct BadSource(Option<GroupBundle>);
     impl frt_ui::FrameSource for BadSource {
+        fn ask(&mut self, _released: &[frt_app::BatchId]) -> bool {
+            self.0.is_some()
+        }
+
         fn take(
             &mut self,
             _released: &[frt_app::BatchId],

@@ -125,8 +125,8 @@ impl Pane {
     }
 }
 
-/// The rows of a pane. Each frame takes what has changed since the last one, and never waits for the
-/// store longer than its budget.
+/// The rows of a pane. Each frame takes what the pane has asked for before, and never waits for the store
+/// longer than its budget.
 #[derive(Debug)]
 pub struct PaneRows {
     queries: LiveQueries,
@@ -137,11 +137,6 @@ impl PaneRows {
     fn id(&self, key: LiveKey) -> Option<LiveQueryId> {
         let mut keys = self.keys.iter();
         keys.find(|(known, _)| *known == key).map(|(_, id)| *id)
-    }
-
-    /// Whether a frame would show something new.
-    pub(crate) fn has_news(&mut self) -> bool {
-        self.queries.has_news()
     }
 
     /// Queries that show nothing new anymore, and why. The pane tells the user.
@@ -155,6 +150,10 @@ impl PaneRows {
 }
 
 impl FrameSource for PaneRows {
+    fn ask(&mut self, released: &[BatchId]) -> bool {
+        self.queries.ask(released)
+    }
+
     fn take(&mut self, released: &[BatchId], deadline: Duration) -> TakeOutcome {
         let bundle = match self.queries.take(released, deadline) {
             Taken::Nothing => return TakeOutcome::NoChanges,

@@ -166,11 +166,11 @@ sequenceDiagram
     participant A as App
     participant U as UI service
     S->>A: Changed (once, then silence)
-    A->>U: Request a frame
-    Note over S: More commits, merged here
-    U->>A: Frame (number, time of display)
     A->>S: Take (batches no longer needed)
+    A->>U: Request a frame
     S-->>A: Bundle for version 815
+    Note over S: More commits, merged here for the next frame
+    U->>A: Frame (number, time of display)
     A->>A: Apply, run bindings, layout, draw changed parts
     A->>U: Commit (layers, changed areas)
     U->>U: Check, pass on in one step
@@ -180,9 +180,9 @@ sequenceDiagram
 
 An app that has not just drawn gets its frame at once, and what it draws is in the next picture. Only one that has something on its way waits until the desktop takes that. So a change after a pause is not one refresh late.
 
-The app takes the changes at the **start of the frame**, not when they arrive. A burst of 500 commits costs one message, one bundle and one drawing, and the window still shows the newest state.
+**The app asks for the changes at once, and applies them at the start of the frame.** It sends `Take` as soon as it gets `Changed`, together with its request for a frame. So the UI thread does not wait for the store while it draws. It asks once per frame: a burst of 500 commits costs one bundle and one drawing for each frame, however many commits there are.
 
-**Decided on 2026-12-30, not built yet:** the app sends `Take` as soon as it gets `Changed`, together with its request for a frame, and uses the bundle when the frame starts. Otherwise the UI thread waits for the store in each frame: 0.14 to 0.17 ms instead of 0.07 ms ([measured](../plans/app_a2_results.md#phase-h--measure-and-decide)). It asks once per frame, so a burst still costs one bundle for each frame. What is saved after the question is shown one frame later. The window loop of U2 has to do this.
+What is saved after the question is shown one frame later. The store tells of a change only once, and that may be before the frame. So the app asks again after each frame, and goes to sleep only if there is nothing more.
 
 Live queries of one app on one database form a **group** that moves forward together. This changes the interface of the [runtime design](frt_design_v1.md#53-the-transport), which I have updated:
 

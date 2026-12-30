@@ -86,9 +86,6 @@ impl<'a> Windows<'a> {
     /// Draw whatever has changed.
     pub fn turn(&mut self) {
         for window in &mut self.open {
-            if window.rows.as_mut().is_some_and(PaneRows::has_news) {
-                window.remote.driver_mut().notify_changed();
-            }
             let done = match &mut window.rows {
                 Some(rows) => window.remote.turn(rows),
                 None => window.remote.turn(&mut NoRows),
@@ -105,6 +102,10 @@ impl<'a> Windows<'a> {
 struct NoRows;
 
 impl FrameSource for NoRows {
+    fn ask(&mut self, _: &[BatchId]) -> bool {
+        false
+    }
+
     fn take(&mut self, _: &[BatchId], _: Duration) -> TakeOutcome {
         TakeOutcome::NoChanges
     }
