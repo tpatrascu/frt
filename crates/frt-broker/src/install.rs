@@ -26,8 +26,9 @@ use frt_sync::decide::Wish;
 
 use crate::{
     Broker, BrokerPaths,
+    flow::{Access, Rights},
     grants::*,
-    names::space_name,
+    names::{Names, space_name},
     offer::{Offer, Offers},
     person::{Person, connection_key},
     pressure::Memory,
@@ -469,6 +470,37 @@ impl Manager {
         launches
             .map(|(&launch, app)| (app.holder, launch))
             .collect()
+    }
+
+    /// A copy of all rights and members, for the map of data flows.
+    pub fn rights(&self) -> io::Result<Rights> {
+        let mut apps = BTreeMap::new();
+        for app in self.state.apps.iter().filter(|app| app.installed.is_some()) {
+            let manifest = self.manifest(app)?;
+            let grants = self.state.grants.iter();
+            let accesses = grants.filter(|grant| grant.holder == app.id).map(|grant| {
+                let GrantObject::Database(database) = grant.object;
+                let rights = grant_rights(&manifest, grant)?;
+                Ok(Access::new(database, &rights))
+            });
+            apps.insert(app.id, accesses.collect::<io::Result<_>>()?);
+        }
+        let (spaces, is_complete) = self.directory.lock().audiences();
+        Ok(Rights {
+            apps,
+            spaces,
+            is_complete,
+        })
+    }
+
+    /// What the user calls the apps and databases.
+    pub fn names(&self) -> Names {
+        let apps = self.state.apps.iter();
+        let databases = self.state.databases.iter();
+        Names {
+            apps: apps.map(|app| (app.id, app.name.clone())).collect(),
+            databases: databases.map(|db| (db.id, db.name.clone())).collect(),
+        }
     }
 
     /// What an app may do, for the settings.

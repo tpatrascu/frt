@@ -1352,6 +1352,7 @@ dependencies = [
  "fdb",
  "fdb-query",
  "frt-app",
+ "frt-broker",
  "frt-ipc",
  "frt-ipc-gen",
  "frt-net",

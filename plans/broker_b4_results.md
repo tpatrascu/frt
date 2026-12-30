@@ -34,7 +34,7 @@ More than the exit check asks for:
 - **`SetFocus`, `AllowAgain`, `Dropped` and `WindowHandle`** do nothing yet. They belong to phases C and E.
 - **The two stand-ins were not run against each other.** The [plan](broker_b4_plan.md#14-main-risks) wants that. The real broker and the real UI service do run together, in the desktop tests, but no prompt is drawn before phase F of U2.
 
-**Planted mistakes,** each in a copy of its own. The unchanged copy has none.
+**Planted mistakes,** one after the other in a copy. All were found, and the unchanged copy passes.
 
 | Mistake | Found by |
 | --- | --- |
@@ -57,4 +57,63 @@ More than the exit check asks for:
 | Library of `frt-net` | Two of 79 tests failed next to other programs: `a_port_is_used_again_unless_somebody_has_it` and `messages_arrive_complete_and_in_order_or_not_at_all`. **The second one is no time limit:** a message came too late or twice. All passed in two further runs. U2 had such failures too, before this phase |
 | Library of `frt-store` | `views_that_need_too_much_memory_end` failed next to other programs, and passed three times out of three alone |
 | `hostile` of `frt-store` | **Still fails,** as in U2: `a_hostile_app_does_not_stop_another_one_in_its_space` took 862 ms alone, and the limit is 800 ms. The other five passed alone, one test at a time |
-| Library of `frt-app-macros` | It was started without the path of the compiler's libraries. Passed with it |
+| Library of `frt-app-macros` | It only starts through `cargo`. All 14 passed then |
+
+## B — The map of data flows
+
+**Built** on 2026-12-30: `flow.rs` in the broker, a slow reference in `frt-sim` (`--test flow`), and `Paths` of `Shell`, which shows all ways that exist now.
+
+| Exit check | Result |
+| --- | --- |
+| 100,000 random sets of up to 8 apps, 10 spaces, 8 people and 5 tables give the same pairs as the slow reference | Passed, in 4 parts with different seeds. Each run also makes three changes and compares what is new after each: 400,000 maps with about 2.4 million ways |
+| Each shown way exists, and none is shorter | Passed. The reference tries the apps in order, so it also finds the same way among equal ones |
+| 60 apps, 300 spaces and 20 tables take less than 100 ms | Passed: 2 to 29 ms in a release build, with up to 89,700 ways. The more tables and spaces each app has, the longer. The first version took 109 to 136 ms, comparison included, because it built the sets of spaces again for each two apps |
+
+**With a real broker and store:** one app copies from a private space to a second one, and another app from there to a shared one. Neither can carry the private data to other people alone. As soon as somebody joins the shared space, with two devices, `Paths` shows the way through both apps and this person once. After one app is removed, it is empty.
+
+| Decided while building | Why |
+| --- | --- |
+| **Whoever asks computes the map,** and not the worker. The worker only makes the copies | A large map would hold up installing and revoking |
+| `Paths` ends with `Busy` if the map may be incomplete | The ways found so far arrive before it. This happens if the rights have changed three times meanwhile, or if a store has not said yet who is in its spaces |
+| Ways into a space from which this computer was removed are not shown. Ways out of it are | What is written there reaches nobody. The old rows can still be read |
+| If more people can see an existing way, only the new ones are named | The user has already accepted the others |
+| The comparison with the map before has no limit of its own. It takes at most 0.3 s, if all 89,700 ways are new | It holds up nobody but the one who asks, and in practice few ways are new |
+| New ways are grouped by the space where they end, those with the most new people first | The user sees at most five |
+
+**The plan is wrong in one point: whoever leaves a space can get a new way.** While Bea is in spaces A and B, an app that copies from A to B shows her nothing new. If she is removed from A, the same app still carries new rows of A to her. [Phase D](broker_b4_plan.md#8-d--when-the-audience-grows), item 6, says that removing somebody only makes ways disappear, and so shows no notice. That has to be decided before phase D. The map already finds this way, and a test shows it.
+
+**Open:**
+
+- **Nobody is asked about new ways yet.** `new_since` is compared with the reference, but the broker uses it only from phase C on.
+- **Names** of spaces and people are short forms until [Y4](sync_y4_plan.md#6-b--names-of-people-and-spaces).
+
+**Planted mistakes,** one after the other in a copy. All were found, and the unchanged copy passes.
+
+| Mistake | Found by |
+| --- | --- |
+| Links through tables are ignored (1 in the plan) | `two_harmless_apps_are_a_way_together`, the random runs and two more |
+| Deleting is harmless (2 in the plan) | `every_kind_of_change_counts_as_writing` |
+| Changing a column is harmless | `every_kind_of_change_counts_as_writing` |
+| Audiences are compared the wrong way around (3 in the plan) | `a_way_needs_somebody_who_does_not_see_the_data_yet`, the random runs and three more |
+| Only the number of people is compared | `a_way_needs_somebody_who_does_not_see_the_data_yet`, the random runs and one more |
+| Two devices count as two people (4 in the plan) | `an_audience_consists_of_people_and_not_of_devices` |
+| All ways are new (5 in the plan) | `only_what_was_not_possible_before_is_new` and the random runs |
+| Another app on the way makes it new | `only_what_was_not_possible_before_is_new` and the random runs |
+| Spaces of different databases with the same number are the same | `spaces_with_the_same_number_in_other_databases_are_others` and the random runs |
+| A space from which this computer was removed still reaches people | `a_way_needs_somebody_who_does_not_see_the_data_yet` and the random runs |
+| Among equal ways, not the one with the smallest numbers | Only the random runs |
+| Two apps are linked if they share a space, but no table | `two_harmless_apps_are_a_way_together` and the random runs |
+| The map counts as complete before a store has said who is in its spaces | `a_map_of_rights_that_change_begins_again` |
+| The map does not begin again if the rights have changed | `a_map_of_rights_that_change_begins_again` |
+
+**Computing in the loop** (6 in the plan) was not planted. The map is computed on the thread that answers the UI service, so there is no line to move. Phase G measures the delay of other apps.
+
+**Tests of the whole workspace,** as in phase A. `cargo clippy` has no warning. Of 104 programs, 101 passed in the first run, next to other programs. The remaining 3:
+
+| Test | What happened |
+| --- | --- |
+| `b3` of the broker | `a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time` exceeded its time limit next to other programs. All 40 passed alone |
+| Library of `frt-store` | `a_receiver_that_never_reads_is_limited` and `views_that_need_too_much_memory_end` failed next to other programs. **The second one failed in both phases,** and U2 did not mention it. All 234 passed when the program ran alone. The store does not use the broker |
+| Library of `frt-app-macros` | It only starts through `cargo`. All 14 passed then |
+
+`hostile` of `frt-store` was not repeated, because nothing that it uses has changed since phase A. The 7 programs of `frt-cli` ran in a copy again, and all passed.

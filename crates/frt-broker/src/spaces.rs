@@ -31,6 +31,7 @@ use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::identity::{INVITATION_SECS, JoinRequest};
 use frt_sync::tx::Hash;
 
+use crate::flow::{Audience, SpaceKey};
 use crate::grants::DatabaseId;
 use crate::proto::{AwayKind, AwayRecord, InvitedRecord, MemberRecord, SpaceList, SpaceRecord};
 use crate::state::BROKER_FILE_MODE;
@@ -249,6 +250,22 @@ impl Spaces {
     pub fn members(&self, id: DatabaseId, space: u64) -> Option<&[Member]> {
         let space = self.databases.get(&id)?.spaces.get(&space)?;
         Some(&space.members)
+    }
+
+    /// Who sees each space, for the map of data flows. Returns whether that is everything: while a store
+    /// has not said yet what it has, nobody knows its spaces.
+    pub fn audiences(&self) -> (BTreeMap<SpaceKey, Audience>, bool) {
+        let own = self.databases.iter().filter(|(_, db)| db.own.is_some());
+        let audience = |space: &Space| Audience {
+            people: space.members.iter().map(|member| member.person).collect(),
+            is_cut_off: space.removed,
+        };
+        let spaces = own.clone().flat_map(|(&id, database)| {
+            let spaces = database.spaces.iter();
+            spaces.map(move |(&number, space)| ((id, number), audience(space)))
+        });
+        let is_complete = !own.clone().any(|(_, database)| database.is_unknown);
+        (spaces.collect(), is_complete)
     }
 
     pub fn was_removed(&self, id: DatabaseId, space: u64) -> bool {
@@ -779,6 +796,28 @@ mod tests {
             stage: Stage::Gone,
         };
         assert_eq!(again.away(DB, 1), Some(left));
+    }
+
+    #[test]
+    fn an_audience_consists_of_people_and_not_of_devices() {
+        let mut spaces = Spaces::default();
+        spaces.add_database(DB, OWN);
+        spaces.set(DB, 1, space(&[OWN, OTHER], None));
+        let removed = Space {
+            removed: true,
+            ..space(&[OTHER], None)
+        };
+        spaces.set(DB, 2, removed);
+        // A database that is not installed.
+        spaces.set([8; 32], 1, space(&[OWN], None));
+        let audience = |is_cut_off| Audience {
+            people: BTreeSet::from([PersonKey([9; 32])]),
+            is_cut_off,
+        };
+        let expected = BTreeMap::from([((DB, 1), audience(false)), ((DB, 2), audience(true))]);
+        assert_eq!(spaces.audiences(), (expected, true));
+        let unknown = Spaces::load(Path::new("/nowhere"), &[(DB, OWN)]);
+        assert_eq!(unknown.audiences(), (BTreeMap::new(), false));
     }
 
     #[test]

@@ -239,12 +239,14 @@ A permission is hard to judge alone. "May read notes" is harmless until the same
 
 - **Sources** are spaces and files that an app may read. Each has an **audience**, the people who can see it.
 - **Drains** are spaces that an app may write to, also with an audience.
-- **Links** are channels between apps.
+- **Links** are tables that one app writes and another one reads in the same space, and later channels between apps. Changing one column or deleting a row counts as writing, because it can carry something. Conditions of a right are ignored.
 - **A connector is a drain too.** Its audience is "everybody who can see the data at calendar.example.com", which the runtime cannot know. So every source that reaches it is shown.
 
 If a path leads from a source to a drain whose audience contains people who cannot see the source, the broker shows it:
 
 > With this permission, data from **Private notes** (only you) could reach **Project X** (5 people), through **Reports** and **Tasks**.
+
+The shortest way is shown, and among equal ones that with the smallest numbers. A person with several devices counts once. The user is asked only about new ways. A way is new if somebody could see the data afterwards who could not before.
 
 The same check runs when a member joins a space, because then its audience grows. The result says what is possible, not what an app does. An app could still pass data on by means that the runtime does not see ([3.5](frt_design_v1.md#35-what-a-hostile-app-can-still-do)).
 

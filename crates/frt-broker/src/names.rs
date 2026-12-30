@@ -3,11 +3,15 @@
 //! Until [Y4](../../../plans/sync_y4_plan.md) brings names for people and spaces, a short form of their
 //! number stands for them.
 
+use std::collections::BTreeMap;
+
 use frt_ipc::wire::EncodeError;
 use frt_ipc::{Encoder, MAX_PAYLOAD_BYTES};
 use frt_package::format_hex_32;
 use frt_sync::crypto::PersonKey;
 
+use crate::flow::{SpaceKey, Way};
+use crate::grants::{AppId, DatabaseId};
 use crate::shell_proto::shell::VERSION;
 use crate::shell_proto::{
     AppName, GrantInfo, NamedBy, Path, PersonName, Prompt, PromptKind, SpaceName,
@@ -50,13 +54,38 @@ pub fn space_name(database: &str, id: u64) -> SpaceName {
     }
 }
 
-// The map of phase B names people.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn person_name(key: &PersonKey) -> PersonName {
     PersonName {
         key: key.0.to_vec(),
         text: format_hex_32(&key.0)[..8].to_owned(),
         by: NamedBy::Itself,
+    }
+}
+
+/// What the user calls the apps and databases.
+#[derive(Debug, Default)]
+pub struct Names {
+    pub apps: BTreeMap<AppId, String>,
+    pub databases: BTreeMap<DatabaseId, String>,
+}
+
+impl Names {
+    fn space(&self, (database, number): SpaceKey) -> SpaceName {
+        let name = self.databases.get(&database);
+        space_name(name.map_or("?", String::as_str), number)
+    }
+
+    /// In the words of the UI service.
+    pub fn path(&self, way: &Way<'_>) -> Path {
+        let app = |id: &AppId| app_name(*id, self.apps.get(id).map_or("?", String::as_str));
+        let shown = way.seen_by.iter().take(MAX_PEOPLE);
+        Path {
+            from: self.space(way.from),
+            to: self.space(way.to),
+            through: way.through.iter().map(app).collect(),
+            seen_by: shown.map(person_name).collect(),
+            more: way.seen_by.len().saturating_sub(MAX_PEOPLE) as u32,
+        }
     }
 }
 

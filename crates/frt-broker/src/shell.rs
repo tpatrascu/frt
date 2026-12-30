@@ -23,6 +23,7 @@ use frt_sandbox::Limits;
 use frt_sandbox::systemd::{ScopedChild, StdioMode, has_exited, spawn_in_scope, unique_unit_name};
 
 use crate::ask::{Answered, Asks};
+use crate::flow::settled;
 use crate::install::{Manager, Work, manage, revoke};
 use crate::names::{app_name, fit};
 use crate::process::ExitReason;
@@ -514,9 +515,22 @@ impl Server for Calls {
         }
     }
 
-    // The map comes with phase B of B4.
-    fn paths(&mut self, _: &mut dyn FnMut(FlowPath) -> Result<(), Error>) -> Result<(), Error> {
-        Ok(())
+    fn paths(&mut self, sink: &mut dyn FnMut(FlowPath) -> Result<(), Error>) -> Result<(), Error> {
+        // The map is computed here, so neither the loop nor the worker waits for it.
+        let (flows, is_complete) = settled(|| self.manage(|manager| manager.rights()))?;
+        let names = self.manage(|manager| Ok(manager.names()))?;
+        for way in flows.ways() {
+            let mut path = names.path(&way);
+            if !fit(&mut path) {
+                return Err(Error::TooLarge);
+            }
+            sink(path)?;
+        }
+        if is_complete {
+            Ok(())
+        } else {
+            Err(Error::Busy)
+        }
     }
 
     // Refusals come with phase C of B4. Until then nothing is remembered, so nothing is there to forget.

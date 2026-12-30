@@ -13,10 +13,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::*;
-use frt_broker::Broker;
 use frt_broker::life::AppPhase;
 use frt_broker::shell::UiPaths;
 use frt_broker::shell_proto::{AppName, Choice, NamedBy, Prompt, PromptKind, SpaceName};
+use frt_broker::{Broker, Choices, DatabaseChoice};
+use frt_package::format_hex_32;
+use frt_sync::crypto::{DeviceSecret, PersonSecret};
+use frt_sync::decide::Wish;
+use frt_sync::governance::Role;
+use frt_sync::identity::DeviceCert;
 
 const LONG: Duration = Duration::from_secs(10);
 const TOO_EARLY: Duration = Duration::from_millis(500);
@@ -458,4 +463,68 @@ fn nothing_wakes_up_in_a_minute() {
         .count();
     assert!(ours > 4, "{after:?}");
     assert_eq!(before.len(), after.len());
+}
+
+/// Neither app has a way of its own from the private space to the shared one.
+#[test]
+fn the_settings_show_a_way_through_two_apps() {
+    let desk = Desk::new("paths");
+    let broker = desk.open("");
+    desk.install(&broker);
+    let db = broker.state().unwrap().databases[0].id;
+    let [private, between, shared] = [0; 3].map(|_| broker.create_space(db).unwrap());
+    assert!(broker.open_ui());
+    let shell = desk.shell();
+    assert_eq!(shell.ask("paths"), "[]");
+
+    // Changing one column is enough to carry something.
+    let needs = uses().replace(
+        "read tasks(space, id) where not archived\"",
+        "read tasks(space, id, title) where not archived\", \"update tasks(title)\"",
+    );
+    let app = |name: &str, spaces: [u64; 2]| {
+        let offer = broker
+            .offer(desk.home.pack(name, 1, &needs, QUERY))
+            .unwrap();
+        let choice = DatabaseChoice {
+            spaces: Some(spaces.to_vec()),
+            ..DatabaseChoice::default()
+        };
+        let databases = [("local".to_owned(), choice)].into();
+        let choices = Choices {
+            databases,
+            ..Choices::default()
+        };
+        broker.accept(offer, choices).unwrap()
+    };
+    app("Reports", [private, between]);
+    let viewer = app("Viewer", [between, shared]);
+    // The user is alone in all of them.
+    assert_eq!(shell.ask("paths"), "[]");
+
+    let bea = PersonSecret::from_seed([2; 32]);
+    let (person, role) = (bea.public(), Role::Writer);
+    broker
+        .govern(db, shared, Wish::AddMember { person, role })
+        .unwrap();
+    for device in [3, 4] {
+        let device = DeviceSecret::from_seed([device; 32]);
+        let cert = DeviceCert::for_device(&bea, &device);
+        broker.govern(db, shared, Wish::AddDevice { cert }).unwrap();
+    }
+    until(|| {
+        let members = broker.members(db, shared).unwrap().unwrap();
+        members.iter().any(|member| member.devices.len() == 2)
+    });
+    let name = &format_hex_32(&person.0)[..8];
+    let mut expected = [
+        (private, format!("{private} Reports Viewer {shared} {name}")),
+        (between, format!("{between} Viewer {shared} {name}")),
+    ];
+    expected.sort();
+    let expected = expected.map(|(_, path)| path);
+    assert_eq!(shell.ask("paths"), format!("{expected:?}"));
+
+    broker.remove_app(viewer).unwrap();
+    assert_eq!(shell.ask("paths"), "[]");
 }

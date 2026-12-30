@@ -95,6 +95,8 @@ interface Shell @1 {
 
     Apps() -> stream AppInfo
     Grants(app: u64) -> stream GrantInfo
+    // Which data could reach whom now. After Busy, some may be missing, because rights or members have
+    // changed too often meanwhile, or a store has not said yet who is in its spaces.
     Paths() -> stream Path
     Revoke(grant: u64)
     // Forgets that the user has refused it.

@@ -5,7 +5,7 @@
 //!
 //! - `prompt`, `answer NUMBER CHOICE`: with a choice as below
 //! - `visible LAUNCH true|false`, `focus LAUNCH`, `close PANE`
-//! - `apps`, `grants APP`, `revoke GRANT`, `start APP`, `stop LAUNCH`
+//! - `apps`, `paths`, `grants APP`, `revoke GRANT`, `start APP`, `stop LAUNCH`
 //! - `exit CODE`, `abort`: end in that way, without an answer
 //!
 //! Each event of the broker is a line that begins with `!`.
@@ -26,7 +26,7 @@ use std::thread;
 use std::time::Duration;
 
 use frt_broker::shell_proto::shell::{Client, Event, VERSION};
-use frt_broker::shell_proto::{Choice, ShellAnswerReply, ShellPromptReply};
+use frt_broker::shell_proto::{Choice, Path, ShellAnswerReply, ShellPromptReply};
 use frt_ipc::{AppChannel, AppLoop, ChannelMode, Socket};
 
 const STREAM_BYTES: u32 = 1024 * 1024;
@@ -84,6 +84,16 @@ fn answer_all(shell: &Shell, test: &Test, answers: &[String], asked: &mpsc::Rece
     }
 }
 
+/// `FROM APP... TO PERSON...`, with spaces and people as numbers.
+fn path(path: &Path) -> String {
+    let apps = path.through.iter().map(|app| app.text.clone());
+    let people = path.seen_by.iter().map(|person| person.text.clone());
+    let ends = [path.from.id, path.to.id].map(|id| id.to_string());
+    let [from, to] = ends.map(std::iter::once);
+    let words = from.chain(apps).chain(to).chain(people);
+    words.collect::<Vec<_>>().join(" ")
+}
+
 /// All items of a stream.
 macro_rules! all {
     ($call:expr) => {
@@ -111,6 +121,10 @@ fn command(shell: &Shell, line: &str) -> String {
         ["close", pane] => format!("{:?}", shell.pane_closed(number(pane))),
         ["apps"] => format!("{:?}", all!(shell.apps(STREAM_BYTES))),
         ["grants", app] => format!("{:?}", all!(shell.grants(number(app), STREAM_BYTES))),
+        ["paths"] => match all!(shell.paths(STREAM_BYTES)) {
+            Ok(paths) => format!("{:?}", paths.iter().map(path).collect::<Vec<_>>()),
+            Err(err) => format!("{err:?}"),
+        },
         ["revoke", grant] => format!("{:?}", shell.revoke(number(grant))),
         ["start", app] => format!("{:?}", shell.start(number(app))),
         ["stop", launch] => format!("{:?}", shell.stop(number(launch))),

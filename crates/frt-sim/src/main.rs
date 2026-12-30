@@ -1,4 +1,4 @@
-//! Random runs that compare `frt-sync`, `frt-store` and `frt-app` with simple versions of the same rules.
+//! Random runs that compare `frt-sync`, `frt-store`, `frt-app` and others with simple versions of the same rules.
 
 mod app_table;
 mod app_views;
@@ -9,6 +9,7 @@ mod bytes;
 mod crash_copy;
 mod device;
 mod files;
+mod flow;
 mod followed;
 mod hostile;
 mod ipc;
@@ -37,7 +38,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|net] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|net|flow] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -77,10 +78,12 @@ enum Test {
     Shell,
     /// The rules of the sync service with an invented network, compared with a simple model.
     Net,
+    /// Which data could reach whom through apps, compared with marks that spread.
+    Flow,
 }
 
 impl Test {
-    const ALL: [Test; 18] = [
+    const ALL: [Test; 19] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -99,6 +102,7 @@ impl Test {
         Test::UiRuns,
         Test::Shell,
         Test::Net,
+        Test::Flow,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
 
@@ -122,6 +126,7 @@ impl Test {
             Test::UiRuns => "ui-runs",
             Test::Shell => "shell",
             Test::Net => "net",
+            Test::Flow => "flow",
         }
     }
 }
@@ -229,6 +234,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut ui_runs = ui::Counts::default();
     let mut shell_runs = shell::Counts::default();
     let mut net = net::Counts::default();
+    let mut flow = flow::Counts::default();
     let wide = wide_schema();
     let old_copies = test == Test::OldCopies;
     for number in 0..options.runs {
@@ -255,6 +261,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::UiRuns => ui::run(seed, &mut ui_runs),
             Test::Shell => shell::run(seed, &mut shell_runs),
             Test::Net => net::run(seed, &mut net),
+            Test::Flow => flow::run(seed, &mut flow),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
         .map_err(|err| format!("{err}\n\nfailed. Repeat it with: {what} --runs 1 --seed {seed}"))?;
@@ -285,6 +292,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::UiRuns => (ui_runs.steps, ui_runs.all(), ui_runs.too_rare()),
         Test::Shell => (shell_runs.steps, shell_runs.all(), shell_runs.too_rare()),
         Test::Net => (net.steps, net.all(), net.too_rare()),
+        Test::Flow => (flow.steps, flow.all(), flow.too_rare()),
     };
     println!("{total} steps in {:.1?}", start.elapsed());
     for (name, count) in counts {
