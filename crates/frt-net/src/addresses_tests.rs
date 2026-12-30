@@ -109,9 +109,12 @@ fn others_hear_only_what_has_stayed_the_same() {
     let at = |ms| start + Duration::from_millis(ms);
     let mut settling = Settling::new();
     assert_eq!(settling.due(), None);
-    settling.see(1, at(0));
+    // The first ones count soon, because somebody waits for them.
+    settling.see(0, at(0));
+    assert_eq!(settling.take(at(1_000)), Some(0));
+    settling.see(1, at(2_000));
     settling.see(1, at(3_000));
-    assert_eq!(settling.due(), Some(at(5_000)));
+    assert_eq!(settling.due(), Some(at(7_000)));
     settling.see(2, at(4_000));
     assert_eq!(settling.take(at(5_000)), None);
     assert_eq!(settling.take(at(9_000)), Some(2));

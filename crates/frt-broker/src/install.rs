@@ -21,7 +21,7 @@ use frt_sandbox::{
 
 use frt_ipc::Secret32;
 use frt_store::sync::Decision;
-use frt_sync::crypto::{ConnectionKey, PersonKey};
+use frt_sync::crypto::{ConnectionKey, DeviceKey, DeviceSecret, PersonKey};
 use frt_sync::decide::Wish;
 
 use crate::{
@@ -35,7 +35,9 @@ use crate::{
     reconcile::{Start, directory, schema_hash, store_grant},
     serve::{
         BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, StoreStatus,
+        SyncSettings,
     },
+    spaces::{Directory, Spaces},
     state::*,
 };
 
@@ -64,6 +66,11 @@ pub struct Choices {
     pub databases: BTreeMap<String, DatabaseChoice>,
 }
 
+/// The device that a database of this computer is.
+fn own_device(db: &DatabaseRecord) -> DeviceKey {
+    DeviceSecret::from_seed(db.device_seed.0).public()
+}
+
 fn limits_of(app: &AppRecord) -> Limits {
     (app.limits.as_ref()).map_or(Limits::APP_DEFAULT, |l| Limits {
         memory_max_bytes: l.memory,
@@ -83,6 +90,22 @@ pub(crate) enum Work {
     StartStore {
         db: DatabaseId,
         run: u64,
+    },
+    /// The same for the sync service.
+    StartSync {
+        run: u64,
+    },
+    /// The list of members is different from the one in the file.
+    KeepSpaces,
+    /// Somebody wants to join a space, with this request.
+    Admit {
+        db: DatabaseId,
+        request: Vec<u8>,
+    },
+    /// Somebody wants to leave a space.
+    LetGo {
+        db: DatabaseId,
+        request: Vec<u8>,
     },
     /// It is open. Now it needs its rights.
     StoreOpened {
@@ -135,6 +158,10 @@ pub(crate) struct Context {
     pub person: Person,
     /// Whom others see when the sync service connects to them. It alone has the secret key.
     pub connection: ConnectionKey,
+    /// The folder of the sync service.
+    pub sync: PathBuf,
+    /// Who is in which space.
+    pub directory: Arc<Directory>,
     /// Identifies this broker in its offers.
     pub owner: Arc<()>,
     steps: Option<StepHook>,
@@ -175,6 +202,8 @@ pub(crate) struct Manager {
     backlog: VecDeque<Work>,
     /// The last start of each database.
     pub starts: HashMap<DatabaseId, Start>,
+    /// The same of the sync service.
+    pub sync_start: Option<Start>,
 }
 
 impl Deref for Manager {
@@ -204,6 +233,10 @@ impl Broker {
         let sync = disk.home_dir().join("sync");
         directory(&sync)?;
         let connection = connection_key(&sync)?;
+        let own: Vec<_> = (state.databases.iter())
+            .map(|db| (db.id, own_device(db)))
+            .collect();
+        let directory = Directory::new(Spaces::load(disk.broker_dir(), &own));
         let report = StartupChecks::run(&StartupCheckConfig {
             bwrap_path: paths.bwrap_path.clone(),
             launch_bin: Some(paths.launch_bin.clone()),
@@ -228,6 +261,10 @@ impl Broker {
                 steps: steps.clone(),
                 numbers: sequence.clone(),
                 memory: Memory::new(paths.pressure_file.clone(), paths.meminfo_file.clone()),
+                sync: SyncSettings {
+                    directory: Arc::clone(&directory),
+                    network: state.network.clone(),
+                },
             }),
             times,
         )?;
@@ -239,6 +276,8 @@ impl Broker {
             times,
             person,
             connection,
+            sync,
+            directory: Arc::clone(&directory),
             owner: Arc::new(()),
             steps,
             sequence,
@@ -253,17 +292,20 @@ impl Broker {
             rx,
             backlog: VecDeque::new(),
             starts: HashMap::new(),
+            sync_start: None,
         };
         let thread = thread::Builder::new()
             .name("frt-management".into())
             .spawn(move || {
                 manager.work();
-                for start in manager.starts.values() {
+                let starts = manager.starts.into_values().chain(manager.sync_start);
+                let starts: Vec<_> = starts.collect();
+                for start in &starts {
                     start.cancelled.store(true, Ordering::SeqCst);
                 }
                 Stopped {
                     _disk: manager.disk,
-                    starts: manager.starts.into_values().collect(),
+                    starts,
                 }
             })?;
         let broker = Self {
@@ -272,6 +314,7 @@ impl Broker {
             report,
             event_loop,
             processes,
+            directory: Some(directory),
         };
         broker.manage(Manager::startup)?;
         Ok(broker)
@@ -423,6 +466,22 @@ impl Manager {
                 }
                 Work::StartStore { db, run } => self.start_store(db, run),
                 Work::StoreOpened { db, run } => self.store_opened(db, run),
+                Work::StartSync { run } => self.start_sync(run),
+                Work::KeepSpaces => {
+                    if let Err(e) = self.keep_spaces() {
+                        eprintln!("frt-broker: the members of spaces: {e}");
+                    }
+                }
+                Work::Admit { db, request } => {
+                    if let Err(e) = self.admit(db, request) {
+                        eprintln!("frt-broker: a request to join: {e}");
+                    }
+                }
+                Work::LetGo { db, request } => {
+                    if let Err(e) = self.let_go(db, &request) {
+                        eprintln!("frt-broker: a request to leave: {e}");
+                    }
+                }
                 Work::KeepWeight(process) => {
                     if let Err(e) = process.keep_weight() {
                         eprintln!("frt-broker: weight of {}: {e}", process.unit_name());
@@ -450,6 +509,7 @@ impl Manager {
                 // Only the worker itself can do what it waits for.
                 Work::StartStore { db, run } => self.start_store(db, run),
                 Work::StoreOpened { db, run } => self.store_opened(db, run),
+                Work::StartSync { run } => self.start_sync(run),
                 Work::Served { number, result } if number == own => return result,
                 Work::Served { .. } => {}
                 other => self.backlog.push_back(other),
@@ -473,7 +533,12 @@ impl Manager {
             self.finish_schema(db)?;
         }
         self.discard_schema()?;
+        self.keep_spaces()?;
         self.control.publish(grants)
+    }
+
+    pub fn keep_spaces(&self) -> io::Result<()> {
+        self.directory.save(self.disk.broker_dir())
     }
 
     fn discard_schema(&self) -> io::Result<()> {
@@ -483,7 +548,7 @@ impl Manager {
         }
     }
 
-    fn save(&mut self, mut state: BrokerState) -> io::Result<()> {
+    pub fn save(&mut self, mut state: BrokerState) -> io::Result<()> {
         state.generation = self.state.generation;
         self.disk.save(&mut state).map_err(io::Error::other)?;
         self.state = state;
@@ -660,6 +725,7 @@ impl Manager {
                 device_seed,
                 schema_hash: schema_hash(offer.stage.staging_dir())?,
             };
+            (self.directory.lock()).add_database(record.id, own_device(&record));
             reserved.databases.push(record.clone());
             new_db = Some(record);
         }

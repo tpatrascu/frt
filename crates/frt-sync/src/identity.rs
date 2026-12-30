@@ -222,6 +222,8 @@ pub struct SpaceDatabase {
     pub database: String,
     /// Of its `schema.sql`. With another one, the new device could not read the rows.
     pub schema_hash: [u8; 32],
+    /// Of the app on the device that invites, only to tell the user which one is needed.
+    pub version: u64,
 }
 
 /// One-time invitation link/code created by an owner.
@@ -272,6 +274,7 @@ impl Invitation {
         body.text(&database.app);
         body.text(&database.database);
         body.bytes(&database.schema_hash);
+        body.long(database.version);
         body.long(self.expires);
         body.bytes(self.secret.as_bytes());
         let mut out = Writer(Vec::with_capacity(4 + body.0.len()));
@@ -301,6 +304,7 @@ impl Invitation {
                 app: name(&mut rec, MAX_APP_NAME_BYTES)?,
                 database: name(&mut rec, MAX_DATABASE_NAME_BYTES)?,
                 schema_hash: rec.array()?,
+                version: rec.long()?,
             },
             expires: rec.long()?,
             secret: InviteSecret::from_bytes(rec.array()?),
@@ -391,6 +395,8 @@ fn from_base32(text: &str) -> Result<Vec<u8>, Malformed> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JoinRequest {
     pub space: u64,
+    /// Only to see what the space is. This uses up nothing.
+    pub is_look: bool,
     pub cert: DeviceCert,
     pub invite_mac: [u8; 32],
     pub sig_by_device: Signature,
@@ -405,9 +411,15 @@ impl JoinRequest {
         hasher.finalize().into()
     }
 
-    fn signable_bytes(space: u64, cert: &DeviceCert, invite_mac: &[u8; 32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + DeviceCert::ENCODED_LEN + 32);
+    fn signable_bytes(
+        space: u64,
+        is_look: bool,
+        cert: &DeviceCert,
+        invite_mac: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 1 + DeviceCert::ENCODED_LEN + 32);
         out.extend_from_slice(&space.to_le_bytes());
+        out.push(is_look.into());
         out.extend_from_slice(&cert.encode());
         out.extend_from_slice(invite_mac);
         out
@@ -419,16 +431,35 @@ impl JoinRequest {
         device: &DeviceSecret,
         cert: DeviceCert,
     ) -> Result<Self, CryptoError> {
+        Self::sign(invitation, false, device, cert)
+    }
+
+    /// Ask only what the space is, before the user agrees to join.
+    pub fn look(
+        invitation: &Invitation,
+        device: &DeviceSecret,
+        cert: DeviceCert,
+    ) -> Result<Self, CryptoError> {
+        Self::sign(invitation, true, device, cert)
+    }
+
+    fn sign(
+        invitation: &Invitation,
+        is_look: bool,
+        device: &DeviceSecret,
+        cert: DeviceCert,
+    ) -> Result<Self, CryptoError> {
         if cert.device != device.public() {
             return Err(CryptoError::InvalidKey);
         }
         cert.verify()?;
         let secret_hash = invitation.secret_hash();
         let invite_mac = Self::compute_mac(&secret_hash, invitation.space, &cert);
-        let signable = Self::signable_bytes(invitation.space, &cert, &invite_mac);
+        let signable = Self::signable_bytes(invitation.space, is_look, &cert, &invite_mac);
         let sig_by_device = device.sign(DOMAIN_JOIN_REQUEST, &signable);
         Ok(Self {
             space: invitation.space,
+            is_look,
             cert,
             invite_mac,
             sig_by_device,
@@ -438,7 +469,7 @@ impl JoinRequest {
     /// Verify certificate and device signature (without checking the invitation secret yet).
     pub fn verify_signatures(&self) -> Result<(), CryptoError> {
         self.cert.verify()?;
-        let signable = Self::signable_bytes(self.space, &self.cert, &self.invite_mac);
+        let signable = Self::signable_bytes(self.space, self.is_look, &self.cert, &self.invite_mac);
         self.cert
             .device
             .verify(DOMAIN_JOIN_REQUEST, &signable, &self.sig_by_device)
@@ -454,11 +485,12 @@ impl JoinRequest {
         Ok(())
     }
 
-    pub const ENCODED_LEN: usize = 4 + 8 + DeviceCert::ENCODED_LEN + 32 + 64;
+    pub const ENCODED_LEN: usize = 4 + 8 + 1 + DeviceCert::ENCODED_LEN + 32 + 64;
 
     pub fn write_to(&self, out: &mut Writer) {
-        out.length(8 + DeviceCert::ENCODED_LEN + 32 + 64);
+        out.length(8 + 1 + DeviceCert::ENCODED_LEN + 32 + 64);
         out.long(self.space);
+        out.byte(self.is_look.into());
         self.cert.write_to(out);
         out.bytes(&self.invite_mac);
         out.bytes(&self.sig_by_device.0);
@@ -473,12 +505,18 @@ impl JoinRequest {
     pub fn read_from(input: &mut Reader<'_>) -> Result<Self, Malformed> {
         let mut rec = input.record()?;
         let space = rec.long()?;
+        let is_look = match rec.byte()? {
+            0 => false,
+            1 => true,
+            other => return Err(Malformed::InvalidBool(other)),
+        };
         let cert = DeviceCert::read_from(&mut rec)?;
         let invite_mac = rec.array()?;
         let sig_by_device = Signature(rec.array()?);
         rec.end()?;
         Ok(Self {
             space,
+            is_look,
             cert,
             invite_mac,
             sig_by_device,
@@ -540,6 +578,7 @@ pub(crate) fn invitation() -> Invitation {
             app: "Tasks".into(),
             database: "tasks".into(),
             schema_hash: [5; 32],
+            version: 3,
         },
         expires: 1_800_000_000,
         secret: InviteSecret::from_bytes([0x77; 32]),
@@ -624,6 +663,14 @@ mod tests {
         assert!(req.verify(&invite.secret_hash()).is_ok());
         assert_strictly_canonical(&req, JoinRequest::encode, JoinRequest::decode);
 
+        // Nobody can turn a look into joining.
+        let cert = DeviceCert::for_device(&joiner_person, &joiner_device);
+        let mut look = JoinRequest::look(&invite, &joiner_device, cert).unwrap();
+        assert!(look.verify(&invite.secret_hash()).is_ok());
+        assert_strictly_canonical(&look, JoinRequest::encode, JoinRequest::decode);
+        look.is_look = false;
+        assert_eq!(look.verify_signatures(), Err(CryptoError::InvalidSignature));
+
         // Wrong secret hash fails.
         let wrong_hash = invite_secret_hash(&InviteSecret::from_bytes([0x78; 32]));
         assert_eq!(req.verify(&wrong_hash), Err(CryptoError::InvalidMac));
@@ -632,12 +679,17 @@ mod tests {
         let attacker_cert = DeviceCert::for_device(&attacker_person, &attacker_device);
         let mut hijacked = JoinRequest {
             space: req.space,
+            is_look: false,
             cert: attacker_cert,
             invite_mac: req.invite_mac,
             sig_by_device: Signature::default(),
         };
-        let signable =
-            JoinRequest::signable_bytes(hijacked.space, &hijacked.cert, &hijacked.invite_mac);
+        let signable = JoinRequest::signable_bytes(
+            hijacked.space,
+            false,
+            &hijacked.cert,
+            &hijacked.invite_mac,
+        );
         hijacked.sig_by_device = attacker_device.sign(DOMAIN_JOIN_REQUEST, &signable);
         assert!(hijacked.verify_signatures().is_ok());
         assert_eq!(

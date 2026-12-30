@@ -1265,6 +1265,9 @@ dependencies = [
 name = "frt-net"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "frt-ipc",
+ "frt-ipc-gen",
  "frt-sync",
  "getrandom 0.4.4",
  "iroh",

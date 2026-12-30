@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use frt_ipc::{Decoder, EncodeError, Encoder, HandleCursor, HandleSet, Malformed};
 
 use crate::proto::{
-    AppLimits, AppRecord, BrokerState, DatabaseRecord, GrantObject, GrantSource, PublisherRecord,
-    StoredTableGrant,
+    AppLimits, AppRecord, BrokerState, DatabaseRecord, GrantObject, GrantSource, NetworkRecord,
+    PublisherRecord, StoredTableGrant,
 };
 
 /// 8-byte magic header at offset 0 of `broker/state`.
@@ -177,6 +177,10 @@ pub fn empty_broker_state() -> BrokerState {
         apps: Vec::new(),
         databases: Vec::new(),
         grants: Vec::new(),
+        network: NetworkRecord {
+            announce: true,
+            entered: None,
+        },
         layout: Vec::new(),
     }
 }
@@ -213,6 +217,14 @@ pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
         return Err(StateError::InvalidState(
             "next_grant_id must be at least 1".into(),
         ));
+    }
+
+    if let Some(entered) = &state.network.entered
+        && entered.parse::<std::net::SocketAddr>().is_err()
+    {
+        return Err(StateError::InvalidState(format!(
+            "{entered:?} is not an IP address with a port"
+        )));
     }
 
     // Publishers: unique keys.

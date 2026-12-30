@@ -48,6 +48,7 @@ fn default_paths() -> BrokerPaths {
         sibling_bin("frt-launch"),
         sibling_bin("frt-escape"),
         STORE_HOST_BIN,
+        sibling_bin("frt-net"),
     )
 }
 

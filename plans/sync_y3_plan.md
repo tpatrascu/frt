@@ -4,10 +4,10 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to E are done. Members can remove their own devices since phase B
-- **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to G are done. Members can remove their own devices since phase B, and leave by themselves since phase G
+- **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28, and D11 and D12 on 2026-12-29
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
-- **Waiting on you:** the definition of the test on Kubernetes ([phase I](#13-i--two-devices-measurements-and-decision)). `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29
+- **Waiting on you:** nothing. `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29
 
 ## 1. Goal
 
@@ -42,7 +42,7 @@ Two computers that share a space find each other, connect directly and stay equa
 | **F** | Sandbox, broker, starting stores for messages | C, E |
 | **G** | Joining over the network, and energy | F |
 | **H** | Random runs, hostile partners, test network, planted mistakes | A to G |
-| **I** | Two devices on Kubernetes (to be defined), measurements, decision | H |
+| **I** | Two devices on Kubernetes, measurements, decision | H |
 
 C and D/E do not depend on each other.
 
@@ -162,13 +162,15 @@ Enough to write the plans that depend on Y3 before it is built. **Fixed** means 
 
 ```text
 Invite(space, role)            -> Invitation(text)              // valid for 7 days, works once
-Look(text)                     -> Preview { space name, members, size, app, schema fits? } | Refused
-Join(text)                     -> stream Progress { done, total } | WaitingForHome | Joined(space) | Refused
-Leave(space), RemoveMember(space, person)
+Look(text)                     -> Preview { space name, members, rows, app } | Refused | NotReached | Cannot(needs app or version, ...)
+Join(text)                     -> Joining(space) | Cannot(...)      // the rest comes from Away
+Leave(space)                   -> Ok | IsHome | NobodyCan | NobodyKnown
+RemoveMember(space, person)
+Away                           -> { space: how far joining or leaving is }
 Members(space)                 -> [Member { person key, role, devices }]
 SpaceState(space)              -> SpaceState
 SetNetwork(announce, own address), SetPower(battery, visible)
-event MembersChanged(space), SpaceStateChanged(space)   @coalesce
+event MembersChanged(space), SpaceStateChanged(space), StageChanged(space)   @coalesce
 ```
 
 - **`Members` works without a running store.** The store reports the list when it opens and after each change, and the broker keeps the last one.
@@ -211,7 +213,7 @@ SpaceState {
 
 ## 4. Decisions
 
-**All accepted on 2026-12-28.**
+**D1 to D10 were accepted on 2026-12-28, D11 and D12 on 2026-12-29.**
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
@@ -225,6 +227,8 @@ SpaceState {
 | **D8** | **Close connections that nobody needs:** on battery without a visible app after 30 s, then connect every 5 minutes. Otherwise keep them | An idle connection woke up the program more than once per second | Always connected. Faster, but breaks the rule that an idle system sleeps |
 | **D9** | **The service keeps the last signed `Have` of each space.** On a new connection it sends this one, and starts the store only if the other side has something different | Otherwise each contact starts all stores, just to learn that nothing is new | Start them. Simpler |
 | **D10** | **A second device of the same person comes later.** For tests, the second device joins as another person | It needs the person key on both devices and six digits that both sides compare. The digits are safe only if both sides commit before they see them, which `pairing_code` alone does not do. That belongs next to its prompt | Build the pairing without a UI now |
+| **D11** | **Leaving is a signed request.** The device deletes its rows, and the next device of an owner that is online removes it and begins the new epoch. Until then, it is still listed as a member | A device that removes itself would make the key that shuts it out | Any remaining member carries it out. Sooner, but then not only owners remove other people |
+| **D12** | **The test with two devices runs in `kind` on one computer:** two privileged pods with systemd, and a bridge network in which announcements work | Cheap and repeatable. Both share one kernel, so sleep is only imitated by freezing a pod | Virtual machines with KubeVirt. Closer to reality, but slower and with more memory |
 
 ## 5. A — Real keys, contacts and invitations
 
@@ -269,7 +273,7 @@ SpaceState {
 
 1. **Whom:** all devices in `Partners`, at most 32 connections. If there are more, those with the latest contact.
 2. **When:** at once after a start, a change of network, a new contact or an announcement. After a failure again after 1, 2, 4 … s, at most 15 minutes, with a random part so that not everybody comes at the same time.
-3. **Two connections at the same time,** because both sides began: the one that the smaller key began stays.
+3. **Two connections at the same time,** because both sides began: the one that the smaller key began stays. If the partner comes a second time, it has lost the first one, and the new one stays.
 4. **Who may speak:** the connection key must belong to a known contact. The author of a message must be the device that this certificate names. Everything else is dropped before a store hears of it.
 5. **Strangers** may send exactly one `JoinRequest` of at most 4 KiB, and only while an invitation is open. At most 10 per minute from all strangers together. The answer to a wrong one is the same for "no such space", "expired" and "already used". Otherwise the connection is closed without a reason.
 6. **Memory:** at most 4 MB received per connection and 128 MB in total. More is not read.
@@ -308,8 +312,9 @@ SpaceState {
 3. **Continuing** after a break, a restart of either side, or a change of network: from the last part that was saved.
 4. **Power** as in [D8](#4-decisions). `set_power` is a library call, and the UI service will provide the values.
 5. **After sleep** (the clock jumps, or the network changed): start at the beginning of the pauses.
+6. **Leaving** as in [D11](#4-decisions). The request waits until a device of an owner has it, also after a restart. The home and its person cannot leave before the home has moved, which is part of Y4.
 
-**Exit check.** Join with 100,000 rows while the donor writes, with a connection that breaks 20 times. Wrong, expired, used and changed invitations get the same answer. With one idle partner on battery, the service wakes up less than once in 2 s on average over 10 minutes.
+**Exit check.** Join with 100,000 rows while the donor writes, with a connection that breaks 20 times. Wrong, expired, used and changed invitations get the same answer. With one idle partner on battery, the service wakes up less than once in 2 s on average over 10 minutes. A device that leaves while no owner is online is removed once one is.
 
 ## 12. H — Prove that it holds
 
@@ -356,7 +361,7 @@ SpaceState {
 
 ## 13. I — Two devices, measurements and decision
 
-**An automated test on Kubernetes. How it is built is to be defined,** before this phase begins.
+**An automated test on Kubernetes, in `kind`** ([D12](#4-decisions)). Not tried yet: systemd, bubblewrap and Landlock in a pod, and announcements over the bridge. Check these first.
 
 It has to cover, on two devices in one network, without internet access and then with it: install, invite, join, edit on both, sleep and wake up, change the network, kill each process. The same once through a known address with announcements turned off.
 

@@ -316,6 +316,8 @@ Each area is separate, so two forms can be committed independently. Changes by k
 | Rejected | Shows the reason | Handle it |
 | Waiting for `done_when` | Shows "Waiting for Bob and Eva" after two seconds | Draw it differently |
 
+**`Confirmed` can be taken back in one case:** if the home of a space is lost and an owner [names another one](frt_sync.md#65-changing-the-home) without it. The app is told which changes are open again.
+
 **Repeating is off by default.** Whoever switches it on states that the checks in the command are complete. Such a command must have no effects outside of `tx`, because it can run several times. `frt check` lists commands that could be repeated but never check anything.
 
 ### 5.3 Undo

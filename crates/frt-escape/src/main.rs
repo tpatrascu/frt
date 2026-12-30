@@ -5,6 +5,8 @@
 //! - `--full`               Complete App breakout suite + every disallowed syscall `0..=470`.
 //! - `--jit`                App+JIT suite: verifies runtime code gen succeeds and everything else fails.
 //! - `--store`              Store-profile breakout suite: verifies zero network and isolation to `/db`.
+//! - `--sync`               Breakout suite of the sync service, which has UDP and its own folder.
+//! - `--sync-quick`         Without the calls that are not in the list, run at broker startup.
 //! - `--server`             Server-profile self-locked breakout suite: verifies data-dir + UDP/TCP work while other files, execve, forbidden sockets, and disallowed syscalls fail.
 //! - `--server-x32` / `--server-int80`  Self-lock `Profile::Server` then invoke x32 / `int 0x80`.
 //! - `--layer <name>`       Per-layer verification (`namespaces|mounts|landlock|mdwe|seccomp`).
@@ -18,6 +20,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod attacks;
+mod sync;
 mod syscalls;
 
 use std::env;
@@ -33,6 +36,8 @@ enum Mode {
     Full,
     Jit,
     Store,
+    Sync,
+    SyncQuick,
     Server,
     ServerX32,
     ServerInt80,
@@ -61,6 +66,8 @@ fn parse_args() -> Result<(Mode, AttackContext), String> {
             "--full" => mode = Some(Mode::Full),
             "--jit" => mode = Some(Mode::Jit),
             "--store" => mode = Some(Mode::Store),
+            "--sync" => mode = Some(Mode::Sync),
+            "--sync-quick" => mode = Some(Mode::SyncQuick),
             "--server" => mode = Some(Mode::Server),
             "--server-x32" => mode = Some(Mode::ServerX32),
             "--server-int80" => mode = Some(Mode::ServerInt80),
@@ -167,7 +174,7 @@ fn parse_args() -> Result<(Mode, AttackContext), String> {
     }
 
     let mode = mode.ok_or_else(|| {
-        "missing mode (--quick | --full | --jit | --store | --layer <name> | --x32 | --int80 | \
+        "missing mode (--quick | --full | --jit | --store | --sync | --layer <name> | --x32 | --int80 | \
          --limit-threads | --limit-memory | --limit-cpu <ms> | --ordinary-workload | \
          --check-memfd-exec-caveat)"
             .to_owned()
@@ -297,6 +304,19 @@ fn main() {
             attacks::attack_memory(&ctx, Profile::Store, &mut report);
             syscalls::sweep_disallowed_syscalls(Profile::Store, &mut report);
             finish_report("store", report);
+        }
+        Mode::Sync | Mode::SyncQuick => {
+            let mut report = Report::default();
+            report.expect_fail(
+                "env must be empty",
+                env::vars_os().count() != 0,
+                "inherited environment variables",
+            );
+            sync::attack(&ctx, &mut report);
+            if matches!(mode, Mode::Sync) {
+                syscalls::sweep_disallowed_syscalls(Profile::Sync, &mut report);
+            }
+            finish_report("sync", report);
         }
         Mode::Server => {
             let self_exe = env::current_exe().ok();

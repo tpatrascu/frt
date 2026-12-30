@@ -14,14 +14,16 @@ use frt_ipc::{FileFd, Handle};
 use frt_package::{self as pkg, DatabaseDecl, Manifest, format_hex_32};
 use frt_sandbox::{Limits, systemd::StdioMode};
 use frt_store::sync::Decision;
-use frt_sync::crypto::DeviceSecret;
+use frt_sync::crypto::{DeviceSecret, EpochKey};
 use frt_sync::decide::Wish;
+use frt_sync::identity::{DeviceCert, JoinRequest};
+use frt_sync::message::LeaveRequest;
 
-use crate::govern::{self, Missing};
-use crate::grants::DatabaseId;
+use crate::govern::{self, Missing, Signatures};
+use crate::grants::{DatabaseId, now_unix_secs};
 use crate::install::{Context, Manager, Work};
 use crate::person::Person;
-use crate::process::{ExitReason, Process, ProcessTable, spawn_package_store};
+use crate::process::{ExitReason, Process, ProcessTable, spawn_package_store, spawn_sync};
 use crate::proto::{
     store_control::{Call, Reply},
     *,
@@ -126,7 +128,11 @@ pub(crate) fn status(reply: Reply) -> io::Result<()> {
         | Reply::OpenApp(StoreControlOpenAppReply::Ok)
         | Reply::ChangeGrant(StoreControlChangeGrantReply::Ok)
         | Reply::Remove(StoreControlRemoveReply::Removed { .. })
-        | Reply::CreateSpace(StoreControlCreateSpaceReply::Ok) => Ok(()),
+        | Reply::CreateSpace(StoreControlCreateSpaceReply::Ok)
+        | Reply::Package(StoreControlPackageReply::Ok)
+        | Reply::TurnAway(StoreControlTurnAwayReply::Ok)
+        | Reply::Look(StoreControlLookReply::Ok)
+        | Reply::Join(StoreControlJoinReply::Ok) => Ok(()),
         other => Err(io::Error::other(format!("store refused: {other:?}"))),
     }
 }
@@ -195,6 +201,32 @@ impl Context {
         self.step("store started");
         status(self.control.rpc(run, call, self.times.open)?)?;
         self.step("store opened");
+        Ok(process)
+    }
+
+    fn open_sync(
+        &self,
+        processes: &Mutex<ProcessTable>,
+        run: u64,
+        cancelled: &AtomicBool,
+    ) -> io::Result<Arc<Process>> {
+        // Two of them would use the same key and port.
+        let old = processes.lock().unwrap().sync();
+        if let Some(old) = old {
+            old.stop(ExitReason::Closed)?;
+        }
+        let (child, socket, listener) = spawn_sync(&self.paths, &self.sync)?;
+        let process = processes.lock().unwrap().insert_sync(child);
+        let attached = if cancelled.load(Ordering::SeqCst) {
+            Err(io::Error::other("no longer needed"))
+        } else {
+            (self.control).attach_sync(run, process.clone(), socket, listener)
+        };
+        if let Err(e) = attached {
+            process.stop(ExitReason::Closed)?;
+            return Err(e);
+        }
+        self.step("sync started");
         Ok(process)
     }
 }
@@ -285,6 +317,29 @@ impl Manager {
         }
     }
 
+    /// Start the sync service, also on a thread that stays until it ends.
+    pub fn start_sync(&mut self, run: u64) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let before = self.sync_start.take();
+        let (context, processes) = (self.context.clone(), self.processes.clone());
+        let stop = cancelled.clone();
+        let thread = thread::Builder::new()
+            .name("frt-sync-start".into())
+            .spawn(move || {
+                if let Some(before) = before {
+                    let _ = before.thread.join();
+                }
+                match context.open_sync(&processes, run, &stop) {
+                    Ok(process) => process.wait_end(),
+                    Err(e) => context.control.sync_failed(run, e.to_string()),
+                }
+            });
+        match thread {
+            Ok(thread) => self.sync_start = Some(Start { thread, cancelled }),
+            Err(e) => self.control.sync_failed(run, e.to_string()),
+        }
+    }
+
     /// Give a store the rights of the state as it is now. Until then, nobody gets a channel.
     pub fn store_opened(&mut self, db: DatabaseId, run: u64) {
         let state = self.state.clone();
@@ -351,17 +406,101 @@ impl Manager {
                 },
                 other => return Err(io::Error::other(format!("store refused: {other:?}"))),
             };
-            let (op, notices) = govern::sign(&self.person, &device, space, wish, &missing)?;
-            let call = Call::Decide { op, notices };
-            match self.control.rpc(run, call, self.times.command)? {
-                Reply::Decide(StoreControlDecideReply::Saved { number }) => {
-                    return Ok(Decision::Saved { number });
-                }
-                Reply::Decide(StoreControlDecideReply::Again) => {}
-                other => return Err(io::Error::other(format!("store refused: {other:?}"))),
+            let signed = govern::sign(&self.person, &device, space, wish, &missing)?;
+            let decision = self.decide(run, signed)?;
+            if decision != Decision::Again {
+                return Ok(decision);
             }
         }
         Ok(Decision::Again)
+    }
+
+    fn decide(&self, run: u64, signed: Signatures) -> io::Result<Decision> {
+        let Signatures { ops, notices } = signed;
+        let call = Call::Decide { ops, notices };
+        match self.control.rpc(run, call, self.times.command)? {
+            Reply::Decide(StoreControlDecideReply::Saved { number }) => {
+                Ok(Decision::Saved { number })
+            }
+            Reply::Decide(StoreControlDecideReply::Again) => Ok(Decision::Again),
+            other => Err(io::Error::other(format!("store refused: {other:?}"))),
+        }
+    }
+
+    /// A device wants to join a space of this database. The store cannot be trusted, so only the
+    /// invitations that the broker knows itself count.
+    pub fn admit(&mut self, id: DatabaseId, request: Vec<u8>) -> io::Result<()> {
+        let asked = JoinRequest::decode(&request).map_err(io::Error::other)?;
+        let role = (self.directory.lock()).admit(id, &asked, now_unix_secs());
+        let run = self.need_store(id)?;
+        let Some(role) = role else {
+            return self.command(run, Call::TurnAway { request });
+        };
+        // Before the first signature, so that nobody else can use it after a crash.
+        self.keep_spaces()?;
+        let unknown = || io::Error::other("unknown database");
+        let record = find_database(&self.state, &id).ok_or_else(unknown)?;
+        let own = DeviceSecret::from_seed(record.device_seed.0);
+        for _ in 0..MAX_SIGNATURES {
+            let request = request.clone();
+            match self
+                .control
+                .rpc(run, Call::Admit { request }, self.times.command)?
+            {
+                Reply::Admit(StoreControlAdmitReply::Done) => return Ok(()),
+                Reply::Admit(StoreControlAdmitReply::Sign {
+                    number,
+                    adds_member,
+                }) => {
+                    let signed =
+                        govern::admit(&self.person, &own, &asked, role, number, adds_member);
+                    self.decide(run, signed)?;
+                }
+                Reply::Admit(StoreControlAdmitReply::Wrap { epoch, key }) => {
+                    let key = EpochKey::from_bytes(key.0);
+                    let DeviceCert { device, x25519, .. } = asked.cert;
+                    let package =
+                        (self.person).key_package(asked.space, epoch, &key, device, x25519);
+                    let package = package.map_err(io::Error::other)?.encode();
+                    return self.command(run, Call::Package { package });
+                }
+                other => return Err(io::Error::other(format!("store refused: {other:?}"))),
+            }
+        }
+        // The device asks again.
+        Err(io::Error::other("own changes were always faster"))
+    }
+
+    /// A device has asked to be removed. Every owner's device hears that, and the first one does it.
+    pub fn let_go(&mut self, id: DatabaseId, request: &[u8]) -> io::Result<()> {
+        let request = LeaveRequest::decode(request).map_err(io::Error::other)?;
+        request.verify().map_err(io::Error::other)?;
+        let LeaveRequest {
+            space,
+            person,
+            device,
+            ..
+        } = request;
+        let me = self.person.key();
+        let wish = {
+            let spaces = self.directory.lock();
+            let members = spaces.members(id, space).unwrap_or_default();
+            let can = members
+                .iter()
+                .any(|member| member.person == me && (member.role.is_owner() || me == person));
+            let member = members.iter().find(|member| member.person == person);
+            match member {
+                Some(member) if can && member.devices.contains(&device) => {
+                    if member.devices.len() > 1 {
+                        Wish::RemoveDevice { person, device }
+                    } else {
+                        Wish::RemoveMember { person }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        };
+        self.govern(id, space, &wish).map(drop)
     }
 
     fn installed_apps(&self, run: u64) -> io::Result<Vec<AppGrant>> {

@@ -1,6 +1,6 @@
 # FRT: synchronization, V1
 
-**Status:** draft for discussion, 2026-12-23. Steps Y1 and Y2 are built and verified. Y3 (network transport) is [in progress](../plans/sync_y3_results.md); later steps are not yet implemented.
+**Status:** draft for discussion, 2026-12-23. Steps Y1 and Y2 are built and verified. Y3 (network transport) is [in progress](../plans/sync_y3_results.md); later steps are not yet implemented. What is marked with **(Y4)** is [decided](../plans/sync_y4_plan.md#4-decisions) since 2026-12-29, but not built.
 **Belongs to:** the [runtime design](frt_design_v1.md), section 11.
 **Based on:** measurements with fdb at commit `0f5f564` ([appendix A](#appendix-a-measurements-and-tests)). The facts that ordered changes rely on were checked again at `7017bb2` ([plan](../plans/sync_two_stores_plan.md#2-what-was-checked-beforehand)). Step Y1 is built and measured with fdb `8366dba` ([results](../plans/sync_two_stores_results.md)). Step Y2 is built and measured with fdb `c29dba3b` and verified at `40fd52cf` ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)).
 **Waiting on you:** nothing. Your decisions are in [section 14](#14-decided).
@@ -39,6 +39,8 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 | **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change. If this happens unnoticed, for example because a disk lost its last commits, the [exchange](#51-one-rule-for-everything) detects it |
 
 **Invitation.** An owner creates a link or code with the space, their address and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
+
+**Names (Y4).** People choose their own name. It travels as a card that is signed with the key of the person, and the card with the highest number counts. A name is only a claim, so each user can give another person a different one, which only this user sees and which counts more. An owner names the space, with an entry in the log.
 
 ## 4. Keys
 
@@ -81,7 +83,7 @@ Send  { envelopes, log entries }
 Need  { object hash, range }
 ```
 
-`Have` is sent at the start and after each batch that was **saved**. It is therefore also the receipt. If a connection breaks, the next `Have` shows exactly what is missing. Nothing is sent twice for long, and duplicates have no effect, because the numbers are stored in the same transaction as the change.
+`Have` is sent at the start and after each batch that was **saved**. It is therefore also the receipt for the partner that gets it. All others learn it from [signed receipts](#52-who-connects-to-whom). If a connection breaks, the next `Have` shows exactly what is missing. Nothing is sent twice for long, and duplicates have no effect, because the numbers are stored in the same transaction as the change.
 
 **Nothing is sent before it is safely on disk.** Otherwise a power failure could take back a change that others already have, and its number would be given out again.
 
@@ -89,7 +91,9 @@ Need  { object hash, range }
 
 In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
-**Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. The same is true for contacts, up to 32 in a message.
+**Any member's device can pass on messages of others (Y4).** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. Until Y4, the home takes changes only from their author. For contacts, passing on is built, with up to 32 in a message.
+
+**Changes of others are kept until they are in the log (Y4),** so that they reach the home even if their author leaves right away. The limits are 64 MB per space and 16 MB per author. Beyond them, a change is passed on to connected partners, but not kept. After a change of the epoch, kept changes with the old key are deleted, and their author encrypts them again.
 
 **A removal in the log names the tag of its new key.** A device takes a key only if it has this tag, so it does not matter who sends it. The one who decides keeps the key in the transaction of the removal, and gives it to the home together with the removal. The home orders the removal only when it has the key. From then on, whoever sees in a `Have` that a partner lacks the key of the next epoch sends it, also after weeks. If two people remove somebody at the same time, there are two epochs, one after the other.
 
@@ -106,14 +110,15 @@ In a model with 10,000 random runs in which the home went back to an older copy,
 
 **Large spaces.** A space can have hundreds of members. The design aims at 500 people with 1,000 devices. Nobody can then be connected to everybody, least of all the home, if it is a laptop:
 
-- **Each device keeps about six partners per space,** chosen at random among those online, plus one on the same network if there is one. New messages go to all partners that lack them. With six partners each, about four steps reach 1,000 devices.
-- **This needs no new protocol.** Every device can already pass on messages, and `Have` prevents sending anything twice for long.
+- **Each device has six partners per space, and at most eight (Y4),** chosen at random among those online, plus one on the same network if there is one. The home takes up to 32. Spaces with up to 9 devices connect everybody. New messages go to all partners that lack them.
+- **Why six:** in a simulation with 1,000 devices, of which a third was online, everybody was reached in at most five steps, in all of 300 spaces. If a third of the online devices disappeared at once, that still held for 266 of 300, but with four partners only for 79. Without the upper limit, single devices had three times the work of the others ([numbers](../plans/sync_y4_plan.md#2-what-was-checked-beforehand)).
+- **Passing on needs no new kind of message,** and `Have` prevents sending anything twice for long.
 - **`seen` contains only what has changed** since the last `Have`. The complete list for 1,000 devices would be about 12 KB.
-- **Receipts are collected.** A device passes on the highest numbers it knows of all others, not one message for each.
+- **Each receipt is signed by its device (Y4).** It says up to which entry of the log this device has saved everything. Others pass it on, but cannot invent one. Otherwise, a single stolen device could make others delete their log too early, or show "Bob has it". In spaces with up to 32 devices, receipts go out with each `Have`. In larger ones, new ones are sent once a minute, and every five minutes on battery. By calculation, that is 2.7 KB/s for 333 devices online, instead of 1.3 MB/s with every batch.
 - **The home should be a device that is usually on.** Without it, everybody continues to work, but nothing is *Confirmed*. With a laptop as home, that affects hundreds of people. A desktop computer of a member is enough, a server is not required.
 - **Load:** if 500 people make one change per minute each, that is about 8 per second. A device can catch up about 12,000 entries per second in my test, without checking signatures.
 
-None of this is tested with more than a few copies in one process.
+None of this is tested with real connections and more than a few copies. The simulation had no times and no losses.
 
 ### 5.3 Finding and connecting
 
@@ -136,7 +141,7 @@ If two devices are both behind routers in different places, neither 1 nor 2 work
 - Own changes are collected for about 50 ms and sent together. While an app of this database is visible, they are sent at once, but on average not more often than that: after 20 in a row, the others wait again.
 - Without connections, attempts become rarer: after 1, 2, 4 seconds and so on, up to every 15 minutes. A change of network starts again at the beginning.
 - One connection per device, for all spaces and databases.
-- On battery and without a visible app, once every few minutes is enough. The user can change this per space.
+- **On battery and without a visible app,** a connection ends after 30 seconds without use, and the devices connect again every 5 minutes. A change made in between waits until then. As soon as the user sees an app with a shared space, everything is connected again. A copy that is being joined, and somebody who waits for an answer, count as use.
 
 ## 6. Ordered changes
 
@@ -157,7 +162,11 @@ frt_new_keys (space, space_tag, key)                                -- keys of o
 frt_removals (space, device, notice)                                -- what a removed device is told
 frt_refused (space, number, reason)                                 -- own changes that finally did not apply
 frt_contacts (space, device, contact)                               -- where each device can be reached
-frt_receipt (space, device, log_number, seen)                       -- what other devices have saved (Y4)
+frt_receipt (space, device, log_number, round, sig)                 -- newest signed receipt of each device (Y4)
+frt_carried (space, device, number, envelope)                       -- changes of others that are not in the log yet (Y4)
+frt_terms   (space, term, home, after_number, record)               -- which home gave out which numbers (Y4)
+frt_not_applied (space, device, number)                             -- did not apply, until the author has confirmed the entry (Y4)
+frt_cards   (space, person_key, name, number, sig)                  -- names that people have chosen (Y4)
 ```
 
 ### 6.2 The home
@@ -223,11 +232,31 @@ The user sees a conflict with both values, in the app or, if it is closed, in th
 
 ### 6.5 Changing the home
 
-Only an owner can name a new home, by a signed entry with a higher term. Devices follow the highest term they have seen. Entries of the old home that the new one does not have become unconfirmed changes of their authors again, and are sent again.
+This comes with Y4. Until then, the home of a space stays where it is.
 
-If two owners name different homes at the same time, the one with the higher key wins, by a fixed rule. The other owner sees that.
+**Only an owner can name a new home,** with a signed record of its own and not with an entry in the log, because a home that is gone cannot order an entry any more:
 
-**Which device should it be?** The one that is reachable most of the time. The UI service suggests one and shows when the home has been unreachable for long.
+```text
+NewHome { space, term, home, after: (number, hash)?, owner }        // signed by the owner
+```
+
+Everybody passes it on and follows the highest term they have seen. Each entry is checked with the key of the home of its term. If two owners name different homes at the same time, the one with the higher key wins, by a fixed rule. The other owner sees that.
+
+| | Planned | Without the old home |
+| --- | --- | --- |
+| When | The old home can still be asked | It is broken, lost or unreachable |
+| How | It stops giving out numbers and signs its last one, which becomes `after`. The new home begins when it has this entry | `after` is empty. The new home collects for 60 s from everybody it can reach, and begins after the longest log that the old home has signed |
+| Loses | Nothing | Changes that others have seen as *Confirmed* can be open again. The owner sees how many that may be, and has to agree first |
+
+**Whoever has more entries of the old term than the new home does not undo them.** That would need the old rows of every confirmed change, forever, and make the log about twice as large. Instead, the device:
+
+1. gives the envelopes of these entries to the new home. They still have the signatures of their authors, so they get a new place in the order,
+2. compares its copy with that of the new home and replaces what is different, as after a [long absence](#9-joining-leaving-long-absence),
+3. puts its own changes among them back into the outbox. Apps and the user are told that these are open again.
+
+An old home that comes back does the same, and orders nothing any more.
+
+**Never automatically.** If the home and the others only cannot reach each other, both parts would continue, and the space would be split. The user sees after 60 s that the home cannot be reached. After 7 days, the owner gets a suggestion: the device that was online most in the last 14 days, and preferably not on battery.
 
 ## 7. Merging
 
@@ -257,7 +286,7 @@ The app does not see these tables. The schema says `labels sync merge set`, and 
 ### 7.2 Time and cleaning up
 
 - **The clock** is a hybrid of time and counter: at least the own time, and always higher than everything seen so far. If a device is an hour ahead, it wins for up to an hour. Values more than five minutes in the future are refused until that time has come.
-- **Cleaning up:** when all devices have received a value and a newer one, the older row can go. The receipts say when that is the case.
+- **Cleaning up:** when all devices have received a value and a newer one, the older row can go. For that, receipts also have to cover merged data, which comes with Y5.
 
 ### 7.3 Text
 
@@ -304,13 +333,28 @@ Importing in **5,000-row portions** (small tables first) keeps concurrent writes
 
 **The copy waits in a file on both sides.** The donor writes the encrypted copy to `frt_copy` and drops its slot at once, so a slow joiner never holds back its log. Then it sends parts of up to 1 MiB. The joiner asks for each one with its position, and the donor checks before each one that the joiner is still a member. The joiner saves the same bytes in `frt_join_<space>`, and fdb loads them from there while more arrive. After a broken connection or a restart, the joiner continues where its file ends. If the donor was restarted, its copy is a new one, and the joiner begins anew. A donor makes at most 5 copies per hour for the same device. It has one copy at a time, and deletes it at the end, after an hour without a request, and when it opens the database.
 
+**Looking comes first.** The same request can only ask what the space is: how many members and rows it has. The names of the space and the app are in the invitation. Looking uses up nothing. If the app is missing, or has another schema, the device says so before it asks anybody.
+
+**A stranger hears nothing else.** While an invitation is open, the service accepts connections of unknown devices, at most a few at a time, and only a request to join. It gets the same short "no" for an invitation that is unknown, changed, expired or used, without a message of the store, whose size or signature could tell the reason. The broker keeps its own list of invitations with their roles, and signs for a new member only if the request fits one of them. So a store cannot invite anybody by itself.
+
+**A new member is known only after it has said how to reach it.** Until then, it comes with its invitation again on each new connection.
+
 **If the owner who invites is not the home,** the invitation counts only after the home has confirmed the new device. Until then the joiner is told to wait, and asks again. The same device can ask as often as it wants, and always gets the current key.
 
 **Removing.** An owner removes a person or a device with a signed entry in the log, which begins a new epoch. **Members remove their own devices without an owner,** for example a stolen laptop. The home and its person cannot be removed before the home has moved. Each removed device is told with a signed `RemovedNotice`. The removed device deletes the space's rows in 5,000-row portions (leaving other spaces intact) when it learns about it. It could refuse, so local deletion is tidiness while epoch rotation and membership checks enforce protection.
 
+**Leaving** is a signed request, because a device that removed itself would make the very key that shuts it out. It deletes its rows at once, and keeps only what it needs to deliver the request, also after a restart. The next device of an owner that is online removes it, or another device of the same person. That begins the new epoch. Until then, it is still listed as a member. If the device that has invited it does not know it yet, it shows its invitation once more. The home and its person cannot leave before the home has moved, and neither can the last owner.
+
+- **Own changes that nobody has yet are lost.** Whoever shows this to the user should say so.
+- **It is final.** After leaving or a removal, the same database of a device cannot come back into the same space, because the key of a device counts only once in a space. Another device of the person can.
+
 **In large spaces, *Received by everyone* is rarely reached,** because somebody is always on holiday. The user therefore sees "received by 312 of 340", and a command can name the people it waits for instead of everyone.
 
-**Long absence.** Log entries stay until every device has them. A lost laptop would keep them forever, so after 30 days or 100 MB, a device is marked as absent. The log is shortened, and *Received by everyone* no longer waits for it. If it returns, it joins again. Its own unconfirmed changes are kept and sent afterwards.
+**Long absence (Y4).** Log entries stay until every device has confirmed them. A lost laptop would keep them forever, so a device counts as absent after 30 days without a receipt, or when it is 100 MB behind. *Received by everyone* no longer waits for it.
+
+**Each device shortens its log on its own,** by this one rule and without an agreement. The last 1,000 entries always stay. If two devices decide differently, one can still help with entries, and the other with a copy.
+
+**Coming back.** If no partner has the missing entries any more, the device gets a new copy, as when joining. It compares it with its own in portions, and writes only what is different, so live queries see only real changes. Its own unconfirmed changes stay in the outbox and are sent afterwards, encrypted with the current key. For each change that it had already sent, the user can see what became of it.
 
 ## 10. Large objects
 
@@ -331,7 +375,7 @@ A row contains a hash, not the content ([store](frt_store.md#9-large-objects)). 
 
 For each space, the store keeps a homomorphic multiset hash (`LtHash16`: 1,024 x `u16` lanes = 2 KiB state, expanded per row with BLAKE3 XOF, summarized into a 32-byte digest) of all confirmed rows and updates it incrementally with each change (2.35 µs per row; 23.5 ms for 10,000 inserts). Unlike plain XOR, `LtHash16` resists linearization and Wagner-style subset collisions. `Have` contains this 32-byte digest for a certain log number. If the authenticated home presents the same verified `HomeCheckpoint` and a different digest, something is wrong: a bug or a damaged disk.
 
-The user then sees "Your copy of Project X differs from Bob's". Two devices find the rows in question by comparing sums of ever smaller ranges of keys. The copy can then be loaded again.
+The user then sees "Your copy of Project X differs from Bob's". Two devices find the rows in question by comparing sums of ever smaller ranges of keys. The copy can then be loaded again, in the same way as after a [long absence](#9-joining-leaving-long-absence). Finding the rows and loading again come with Y4.
 
 For merged data, the comparison is only possible when both have seen the same messages.
 
@@ -344,7 +388,8 @@ Apps are hostile, members are trusted within their role. But a device can be sto
 | Change something without the role | Every device refuses it |
 | Send a change in Ana's name | The signature does not match |
 | Send different things to Ana and Bob | Ordered changes: only the home decides, and the hashes show a difference. Merged data: the next exchange finds two envelopes with the same number. The author is blocked, and the owner is informed |
-| As home, delay or leave out changes | Possible. The author sees that a change stays unconfirmed. An owner can move the home |
+| As home, delay or leave out changes | Possible. The author sees that a change stays unconfirmed. An owner can move the home (Y4) |
+| Invent receipts of others (Y4) | The signature does not match. A device can lie only about itself |
 | Flood the space | Limits per device. The owner can remove it |
 | Stop all devices with one short change to many long rows | The change [does not apply](#64-which-changes-conflict) |
 | Read data that they may see, and pass it on | Cannot be prevented |
@@ -356,9 +401,9 @@ Step 2 of the [runtime design](frt_design_v1.md#13-order-of-work), then parts of
 | Step | Content | Done when |
 | --- | --- | --- |
 | **Y1**, done ([plan](../plans/sync_two_stores_plan.md), [results](../plans/sync_two_stores_results.md)) | Exchange and ordered changes between two stores in one test program, without network or encryption | After 10,000 random runs with crashes, lost and doubled messages, all copies are equal |
-| **Y2**, done ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)) | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do) is a test (10/10 pass), 10,000 `fdb` + 200,000 memory Y2 runs pass, 16/16 planted mistakes caught |
-| **Y3** | Sync service with iroh: local network, known addresses | Two devices synchronize without any other computer, in an automated test on Kubernetes (to be defined) |
-| **Y4** | Receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
+| **Y2**, done ([plan](../plans/sync_y2_plan.md), [results](../plans/sync_y2_results.md)) | Identity, signatures, encryption, joining, removing | Each line of [section 12](#12-what-a-hostile-member-can-do), except those for Y4, is a test (10/10 pass), 10,000 `fdb` + 200,000 memory Y2 runs pass, 16/16 planted mistakes caught |
+| **Y3** ([plan](../plans/sync_y3_plan.md), [results](../plans/sync_y3_results.md)) | Sync service with iroh: local network, known addresses. Joining and leaving over the network | Two devices synchronize without any other computer, in an automated test on Kubernetes |
+| **Y4** ([plan](../plans/sync_y4_plan.md)) | Passing on changes of others, names, receipts, absent devices, comparing copies, moving the home, large spaces | A device that was off for 60 days returns without losing its own changes. In a simulation with 1,000 devices, of which a third is online, a change reaches all of these within seconds, and no device sends more than its share |
 | **Y5** | Merging, algorithms in an app, large objects | Counters, sets, fields and the order of lists are equal after every order of messages |
 | **Y6** | Joint approval, moving between spaces, text | Killing a process at any step never leads to different results |
 
@@ -371,6 +416,12 @@ Y1 was the riskiest part. The design held, with one new rule: a [limit for the r
 - A space can have hundreds of members.
 - The first app uses only ordered changes. Counters, labels, fields and the order of lists follow, text comes last.
 - If all devices and the recovery code are lost, private data is lost too.
+- A device leaves a space by asking, and an owner's device carries it out.
+- An owner can move the home without the old one, after a warning. It never moves automatically.
+- Receipts are signed by each device, and each device shortens its log on its own.
+- People choose their own names, and each user can give others a private one.
+
+The details are in the decisions of [Y3](../plans/sync_y3_plan.md#4-decisions) and [Y4](../plans/sync_y4_plan.md#4-decisions).
 
 ## Appendix A: measurements and tests
 

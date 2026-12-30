@@ -736,7 +736,7 @@ async fn own_addresses_are_told_once_they_are_stable() {
     };
     assert_eq!(addresses.first(), Some(&entered));
     assert!(addresses[1..].iter().all(|address| address.port() == port));
-    assert!(begin.elapsed() >= crate::addresses::STABLE);
+    assert!(begin.elapsed() >= crate::addresses::FIRST);
     let more = timeout(Duration::from_secs(1), events.recv()).await;
     assert!(more.is_err(), "{more:?}");
 }

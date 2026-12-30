@@ -380,6 +380,8 @@ impl There {
             program("frt-launch"),
             program("frt-escape"),
             program("frt-store-host"),
+            // No space has a second device here.
+            "frt-net",
         );
         let folder = folder.to_owned();
         let started = on_lasting_thread(move || {

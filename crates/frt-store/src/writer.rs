@@ -41,6 +41,9 @@ const MAX_WAITING: usize = 32;
 /// The size of the database is looked up again after at most so many written bytes.
 const MAX_UNMEASURED_BYTES: u64 = 16 << 20;
 
+/// Apps wait for a signature at most this long. The broker needs about one millisecond for it.
+const SIGNING_TIME: Duration = Duration::from_millis(100);
+
 /// How often a batch is saved again because somebody began to follow its table meanwhile.
 const MAX_RACES: usize = 3;
 
@@ -62,13 +65,19 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Queues {
     waiting: BTreeMap<Source, VecDeque<Job>>,
     turns: Turns,
+    /// Until then, no app may change anything: somebody signs a decision with the next number of
+    /// this device, and each own change would take it.
+    signing_until: Option<Instant>,
     closing: bool,
 }
 
 impl Queues {
     /// The next job. [`Turns::end`] must be called after it.
     fn next(&mut self) -> Option<(Source, Job)> {
-        let source = self.turns.next(self.waiting.keys().copied())?;
+        self.signing_until = self.signing_until.filter(|until| Instant::now() < *until);
+        let is_signing = self.signing_until.is_some();
+        let may = |source: &Source| !(is_signing && matches!(source, Source::App(_)));
+        let source = (self.turns).next(self.waiting.keys().copied().filter(may))?;
         let jobs = self.waiting.get_mut(&source)?;
         let job = jobs.pop_front();
         if jobs.is_empty() {
@@ -115,6 +124,7 @@ impl Writer {
             queues: Mutex::new(Queues {
                 waiting: BTreeMap::new(),
                 turns: Turns::new(limits.batch_time),
+                signing_until: None,
                 closing: false,
             }),
             work: Condvar::new(),
@@ -154,7 +164,14 @@ impl Writer {
         let mut queues = lock(&self.queues);
         while !queues.closing && !self.own.must_reopen() {
             let Some((source, job)) = queues.next() else {
-                queues = (self.work.wait(queues)).unwrap_or_else(|err| err.into_inner());
+                queues = match queues.signing_until {
+                    Some(until) => {
+                        let left = until.saturating_duration_since(Instant::now());
+                        let waited = self.work.wait_timeout(queues, left);
+                        waited.unwrap_or_else(|err| err.into_inner()).0
+                    }
+                    None => (self.work.wait(queues)).unwrap_or_else(|err| err.into_inner()),
+                };
                 continue;
             };
             drop(queues);
@@ -176,6 +193,17 @@ impl Writer {
         let waiting = std::mem::take(&mut queues.waiting);
         drop(queues);
         drop(waiting);
+    }
+
+    /// Somebody gets the next number of this device to sign a decision with it. Only for the thread
+    /// that writes, so that nothing comes in between.
+    pub(crate) fn signing_begins(&self) {
+        lock(&self.queues).signing_until = Some(Instant::now() + SIGNING_TIME);
+    }
+
+    pub(crate) fn signing_ends(&self) {
+        lock(&self.queues).signing_until = None;
+        self.work.notify_one();
     }
 
     /// Wake even an idle writer. Only the owner of the store may join the thread.

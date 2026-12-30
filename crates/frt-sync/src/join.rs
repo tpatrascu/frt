@@ -217,8 +217,8 @@ pub fn redeem_invitation<T: Tx>(
     let response = match step {
         Admission::Answer(response) => response,
         Admission::Key(key) => key.answer(owner_secret)?,
-        // The rules did not allow it.
-        Admission::Admit(_) => JoinResponse {
+        // The rules did not allow it, or it did not ask to join.
+        Admission::Admit(_) | Admission::Look { .. } => JoinResponse {
             space: session.member().space,
             status: JoinStatus::Refused,
             home: session.member().meta(tx)?.home,
@@ -299,6 +299,15 @@ fn remove<T: Tx>(
 ///
 /// Returns the total number of shared table rows deleted.
 pub fn purge_removed_space(store: &FdbStore, space: u64) -> Result<u64> {
+    purge_space(store, space, &mut |_, _| Ok(()))
+}
+
+/// The same, with a call after each portion, which gets the number of its rows and can stop it.
+pub fn purge_space(
+    store: &FdbStore,
+    space: u64,
+    on_portion: &mut dyn FnMut(TableNo, usize) -> Result<()>,
+) -> Result<u64> {
     let mut deleted = 0u64;
     for (no, _) in store.schema().tables() {
         loop {
@@ -307,6 +316,7 @@ pub fn purge_removed_space(store: &FdbStore, space: u64) -> Result<u64> {
             if n == 0 {
                 break;
             }
+            on_portion(no, n)?;
         }
     }
     store.purge_space_metadata(space, JOIN_PORTION_ROWS)?;

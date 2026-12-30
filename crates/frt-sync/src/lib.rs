@@ -19,6 +19,7 @@ pub mod join;
 pub mod limits;
 pub mod message;
 pub mod ordered;
+pub mod outside;
 pub mod rows;
 pub mod schema;
 pub mod snapshot;

@@ -228,6 +228,21 @@ impl<W: Copy> StoreLife<W> {
         }
     }
 
+    /// Somebody has just used the store without a channel or a call, so its idle time begins again.
+    pub fn touched(&mut self, run: u64, now: Instant) {
+        if run == self.run
+            && let State::Running { unused, .. } = &mut self.state
+        {
+            *unused = unused.map(|_| now);
+        }
+    }
+
+    /// Whether anybody waits for it.
+    #[must_use]
+    pub fn is_awaited(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// Do what is due.
     pub fn tick(&mut self, now: Instant) -> Vec<Action<W>> {
         let late = self.waiting.extract_if(.., |(_, until)| *until <= now);
@@ -270,6 +285,95 @@ impl<W: Copy> StoreLife<W> {
         if now.saturating_duration_since(since) >= self.rules.healthy {
             self.failures = 0;
         }
+    }
+}
+
+/// The sync service. It has the same starts, ends and pauses as a store, but one reason to run that
+/// lasts: that somebody else can have something for this computer. When that is over, it runs for the
+/// idle time of a store, so that others still hear of the last changes.
+#[derive(Debug)]
+pub struct SyncLife {
+    life: StoreLife<()>,
+    wanted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncAction {
+    Start(u64),
+    /// Close its channel. Then it says goodbye to everybody and ends by itself.
+    Stop(u64),
+}
+
+impl SyncLife {
+    #[must_use]
+    pub fn new(rules: Rules, numbers: Arc<AtomicU64>) -> Self {
+        Self {
+            life: StoreLife::new(rules, numbers),
+            wanted: false,
+        }
+    }
+
+    /// Everything else that a store has too.
+    #[must_use]
+    pub fn life(&self) -> &StoreLife<()> {
+        &self.life
+    }
+
+    pub fn want(&mut self, wanted: bool, now: Instant) -> Vec<SyncAction> {
+        self.wanted = wanted;
+        self.go_on(vec![], now)
+    }
+
+    /// It works now.
+    pub fn ready(&mut self, run: u64, now: Instant) -> Vec<SyncAction> {
+        let actions = self.life.ready(run, now);
+        self.go_on(actions, now)
+    }
+
+    /// See [`StoreLife::failed`].
+    pub fn failed(&mut self, run: u64, reason: String, now: Instant) -> Vec<SyncAction> {
+        let actions = self.life.failed(run, reason);
+        self.go_on(actions, now)
+    }
+
+    /// See [`StoreLife::closed`].
+    pub fn closed(&mut self, run: u64, now: Instant) -> Vec<SyncAction> {
+        let actions = self.life.closed(run, now);
+        self.go_on(actions, now)
+    }
+
+    /// See [`StoreLife::ended`].
+    pub fn ended(&mut self, run: u64, reason: &str, now: Instant) -> Vec<SyncAction> {
+        let actions = self.life.ended(run, reason, now);
+        self.go_on(actions, now)
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Vec<SyncAction> {
+        let actions = self.life.tick(now);
+        self.go_on(actions, now)
+    }
+
+    #[must_use]
+    pub fn next_due(&self) -> Option<Instant> {
+        self.life.next_due()
+    }
+
+    fn go_on(&mut self, mut actions: Vec<Action<()>>, now: Instant) -> Vec<SyncAction> {
+        const FOREVER: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
+        match self.life.phase() {
+            Phase::Running => self.life.used(self.life.run(), self.wanted, now),
+            _ if !self.wanted => drop(self.life.withdraw(|()| true)),
+            _ if !self.life.is_awaited() => {
+                actions.extend(self.life.request((), now + FOREVER, now));
+            }
+            _ => {}
+        }
+        let actions = actions.into_iter().filter_map(|action| match action {
+            Action::Start(run) => Some(SyncAction::Start(run)),
+            Action::Stop(run) => Some(SyncAction::Stop(run)),
+            Action::Serve(..) | Action::Refuse(()) => None,
+        });
+        actions.collect()
     }
 }
 

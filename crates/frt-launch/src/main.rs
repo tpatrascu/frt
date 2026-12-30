@@ -7,7 +7,7 @@
 //! 3. `PR_SET_MDWE(PR_MDWE_REFUSE_EXEC_GAIN)` (unless `--profile app-jit`)
 //! 4. Seccomp Filter 1 (`SECCOMP_FILTER_FLAG_NEW_LISTENER` when `--boot-fd` is set)
 //! 5. Send listener FD over `--boot-fd`, wait for broker ack, close both FDs
-//! 6. Seccomp Filter 2 (blocking `sendmsg` and `seccomp` for apps, `seccomp` for stores)
+//! 6. Seccomp Filter 2 (blocking `sendmsg` and `seccomp` for apps, `seccomp` for services)
 //! 7. `execve(target, target_argv, [NULL])` with an empty environment
 //!
 //! No code of the target binary runs until all restrictions are active.
@@ -85,7 +85,7 @@ fn parse_args() -> Result<LaunchArgs, String> {
                     .and_then(|v| v.into_string().ok())
                     .ok_or_else(|| "missing value for --profile".to_owned())?;
                 let parsed = Profile::parse(&val).ok_or_else(|| {
-                    format!("unknown profile `{val}` (expected app|app-jit|store)")
+                    format!("unknown profile `{val}` (expected app|app-jit|store|sync)")
                 })?;
                 if parsed == Profile::Server {
                     return Err(

@@ -32,6 +32,10 @@ pub enum Profile {
     /// program execution (`execve`/`execveat` denied), no other files, no Unix/packet sockets,
     /// and `PR_SET_MDWE` enabled.
     Server,
+    /// The sync service (`frt-net`): UDP to other devices and questions about the own network
+    /// (`NETLINK_ROUTE`), its own small folder at `/sync`, and nothing else. No TCP, no other
+    /// sockets, and it can send handles to nobody, because its channels do not accept any.
+    Sync,
 }
 
 impl Profile {
@@ -40,7 +44,7 @@ impl Profile {
     #[must_use]
     pub const fn mdwe(self) -> bool {
         match self {
-            Self::App | Self::Store | Self::Server => true,
+            Self::App | Self::Store | Self::Server | Self::Sync => true,
             Self::AppJit => false,
         }
     }
@@ -53,10 +57,11 @@ impl Profile {
             Self::AppJit => "app-jit",
             Self::Store => "store",
             Self::Server => "server",
+            Self::Sync => "sync",
         }
     }
 
-    /// Parse a CLI profile name (`app`, `app-jit`, `store`, `server`).
+    /// Parse a CLI profile name (`app`, `app-jit`, `store`, `server`, `sync`).
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
@@ -64,6 +69,7 @@ impl Profile {
             "app-jit" => Some(Self::AppJit),
             "store" => Some(Self::Store),
             "server" => Some(Self::Server),
+            "sync" => Some(Self::Sync),
             _ => None,
         }
     }
@@ -83,6 +89,7 @@ pub enum SyscallGroup {
     Bootstrap,
     StoreFiles,
     ServerNet,
+    SyncNet,
 }
 
 impl SyscallGroup {
@@ -100,6 +107,7 @@ impl SyscallGroup {
             Self::Bootstrap => "Launcher bootstrap (blocked in Filter 2)",
             Self::StoreFiles => "Store database I/O and handle creation",
             Self::ServerNet => "Server UDP and TCP networking",
+            Self::SyncNet => "UDP to other devices, and the own folder",
         }
     }
 }
@@ -112,7 +120,7 @@ pub enum SyscallRule {
     /// Allowed only for thread creation (`CLONE_THREAD` set, high 32 bits zero, no forbidden flags).
     CloneThreadOnly,
     /// Allowed only for `prctl(PR_SET_NAME, ...)` (`arg0 == 15`); all other `prctl` operations
-    /// are rejected. Used by `Profile::Store` and `Profile::Server` for worker thread names.
+    /// are rejected. Used by all services for the names of their threads.
     PrctlSetNameOnly,
     /// Allowed only for `socket(domain, ...)` where `domain` is `AF_INET`, `AF_INET6`, or
     /// `AF_NETLINK` (high 32 bits zero). Blocks `AF_UNIX`, `AF_PACKET`, `AF_VSOCK`, etc.
@@ -121,6 +129,12 @@ pub enum SyscallRule {
     /// `SIOCGIFMTU` (high 32 bits zero) for non-blocking sockets and interface MTU queries in
     /// `iroh`/`noq-udp`. All other `ioctl` commands (including device driver ioctls) are denied.
     IoctlServerNet,
+    /// Allowed only for UDP (`AF_INET` or `AF_INET6` with `SOCK_DGRAM` and protocol 0 or
+    /// `IPPROTO_UDP`) and for `AF_NETLINK` with `NETLINK_ROUTE`. So there is no TCP, no raw socket,
+    /// no ICMP (which `SOCK_DGRAM` also offers), and nothing local.
+    SocketUdpAndRoute,
+    /// Allowed only for `ioctl(fd, FIONBIO, ...)`.
+    IoctlNonBlockingOnly,
     /// Rejected in-kernel with a specific `errno` (e.g. `ENOSYS` for `clone3`).
     ErrNo(i32),
     /// Allowed temporarily in Filter 1 when handing off a `NEW_LISTENER` FD, then unconditionally
@@ -806,6 +820,105 @@ pub const SERVER_EXTRA_ENTRIES: &[SyscallEntry] = &[
     ),
 ];
 
+/// Additional system calls permitted for [`Profile::Sync`] beyond [`Profile::App`].
+///
+/// All but two of them were seen under `strace -f` of the running service, with connections,
+/// announcements and a change of address in a network namespace of its own. `rename` needs a new port,
+/// and `prctl` more work than there was: the tests with two brokers found it.
+pub const SYNC_EXTRA_ENTRIES: &[SyscallEntry] = &[
+    entry(
+        libc::SYS_socket,
+        "socket",
+        SyscallGroup::SyncNet,
+        SyscallRule::SocketUdpAndRoute,
+        "Open UDP sockets for QUIC and announcements, and ask the kernel for the own addresses",
+    ),
+    entry(
+        libc::SYS_bind,
+        "bind",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Choose the UDP port, and hear of changes of the network (Landlock refuses TCP)",
+    ),
+    entry(
+        libc::SYS_connect,
+        "connect",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Find out which own address leads to a UDP address (Landlock refuses TCP)",
+    ),
+    entry(
+        libc::SYS_getsockname,
+        "getsockname",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Learn the UDP port that the kernel has chosen",
+    ),
+    entry(
+        libc::SYS_setsockopt,
+        "setsockopt",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Buffer sizes, ECN, segments and packet information for QUIC, and multicast groups",
+    ),
+    entry(
+        libc::SYS_getsockopt,
+        "getsockopt",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Read back which of these options the kernel has accepted",
+    ),
+    entry(
+        libc::SYS_sendmsg,
+        "sendmsg",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Send UDP packets with ECN and segments (no channel of the service accepts handles)",
+    ),
+    entry(
+        libc::SYS_recvmmsg,
+        "recvmmsg",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Receive several UDP packets at once",
+    ),
+    entry(
+        libc::SYS_ioctl,
+        "ioctl",
+        SyscallGroup::SyncNet,
+        SyscallRule::IoctlNonBlockingOnly,
+        "Allow ONLY FIONBIO, with which Rust makes a socket non-blocking",
+    ),
+    entry(
+        libc::SYS_uname,
+        "uname",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "iroh asks for the version of the kernel, and without it sends only one packet per call",
+    ),
+    entry(
+        libc::SYS_rename,
+        "rename",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "Replace the file with the last port inside /sync",
+    ),
+    entry(
+        libc::SYS_prctl,
+        "prctl",
+        SyscallGroup::SyncNet,
+        SyscallRule::PrctlSetNameOnly,
+        "Allow ONLY prctl(PR_SET_NAME) for the names of threads",
+    ),
+    entry(
+        libc::SYS_statx,
+        "statx",
+        SyscallGroup::SyncNet,
+        SyscallRule::Allow,
+        "iroh looks whether a network card is wireless (says no more than newfstatat and fstat)",
+    ),
+];
+
 /// Return the full ordered syscall table for `profile`.
 ///
 /// For [`Profile::Store`], `sendmsg` is upgraded from [`SyscallRule::DenyInFilter2`] to
@@ -815,6 +928,8 @@ pub const SERVER_EXTRA_ENTRIES: &[SyscallEntry] = &[
 /// For [`Profile::Server`], the server locks itself after startup so `execve`, `seccomp`, and
 /// `memfd_create` are omitted entirely; database I/O calls from [`STORE_EXTRA_ENTRIES`] and
 /// restricted UDP/TCP networking calls from [`SERVER_EXTRA_ENTRIES`] are included.
+///
+/// For [`Profile::Sync`], `sendmsg` is allowed as for the store, because UDP needs it.
 #[must_use]
 pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
     match profile {
@@ -851,6 +966,16 @@ pub fn profile_entries(profile: Profile) -> Vec<SyscallEntry> {
                 out.push(e);
             }
             out.extend_from_slice(SERVER_EXTRA_ENTRIES);
+            out
+        }
+        Profile::Sync => {
+            let base = APP_ENTRIES.iter();
+            // Replaced by the entry in SYNC_EXTRA_ENTRIES.
+            let mut out: Vec<_> = base
+                .filter(|e| e.nr != libc::SYS_sendmsg as u32)
+                .copied()
+                .collect();
+            out.extend_from_slice(SYNC_EXTRA_ENTRIES);
             out
         }
     }
@@ -902,7 +1027,7 @@ pub fn syscall_name(nr: u32) -> &'static str {
             return e.name;
         }
     }
-    for e in SERVER_EXTRA_ENTRIES {
+    for e in SERVER_EXTRA_ENTRIES.iter().chain(SYNC_EXTRA_ENTRIES) {
         if e.nr == nr {
             return e.name;
         }
@@ -992,6 +1117,8 @@ pub fn render_profile_markdown(profile: Profile) -> String {
             SyscallRule::IoctlServerNet => {
                 "Allow (FIONBIO/SIOCGIFINDEX/SIOCGIFMTU only)".to_owned()
             }
+            SyscallRule::SocketUdpAndRoute => "Allow (UDP and NETLINK_ROUTE only)".to_owned(),
+            SyscallRule::IoctlNonBlockingOnly => "Allow (FIONBIO only)".to_owned(),
             SyscallRule::ErrNo(errno) => format!("ErrNo({errno})"),
             SyscallRule::DenyInFilter2 => "Deny in Filter 2 (EPERM)".to_owned(),
         };

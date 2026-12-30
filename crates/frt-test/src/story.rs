@@ -106,6 +106,8 @@ pub(crate) fn name(message: &Message) -> String {
         Message::Contacts(_) => "addresses".into(),
         Message::SnapshotRequest(_) => "asks for a copy".into(),
         Message::SnapshotPart(_) => "part of a copy".into(),
+        Message::Preview(_) => "what the space is".into(),
+        Message::LeaveRequest(_) => "wants to leave".into(),
     }
 }
 

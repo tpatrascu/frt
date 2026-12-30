@@ -10,7 +10,7 @@ use frt_broker::{
     state::StateStore,
 };
 use frt_package::{self as pkg, Entry, PackageIndex, SigningKey, format_publisher_key};
-use frt_sandbox::systemd::StdioMode;
+use frt_sandbox::systemd::{StdioMode, list_active_frt_scopes};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -59,6 +59,7 @@ impl Home {
             host.with_file_name("frt-launch"),
             host.with_file_name("frt-escape"),
             host,
+            host.with_file_name("frt-net"),
         )
     }
     pub fn open(&self) -> Broker {
@@ -251,4 +252,13 @@ pub fn monotonic() -> Duration {
 pub fn innermost(pid: u32) -> i32 {
     let pids = fs::read_to_string(scope(pid).join("cgroup.procs")).unwrap();
     pids.lines().last().unwrap().parse().unwrap()
+}
+
+/// Everything a dead broker started ends without its help.
+pub fn nothing_runs(broker: u32) {
+    let started_by = format!("-{broker}-");
+    until(|| {
+        let scopes = list_active_frt_scopes().unwrap();
+        !scopes.iter().any(|s| s.contains(&started_by))
+    });
 }

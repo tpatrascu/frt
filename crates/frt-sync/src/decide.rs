@@ -264,6 +264,8 @@ impl Draft {
 pub enum Admission {
     /// Nothing more. This is the answer, which never says why a request was refused.
     Answer(JoinResponse),
+    /// It only looks, and may. How many members the space has.
+    Look { members: u32 },
     /// It can join. Save this, and look again.
     Admit(Draft),
     /// It is in the log. Give it the key of the current epoch, see [`KeyFor::answer`].
@@ -281,16 +283,41 @@ pub struct KeyFor {
 }
 
 impl KeyFor {
+    /// The epoch and its key, for a signer in another process.
+    pub fn key(&self) -> (u64, &EpochKey) {
+        (self.epoch, &self.key)
+    }
+
+    /// The answer with a package that the signer has made elsewhere.
+    pub fn with(self, package: EpochKeyPackage) -> JoinResponse {
+        JoinResponse {
+            key_package: Some(package),
+            ..self.response
+        }
+    }
+
     pub fn answer(self, signer: &dyn Signer) -> Result<JoinResponse> {
         let (space, cert) = (self.response.space, &self.cert);
         let package = signer.key_package(space, self.epoch, &self.key, cert.device, cert.x25519);
         let package = package
             .map_err(|err| Error::Device(format!("failed to wrap epoch key for joiner: {err}")))?;
-        Ok(JoinResponse {
-            key_package: Some(package),
-            ..self.response
-        })
+        Ok(self.with(package))
     }
+}
+
+impl Draft {
+    /// For a device that joins: whether its person comes with it.
+    pub fn adds_member(&self) -> bool {
+        matches!(self.ops.first(), Some(GovOp::AddMember { .. }))
+    }
+}
+
+/// What an owner decides when a device comes with an invitation.
+pub fn admitting(cert: &DeviceCert, role: Role, adds_member: bool) -> Vec<GovOp> {
+    let person = cert.person;
+    let member = adds_member.then_some(GovOp::AddMember { person, role });
+    let device = GovOp::AddDevice { cert: cert.clone() };
+    member.into_iter().chain([device]).collect()
 }
 
 /// Look at a one-time [`JoinRequest`] on a device of `owner`.
@@ -335,19 +362,17 @@ pub fn admission<T: Tx>(
     };
     // With the own decisions that the home has not confirmed yet.
     let expected = session.member().expected_members(tx, &meta)?;
+    let members = expected.members.len() as u32;
+    let look = Admission::Look { members };
     if invite.used_by.is_none() {
         if expected.devices.contains_key(&device) {
             return refused;
         }
-        let person = request.cert.person;
-        let mut ops = Vec::with_capacity(2);
-        if !expected.members.contains_key(&person) {
-            let role = invite.role;
-            ops.push(GovOp::AddMember { person, role });
+        if request.is_look {
+            return Ok(look);
         }
-        ops.push(GovOp::AddDevice {
-            cert: request.cert.clone(),
-        });
+        let is_new = !expected.members.contains_key(&request.cert.person);
+        let ops = admitting(&request.cert, invite.role, is_new);
         invite.used_by = Some(device);
         return Ok(Admission::Admit(Draft {
             space,
@@ -362,6 +387,9 @@ pub fn admission<T: Tx>(
     if !expected.is_active_device(device) {
         // Removed since then, or the home has not accepted it.
         return refused;
+    }
+    if request.is_look {
+        return Ok(look);
     }
     if !tx.devices()?.contains_key(&device) {
         return Ok(Admission::Answer(response(JoinStatus::WaitingForHome)));
