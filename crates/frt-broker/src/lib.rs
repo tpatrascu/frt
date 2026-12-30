@@ -4,6 +4,7 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+mod ask;
 mod cgroups;
 mod events;
 pub use events::{AppEvent, AppEvents, AppStatus};
@@ -11,6 +12,7 @@ mod govern;
 pub mod grants;
 pub mod install;
 pub mod life;
+mod names;
 pub mod offer;
 mod reconcile;
 mod sharing;
@@ -350,6 +352,12 @@ impl Broker {
     /// app can be chosen. Returns false if this broker has no UI service.
     pub fn open_ui(&self) -> bool {
         self.ui.as_ref().map(|ui| ui.ui.show()).is_some()
+    }
+
+    /// Ask the user, for tests. `None` if this broker has no UI service, or if the prompt is too long.
+    #[doc(hidden)]
+    pub fn ask(&self, prompt: shell_proto::Prompt) -> Option<shell::Question> {
+        self.ui.as_ref()?.ui.ask(prompt)
     }
 
     /// The process of the UI service. `None` while it does not run.

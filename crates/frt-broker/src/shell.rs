@@ -8,9 +8,9 @@ use std::ffi::OsString;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -22,13 +22,15 @@ use frt_ipc::{
 use frt_sandbox::Limits;
 use frt_sandbox::systemd::{ScopedChild, StdioMode, has_exited, spawn_in_scope, unique_unit_name};
 
-use crate::install::{Manager, Work};
+use crate::ask::{Answered, Asks};
+use crate::install::{Manager, Work, manage, revoke};
+use crate::names::{app_name, fit};
 use crate::process::ExitReason;
 use crate::proto::broker::Event as BrokerEvent;
 use crate::serve::LoopControl;
 use crate::shell_proto::shell::{self, Event, Server, VERSION};
 use crate::shell_proto::{
-    AppInfo, AppName, Choice, GrantInfo, NamedBy, Path as FlowPath, ShellAnswerReply,
+    AppInfo, AppName, Choice, GrantInfo, Path as FlowPath, Prompt, ShellAnswerReply,
     ShellPromptReply, ShellStartReply,
 };
 use crate::ui_life::UiLife;
@@ -44,7 +46,6 @@ const STILL_VISIBLE: Duration = Duration::from_secs(5);
 const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Leaves room for the message itself.
 const MAX_LAYOUT_BYTES: usize = 63 * 1024;
-const MAX_NAME: usize = 64;
 
 /// How the UI service is started.
 #[derive(Debug, Clone)]
@@ -75,29 +76,74 @@ enum Order {
     },
     /// The user wants a window, also without an app.
     Show,
+    /// Another question is open now, or none.
+    Asked,
     Stop,
 }
 
 /// Tells the thread what has happened. Never waits.
 #[derive(Clone)]
-pub(crate) struct Ui(mpsc::Sender<Order>);
+pub(crate) struct Ui {
+    orders: mpsc::Sender<Order>,
+    /// Whoever asks waits at the other end.
+    asks: Arc<Mutex<Asks<mpsc::Sender<Choice>>>>,
+}
 
 impl Ui {
     pub fn open(&self, launch: u64, id: u64, name: &str, shows: Shows) {
-        let app = AppName {
-            id,
-            text: name.chars().take(MAX_NAME).collect(),
-            by: NamedBy::Itself,
-        };
-        _ = self.0.send(Order::Open { launch, app, shows });
+        let app = app_name(id, name);
+        self.order(Order::Open { launch, app, shows });
     }
 
     pub fn show(&self) {
-        _ = self.0.send(Order::Show);
+        self.order(Order::Show);
     }
 
     pub fn gone(&self, launch: u64) {
-        _ = self.0.send(Order::Gone { launch });
+        self.order(Order::Gone { launch });
+    }
+
+    fn order(&self, order: Order) {
+        _ = self.orders.send(order);
+    }
+
+    /// Ask the user. This does not wait. `None` if the prompt is too long for a message.
+    pub fn ask(&self, prompt: Prompt) -> Option<Question> {
+        let (who, answer) = mpsc::channel();
+        let number = self.change(|asks| asks.add(prompt, who))?;
+        let ui = self.clone();
+        Some(Question { number, ui, answer })
+    }
+
+    /// Change the questions, and tell the UI service if another one is open afterwards.
+    fn change<T>(&self, change: impl FnOnce(&mut Asks<mpsc::Sender<Choice>>) -> T) -> T {
+        let mut asks = self.asks.lock().unwrap_or_else(|err| err.into_inner());
+        let before = asks.open();
+        let result = change(&mut asks);
+        if asks.open() != before {
+            self.order(Order::Asked);
+        }
+        result
+    }
+}
+
+/// A question to the user. It disappears together with this.
+pub struct Question {
+    number: u64,
+    ui: Ui,
+    answer: mpsc::Receiver<Choice>,
+}
+
+impl Question {
+    /// `None` if there is no answer within this time.
+    pub fn wait(&self, timeout: Duration) -> Option<Choice> {
+        self.answer.recv_timeout(timeout).ok()
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        self.ui.change(|asks| asks.withdraw(self.number));
     }
 }
 
@@ -115,7 +161,10 @@ impl UiThread {
         worker: mpsc::Sender<Work>,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let ui = Ui(tx);
+        let ui = Ui {
+            orders: tx,
+            asks: Arc::default(),
+        };
         let pid = Arc::new(AtomicU32::new(0));
         let host = Host {
             pid: Arc::clone(&pid),
@@ -148,7 +197,9 @@ impl UiThread {
 
 impl Drop for UiThread {
     fn drop(&mut self) {
-        _ = self.ui.0.send(Order::Stop);
+        // Nobody waits for the user while the broker ends.
+        self.ui.change(Asks::clear);
+        self.ui.order(Order::Stop);
         if let Some(thread) = self.thread.take() {
             _ = thread.join();
         }
@@ -260,8 +311,23 @@ impl Host {
                     self.show();
                 }
             }
+            Order::Asked => {
+                let is_asked = self.ui.change(|asks| asks.open().is_some());
+                // An app that asks is no reason to look for a desktop again.
+                let can_start = is_asked && !self.life.has_no_desktop();
+                if can_start && self.life.wanted(Instant::now()) {
+                    self.start();
+                } else {
+                    self.tell(Event::PromptsChanged);
+                }
+            }
             Order::Stop => {}
         }
+    }
+
+    /// Whether the UI service has something to show.
+    fn is_needed(&self) -> bool {
+        !self.panes.is_empty() || self.ui.change(|asks| asks.open().is_some())
     }
 
     fn forget(&mut self, launch: u64) {
@@ -341,8 +407,8 @@ impl Host {
             }
             Err(err) => {
                 eprintln!("frt-broker: the UI service cannot start: {err}");
-                self.life
-                    .ended(None, !self.panes.is_empty(), Instant::now());
+                let is_needed = self.is_needed();
+                self.life.ended(None, is_needed, Instant::now());
             }
         }
     }
@@ -371,7 +437,7 @@ impl Host {
             .name("frt-ui-end".into())
             .spawn(move || {
                 while let Ok(false) = has_exited(&watched, A_DAY) {}
-                _ = ui.0.send(Order::Ended { run });
+                ui.order(Order::Ended { run });
             })?;
         let handler = Calls {
             control: self.control.clone(),
@@ -396,7 +462,9 @@ impl Host {
         running.service.shutdown();
         let code = running.process.wait().ok().and_then(|status| status.code());
         let now = Instant::now();
-        self.life.ended(code, !self.panes.is_empty(), now);
+        self.ui.change(Asks::taken_back);
+        let is_needed = self.is_needed();
+        self.life.ended(code, is_needed, now);
         if self.life.has_no_desktop() {
             eprintln!("frt-broker: there is no Wayland desktop, so no window can be shown");
             self.has_to_show = false;
@@ -417,36 +485,46 @@ impl Calls {
         &self,
         job: impl FnOnce(&mut Manager) -> io::Result<T> + Send + 'static,
     ) -> Result<T, Error> {
-        let (tx, rx) = mpsc::channel();
-        let job = Box::new(move |manager: &mut Manager| _ = tx.send(job(manager)));
-        let sent = self.worker.send(Work::Run(job));
-        sent.map_err(|_| Error::Closed)?;
-        rx.recv()
-            .map_err(|_| Error::Closed)?
-            .map_err(|_| Error::Internal)
+        manage(&self.worker, job).map_err(|_| Error::Internal)
     }
 }
 
 impl Server for Calls {
-    // Prompts come with B4. Until then nobody asks.
-
     fn prompt(&mut self) -> Result<ShellPromptReply, Error> {
-        Ok(ShellPromptReply::None)
+        let now = Instant::now();
+        let prompt = self.ui.change(|asks| asks.hand_out(now).cloned());
+        Ok(
+            prompt.map_or(ShellPromptReply::None, |prompt| ShellPromptReply::Open {
+                prompt,
+            }),
+        )
     }
 
-    fn answer(&mut self, _: u64, _: Choice) -> Result<ShellAnswerReply, Error> {
-        Ok(ShellAnswerReply::Gone)
+    fn answer(&mut self, number: u64, choice: Choice) -> Result<ShellAnswerReply, Error> {
+        let now = Instant::now();
+        match self.ui.change(|asks| asks.answer(number, choice, now)) {
+            // Whoever has asked may have given up in this moment.
+            Answered::Done(who, choice) => Ok(match who.send(choice) {
+                Ok(()) => ShellAnswerReply::Ok,
+                Err(_) => ShellAnswerReply::Gone,
+            }),
+            Answered::TooEarly => Ok(ShellAnswerReply::TooEarly),
+            Answered::Gone => Ok(ShellAnswerReply::Gone),
+            Answered::Wrong => Err(Error::Invalid),
+        }
     }
 
+    // The map comes with phase B of B4.
     fn paths(&mut self, _: &mut dyn FnMut(FlowPath) -> Result<(), Error>) -> Result<(), Error> {
         Ok(())
     }
 
+    // Refusals come with phase C of B4. Until then nothing is remembered, so nothing is there to forget.
     fn allow_again(&mut self, _: u64, _: String) -> Result<(), Error> {
         Err(Error::NotFound)
     }
 
-    // Files that the user has picked come with B4 as well. Until then they reach nobody.
+    // Files that the user has picked come with phase E of B4. Until then they reach nobody.
     fn dropped(&mut self, _: u64, _: Vec<String>) -> Result<(), Error> {
         Err(Error::NotFound)
     }
@@ -456,7 +534,7 @@ impl Server for Calls {
     }
 
     fn pane_closed(&mut self, pane: u64) -> Result<(), Error> {
-        _ = self.ui.0.send(Order::Closed { pane });
+        self.ui.order(Order::Closed { pane });
         Ok(())
     }
 
@@ -474,15 +552,10 @@ impl Server for Calls {
             let running = manager.running();
             let installed = manager.state.apps.iter().filter_map(|app| {
                 let installed = app.installed.as_ref()?;
-                let app = AppName {
-                    id: app.id,
-                    text: app.name.chars().take(MAX_NAME).collect(),
-                    by: NamedBy::Itself,
-                };
                 Some(AppInfo {
+                    app: app_name(app.id, &app.name),
                     launch: running.get(&app.id).copied(),
                     version: installed.version,
-                    app,
                 })
             });
             Ok(installed.collect::<Vec<_>>())
@@ -492,16 +565,25 @@ impl Server for Calls {
 
     fn grants(
         &mut self,
-        _: u64,
-        _: &mut dyn FnMut(GrantInfo) -> Result<(), Error>,
+        app: u64,
+        sink: &mut dyn FnMut(GrantInfo) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        // With the settings page, in phase G.
+        let grants = self.manage(move |manager| manager.grant_infos(app))?;
+        for mut grant in grants {
+            if !fit(&mut grant) {
+                return Err(Error::TooLarge);
+            }
+            sink(grant)?;
+        }
         Ok(())
     }
 
-    fn revoke(&mut self, _: u64) -> Result<(), Error> {
-        // The same. The loop has to refuse new channels before the worker does the rest.
-        Err(Error::NotFound)
+    fn revoke(&mut self, grant: u64) -> Result<(), Error> {
+        let revoked = revoke(&self.control, &self.worker, grant);
+        match revoked.map_err(|_| Error::Internal)? {
+            outcome if outcome.is_empty() => Err(Error::NotFound),
+            _ => Ok(()),
+        }
     }
 
     fn start(&mut self, app: u64) -> Result<ShellStartReply, Error> {

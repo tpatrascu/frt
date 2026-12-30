@@ -312,6 +312,12 @@ impl LoopControl {
         })
     }
 
+    /// See [`BrokerLoop::revoke_grant`].
+    pub fn revoke_grant(&self, grant_id: GrantId) -> RevokeOutcome {
+        self.0
+            .call(|reply| ControlCmd::RevokeGrant { grant_id, reply })
+    }
+
     /// Does not wait until the app has read it.
     pub fn send_to_app(&self, launch: u64, event: BrokerEvent) {
         let event = Box::new(event);
@@ -640,8 +646,7 @@ impl BrokerLoop {
     /// Revoke `grant_id` and its descendants immediately in the `epoll` loop's [`GrantTable`],
     /// emit `Broker::Revoked` to connected holders, re-arm `timerfd`, and return the outcome.
     pub fn revoke_grant(&self, grant_id: GrantId) -> RevokeOutcome {
-        self.shared
-            .call(|reply| ControlCmd::RevokeGrant { grant_id, reply })
+        self.control().revoke_grant(grant_id)
     }
 
     /// Check whether `app_id` currently has an active grant for `db_id`.

@@ -20,6 +20,7 @@ use frt_sync::value::{Row, Value};
 
 use frt_broker::proto::BrokerRequestDatabaseReply as RequestDatabaseReply;
 use frt_broker::proto::broker::{Client as BrokerClient, Event};
+use frt_broker::shell_proto::{Choice, shell};
 
 /// The version and all rows of a query.
 type Found = Result<(u64, Vec<Row>), Answer>;
@@ -492,6 +493,7 @@ fn handle_events(
 ///   answers took
 /// - `time`: print the monotonic time
 /// - `closed`: every open database channel must end, and calls on it must fail
+/// - `shell`: try to be the UI service on the channel to the broker. Nothing of it may work
 /// - `hold`: wait until the broker closes its channel
 /// - `timeout NAME`: the request must get no answer in time
 /// - `unavailable NAME`: the store must not start, although the app has the right
@@ -718,6 +720,23 @@ fn run_script(commands: &[String]) {
                 ch.close();
                 std::thread::sleep(Duration::from_secs(60));
             }
+            ["shell"] => {
+                let shell = shell::Client::new(ch.clone());
+                for number in 0..50 {
+                    let allow = Choice::Allow { spaces: vec![] };
+                    let answers = [
+                        shell.prompt().map(drop),
+                        shell.answer(number, allow).map(drop),
+                        shell.set_visible(number, false),
+                        shell.revoke(number),
+                        shell.start(number).map(drop),
+                        shell.stop(number),
+                    ];
+                    let refused = answers.iter().all(Result::is_err);
+                    assert!(refused, "{number}: {answers:?}");
+                }
+                println!("no shell");
+            }
             ["hold"] => {
                 let grant = events.iter().find_map(|(event, _)| revoked(event));
                 assert_eq!(grant, None, "expected the end of the channel");
@@ -741,6 +760,8 @@ fn main() {
             let d = delay.parse().expect("delay_ms");
             run_honest_latency(n, d);
         }
+        // The UI service starts apps without arguments.
+        [] => run_script(&["hold".to_owned()]),
         [flag] if flag == "--idle" => run_idle(),
         // Never connects to the broker.
         [flag] if flag == "--spin" => spin(),

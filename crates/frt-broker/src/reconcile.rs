@@ -109,6 +109,36 @@ pub(crate) fn store_grant(
     })
 }
 
+/// The rights of a grant, from the manifest of its holder and the choices of the user.
+pub(crate) fn grant_rights(manifest: &Manifest, grant: &GrantRecord) -> io::Result<StoreGrant> {
+    let GrantObject::Database(id) = grant.object;
+    let declared = manifest.databases.iter().find(|db| db.target.id() == id);
+    let declared = match grant.from {
+        // No manifest has these rights.
+        GrantSource::PassedOnBy(_) => None,
+        _ => Some(declared.ok_or_else(|| io::Error::other("grant missing from the manifest"))?),
+    };
+    store_grant(declared, &grant.choices, None)
+}
+
+/// As a developer would write it into the manifest.
+pub(crate) fn table_text(grant: &StoredTableGrant) -> String {
+    let condition = grant.condition.as_ref();
+    let columns = |verb: &str, columns: &[String]| {
+        let text = format!("{verb} {}({})", grant.table, columns.join(", "));
+        (!columns.is_empty()).then_some(text)
+    };
+    let read = columns("read", &grant.read);
+    let read = read.map(|text| condition.map_or(text.clone(), |it| format!("{text} where {it}")));
+    let parts = [
+        read,
+        columns("insert", &grant.insert),
+        columns("update", &grant.update),
+        grant.delete.then(|| format!("delete {}", grant.table)),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
 /// What a store learns about its own keys and the person.
 fn open_call(person: &Person, db: &DatabaseRecord, schema: FileFd) -> Call {
     let device = DeviceSecret::from_seed(db.device_seed.0);

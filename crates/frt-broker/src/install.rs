@@ -27,17 +27,19 @@ use frt_sync::decide::Wish;
 use crate::{
     Broker, BrokerPaths,
     grants::*,
+    names::space_name,
     offer::{Offer, Offers},
     person::{Person, connection_key},
     pressure::Memory,
     process::{ExitReason, Process, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
-    reconcile::{Start, directory, schema_hash, store_grant},
+    reconcile::{Start, directory, grant_rights, schema_hash, store_grant, table_text},
     serve::{
         BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, StoreStatus,
         SyncSettings,
     },
     shell::{Shows, Ui, UiThread},
+    shell_proto::GrantInfo,
     spaces::{Directory, Spaces},
     state::*,
 };
@@ -215,6 +217,32 @@ impl Deref for Manager {
     }
 }
 
+/// Let the worker do something, and wait for it.
+pub(crate) fn manage<T: Send + 'static>(
+    worker: &mpsc::Sender<Work>,
+    f: impl FnOnce(&mut Manager) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (tx, rx) = mpsc::channel();
+    let job = Box::new(move |manager: &mut Manager| _ = tx.send(f(manager)));
+    let sent = worker.send(Work::Run(job));
+    sent.map_err(|_| io::Error::other("management worker stopped"))?;
+    rx.recv().map_err(io::Error::other)?
+}
+
+/// Take a grant away, with all that came from it.
+pub(crate) fn revoke(
+    control: &LoopControl,
+    worker: &mpsc::Sender<Work>,
+    grant: GrantId,
+) -> io::Result<RevokeOutcome> {
+    // Deny even while the worker is busy with an unrelated package.
+    let outcome = control.revoke_grant(grant);
+    manage(worker, move |manager| {
+        manager.finish_revoke(outcome.clone())?;
+        Ok(outcome)
+    })
+}
+
 impl Broker {
     /// Repair what a crash has left. Stores start when somebody needs them.
     pub fn open(home: impl AsRef<Path>, paths: BrokerPaths) -> io::Result<Self> {
@@ -331,18 +359,10 @@ impl Broker {
         &self,
         f: impl FnOnce(&mut Manager) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let worker = self
-            .worker
-            .as_ref()
-            .ok_or_else(|| io::Error::other("fixed broker has no package worker"))?;
-        let (tx, rx) = mpsc::channel();
-        worker
-            .tx
-            .send(Work::Run(Box::new(move |manager| {
-                let _ = tx.send(f(manager));
-            })))
-            .map_err(|_| io::Error::other("management worker stopped"))?;
-        rx.recv().map_err(io::Error::other)?
+        let worker = self.worker.as_ref();
+        let worker =
+            worker.ok_or_else(|| io::Error::other("fixed broker has no package worker"))?;
+        manage(&worker.tx, f)
     }
 
     pub fn state(&self) -> io::Result<BrokerState> {
@@ -394,15 +414,9 @@ impl Broker {
         self.manage(move |m| m.remove_app(app))
     }
     pub fn revoke(&self, grant: GrantId) -> io::Result<RevokeOutcome> {
-        if self.worker.is_none() {
-            return Err(io::Error::other("fixed broker"));
-        }
-        // Deny even while the worker is busy with an unrelated package.
-        let outcome = self.event_loop.revoke_grant(grant);
-        self.manage(move |m| {
-            m.finish_revoke(outcome.clone())?;
-            Ok(outcome)
-        })
+        let worker = self.worker.as_ref();
+        let worker = worker.ok_or_else(|| io::Error::other("fixed broker"))?;
+        revoke(&self.event_loop.control(), &worker.tx, grant)
     }
     /// Package bound to this live broker connection, even across updates.
     pub fn launched_package(&self, launch: u64) -> io::Result<Option<[u8; 32]>> {
@@ -455,6 +469,33 @@ impl Manager {
         launches
             .map(|(&launch, app)| (app.holder, launch))
             .collect()
+    }
+
+    /// What an app may do, for the settings.
+    pub fn grant_infos(&self, app: AppId) -> io::Result<Vec<GrantInfo>> {
+        let holder = find_app(&self.state, app).ok_or_else(|| io::Error::other("unknown app"))?;
+        // Without a package, an app has no grants either.
+        if holder.installed.is_none() {
+            return Ok(vec![]);
+        }
+        let manifest = self.manifest(holder)?;
+        let grants = self.state.grants.iter().filter(|grant| grant.holder == app);
+        let info = |grant: &GrantRecord| {
+            let GrantObject::Database(id) = grant.object;
+            let database = find_database(&self.state, &id);
+            let name = database.map_or("?", |database| &database.name);
+            let rights = grant_rights(&manifest, grant)?;
+            let tables = rights.tables.iter().map(table_text);
+            let spaces = grant.choices.spaces.as_ref();
+            let spaces = spaces.map(|ids| ids.iter().map(|&id| space_name(name, id)).collect());
+            Ok(GrantInfo {
+                id: grant.id,
+                app,
+                needs: format!("{name}: {}", tables.collect::<Vec<_>>().join("; ")),
+                spaces,
+            })
+        };
+        grants.map(info).collect()
     }
 
     /// Until the user can choose, the first space that the app may see.
@@ -699,7 +740,7 @@ impl Manager {
         result
     }
 
-    fn finish_revoke(&mut self, mut outcome: RevokeOutcome) -> io::Result<()> {
+    pub fn finish_revoke(&mut self, mut outcome: RevokeOutcome) -> io::Result<()> {
         // An update or removal already in progress may have retired these
         // IDs. Never remove the store rights of a later reinstall.
         let active: HashSet<_> = self.state.grants.iter().map(|g| g.id).collect();

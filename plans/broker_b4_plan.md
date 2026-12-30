@@ -4,7 +4,7 @@
 - **Depends on:** B3 ([results](broker_b3_results.md)) and Y3, of which it uses only `Members` and `MembersChanged` ([contract](sync_y3_plan.md#31-what-other-plans-can-build-on)). Names of people and spaces come from [phase B of Y4](sync_y4_plan.md#6-b--names-of-people-and-spaces). Until then, prompts show a short form of the key
 - **Overlaps:** phase F of Y3 changes `serve.rs` and `broker.frt` too. Do not work on both at once
 - **Next to:** [U2](ui_u2_plan.md), which draws what this plan asks for. Both build on [section 3.1](#31-the-contract-with-the-ui-service), so they can be built at the same time
-- **Results:** record them in `broker_b4_results.md` in this directory
+- **Results:** [phase A](broker_b4_results.md)
 - **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29. D1, D5, D6 and D7 change what the specs say
 - **Waiting on you:** nothing
 
