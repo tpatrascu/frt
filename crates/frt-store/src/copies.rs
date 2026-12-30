@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use frt_sync::crypto::DeviceKey;
 use frt_sync::exchange::Outgoing;
-use frt_sync::message::{Message, SnapshotRequest, WireMessage};
+use frt_sync::message::{Message, Preview, SnapshotRequest, WireMessage};
 use frt_sync::snapshot::{Answer, SnapshotDonor};
 
 use crate::sync::{Delivered, Exchange, SyncEvent};
@@ -23,15 +23,23 @@ const LOOK: Duration = Duration::from_secs(60);
 struct Request {
     space: u64,
     device: DeviceKey,
-    request: SnapshotRequest,
+    wanted: Wanted,
     _open: Open,
 }
 
+pub(crate) enum Wanted {
+    Part(SnapshotRequest),
+    /// How much there is, for somebody who may join.
+    Preview {
+        members: u32,
+    },
+}
+
 /// Until it is dropped, the exchange is not quiet.
-struct Open(Weak<Exchange>);
+pub(crate) struct Open(Weak<Exchange>);
 
 impl Open {
-    fn new(sync: &Arc<Exchange>) -> Self {
+    pub(crate) fn new(sync: &Arc<Exchange>) -> Self {
         sync.work_begins();
         Self(Arc::downgrade(sync))
     }
@@ -65,13 +73,14 @@ impl Copies {
         }
     }
 
-    /// `device` has signed the request. The donor checks before each part whether it is a member.
+    /// `device` has signed the request. The donor checks before each part whether it is a member. For
+    /// a preview, somebody has checked its invitation.
     pub(crate) fn ask(
         &self,
         sync: &Arc<Exchange>,
         space: u64,
         device: DeviceKey,
-        request: SnapshotRequest,
+        wanted: Wanted,
     ) -> Delivered {
         let mut thread = lock(&self.thread);
         let Ok(thread) = &mut *thread else {
@@ -80,7 +89,7 @@ impl Copies {
         let mut request = Request {
             space,
             device,
-            request,
+            wanted,
             _open: Open::new(sync),
         };
         if let Some((requests, _)) = thread {
@@ -145,12 +154,29 @@ fn give(sync: &Arc<Exchange>, donor: &mut SnapshotDonor, request: Option<Request
     let Some(Request {
         space,
         device,
-        request,
+        wanted,
         _open,
     }) = request
     else {
         let _ = donor.expire(now_ms);
         return donor.size().0 > 0;
+    };
+    let request = match wanted {
+        Wanted::Part(request) => request,
+        Wanted::Preview { members } => {
+            match sync.own().count_rows(space) {
+                Ok(rows) => {
+                    let preview = Preview {
+                        space,
+                        members,
+                        rows,
+                    };
+                    sync.answer(space, device, Message::Preview(preview));
+                }
+                Err(err) => sync.has_failed(space, &err),
+            }
+            return donor.size().0 > 0;
+        }
     };
     match (sync.own()).give_copy(donor, space, device, &request, now_ms) {
         Ok(Answer::Part(part)) => {

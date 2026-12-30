@@ -14,7 +14,7 @@ pub mod life;
 pub mod offer;
 mod reconcile;
 mod sharing;
-pub use sharing::InvitationText;
+pub use sharing::{InvitationText, Joining, Looked, Obstacle, Preview};
 mod space_sync;
 mod spaces;
 pub use install::{Choices, DatabaseChoice};

@@ -9,16 +9,18 @@ use frt_app_schema::AppSchema;
 use frt_broker::life::{Phase, Rules};
 use frt_broker::person::Person;
 use frt_broker::state::StateStore;
-use frt_broker::{Broker, BrokerPaths, SpaceEvent, Times};
+use frt_broker::{Broker, BrokerPaths, Looked, Obstacle, Preview, SpaceEvent, Times};
 use frt_sandbox::systemd::StdioMode;
 use frt_store::app_schema::store_schema;
+use frt_store::outside::Stage;
 use frt_store::own::{Identity, Role, TestSpace};
 use frt_store::store::{Settings, Store};
 use frt_store::sync::{Decision, SyncEvent};
 use frt_sync::contact::Address;
-use frt_sync::crypto::{ConnectionSecret, DeviceSecret, PersonKey};
+use frt_sync::crypto::{ConnectionSecret, DeviceSecret, InviteSecret, PersonKey};
 use frt_sync::identity::Invitation;
 use frt_sync::message::{Have, Message};
+use frt_sync::outside::CannotLeave;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::net::UdpSocket;
@@ -30,15 +32,26 @@ use std::{env, fs, thread};
 
 const SPACE: u64 = 7;
 const KILLS: u32 = 20;
+/// So many that a copy is not done before the last break. Without optimization, each start of a store
+/// with all of them would take seconds.
+const MANY: u64 = if cfg!(debug_assertions) {
+    20_000
+} else {
+    300_000
+};
 
 fn times() -> Times {
     Times {
         stores: Rules {
-            idle: Duration::from_millis(600),
+            // Longer than a store takes to start on a busy computer. Otherwise, two stores that have
+            // to talk can miss each other again and again.
+            idle: Duration::from_millis(1_500),
             healthy: Duration::from_millis(100),
             pause: Duration::from_millis(5),
             longest_pause: Duration::from_millis(50),
         },
+        // A store with many rows opens slowly without optimization.
+        command: Duration::from_secs(20),
         ..Times::default()
     }
 }
@@ -98,8 +111,8 @@ impl Side {
     }
 }
 
-/// Two homes with the same app, and a space in both that everybody can write.
-fn two_sides(tag: &str) -> [Side; 2] {
+/// Two homes with the same app, which do not know each other.
+fn two_homes(tag: &str) -> [Side; 2] {
     // Both stay taken until both are chosen.
     let sockets = [0; 2].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
     let ports = sockets.map(|socket| socket.local_addr().unwrap().port());
@@ -107,24 +120,41 @@ fn two_sides(tag: &str) -> [Side; 2] {
         let home = Home::new(&format!("{tag}{n}"));
         home.with_app();
         let b = home.open();
-        let needs = "needs = [\"insert tasks(space, id, title)\", ";
-        let define = DEFINE.replace("needs = [", needs);
-        assert_eq!(install(&b, home.pack("Tasks", 1, &define, QUERY)), 1);
+        assert_eq!(install(&b, home.pack("Tasks", 1, &define(), QUERY)), 1);
         // Nobody answers at this address. The option below replaces it.
         let nobody = format!("192.0.2.1:{}", ports[n]).parse().unwrap();
         b.set_network(false, Some(nobody)).unwrap();
         let db = b.state().unwrap().databases[0].id;
         fs::write(home.0.join("sync/port"), ports[n].to_string()).unwrap();
-        // As in a backup without it: each store tells its broker who is there.
-        drop(b);
-        fs::remove_file(home.0.join("broker/spaces")).unwrap();
         Side {
             home,
             args: vec![],
             db,
         }
     });
+    let mut args: Vec<OsString> = vec!["--this-computer".into(), "--short-pauses".into()];
+    for n in [0, 1] {
+        let key = frt_package::format_hex_32(&sides[n].connection().public().0);
+        args.push("--instead".into());
+        args.push(format!("{key}=127.0.0.1:{}", ports[n]).into());
+    }
+    for side in &mut sides {
+        side.args = args.clone();
+    }
+    sides
+}
 
+fn define() -> String {
+    DEFINE.replace("needs = [", "needs = [\"insert tasks(space, id, title)\", ")
+}
+
+/// The same with a space in both that everybody can write, without the network.
+fn two_sides(tag: &str) -> [Side; 2] {
+    let sides = two_homes(tag);
+    for side in &sides {
+        // As in a backup without it: each store tells its broker who is there.
+        fs::remove_file(side.home.0.join("broker/spaces")).unwrap();
+    }
     let identities = sides.each_ref().map(Side::identity);
     let mut space = TestSpace::at(&identities[0], &identities[1]);
     space.members.insert(identities[1].person(), Role::Writer);
@@ -137,7 +167,8 @@ fn two_sides(tag: &str) -> [Side; 2] {
         };
         let store = sides[n].store(settings);
         store.create_test_space(SPACE, space.clone()).unwrap();
-        let address = Address::new([192, 0, 2, 1].into(), ports[n]).unwrap();
+        let port = fs::read_to_string(sides[n].home.0.join("sync/port")).unwrap();
+        let address = Address::new([192, 0, 2, 1].into(), port.parse().unwrap()).unwrap();
         store.set_reachable(sides[n].connection().public(), vec![address]);
         store
     });
@@ -158,16 +189,6 @@ fn two_sides(tag: &str) -> [Side; 2] {
         thread::sleep(Duration::from_millis(1));
     }
     drop(stores);
-
-    let mut args: Vec<OsString> = vec!["--this-computer".into(), "--short-pauses".into()];
-    for n in [0, 1] {
-        let key = frt_package::format_hex_32(&sides[n].connection().public().0);
-        args.push("--instead".into());
-        args.push(format!("{key}=127.0.0.1:{}", ports[n]).into());
-    }
-    for side in &mut sides {
-        side.args = args.clone();
-    }
     sides
 }
 
@@ -189,9 +210,21 @@ fn phase(b: &Broker, side: &Side) -> Phase {
     b.store_status(side.db).unwrap().phase
 }
 
-/// Both stores end by themselves once nobody has anything new for the other.
+fn is_connected(b: &Broker, side: &Side) -> bool {
+    let state = b.space_state(side.db, SPACE).unwrap();
+    state.devices.iter().any(|device| device.connected)
+}
+
+/// Both stores end by themselves once nobody has anything new for the other. First they have to be
+/// connected, because after many crashes the service begins again only after a pause.
 fn settle(sides: &[Side; 2], brokers: &[Broker; 2]) {
-    let end = Instant::now() + Duration::from_secs(20);
+    let end = Instant::now() + Duration::from_secs(60);
+    for n in 0..2 {
+        while !is_connected(&brokers[n], &sides[n]) {
+            assert!(Instant::now() < end, "{n} is alone");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
     let mut since = Instant::now();
     while since.elapsed() < Duration::from_millis(500) {
         assert!(Instant::now() < end, "the stores go on");
@@ -215,18 +248,17 @@ fn same(sides: &[Side; 2]) -> Have {
     a
 }
 
-/// The program itself, as if it had crashed. `false` if it was not running.
+/// The program itself, and not what holds its sandbox.
+fn program(pid: Option<u32>) -> Option<i32> {
+    let scope = fs::read_to_string(format!("/proc/{}/cgroup", pid?)).ok()?;
+    let group = scope.trim().strip_prefix("0::")?;
+    let procs = fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.procs")).ok()?;
+    procs.lines().last()?.parse().ok()
+}
+
+/// As if it had crashed. `false` if it was not running.
 fn kill(pid: Option<u32>) -> bool {
-    pid.is_some_and(|pid| {
-        let scope = fs::read_to_string(format!("/proc/{pid}/cgroup"));
-        let group = scope
-            .ok()
-            .and_then(|g| Some(g.trim().strip_prefix("0::")?.to_owned()));
-        let procs =
-            group.and_then(|g| fs::read_to_string(format!("/sys/fs/cgroup{g}/cgroup.procs")).ok());
-        let last = procs.and_then(|p| p.lines().last()?.parse::<i32>().ok());
-        last.is_some_and(|pid| unsafe { libc::kill(pid, libc::SIGKILL) } == 0)
-    })
+    program(pid).is_some_and(|pid| unsafe { libc::kill(pid, libc::SIGKILL) } == 0)
 }
 
 /// An app that inserts new rows all the time, a few hundred per launch.
@@ -379,6 +411,8 @@ fn a_broker_that_is_killed_leaves_both_sides_equal() {
     }
     success(&b, writer.launch);
     let brokers = [sides[0].open(), b];
+    // On a busy computer, it may never have come so far before.
+    success(&brokers[0], save(&brokers[0], 900_000_000, 1));
     settle(&sides, &brokers);
     for b in brokers {
         b.shutdown();
@@ -388,6 +422,75 @@ fn a_broker_that_is_killed_leaves_both_sides_equal() {
         have.seen.len() == 2 && have.log_number > writer.rows,
         "{have:?}"
     );
+}
+
+#[test]
+fn on_battery_the_connection_rests_until_somebody_sees_an_app() {
+    let sides = two_sides("power");
+    let brokers = sides.each_ref().map(Side::open);
+    settle(&sides, &brokers);
+    for b in &brokers {
+        b.set_power(true, false);
+    }
+    until(|| !is_connected(&brokers[0], &sides[0]) && !is_connected(&brokers[1], &sides[1]));
+    let app = save(&brokers[0], 1, 20);
+    success(&brokers[0], app);
+    thread::sleep(Duration::from_millis(500));
+    assert!(!is_connected(&brokers[0], &sides[0]));
+    // A service that starts again learns it too.
+    assert!(kill(brokers[1].sync_pid()));
+    until(|| brokers[1].sync_status().unwrap().phase == Phase::Running);
+    brokers[1].set_power(true, true);
+    settle(&sides, &brokers);
+    rows(&brokers[1], 20);
+    for b in brokers {
+        b.shutdown();
+    }
+    assert_eq!(same(&sides).log_number, 20);
+}
+
+/// How often the program of the sync service has begun to run, in all its threads.
+fn wakeups(b: &Broker) -> u64 {
+    let pid = program(b.sync_pid()).unwrap();
+    let mut count = 0;
+    for thread in fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let status = fs::read_to_string(thread.unwrap().path().join("status")).unwrap();
+        let line = status
+            .lines()
+            .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"));
+        count += line.unwrap().trim().parse::<u64>().unwrap();
+    }
+    count
+}
+
+/// The exit check of phase G: less than once in 2 s over 10 minutes. With the real pauses.
+#[test]
+#[ignore = "takes 12 minutes"]
+fn an_idle_partner_on_battery_costs_few_wakeups() {
+    let mut sides = two_sides("energy");
+    for side in &mut sides {
+        side.args.retain(|arg| arg != "--short-pauses");
+    }
+    let brokers = sides.each_ref().map(Side::open);
+    settle(&sides, &brokers);
+    let measure = |name: &str, time: Duration| {
+        let before = brokers.each_ref().map(wakeups);
+        thread::sleep(time);
+        let after = brokers.each_ref().map(wakeups);
+        let rates = [0, 1].map(|n| (after[n] - before[n]) as f64 / time.as_secs_f64());
+        println!("{name}: {rates:.3?} wakeups per second");
+        rates
+    };
+    measure("connected", Duration::from_secs(60));
+    for b in &brokers {
+        b.set_power(true, false);
+    }
+    // The first 30 s are still connected.
+    let rates = measure("on battery", Duration::from_secs(600));
+    assert!(rates.iter().all(|&rate| rate < 0.5), "{rates:?}");
+    for b in brokers {
+        b.shutdown();
+    }
 }
 
 #[test]
@@ -560,4 +663,318 @@ fn a_store_that_has_ended_starts_for_a_message_and_ends_again() {
         b.shutdown();
     }
     same(&sides);
+}
+
+// Joining and leaving over the network.
+
+const REACHED: Duration = Duration::from_secs(20);
+
+/// The first one has a space with so many rows, and invites the other one.
+fn invited(sides: &[Side; 2], brokers: &[Broker; 2], count: u64) -> String {
+    let b = &brokers[0];
+    b.create_space_numbered(sides[0].db, SPACE).unwrap();
+    if count > 0 {
+        let fill = format!("fill tasks tasks {SPACE} 0 {count}");
+        success_within(b, script(b, 1, &[&fill]), Duration::from_secs(60));
+    }
+    let text = b.invite(sides[0].db, SPACE, "Family", Role::Writer);
+    text.unwrap().text
+}
+
+fn stage(b: &Broker, side: &Side) -> Option<Stage> {
+    b.away(side.db).unwrap().get(&SPACE).copied()
+}
+
+fn wait_for(b: &Broker, side: &Side, time: Duration, wanted: impl Fn(Option<Stage>) -> bool) {
+    let events = b.space_events().unwrap();
+    let end = Instant::now() + time;
+    loop {
+        let now = stage(b, side);
+        if wanted(now) {
+            return;
+        }
+        assert!(Instant::now() < end, "still {now:?}");
+        events.next(Duration::from_millis(200));
+    }
+}
+
+fn join(sides: &[Side; 2], brokers: &[Broker; 2], count: u64) {
+    let text = invited(sides, brokers, count);
+    let joining = brokers[1].join(&text).unwrap().unwrap();
+    assert_eq!((joining.database, joining.space), (sides[1].db, SPACE));
+    wait_for(&brokers[1], &sides[1], REACHED, |stage| {
+        stage == Some(Stage::Joined)
+    });
+}
+
+#[test]
+fn a_person_looks_at_an_invitation_and_joins() {
+    let sides = two_homes("join");
+    let brokers = sides.each_ref().map(Side::open);
+    let [a, b] = &brokers;
+    let text = invited(&sides, &brokers, 50);
+    let looked = b.look(&text, REACHED).unwrap();
+    let preview = Preview {
+        database: sides[1].db,
+        space: SPACE,
+        name: "Family".into(),
+        app: "Tasks".into(),
+        members: 1,
+        rows: 50,
+    };
+    assert_eq!(looked, Looked::Preview(preview));
+    // That was not joining.
+    assert!(b.away(sides[1].db).unwrap().is_empty());
+    assert_eq!(b.spaces(sides[1].db).unwrap(), []);
+    assert_eq!(devices(a, sides[0].db), 1);
+    assert_eq!(
+        a.look(&text, REACHED).unwrap(),
+        Looked::Cannot(Obstacle::IsHere)
+    );
+
+    b.join(&text).unwrap().unwrap();
+    assert_eq!(b.join(&text).unwrap(), Err(Obstacle::IsHere));
+    wait_for(b, &sides[1], REACHED, |stage| stage == Some(Stage::Joined));
+    until(|| b.members(sides[1].db, SPACE).unwrap().is_some());
+    rows(b, 50);
+    // Both write, and hear from each other.
+    for (n, b) in brokers.iter().enumerate() {
+        let app = save(b, 1_000 * (n as u64 + 1), 10);
+        success(b, app);
+    }
+    settle(&sides, &brokers);
+    for b in brokers {
+        rows(&b, 70);
+        assert_eq!(devices(&b, sides[0].db), 2);
+        nothing_refused(&b);
+        b.shutdown();
+    }
+    same(&sides);
+}
+
+#[test]
+fn invitations_that_are_not_valid_get_the_same_answer() {
+    let sides = two_homes("invalid");
+    let brokers = sides.each_ref().map(Side::open);
+    let [a, b] = &brokers;
+    let good = invited(&sides, &brokers, 0);
+    let mut invitation = Invitation::from_text(&good).unwrap();
+    // Somebody has made one up.
+    invitation.secret = InviteSecret::from_bytes([1; 32]);
+    let wrong = invitation.to_text().unwrap();
+    assert_eq!(b.look(&wrong, REACHED).unwrap(), Looked::Refused);
+    // And one for another space of the same device.
+    let mut invitation = Invitation::from_text(&good).unwrap();
+    invitation.space += 1;
+    let other = invitation.to_text().unwrap();
+    assert_eq!(b.look(&other, REACHED).unwrap(), Looked::Refused);
+    b.join(&wrong).unwrap().unwrap();
+    wait_for(b, &sides[1], REACHED, |stage| stage == Some(Stage::Refused));
+    assert!(b.look("frt", REACHED).is_err());
+
+    // The right one still works after that, but only once.
+    b.join(&good).unwrap().unwrap();
+    wait_for(b, &sides[1], REACHED, |stage| stage == Some(Stage::Joined));
+    let person = b.person().unwrap();
+    a.remove_member(sides[0].db, SPACE, person).unwrap();
+    until(|| b.was_removed(sides[1].db, SPACE).unwrap());
+    // Nobody is asked about this one.
+    assert_eq!(b.join(&good).unwrap(), Err(Obstacle::WasRemoved));
+    assert_eq!(b.leave(sides[1].db, SPACE).unwrap(), Ok(()));
+    wait_for(b, &sides[1], REACHED, |stage| stage == Some(Stage::Gone));
+    assert_eq!(b.spaces(sides[1].db).unwrap(), []);
+    assert_eq!(b.join(&good).unwrap(), Err(Obstacle::WasRemoved));
+    for b in brokers {
+        b.shutdown();
+    }
+}
+
+#[test]
+fn another_schema_stops_a_join_before_anybody_is_asked() {
+    let sides = two_homes("schema");
+    let a = sides[0].open();
+    a.create_space_numbered(sides[0].db, SPACE).unwrap();
+    let text = a
+        .invite(sides[0].db, SPACE, "Family", Role::Writer)
+        .unwrap();
+    // Nobody could answer now.
+    a.shutdown();
+
+    let home = Home::new("schema2");
+    let b = home.open();
+    let app = || "Tasks".to_owned();
+    let needs = Obstacle::NeedsApp {
+        app: app(),
+        version: 1,
+    };
+    assert_eq!(b.join(&text.text).unwrap(), Err(needs));
+    let schema = SCHEMA.replace("title VARCHAR(200)", "title VARCHAR(300)");
+    let package = home.signed("Tasks", 2, &define(), QUERY, &schema, 12);
+    install(&b, package);
+    let needs = Obstacle::NeedsVersion {
+        app: app(),
+        version: 1,
+    };
+    assert_eq!(needs.to_string(), "needs version 1 of Tasks");
+    let looked = b.look(&text.text, REACHED).unwrap();
+    assert_eq!(looked, Looked::Cannot(needs.clone()));
+    assert_eq!(b.join(&text.text).unwrap(), Err(needs));
+    assert_eq!(b.sync_status().unwrap().phase, Phase::Stopped);
+    b.shutdown();
+}
+
+#[test]
+fn whoever_does_not_answer_is_not_reached_and_a_join_waits_for_them() {
+    let sides = two_homes("away");
+    let brokers = sides.each_ref().map(Side::open);
+    let text = invited(&sides, &brokers, 20);
+    let [a, b] = brokers;
+    a.shutdown();
+    let short = Duration::from_millis(1_500);
+    assert_eq!(b.look(&text, short).unwrap(), Looked::NotReached);
+    until(|| b.sync_status().unwrap().phase == Phase::Stopped);
+    // Somebody who joins meanwhile is not disturbed by the end of looking.
+    thread::scope(|scope| {
+        let looks = scope.spawn(|| b.look(&text, short).unwrap());
+        thread::sleep(short / 2);
+        b.join(&text).unwrap().unwrap();
+        assert_eq!(looks.join().unwrap(), Looked::NotReached);
+    });
+    assert_eq!(stage(&b, &sides[1]), Some(Stage::Asking));
+    assert_eq!(b.leave(sides[1].db, SPACE).unwrap(), Ok(()));
+
+    // One that was given up can begin again, and then it goes on after a restart.
+    b.join(&text).unwrap().unwrap();
+    assert_eq!(b.leave(sides[1].db, SPACE).unwrap(), Ok(()));
+    until(|| stage(&b, &sides[1]).is_none());
+    b.join(&text).unwrap().unwrap();
+    b.shutdown();
+    let b = sides[1].open();
+    assert_eq!(stage(&b, &sides[1]), Some(Stage::Asking));
+    until(|| phase(&b, &sides[1]) == Phase::Running);
+    until(|| phase(&b, &sides[1]) == Phase::Stopped);
+    let a = sides[0].open();
+    wait_for(&b, &sides[1], REACHED, |stage| stage == Some(Stage::Joined));
+    rows(&b, 20);
+    for b in [a, b] {
+        b.shutdown();
+    }
+}
+
+#[test]
+fn whoever_leaves_while_no_owner_is_there_is_removed_later() {
+    let sides = two_homes("leave");
+    let brokers = leaves_and_is_removed_later(&sides, Duration::from_secs(3));
+    // Nobody is left to talk to.
+    until(|| {
+        let mut phases = brokers.iter().map(|b| b.sync_status().unwrap().phase);
+        phases.all(|phase| phase == Phase::Stopped)
+    });
+    let [a, b] = brokers;
+    b.shutdown();
+    let b = sides[1].open();
+    assert_eq!(stage(&b, &sides[1]), Some(Stage::Gone));
+    for b in [a, b] {
+        b.shutdown();
+    }
+}
+
+/// The owner has not learned yet how to recognize the other one, which is a stranger there.
+#[test]
+fn whoever_leaves_directly_after_joining_is_removed_too() {
+    let sides = two_homes("soon");
+    let [a, b] = leaves_and_is_removed_later(&sides, Duration::ZERO);
+    until(|| {
+        let mut phases = [&a, &b].map(|b| b.sync_status().unwrap().phase).into_iter();
+        phases.all(|phase| phase == Phase::Stopped)
+    });
+    for b in [a, b] {
+        b.shutdown();
+    }
+}
+
+fn leaves_and_is_removed_later(sides: &[Side; 2], stays: Duration) -> [Broker; 2] {
+    let brokers = sides.each_ref().map(Side::open);
+    join(sides, &brokers, 30);
+    thread::sleep(stays);
+    settle(sides, &brokers);
+    let [a, b] = brokers;
+    let db = sides[0].db;
+    // The home cannot leave.
+    assert_eq!(a.leave(db, SPACE).unwrap(), Err(CannotLeave::IsHome));
+    a.shutdown();
+
+    assert_eq!(b.leave(db, SPACE).unwrap(), Ok(()));
+    let left = Stage::Leaving { is_deleted: true };
+    wait_for(&b, &sides[1], REACHED, |stage| stage == Some(left));
+    assert_eq!(b.spaces(db).unwrap(), []);
+    rows(&b, 0);
+    // The store does not have to run for that, and it goes on after a restart.
+    until(|| phase(&b, &sides[1]) == Phase::Stopped);
+    b.shutdown();
+    let b = sides[1].open();
+    until(|| phase(&b, &sides[1]) == Phase::Running);
+    until(|| phase(&b, &sides[1]) == Phase::Stopped);
+
+    let a = sides[0].open();
+    wait_for(&b, &sides[1], REACHED, |stage| stage == Some(Stage::Gone));
+    until(|| devices(&a, db) == 1);
+    assert_eq!(a.members(db, SPACE).unwrap().unwrap().len(), 1);
+    [a, b]
+}
+
+/// The exit check of phase G. The services and stores of both sides are killed in turn, and with them
+/// the connection between them.
+#[test]
+fn a_join_with_many_rows_survives_twenty_breaks_while_the_other_side_writes() {
+    let sides = two_homes("many");
+    let brokers = sides.each_ref().map(Side::open);
+    let text = invited(&sides, &brokers, MANY);
+    let mut writer = Writer::new(&brokers[0], 1_000_000);
+    let begun = Instant::now();
+    brokers[1].join(&text).unwrap().unwrap();
+    let (mut breaks, mut last, mut begins) = (0, 0, 0);
+    let mut while_copying = 0;
+    while breaks < KILLS {
+        assert!(begun.elapsed() < Duration::from_secs(100), "{breaks}");
+        writer.go_on(&brokers[0]);
+        match stage(&brokers[1], &sides[1]) {
+            Some(Stage::Copying { done, .. }) => {
+                // Whatever has arrived is never copied again.
+                begins += u32::from(done < last);
+                if done != last {
+                    let n = (breaks % 2) as usize;
+                    let pid = if breaks % 4 < 2 {
+                        brokers[n].sync_pid()
+                    } else {
+                        brokers[n].store_pid(&frt_package::format_hex_32(&sides[n].db))
+                    };
+                    let is_killed = u32::from(kill(pid));
+                    (breaks, while_copying) = (breaks + is_killed, while_copying + is_killed);
+                }
+                last = done;
+            }
+            Some(Stage::Joined) => {
+                breaks += u32::from(kill(brokers[1].sync_pid()));
+            }
+            _ => {}
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    println!("{breaks} breaks, {while_copying} of them while copying, {begins} from the beginning");
+    // Without optimization, there are too few rows for all of them.
+    let enough = if cfg!(debug_assertions) { 1 } else { KILLS };
+    assert!(while_copying >= enough);
+    let time = Duration::from_secs(60);
+    wait_for(&brokers[1], &sides[1], time, |stage| {
+        stage == Some(Stage::Joined)
+    });
+    println!("joined after {:?}", begun.elapsed());
+    success_within(&brokers[0], writer.launch, REACHED);
+    settle(&sides, &brokers);
+    for b in brokers {
+        b.shutdown();
+    }
+    let have = same(&sides);
+    println!("{have:?}");
 }

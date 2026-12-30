@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use frt_ipc::{Error as IpcError, HEADER_LEN, HandleSet, ProtocolEvent, Socket};
-use frt_sync::contact::{Address, Contact};
+use frt_sync::contact::{Address, Contact, MAX_ADDRESSES};
 use frt_sync::crypto::{ConnectionKey, ConnectionSecret, DeviceKey, SpaceTag};
 use frt_sync::message::{MAX_MESSAGE_BYTES, WireMessage};
 use tokio::sync::mpsc;
@@ -63,6 +63,7 @@ pub fn short_pauses() -> Rules {
         longest_pause_ms: 200,
         refresh_ms: 100,
         start_ms: 20,
+        idle_ms: 500,
         ..Rules::default()
     }
 }
@@ -114,6 +115,7 @@ enum Order {
     Reachable(Arc<Vec<String>>),
     Reached(DeviceKey),
     Lost(DeviceKey),
+    Refused(u64),
     Deliver(MessageId, Arc<Vec<u8>>),
 }
 
@@ -130,6 +132,8 @@ struct Service {
     stores: HashMap<DatabaseId, Store>,
     /// How others can reach this computer, once that is known.
     addresses: Option<Arc<Vec<String>>>,
+    /// Whether to save energy.
+    saves: bool,
 }
 
 /// Works until the broker closes the channel. Must be called within a tokio runtime with time and
@@ -147,6 +151,7 @@ pub async fn run(broker: Socket, options: Options) -> io::Result<()> {
         names: Vec::new(),
         stores: HashMap::new(),
         addresses: None,
+        saves: false,
     };
     loop {
         let happens = async {
@@ -194,6 +199,13 @@ impl Service {
                 .and_then(|socket| self.attach(database, socket))
                 .ok()
                 .map(|()| Reply::Attach),
+            Ok(Call::SetPower { battery, visible }) => {
+                self.saves = battery && !visible;
+                if let Some(node) = &self.node {
+                    node.set_saving(self.saves).await;
+                }
+                Some(Reply::SetPower)
+            }
             Ok(Call::Unavailable { database }) => {
                 if let (Some(node), Some(&database)) = (&self.node, self.numbers.get(&database)) {
                     node.ended(database, Ending::Crashed).await;
@@ -233,6 +245,7 @@ impl Service {
         let started = Node::start(settings).await;
         let (node, events) = started.map_err(|err| format!("cannot open a port: {err}"))?;
         self.remember(node.port());
+        node.set_saving(self.saves).await;
         self.node = Some(Arc::new(node));
         self.events = Some(events);
         Ok(())
@@ -302,8 +315,7 @@ impl Service {
                 self.remember(port);
                 return;
             }
-            // Only somebody who joins wants to know this, and that is not possible yet.
-            Event::Refused(_) => return,
+            Event::Refused(voice) => (voice.database, Order::Refused(voice.space)),
             Event::Failed(reason) => {
                 self.tell(&ToBroker::Failed { reason });
                 return;
@@ -476,6 +488,7 @@ impl Talk {
                 },
                 Order::Reached(device) => StoreCall::Reached { device: device.0 },
                 Order::Lost(device) => StoreCall::Lost { device: device.0 },
+                Order::Refused(space) => StoreCall::Refused { space },
                 Order::Deliver(message, bytes) => {
                     self.sending = Some(Sending::new(message, bytes));
                     continue;
@@ -587,6 +600,23 @@ impl Talk {
                     return Err(Broken);
                 }
             }
+            Out::Host {
+                device,
+                connection,
+                addresses,
+            } => {
+                let (_, space) = self.space.as_mut().ok_or(Broken)?;
+                if addresses.len() > MAX_ADDRESSES {
+                    return Err(Broken);
+                }
+                let addresses = addresses.iter().filter_map(|text| address(text));
+                space.host = Some(Partner::host(
+                    DeviceKey(device),
+                    ConnectionKey(connection),
+                    addresses.collect(),
+                ));
+            }
+            Out::SpaceGone { space } => self.node.remove_space(self.database, space).await,
             Out::SpaceEnds => {
                 let (number, space) = self.space.take().ok_or(Broken)?;
                 self.node.set_space(self.database, number, space).await;
@@ -604,6 +634,21 @@ impl Talk {
                         device: DeviceKey(to),
                     };
                     self.node.send(to, &message).await;
+                }
+            }
+            Out::Answer {
+                space,
+                to,
+                bytes,
+                last,
+            } => {
+                if let Some(message) = self.add(&bytes, last)? {
+                    let to = Voice {
+                        database: self.database,
+                        space,
+                        device: DeviceKey(to),
+                    };
+                    self.node.answered(to, Arc::new(message)).await;
                 }
             }
             Out::Have { space, bytes, last } => {

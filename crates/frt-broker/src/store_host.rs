@@ -27,9 +27,12 @@ use frt_store::sync::{Decision, Delivered, SpaceState};
 use frt_sync::change::Op;
 use frt_sync::crypto::{ConnectionKey, DeviceKey};
 
-use frt_sync::decide::{self, Draft};
-use frt_sync::identity::{DeviceCert, SpaceDatabase};
+use frt_sync::decide::{self, Admission, Draft, KeyFor};
+use frt_sync::envelope::EpochKeyPackage;
+use frt_sync::identity::{DeviceCert, Invitation, JoinRequest, SpaceDatabase};
 use frt_sync::join::NewInvitation;
+use frt_sync::message::LeaveRequest;
+use frt_sync::outside::CannotLeave;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
@@ -414,10 +417,20 @@ fn bounded(mut reason: String) -> String {
     reason
 }
 
+fn read_invitation(text: &str) -> Result<Invitation, String> {
+    Invitation::from_text(text).map_err(|e| e.to_string())
+}
+
 struct OpenStore {
     store: Arc<Store>,
-    /// The last decision that somebody has to sign.
-    draft: Option<Draft>,
+    /// What the broker has to sign or to answer now.
+    asked: Option<Asked>,
+}
+
+enum Asked {
+    Draft(Draft),
+    /// For this device, which may join.
+    Key(DeviceKey, Box<KeyFor>),
 }
 
 /// For the thread that waits for the end.
@@ -500,7 +513,7 @@ impl StoreService {
         }
         let _ = (self.opened).set((Arc::clone(&store), Arc::clone(&link)));
         self.link = Some(link);
-        self.db = Some(OpenStore { store, draft: None });
+        self.db = Some(OpenStore { store, asked: None });
         Ok(())
     }
 
@@ -560,6 +573,7 @@ impl StoreService {
                 ctx.set_call_deadline(channel, call.call_id, far);
                 // It begins with all spaces.
                 store.connect_anew();
+                link.greeted();
                 return;
             }
             sync::Call::SetReachable {
@@ -577,6 +591,10 @@ impl StoreService {
             sync::Call::Lost { device } => {
                 store.lost(DeviceKey(device));
                 sync::Reply::Lost
+            }
+            sync::Call::Refused { space } => {
+                store.refused(space);
+                sync::Reply::Refused
             }
             sync::Call::Deliver { bytes, last } => {
                 let delivered = match self.parts.add(&bytes, last) {
@@ -636,23 +654,84 @@ impl StoreService {
             new_tag: new_tag.map(|tag| tag.0.to_vec()),
             removed: draft.removed.iter().map(|gone| gone.0.to_vec()).collect(),
         };
-        db.draft = Some(draft);
+        db.asked = Some(Asked::Draft(draft));
         Ok(reply)
     }
 
     fn decide(
         &mut self,
-        op: &[u8],
+        ops: &[Vec<u8>],
         notices: &[Vec<u8>],
     ) -> Result<StoreControlDecideReply, String> {
         let db = self.db.as_mut().ok_or("Open must come first")?;
-        let draft = db.draft.take().ok_or("Govern must come first")?;
-        let signed = govern::signed(op, notices)?;
+        let Some(Asked::Draft(draft)) = db.asked.take() else {
+            return Err("Govern or Admit must come first".into());
+        };
+        let signed = govern::signed(ops, notices)?;
         match db.store.decide(draft, signed).map_err(|e| e.to_string())? {
             Decision::Saved { number } => Ok(StoreControlDecideReply::Saved { number }),
             Decision::Again => Ok(StoreControlDecideReply::Again),
             Decision::Refused => Err("the rules do not allow it".into()),
         }
+    }
+
+    fn admit(&mut self, request: &[u8]) -> Result<StoreControlAdmitReply, String> {
+        let request = JoinRequest::decode(request).map_err(|e| e.to_string())?;
+        let device = request.cert.device;
+        let db = self.db.as_mut().ok_or("Open must come first")?;
+        let admission = db.store.admission(request).map_err(|e| e.to_string())?;
+        let (asked, reply) = match admission {
+            Some(Admission::Admit(draft)) => {
+                let reply = StoreControlAdmitReply::Sign {
+                    number: draft.number,
+                    adds_member: draft.adds_member(),
+                };
+                (Asked::Draft(draft), reply)
+            }
+            Some(Admission::Key(key)) => {
+                let (epoch, secret) = key.key();
+                let reply = StoreControlAdmitReply::Wrap {
+                    epoch,
+                    key: Secret32(*secret.as_bytes()),
+                };
+                (Asked::Key(device, Box::new(key)), reply)
+            }
+            Some(Admission::Answer(response)) => {
+                db.store.answer(device, response);
+                return Ok(StoreControlAdmitReply::Done);
+            }
+            // The store has answered this itself, or there is no such space anymore.
+            Some(Admission::Look { .. }) | None => return Ok(StoreControlAdmitReply::Done),
+        };
+        db.asked = Some(asked);
+        Ok(reply)
+    }
+
+    fn package(&mut self, package: &[u8]) -> Result<(), String> {
+        let db = self.db.as_mut().ok_or("Open must come first")?;
+        let Some(Asked::Key(device, key)) = db.asked.take() else {
+            return Err("Admit must come first".into());
+        };
+        let package = EpochKeyPackage::decode(package).map_err(|e| e.to_string())?;
+        db.store.answer(device, key.with(package));
+        Ok(())
+    }
+
+    fn turn_away(&self, request: &[u8]) -> Result<(), String> {
+        let request = JoinRequest::decode(request).map_err(|e| e.to_string())?;
+        self.db()?.store.turn_away(&request);
+        Ok(())
+    }
+
+    fn leave(&self, request: &[u8]) -> Result<StoreControlLeaveReply, String> {
+        let request = LeaveRequest::decode(request).map_err(|e| e.to_string())?;
+        let left = self.db()?.store.leave(request);
+        Ok(match left.map_err(|e| e.to_string())? {
+            Ok(()) => StoreControlLeaveReply::Ok,
+            Err(CannotLeave::IsHome) => StoreControlLeaveReply::IsHome,
+            Err(CannotLeave::NobodyCan) => StoreControlLeaveReply::NobodyCan,
+            Err(CannotLeave::NobodyKnown) => StoreControlLeaveReply::NobodyKnown,
+        })
     }
 
     fn apps(&self) -> Result<Vec<AppGrant>, String> {
@@ -729,8 +808,46 @@ impl StoreService {
                     }),
                 )
             }
-            Call::Decide { op, notices } => {
-                let reply = self.decide(&op, &notices);
+            Call::Admit { request } => {
+                let reply = self.admit(&request);
+                Reply::Admit(
+                    reply.unwrap_or_else(|reason| StoreControlAdmitReply::Refused {
+                        reason: bounded(reason),
+                    }),
+                )
+            }
+            Call::Package { package } => {
+                Reply::Package(status!(StoreControlPackageReply, self.package(&package)))
+            }
+            Call::TurnAway { request } => {
+                Reply::TurnAway(status!(StoreControlTurnAwayReply, self.turn_away(&request)))
+            }
+            Call::Look { invitation } => Reply::Look(status!(
+                StoreControlLookReply,
+                read_invitation(&invitation).and_then(|i| self
+                    .db()?
+                    .store
+                    .look(i)
+                    .map_err(|e| e.to_string()))
+            )),
+            Call::Join { invitation } => Reply::Join(status!(
+                StoreControlJoinReply,
+                read_invitation(&invitation).and_then(|i| self
+                    .db()?
+                    .store
+                    .join(i)
+                    .map_err(|e| e.to_string()))
+            )),
+            Call::Leave { request } => {
+                let reply = self.leave(&request);
+                Reply::Leave(
+                    reply.unwrap_or_else(|reason| StoreControlLeaveReply::Refused {
+                        reason: bounded(reason),
+                    }),
+                )
+            }
+            Call::Decide { ops, notices } => {
+                let reply = self.decide(&ops, &notices);
                 Reply::Decide(
                     reply.unwrap_or_else(|reason| StoreControlDecideReply::Refused {
                         reason: bounded(reason),
@@ -813,6 +930,7 @@ impl StoreService {
                 expires,
                 publisher,
                 app,
+                version,
                 database,
                 schema_hash,
                 connection,
@@ -827,6 +945,7 @@ impl StoreService {
                         database: SpaceDatabase {
                             publisher,
                             app,
+                            version,
                             database,
                             schema_hash,
                         },
@@ -878,8 +997,10 @@ impl ServiceHandler for StoreService {
                 return;
             }
             match self.control(decoded, ctx).encode(1) {
+                // In one line with what other threads have told the broker during the call. Otherwise
+                // it would hear old news after the answer.
                 Ok((_, bytes, handles)) => {
-                    let _ = ctx.reply_final(channel, call.call_id, &bytes, handles);
+                    (ctx.handle()).reply_final(channel, call.call_id, bytes, handles);
                 }
                 Err(_) => {
                     let _ = ctx.reply_error(channel, call.call_id, IpcError::TooLarge);
@@ -1009,7 +1130,7 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
         let (store, app) = open_demo(db_dir, seed, &end)?;
         handler.db = Some(OpenStore {
             store: Arc::new(store),
-            draft: None,
+            asked: None,
         });
         handler.current.insert(DEMO_APP_ID, Arc::new(app));
     }
@@ -1346,7 +1467,7 @@ mod tests {
             dir: dir.clone(),
             db: Some(OpenStore {
                 store: Arc::new(store),
-                draft: None,
+                asked: None,
             }),
             ctrl: None,
             current: HashMap::from([(DEMO_APP_ID, Arc::clone(&app))]),

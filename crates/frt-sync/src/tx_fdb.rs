@@ -24,6 +24,7 @@ use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
 use crate::message::RemovedNotice;
+use crate::outside::Outside;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
@@ -94,6 +95,8 @@ struct OwnTables {
     removals: Ids,
     /// `(space, device, contact)`
     contacts: Ids,
+    /// `(space, record)`, for spaces that are not here, see [`crate::outside`]
+    outside: Ids,
     /// `(space, number)`
     refused: Ids,
 }
@@ -292,6 +295,12 @@ impl FdbStore {
                 ],
                 2,
             )?,
+            outside: open_own(
+                &db,
+                "frt_outside",
+                &[("space", DataType::UInt64), ("record", DataType::VarBytes)],
+                1,
+            )?,
             refused: open_own(
                 &db,
                 "frt_refused",
@@ -442,6 +451,47 @@ impl FdbStore {
             committed(txn.commit())?;
             return Ok(count);
         }
+    }
+
+    /// Everything about spaces that are not here, see [`crate::outside`].
+    pub fn outside(&self) -> Result<BTreeMap<u64, Outside>> {
+        let txn = self.db.begin_owned_txn();
+        let mut rows = Vec::new();
+        for batch in txn.scan_all_arrow(self.own.outside.table, None)? {
+            ExecBatch::new(batch.into_record_batch()).append_rows(&mut rows)?;
+        }
+        let _ = txn.finish_readonly();
+        let read = |row: &Vec<fdb::Value>| match &row[..] {
+            [fdb::Value::UInt64(space), fdb::Value::VarBytes(record)] => {
+                Outside::decode(record).ok().map(|record| (*space, record))
+            }
+            _ => None,
+        };
+        (rows.iter())
+            .map(|row| read(row).ok_or_else(|| damaged("frt_outside")))
+            .collect()
+    }
+
+    /// Remember that a space is about to be joined, or with `None`, that nothing is left to do.
+    pub fn set_outside(&self, space: u64, record: Option<&Outside>) -> Result<()> {
+        let mut tx = self.space(space);
+        tx.put_outside(record)?;
+        let txn = tx.txn.take().expect("begun with the space");
+        committed(txn.commit()).map(drop)
+    }
+
+    /// Leave a space: from this commit on, it is not here anymore. What is left of it is deleted
+    /// by [`crate::join::purge_space`], also after a restart, because `record` stays.
+    pub fn leave(&self, space: u64, record: &Outside) -> Result<()> {
+        let mut tx = self.space(space);
+        let Some((id, _)) = tx.find_own(self.own.space, &[space])? else {
+            return Err(Error::Device(format!("space {space} does not exist")));
+        };
+        let table = self.own.space.table;
+        tx.txn_mut().delete(table, id)?;
+        tx.put_outside(Some(record))?;
+        let txn = tx.txn.take().expect("begun with the space");
+        committed(txn.commit()).map(drop)
     }
 
     /// Delete all `frt_*` metadata rows belonging to `space` (in `portion_rows` chunks for
@@ -1095,6 +1145,16 @@ impl<'a> FdbTx<'a> {
             self.txn_mut().delete(ids.table, id)?;
         }
         Ok(())
+    }
+
+    fn put_outside(&mut self, record: Option<&Outside>) -> Result<()> {
+        let (ids, key) = (self.store.own.outside, [self.space]);
+        let Some(record) = record else {
+            return self.delete_values(ids, &key.map(fdb::Value::UInt64));
+        };
+        let bytes = record.encode();
+        let bytes = bytes.map_err(|err| Error::Device(format!("this cannot be kept: {err}")))?;
+        self.put(ids, &key, vec![fdb::Value::VarBytes(bytes)])
     }
 
     /// The same as [`Tx::write`], and rows of local tables in the same transaction. Returns the

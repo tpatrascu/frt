@@ -3,10 +3,13 @@
 
 use std::collections::HashSet;
 
+use frt_store::outside::Stage;
+
 use super::*;
 use crate::life::{SyncAction, SyncLife};
 use crate::proto::store_control::Event as StoreEvent;
 use crate::proto::{MemberRecord, NetworkRecord};
+use crate::space_sync;
 use crate::spaces::{self, Directory, Space, SpaceEvent};
 use crate::sync_proto::SyncControlConfigureReply;
 use crate::sync_proto::sync_control::{Call, Event, METHOD_CONFIGURE, Reply};
@@ -27,6 +30,15 @@ pub(crate) struct SyncSettings {
     pub network: NetworkRecord,
 }
 
+/// What decides how much energy the service may use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Power {
+    /// The computer runs on its battery.
+    pub battery: bool,
+    /// The user sees an app that uses a shared space.
+    pub visible: bool,
+}
+
 struct Channel {
     run: u64,
     socket: Socket,
@@ -43,6 +55,7 @@ pub(super) struct Sync {
     pub life: SyncLife,
     pub directory: Arc<Directory>,
     network: NetworkRecord,
+    power: Power,
     channel: Option<Channel>,
     /// The store of each database that the service has a channel to, or had last. It has heard from
     /// these since its start.
@@ -69,6 +82,7 @@ impl Sync {
             life: SyncLife::new(times.stores, numbers),
             directory: settings.directory,
             network: settings.network,
+            power: Power::default(),
             channel: None,
             attached: HashMap::new(),
             greeting: HashSet::new(),
@@ -226,6 +240,10 @@ impl Loop {
             if let Some(sync) = &mut self.sync {
                 sync.attached.insert(db, run);
             }
+            // It must not end before the service has heard everything.
+            if let Some(life) = self.lives.get_mut(&db) {
+                life.touched(run, Instant::now());
+            }
             self.call_sync(attach);
         }
     }
@@ -275,6 +293,27 @@ impl Loop {
         }
     }
 
+    pub(super) fn set_power(&mut self, power: Power) {
+        if let Some(sync) = &mut self.sync
+            && std::mem::replace(&mut sync.power, power) != power
+        {
+            self.tell_power();
+        }
+    }
+
+    fn tell_power(&mut self) {
+        if let Some(sync) = &self.sync {
+            let Power { battery, visible } = sync.power;
+            self.call_sync(Call::SetPower { battery, visible });
+        }
+    }
+
+    /// Whether the store does something for a space that is not here, and must not end now.
+    pub(super) fn is_busy_away(&self, db: DatabaseId) -> bool {
+        let sync = self.sync.as_ref();
+        sync.is_some_and(|sync| sync.directory.lock().is_busy(db))
+    }
+
     /// The process has started.
     pub(super) fn add_sync(&mut self, run: u64, socket: Socket) -> io::Result<()> {
         epoll_add(self.ep, socket.as_raw_fd(), KIND_SYNC_CH | run, false)?;
@@ -288,6 +327,7 @@ impl Loop {
             configures: vec![],
             until: Some(until),
         });
+        self.tell_power();
         self.configure_sync();
         let has_channel = self.sync.as_ref().is_some_and(|sync| sync.has_channel(run));
         has_channel
@@ -448,6 +488,13 @@ impl Loop {
         if let Some(sync) = &mut self.sync {
             sync.visible.remove(&run);
             sync.partial.retain(|(of, _), _| *of != db);
+            for space in sync.directory.lock().forget_looks(db) {
+                let changed = SpaceEvent::StageChanged {
+                    database: db,
+                    space,
+                };
+                sync.directory.log().tell(changed);
+            }
             if is_lost {
                 sync.attached.remove(&db);
                 sync.recheck = Some(Instant::now());
@@ -520,6 +567,23 @@ impl Loop {
                 };
                 sync.directory.log().tell(changed);
             }
+            StoreEvent::Away { space, stage } => {
+                let stage = space_sync::stage(stage);
+                if sync.directory.lock().set_stage(db, space, stage) {
+                    let changed = SpaceEvent::StageChanged {
+                        database: db,
+                        space,
+                    };
+                    sync.directory.log().tell(changed);
+                    // Not for each part of a copy.
+                    if !matches!(stage, Stage::Copying { .. }) {
+                        self.tell(Work::KeepSpaces);
+                    }
+                    self.sync_changed(now);
+                }
+            }
+            StoreEvent::JoinAsked { request } => self.tell(Work::Admit { db, request }),
+            StoreEvent::LeaveAsked { request } => self.tell(Work::LetGo { db, request }),
             StoreEvent::MessageTaken => {
                 if let Some(life) = self.lives.get_mut(&db) {
                     life.touched(run, now);

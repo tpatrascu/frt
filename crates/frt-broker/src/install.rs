@@ -97,6 +97,16 @@ pub(crate) enum Work {
     },
     /// The list of members is different from the one in the file.
     KeepSpaces,
+    /// Somebody wants to join a space, with this request.
+    Admit {
+        db: DatabaseId,
+        request: Vec<u8>,
+    },
+    /// Somebody wants to leave a space.
+    LetGo {
+        db: DatabaseId,
+        request: Vec<u8>,
+    },
     /// It is open. Now it needs its rights.
     StoreOpened {
         db: DatabaseId,
@@ -460,6 +470,16 @@ impl Manager {
                 Work::KeepSpaces => {
                     if let Err(e) = self.keep_spaces() {
                         eprintln!("frt-broker: the members of spaces: {e}");
+                    }
+                }
+                Work::Admit { db, request } => {
+                    if let Err(e) = self.admit(db, request) {
+                        eprintln!("frt-broker: a request to join: {e}");
+                    }
+                }
+                Work::LetGo { db, request } => {
+                    if let Err(e) = self.let_go(db, &request) {
+                        eprintln!("frt-broker: a request to leave: {e}");
                     }
                 }
                 Work::KeepWeight(process) => {

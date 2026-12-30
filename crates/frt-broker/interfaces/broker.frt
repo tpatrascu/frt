@@ -133,8 +133,38 @@ record SpaceRecord {
     removed: bool,
 }
 
+// A space that this computer does not have, and why it is still in the list.
+union AwayKind {
+    // It wants to join.
+    Joining,
+    // It is leaving, and somebody else has to remove it.
+    Leaving,
+    // It has left. The same device can never come back.
+    Left,
+}
+
+record AwayRecord {
+    database: bytes32,
+    space: u64,
+    kind: AwayKind,
+}
+
+// An invitation that the user has made. The broker signs nothing for anybody without one.
+record InvitedRecord {
+    database: bytes32,
+    space: u64,
+    secret_hash: bytes32,
+    role: u8,
+    // In Unix seconds.
+    expires: u64,
+    // The device that has come with it.
+    used_by: bytes32?,
+}
+
 record SpaceList {
     spaces: [SpaceRecord],
+    away: [AwayRecord],
+    invited: [InvitedRecord],
 }
 
 // ============================================================================
@@ -202,6 +232,20 @@ record SpaceStateRecord {
     devices: [DeviceRecord],
 }
 
+// How far a store is with a space that it does not have. See `Stage` in frt-store.
+union AwayStage {
+    Asking,
+    Preview(members: u32, rows: u64),
+    WaitingForHome,
+    // In bytes. The total is 0 before the first part.
+    Copying(done: u64, total: u64),
+    Joined,
+    Refused,
+    Leaving(deleted: bool),
+    Deleting,
+    Gone,
+}
+
 // db_names lists the local database names declared in the manifest.
 // An unscoped queries.sql is valid only for a single declared database.
 interface StoreControl @1 {
@@ -219,10 +263,10 @@ interface StoreControl @1 {
     // the change, the tag of the new epoch, and which devices are told that they were removed. The
     // broker already knows everything else, and takes nothing else from the store.
     Govern(space: u64, wish: Wish) -> Sign(number: u64, new_tag: bytes?, removed: [bytes]) | Refused(reason: text)
-    // The second half, for the last `Govern`. `op` and `notices` are a SignedGovOp and the
-    // RemovedNotices of frt-sync. After Again, another change has taken the number, and all of it
+    // The second half, for the last `Govern` or `Admit`. `ops` and `notices` are the SignedGovOps and
+    // the RemovedNotices of frt-sync. After Again, another change has taken the number, and all of it
     // begins again.
-    Decide(op: bytes, notices: [bytes]) -> Saved(number: u64) | Again | Refused(reason: text)
+    Decide(ops: [bytes], notices: [bytes]) -> Saved(number: u64) | Again | Refused(reason: text)
     Apps() -> Installed(apps: [AppGrant]) | Refused(reason: text)
     Install(app_id: u64, grant: StoreGrant, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
     ChangeGrant(app_id: u64, grant: StoreGrant) -> Ok | Refused(reason: text)
@@ -231,9 +275,27 @@ interface StoreControl @1 {
     // The sync service is at the other end of `channel`, and the store answers `SpaceSync` there. It
     // takes the place of the last one.
     AddSync(channel: handle<channel>) -> Ok | Denied
-    // `publisher`, `app`, `database` and `schema_hash` name the database for whoever joins, and
+    // `publisher`, `app`, `version`, `database` and `schema_hash` name the database for whoever joins, and
     // `connection` and `addresses` say where this computer is.
-    Invite(space: u64, name: text, role: u8, expires: u64, publisher: bytes32, app: text, database: text, schema_hash: bytes32, connection: bytes32, addresses: [text]) -> Invited(invitation: text) | Refused(reason: text)
+    Invite(space: u64, name: text, role: u8, expires: u64, publisher: bytes32, app: text, version: u64, database: text, schema_hash: bytes32, connection: bytes32, addresses: [text]) -> Invited(invitation: text) | Refused(reason: text)
+    // What to do with the request of `JoinAsked`, for which the user has made an invitation.
+    // Sign: the changes that admit the device are missing. The first one has this number. If its
+    // person is not a member yet, there are two of them. After `Decide`, the broker calls this again.
+    // Wrap: the device may have this key of the current epoch, but only the person can say so. The
+    // answer is `Package`.
+    // Done: nothing is left to sign. The store has answered, if there was anything to say.
+    Admit(request: bytes) -> Sign(number: u64, adds_member: bool) | Wrap(epoch: u64, key: secret32) | Done | Refused(reason: text)
+    // An EpochKeyPackage of frt-sync, for the last `Admit`.
+    Package(package: bytes) -> Ok | Refused(reason: text)
+    // The user has not invited whoever sent this request.
+    TurnAway(request: bytes) -> Ok | Refused(reason: text)
+    // Ask the owner's device what a space is. It ends with `Away` and a preview or a refusal, or when
+    // the store ends.
+    Look(invitation: text) -> Ok | Refused(reason: text)
+    // Get the space of an invitation, for as long as it takes.
+    Join(invitation: text) -> Ok | Refused(reason: text)
+    // `request` is a LeaveRequest of frt-sync. This also ends `Look` and `Join`.
+    Leave(request: bytes) -> Ok | IsHome | NobodyCan | NobodyKnown | Refused(reason: text)
     SpaceState(space: u64) -> State(state: SpaceStateRecord) | Refused(reason: text)
     // Whether anybody sees an app of this database. Then others hear of changes at once.
     SetVisible(visible: bool)
@@ -247,4 +309,10 @@ interface StoreControl @1 {
     event SpaceChanged(space: u64)
     // Somebody else has sent something for this database, so it is in use.
     event MessageTaken()
+    // The store is so far with a space that it does not have, or does not have anymore.
+    event Away(space: u64, stage: AwayStage)
+    // A device wants to join, with this JoinRequest of frt-sync. The answer is `Admit` or `TurnAway`.
+    event JoinAsked(request: bytes)
+    // A device wants to be removed, with this LeaveRequest of frt-sync.
+    event LeaveAsked(request: bytes)
 }

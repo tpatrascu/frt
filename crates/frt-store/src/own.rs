@@ -23,10 +23,14 @@ use frt_sync::errors::{Error as SyncError, Result as SyncResult};
 use frt_sync::governance::DeviceRecord;
 pub use frt_sync::governance::Role;
 use frt_sync::identity::DeviceCert;
+use frt_sync::join::{preview_space, purge_space};
 use frt_sync::message::{JoinResponse, RemovedNotice, SnapshotRequest};
 use frt_sync::ordered::{Computed, Member};
+use frt_sync::outside::Outside;
 use frt_sync::schema::{IndexNo, TableNo};
-use frt_sync::snapshot::{Answer as CopyAnswer, SnapshotDonor, unfinished_joins};
+use frt_sync::snapshot::{
+    Answer as CopyAnswer, SnapshotDonor, SnapshotReceiver, forget_join, unfinished_joins,
+};
 use frt_sync::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, Records, RowChange, Tx,
 };
@@ -1218,6 +1222,76 @@ impl Own {
     pub(crate) fn unfinished_joins(&self) -> SyncResult<Vec<JoinResponse>> {
         self.writable()?;
         self.observe_write(unfinished_joins(&self.store, &self.folder))
+    }
+
+    /// How many rows a space has. Reads all of them.
+    pub(crate) fn count_rows(&self, space: u64) -> SyncResult<u64> {
+        Ok(preview_space(&self.store, space, "")?.approx_rows)
+    }
+
+    // Spaces that are not here. Only their own thread calls these, except `leave_space`.
+
+    pub(crate) fn outside(&self) -> SyncResult<BTreeMap<u64, Outside>> {
+        self.store.outside()
+    }
+
+    pub(crate) fn set_outside(&self, space: u64, record: Option<&Outside>) -> SyncResult<()> {
+        self.writable()?;
+        self.observe_write(self.store.set_outside(space, record))
+    }
+
+    /// From now on, the space is not here anymore. Only the thread that writes calls this.
+    pub(crate) fn leave_space(&self, space: u64, record: &Outside) -> SyncResult<()> {
+        self.save(&[], || self.store.leave(space, record))
+    }
+
+    /// Delete everything of a space that is not here anymore, unless `stop` is set.
+    pub(crate) fn delete_space(&self, space: u64, stop: &AtomicBool) -> SyncResult<()> {
+        self.writable()?;
+        let deleted = purge_space(&self.store, space, &mut |table, rows| {
+            *lock(&self.dead).rows.entry(table).or_default() += rows as u64;
+            self.go_on_unless(stop)
+        });
+        self.observe_write(deleted.map(drop))
+    }
+
+    /// Begin to receive the copy of a space, or continue.
+    pub(crate) fn receive_copy(&self, response: JoinResponse) -> SyncResult<SnapshotReceiver> {
+        self.writable()?;
+        let secret = self.identity.secret();
+        let opened = SnapshotReceiver::open(&self.store, &self.folder, secret, response);
+        self.observe_write(opened)
+    }
+
+    /// Turn a complete copy into the space, unless `stop` is set.
+    pub(crate) fn finish_copy(
+        &self,
+        receiver: SnapshotReceiver,
+        stop: &AtomicBool,
+    ) -> SyncResult<()> {
+        self.writable()?;
+        let mut on_portion = |_, _| self.go_on_unless(stop);
+        let finished = receiver.finish(&self.store, Some(&mut on_portion));
+        self.observe_write(finished.map(drop))
+    }
+
+    pub(crate) fn give_up_join(
+        &self,
+        space: u64,
+        receiver: Option<SnapshotReceiver>,
+    ) -> SyncResult<()> {
+        self.writable()?;
+        self.observe_write(match receiver {
+            Some(receiver) => receiver.give_up(&self.store),
+            None => forget_join(&self.store, &self.folder, space),
+        })
+    }
+
+    fn go_on_unless(&self, stop: &AtomicBool) -> SyncResult<()> {
+        if stop.load(Ordering::Acquire) {
+            return Err(SyncError::Stopped);
+        }
+        self.writable()
     }
 
     /// Saving a batch or creating a space takes several calls into fdb. Stop

@@ -4,7 +4,7 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to F are done, except that a device [cannot leave a space](sync_y3_results.md#open-for-the-next-phases-5) by itself. Members can remove their own devices since phase B
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to G are done. Members can remove their own devices since phase B, and leave by themselves since phase G
 - **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28, and D11 and D12 on 2026-12-29
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
 - **Waiting on you:** nothing. `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29
@@ -162,13 +162,15 @@ Enough to write the plans that depend on Y3 before it is built. **Fixed** means 
 
 ```text
 Invite(space, role)            -> Invitation(text)              // valid for 7 days, works once
-Look(text)                     -> Preview { space name, members, size, app, schema fits? } | Refused
-Join(text)                     -> stream Progress { done, total } | WaitingForHome | Joined(space) | Refused
-Leave(space), RemoveMember(space, person)
+Look(text)                     -> Preview { space name, members, rows, app } | Refused | NotReached | Cannot(needs app or version, ...)
+Join(text)                     -> Joining(space) | Cannot(...)      // the rest comes from Away
+Leave(space)                   -> Ok | IsHome | NobodyCan | NobodyKnown
+RemoveMember(space, person)
+Away                           -> { space: how far joining or leaving is }
 Members(space)                 -> [Member { person key, role, devices }]
 SpaceState(space)              -> SpaceState
 SetNetwork(announce, own address), SetPower(battery, visible)
-event MembersChanged(space), SpaceStateChanged(space)   @coalesce
+event MembersChanged(space), SpaceStateChanged(space), StageChanged(space)   @coalesce
 ```
 
 - **`Members` works without a running store.** The store reports the list when it opens and after each change, and the broker keeps the last one.
@@ -271,7 +273,7 @@ SpaceState {
 
 1. **Whom:** all devices in `Partners`, at most 32 connections. If there are more, those with the latest contact.
 2. **When:** at once after a start, a change of network, a new contact or an announcement. After a failure again after 1, 2, 4 … s, at most 15 minutes, with a random part so that not everybody comes at the same time.
-3. **Two connections at the same time,** because both sides began: the one that the smaller key began stays.
+3. **Two connections at the same time,** because both sides began: the one that the smaller key began stays. If the partner comes a second time, it has lost the first one, and the new one stays.
 4. **Who may speak:** the connection key must belong to a known contact. The author of a message must be the device that this certificate names. Everything else is dropped before a store hears of it.
 5. **Strangers** may send exactly one `JoinRequest` of at most 4 KiB, and only while an invitation is open. At most 10 per minute from all strangers together. The answer to a wrong one is the same for "no such space", "expired" and "already used". Otherwise the connection is closed without a reason.
 6. **Memory:** at most 4 MB received per connection and 128 MB in total. More is not read.

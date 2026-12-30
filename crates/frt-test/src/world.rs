@@ -480,6 +480,12 @@ impl World {
                 SyncEvent::Partners { .. }
                 | SyncEvent::Members { .. }
                 | SyncEvent::State { .. } => {}
+                // In these worlds, everybody is in the space from the beginning.
+                SyncEvent::SpaceGone { .. }
+                | SyncEvent::Outside { .. }
+                | SyncEvent::Answer { .. }
+                | SyncEvent::Asked { .. }
+                | SyncEvent::LeaveAsked { .. } => panic!("nobody joins or leaves here"),
             }
         }
     }
@@ -924,6 +930,7 @@ impl World {
                 app: "Test".into(),
                 database: self.database.name.into(),
                 schema_hash: [2; 32],
+                version: 1,
             },
             connection: ConnectionKey([3; 32]),
             addresses: Vec::new(),

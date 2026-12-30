@@ -504,3 +504,72 @@ Not run: the tests that are ignored by default, and `frt-store` in a debug build
 - **A test of phase F depended on the order of two threads** and failed once under load. It now waits, and passed 30 times in a row.
 
 Not run: the tests that are ignored by default, which are mostly measurements, and `frt-store` and `frt-sim` in a debug build. How long a change takes that has to start a store first was not measured, that is part of phase I.
+
+## G — Joining over the network, and energy
+
+**Built** on 2026-12-30 on the branch `sync-y3-phase-g`. A person can now look at an invitation, join the space over the network, and leave it again, with real processes on both sides. On battery, connections rest.
+
+| Exit check | Result |
+| --- | --- |
+| Join with 100,000 rows while the donor writes, with a connection that breaks 20 times | Yes. Services and stores of both sides were killed in turn, 20 times while the copy was on its way. The test uses 300,000 rows, because with 100,000 the copy is sometimes done before the last break. Three runs were complete after 67 to 72 s, and both sides were equal. It began anew five times in each, always because the donor's store was the one that was killed. All other breaks went on where the file ended |
+| Wrong, expired, used and changed invitations get the same answer | Yes, also for looking. The service says only "no", without a message of the store |
+| With one idle partner on battery, the service wakes up less than once in 2 s on average over 10 minutes | Yes, but narrowly: 0.49 and 0.47 times per second on the two sides, against 1.6 while connected. The first 30 s, still connected, are included |
+| A device that leaves while no owner is online is removed once one is | Yes, also if it leaves directly after joining, and after a restart in between |
+
+### What there is now
+
+- **`look`, `join`, `away`, `leave` and `set_power`** in `sharing.rs`. Joining returns at once, and `away` and the events say how far it is. It goes on by itself after a restart of the broker.
+- **`outside.rs`** in `frt-store` does everything for spaces that are not here: looking, joining, leaving and deleting. It has its own thread, and `frt_outside` remembers in the database what was begun.
+- **The broker admits.** It has its own list of open invitations with their roles, and signs for a new member only what the user has offered. The store cannot invite anybody.
+- **The service** tells a store who the host of a space is, asks one host after the other, and answers strangers only while an invitation is open.
+- **Resting:** the side that ends an unused connection says so. The other side does not try to connect until the 5 minutes are over, unless somebody looks at an app.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| Whoever has left or was removed cannot come back with the same database. `join` says `WasRemoved` before it asks anybody | The key of a device counts only once in a space. This replaces the open point of phase F to reset `was_removed` |
+| `join` compares the app and the schema before it connects | The invitation has the hash of the schema. The user hears "needs version 1 of Tasks" at once |
+| A new member shows its invitation again on each connection until the host knows how to reach it | Until then, the host cannot recognize it. The same holds for leaving directly after joining |
+| The first own addresses count after 1 s instead of 5 s | See below |
+| A used invitation keeps the service running only as long as its device is a member that has not yet said how to reach it | Otherwise the service of a space with one member would go on for days after somebody has left |
+
+### Found by the tests
+
+- **The first invitation after a start had no address.** Phase F waits 5 s until an address is stable, but an invitation waited only 3 s for it. It would have worked only in the same local network.
+- **A restarted service could stay without a store.** If a store was about to end when it got the new channel, the service never heard of its spaces, and the broker believed that it had. Nobody connected until an app was opened. The mistake is from phase F. Now the new channel counts as use, and a store that ends first says which spaces it has.
+- **Giving up a join could take a new one with it.** `leave` answered before everything was done. A join that began right after it lost its record, and one that was given up came back after a restart. Now `leave` waits.
+- **An answer that came too late was lost.** If the joiner's store fell asleep while it waited, the service dropped the answer, and asked again only after 5 minutes. Now the answer starts the store.
+- **The broker could hear old news after a reply.** A reply of the store overtook what its other threads had said during the call. So a join that was given up could show up again for a moment. Replies and messages now go out in one line.
+- **Nobody could join while an app of the owner was writing.** Each own change takes a number, and so the signature of the broker always came too late. It gave up after 20 attempts without a word, and the device asked again after 30 s: in 5 of 6 runs, a join began only after 30 to 90 s. Removing somebody had the same problem. Now apps wait for the signature for at most 100 ms, and a join begins after about 0.1 s.
+- **A partner that crashed soon after connecting was shut out for up to 15 s.** Its new connection looked like one of two that had begun at the same time, and was closed again and again. The mistake is from phase D. Now this happens only once, because a partner has only one attempt at a time.
+- **Whoever was left alone by a resting partner stayed alone** for up to 6 minutes, even when the user opened an app.
+- **After an attempt had failed, saving energy skipped its pauses.** The random runs found this.
+
+### Open for the next phases
+
+- **Own changes that nobody has yet are lost by leaving.** The interface has to warn (U2).
+- **A join that is given up after the host has accepted it** leaves the device in the list of members. An owner can remove it.
+- **A notice of removal can get lost.** If the connection breaks at that moment and nobody else is in the space, the service of the owner ends, and the device that has left goes on asking. Its rows are gone already. I concluded this from the code, no test shows it.
+- **Two stores that fall asleep faster than the other one starts** can miss each other again and again. This happened in tests with 0.6 s against more than one second, on an overloaded computer. The real values are 2 minutes and about 60 ms.
+- **If the donor's store crashes,** the copy begins anew, as decided in Y2.
+- **When the service of the host crashes,** a joining device notices it only after about 10 s, once the connection is silent. The host cannot connect by itself, because it does not know the address yet.
+- **Energy has almost no reserve.** Without any connection, iroh still wakes up about once in 4 s. H or I should find out what for.
+- **H:** `--test net-hostile`, and joins and removals in the random runs with real stores.
+- **I:** two computers, and a real battery. Nothing outside the tests calls `set_power` before U2.
+
+### Verification (G)
+
+| Check | Result |
+| --- | --- |
+| `cargo update fdb` | Not needed, `ef91c6e` is still the latest `main` |
+| `cargo fmt --check`, `cargo clippy --all-targets` | No findings |
+| `cargo test`, all crates | Pass: 1,066 tests in 21 crates. `frt-store` and `frt-sim` in release |
+| The sync tests of the broker, two copies next to each other | 8 of 8 runs passed before the last two corrections, and all complete runs after them |
+| Killing a broker 20 times, four copies next to each other | 145 of 145. Before the correction, 4 of about 70 failed |
+| `frt-sim`, 50,000 runs in memory and 500 with fdb of each of `changes`, `device`, `world` and `old-copies` | Pass. Not repeated after the last corrections, which did not change `frt-sync` |
+| `frt-sim --test net`, 500 runs | Pass |
+| `frt-sim`: `apps` 300 runs, `twins` 2,000, `crashes` 100 with fdb, `sync-hostile` | Pass |
+| `tests/net/node.sh` | 27 of 27. It now expects the first addresses after 1 s |
+| `tests/net/announce.sh` | 30 of 30, twice. In one earlier run, a connection timed out with 30% packet loss, as in phase F |
+| Two real computers | Not tested |

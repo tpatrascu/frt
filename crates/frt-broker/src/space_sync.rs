@@ -10,14 +10,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use frt_ipc::{ChannelId, HEADER_LEN, HandleSet, ServiceHandle};
+use frt_store::outside::Stage;
 use frt_store::store::Store;
 use frt_store::sync::{Member, SyncEvent};
 use frt_sync::contact::Address;
 use frt_sync::crypto::DeviceKey;
 use frt_sync::message::MAX_MESSAGE_BYTES;
 
-use crate::proto::MemberRecord;
 use crate::proto::store_control::Event;
+use crate::proto::{AwayStage, MemberRecord};
 use crate::sync_proto::Out;
 use crate::sync_proto::space_sync::StreamItem;
 
@@ -30,21 +31,32 @@ const MAX_WAITING_BYTES: usize = 64 << 20;
 /// The broker hears of messages at most this often.
 const TAKEN_PAUSE: Duration = Duration::from_millis(100);
 /// How long a store that ends finishes what it has begun, and then waits until the service has read
-/// its last words. The broker gives it more time than both together.
+/// its last words. Before that, how long it waits for a service that is new. The broker gives it more
+/// time than all of them together.
 const FINISH: Duration = Duration::from_secs(3);
+const FIRST_WORDS: Duration = Duration::from_secs(1);
 const LAST_WORDS: Duration = Duration::from_secs(2);
 
 enum Item {
     Out(Out),
-    /// A message for a device, or for whoever asks later. Sent up to `at`.
+    /// Sent up to `at`.
     Message {
         space: u64,
-        to: Option<DeviceKey>,
+        to: To,
         bytes: Vec<u8>,
         at: usize,
     },
     /// The store ends in order.
     End,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum To {
+    Partner(DeviceKey),
+    /// It wants to join, and is not a partner yet.
+    Stranger(DeviceKey),
+    /// Whoever asks when the store does not run.
+    Anybody,
 }
 
 impl Item {
@@ -71,6 +83,10 @@ struct Inner {
     /// What the broker has to hear before the answer to `Open`.
     early: Option<Vec<Event>>,
     is_ending: bool,
+    /// The service has asked for everything, and the store has begun to say it.
+    is_greeted: bool,
+    /// It is too late to ask.
+    is_over: bool,
 }
 
 /// Shared by the thread that writes, the one of the channels, and the one that waits for the end.
@@ -113,6 +129,8 @@ impl Link {
                 taken: None,
                 early: Some(vec![]),
                 is_ending: false,
+                is_greeted: false,
+                is_over: false,
             }),
             closed: Condvar::new(),
         })
@@ -128,11 +146,32 @@ impl Link {
             SyncEvent::Message { space, out } => {
                 let item = Item::Message {
                     space,
-                    to: Some(out.to),
+                    to: To::Partner(out.to),
                     bytes: out.message.encode(),
                     at: 0,
                 };
                 self.say([item]);
+            }
+            SyncEvent::Answer { space, to, message } => {
+                self.say([Item::Message {
+                    space,
+                    to: To::Stranger(to),
+                    bytes: message.encode(),
+                    at: 0,
+                }]);
+            }
+            SyncEvent::SpaceGone { space } => self.say([Item::Out(Out::SpaceGone { space })]),
+            SyncEvent::Outside { space, stage } => {
+                let stage = away_stage(stage);
+                self.tell_broker(Event::Away { space, stage });
+            }
+            SyncEvent::Asked { request, .. } => {
+                let request = request.encode();
+                self.tell_broker(Event::JoinAsked { request });
+            }
+            SyncEvent::LeaveAsked { request, .. } => {
+                let request = request.encode();
+                self.tell_broker(Event::LeaveAsked { request });
             }
             SyncEvent::Partners {
                 space,
@@ -140,6 +179,7 @@ impl Link {
                 contacts,
                 removed,
                 invited_until,
+                host,
             } => {
                 if self.lock().follow.is_none() {
                     return;
@@ -161,6 +201,16 @@ impl Link {
                     device: gone.device.0,
                     connection: gone.connection.map(|key| key.0),
                     notice: gone.notice.encode(),
+                }));
+                items.extend(host.map(|host| {
+                    let texts = host.addresses.iter();
+                    Out::Host {
+                        device: host.device.0,
+                        connection: host.connection.0,
+                        addresses: texts
+                            .map(|&address| SocketAddr::from(address).to_string())
+                            .collect(),
+                    }
                 }));
                 items.push(Out::SpaceEnds);
                 self.say(items.into_iter().map(Item::Out));
@@ -229,11 +279,17 @@ impl Link {
     /// Everything is said to this call from now on. `false` if there is one already.
     pub(crate) fn follow(&self, call: u32, credit: u32) -> bool {
         let mut inner = self.lock();
-        if inner.follow.is_some() || inner.is_ending {
+        if inner.follow.is_some() || inner.is_over {
             return false;
         }
         (inner.follow, inner.credit) = (Some(call), i64::from(credit));
         true
+    }
+
+    /// See `is_greeted`.
+    pub(crate) fn greeted(&self) {
+        self.lock().is_greeted = true;
+        self.closed.notify_all();
     }
 
     pub(crate) fn credit(&self, call: u32, bytes: u32) {
@@ -318,13 +374,19 @@ impl Link {
                     let (part, last) = (bytes[*at..end].to_vec(), end == bytes.len());
                     *at = end;
                     let out = match to {
-                        Some(to) => Out::Part {
+                        To::Partner(to) => Out::Part {
                             space: *space,
                             to: to.0,
                             bytes: part,
                             last,
                         },
-                        None => Out::Have {
+                        To::Stranger(to) => Out::Answer {
+                            space: *space,
+                            to: to.0,
+                            bytes: part,
+                            last,
+                        },
+                        To::Anybody => Out::Have {
                             space: *space,
                             bytes: part,
                             last,
@@ -362,10 +424,17 @@ impl Link {
     /// Finish what was begun, and leave what others ask for while the store does not run. Without
     /// that, the next contact starts the store again.
     pub(crate) fn say_goodbye(&self, store: &Store) {
-        let is_followed = || self.lock().follow.is_some();
-        if !is_followed() {
+        // The service may have got its channel just now. If it never heard which spaces there are, it
+        // would not connect to anybody, and nobody would start the store again.
+        let is_new = |inner: &mut Inner| inner.channel.is_some() && !inner.is_greeted;
+        let waited = (self.closed).wait_timeout_while(self.lock(), FIRST_WORDS, is_new);
+        let mut inner = waited.unwrap_or_else(|err| err.into_inner()).0;
+        inner.is_over = true;
+        if inner.follow.is_none() {
             return;
         }
+        drop(inner);
+        let is_followed = || self.lock().follow.is_some();
         store.hurry();
         let end = Instant::now() + FINISH;
         while !store.sync_is_quiet() && is_followed() && Instant::now() < end {
@@ -377,7 +446,7 @@ impl Link {
         });
         let last = haves.into_iter().map(|(space, have)| Item::Message {
             space,
-            to: None,
+            to: To::Anybody,
             bytes: have.encode(),
             at: 0,
         });
@@ -394,9 +463,43 @@ impl Link {
 impl Inner {
     fn forget(&mut self) {
         self.follow = None;
+        self.is_greeted = false;
         self.credit = 0;
         self.queue.clear();
         self.waiting = 0;
+    }
+}
+
+fn away_stage(stage: Stage) -> AwayStage {
+    match stage {
+        Stage::Asking => AwayStage::Asking,
+        Stage::Preview { members, rows } => AwayStage::Preview { members, rows },
+        Stage::WaitingForHome => AwayStage::WaitingForHome,
+        Stage::Copying { done, total } => AwayStage::Copying { done, total },
+        Stage::Joined => AwayStage::Joined,
+        Stage::Refused => AwayStage::Refused,
+        Stage::Leaving { is_deleted } => AwayStage::Leaving {
+            deleted: is_deleted,
+        },
+        Stage::Deleting => AwayStage::Deleting,
+        Stage::Gone => AwayStage::Gone,
+    }
+}
+
+/// The other end of it, in the broker.
+pub(crate) fn stage(stage: AwayStage) -> Stage {
+    match stage {
+        AwayStage::Asking => Stage::Asking,
+        AwayStage::Preview { members, rows } => Stage::Preview { members, rows },
+        AwayStage::WaitingForHome => Stage::WaitingForHome,
+        AwayStage::Copying { done, total } => Stage::Copying { done, total },
+        AwayStage::Joined => Stage::Joined,
+        AwayStage::Refused => Stage::Refused,
+        AwayStage::Leaving { deleted } => Stage::Leaving {
+            is_deleted: deleted,
+        },
+        AwayStage::Deleting => Stage::Deleting,
+        AwayStage::Gone => Stage::Gone,
     }
 }
 

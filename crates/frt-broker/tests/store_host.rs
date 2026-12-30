@@ -334,7 +334,8 @@ fn decisions(ctrl: &mut Control, person: &PersonSecret, device: &DeviceSecret) {
         let op = GovOp::AddMember { person: bea, role };
         let op = SignedGovOp::sign(7, by, device.public(), number, op).encode();
         let notices = Vec::new();
-        Call::Decide { op, notices }
+        let ops = vec![op];
+        Call::Decide { ops, notices }
     };
     let refused = |reply| {
         matches!(
@@ -359,7 +360,7 @@ fn decisions(ctrl: &mut Control, person: &PersonSecret, device: &DeviceSecret) {
         sign(person, 1, Role::Owner),
         sign(person, 2, Role::Writer),
         Call::Decide {
-            op: vec![1; 40],
+            ops: vec![vec![1; 40]],
             notices: Vec::new(),
         },
     ];

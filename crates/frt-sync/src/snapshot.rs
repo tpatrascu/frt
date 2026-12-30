@@ -488,6 +488,11 @@ impl SnapshotReceiver {
         self.response.space
     }
 
+    /// Of the key with which the copy is encrypted.
+    pub fn epoch(&self) -> u64 {
+        (self.response.key_package.as_ref()).map_or(0, |package| package.epoch)
+    }
+
     pub fn progress(&self) -> Progress {
         (self.copy.as_ref()).map_or(Progress::default(), |copy| Progress {
             done: copy.saved,
@@ -549,8 +554,8 @@ impl SnapshotReceiver {
 
     /// Turn the complete copy into the space. Returns the number of rows and transactions.
     ///
-    /// If that fails, nothing remains, and joining begins anew. If the process ends in the middle,
-    /// [`unfinished_joins`] finds the file again.
+    /// If that fails, nothing remains, and joining begins anew. If the process ends in the middle or
+    /// `on_portion` returns [`Error::Stopped`], [`unfinished_joins`] finds the file again.
     pub fn finish(
         mut self,
         store: &FdbStore,
@@ -578,7 +583,9 @@ impl SnapshotReceiver {
             )
         });
         // The space is there or not, whatever happens now. [`unfinished_joins`] deletes the rest.
-        let _ = self.give_up(store);
+        if !matches!(imported, Err(Error::Stopped)) {
+            let _ = self.give_up(store);
+        }
         imported
     }
 
@@ -713,6 +720,12 @@ pub fn unfinished_joins(store: &FdbStore, folder: &Path) -> Result<Vec<JoinRespo
     }
     responses.sort_by_key(|response| response.space);
     Ok(responses)
+}
+
+/// Delete what has arrived of a space, if nobody receives it at the moment.
+pub fn forget_join(store: &FdbStore, folder: &Path, space: u64) -> Result<()> {
+    cleanup_partial_join(store, space)?;
+    remove(&join_file(folder, space))
 }
 
 pub(crate) fn accepted_package(response: &JoinResponse) -> Result<&EpochKeyPackage> {

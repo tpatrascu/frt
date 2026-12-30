@@ -13,6 +13,9 @@ interface SyncControl @1 {
     // `SpaceSync` there. A channel for the same database that is still open belongs to a store that
     // has ended.
     Attach(database: bytes32, channel: handle<channel>)
+    // What decides how much energy the service may use: whether the computer runs on its battery, and
+    // whether the user sees any app that uses a shared space.
+    SetPower(battery: bool, visible: bool)
     // The answer to `Need` if the store does not start.
     Unavailable(database: bytes32)
 
@@ -35,9 +38,15 @@ union Out {
     Partners(contacts: [bytes]),
     // It is no longer a member. If it comes, it gets this `WireMessage` and nothing else.
     Removed(device: bytes32, connection: bytes32?, notice: bytes),
+    // Has invited this device, and may not know it yet. The addresses are from the invitation.
+    Host(device: bytes32, connection: bytes32, addresses: [text]),
     SpaceEnds,
+    // Nobody has to be connected because of this space anymore.
+    SpaceGone(space: u64),
     // Send a `WireMessage` to a device. With `last`, it is complete.
     Part(space: u64, to: bytes32, bytes: bytes, last: bool),
+    // The same for a device that has asked to join, and is not a partner yet.
+    Answer(space: u64, to: bytes32, bytes: bytes, last: bool),
     // The store is about to end. This is a part of its last signed `Have` of a space.
     Have(space: u64, bytes: bytes, last: bool),
 }
@@ -52,6 +61,8 @@ interface SpaceSync @1 {
     // A device can be reached now, or cannot anymore.
     Reached(device: bytes32)
     Lost(device: bytes32)
+    // The host of a space says no to this device.
+    Refused(space: u64)
     // A part of a `WireMessage`. Only the answer to the last part counts. After Busy, all of it
     // comes again later.
     Deliver(bytes: bytes, last: bool) -> Ok | Busy | Refused

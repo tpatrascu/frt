@@ -141,7 +141,7 @@ If two devices are both behind routers in different places, neither 1 nor 2 work
 - Own changes are collected for about 50 ms and sent together. While an app of this database is visible, they are sent at once, but on average not more often than that: after 20 in a row, the others wait again.
 - Without connections, attempts become rarer: after 1, 2, 4 seconds and so on, up to every 15 minutes. A change of network starts again at the beginning.
 - One connection per device, for all spaces and databases.
-- On battery and without a visible app, once every few minutes is enough. The user can change this per space.
+- **On battery and without a visible app,** a connection ends after 30 seconds without use, and the devices connect again every 5 minutes. A change made in between waits until then. As soon as the user sees an app with a shared space, everything is connected again. A copy that is being joined, and somebody who waits for an answer, count as use.
 
 ## 6. Ordered changes
 
@@ -333,11 +333,20 @@ Importing in **5,000-row portions** (small tables first) keeps concurrent writes
 
 **The copy waits in a file on both sides.** The donor writes the encrypted copy to `frt_copy` and drops its slot at once, so a slow joiner never holds back its log. Then it sends parts of up to 1 MiB. The joiner asks for each one with its position, and the donor checks before each one that the joiner is still a member. The joiner saves the same bytes in `frt_join_<space>`, and fdb loads them from there while more arrive. After a broken connection or a restart, the joiner continues where its file ends. If the donor was restarted, its copy is a new one, and the joiner begins anew. A donor makes at most 5 copies per hour for the same device. It has one copy at a time, and deletes it at the end, after an hour without a request, and when it opens the database.
 
+**Looking comes first.** The same request can only ask what the space is: how many members and rows it has. The names of the space and the app are in the invitation. Looking uses up nothing. If the app is missing, or has another schema, the device says so before it asks anybody.
+
+**A stranger hears nothing else.** While an invitation is open, the service accepts connections of unknown devices, at most a few at a time, and only a request to join. It gets the same short "no" for an invitation that is unknown, changed, expired or used, without a message of the store, whose size or signature could tell the reason. The broker keeps its own list of invitations with their roles, and signs for a new member only if the request fits one of them. So a store cannot invite anybody by itself.
+
+**A new member is known only after it has said how to reach it.** Until then, it comes with its invitation again on each new connection.
+
 **If the owner who invites is not the home,** the invitation counts only after the home has confirmed the new device. Until then the joiner is told to wait, and asks again. The same device can ask as often as it wants, and always gets the current key.
 
 **Removing.** An owner removes a person or a device with a signed entry in the log, which begins a new epoch. **Members remove their own devices without an owner,** for example a stolen laptop. The home and its person cannot be removed before the home has moved. Each removed device is told with a signed `RemovedNotice`. The removed device deletes the space's rows in 5,000-row portions (leaving other spaces intact) when it learns about it. It could refuse, so local deletion is tidiness while epoch rotation and membership checks enforce protection.
 
-**Leaving** is a signed request, because a device that removed itself would make the very key that shuts it out. It deletes its rows, and keeps only what it needs to deliver the request. The next device of an owner that is online removes it, which begins the new epoch. Until then, it is still listed as a member. The home and its person cannot leave before the home has moved. This is [decided](../plans/sync_y3_plan.md#4-decisions) and comes with phase G of Y3. Until then, somebody else has to remove the device.
+**Leaving** is a signed request, because a device that removed itself would make the very key that shuts it out. It deletes its rows at once, and keeps only what it needs to deliver the request, also after a restart. The next device of an owner that is online removes it, or another device of the same person. That begins the new epoch. Until then, it is still listed as a member. If the device that has invited it does not know it yet, it shows its invitation once more. The home and its person cannot leave before the home has moved, and neither can the last owner.
+
+- **Own changes that nobody has yet are lost.** Whoever shows this to the user should say so.
+- **It is final.** After leaving or a removal, the same database of a device cannot come back into the same space, because the key of a device counts only once in a space. Another device of the person can.
 
 **In large spaces, *Received by everyone* is rarely reached,** because somebody is always on holiday. The user therefore sees "received by 312 of 340", and a command can name the people it waits for instead of everyone.
 

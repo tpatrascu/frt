@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use frt_sync::message::{MAX_MESSAGE_BYTES, Message, WireMessage};
-use iroh::endpoint::{Connection, ReadExactError, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{Connection, ConnectionError, ReadExactError, RecvStream, SendStream, VarInt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -36,7 +36,9 @@ const COPIES: usize = SPACE_STREAMS;
 const REFUSED: u32 = 0;
 const LAST: u32 = u32::MAX;
 
-/// Connections end without a reason.
+/// Connections end without a reason, except this one: whoever ends it saves energy, and comes back
+/// by itself.
+const RESTS: VarInt = VarInt::from_u32(2);
 const NO_REASON: VarInt = VarInt::from_u32(0);
 /// With this number, a receiver says that it has read everything up to [`LAST`].
 const ALL_READ: VarInt = VarInt::from_u32(1);
@@ -148,13 +150,22 @@ impl Streams {
     }
 
     /// Ends the connection as soon as the other side has read what was sent, or after a while.
-    pub(crate) async fn close(mut self) {
+    pub(crate) async fn close(self) {
+        self.end(NO_REASON).await;
+    }
+
+    /// The same, and say that this side comes back by itself.
+    pub(crate) async fn rest(self) {
+        self.end(RESTS).await;
+    }
+
+    async fn end(mut self, reason: VarInt) {
         for stream in self.open.iter().flatten() {
             let _ = stream.send(Frame::Last);
         }
         let read = async { while self.writers.join_next().await.is_some() {} };
         let _ = timeout(FAREWELL, read).await;
-        self.connection.close(NO_REASON, b"");
+        self.connection.close(reason, b"");
     }
 
     /// As if the network had failed: nobody was told.
@@ -167,6 +178,10 @@ impl Streams {
     pub(crate) fn cut(self) {
         self.connection.close(NO_REASON, b"");
     }
+}
+
+pub(crate) fn says_that_it_rests(ended: &ConnectionError) -> bool {
+    matches!(ended, ConnectionError::ApplicationClosed(close) if close.error_code == RESTS)
 }
 
 /// The connection cannot be used anymore.

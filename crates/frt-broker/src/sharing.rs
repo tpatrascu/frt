@@ -1,33 +1,42 @@
 //! What the user can do with spaces that others share. A service of the runtime will offer this to
 //! the user interface. Apps never can: whoever is in a space decides who else sees its rows.
 //!
-//! A person joins with [an invitation](Broker::invite), which goes to them as text. Reading one and
-//! joining with it is not here yet. Neither is leaving: a device cannot remove itself, because it
-//! would make the key that shuts it out. An owner or another device of the person can do it.
+//! A person joins with [an invitation](Broker::invite), which goes to them as text. They can
+//! [look](Broker::look) what the space is, and then [join](Broker::join) it.
+//!
+//! A device cannot remove itself from a space, because it would make the key that shuts it out. So
+//! [leaving](Broker::leave) deletes the rows here and asks the others to do the rest. It is final:
+//! the device of a database can come back into a space neither after that nor after a removal.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::sync::{Decision, Member};
-use frt_sync::crypto::PersonKey;
+use frt_sync::crypto::{DeviceSecret, PersonKey};
 use frt_sync::decide::Wish;
-use frt_sync::identity::INVITATION_SECS;
+use frt_sync::identity::{INVITATION_SECS, Invitation};
+use frt_sync::outside::CannotLeave;
 
 use crate::grants::{DatabaseId, now_unix_secs};
 use crate::install::Manager;
 use crate::proto::store_control::{Call, Reply};
 use crate::proto::{
-    NetworkRecord, SpaceStateRecord, StoreControlInviteReply, StoreControlSpaceStateReply,
+    NetworkRecord, SpaceStateRecord, StoreControlInviteReply, StoreControlLeaveReply,
+    StoreControlSpaceStateReply,
 };
-use crate::spaces::{SpaceEvent, SpaceEvents};
+use crate::serve::Power;
+use crate::spaces::{Invited, SpaceEvent, SpaceEvents, Why};
 use crate::state::{find_app, find_database};
 use crate::{AppRefusedStats, Broker, StoreStatus};
 
 /// How long an invitation waits for the addresses of this computer. Without them, it still works in
 /// the same local network.
-const ADDRESSES: Duration = Duration::from_secs(3);
+const ADDRESSES: Duration = Duration::from_secs(5);
 
 /// An invitation to a space, to be sent as text. Whoever has it can join once within 7 days.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +44,69 @@ pub struct InvitationText {
     pub text: String,
     /// Unix time in seconds.
     pub expires: u64,
+}
+
+/// What an invitation is for, as the device of the owner says it now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preview {
+    pub database: DatabaseId,
+    pub space: u64,
+    /// Both names are from the invitation.
+    pub name: String,
+    pub app: String,
+    pub members: u32,
+    /// How many of them would be copied.
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Looked {
+    Preview(Preview),
+    /// The invitation is not valid, or not anymore. Nobody says why.
+    Refused,
+    /// The computer that has sent the invitation is not there.
+    NotReached,
+    Cannot(Obstacle),
+}
+
+/// A space that this computer joins now. See [`Broker::away`] for how far it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Joining {
+    pub database: DatabaseId,
+    pub space: u64,
+}
+
+/// Why an invitation cannot be used here. This shows without asking anybody.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Obstacle {
+    /// The app of the space is not installed, or not anymore. The inviting computer has this version.
+    NeedsApp { app: String, version: u64 },
+    /// The app has another schema here.
+    NeedsVersion { app: String, version: u64 },
+    /// The space is here already, or on its way.
+    IsHere,
+    /// This computer has left the space or was removed from it, and that is final.
+    WasRemoved,
+}
+
+impl fmt::Display for Obstacle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeedsApp { app, version } => write!(f, "needs the app {app}, version {version}"),
+            Self::NeedsVersion { app, version } => write!(f, "needs version {version} of {app}"),
+            Self::IsHere => f.write_str("the space is already here"),
+            Self::WasRemoved => f.write_str("this computer was in the space and cannot come back"),
+        }
+    }
+}
+
+/// An invitation that somebody has sent to the user.
+fn read(text: &str) -> io::Result<Invitation> {
+    let invitation = Invitation::from_text(text.trim());
+    invitation.map_err(|err| {
+        let text = format!("this is not an invitation: {err}");
+        io::Error::new(io::ErrorKind::InvalidInput, text)
+    })
 }
 
 fn refused(what: &str, reason: impl std::fmt::Debug) -> io::Error {
@@ -60,6 +132,77 @@ impl Broker {
         let addresses = self.event_loop.control().addresses(ADDRESSES)?;
         let name = name.to_owned();
         self.manage(move |m| m.invite(id, space, name, role, addresses))
+    }
+
+    /// Ask what an invitation is for. This uses up nothing. It waits at most this long for the computer
+    /// that has sent it.
+    pub fn look(&self, text: &str, timeout: Duration) -> io::Result<Looked> {
+        let until = Instant::now() + timeout;
+        let events = self.space_events()?;
+        let invitation = read(text)?;
+        let (space, name) = (invitation.space, invitation.space_name.clone());
+        let app = invitation.database.app.clone();
+        let text = text.trim().to_owned();
+        let database = match self.manage(move |m| m.look(text, &invitation))? {
+            Ok(database) => database,
+            Err(obstacle) => return Ok(Looked::Cannot(obstacle)),
+        };
+        loop {
+            // Without the store, nobody asks anymore.
+            let away = self.directory()?.lock().away(database, space);
+            match away.map(|away| away.stage) {
+                Some(Stage::Preview { members, rows }) => {
+                    return Ok(Looked::Preview(Preview {
+                        database,
+                        space,
+                        name,
+                        app,
+                        members,
+                        rows,
+                    }));
+                }
+                Some(Stage::Refused) => return Ok(Looked::Refused),
+                Some(Stage::Asking) => {}
+                _ => return Ok(Looked::NotReached),
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                self.manage(move |m| m.stop_looking(database, space))?;
+                return Ok(Looked::NotReached);
+            }
+            events.next(left);
+        }
+    }
+
+    /// Get the space of an invitation. This returns at once, and goes on for as long as it takes, also
+    /// after a restart. [`Broker::leave`] gives it up.
+    pub fn join(&self, text: &str) -> io::Result<Result<Joining, Obstacle>> {
+        let invitation = read(text)?;
+        let text = text.trim().to_owned();
+        self.manage(move |m| m.join(text, &invitation))
+    }
+
+    /// How far this computer is with spaces that it joins or has left. One that it has joined is also
+    /// in [`Broker::spaces`]. After [`Stage::Refused`], nothing more happens.
+    pub fn away(&self, id: DatabaseId) -> io::Result<BTreeMap<u64, Stage>> {
+        let all = self.directory()?.lock().all_away(id).into_iter();
+        let all = all.filter(|(_, away)| away.why != Why::Look);
+        Ok(all.map(|(space, away)| (space, away.stage)).collect())
+    }
+
+    /// Leave a space, or give up joining it. The rows here are deleted, with all changes that nobody
+    /// else has got yet. This computer stays in the list of members until the computer of an owner, or
+    /// another one of the user, was reached and has removed it.
+    pub fn leave(&self, id: DatabaseId, space: u64) -> io::Result<Result<(), CannotLeave>> {
+        self.manage(move |m| m.leave(id, space))
+    }
+
+    /// What decides how much energy the sync service may use: whether the computer runs on its battery,
+    /// and whether the user sees an app that uses a shared space. On battery without one, connections
+    /// end after 30 seconds without use, and the others are asked only every 5 minutes.
+    pub fn set_power(&self, battery: bool, visible: bool) {
+        let power = Power { battery, visible };
+        self.event_loop.control().set_power(power);
     }
 
     /// Take a person with all their devices out of a space. Only an owner can.
@@ -161,7 +304,11 @@ impl Manager {
         let unknown = || io::Error::other("unknown database");
         let db = find_database(&self.state, &id).ok_or_else(unknown)?;
         let app = find_app(&self.state, db.defining_app).ok_or_else(unknown)?;
-        let expires = now_unix_secs() + INVITATION_SECS;
+        let installed = app.installed.as_ref();
+        let version = installed.map(|installed| installed.version);
+        let version = version.ok_or_else(|| io::Error::other("the app is not installed"))?;
+        let now = now_unix_secs();
+        let expires = now + INVITATION_SECS;
         let call = Call::Invite {
             space,
             name,
@@ -169,6 +316,7 @@ impl Manager {
             expires,
             publisher: app.publisher,
             app: app.name.clone(),
+            version,
             database: db.name.clone(),
             schema_hash: db.schema_hash,
             connection: self.connection.0,
@@ -178,8 +326,16 @@ impl Manager {
             Reply::Invite(StoreControlInviteReply::Invited { invitation }) => invitation,
             other => return Err(refused("invitation", other)),
         };
+        let invitation = Invitation::from_text(&text).map_err(io::Error::other)?;
+        let new = Invited {
+            space,
+            secret_hash: invitation.secret_hash(),
+            role,
+            expires,
+            used_by: None,
+        };
         // Before anybody can have it, so that the service also waits for them after a crash.
-        self.directory.lock().invited(id, space, expires);
+        self.directory.lock().invited(id, new, now);
         self.keep_spaces()?;
         self.directory.log().tell(SpaceEvent::MembersChanged {
             database: id,
@@ -187,5 +343,130 @@ impl Manager {
         });
         self.control.spaces_changed();
         Ok(InvitationText { text, expires })
+    }
+
+    /// The database that a space with this invitation belongs to. Nobody else hears that somebody has
+    /// asked.
+    fn place(&self, invitation: &Invitation) -> Result<DatabaseId, Obstacle> {
+        let wanted = &invitation.database;
+        let (app, version) = (wanted.app.clone(), wanted.version);
+        let mut apps = self.state.apps.iter();
+        let found = apps.find(|one| {
+            one.publisher == wanted.publisher && one.name == wanted.app && one.installed.is_some()
+        });
+        let Some(found) = found else {
+            return Err(Obstacle::NeedsApp { app, version });
+        };
+        let mut databases = self.state.databases.iter();
+        let fits = databases.find(|db| {
+            db.defining_app == found.id
+                && db.name == wanted.database
+                && db.schema_hash == wanted.schema_hash
+        });
+        let Some(database) = fits.map(|db| db.id) else {
+            return Err(Obstacle::NeedsVersion { app, version });
+        };
+        let space = invitation.space;
+        let spaces = self.directory.lock();
+        if spaces.was_removed(database, space) {
+            return Err(Obstacle::WasRemoved);
+        }
+        if spaces.members(database, space).is_some() {
+            return Err(Obstacle::IsHere);
+        }
+        match spaces.away(database, space) {
+            Some(away) if away.why == Why::Leave => Err(Obstacle::WasRemoved),
+            Some(away) if away.why == Why::Join && away.stage != Stage::Refused => {
+                Err(Obstacle::IsHere)
+            }
+            _ => Ok(database),
+        }
+    }
+
+    fn look(
+        &mut self,
+        text: String,
+        invitation: &Invitation,
+    ) -> io::Result<Result<DatabaseId, Obstacle>> {
+        let call = Call::Look { invitation: text };
+        self.begin(invitation, Why::Look, call)
+    }
+
+    fn join(
+        &mut self,
+        text: String,
+        invitation: &Invitation,
+    ) -> io::Result<Result<Joining, Obstacle>> {
+        let space = invitation.space;
+        let call = Call::Join { invitation: text };
+        let begun = self.begin(invitation, Why::Join, call)?;
+        self.keep_spaces()?;
+        Ok(begun.map(|database| Joining { database, space }))
+    }
+
+    fn begin(
+        &mut self,
+        invitation: &Invitation,
+        why: Why,
+        call: Call,
+    ) -> io::Result<Result<DatabaseId, Obstacle>> {
+        let (id, space) = match self.place(invitation) {
+            Ok(id) => (id, invitation.space),
+            Err(obstacle) => return Ok(Err(obstacle)),
+        };
+        let run = self.need_store(id)?;
+        // First, because the store can be faster than its answer.
+        self.directory.lock().begin(id, space, why);
+        let begun = self.command(run, call);
+        if begun.is_err() {
+            self.directory.lock().set_stage(id, space, Stage::Gone);
+        }
+        self.control.spaces_changed();
+        begun.map(|()| Ok(id))
+    }
+
+    /// Not if the user has decided to join in the meantime.
+    fn stop_looking(&mut self, id: DatabaseId, space: u64) -> io::Result<()> {
+        let away = self.directory.lock().away(id, space);
+        if away.is_some_and(|away| away.why == Why::Look) {
+            // Only a space that is here can refuse this.
+            let _ = self.leave(id, space)?;
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self, id: DatabaseId, space: u64) -> io::Result<Result<(), CannotLeave>> {
+        let (is_here, away) = {
+            let spaces = self.directory.lock();
+            (spaces.members(id, space).is_some(), spaces.away(id, space))
+        };
+        match away {
+            _ if is_here => {}
+            Some(away) if away.why != Why::Leave => {}
+            Some(_) => return Ok(Ok(())),
+            None => return Err(io::Error::other("there is no such space")),
+        }
+        let run = self.need_store(id)?;
+        let record = find_database(&self.state, &id);
+        let record = record.ok_or_else(|| io::Error::other("unknown database"))?;
+        let device = DeviceSecret::from_seed(record.device_seed.0).public();
+        let request = self.person.leave(space, device).encode();
+        let left = match self
+            .control
+            .rpc(run, Call::Leave { request }, self.times.command)?
+        {
+            Reply::Leave(StoreControlLeaveReply::Ok) => Ok(()),
+            Reply::Leave(StoreControlLeaveReply::IsHome) => Err(CannotLeave::IsHome),
+            Reply::Leave(StoreControlLeaveReply::NobodyCan) => Err(CannotLeave::NobodyCan),
+            Reply::Leave(StoreControlLeaveReply::NobodyKnown) => Err(CannotLeave::NobodyKnown),
+            other => return Err(refused("leaving a space", other)),
+        };
+        if !is_here {
+            // It was only a question or a wish. The store may have forgotten it already.
+            self.directory.lock().set_stage(id, space, Stage::Gone);
+        }
+        self.keep_spaces()?;
+        self.control.spaces_changed();
+        Ok(left)
     }
 }

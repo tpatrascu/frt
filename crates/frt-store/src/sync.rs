@@ -23,14 +23,18 @@ use frt_sync::errors::{Error, Result as SyncResult, Stop};
 use frt_sync::exchange::{Handled, Outgoing, Session, Work};
 use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
-use frt_sync::message::{JoinResponse, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage};
+use frt_sync::message::{
+    JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
+};
 use frt_sync::ordered::MIN_PORTION;
+use frt_sync::outside::{CannotLeave, Leaving, Outside};
 use frt_sync::schema::Schema;
 use frt_sync::tx::{OutboxState, Tx};
 
-use crate::copies::Copies;
+use crate::copies::{Copies, Wanted};
 use crate::housekeeping::Housekeeping;
 use crate::limits::Deadline;
+use crate::outside::{Host, Outsiders, Stage, What};
 use crate::own::{ExchangeTx, Own, Role};
 use crate::reader::Reader;
 use crate::turns::Source;
@@ -73,6 +77,31 @@ pub enum SyncEvent {
         removed: Vec<RemovedDevice>,
         /// See [`SyncEvent::Members`].
         invited_until: Option<u64>,
+        /// Has invited this device, and does not know yet how to reach it. For the host, this device
+        /// is a stranger until it has said yes to a request to join. `contacts` can have it too.
+        host: Option<Host>,
+    },
+    /// Nobody has to be connected for this space anymore.
+    SpaceGone { space: u64 },
+    /// Comes when something happens to a space that is not here, see [`crate::outside`].
+    Outside { space: u64, stage: Stage },
+    /// The answer to a request to join. The device is not a partner yet, or its answer has no other
+    /// way.
+    Answer {
+        space: u64,
+        to: DeviceKey,
+        message: Box<WireMessage>,
+    },
+    /// A device wants to join, with an invitation that seems right. Somebody with the key of the
+    /// person has to agree, see [`Store::admission`](crate::store::Store::admission).
+    Asked {
+        space: u64,
+        request: Box<JoinRequest>,
+    },
+    /// A device wants to be removed, and has not been yet. This device may be able to do it.
+    LeaveAsked {
+        space: u64,
+        request: Box<LeaveRequest>,
     },
     /// Comes for each space before [`Store::open`](crate::store::Store::open) returns, and after each
     /// change.
@@ -282,6 +311,7 @@ pub(crate) struct Exchange {
     shared: Mutex<Shared>,
     working: Mutex<Working>,
     copies: Copies,
+    outside: Outsiders,
     /// Those that can continue, from when the store was opened.
     joins: Vec<JoinResponse>,
     /// Jobs and answers that were begun and are not done.
@@ -321,6 +351,7 @@ impl Exchange {
             shared: Mutex::default(),
             working: Mutex::default(),
             copies,
+            outside: Outsiders::new(),
             joins: own.unfinished_joins()?,
             open: AtomicUsize::new(0),
             own,
@@ -339,6 +370,14 @@ impl Exchange {
         for &space in &spaces {
             self.tell_members(space);
         }
+        match self.own.outside() {
+            Ok(outside) => {
+                for (space, record) in outside {
+                    self.outside.begin(self, space, What::Kept(record));
+                }
+            }
+            Err(err) => self.has_failed(0, &err),
+        }
         self.job(move |sync| {
             for space in spaces {
                 sync.tell_partners(space);
@@ -353,7 +392,8 @@ impl Exchange {
             self.lost(device);
         }
         self.job(|sync| {
-            let spaces: Vec<_> = lock(&sync.shared).spaces.keys().copied().collect();
+            let mut spaces: BTreeSet<_> = lock(&sync.shared).spaces.keys().copied().collect();
+            spaces.extend(sync.outside.all_seen().into_keys());
             for space in spaces {
                 sync.tell_partners(space);
             }
@@ -402,6 +442,7 @@ impl Exchange {
     }
 
     pub(crate) fn close(&self) {
+        self.outside.close();
         self.copies.close();
         lock(&self.working).wakes = None;
     }
@@ -411,11 +452,29 @@ impl Exchange {
     }
 
     /// Goes only forward.
-    fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ms(&self) -> u64 {
         match self.clock {
             Clock::System => self.opened.1 + self.opened.0.elapsed().as_millis() as u64,
             Clock::Manual(_) => self.unix_ms(),
         }
+    }
+
+    /// Without it, somebody calls [`Exchange::sync_now`] when the time has changed.
+    pub(crate) fn has_real_time(&self) -> bool {
+        matches!(self.clock, Clock::System)
+    }
+
+    pub(crate) fn outside(&self) -> &Outsiders {
+        &self.outside
+    }
+
+    /// Something that is no work of a session has failed.
+    pub(crate) fn has_failed(&self, space: u64, err: &Error) {
+        if matches!(err, Error::Full(_)) {
+            self.housekeeping.needs_room();
+        }
+        let reason = err.to_string();
+        self.event(SyncEvent::Failed { space, reason });
     }
 
     pub(crate) fn unfinished_joins(&self) -> &[JoinResponse] {
@@ -460,12 +519,13 @@ impl Exchange {
             return Delivered::Refused;
         };
         let mut shared = lock(&self.shared);
+        let here = |space: u64| Some(space).filter(|space| shared.spaces.contains_key(space));
         let space = match &wire.message {
-            Message::RemovedNotice(notice) => {
-                Some(notice.space).filter(|space| shared.spaces.contains_key(space))
-            }
-            // There is nobody in this store who joins, and owners use `admit`.
-            Message::JoinRequest(_) | Message::JoinResponse(_) | Message::SnapshotPart(_) => None,
+            Message::RemovedNotice(notice) => here(notice.space),
+            Message::JoinRequest(request) => here(request.space),
+            Message::LeaveRequest(request) => here(request.space),
+            // Only for spaces that are not here.
+            Message::JoinResponse(_) | Message::Preview(_) | Message::SnapshotPart(_) => None,
             message => message.space_tag().and_then(|tag| {
                 let mut spaces = shared.spaces.iter();
                 spaces
@@ -474,14 +534,47 @@ impl Exchange {
             }),
         };
         let Some(space) = space else {
-            return Delivered::Refused;
-        };
-        if let Message::SnapshotRequest(request) = &wire.message {
             drop(shared);
-            if wire.verify().is_err() {
-                return Delivered::Refused;
+            return match self.outside.space_of(&wire.message) {
+                Some(space) => self.outside.deliver(self, space, wire),
+                None => Delivered::Refused,
+            };
+        };
+        match &wire.message {
+            Message::SnapshotRequest(request) => {
+                drop(shared);
+                if wire.verify().is_err() {
+                    return Delivered::Refused;
+                }
+                let wanted = Wanted::Part(*request);
+                return self.copies.ask(self, space, wire.from, wanted);
             }
-            return self.copies.ask(self, space, wire.from, *request);
+            Message::JoinRequest(request) => {
+                drop(shared);
+                if wire.verify().is_err() || wire.from != request.cert.device {
+                    return Delivered::Refused;
+                }
+                let request = request.clone();
+                self.job(move |sync| sync.on_join_request(request));
+                return Delivered::Taken;
+            }
+            Message::LeaveRequest(request) => {
+                drop(shared);
+                if wire.verify().is_err() || wire.from != request.device {
+                    return Delivered::Refused;
+                }
+                let request = request.clone();
+                self.job(move |sync| sync.on_leave_request(request));
+                return Delivered::Taken;
+            }
+            _ => {}
+        }
+        if let Message::Have(have) = &wire.message
+            && have.contacts.contains_key(&self.own.identity().device())
+            && self.outside.seen(space).is_some()
+        {
+            // It ends the record of the join, which is only about the connection.
+            let _ = self.outside.deliver(self, space, wire.clone());
         }
         let full = shared.waiting_bytes + bytes.len() > MAX_WAITING_BYTES;
         if shared.waiting.len() >= MAX_WAITING || full && !shared.waiting.is_empty() {
@@ -503,6 +596,7 @@ impl Exchange {
                 shared.contact_ms.insert(device, sync.unix_ms());
                 shared.spaces.keys().copied().collect::<Vec<_>>()
             };
+            sync.outside.reached(sync, device);
             let working = &mut *lock(&sync.working);
             for space in spaces {
                 sync.connect(working, space, device);
@@ -520,6 +614,7 @@ impl Exchange {
                     shared.contact_ms.insert(device, sync.unix_ms());
                 }
             }
+            sync.outside.lost(sync, device);
             let working = &mut *lock(&sync.working);
             for (&number, space) in &mut working.spaces {
                 space.session.disconnect(device);
@@ -552,6 +647,9 @@ impl Exchange {
     /// Do what was waiting for this time.
     pub(crate) fn sync_now(self: &Arc<Self>) {
         self.job(|sync| sync.tick());
+        if !self.has_real_time() {
+            self.outside.look(self);
+        }
     }
 
     pub(crate) fn state(&self, space: u64) -> Option<SpaceState> {
@@ -641,15 +739,21 @@ impl Exchange {
     pub(crate) fn draft(self: &Arc<Self>, space: u64, wish: Wish) -> SyncResult<Draft> {
         self.run(move |sync| {
             let working = &mut *lock(&sync.working);
-            sync.with(working, space, &mut |session, tx| {
+            let draft = sync.with(working, space, &mut |session, tx| {
                 Draft::new(session, tx, &wish)
-            })
+            })?;
+            sync.signing_begins();
+            Ok(draft)
         })
     }
 
     pub(crate) fn decide(self: &Arc<Self>, draft: Draft, signed: Signed) -> SyncResult<Decision> {
         self.run(move |sync| {
             let (space, number) = (draft.space, draft.number);
+            // The apps wait until this job is done anyway.
+            if let Some(writer) = sync.own.writer() {
+                writer.signing_ends();
+            }
             let working = &mut *lock(&sync.working);
             let decided = sync.with(working, space, &mut |session, tx| {
                 draft.clone().save(session, tx, signed.clone())
@@ -716,13 +820,16 @@ impl Exchange {
             let step = self.run(move |sync| {
                 let now_secs = sync.unix_ms() / 1_000;
                 let working = &mut *lock(&sync.working);
-                sync.with(working, space, &mut |session, tx| {
+                let step = sync.with(working, space, &mut |session, tx| {
                     admission(session, tx, owner, &asked, now_secs)
-                })
+                })?;
+                sync.wait_for_signature(&step);
+                Ok(step)
             })?;
             match step {
                 Admission::Answer(response) => return Ok(Some(response)),
                 Admission::Key(key) => return key.answer(signer).map(Some),
+                Admission::Look { .. } => return Ok(None),
                 Admission::Admit(draft) => {
                     let signed = draft.sign(signer);
                     if self.decide(draft, signed)? == Decision::Refused {
@@ -732,6 +839,145 @@ impl Exchange {
             }
         }
         Err(Error::Device("own changes were always faster".into()))
+    }
+
+    /// What to do with a request, without a signer. `None` if there is no such space.
+    pub(crate) fn admission(
+        self: &Arc<Self>,
+        request: JoinRequest,
+    ) -> SyncResult<Option<Admission>> {
+        let space = request.space;
+        if self.members(space).is_none() {
+            return Ok(None);
+        }
+        let step = self.run(move |sync| {
+            let now_secs = sync.unix_ms() / 1_000;
+            let owner = sync.own.identity().person();
+            let working = &mut *lock(&sync.working);
+            let step = sync.with(working, space, &mut |session, tx| {
+                admission(session, tx, owner, &request, now_secs)
+            })?;
+            sync.wait_for_signature(&step);
+            Ok(step)
+        });
+        step.map(Some)
+    }
+
+    fn wait_for_signature(&self, step: &Admission) {
+        if matches!(step, Admission::Admit(_)) {
+            self.signing_begins();
+        }
+    }
+
+    /// An app that writes all the time would otherwise always be faster than the signature.
+    fn signing_begins(&self) {
+        if let Some(writer) = self.own.writer() {
+            writer.signing_begins();
+        }
+    }
+
+    /// Say something to a device that has asked to join.
+    pub(crate) fn answer(&self, space: u64, to: DeviceKey, answer: Message) {
+        let message = WireMessage::sign(self.own.identity().secret(), answer);
+        let message = Box::new(message);
+        self.event(SyncEvent::Answer { space, to, message });
+    }
+
+    /// Whether anything can begin for an invitation here.
+    fn is_free(&self, space: u64) -> SyncResult<()> {
+        if self.members(space).is_some() {
+            return Err(Error::Device("this space is here already".into()));
+        }
+        let seen = self.outside.seen(space);
+        match seen.map(|seen| seen.stage) {
+            Some(Stage::Leaving { .. } | Stage::Deleting) => {
+                Err(Error::Device("this device is leaving the space".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Ask what a space is. The answer comes as an event.
+    pub(crate) fn look_at_invitation(self: &Arc<Self>, invitation: Invitation) -> SyncResult<()> {
+        let space = invitation.space;
+        self.is_free(space)?;
+        if self.outside.seen(space).is_none() {
+            let what = What::Look(Box::new(invitation));
+            self.outside.begin(self, space, what);
+        }
+        Ok(())
+    }
+
+    /// Returns once the invitation is saved.
+    pub(crate) fn join(self: &Arc<Self>, invitation: Invitation) -> SyncResult<()> {
+        let space = invitation.space;
+        self.is_free(space)?;
+        self.run(move |sync| {
+            let record = Outside::Joining(Box::new(invitation));
+            sync.own.set_outside(space, Some(&record))?;
+            sync.outside.begin(sync, space, What::Kept(record));
+            Ok(())
+        })
+    }
+
+    /// Returns once the space is not here anymore. Its rows are deleted after that.
+    pub(crate) fn leave(
+        self: &Arc<Self>,
+        request: LeaveRequest,
+    ) -> SyncResult<Result<(), CannotLeave>> {
+        let space = request.space;
+        if self.members(space).is_none() {
+            // Not in the job, which has to wait for it.
+            self.outside.stop(self, space)?;
+            // Otherwise the copy was complete just before.
+            if self.members(space).is_none() {
+                return Ok(Ok(()));
+            }
+        }
+        self.run(move |sync| {
+            let me = sync.own.identity();
+            if request.device != me.device() || request.person != me.person() {
+                return Err(Error::Bug("the request is not about this device".into()));
+            }
+            let was_removed = (lock(&sync.shared).spaces.get(&space))
+                .is_some_and(|known| known.state.removed_by.is_some());
+            let invitation = match sync.own.outside()?.remove(&space) {
+                Some(Outside::Joining(invitation)) => Some(*invitation),
+                _ => None,
+            };
+            let working = &mut *lock(&sync.working);
+            let leaving = sync.with(working, space, &mut |session, tx| {
+                if was_removed {
+                    return Ok(Ok(Outside::Deleting));
+                }
+                let members = session.expected_members(tx)?;
+                let contacts = tx.contacts()?.into_values();
+                let leaving = Leaving::new(request.clone(), &members, contacts, invitation.clone());
+                Ok(leaving.map(|leaving| Outside::Leaving(Box::new(leaving))))
+            })?;
+            let record = match leaving {
+                Ok(record) => record,
+                Err(cannot) => return Ok(Err(cannot)),
+            };
+            sync.own.leave_space(space, &record)?;
+            working.spaces.remove(&space);
+            if (working.current.as_ref()).is_some_and(|(current, _)| *current == space) {
+                working.current = None;
+            }
+            {
+                let mut shared = lock(&sync.shared);
+                shared.spaces.remove(&space);
+                let mut left = 0;
+                shared.waiting.retain(|(about, _, bytes)| {
+                    let stays = *about != space;
+                    left += if stays { *bytes } else { 0 };
+                    stays
+                });
+                shared.waiting_bytes = left;
+            }
+            sync.outside.begin(sync, space, What::Kept(record));
+            Ok(Ok(()))
+        })
     }
 }
 
@@ -1054,7 +1300,84 @@ impl Exchange {
         }
     }
 
+    fn on_join_request(self: &Arc<Self>, request: JoinRequest) {
+        let (space, device) = (request.space, request.cert.device);
+        let now_secs = self.unix_ms() / 1_000;
+        let owner = self.own.identity().person();
+        let working = &mut *lock(&self.working);
+        let step = self.attempt(working, space, &mut |session, tx| {
+            admission(session, tx, owner, &request, now_secs)
+        });
+        match step {
+            Some(Admission::Answer(response)) => {
+                self.answer(space, device, Message::JoinResponse(response));
+            }
+            Some(Admission::Look { members }) => {
+                let wanted = Wanted::Preview { members };
+                // If too many wait, it asks again.
+                let _ = self.copies.ask(self, space, device, wanted);
+            }
+            Some(Admission::Admit(_) | Admission::Key(_)) => {
+                let request = Box::new(request);
+                self.event(SyncEvent::Asked { space, request });
+            }
+            None => {}
+        }
+        self.wake_later(working);
+    }
+
+    fn on_leave_request(self: &Arc<Self>, request: LeaveRequest) {
+        let (space, device) = (request.space, request.device);
+        let is_member = (lock(&self.shared).spaces.get(&space)).is_some_and(|known| {
+            let mut members = known.members.iter();
+            members.any(|m| m.person == request.person && m.devices.contains(&device))
+        });
+        if is_member && request.verify().is_ok() {
+            let request = Box::new(request);
+            self.event(SyncEvent::LeaveAsked { space, request });
+        } else if !is_member {
+            self.answer_stranger(space, device);
+        }
+    }
+
+    /// The copy of a space has become the space itself.
+    pub(crate) fn move_in(self: &Arc<Self>, space: u64) -> SyncResult<()> {
+        self.run(move |sync| {
+            let working = &mut *lock(&sync.working);
+            sync.add_space(working, space);
+            sync.look_at(space)?;
+            sync.tell_members(space);
+            sync.tell_partners(space);
+            sync.renew_contact(working, space);
+            sync.connect_all(working, space);
+            sync.wake_later(working);
+            Ok(())
+        })
+    }
+
+    /// `host` has said yes, so it listens to this device now.
+    pub(crate) fn meet(self: &Arc<Self>, space: u64, host: DeviceKey) {
+        self.job(move |sync| {
+            let working = &mut *lock(&sync.working);
+            if lock(&sync.shared).connected.contains(&host) {
+                sync.connect(working, space, host);
+            }
+            sync.wake_later(working);
+        });
+    }
+
+    /// `host` knows how to reach this device, so it is a partner like all others.
+    pub(crate) fn has_moved_in(self: &Arc<Self>, space: u64, host: Option<DeviceKey>) {
+        self.tell_partners(space);
+        if let Some(host) = host {
+            self.meet(space, host);
+        }
+    }
+
     fn connect(&self, working: &mut Working, space: u64, device: DeviceKey) {
+        if self.outside.waits_for(space, device) {
+            return;
+        }
         let messages = self.attempt(working, space, &mut |session, tx| {
             if tx.meta()?.is_none_or(|meta| meta.stopped.is_some())
                 || device == session.member().device
@@ -1214,9 +1537,12 @@ impl Exchange {
         });
         let removed = removed.collect();
         let invites = tx.invites()?.into_values();
+        let is_member =
+            |device: &DeviceKey| members.iter().any(|member| member.devices.contains(device));
         let invited = invites.filter_map(|invite| match invite.used_by {
             None => Some(invite.expires),
-            Some(device) if contacts.contains_key(&device) => None,
+            Some(device) if contacts.contains_key(&device) || !is_member(&device) => None,
+            // It may still have to come as a stranger.
             Some(_) => Some(invite.expires.saturating_add(INVITATION_SECS)),
         });
         let invited_until = invited.max();
@@ -1252,10 +1578,23 @@ impl Exchange {
         }
     }
 
-    fn tell_partners(&self, space: u64) {
+    pub(crate) fn tell_partners(&self, space: u64) {
+        let outside = self.outside.seen(space);
+        let host = outside.as_ref().and_then(|seen| seen.host.clone());
         let event = {
             let shared = lock(&self.shared);
             let Some(known) = shared.spaces.get(&space) else {
+                if let Some(seen) = outside.filter(|seen| seen.stage != Stage::Deleting) {
+                    drop(shared);
+                    self.event(SyncEvent::Partners {
+                        space,
+                        tags: seen.tag.into_iter().collect(),
+                        contacts: seen.helpers,
+                        removed: Vec::new(),
+                        invited_until: None,
+                        host,
+                    });
+                }
                 return;
             };
             let secret = self.own.identity().secret();
@@ -1273,6 +1612,7 @@ impl Exchange {
                 contacts: known.contacts.clone(),
                 removed: removed.collect(),
                 invited_until: known.invited_until,
+                host,
             }
         };
         self.event(event);

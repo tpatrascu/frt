@@ -644,6 +644,33 @@ fn run_script(commands: &[String]) {
                 );
                 println!("unavailable {name}");
             }
+            // Many rows quickly, as many as fit into one message. The store must stay.
+            ["fill", name, table, space, first, count] => {
+                let (first, count): (u64, u64) = (first.parse().unwrap(), count.parse().unwrap());
+                let space = space.parse().unwrap();
+                let reply = broker.request_database((*name).to_owned()).unwrap();
+                let RequestDatabaseReply::Granted { channel, live } = reply else {
+                    panic!("{name}: {reply:?}")
+                };
+                let db = connect_store(&driver, channel, live).0;
+                let mut ids = first..first + count;
+                while !ids.is_empty() {
+                    let mut steps = Vec::new();
+                    for id in ids.by_ref().take(200) {
+                        let title = Value::Text(format!("Row {id}"));
+                        let set = vec![("title".into(), title)];
+                        steps.extend(row(table, Op::Insert, [space, id], set).steps);
+                    }
+                    seq += 1;
+                    let reply = db.submit(session, seq, ChangeBatch { steps });
+                    assert!(
+                        matches!(reply, Ok(Submitted::Committed { .. })),
+                        "{reply:?}"
+                    );
+                }
+                println!("filled {count}");
+                dbs.push(db);
+            }
             ["save", name, table, space, first, count] => {
                 let first: u64 = first.parse().unwrap();
                 let mut db = None;

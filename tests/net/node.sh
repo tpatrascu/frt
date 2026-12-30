@@ -136,7 +136,7 @@ never() {
 }
 
 both found 0 2500
-within found a "addresses 10.77.1.1:4001" 5000 7500
+within found a "addresses 10.77.1.1:4001" 1000 2500
 never found a lost
 both address 0 2500
 both ipv6 0 10000

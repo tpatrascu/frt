@@ -2,9 +2,11 @@
 
 mod stores;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use fdb::{Database, DbConfig};
 use frt_store::answer::Answer;
@@ -366,6 +368,62 @@ fn a_problem_of_this_device_is_over_after_a_pause() {
     world.assert_equal();
 }
 
+/// Without waiting for the signature, every one of these decisions would come too late.
+#[test]
+fn an_app_that_writes_all_the_time_does_not_prevent_decisions() {
+    let mut world = World::new(&[Role::Owner, Role::Writer]);
+    world.settle();
+    let app = world.devices[0].app();
+    let is_done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let writes = scope.spawn(|| {
+            let mut waiting = VecDeque::new();
+            let mut number = 0;
+            while !is_done.load(Ordering::Relaxed) {
+                number += 1;
+                let steps = vec![insert(SPACE, 1_000 + number, "x")];
+                waiting.push_back(app.submit(9, number, ChangeBatch { steps }).unwrap());
+                // So that there is always one that waits.
+                if waiting.len() > 4 {
+                    let answer = waiting.pop_front().unwrap().wait();
+                    assert!(
+                        matches!(answer, Ok(Submitted::Committed { .. })),
+                        "{answer:?}"
+                    );
+                }
+            }
+            number
+        });
+        thread::sleep(Duration::from_millis(50));
+        let decisions: Vec<_> = (0..20)
+            .map(|n| {
+                let role = if n % 2 == 0 {
+                    Role::Reader
+                } else {
+                    Role::Writer
+                };
+                let wish = Wish::SetRole {
+                    person: person(1).public(),
+                    role,
+                };
+                let draft = world.store(0).draft(SPACE, wish).unwrap();
+                // The way to the broker and back.
+                thread::sleep(Duration::from_millis(5));
+                world.store(0).decide(draft.clone(), draft.sign(&person(0)))
+            })
+            .collect();
+        // First, or the other thread would go on after a failure.
+        is_done.store(true, Ordering::Relaxed);
+        assert!(writes.join().unwrap() > 20);
+        for decision in decisions {
+            assert!(
+                matches!(decision, Ok(Decision::Saved { .. })),
+                "{decision:?}"
+            );
+        }
+    });
+}
+
 fn govern(world: &World, at: usize, wish: Wish) -> Decision {
     let decision = world.store(at).govern(SPACE, &wish, &person(at));
     decision.unwrap()
@@ -516,6 +574,7 @@ fn the_host_learns_what_is_new() {
             contacts,
             removed,
             invited_until: None,
+            host: None,
         },
     ] = &news[..]
     else {
@@ -758,6 +817,7 @@ fn invitation(role: Role) -> NewInvitation {
             app: "Tasks".into(),
             database: "tasks".into(),
             schema_hash: [2; 32],
+            version: 1,
         },
         connection: ConnectionKey([3; 32]),
         addresses: Vec::new(),

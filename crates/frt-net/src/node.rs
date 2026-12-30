@@ -29,7 +29,7 @@ use crate::announce::{self, Announcer, Scope};
 use crate::endpoint::{self, ALPN, Opened, SILENCE, is_link_local};
 use crate::links::{Action, DatabaseId, Ending, LinkId, Links, MessageId, Rules, Space, Voice};
 use crate::wake::Wake;
-use crate::wire::{Heard, Outgoing, Streams, read_all};
+use crate::wire::{Heard, Outgoing, Streams, read_all, says_that_it_rests};
 
 /// The most bytes that wait for all partners together.
 const MAX_WAITING_FOR_ALL: usize = 64_000_000;
@@ -102,8 +102,8 @@ pub enum Event {
     Addresses(Vec<Address>),
     /// This port is used from now on instead of [`Node::port`].
     Port(u16),
-    /// This one says no to a request to join. Comes at most once for each connection.
-    Refused(ConnectionKey),
+    /// See [`Action::Refused`].
+    Refused(Voice),
     /// Something does not work at the moment. It is tried again.
     Failed(String),
 }
@@ -119,6 +119,7 @@ enum Command {
     Send(Voice, Outgoing),
     SetAnnouncing(bool),
     SetEntered(Option<Address>),
+    SetSaving(bool),
     Slept(Duration),
     Close(oneshot::Sender<()>),
     #[cfg(test)]
@@ -227,6 +228,11 @@ impl Node {
         self.tell(Command::SetEntered(address)).await;
     }
 
+    /// See [`Links::set_saving`].
+    pub async fn set_saving(&self, saves: bool) {
+        self.tell(Command::SetSaving(saves)).await;
+    }
+
     /// The computer has slept for so long. The node usually notices that by itself.
     pub async fn slept(&self, time: Duration) {
         self.tell(Command::Slept(time)).await;
@@ -253,13 +259,12 @@ enum Input {
     Connected(LinkId, Connection),
     Failed(LinkId),
     Accepted(Connection),
-    Closed(LinkId),
+    /// Whether the other side comes back by itself.
+    Closed(LinkId, bool),
 }
 
 struct Open {
-    key: ConnectionKey,
     streams: Streams,
-    was_refused: bool,
     /// Reads, and waits for the end.
     _tasks: JoinSet<()>,
 }
@@ -471,6 +476,7 @@ impl Worker {
                 self.see_contact();
                 vec![]
             }
+            Command::SetSaving(saves) => self.links.set_saving(saves, now),
             Command::Slept(time) => {
                 self.on_slept(time).await;
                 vec![]
@@ -517,6 +523,11 @@ impl Worker {
                         self.farewells.spawn(open.streams.close());
                     }
                 }
+                Action::Rest(link) => {
+                    if let Some(open) = self.forget_link(link) {
+                        self.farewells.spawn(open.streams.rest());
+                    }
+                }
                 Action::Send {
                     link,
                     about,
@@ -546,6 +557,7 @@ impl Worker {
                 Action::Start(database) => self.tell(Event::Start(database)),
                 Action::Reached(voice) => self.tell(Event::Reached(voice)),
                 Action::Lost(voice) => self.tell(Event::Lost(voice)),
+                Action::Refused(voice) => self.tell(Event::Refused(voice)),
             }
         }
     }
@@ -617,6 +629,7 @@ impl Worker {
             return;
         }
         open.streams.send(about, message);
+        self.links.sent(link, self.now());
         let waiting = |open: &Open| open.streams.waiting();
         if self.open.values().map(waiting).sum::<usize>() > MAX_WAITING_FOR_ALL {
             let slowest = self.open.iter().max_by_key(|(_, open)| waiting(open));
@@ -662,9 +675,13 @@ impl Worker {
                 self.use_connection(link, connection);
                 actions
             }
-            Input::Closed(link) => {
+            Input::Closed(link, rests) => {
                 self.forget_link(link);
-                self.links.closed(link, now)
+                if rests {
+                    self.links.rested(link, now)
+                } else {
+                    self.links.closed(link, now)
+                }
             }
         };
         self.act(actions);
@@ -675,13 +692,11 @@ impl Worker {
         tasks.spawn(read_all(connection.clone(), link, self.heard.0.clone()));
         let (ended, inputs) = (connection.clone(), self.inputs.0.clone());
         tasks.spawn(async move {
-            ended.closed().await;
-            let _ = inputs.send(Input::Closed(link)).await;
+            let rests = says_that_it_rests(&ended.closed().await);
+            let _ = inputs.send(Input::Closed(link, rests)).await;
         });
         let open = Open {
-            key: ConnectionKey(*connection.remote_id().as_bytes()),
             streams: Streams::new(connection),
-            was_refused: false,
             _tasks: tasks,
         };
         self.open.insert(link, open);
@@ -709,15 +724,7 @@ impl Worker {
                 return;
             }
             Heard::Garbled(message) => self.links.garbled(message, now),
-            Heard::Refused => {
-                if let Some(open) = self.open.get_mut(&link)
-                    && !std::mem::replace(&mut open.was_refused, true)
-                {
-                    let key = open.key;
-                    self.tell(Event::Refused(key));
-                }
-                return;
-            }
+            Heard::Refused => self.links.refused(link, now),
         };
         self.act(actions);
     }

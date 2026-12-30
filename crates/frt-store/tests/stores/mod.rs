@@ -20,7 +20,9 @@ use frt_store::store::{Settings, Store};
 use frt_store::sync::{Clock, Delivered, SpaceState, SyncEvent};
 use frt_sync::change::Op;
 use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey, PersonSecret};
-use frt_sync::message::{Message, WireMessage};
+use frt_sync::decide::Wish;
+use frt_sync::identity::JoinRequest;
+use frt_sync::message::{LeaveRequest, Message, WireMessage};
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo, UniqueIndex};
 use frt_sync::tx_fdb::Defaults;
 use frt_sync::value::Value;
@@ -144,6 +146,8 @@ pub struct World {
     pub joined: BTreeSet<usize>,
     /// Do not put every commit safely on disk.
     pub fast: bool,
+    /// Do what the broker of an owner does with requests to join and to leave.
+    pub owners_agree: bool,
     pub settings: fn() -> Settings,
 }
 
@@ -244,6 +248,7 @@ impl World {
             wire: VecDeque::new(),
             joined: BTreeSet::new(),
             fast: true,
+            owners_agree: true,
             settings,
         };
         for _ in 0..count {
@@ -431,19 +436,53 @@ impl World {
             self.wait(from);
             let events = std::mem::take(&mut *self.devices[from].events.lock().unwrap());
             for event in events {
-                let SyncEvent::Message { out, .. } = event else {
-                    self.devices[from].news.push(event);
-                    continue;
+                let (to, message) = match event {
+                    SyncEvent::Message { out, .. } => (out.to, out.message),
+                    SyncEvent::Answer { to, message, .. } => (to, *message),
+                    SyncEvent::Asked { request, .. } if self.owners_agree => {
+                        self.admit(from, &request);
+                        continue;
+                    }
+                    SyncEvent::LeaveAsked { request, .. } if self.owners_agree => {
+                        self.let_go(from, &request);
+                        continue;
+                    }
+                    event => {
+                        self.devices[from].news.push(event);
+                        continue;
+                    }
                 };
-                let Some(to) = self.at(out.to) else {
+                let Some(to) = self.at(to) else {
                     continue;
                 };
                 if self.links.contains(&(from.min(to), from.max(to))) {
-                    let bytes = out.message.encode();
+                    let bytes = message.encode();
                     self.wire.push_back(Letter { from, to, bytes });
                 }
             }
         }
+    }
+
+    fn admit(&self, at: usize, request: &JoinRequest) {
+        let store = self.store(at);
+        if let Some(response) = store.admit(request, &person(at)).unwrap() {
+            store.answer(request.cert.device, response);
+        }
+    }
+
+    fn let_go(&self, at: usize, request: &LeaveRequest) {
+        let members = self.store(at).members(request.space).unwrap();
+        let member = members.iter().find(|m| m.person == request.person);
+        let person_key = request.person;
+        let wish = if member.is_some_and(|member| member.devices.len() == 1) {
+            Wish::RemoveMember { person: person_key }
+        } else {
+            Wish::RemoveDevice {
+                person: person_key,
+                device: request.device,
+            }
+        };
+        let _ = (self.store(at).govern(request.space, &wish, &person(at))).unwrap();
     }
 
     pub fn link(&mut self, a: usize, b: usize) {

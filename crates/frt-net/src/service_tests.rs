@@ -1,11 +1,13 @@
 //! Two services within this computer. The test plays their brokers and stores.
 
 use std::net::{Ipv4Addr, UdpSocket};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use frt_ipc::{ChannelFd, ChannelMode, ChannelPair, Handle};
-use frt_sync::crypto::{DeviceSecret, Nonce, Signature};
+use frt_sync::crypto::{DeviceSecret, InviteSecret, Nonce, PersonSecret, Signature};
 use frt_sync::envelope::Envelope;
-use frt_sync::message::{Changes, Have, Message};
+use frt_sync::identity::{DeviceCert, Invitation, JoinRequest, SpaceDatabase};
+use frt_sync::message::{Changes, Have, JoinResponse, JoinStatus, Message, Preview};
 use frt_sync::tx::Hash;
 
 use super::*;
@@ -21,11 +23,15 @@ impl Dir {
         let name = format!("frt-net-service-{}-{number}", std::process::id());
         let dir = std::env::temp_dir().join(name);
         fs::create_dir(&dir).unwrap();
-        let mut bytes = [&CONNECTION[..], &[number; 32]].concat();
-        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
-        fs::write(dir.join("connection"), bytes).unwrap();
+        write_key(&dir, number);
         Self(dir)
     }
+}
+
+fn write_key(dir: &Path, number: u8) {
+    let mut bytes = [&CONNECTION[..], &[number; 32]].concat();
+    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    fs::write(dir.join("connection"), bytes).unwrap();
 }
 
 impl Drop for Dir {
@@ -130,6 +136,20 @@ impl Broker {
 
     /// A store opens. It is a member together with the device `other`.
     async fn attach(&mut self, other: u8) -> Store {
+        let mut store = self.attach_empty().await;
+        store.space(None, |store| {
+            store.say(Out::Tags {
+                tags: vec![[3; 32]],
+            });
+            store.say(Out::Partners {
+                contacts: vec![contact(other)],
+            });
+        });
+        store
+    }
+
+    /// A store without any space.
+    async fn attach_empty(&mut self) -> Store {
         let (end, service) = ChannelPair::service_to_app().unwrap();
         let channel = ChannelFd::from_received(service.into_owned_fd()).unwrap();
         let attached = self.call(Call::Attach {
@@ -144,17 +164,6 @@ impl Broker {
         let (id, call) = store.next().await;
         assert_eq!(call, StoreCall::Follow);
         store.follow = id;
-        store.say(Out::SpaceBegins {
-            space: SPACE,
-            invited_until: None,
-        });
-        store.say(Out::Tags {
-            tags: vec![[3; 32]],
-        });
-        store.say(Out::Partners {
-            contacts: vec![contact(other)],
-        });
-        store.say(Out::SpaceEnds);
         store
     }
 }
@@ -165,6 +174,56 @@ struct Store {
 }
 
 impl Store {
+    fn space(&mut self, invited_until: Option<u64>, content: impl FnOnce(&mut Self)) {
+        self.say(Out::SpaceBegins {
+            space: SPACE,
+            invited_until,
+        });
+        content(self);
+        self.say(Out::SpaceEnds);
+    }
+
+    /// The device 1 has invited this one.
+    async fn is_invited(&mut self) {
+        self.space(None, |store| {
+            store.say(Out::Host {
+                device: device(1).public().0,
+                connection: key(1).0,
+                addresses: vec!["192.0.2.1:9".into()],
+            });
+        });
+        self.end.flush().await;
+    }
+
+    async fn answer_guest(&mut self, message: Message) {
+        self.say(Out::Answer {
+            space: SPACE,
+            to: device(2).public().0,
+            bytes: WireMessage::sign(&device(1), message).encode(),
+            last: true,
+        });
+        self.end.flush().await;
+    }
+
+    /// The next call that is not about connections.
+    async fn next_word(&mut self) -> (u32, StoreCall) {
+        loop {
+            match self.next().await {
+                (id, StoreCall::Reached { .. }) => self.answer(id, StoreReply::Reached),
+                (id, StoreCall::Lost { .. }) => self.answer(id, StoreReply::Lost),
+                other => return other,
+            }
+        }
+    }
+
+    async fn lost(&mut self, other: u8) {
+        let (id, call) = self.next().await;
+        let device = device(other).public().0;
+        assert_eq!(call, StoreCall::Lost { device });
+        self.answer(id, StoreReply::Lost);
+        self.end.flush().await;
+    }
+
     fn say(&mut self, out: Out) {
         let (_, payload, handles) = StreamItem::Follow(out).encode(1).unwrap();
         let state = &mut self.end.0.state;
@@ -367,6 +426,140 @@ async fn messages_go_from_store_to_store_and_wake_up_one_that_sleeps() {
     let (_, call) = at_a.next().await;
     let device = device(2).public().0;
     assert_eq!(call, StoreCall::Lost { device });
+}
+
+#[tokio::test]
+async fn a_stranger_is_refused_without_a_message_and_then_answered() {
+    let (one, two) = (Dir::new(4), Dir::new(5));
+    // Their keys are those of the devices 1 and 2.
+    for (dir, number) in [(&one, 1), (&two, 2)] {
+        write_key(&dir.0, number);
+    }
+    let port = free_port();
+    remember_port(&one.0, port).unwrap();
+    let (mut a, _a) = start(&one, &[]);
+    let (mut b, _b) = start(&two, &[(1, port)]);
+    a.call(configure()).await;
+    b.call(configure()).await;
+    let mut owner = a.attach_empty().await;
+    let hour = SystemTime::now() + Duration::from_secs(3_600);
+    let hour = hour.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    owner.space(Some(hour), |_| {});
+    owner.end.flush().await;
+    let mut guest = b.attach_empty().await;
+
+    let person = PersonSecret::from_seed([2; 32]);
+    let invitation = Invitation {
+        space: SPACE,
+        space_name: "Family".into(),
+        owner_person: PersonSecret::from_seed([1; 32]).public(),
+        owner_device: device(1).public(),
+        connection: key(1),
+        addresses: vec![],
+        database: SpaceDatabase {
+            publisher: [1; 32],
+            app: "Tasks".into(),
+            database: "tasks".into(),
+            schema_hash: [2; 32],
+            version: 1,
+        },
+        expires: hour,
+        secret: InviteSecret::from_bytes([4; 32]),
+    };
+    let cert = DeviceCert::for_device(&person, &device(2));
+    let request = JoinRequest::create(&invitation, &device(2), cert).unwrap();
+    let request = WireMessage::sign(&device(2), Message::JoinRequest(request)).encode();
+    let refused = JoinResponse {
+        space: SPACE,
+        status: JoinStatus::Refused,
+        home: device(1).public(),
+        key_package: None,
+        checkpoint: None,
+    };
+    let preview = Preview {
+        space: SPACE,
+        members: 1,
+        rows: 20,
+    };
+
+    guest.is_invited().await;
+    guest.reached(1).await;
+    guest.send(1, &request).await;
+    let asked =
+        |(_, call)| matches!(call, StoreCall::Deliver { bytes, last: true } if bytes == request);
+    let (id, call) = owner.next().await;
+    owner.answer(id, StoreReply::Deliver(SpaceSyncDeliverReply::Ok));
+    assert!(asked((id, call)));
+    owner.answer_guest(Message::JoinResponse(refused)).await;
+    // Only that it is refused, and not what the store has said about it.
+    let (id, call) = guest.next_word().await;
+    assert_eq!(call, StoreCall::Refused { space: SPACE });
+    guest.answer(id, StoreReply::Refused);
+    guest.say(Out::SpaceGone { space: SPACE });
+    guest.end.flush().await;
+
+    // With another invitation, for example.
+    guest.is_invited().await;
+    loop {
+        let (id, call) = guest.next().await;
+        let is_reached = matches!(call, StoreCall::Reached { .. });
+        guest.answer(
+            id,
+            if is_reached {
+                StoreReply::Reached
+            } else {
+                StoreReply::Lost
+            },
+        );
+        if is_reached {
+            break;
+        }
+    }
+    guest.send(1, &request).await;
+    let (id, call) = owner.next().await;
+    owner.answer(id, StoreReply::Deliver(SpaceSyncDeliverReply::Ok));
+    assert!(asked((id, call)));
+    let preview = Message::Preview(preview);
+    owner.answer_guest(preview.clone()).await;
+    let (id, call) = guest.next_word().await;
+    let bytes = WireMessage::sign(&device(1), preview).encode();
+    assert_eq!(call, StoreCall::Deliver { bytes, last: true });
+    guest.answer(id, StoreReply::Deliver(SpaceSyncDeliverReply::Ok));
+}
+
+#[tokio::test]
+async fn connections_without_use_rest_on_battery_until_somebody_looks() {
+    let (one, two) = (Dir::new(6), Dir::new(7));
+    for (dir, number) in [(&one, 1), (&two, 2)] {
+        write_key(&dir.0, number);
+    }
+    let port = free_port();
+    remember_port(&one.0, port).unwrap();
+    let (mut a, _a) = start(&one, &[]);
+    let (mut b, _b) = start(&two, &[(1, port)]);
+    a.call(configure()).await;
+    b.call(configure()).await;
+    let power = |battery, visible| Call::SetPower { battery, visible };
+    // An app that somebody sees counts more than the battery.
+    for broker in [&mut a, &mut b] {
+        assert_eq!(broker.call(power(true, true)).await, Reply::SetPower);
+    }
+    let (mut at_a, mut at_b) = (a.attach(2).await, b.attach(1).await);
+    at_a.end.flush().await;
+    at_b.end.flush().await;
+    tokio::join!(at_a.reached(2), at_b.reached(1));
+    at_a.end.flush().await;
+    at_b.end.flush().await;
+    let quiet = Duration::from_millis(1_500);
+    assert!(timeout(quiet, at_b.next()).await.is_err());
+
+    for broker in [&mut a, &mut b] {
+        broker.call(power(true, false)).await;
+    }
+    tokio::join!(at_a.lost(2), at_b.lost(1));
+    assert!(timeout(quiet, at_b.next()).await.is_err());
+    b.call(power(true, true)).await;
+    tokio::join!(at_a.reached(2), at_b.reached(1));
 }
 
 #[tokio::test]

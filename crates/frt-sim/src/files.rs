@@ -49,6 +49,7 @@ pub fn new_invitation(role: Role) -> NewInvitation {
             app: "Sim".into(),
             database: "sim".into(),
             schema_hash: [2; 32],
+            version: 1,
         },
         connection: ConnectionSecret::from_seed([3; 32]).public(),
         addresses: vec![],

@@ -13,6 +13,13 @@
 //! after crashes, messages are dropped. Nothing is lost by that, because a store that opens is told
 //! who is connected. It says what it has, and gets the rest again.
 //!
+//! **Whoever joins asks one space at a time.** For the device that has invited this one, this one is
+//! a stranger that may say one thing only. So the stores that want something from a host take turns,
+//! and each has it until the host has answered.
+//!
+//! **To save energy,** a connection that nobody needs rests: it is closed, and this side begins it
+//! again a few minutes later. The other side knows that it does not have to try.
+//!
 //! Times are milliseconds of any clock that only goes forward.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -20,7 +27,9 @@ use std::sync::Arc;
 
 use frt_sync::contact::{Address, Contact, MAX_ADDRESSES};
 use frt_sync::crypto::{ConnectionKey, CryptoError, DeviceKey, SpaceTag};
-use frt_sync::message::{JoinStatus, MAX_MESSAGE_BYTES, Message, WireMessage};
+use frt_sync::message::{
+    JoinResponse, JoinStatus, MAX_MESSAGE_BYTES, Message, Preview, WireMessage,
+};
 
 use crate::news::is_news;
 
@@ -72,6 +81,14 @@ pub struct Rules {
     /// A device can start the same store so often at most, and a store that has crashed gets at
     /// least this pause.
     pub start_ms: u64,
+    /// A host gets the same question again after this time, if it could not say yes yet.
+    pub ask_again_ms: u64,
+    /// The longest pause before the next attempt to reach a host, because somebody waits for it.
+    pub longest_host_pause_ms: u64,
+    /// While saving energy, a connection rests after so long without a message.
+    pub idle_ms: u64,
+    /// And so long it rests.
+    pub rest_ms: u64,
 }
 
 impl Default for Rules {
@@ -94,6 +111,10 @@ impl Default for Rules {
             all_bytes: 128_000_000,
             message_ms: 2 * MINUTE_MS,
             start_ms: 10_000,
+            ask_again_ms: 30_000,
+            longest_host_pause_ms: 5 * MINUTE_MS,
+            idle_ms: 30_000,
+            rest_ms: 5 * MINUTE_MS,
         }
     }
 }
@@ -141,6 +162,17 @@ impl Partner {
         })
     }
 
+    /// From an invitation, which nobody has signed. The connection proves that it has the right key,
+    /// and the store checks who has signed the answers.
+    pub fn host(device: DeviceKey, connection: ConnectionKey, addresses: Vec<Address>) -> Self {
+        Self {
+            device,
+            connection,
+            addresses,
+            number: 0,
+        }
+    }
+
     pub fn device(&self) -> DeviceKey {
         self.device
     }
@@ -170,6 +202,8 @@ pub struct Space {
     /// Until when somebody may still come with an invitation. Also with one that was used, as long
     /// as its device has not told its contact.
     pub invited_until: Option<u64>,
+    /// Has invited this device, and first has to say yes on each connection.
+    pub host: Option<Partner>,
 }
 
 /// How a store has ended.
@@ -201,6 +235,8 @@ pub enum Action {
     /// nothing follows. **What was sent before must still arrive,** so whoever does this has to wait
     /// until the other side has read it. It can be the notice of a removal.
     Close(LinkId),
+    /// The same, and tell the other side that this one comes back by itself.
+    Rest(LinkId),
     Send {
         link: LinkId,
         /// What it is about. Messages about the same space keep their order.
@@ -227,6 +263,8 @@ pub enum Action {
     Reached(Voice),
     /// Tell the store that it does not exist anymore.
     Lost(Voice),
+    /// Tell the store that a host says no to it.
+    Refused(Voice),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +332,8 @@ impl Database {
 #[derive(Debug, Default)]
 struct Peer {
     listed: BTreeSet<Voice>,
+    /// Where it is the host of a space, and may not know this device yet.
+    hosts: BTreeSet<Voice>,
     /// From its contacts.
     addresses: Vec<Address>,
     /// From its last announcement, and when that was.
@@ -306,6 +346,8 @@ struct Peer {
     earliest: u64,
     refreshed: Option<u64>,
     last_contact: Option<u64>,
+    /// This side has ended the last connection to save energy.
+    rests: bool,
 }
 
 impl Peer {
@@ -335,6 +377,7 @@ impl Peer {
 
     fn forget_failures(&mut self, now: u64) {
         self.failures = 0;
+        self.rests = false;
         self.next = self.earliest.max(now);
     }
 }
@@ -342,6 +385,8 @@ impl Peer {
 #[derive(Debug)]
 struct Link {
     peer: ConnectionKey,
+    /// The partner has begun another one since. Only one attempt of it can have been on its way.
+    is_doubled: bool,
     /// This side began it.
     dialed: bool,
     state: LinkState,
@@ -356,6 +401,14 @@ struct Link {
     /// When a device was last told something because its message could not be used: that it was
     /// removed, or what this side has.
     corrected: BTreeMap<Voice, u64>,
+    /// The store that is asking the host at the other end, and until when it has its turn.
+    asks: Option<(Voice, u64)>,
+    /// The others that want to ask, and when their next turn may begin.
+    turns: BTreeMap<Voice, u64>,
+    /// Those that got a yes over this connection.
+    admitted: BTreeSet<Voice>,
+    /// When a message was sent or received.
+    last_use: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -414,6 +467,8 @@ pub struct Links {
     used_by_all: usize,
     /// When somebody has asked to join, in the last minute.
     requests: VecDeque<u64>,
+    /// Whether to save energy.
+    saves: bool,
 }
 
 type Actions = Vec<Action>;
@@ -436,6 +491,7 @@ impl Links {
             used: BTreeMap::new(),
             used_by_all: 0,
             requests: VecDeque::new(),
+            saves: false,
         }
     }
 
@@ -496,6 +552,13 @@ impl Links {
         }
         for link in self.links.values_mut() {
             link.reached.retain(|voice| voice.database != database);
+            // If it has ended in order, the answer can still come, and starts it again.
+            if crashed
+                && let Some((voice, _)) = link.asks.filter(|(voice, _)| voice.database == database)
+            {
+                link.asks = None;
+                link.turns.insert(voice, now);
+            }
         }
         self.forget_requests(database, &mut out);
         self.hold_again(database, crashed, now, &mut out);
@@ -583,20 +646,25 @@ impl Links {
         let (now, mut out) = self.begin(now);
         let asked = |link: &Link| link.asked == Some(to);
         let link = self.links.iter().find(|(_, link)| asked(link));
-        let (Some((&id, _)), Message::JoinResponse(answer)) = (link, &response.message) else {
+        let Some((&id, _)) = link else {
             return out;
+        };
+        let status = match &response.message {
+            Message::JoinResponse(answer) => Some(answer.status),
+            Message::Preview(_) => None,
+            _ => return out,
         };
         // The space can be gone in the meantime.
         let entry = self.databases.get(&to.database);
         let exists = entry.is_some_and(|entry| entry.spaces.contains_key(&to.space));
         let status = if exists {
-            answer.status
+            status
         } else {
-            JoinStatus::Refused
+            Some(JoinStatus::Refused)
         };
         let link = self.links.get_mut(&id).expect("just found");
         link.asked = None;
-        if status == JoinStatus::Refused {
+        if status == Some(JoinStatus::Refused) {
             // Not the message of the store, or its size and signature could tell the reason.
             out.push(Action::Refuse(id));
         } else {
@@ -606,7 +674,7 @@ impl Links {
                 message: response,
             });
         }
-        if status == JoinStatus::Accepted {
+        if status == Some(JoinStatus::Accepted) {
             link.guests.insert(to);
             link.stranger = None;
             self.tell_stores(id, &mut out);
@@ -614,6 +682,26 @@ impl Links {
             self.close(id, now, &mut out);
         }
         self.finish(now, out)
+    }
+
+    /// Whether to save energy: then connections that nobody needs rest.
+    pub fn set_saving(&mut self, saves: bool, now: u64) -> Actions {
+        let (now, out) = self.begin(now);
+        if self.saves && !saves {
+            for peer in self.peers.values_mut().filter(|peer| peer.rests) {
+                peer.forget_failures(now);
+            }
+        }
+        self.saves = saves;
+        self.finish(now, out)
+    }
+
+    /// A message of a store goes out here.
+    pub fn sent(&mut self, link: LinkId, now: u64) {
+        self.now = self.now.max(now);
+        if let Some(link) = self.links.get_mut(&link) {
+            link.last_use = self.now;
+        }
     }
 
     // What the network says.
@@ -685,6 +773,36 @@ impl Links {
         self.finish(now, out)
     }
 
+    /// The other side has ended a connection to save energy, and begins it again by itself. This one
+    /// tries it only if nothing comes.
+    pub fn rested(&mut self, link: LinkId, now: u64) -> Actions {
+        let (now, mut out) = self.begin(now);
+        if let Some(key) = self.links.get(&link).map(|link| link.peer) {
+            self.end(link, now, &mut out);
+            let later = now + self.rules.rest_ms + self.rules.rest_ms / 4;
+            if let Some(peer) = self.peers.get_mut(&key)
+                && peer.hosts.is_empty()
+            {
+                (peer.failures, peer.next, peer.rests) = (0, later, true);
+            }
+        }
+        self.finish(now, out)
+    }
+
+    /// The other side says no to a request to join. Only one can be on its way.
+    pub fn refused(&mut self, id: LinkId, now: u64) -> Actions {
+        let (now, mut out) = self.begin(now);
+        let again = now + self.rules.ask_again_ms;
+        if let Some(link) = self.links.get_mut(&id)
+            && let Some((voice, _)) = link.asks.take()
+        {
+            link.turns.insert(voice, again);
+            out.push(Action::Refused(voice));
+            self.tell_stores(id, &mut out);
+        }
+        self.finish(now, out)
+    }
+
     /// Somebody wants to send a message with so many bytes. No memory may be reserved for it before
     /// [`Action::Read`]. `None` if nobody wants it.
     pub fn offered(&mut self, id: LinkId, bytes: u64, now: u64) -> (Option<MessageId>, Actions) {
@@ -707,6 +825,7 @@ impl Links {
         if let Some(stranger) = &mut link.stranger {
             stranger.spoke = true;
         }
+        link.last_use = now;
         let peer = link.peer;
         let message = MessageId(self.new_id());
         let incoming = Incoming {
@@ -733,7 +852,9 @@ impl Links {
             self.close(link, now, &mut out);
             vec![]
         } else {
-            self.on_message(link, wire, now, &mut out)
+            let targets = self.on_message(link, wire, now, &mut out);
+            self.on_answer(link, &wire.message, now, &mut out);
+            targets
         };
         // Unless it is gone together with its connection.
         if self.messages.contains_key(&message) {
@@ -764,6 +885,8 @@ impl Links {
     #[must_use]
     pub fn next_due(&self) -> Option<u64> {
         let links = self.links.values().filter_map(Link::until);
+        let turns = (self.open.values()).filter_map(|link| self.next_turn(&self.links[link]));
+        let rests = (self.open.values()).filter_map(|link| self.rests_at(*link));
         let messages = self.messages.values().filter_map(|m| match m.progress {
             Progress::Reading { until } => Some(until),
             _ => None,
@@ -774,6 +897,8 @@ impl Links {
             .filter(|(key, peer)| has_slot && self.can_dial(key, peer))
             .map(|(_, peer)| peer.next);
         (links.chain(messages))
+            .chain(turns)
+            .chain(rests)
             .chain(starts.map(|(at, _)| at))
             .chain(dials)
             .min()
@@ -818,6 +943,8 @@ impl Links {
     /// Everything that is due, or possible because of what has happened.
     fn finish(&mut self, now: u64, mut out: Actions) -> Actions {
         self.end_what_is_late(now, &mut out);
+        self.take_turns(now, &mut out);
+        self.rest(now, &mut out);
         self.forget_debts();
         self.start_stores(now, &mut out);
         self.dial(now, &mut out);
@@ -837,6 +964,111 @@ impl Links {
         }));
         for link in links {
             self.close(link, now, out);
+        }
+    }
+
+    /// When something happens to the turns of a connection.
+    fn next_turn(&self, link: &Link) -> Option<u64> {
+        if let Some((_, until)) = link.asks {
+            return Some(until);
+        }
+        self.waiting_turns(link).map(|(at, _)| at).min()
+    }
+
+    fn waiting_turns(&self, link: &Link) -> impl Iterator<Item = (u64, Voice)> {
+        let hosts = self.peers.get(&link.peer).map(|peer| &peer.hosts);
+        let waits = hosts.into_iter().flatten();
+        waits.filter_map(|voice| {
+            if link.admitted.contains(voice) {
+                return None;
+            }
+            let last = link.turns.get(voice).copied();
+            match self.databases[&voice.database].store {
+                Store::Running { .. } => Some((last.unwrap_or(0), *voice)),
+                Store::Starting => None,
+                // Starting it only to ask again is not worth it as often.
+                Store::Asleep => {
+                    let pause = self.rules.longest_host_pause_ms;
+                    Some((last.map_or(0, |at| at + pause), *voice))
+                }
+            }
+        })
+    }
+
+    fn take_turns(&mut self, now: u64, out: &mut Actions) {
+        for id in self.open_links() {
+            let is_due = self.next_turn(&self.links[&id]).is_some_and(|at| at <= now);
+            if !is_due {
+                continue;
+            }
+            let again = now + self.rules.ask_again_ms;
+            let until = now + self.rules.answer_ms + self.rules.silent_ms;
+            let link = self.links.get_mut(&id).expect("it is open");
+            if let Some((late, _)) = link.asks.take() {
+                link.turns.insert(late, again);
+            }
+            let due = self.waiting_turns(&self.links[&id]);
+            let due: BTreeSet<_> = due.filter(|(at, _)| *at <= now).collect();
+            for (_, voice) in due {
+                let is_running = self.databases[&voice.database].is_running();
+                let link = self.links.get_mut(&id).expect("it is open");
+                if is_running {
+                    link.asks = Some((voice, until));
+                    break;
+                }
+                // It gets its turn when it runs.
+                link.turns.insert(voice, now);
+                let _ = self.want(voice.database, Cause::Device(voice.device), now, out);
+            }
+            self.tell_stores(id, out);
+        }
+    }
+
+    /// The turn of a store ends with an answer.
+    fn on_answer(&mut self, id: LinkId, message: &Message, now: u64, out: &mut Actions) {
+        let (space, status) = match message {
+            Message::JoinResponse(response) => (response.space, Some(response.status)),
+            Message::Preview(preview) => (preview.space, None),
+            _ => return,
+        };
+        let again = now + self.rules.ask_again_ms;
+        let link = self.links.get_mut(&id).expect("it has said something");
+        let Some((voice, _)) = link.asks.filter(|(voice, _)| voice.space == space) else {
+            return;
+        };
+        link.asks = None;
+        if status == Some(JoinStatus::Accepted) {
+            link.admitted.insert(voice);
+        } else {
+            link.turns.insert(voice, again);
+        }
+        self.tell_stores(id, out);
+    }
+
+    /// When a connection can rest. `None` if somebody needs it.
+    fn rests_at(&self, id: LinkId) -> Option<u64> {
+        let link = &self.links[&id];
+        let peer = self.peers.get(&link.peer)?;
+        let is_needed = !self.saves
+            || !peer.hosts.is_empty()
+            || !link.guests.is_empty()
+            || link.asked.is_some()
+            || self.messages.values().any(|incoming| incoming.link == id);
+        (!is_needed).then(|| link.last_use + self.rules.idle_ms)
+    }
+
+    fn rest(&mut self, now: u64, out: &mut Actions) {
+        for id in self.open_links() {
+            if self.rests_at(id).is_none_or(|at| at > now) {
+                continue;
+            }
+            let key = self.links[&id].peer;
+            out.push(Action::Rest(id));
+            self.end(id, now, out);
+            let peer = self.peers.get_mut(&key).expect("only partners rest");
+            peer.failures = 0;
+            peer.next = now + self.rules.rest_ms;
+            peer.rests = true;
         }
     }
 
@@ -869,6 +1101,8 @@ impl Links {
             self.links.insert(link, Link::new(to, true, until));
             let peer = self.peers.get_mut(&to).expect("only listed ones are due");
             peer.dial = Some(link);
+            // From here on, it is like all others. Attempts that fail have their pauses.
+            peer.rests = false;
             let addresses = peer.dial_addresses();
             out.push(Action::Dial {
                 link,
@@ -953,12 +1187,27 @@ impl Links {
         let mut voices = link.guests.clone();
         if let Some(peer) = self.peers.get(&link.peer) {
             voices.extend(&peer.listed);
+            // The store must say nothing else before it has asked.
+            voices.retain(|voice| !peer.hosts.contains(voice));
+            let hears = |voice: &&Voice| {
+                link.admitted.contains(voice) || link.asks.is_some_and(|(asks, _)| asks == **voice)
+            };
+            voices.extend(peer.hosts.iter().filter(hears));
+        }
+        voices
+    }
+
+    /// Everybody for whom a store should run, also if it has to wait for its turn.
+    fn all_voices(&self, link: LinkId) -> BTreeSet<Voice> {
+        let mut voices = self.voices(link);
+        if let Some(peer) = self.peers.get(&self.links[&link].peer) {
+            voices.extend(&peer.hosts);
         }
         voices
     }
 
     fn connected_voice(&self, database: DatabaseId) -> Option<Voice> {
-        let voices = |&link| self.voices(link);
+        let voices = |&link| self.all_voices(link);
         (self.open.values().flat_map(voices)).find(|voice| voice.database == database)
     }
 
@@ -969,15 +1218,20 @@ impl Links {
         if dialed && let Some(peer) = self.peers.get_mut(&key) {
             peer.dial = None;
         }
+        if let Some(peer) = self.peers.get_mut(&key) {
+            peer.rests = false;
+        }
         let mut replaced = BTreeSet::new();
         if let Some(&old) = self.open.get(&key) {
             // Nobody dials while it is connected. So if they did not begin at the same time, the
-            // other side has already lost the old one.
-            let other = &self.links[&old];
+            // other side has already lost the old one. The same if it comes a second time: then it
+            // may have crashed directly after it had connected.
+            let other = self.links.get_mut(&old).expect("it is open");
+            let is_first = !std::mem::replace(&mut other.is_doubled, true);
             let together = matches!(other.state, LinkState::Open { since }
                 if now - since <= self.rules.together_ms);
             let by_smaller = dialed == (self.own < key);
-            if together && other.dialed != dialed && !by_smaller {
+            if together && is_first && other.dialed != dialed && !by_smaller {
                 self.links.remove(&id);
                 out.push(Action::Close(id));
                 return;
@@ -991,6 +1245,7 @@ impl Links {
         }
         let link = self.links.get_mut(&id).expect("it is about this one");
         link.state = LinkState::Open { since: now };
+        link.last_use = now;
         self.open.insert(key, id);
 
         for (&database, entry) in &self.databases {
@@ -1042,12 +1297,13 @@ impl Links {
     /// Speak for the stores that sleep, and start those that nobody can speak for.
     fn greet(&mut self, id: LinkId, now: u64, out: &mut Actions) {
         let mut said = BTreeSet::new();
-        for voice in self.voices(id) {
+        for voice in self.all_voices(id) {
             let database = &self.databases[&voice.database];
             if database.store != Store::Asleep {
                 continue;
             }
-            if let Some(have) = database.haves.get(&voice.space) {
+            let is_host = !self.voices(id).contains(&voice);
+            if let Some(have) = database.haves.get(&voice.space).filter(|_| !is_host) {
                 if said.insert((voice.database, voice.space)) {
                     out.push(Action::Send {
                         link: id,
@@ -1088,9 +1344,12 @@ impl Links {
             } else {
                 self.peers[&link.peer].failures.saturating_add(1)
             };
-            let pause = self.pause(self.rules.pause_ms, failures);
+            let mut pause = self.pause(self.rules.pause_ms, failures);
             let earliest = now + self.rules.pause_ms;
             let peer = self.peers.get_mut(&link.peer).expect("just seen");
+            if !peer.hosts.is_empty() {
+                pause = pause.min(self.rules.longest_host_pause_ms);
+            }
             peer.failures = failures;
             peer.next = now + pause;
             peer.earliest = earliest;
@@ -1142,7 +1401,7 @@ impl Links {
         let mut listed: BTreeMap<ConnectionKey, Vec<(&Partner, Voice)>> = BTreeMap::new();
         for (&database, entry) in &self.databases {
             for (&space, content) in &entry.spaces {
-                for partner in &content.partners {
+                for partner in content.partners.iter().chain(&content.host) {
                     // Not another database on this computer.
                     if partner.connection != self.own {
                         let voice = Voice {
@@ -1175,7 +1434,14 @@ impl Links {
             }
             let peer = self.peers.entry(key).or_default();
             let is_new = addresses.iter().any(|a| !peer.addresses.contains(a));
+            let is_host = |voice: &Voice| {
+                let space = &self.databases[&voice.database].spaces[&voice.space];
+                let host = space.host.as_ref();
+                host.is_some_and(|host| host.device == voice.device && host.connection == key)
+            };
             peer.listed = all.into_iter().map(|(_, voice)| voice).collect();
+            peer.hosts = peer.listed.iter().copied().filter(is_host).collect();
+            peer.listed.retain(|voice| !peer.hosts.contains(voice));
             peer.addresses = addresses;
             if is_new {
                 peer.refresh(&self.rules, now);
@@ -1193,6 +1459,11 @@ impl Links {
     /// After a change of the spaces: is anybody left who can speak here?
     fn check_link(&mut self, id: LinkId, now: u64, out: &mut Actions) {
         let link = self.links.get_mut(&id).expect("it is open");
+        let hosts = self.peers.get(&link.peer).map(|peer| &peer.hosts);
+        let is_host = |voice: &Voice| hosts.is_some_and(|hosts| hosts.contains(voice));
+        link.asks = link.asks.filter(|(voice, _)| is_host(voice));
+        link.turns.retain(|voice, _| is_host(voice));
+        link.admitted.retain(is_host);
         let had_own_place = link.stranger.is_some() || !link.guests.is_empty();
         let listed = self.peers.get(&link.peer).map(|peer| &peer.listed);
         link.guests.retain(|guest| {
@@ -1322,8 +1593,13 @@ impl Links {
     ) -> Vec<Target> {
         let mut targets: Vec<Target> = Vec::new();
         let voices = self.voices(id);
+        if let Message::LeaveRequest(request) = &wire.message {
+            let number = request.space;
+            self.remind_removed(id, wire.from, |space, _| space == number, now, out);
+        }
         if let Some(tag) = wire.message.space_tag() {
-            self.remind_removed(id, wire.from, tag, now, out);
+            let is_meant = |_, space: &Space| space.tags.contains(&tag);
+            self.remind_removed(id, wire.from, is_meant, now, out);
             let knows = |voice: &Voice| {
                 let space = &self.databases[&voice.database].spaces[&voice.space];
                 space.tags.contains(&tag)
@@ -1340,9 +1616,12 @@ impl Links {
             let is_meant = match (&wire.message, wire.message.space_tag()) {
                 (_, Some(tag)) => space.tags.contains(&tag),
                 (Message::RemovedNotice(notice), _) => notice.space == voice.space,
-                // Whoever has asked is waiting for it.
-                (Message::JoinResponse(response), _) => {
-                    response.space == voice.space && database.is_running()
+                (Message::LeaveRequest(request), _) => request.space == voice.space,
+                // Whoever has asked is waiting for it, also asleep.
+                (Message::JoinResponse(JoinResponse { space, .. }), _)
+                | (Message::Preview(Preview { space, .. }), _) => {
+                    let asks = self.links[&id].asks.is_some_and(|(asks, _)| asks == voice);
+                    *space == voice.space && (asks || database.is_running())
                 }
                 _ => false,
             };
@@ -1391,13 +1670,13 @@ impl Links {
         &mut self,
         id: LinkId,
         from: DeviceKey,
-        tag: SpaceTag,
+        is_meant: impl Fn(u64, &Space) -> bool,
         now: u64,
         out: &mut Actions,
     ) {
         let mut notices = Vec::new();
         for (&database, entry) in &self.databases {
-            for (&space, content) in entry.spaces.iter().filter(|(_, s)| s.tags.contains(&tag)) {
+            for (&space, content) in entry.spaces.iter().filter(|(n, s)| is_meant(**n, s)) {
                 let voice = Voice {
                     database,
                     space,
@@ -1558,6 +1837,11 @@ impl Link {
             guests: BTreeSet::new(),
             reached: BTreeSet::new(),
             corrected: BTreeMap::new(),
+            asks: None,
+            is_doubled: false,
+            turns: BTreeMap::new(),
+            admitted: BTreeSet::new(),
+            last_use: 0,
         }
     }
 

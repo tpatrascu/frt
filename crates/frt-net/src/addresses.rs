@@ -13,6 +13,8 @@ use crate::endpoint::{LinkLocal, Opened, is_link_local};
 /// Others hear of new addresses only after they stayed the same for this long. Each change is a new
 /// contact, which every device of every space gets.
 pub const STABLE: Duration = Duration::from_secs(5);
+/// At the beginning, nobody knows any address of this computer, and an invitation waits for them.
+pub(crate) const FIRST: Duration = Duration::from_secs(1);
 
 /// The addresses of all interfaces that lead to others. Without containers, virtual machines and
 /// tunnels.
@@ -130,7 +132,8 @@ impl<T: Clone + PartialEq> Settling<T> {
     /// When [`Settling::take`] has something.
     pub(crate) fn due(&self) -> Option<Instant> {
         let (value, since) = self.last.as_ref()?;
-        (self.told.as_ref() != Some(value)).then(|| *since + STABLE)
+        let wait = if self.told.is_none() { FIRST } else { STABLE };
+        (self.told.as_ref() != Some(value)).then(|| *since + wait)
     }
 
     pub(crate) fn take(&mut self, now: Instant) -> Option<T> {

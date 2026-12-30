@@ -263,6 +263,8 @@ Until the app has the change in its live view, with a disk sync ([results](../pl
 
 **Turns go by used time,** not by batches. Next is whoever would have used the least after their turn, judging by their long ones lately. So an app with short batches waits for at most the one that is running, also if several apps send batches of 0.5 s all the time. Only their first ones can add up.
 
+**While somebody is let in or removed, apps wait for the signature.** The broker signs such a decision with the next number of this device, and each own change of an app would take that number. So the store holds back batches until the decision arrives, at most 100 ms. The broker usually needs about one. Otherwise nobody could join while an app writes all the time.
+
 ### 6.2 SQL statements
 
 A step can also be an `INSERT`, `UPDATE` or `DELETE`. Apps register these like queries, and a batch contains only the number and the parameters. **The store never runs them.** At installation, it turns each into a query that returns the key, the old values and the new values:
@@ -462,7 +464,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 
 **Start.** Open fdb, recover if needed, create views when apps ask for them. About 27 ms for a small database.
 
-**End.** After 2 minutes without an app or messages. Before that, the store gives the sync service its last `Have` of each space, so that the service knows whether a message is worth a start. A last checkpoint makes the next start faster.
+**End.** After 2 minutes without an app or messages. Before that, the store gives the sync service its last `Have` of each space, so that the service knows whether a message is worth a start. If the service has only just been connected, the store first waits up to a second until it has said which spaces there are. A last checkpoint makes the next start faster.
 
 **Crash.** Everything committed is there again. Live queries start with a snapshot. The app keeps running and shows the last picture meanwhile. Waiting calls end with `Closed`, and changes can be repeated safely.
 

@@ -48,7 +48,7 @@ use crate::proto::{
     BrokerRequestDatabaseReply, GrantObject, NetworkRecord, StoreControlAddAppReply,
 };
 
-pub(crate) use sync::SyncSettings;
+pub(crate) use sync::{Power, SyncSettings};
 
 /// Upper bound on notifications drained from one listener FD per `epoll_wait` tick so a flooding
 /// app can never monopolize the broker thread before honest IPC channels are serviced.
@@ -212,6 +212,10 @@ impl LoopControl {
 
     pub fn set_network(&self, network: NetworkRecord) {
         self.0.push(ControlCmd::SetNetwork(network));
+    }
+
+    pub fn set_power(&self, power: Power) {
+        self.0.push(ControlCmd::SetPower(power));
     }
 
     /// The list of spaces was changed by somebody else than a store.
@@ -413,6 +417,7 @@ enum ControlCmd {
         reply: Response<StoreStatus>,
     },
     SetNetwork(NetworkRecord),
+    SetPower(Power),
     SpacesChanged,
     Addresses {
         until: Instant,
@@ -1482,11 +1487,13 @@ impl Loop {
     fn note_use(&mut self, run: u64, now: Instant) {
         if let Some(entry) = self.stores.get(&run)
             && let Some(db) = entry.db_id
+            && let is_busy = self.is_busy_away(db)
             && let Some(life) = self.lives.get_mut(&db)
         {
             let used = !entry.pending.is_empty()
                 || !entry.management.is_empty()
-                || self.grants.has_channels(db);
+                || self.grants.has_channels(db)
+                || is_busy;
             life.used(run, used, now);
         }
     }
@@ -1847,6 +1854,7 @@ impl Loop {
                 let _ = reply.send(Ok(self.sync_status()));
             }
             ControlCmd::SetNetwork(network) => self.set_network(network),
+            ControlCmd::SetPower(power) => self.set_power(power),
             ControlCmd::SpacesChanged => self.sync_changed(Instant::now()),
             ControlCmd::Addresses { until, reply } => self.ask_addresses(until, reply),
             ControlCmd::Serving { db, reply } => {
