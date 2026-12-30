@@ -77,6 +77,10 @@ pub enum SurfaceId {
     /// Below all layers of a pane, and as large as the pane.
     Pane(PaneNo),
     Layer(PaneNo, u32),
+    /// Grey lines behind the pages of a list, where one of them is missing.
+    Gap(PaneNo, u32),
+    /// Shows how far the content of a layer has moved.
+    Bar(PaneNo, u32),
     /// The last picture of a pane whose buffers are empty.
     Still(PaneNo),
     /// The frame of a pane, behind everything else in it.
@@ -147,8 +151,24 @@ pub enum PointerEvent {
     /// With the number of the button, as Linux counts them, and the time in milliseconds.
     Down(u32, u32),
     Up(u32),
-    /// How far to scroll, in points.
-    Wheel(f64, f64),
+    Wheel(Turn),
+}
+
+/// How far the user scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Turn {
+    /// To the right and down. In points, and for a wheel [`Turn::STEP`] for each of its steps.
+    pub x: f64,
+    pub y: f64,
+    /// Fingers move the content directly. A wheel says only how far it should go.
+    pub has_fingers: bool,
+    /// The fingers have left the touchpad.
+    pub is_over: bool,
+}
+
+impl Turn {
+    /// Desktops have agreed on this number.
+    pub const STEP: f64 = 10.0;
 }
 
 /// While a window hangs at the pointer.
@@ -327,6 +347,8 @@ struct Heard {
     serial: u32,
     /// The window below the pointer, and its margin.
     below: Option<(WindowId, i32)>,
+    /// What the user has scrolled since the last complete event.
+    turn: Option<Turn>,
     /// Whether an offer from the desktop is a tab of ours.
     offers: HashMap<ObjectId, bool>,
     /// What is dragged over a window of ours now.
@@ -562,6 +584,11 @@ impl Desk {
             }
             _ => false,
         }
+    }
+
+    /// Whether the desktop has not taken the last picture of this window yet.
+    pub fn waits_for_frame(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|it| it.waits_for_frame)
     }
 
     /// [`DeskEvent::Frame`] has come, so another one can be asked for.
@@ -813,12 +840,24 @@ impl Desk {
         shown: Option<Shown>,
         color: u32,
     ) -> io::Result<()> {
+        self.fill_in(id, window, None, shown, color)
+    }
+
+    /// The same within another surface.
+    pub fn fill_in(
+        &mut self,
+        id: SurfaceId,
+        window: WindowId,
+        parent: Option<SurfaceId>,
+        shown: Option<Shown>,
+        color: u32,
+    ) -> io::Result<()> {
         if shown.is_none() {
             self.remove_surface(id);
             return Ok(());
         }
         if !self.has_surface(id) {
-            self.add_surface(id, window, None);
+            self.add_surface(id, window, parent);
         }
         self.show(id, shown, Picture::Color(color), &[])
     }
@@ -1382,10 +1421,29 @@ impl Dispatch<WlPointer, ()> for Heard {
                 axis: WEnum::Value(axis),
                 value,
                 ..
-            } => heard.pointer(|_| match axis {
-                wl_pointer::Axis::HorizontalScroll => PointerEvent::Wheel(value, 0.0),
-                _ => PointerEvent::Wheel(0.0, value),
-            }),
+            } => {
+                let turn = heard.turn.get_or_insert_default();
+                match axis {
+                    wl_pointer::Axis::HorizontalScroll => turn.x += value,
+                    _ => turn.y += value,
+                }
+            }
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(source),
+            } => {
+                use wl_pointer::AxisSource::{Continuous, Finger};
+                let turn = heard.turn.get_or_insert_default();
+                turn.has_fingers = matches!(source, Finger | Continuous);
+            }
+            wl_pointer::Event::AxisStop { .. } => {
+                heard.turn.get_or_insert_default().is_over = true;
+            }
+            // Only now is it complete.
+            wl_pointer::Event::Frame => {
+                if let Some(turn) = heard.turn.take() {
+                    heard.pointer(|_| PointerEvent::Wheel(turn));
+                }
+            }
             _ => {}
         }
     }

@@ -451,6 +451,25 @@ impl BufferSource for DeskBuffers {
     fn remove(&mut self, _: RgbaBufferId) {}
 }
 
+/// The rows that a list draws before anybody sees them come in the frames after a change. Only then does
+/// a frame in which nothing has changed commit nothing.
+fn finish_reserve(
+    driver: &mut FrameDriver<SimCmd>,
+    source: &mut CoalescingFrameSource,
+    frame_no: &mut u64,
+) -> Result<(), String> {
+    for _ in 0..20 {
+        if !driver.frame_requested() {
+            return Ok(());
+        }
+        *frame_no += 1;
+        driver
+            .on_frame(*frame_no, *frame_no * 16_000_000, source)
+            .map_err(|e| format!("reserve error: {e}"))?;
+    }
+    Err("the reserve is never complete".into())
+}
+
 /// Run one seeded headless UI simulation and update aggregate `counts`.
 pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
     let mut rng = Rng::new(seed);
@@ -589,6 +608,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
         let action = rng.below(100);
 
         if action < 14 {
+            finish_reserve(&mut driver, &mut source, &mut frame_no)?;
             // Off-screen-only edit: MUST return None (0 layout, 0 paint, 0 LayerCommit)!
             let list = driver.list::<SimTask>(TASKS_QUERY).unwrap();
             let offscreen_key = model
@@ -710,6 +730,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
             continue;
         } else if action < 38 {
             // Visible row edit (toggle done / title / due / unbound note).
+            finish_reserve(&mut driver, &mut source, &mut frame_no)?;
             let visible = driver
                 .list::<SimTask>(TASKS_QUERY)
                 .unwrap()

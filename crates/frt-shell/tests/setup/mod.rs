@@ -349,18 +349,26 @@ impl TestPane {
 
     /// A buffer of a single colour.
     pub fn buffer(&self, width: u32, height: u32, color: [u8; 4]) -> u32 {
+        self.lines(width, height, |_| color)
+    }
+
+    /// A buffer in which each line has a colour.
+    pub fn lines(&self, width: u32, height: u32, color: impl Fn(u32) -> [u8; 4]) -> u32 {
         let reply = self.client.new_buffer(width, height).unwrap();
         let PaneNewBufferReply::Buffer { id, area } = reply else {
             panic!("{reply:?}")
         };
         let bytes = u64::from(width) * u64::from(height) * 4;
         let mut pixels = WritableStaging::from_fd(area, bytes).unwrap();
-        pixels.as_chunks_mut::<4>().0.fill(color);
+        let lines = pixels.chunks_exact_mut(width as usize * 4);
+        for (y, line) in lines.enumerate() {
+            line.as_chunks_mut::<4>().0.fill(color(y as u32));
+        }
         id
     }
 }
 
-pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+pub fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
     Rect {
         x,
         y,

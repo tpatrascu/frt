@@ -29,6 +29,7 @@ use crate::proto::{
     PaneNewBufferReply, PanePopupReply, PixelRect, Purpose, Rect,
 };
 use crate::screen::Screen;
+use crate::scroll::{Scroller, Wanted};
 use crate::shell_proto::shell::{Call, Event as BrokerEvent};
 use crate::shell_proto::{AppInfo, AppName};
 use crate::stored::{MAX_CLOSED, Slot, Stored, StoredWindow};
@@ -70,6 +71,8 @@ pub(crate) struct Open {
     pub configure: Newest<Shape>,
     pub frame: Newest<(u64, u64)>,
     pub shown: Newest<(u64, u64)>,
+    /// The last frame that the app has drawn.
+    pub last_frame: u64,
     /// The app wants to draw.
     pub wants_frame: bool,
     /// It has drawn already, or does so now, for the picture that the desktop puts together next.
@@ -85,6 +88,10 @@ pub(crate) struct Open {
     pub released: Vec<u32>,
     /// Layers that the app has changed, and where.
     pub changed: HashMap<u32, Vec<PixelRect>>,
+    /// Layers whose content the user moves.
+    pub scrolls: HashMap<u32, Scrolled>,
+    /// How far the app itself has moved the content of a layer, if that does not count yet.
+    pub moved: HashMap<u32, f64>,
     /// What the desktop has of each layer, from behind to the front.
     pub layers: Vec<(u32, Option<Shown>)>,
     /// The window in which the desktop has it.
@@ -95,6 +102,32 @@ pub(crate) struct Open {
     pub redraw: bool,
     /// The app was stopped.
     pub is_closed: bool,
+}
+
+/// The content of a layer that the user moves.
+pub(crate) struct Scrolled {
+    pub scroller: Scroller,
+    /// The first point that is visible in the last picture.
+    pub offset: f64,
+    /// It has moved in the last picture.
+    pub has_moved: bool,
+    /// What the app should draw next.
+    pub wanted: Newest<(u64, Wanted)>,
+    pub lines: Option<Lines>,
+    /// Where the desktop shows the lines and the bar.
+    pub gap: Option<Shown>,
+    pub bar: Option<Shown>,
+}
+
+/// A picture of the grey lines, one pixel wide. The desktop stretches it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Lines {
+    pub buffer: u64,
+    /// The distance of the lines in points, the height of the picture in pixels, and how many of these a
+    /// point has.
+    pub row: f64,
+    pub height: u32,
+    pub scale: f64,
 }
 
 /// What a line of a page does.
@@ -620,7 +653,8 @@ impl Service {
                     || self
                         .panes
                         .values()
-                        .any(|open| open.still.as_ref().is_some_and(|it| it.key == key));
+                        .any(|open| open.still.as_ref().is_some_and(|it| it.key == key))
+                    || self.panes.values().any(|open| open.has_lines(number));
                 if !is_shown {
                     self.desk.remove_buffer(key);
                 }
@@ -737,6 +771,7 @@ impl Open {
             configure: Newest::default(),
             frame: Newest::default(),
             shown: Newest::default(),
+            last_frame: 0,
             wants_frame: false,
             has_frame: false,
             on_the_way: Vec::new(),
@@ -744,6 +779,8 @@ impl Open {
             waits_for: HashSet::new(),
             released: Vec::new(),
             changed: HashMap::new(),
+            scrolls: HashMap::new(),
+            moved: HashMap::new(),
             layers: Vec::new(),
             window: None,
             hidden_since: None,
@@ -751,6 +788,11 @@ impl Open {
             redraw: false,
             is_closed: false,
         }
+    }
+
+    fn has_lines(&self, buffer: u64) -> bool {
+        let mut lines = self.scrolls.values().filter_map(|it| it.lines);
+        lines.any(|it| it.buffer == buffer)
     }
 
     /// Nobody reads this buffer anymore.
@@ -780,6 +822,19 @@ impl Open {
         }
         if std::mem::take(&mut self.redraw) {
             send(ctx, id, Event::Redraw);
+        }
+        // Before the frame, so that the app draws what is needed in this one already.
+        for (&layer, scroll) in &mut self.scrolls {
+            if let Some((frame, wanted)) = scroll.wanted.take() {
+                let event = Event::Scrolled {
+                    frame,
+                    layer,
+                    offset: wanted.offset,
+                    wanted_from: wanted.from,
+                    wanted_to: wanted.to,
+                };
+                send(ctx, id, event);
+            }
         }
         if let Some((number, shown_at_ns)) = self.frame.take() {
             let event = Event::Frame {
@@ -816,6 +871,9 @@ impl ServiceHandler for Service {
         open.configure.reacted();
         open.frame.reacted();
         open.shown.reacted();
+        for scroll in open.scrolls.values_mut() {
+            scroll.wanted.reacted();
+        }
         let mut app = App {
             number,
             open,
@@ -863,6 +921,9 @@ impl ServiceHandler for Service {
             }
             if let Some(still) = &open.still {
                 self.desk.remove_buffer(still.key);
+            }
+            for lines in open.scrolls.values().filter_map(|it| it.lines) {
+                self.desk.remove_buffer(BufferKey::Own(lines.buffer));
             }
         }
         self.write_pages();
@@ -951,6 +1012,9 @@ impl Server for App<'_> {
             }
         };
         for layer in changes.changed {
+            if let Some(scroll) = &layer.scroll {
+                *open.moved.entry(layer.id).or_default() += scroll.moved;
+            }
             let areas = open.changed.entry(layer.id).or_default();
             if let Content::Pixels {
                 buffer, changed, ..
@@ -961,6 +1025,7 @@ impl Server for App<'_> {
             }
         }
         open.to_show = Some(frame);
+        open.last_frame = open.last_frame.max(frame);
         Ok(PaneCommitReply::Ok)
     }
 

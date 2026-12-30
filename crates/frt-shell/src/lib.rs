@@ -15,6 +15,7 @@ pub mod newest;
 pub mod pane;
 pub mod place;
 mod screen;
+pub mod scroll;
 pub mod service;
 mod still;
 pub mod stored;

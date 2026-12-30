@@ -2,7 +2,7 @@
 //! row-key identity, bounded row-widget recycling, focused-row pinning, and key-anchored scroll.
 
 use std::any::TypeId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use frt_app::{ChangeSummary, ChangedRow, ColumnMask, LiveTable, Row};
@@ -28,7 +28,10 @@ use crate::binding::{
 };
 use crate::elements::WhenSlot;
 use crate::host::{HostSignal, MasonryHost};
-use crate::render::DirtyRectTracker;
+use crate::pages::ListRows;
+
+/// Far more than there are on their way at the same time.
+const KNOWN_COMMITS: usize = 32;
 
 /// Configuration for a [`KeyedList`].
 #[derive(Debug, Clone, Copy)]
@@ -534,6 +537,8 @@ struct PooledSlot<R: Row, C> {
     y_px: f64,
     stashed: bool,
     pinned_offscreen: bool,
+    /// Another number whenever the row looks different, and never the same for two rows.
+    look: u64,
     bindings: Vec<SlotBinding<R>>,
     handlers: Vec<(WidgetId, SlotHandler<R::Key, C>)>,
     focusables: Vec<WidgetId>,
@@ -559,6 +564,16 @@ pub struct KeyedList<R: Row, C> {
     free_slots: Vec<usize>,
     key_to_slot: HashMap<R::Key, usize>,
     handler_index: HashMap<WidgetId, Vec<(usize, usize)>>,
+    last_look: u64,
+    needs_draw: bool,
+    /// Where the list is for whoever shows it, now and before the last frame.
+    known_offset: f64,
+    /// How far each of the last frames has moved it.
+    commits: VecDeque<(u64, f64)>,
+    known_before: f64,
+    /// By how many rows everything visible is further down since the last frame, because of rows that
+    /// were added above.
+    shifted: i64,
     stats: KeyedListStats,
 }
 
@@ -587,6 +602,12 @@ impl<R: Row, C> KeyedList<R, C> {
             free_slots: Vec::new(),
             key_to_slot: HashMap::new(),
             handler_index: HashMap::new(),
+            last_look: 0,
+            needs_draw: true,
+            known_offset: 0.0,
+            commits: VecDeque::new(),
+            known_before: 0.0,
+            shifted: 0,
             stats: KeyedListStats::default(),
         };
         (list, widget.erased())
@@ -701,28 +722,6 @@ impl<R: Row, C> KeyedList<R, C> {
             .collect()
     }
 
-    /// Compute the scrollable range `(min_scroll_y, max_scroll_y)` of the currently materialized
-    /// 3-screen layer buffer relative to the list content (used by Phase E `LayerCommit`).
-    pub fn materialized_scroll_range(&self) -> (f64, f64) {
-        let mut min_row = usize::MAX;
-        let mut max_row = 0usize;
-        let mut any = false;
-        for s in &self.slots {
-            if !s.stashed && !s.pinned_offscreen && s.bound_key.is_some() {
-                min_row = min_row.min(s.row_index);
-                max_row = max_row.max(s.row_index);
-                any = true;
-            }
-        }
-        if !any {
-            return (0.0, 0.0);
-        }
-        let min_y = min_row as f64 * self.config.row_height;
-        let max_bottom = (max_row + 1) as f64 * self.config.row_height;
-        let max_scroll = (max_bottom - self.viewport_height).max(min_y);
-        (min_y, max_scroll)
-    }
-
     /// Scroll by `delta_y` pixels (positive scrolls down) and immediately re-materialize.
     pub fn scroll_by(
         &mut self,
@@ -730,9 +729,8 @@ impl<R: Row, C> KeyedList<R, C> {
         table: &LiveTable<R>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) {
-        self.scroll_to_px(self.scroll_y + delta_y, table, frame_state, host, dirty);
+        self.scroll_to_px(self.scroll_y + delta_y, table, frame_state, host);
     }
 
     /// Scroll to an absolute pixel offset, updating the key anchor, and re-materialize.
@@ -742,13 +740,12 @@ impl<R: Row, C> KeyedList<R, C> {
         table: &LiveTable<R>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) {
         self.sync_viewport_from_host(host);
         let max_scroll = self.max_scroll_for(table.len());
         self.scroll_y = target_y.clamp(0.0, max_scroll);
         self.capture_anchor_from_scroll_y(table);
-        self.reconcile_window(table, None, frame_state, host, dirty);
+        self.reconcile_window(table, None, frame_state, host);
     }
 
     /// Scroll so that `row_index` is at the top of the viewport.
@@ -758,14 +755,12 @@ impl<R: Row, C> KeyedList<R, C> {
         table: &LiveTable<R>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) {
         self.scroll_to_px(
             row_index as f64 * self.config.row_height,
             table,
             frame_state,
             host,
-            dirty,
         );
     }
 
@@ -777,13 +772,12 @@ impl<R: Row, C> KeyedList<R, C> {
         table: &LiveTable<R>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) -> bool {
         let Some(pos) = table.position_of(key) else {
             return false;
         };
         let target = pos as f64 * self.config.row_height + offset_px;
-        self.scroll_to_px(target, table, frame_state, host, dirty);
+        self.scroll_to_px(target, table, frame_state, host);
         true
     }
 
@@ -799,7 +793,6 @@ impl<R: Row, C> KeyedList<R, C> {
         summary: Option<&ChangeSummary<R::Key>>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        mut dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) -> usize {
         let viewport_changed = self.sync_viewport_from_host(host);
 
@@ -860,7 +853,6 @@ impl<R: Row, C> KeyedList<R, C> {
                             Some(*columns),
                             frame_state,
                             host,
-                            dirty.as_mut().map(|(t, w, h)| (&mut **t, *w, *h)),
                         );
                         if applied > 0 {
                             self.stats.materialized_row_updates += 1;
@@ -876,7 +868,7 @@ impl<R: Row, C> KeyedList<R, C> {
         // above), evict/pin out-of-window slots, recycle/bind entering slots, and update changed
         // rows.
         self.reconcile_anchor(table);
-        self.reconcile_window(table, summary, frame_state, host, dirty)
+        self.reconcile_window(table, summary, frame_state, host)
     }
 
     /// Dispatch widget signals emitted by any row slot into `outbox`, resolving each slot's
@@ -969,6 +961,12 @@ impl<R: Row, C> KeyedList<R, C> {
         (start, end)
     }
 
+    /// For which offset the rows have their places in the window. Masonry rounds to whole points, and each
+    /// row would be drawn a little beside its place if this did not do it before.
+    fn placed_at(&self) -> f64 {
+        self.scroll_y.round()
+    }
+
     fn capture_anchor_from_scroll_y(&mut self, table: &LiveTable<R>) {
         if table.is_empty() {
             self.anchor = ScrollAnchor::default();
@@ -1000,6 +998,7 @@ impl<R: Row, C> KeyedList<R, C> {
             if let Some(new_pos) = table.position_of(anchor_key) {
                 self.scroll_y =
                     (new_pos as f64 * rh + self.anchor.offset_px).clamp(0.0, max_scroll);
+                self.shifted += new_pos as i64 - self.anchor.fallback_index as i64;
                 self.anchor.fallback_index = new_pos;
                 return;
             }
@@ -1045,9 +1044,11 @@ impl<R: Row, C> KeyedList<R, C> {
         summary: Option<&ChangeSummary<R::Key>>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        mut dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) -> usize {
-        self.total_rows = table.len();
+        if self.total_rows != table.len() {
+            self.total_rows = table.len();
+            self.needs_draw = true;
+        }
         let (mat_start, mat_end) = self.materialized_range(table.len());
 
         let target_rows: Vec<(usize, R::Key)> = table
@@ -1077,7 +1078,7 @@ impl<R: Row, C> KeyedList<R, C> {
         let focused_slot = self.focused_slot_index(host);
         let list_widget_id = self.widget_id;
         let row_height = self.config.row_height;
-        let scroll_y = self.scroll_y;
+        let scroll_y = self.placed_at();
         let total_content_height = self.total_rows as f64 * row_height;
 
         // 1. Evict or pin slots whose bound key left the materialized window.
@@ -1120,7 +1121,7 @@ impl<R: Row, C> KeyedList<R, C> {
             } else {
                 // Recycle slot back into free list (stashed).
                 self.key_to_slot.remove(&key);
-                let (old_y, old_visible) = {
+                let old_visible = {
                     let slot = &mut self.slots[slot_idx];
                     let old_y = slot.y_px;
                     let old_visible = !slot.stashed
@@ -1130,10 +1131,9 @@ impl<R: Row, C> KeyedList<R, C> {
                     slot.bound_key = None;
                     slot.pinned_offscreen = false;
                     slot.stashed = true;
-                    (old_y, old_visible)
+                    old_visible
                 };
                 if old_visible {
-                    self.mark_row_dirty_rect(old_y, host, dirty.as_mut());
                     visual_changes += 1;
                 }
                 host.edit_widget(list_widget_id, |mut w| {
@@ -1153,6 +1153,7 @@ impl<R: Row, C> KeyedList<R, C> {
                 let slot = &mut self.slots[slot_idx];
                 let old_y = slot.y_px;
                 let moved = (old_y - new_y).abs() >= 1e-6;
+                self.needs_draw |= slot.row_index != row_index || slot.pinned_offscreen;
                 slot.row_index = row_index;
                 slot.pinned_offscreen = false;
                 if moved {
@@ -1162,8 +1163,6 @@ impl<R: Row, C> KeyedList<R, C> {
                         KeyedListWidget::set_slot_y(&mut list, slot_idx, new_y);
                     });
                     if is_visible || (old_y + row_height > 0.0 && old_y < self.viewport_height) {
-                        self.mark_row_dirty_rect(old_y, host, dirty.as_mut());
-                        self.mark_row_dirty_rect(new_y, host, dirty.as_mut());
                         visual_changes += 1;
                     }
                 }
@@ -1177,18 +1176,8 @@ impl<R: Row, C> KeyedList<R, C> {
                 if let Some(mask) = mask_opt
                     && let Some(borrowed) = table.get(&key)
                 {
-                    let applied = self.apply_slot_bindings(
-                        slot_idx,
-                        &borrowed,
-                        mask,
-                        frame_state,
-                        host,
-                        if is_visible {
-                            dirty.as_mut().map(|(t, w, h)| (&mut **t, *w, *h))
-                        } else {
-                            None
-                        },
-                    );
+                    let applied =
+                        self.apply_slot_bindings(slot_idx, &borrowed, mask, frame_state, host);
                     if applied > 0 {
                         self.stats.materialized_row_updates += 1;
                         visual_changes += applied;
@@ -1232,6 +1221,7 @@ impl<R: Row, C> KeyedList<R, C> {
                         y_px: new_y,
                         stashed: false,
                         pinned_offscreen: false,
+                        look: 0,
                         bindings: built.bindings,
                         handlers: built.handlers,
                         focusables: built.focusables,
@@ -1242,17 +1232,10 @@ impl<R: Row, C> KeyedList<R, C> {
 
                 self.key_to_slot.insert(key.clone(), slot_idx);
                 if let Some(borrowed) = table.get(&key) {
-                    let _ = self.apply_slot_bindings(
-                        slot_idx,
-                        &borrowed,
-                        None,
-                        frame_state,
-                        host,
-                        None,
-                    );
+                    let _ = self.apply_slot_bindings(slot_idx, &borrowed, None, frame_state, host);
                 }
+                self.renew(slot_idx);
                 if is_visible {
-                    self.mark_row_dirty_rect(new_y, host, dirty.as_mut());
                     visual_changes += 1;
                 }
             }
@@ -1289,15 +1272,8 @@ impl<R: Row, C> KeyedList<R, C> {
         changed_columns: Option<ColumnMask>,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        mut dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) -> usize {
         let mut applied = 0usize;
-        let row_y_px = self.slots[slot_idx].y_px;
-        let is_visible = !self.slots[slot_idx].stashed
-            && !self.slots[slot_idx].pinned_offscreen
-            && row_y_px + self.config.row_height > 0.0
-            && row_y_px < self.viewport_height;
-
         for binding in &mut self.slots[slot_idx].bindings {
             if let Some(mask) = changed_columns
                 && !binding.columns.is_empty()
@@ -1312,44 +1288,111 @@ impl<R: Row, C> KeyedList<R, C> {
                 continue;
             }
             let target = binding.target;
-            apply_property_target(
-                host,
-                target,
-                &new_val,
-                if is_visible {
-                    dirty.as_mut().map(|(t, w, h)| (&mut **t, *w, *h))
-                } else {
-                    None
-                },
-            );
+            apply_property_target(host, target, &new_val, None);
             binding.last_value = new_val;
             self.stats.bindings.record_applied(target.work_class());
             applied += 1;
         }
-        if applied > 0 && is_visible {
-            // Also mark the row band so Layout/Structure shifts within the row stay covered.
-            self.mark_row_dirty_rect(row_y_px, host, dirty.as_mut());
+        if applied > 0 {
+            self.renew(slot_idx);
         }
         applied
     }
 
-    fn mark_row_dirty_rect(
-        &self,
-        y_px: f64,
-        host: &MasonryHost,
-        dirty: Option<&mut (&mut DirtyRectTracker, u32, u32)>,
-    ) {
-        let Some((tracker, w, h)) = dirty else {
+    // --- What the layers need to know
+
+    /// The row looks different from now on.
+    fn renew(&mut self, slot_idx: usize) {
+        self.last_look += 1;
+        self.slots[slot_idx].look = self.last_look;
+        self.needs_draw = true;
+    }
+
+    /// Something in this part of the window looks different, for example because the pointer is there.
+    pub(crate) fn touch(&mut self, area: Rect, host: &MasonryHost) {
+        let Some(list) = host.widget_window_rect(self.widget_id) else {
             return;
         };
-        let list_rect = host
-            .widget_window_rect(self.widget_id)
-            .unwrap_or_else(|| Rect::new(0.0, 0.0, self.viewport_width, self.viewport_height));
-        let y0 = (list_rect.y0 + y_px).max(list_rect.y0);
-        let y1 = (list_rect.y0 + y_px + self.config.row_height).min(list_rect.y1);
-        if y1 > y0 {
-            let row_rect = Rect::new(list_rect.x0, y0, list_rect.x1, y1);
-            tracker.mark_logical_rect(row_rect, host.scale_factor(), *w, *h);
+        if area.x1 <= list.x0 || area.x0 >= list.x1 {
+            return;
         }
+        for slot_idx in 0..self.slots.len() {
+            let slot = &self.slots[slot_idx];
+            let top = list.y0 + slot.y_px;
+            if !slot.stashed && top < area.y1 && top + self.config.row_height > area.y0 {
+                self.renew(slot_idx);
+            }
+        }
+    }
+
+    /// The user has moved the list, and whoever shows it has done that already.
+    ///
+    /// `offset` counts for the content as it was in `frame`. Rows that were added above since then have
+    /// moved it on, even if they are not in any frame yet.
+    pub(crate) fn follow(
+        &mut self,
+        frame: u64,
+        offset: f64,
+        table: &LiveTable<R>,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) {
+        let waiting = self.moved();
+        let later = self.commits.iter().filter(|(number, _)| *number > frame);
+        self.known_offset = offset + later.map(|(_, moved)| moved).sum::<f64>();
+        self.scroll_to_px(self.known_offset + waiting, table, frame_state, host);
+    }
+
+    /// Whether the next frame may look different.
+    pub(crate) fn needs_draw(&self) -> bool {
+        self.needs_draw || self.moved() != 0.0
+    }
+
+    fn moved(&self) -> f64 {
+        self.scroll_y - self.known_offset
+    }
+
+    pub(crate) fn rows_to_draw(&self) -> ListRows {
+        let bound = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.stashed && !slot.pinned_offscreen);
+        ListRows {
+            widget_id: self.widget_id,
+            offset: self.scroll_y,
+            placed_at: self.placed_at(),
+            moved: self.moved(),
+            shifted: self.shifted,
+            row_height: self.config.row_height,
+            total: self.total_rows,
+            looks: bound
+                .map(|slot| (slot.row_index as i64, slot.look))
+                .collect(),
+        }
+    }
+
+    /// The frame has everything in it that [`rows_to_draw`](Self::rows_to_draw) has said.
+    pub(crate) fn drawn(&mut self, frame: u64) {
+        self.known_before = self.known_offset;
+        if self.commits.len() == KNOWN_COMMITS {
+            self.commits.pop_front();
+        }
+        self.commits.push_back((frame, self.moved()));
+        self.known_offset = self.scroll_y;
+        self.shifted = 0;
+        self.needs_draw = false;
+    }
+
+    /// The last frame has not arrived.
+    pub(crate) fn not_shown(&mut self) {
+        self.known_offset = self.known_before;
+        self.commits.pop_back();
+        self.needs_draw = true;
+    }
+
+    /// Somebody else shows it now, and counts frames from the beginning.
+    pub(crate) fn starts_again(&mut self) {
+        self.commits.clear();
+        self.needs_draw = true;
     }
 }

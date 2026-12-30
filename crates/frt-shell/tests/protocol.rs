@@ -122,7 +122,7 @@ fn an_app_that_ends_keeps_its_place() {
     });
 
     // An app that goes on after 100 mistakes is stopped, and the user reads why.
-    let bad = color(1, rect(f32::NAN, 0.0, 1.0, 1.0), 0);
+    let bad = color(1, rect(f64::NAN, 0.0, 1.0, 1.0), 0);
     let stopped = (0..200).any(|_| first.client.commit(0, vec![bad.clone()], vec![]).is_err());
     assert!(stopped, "it goes on");
     setup.until_shown(1, "the picture of the app stays", |picture| {
@@ -394,7 +394,7 @@ fn a_pane_that_nobody_sees_gives_its_memory_back() {
     };
     let mut memory = WritableStaging::from_fd(area, u64::from(width * height * 4)).unwrap();
     memory.as_chunks_mut::<4>().0.fill(RED);
-    let place = rect(0.0, 0.0, width as f32, height as f32);
+    let place = rect(0.0, 0.0, width as f64, height as f64);
     let layer = pixels(1, place, id, [0, 0, width, height]);
     pane.commit(frame, vec![layer.clone()], vec![]);
     pane.shown(frame);

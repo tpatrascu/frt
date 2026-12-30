@@ -13,7 +13,7 @@ use wayland_server::protocol::{
     wl_data_device_manager::{self, DndAction, WlDataDeviceManager},
     wl_data_offer::{self, WlDataOffer},
     wl_data_source::{self, WlDataSource},
-    wl_pointer::{Axis, ButtonState, WlPointer},
+    wl_pointer::{Axis, AxisSource, ButtonState, WlPointer},
     wl_seat::{self, WlSeat},
 };
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
@@ -154,6 +154,24 @@ impl Desktop {
     pub fn wheel(&mut self, y: f64) {
         if let Some(pointer) = &self.user.pointer {
             pointer.axis(self.user.time, Axis::VerticalScroll, y);
+            pointer.frame();
+        }
+    }
+
+    /// Two fingers on a touchpad.
+    pub fn fingers(&mut self, y: f64) {
+        self.user.time += 8;
+        if let Some(pointer) = &self.user.pointer {
+            pointer.axis_source(AxisSource::Finger);
+            pointer.axis(self.user.time, Axis::VerticalScroll, y);
+            pointer.frame();
+        }
+    }
+
+    pub fn lift_fingers(&mut self) {
+        if let Some(pointer) = &self.user.pointer {
+            pointer.axis_source(AxisSource::Finger);
+            pointer.axis_stop(self.user.time, Axis::VerticalScroll);
             pointer.frame();
         }
     }

@@ -2,8 +2,8 @@
 //!
 //! Emits only layers that changed on a frame:
 //! - Base chrome layer (`Pixels` with exact dirty-rect `changed_areas`),
-//! - Dedicated scrollable `KeyedList` layer (`Pixels`, up to 3 screens tall, exposing
-//!   `scroll_range` so U2 can scroll without waking the app),
+//! - For each `KeyedList` a layer that the user moves, and its rows in several pages within it, so the
+//!   UI service can scroll without waking the app,
 //! - `External3D` placeholder layers (`Image { external_id }` at exact `window_transform` bounds),
 //! - Masonry overlay subwindows (`Pixels` in painter order),
 //! - Gated AccessKit `TreeUpdate` (`Some` only when `access_tree_active == true`).
@@ -16,8 +16,8 @@ use masonry_core::core::WidgetId;
 use masonry_core::kurbo::{Affine, Rect};
 use masonry_core::peniko::Color;
 
-use crate::binding::LiveQueryId;
 use crate::host::MasonryHost;
+use crate::pages::{Around, ListRows, Pages};
 use crate::render::{
     CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelRect, RasterResult, RenderError,
 };
@@ -35,15 +35,17 @@ impl LayerId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RgbaBufferId(pub u64);
 
-/// Scrollable range of a materialized multi-screen list layer in logical pixels.
+/// The user moves what is in this layer, without the app. The layers in it have their places from the
+/// beginning of the content. All lengths are in points.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ScrollRange {
-    /// Topmost scroll offset covered by the currently materialized buffer.
-    pub min_y: f64,
-    /// Bottommost scroll offset covered by the currently materialized buffer.
-    pub max_y: f64,
-    /// Current scroll offset within `[min_y, max_y]`.
-    pub current_y: f64,
+pub struct Scroll {
+    pub length: f64,
+    /// The first point that is visible. It counts only for a new layer.
+    pub offset: f64,
+    /// How far the app has moved the content since its last frame.
+    pub moved: f64,
+    /// The height of a row.
+    pub row: f64,
 }
 
 /// Where the buffers of a pane come from. A size never changes, so a layer gets another buffer then.
@@ -69,13 +71,13 @@ impl BufferSource for OwnBuffers {
 }
 
 /// The buffer of one layer. Without a size, there is none yet.
-struct Kept {
-    id: RgbaBufferId,
-    buffer: LayerBuffer,
+pub(crate) struct Kept {
+    pub id: RgbaBufferId,
+    pub buffer: LayerBuffer,
 }
 
 impl Kept {
-    fn none() -> Self {
+    pub fn none() -> Self {
         Self {
             id: RgbaBufferId(0),
             buffer: LayerBuffer::new(0, 0),
@@ -83,7 +85,7 @@ impl Kept {
     }
 
     /// Returns true if it is a new one, with nothing in it.
-    fn fit(
+    pub fn fit(
         &mut self,
         source: &mut dyn BufferSource,
         width: u32,
@@ -98,7 +100,7 @@ impl Kept {
         Ok(true)
     }
 
-    fn free(self, source: &mut dyn BufferSource) {
+    pub fn free(self, source: &mut dyn BufferSource) {
         if self.buffer.width() > 0 {
             source.remove(self.id);
         }
@@ -132,7 +134,7 @@ pub struct Layer {
     pub order: i32,
     pub position: Rect,
     pub clip: Option<Rect>,
-    pub scroll_range: Option<ScrollRange>,
+    pub scroll: Option<Scroll>,
     pub content: LayerContent,
 }
 
@@ -147,28 +149,11 @@ pub struct LayerCommit {
     pub a11y: Option<TreeUpdate>,
 }
 
-/// Metadata supplied by a registered [`KeyedList`](crate::list::KeyedList) for layer extraction.
-#[derive(Debug, Clone, Copy)]
-pub struct ListLayerDescriptor {
-    pub query_id: LiveQueryId,
-    pub widget_id: WidgetId,
-    pub overscan_screens: f64,
-    pub scroll_range: ScrollRange,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 struct LastLayerMeta {
     position: Rect,
     clip: Option<Rect>,
-    scroll_range: Option<ScrollRange>,
     external_id: Option<u64>,
-}
-
-struct ScrollableListBuffer {
-    layer_id: LayerId,
-    kept: Kept,
-    last_position: Option<Rect>,
-    last_scroll_range: Option<ScrollRange>,
 }
 
 struct OverlayBuffer {
@@ -189,7 +174,8 @@ pub struct LayerCompositor {
     chrome_last_position: Option<Rect>,
     clear_color: Option<Color>,
     next_layer_id: u64,
-    list_buffers: HashMap<WidgetId, ScrollableListBuffer>,
+    lists: HashMap<WidgetId, Pages>,
+    has_more: bool,
     external_layer_ids: HashMap<WidgetId, LayerId>,
     external_last_meta: HashMap<WidgetId, LastLayerMeta>,
     overlay_buffers: HashMap<WidgetId, OverlayBuffer>,
@@ -210,7 +196,8 @@ impl LayerCompositor {
             chrome_last_position: None,
             clear_color,
             next_layer_id: 2,
-            list_buffers: HashMap::new(),
+            lists: HashMap::new(),
+            has_more: false,
             external_layer_ids: HashMap::new(),
             external_last_meta: HashMap::new(),
             overlay_buffers: HashMap::new(),
@@ -223,7 +210,7 @@ impl LayerCompositor {
         self.source = source;
         self.chrome = Kept::none();
         self.chrome_last_position = None;
-        self.list_buffers.clear();
+        self.lists.clear();
         self.external_last_meta.clear();
         self.overlay_buffers.clear();
         self.active_layers.clear();
@@ -239,10 +226,9 @@ impl LayerCompositor {
         if id == self.chrome.id {
             return Some(&self.chrome.buffer);
         }
-        for lb in self.list_buffers.values() {
-            if lb.kept.id == id {
-                return Some(&lb.kept.buffer);
-            }
+        let mut pages = self.lists.values().flat_map(Pages::buffers);
+        if let Some(page) = pages.find(|page| page.id == id) {
+            return Some(&page.buffer);
         }
         for ob in self.overlay_buffers.values() {
             if ob.kept.id == id {
@@ -256,13 +242,24 @@ impl LayerCompositor {
     /// 3-screen list buffers + overlays).
     pub fn total_pixel_buffer_bytes(&self) -> usize {
         let mut total = self.chrome.buffer.pixels().len();
-        for lb in self.list_buffers.values() {
-            total += lb.kept.buffer.pixels().len();
+        for page in self.lists.values().flat_map(Pages::buffers) {
+            total += page.buffer.pixels().len();
         }
         for ob in self.overlay_buffers.values() {
             total += ob.kept.buffer.pixels().len();
         }
         total
+    }
+
+    /// Rows of the reserve that come with the next frame.
+    pub fn has_more(&self) -> bool {
+        self.has_more
+    }
+
+    /// The list that this layer belongs to.
+    pub fn list_of(&self, layer: LayerId) -> Option<WidgetId> {
+        let mut lists = self.lists.iter();
+        lists.find(|(_, it)| it.layer == layer).map(|(id, _)| *id)
     }
 
     /// True if all persistent buffers have completed their initial draw.
@@ -274,9 +271,7 @@ impl LayerCompositor {
     pub fn on_resize(&mut self) {
         self.chrome_last_position = None;
         self.external_last_meta.clear();
-        for lb in self.list_buffers.values_mut() {
-            lb.last_position = None;
-        }
+        self.lists.values_mut().for_each(Pages::forget);
     }
 
     /// Rasterize dirty rectangles into the affected layer buffers and build a minimal
@@ -289,8 +284,7 @@ impl LayerCompositor {
         plan: &VisualLayerPlan,
         a11y: Option<TreeUpdate>,
         chrome_dirty: &mut DirtyRectTracker,
-        list_dirty: &mut HashMap<WidgetId, DirtyRectTracker>,
-        list_descriptors: &[ListLayerDescriptor],
+        lists: &[ListRows],
         external_3d: &[(u64, WidgetId)],
     ) -> Result<(LayerCommit, RasterResult), RenderError> {
         let is_opaque = self
@@ -312,14 +306,14 @@ impl LayerCompositor {
 
         // Resolve window-space rects for all list layers and External3D layers.
         let mut child_rects: Vec<Rect> = Vec::new();
-        let mut resolved_lists: Vec<(ListLayerDescriptor, Rect)> = Vec::new();
-        for &desc in list_descriptors {
-            if let Some(rect) = host.widget_window_rect(desc.widget_id)
+        let mut resolved_lists: Vec<(&ListRows, Rect)> = Vec::new();
+        for rows in lists {
+            if let Some(rect) = host.widget_window_rect(rows.widget_id)
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
                 child_rects.push(rect);
-                resolved_lists.push((desc, rect));
+                resolved_lists.push((rows, rect));
             }
         }
         let mut resolved_externals: Vec<(u64, WidgetId, Rect)> = Vec::new();
@@ -419,7 +413,7 @@ impl LayerCompositor {
                     order: 0,
                     position: chrome_rect,
                     clip: Some(chrome_rect),
-                    scroll_range: None,
+                    scroll: None,
                     content: LayerContent::Pixels {
                         size: (cw, ch),
                         rgba_buffer_id: self.chrome.id,
@@ -433,99 +427,48 @@ impl LayerCompositor {
             chrome_dirty.clear();
         }
 
-        // 2. Scrollable `KeyedList` layers (up to 3 screens tall, exposing `scroll_range`).
-        for (idx, (desc, list_rect)) in resolved_lists.into_iter().enumerate() {
-            let entry = self.list_buffers.entry(desc.widget_id).or_insert_with(|| {
-                let layer_id = LayerId(self.next_layer_id);
-                self.next_layer_id += 1;
-                ScrollableListBuffer {
-                    layer_id,
-                    kept: Kept::none(),
-                    last_position: None,
-                    last_scroll_range: None,
-                }
-            });
-            next_active.insert(entry.layer_id);
-
-            let lw = (list_rect.width() * scale).round().max(1.0) as u32;
-            let lh_visible = (list_rect.height() * scale).round().max(1.0) as u32;
-            // Reserve up to 3 screens of pixel height (matching frt_ui.md#52) capped at u16::MAX.
-            let screens = (1.0 + 2.0 * desc.overscan_screens).clamp(1.0, 3.0);
-            let lh_buffer = ((f64::from(lh_visible) * screens).round() as u32)
-                .max(lh_visible)
-                .min(u32::from(u16::MAX));
-
-            let resized = entry.kept.fit(&mut *self.source, lw, lh_buffer)?;
-            let pos_changed = entry.last_position != Some(list_rect);
-            let scroll_changed = entry.last_scroll_range != Some(desc.scroll_range);
-
-            let tracker = list_dirty.entry(desc.widget_id).or_default();
-            let init_visible = resized || !entry.kept.buffer.is_initialized() || pos_changed;
-            let list_rects = if init_visible {
-                tracker.clear();
-                // Mark the 3-screen buffer initialized and rasterize only the visible viewport
-                // (`0..lh_visible`) instead of rasterizing empty off-viewport screens.
-                entry.kept.buffer.mark_initialized();
-                vec![PixelRect {
-                    x0: 0,
-                    y0: 0,
-                    x1: lw,
-                    y1: lh_visible,
-                }]
-            } else {
-                tracker.take(lw, lh_visible)
+        // 2. Lists. The user moves their pages without the app.
+        self.has_more = false;
+        let background = self.clear_color.map_or([0; 4], |color| {
+            let alpha = color.components[3];
+            let [red, green, blue, _] = color.components;
+            [red * alpha, green * alpha, blue * alpha, alpha].map(|at| (at * 255.0).round() as u8)
+        });
+        for (idx, (rows, place)) in resolved_lists.iter().enumerate() {
+            let next = &mut self.next_layer_id;
+            let mut new_layer = || {
+                *next += 1;
+                LayerId(*next - 1)
             };
-
-            if !list_rects.is_empty() || pos_changed || scroll_changed {
-                let mut layer_changed_areas = Vec::new();
-                if let Some((scene, layer_tf)) = root_scene
-                    && !list_rects.is_empty()
-                {
-                    let scene_tf = Affine::translate((
-                        -(list_rect.x0 * scale).round(),
-                        -(list_rect.y0 * scale).round(),
-                    )) * Affine::scale(scale)
-                        * layer_tf;
-                    self.renderer.set_clear_color(self.clear_color);
-                    let mut res = self.renderer.render_dirty(
-                        scene,
-                        scene_tf,
-                        &list_rects,
-                        &mut entry.kept.buffer,
-                    )?;
-                    if init_visible {
-                        res.full_redraw = true;
-                    }
-                    total_raster_pixels += res.rasterized_pixels;
-                    any_full |= res.full_redraw;
-                    layer_changed_areas = res.changed_areas;
-                    for area in &layer_changed_areas {
-                        all_changed_areas.push(Rect::new(
-                            area.x0 + (list_rect.x0 * scale).round(),
-                            area.y0 + (list_rect.y0 * scale).round(),
-                            area.x1 + (list_rect.x0 * scale).round(),
-                            area.y1 + (list_rect.y0 * scale).round(),
-                        ));
-                    }
-                }
-                entry.last_position = Some(list_rect);
-                entry.last_scroll_range = Some(desc.scroll_range);
-                changed_layers.push(Layer {
-                    id: entry.layer_id,
-                    parent: None,
-                    order: 10 + idx as i32,
-                    position: list_rect,
-                    clip: Some(list_rect),
-                    scroll_range: Some(desc.scroll_range),
-                    content: LayerContent::Pixels {
-                        size: (lw, lh_buffer),
-                        rgba_buffer_id: entry.kept.id,
-                        source: top_of_buffer(lw, lh_visible),
-                        opaque: is_opaque,
-                        changed_areas: layer_changed_areas,
-                    },
-                });
-            }
+            let pages = self
+                .lists
+                .entry(rows.widget_id)
+                .or_insert_with(|| Pages::new(new_layer()));
+            self.renderer.set_clear_color(self.clear_color);
+            let around = Around {
+                scene: root_scene,
+                place: *place,
+                scale,
+                order: 10 + idx as i32,
+                background,
+                is_opaque,
+            };
+            let drawn = pages.draw(
+                rows,
+                &around,
+                &mut *self.source,
+                &mut self.renderer,
+                &mut new_layer,
+            )?;
+            total_raster_pixels += drawn.pixels;
+            all_changed_areas.extend(drawn.areas);
+            changed_layers.extend(drawn.layers);
+            next_active.extend(drawn.active);
+            self.has_more |= drawn.has_more;
+        }
+        let is_there = |id: &WidgetId| resolved_lists.iter().any(|(rows, _)| rows.widget_id == *id);
+        for (_, gone) in self.lists.extract_if(|id, _| !is_there(id)) {
+            gone.free(&mut *self.source);
         }
 
         // 3. `External3D` placeholder layers (`LayerContent::Image { external_id }`).
@@ -540,7 +483,6 @@ impl LayerCompositor {
             let meta = LastLayerMeta {
                 position: rect,
                 clip: Some(rect),
-                scroll_range: None,
                 external_id: Some(ext_id),
             };
             if self.external_last_meta.get(&wid) != Some(&meta) {
@@ -551,7 +493,7 @@ impl LayerCompositor {
                     order: 20 + idx as i32,
                     position: rect,
                     clip: Some(rect),
-                    scroll_range: None,
+                    scroll: None,
                     content: LayerContent::Image {
                         external_id: ext_id,
                     },
@@ -597,7 +539,7 @@ impl LayerCompositor {
                 order: 100 + idx as i32,
                 position: rect,
                 clip: Some(rect),
-                scroll_range: None,
+                scroll: None,
                 content: LayerContent::Pixels {
                     size: (ow, oh),
                     rgba_buffer_id: entry.kept.id,

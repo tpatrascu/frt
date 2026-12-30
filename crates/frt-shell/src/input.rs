@@ -1,8 +1,11 @@
 //! What the user does with tabs, borders and windows. Input for apps comes with phase E.
 
+use std::time::Instant;
+
 use crate::chrome::{self, Spot, Target};
-use crate::desk::{DragEvent, Edge, PointerEvent};
+use crate::desk::{DragEvent, Edge, PointerEvent, Turn};
 use crate::layout::{BAR, Direction, Node, PaneNo, Place, TabNo, WindowNo};
+use crate::screen::Held;
 use crate::service::Service;
 
 const LEFT: u32 = 0x110;
@@ -27,6 +30,7 @@ pub(crate) enum Press {
     Border(Vec<bool>, Direction),
     Tab(TabNo, (f64, f64)),
     Title(PaneNo, (f64, f64)),
+    Bar(Held),
 }
 
 /// Something that is on its way to another place.
@@ -102,7 +106,7 @@ impl Service {
             PointerEvent::Down(button, time) => self.on_down(window, button, time),
             PointerEvent::Up(LEFT) => self.on_up(window),
             PointerEvent::Up(_) => {}
-            PointerEvent::Wheel(_, y) => self.on_wheel(window, y),
+            PointerEvent::Wheel(turn) => self.on_wheel(window, turn),
         }
     }
 
@@ -128,6 +132,13 @@ impl Service {
                     target: None,
                 });
                 self.aim(target.map(|target| (window, target)));
+            }
+            Some(Press::Bar(held)) => {
+                if let Some(y) = self.place_in(window, held.pane, at).map(|at| at.1)
+                    && let Some(open) = self.panes.get_mut(&held.pane)
+                {
+                    open.move_bar(held, y, Instant::now());
+                }
             }
             Some(_) => {}
             None => self.desk.set_pointer(Self::pointer_for(&spot)),
@@ -255,7 +266,15 @@ impl Service {
                 self.layout.focus_pane(*pane);
                 press = Some(Press::Title(*pane, at));
             }
-            Spot::Pane(pane) => _ = self.layout.focus_pane(*pane),
+            Spot::Pane(pane) => {
+                self.layout.focus_pane(*pane);
+                let place = self.place_in(window, *pane, at);
+                let open = self.panes.get_mut(pane);
+                press = place
+                    .zip(open)
+                    .and_then(|(place, open)| open.take_bar(*pane, place, Instant::now()))
+                    .map(Press::Bar);
+            }
             Spot::Tab(tab) => {
                 self.layout.show_tab(*tab);
                 press = Some(Press::Tab(*tab, at));
@@ -336,7 +355,14 @@ impl Service {
         self.layout.set_fullscreen(pane, !is_full);
     }
 
-    fn on_wheel(&mut self, window: WindowNo, y: f64) {
+    /// A place of a window, from the corner of what a pane shows.
+    fn place_in(&self, window: WindowNo, pane: PaneNo, at: (f64, f64)) -> Option<(f64, f64)> {
+        let mut panes = self.screens.get(&window)?.places.panes.iter();
+        let content = panes.find(|it| it.pane == pane)?.content;
+        Some((at.0 - f64::from(content.x), at.1 - f64::from(content.y)))
+    }
+
+    fn on_wheel(&mut self, window: WindowNo, turn: Turn) {
         let Some(screen) = self.screens.get(&window) else {
             return;
         };
@@ -349,10 +375,34 @@ impl Service {
         };
         if let Some(page) = self.pages.get_mut(&it.pane) {
             let last = chrome::last_first_line(it.content.height, page.lines.len());
-            page.wheel += y / WHEEL_LINE;
+            page.wheel += turn.y / WHEEL_LINE;
             let lines = page.wheel.trunc();
             page.wheel -= lines;
             page.first = page.first.saturating_add_signed(lines as isize).min(last);
+            return;
+        }
+        let place = (x - f64::from(it.content.x), at_y - f64::from(it.content.y));
+        let Some(open) = self.panes.get_mut(&it.pane) else {
+            return;
+        };
+        let Some(layer) = open.scrolled_at(place) else {
+            return;
+        };
+        let Some(scroll) = open.scrolls.get_mut(&layer) else {
+            return;
+        };
+        let (scroller, now) = (&mut scroll.scroller, Instant::now());
+        if turn.has_fingers {
+            if turn.y != 0.0 {
+                scroller.drag(turn.y, now);
+            }
+            if turn.is_over {
+                scroller.let_go(now);
+            }
+        } else {
+            // The larger the list, the further a step goes, as in other programs of the desktop.
+            let step = scroller.view().powf(2.0 / 3.0);
+            scroller.wheel(turn.y / Turn::STEP * step, now);
         }
     }
 }

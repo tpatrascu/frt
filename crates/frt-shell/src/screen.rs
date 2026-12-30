@@ -18,7 +18,8 @@ use crate::layout::{Arranged, PaneNo, Placed, Rect, WindowNo};
 use crate::pane::Size;
 use crate::place::{Area, Shown, arrange};
 use crate::proto::{Content, PixelRect};
-use crate::service::{Open, Service, Shape, Still};
+use crate::scroll::{Content as Rows, Scroller};
+use crate::service::{Lines, Open, Scrolled, Service, Shape, Still};
 use crate::still::{Source, reduce};
 
 /// How long a pane that covers the screen shows whose it is.
@@ -46,6 +47,8 @@ pub(crate) struct Screen {
     pub state: WindowState,
     pub scale: f64,
     pub clock: Clock,
+    /// When the picture will be seen that is put together now.
+    next_picture: Instant,
     /// Its size when it is neither maximized nor in fullscreen.
     pub floating: (i32, i32),
     is_configured: bool,
@@ -81,6 +84,7 @@ impl Screen {
             state: WindowState::default(),
             scale: 1.0,
             clock: Clock::default(),
+            next_picture: Instant::now(),
             floating: size,
             is_configured: false,
             needs_commit: false,
@@ -153,6 +157,221 @@ fn whole(place: Rect, source: (f64, f64)) -> Shown {
             height: source.1,
         },
     }
+}
+
+impl Scrolled {
+    /// The next picture will be another one, without the app. Fingers that have just moved it probably
+    /// do so again. If the picture did not wait for the desktop, one of the app could come in between,
+    /// and the content would stand still in it.
+    fn is_moving(&self) -> bool {
+        self.has_moved || self.scroller.is_moving() || self.scroller.visible() != self.offset
+    }
+}
+
+const ONE_PIXEL: Area<f64> = Area {
+    x: 0.0,
+    y: 0.0,
+    width: 1.0,
+    height: 1.0,
+};
+/// Grey that lets half of what is behind it through, so it is visible on every background.
+const BAR_COLOR: u32 = 0x8040_4040;
+/// In points. The hand may miss the bar by a little.
+const BAR_WIDTH: i32 = 6;
+const BAR_SPACE: i32 = 2;
+const BAR_HAND: i32 = 14;
+const SMALLEST_BAR: f64 = 24.0;
+
+/// Where the bar can be, from the upper edge of a list that is visible here.
+fn track(place: Area<i32>) -> (i32, f64) {
+    let length = place.height - 2 * BAR_SPACE;
+    (place.y + BAR_SPACE, f64::from(length))
+}
+
+fn bar_place(scroller: &Scroller, place: Area<i32>) -> Option<Area<i32>> {
+    let (top, track) = track(place);
+    if track < 2.0 * SMALLEST_BAR || place.width < 4 * BAR_WIDTH {
+        return None;
+    }
+    let (at, length) = scroller.bar(track, SMALLEST_BAR)?;
+    Some(Area {
+        x: place.x + place.width - BAR_WIDTH - BAR_SPACE,
+        y: top + at.round() as i32,
+        width: BAR_WIDTH,
+        height: length.round() as i32,
+    })
+}
+
+/// A line in the middle of each row, about as high as small letters.
+fn paint_lines(memory: &mut [u8], row: f64) {
+    for (y, pixel) in memory.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let at = ((y as f64 + 0.5) / row).fract();
+        let is_line = (0.36..0.64).contains(&at);
+        *pixel = if is_line {
+            [0x20, 0x20, 0x20, 0x40]
+        } else {
+            [0; 4]
+        };
+    }
+}
+
+/// The user holds the bar of a list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Held {
+    pub pane: PaneNo,
+    pub layer: u32,
+    /// From the upper end of the bar to the pointer.
+    from: f64,
+}
+
+impl Open {
+    /// All surfaces from behind to the front. The lines are right in front of the layer to which they
+    /// belong, and the bar is in front of everything in it.
+    fn order(&self, number: PaneNo) -> Vec<SurfaceId> {
+        let layers = self.pane.layers();
+        let mut order = Vec::with_capacity(self.layers.len());
+        // The lists in which the current layer is.
+        let mut around: Vec<u32> = Vec::new();
+        let is_within = |mut layer: u32, list: u32| {
+            while let Some(parent) = layers.get(&layer).and_then(|it| it.parent) {
+                if parent == list {
+                    return true;
+                }
+                layer = parent;
+            }
+            false
+        };
+        let bar = |list| SurfaceId::Bar(number, list);
+        for &(id, _) in &self.layers {
+            while let Some(list) = around.pop_if(|list| !is_within(id, *list)) {
+                order.push(bar(list));
+            }
+            order.push(SurfaceId::Layer(number, id));
+            if self.scrolls.contains_key(&id) {
+                order.push(SurfaceId::Gap(number, id));
+                around.push(id);
+            }
+        }
+        order.extend(around.into_iter().rev().map(bar));
+        order
+    }
+
+    /// The user takes the bar of a list at this place of the pane, if there is one. Next to the bar, it
+    /// comes to the pointer.
+    pub fn take_bar(&mut self, pane: PaneNo, (x, y): (f64, f64), now: Instant) -> Option<Held> {
+        let layer = self.scrolled_at((x, y))?;
+        let scroll = self.scrolls.get(&layer)?;
+        let bar = scroll.bar?.place;
+        let right = f64::from(bar.x + bar.width + BAR_SPACE);
+        if x < right - f64::from(BAR_HAND) {
+            return None;
+        }
+        let from = y - f64::from(bar.y);
+        let is_on_it = (0.0..f64::from(bar.height)).contains(&from);
+        let held = Held {
+            pane,
+            layer,
+            from: if is_on_it {
+                from
+            } else {
+                f64::from(bar.height) / 2.0
+            },
+        };
+        if !is_on_it {
+            self.move_bar(held, y, now);
+        }
+        Some(held)
+    }
+
+    pub fn move_bar(&mut self, held: Held, y: f64, now: Instant) {
+        let seen = self.layers.iter().find(|(layer, _)| *layer == held.layer);
+        let place = seen.and_then(|(_, shown)| *shown).map(|shown| shown.place);
+        if let (Some(place), Some(scroll)) = (place, self.scrolls.get_mut(&held.layer)) {
+            let (top, track) = track(place);
+            let at = y - held.from - f64::from(top);
+            let offset = scroll.scroller.offset_of_bar(at, track, SMALLEST_BAR);
+            scroll.scroller.jump(offset, now);
+        }
+    }
+
+    /// The layer in front at this place whose content can be moved.
+    pub fn scrolled_at(&self, (x, y): (f64, f64)) -> Option<u32> {
+        let is_here = |shown: &Shown| {
+            let place = shown.place;
+            let is_in = |at: f64, from: i32, length: i32| {
+                (0.0..f64::from(length)).contains(&(at - f64::from(from)))
+            };
+            is_in(x, place.x, place.width) && is_in(y, place.y, place.height)
+        };
+        let from_front = self.layers.iter().rev();
+        let here = from_front.filter(|(_, shown)| shown.as_ref().is_some_and(is_here));
+        let mut here = here.map(|(id, _)| *id);
+        here.find(|id| {
+            self.scrolls
+                .get(id)
+                .is_some_and(|it| it.scroller.can_move())
+        })
+    }
+
+    /// Bring the moved layers to what the app has said, and if there is a new picture, to the time at
+    /// which it will be seen. Returns whether one of them has moved.
+    fn scroll(&mut self, scale: f64, next: Option<Instant>) -> bool {
+        let layers = self.pane.layers();
+        self.scrolls
+            .retain(|id, _| layers.get(id).is_some_and(|layer| layer.scroll.is_some()));
+        let mut has_moved = false;
+        for (id, layer) in layers {
+            let Some(rows) = &layer.scroll else { continue };
+            let view = layer.position.height;
+            let moved = self.moved.remove(id).unwrap_or(0.0);
+            let scroll = self.scrolls.entry(*id).or_insert_with(|| {
+                let rows = Rows {
+                    length: rows.length,
+                    offset: rows.offset - moved,
+                };
+                let now = next.unwrap_or_else(Instant::now);
+                let scroller = Scroller::new(rows, view, scale, now);
+                Scrolled {
+                    offset: scroller.visible(),
+                    has_moved: false,
+                    scroller,
+                    wanted: Default::default(),
+                    lines: None,
+                    gap: None,
+                    bar: None,
+                }
+            });
+            scroll.scroller.update(rows.length, moved, view, scale);
+            if self.changed.contains_key(id)
+                || self.changed.keys().any(|it| is_in(layers, *it, *id))
+            {
+                let pages = layers.values().filter(|page| page.parent == Some(*id));
+                let pages = pages.map(|page| &page.position);
+                let parts = pages.map(|at| (at.y, at.y + at.height)).collect();
+                scroll.scroller.draw(parts);
+            }
+            // What the app has moved belongs to its picture, and cannot wait for the next one.
+            scroll.offset += moved;
+            if let Some(next) = next {
+                scroll.scroller.step(next);
+                let offset = scroll.scroller.visible();
+                scroll.has_moved = offset != scroll.offset;
+                has_moved |= scroll.has_moved;
+                scroll.offset = offset;
+            }
+            if let Some(wanted) = scroll.scroller.tell() {
+                scroll.wanted.set((self.last_frame, wanted));
+            }
+        }
+        self.moved.clear();
+        has_moved
+    }
+}
+
+fn is_in(layers: &HashMap<u32, crate::proto::Layer>, layer: u32, parent: u32) -> bool {
+    layers
+        .get(&layer)
+        .is_some_and(|it| it.parent == Some(parent))
 }
 
 impl Service {
@@ -233,6 +452,11 @@ impl Service {
         for (layer, _) in open.layers.drain(..) {
             self.desk.remove_surface(SurfaceId::Layer(number, layer));
         }
+        for (&layer, scroll) in &mut open.scrolls {
+            self.desk.remove_surface(SurfaceId::Gap(number, layer));
+            self.desk.remove_surface(SurfaceId::Bar(number, layer));
+            (scroll.gap, scroll.bar) = (None, None);
+        }
         self.desk.remove_surface(SurfaceId::Still(number));
         self.desk.remove_surface(SurfaceId::Pane(number));
         for screen in self.screens.values_mut().filter(|it| it.id == window) {
@@ -264,6 +488,12 @@ impl Service {
         now: Instant,
     ) -> io::Result<()> {
         let id = screen.id;
+        // A movement is as even as the pictures, and not as the moments at which we calculate it.
+        screen.next_picture = now;
+        if let Some(at) = self.desk.now() {
+            let rest = screen.clock.next(at).saturating_sub(at);
+            screen.next_picture += Duration::from_nanos(rest);
+        }
         let title = self.named(window.active_tab().focus).name.to_owned();
         if title != screen.title {
             self.desk.set_title(id, &title);
@@ -388,7 +618,7 @@ impl Service {
             let Some(open) = self.panes.get_mut(&it.pane) else {
                 continue;
             };
-            has_to_wait |= open.to_show.is_some();
+            has_to_wait |= open.to_show.is_some() || open.scrolls.values().any(Scrolled::is_moving);
             if !open.wants_frame {
                 continue;
             }
@@ -454,8 +684,24 @@ impl Service {
             open.still = None;
         }
 
+        let stays = |id: &u32| {
+            let layer = open.pane.layers().get(id);
+            layer.is_some_and(|layer| layer.scroll.is_some())
+        };
+        for (&layer, scroll) in open.scrolls.iter().filter(|(id, _)| !stays(id)) {
+            self.desk.remove_surface(SurfaceId::Gap(number, layer));
+            self.desk.remove_surface(SurfaceId::Bar(number, layer));
+            if let Some(lines) = scroll.lines {
+                self.desk.remove_buffer(BufferKey::Own(lines.buffer));
+            }
+            has_changed = true;
+        }
+        // The content moves once for each picture, however often the fingers do.
+        let next = (!self.desk.waits_for_frame(window)).then_some(screen.next_picture);
+        has_changed |= open.scroll(shape.scale, next);
         let layers = open.pane.layers();
-        let arranged = arrange(layers, shape.size);
+        let offset = |layer| open.scrolls.get(&layer).map_or(0.0, |it| it.offset);
+        let arranged = arrange(layers, offset, shape.size);
         let is_there: HashSet<_> = arranged.iter().map(|(layer, _)| *layer).collect();
         for (layer, _) in &open.layers {
             if !is_there.contains(layer) {
@@ -519,13 +765,118 @@ impl Service {
             .iter()
             .map(|(id, _)| id)
             .eq(arranged.iter().map(|(id, _)| id));
-        if has_new || !is_same_order {
-            let order = arranged.iter().map(|(id, _)| SurfaceId::Layer(number, *id));
-            self.desk.stack(&order.collect::<Vec<_>>());
+        open.layers = arranged;
+        let (has_moved, is_new) = self.update_scrolls(number, open, window)?;
+        has_changed |= has_moved;
+        if has_new || is_new || !is_same_order {
+            self.desk.stack(&open.order(number));
             has_changed = true;
         }
-        open.layers = arranged;
         Ok(has_changed || open.to_show.is_some())
+    }
+
+    /// Bring the grey lines and the bars of all lists up to date. Returns whether something has changed,
+    /// and whether there is a new surface.
+    fn update_scrolls(
+        &mut self,
+        number: PaneNo,
+        open: &mut Open,
+        window: WindowId,
+    ) -> io::Result<(bool, bool)> {
+        let parent = SurfaceId::Pane(number);
+        let (mut has_changed, mut has_new) = (false, false);
+        for (&id, scroll) in &mut open.scrolls {
+            let rows = open
+                .pane
+                .layers()
+                .get(&id)
+                .and_then(|it| it.scroll.as_ref());
+            let row = f64::from(rows.map_or(36.0, |rows| rows.row));
+            let seen = open.layers.iter().find(|(layer, _)| *layer == id);
+            let place = seen.and_then(|(_, shown)| *shown).map(|shown| shown.place);
+
+            let bar = place.and_then(|place| bar_place(&scroll.scroller, place));
+            let bar = bar.map(|place| Shown {
+                place,
+                source: ONE_PIXEL,
+            });
+            if bar != scroll.bar {
+                let surface = SurfaceId::Bar(number, id);
+                has_new |= scroll.bar.is_none();
+                self.desk
+                    .fill_in(surface, window, Some(parent), bar, BAR_COLOR)?;
+                scroll.bar = bar;
+                has_changed = true;
+            }
+
+            let surface = SurfaceId::Gap(number, id);
+            let place = place.filter(|_| scroll.scroller.has_gap());
+            let Some(place) = place else {
+                if scroll.gap.take().is_some() {
+                    self.desk.remove_surface(surface);
+                    has_changed = true;
+                }
+                continue;
+            };
+            let scale = scroll.scroller.scale();
+            let pixels = |points: f64| (points * scale).ceil().max(1.0) as u32;
+            let wanted = pixels(f64::from(place.height) + row) + 1;
+            let is_fine = |it: &Lines| it.row == row && it.scale == scale && it.height >= wanted;
+            let lines = match scroll.lines.filter(is_fine) {
+                Some(lines) => lines,
+                None => {
+                    if let Some(old) = scroll.lines.take() {
+                        self.desk.remove_surface(surface);
+                        self.desk.remove_buffer(BufferKey::Own(old.buffer));
+                        scroll.gap = None;
+                    }
+                    let lines = Lines {
+                        buffer: self.new_own_buffer(Size {
+                            width: 1,
+                            height: wanted,
+                        })?,
+                        row,
+                        height: wanted,
+                        scale,
+                    };
+                    if let Some(memory) = self.desk.pixels_mut(BufferKey::Own(lines.buffer)) {
+                        paint_lines(memory, row * scale);
+                    }
+                    scroll.lines = Some(lines);
+                    lines
+                }
+            };
+            let gap = Shown {
+                place,
+                source: Area {
+                    y: (scroll.offset.rem_euclid(row) * scale).round(),
+                    height: f64::from(place.height) * scale,
+                    ..ONE_PIXEL
+                },
+            };
+            if scroll.gap != Some(gap) {
+                if !self.desk.has_surface(surface) {
+                    self.desk.add_surface(surface, window, Some(parent));
+                    has_new = true;
+                }
+                let is_new = scroll.gap.is_none();
+                let all = Area {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: lines.height,
+                };
+                let picture = crate::desk::Picture::Buffer {
+                    key: BufferKey::Own(lines.buffer),
+                    opaque: false,
+                };
+                let areas = if is_new { &[all][..] } else { &[] };
+                self.desk.show(surface, Some(gap), picture, areas)?;
+                scroll.gap = Some(gap);
+                has_changed = true;
+            }
+        }
+        Ok((has_changed, has_new))
     }
 
     fn update_strips(
@@ -681,7 +1032,8 @@ impl Service {
                 Some(Source::Pixels { memory, size })
             }
         };
-        let seen = arrange(layers, shape.size);
+        let offset = |layer| open.scrolls.get(&layer).map_or(0.0, |it| it.offset);
+        let seen = arrange(layers, offset, shape.size);
         let seen = seen
             .iter()
             .filter_map(|(id, shown)| Some(((*shown)?, source(id)?)));

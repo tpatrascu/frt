@@ -7,6 +7,7 @@ pub mod host;
 pub mod layer;
 pub mod list;
 mod mapped;
+pub mod pages;
 pub mod paint;
 pub mod remote;
 pub mod render;
@@ -28,8 +29,7 @@ pub use frame::{
 pub use frt_app::Version;
 pub use host::{Font, HostConfig, HostSignal, HostStats, MasonryHost};
 pub use layer::{
-    BufferSource, Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, ListLayerDescriptor,
-    RgbaBufferId, ScrollRange,
+    BufferSource, Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, RgbaBufferId, Scroll,
 };
 pub use list::{
     KeyedList, KeyedListConfig, KeyedListStats, KeyedListWidget, RowKeyHandler, RowSlotBuilder,

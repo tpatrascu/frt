@@ -21,9 +21,10 @@ use crate::binding::{
     TableLookup, ToRowKeyId,
 };
 use crate::host::{HostSignal, MasonryHost};
-use crate::layer::{BufferSource, LayerCommit, LayerCompositor, ListLayerDescriptor, ScrollRange};
+use crate::layer::{BufferSource, LayerCommit, LayerCompositor, LayerId};
 use crate::list::KeyedList;
-use crate::render::{CpuLayerRenderer, DirtyRectTracker, LayerBuffer, PixelRect, RasterResult};
+use crate::pages::ListRows;
+use crate::render::{CpuLayerRenderer, DirtyRectTracker, LayerBuffer, RasterResult};
 
 /// Default time budget for `FrameSource::take` at the start of a frame (spec 4.3, rule 3).
 pub const DEFAULT_BUNDLE_BUDGET: Duration = Duration::from_millis(2);
@@ -275,19 +276,33 @@ trait ManagedTable<C> {
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
         chrome_dirty: &mut DirtyRectTracker,
-        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
         pane_size: (u32, u32),
     ) -> usize;
 
-    fn sync_viewport(
+    fn sync_viewport(&mut self, frame_state: &FrameStateStore, host: &mut MasonryHost);
+
+    fn list_rows(&self) -> Option<ListRows>;
+
+    fn list_needs_draw(&self) -> bool;
+
+    fn list_drawn(&mut self, frame: u64);
+
+    fn list_not_shown(&mut self);
+
+    fn list_starts_again(&mut self);
+
+    /// Something of the list looks different in this part of the window.
+    fn touch_list(&mut self, area: Rect, host: &MasonryHost);
+
+    /// Whoever shows the list has moved it. Returns false if it is another one.
+    fn follow_list(
         &mut self,
+        widget: masonry_core::core::WidgetId,
+        frame: u64,
+        offset: f64,
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
-        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
-        pane_size: (u32, u32),
-    );
-
-    fn list_layer_descriptor(&self) -> Option<ListLayerDescriptor>;
+    ) -> bool;
 
     fn insert_into_lookup<'a>(&'a self, lookup: &mut TableLookup<'a>);
 
@@ -378,7 +393,6 @@ where
         frame_state: &FrameStateStore,
         host: &mut MasonryHost,
         chrome_dirty: &mut DirtyRectTracker,
-        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
         (pane_w, pane_h): (u32, u32),
     ) -> usize {
         let Some(summary) = self.pending_summary.take() else {
@@ -393,66 +407,63 @@ where
             Some((chrome_dirty, pane_w, pane_h)),
         );
         if let Some(list) = self.list.as_mut() {
-            let mut pane_list_dirty = DirtyRectTracker::new();
-            touched += list.sync_with_table(
-                &self.table,
-                Some(&summary),
-                frame_state,
-                host,
-                Some((&mut pane_list_dirty, pane_w, pane_h)),
-            );
-            route_list_dirty_rects(
-                list.widget_id(),
-                host,
-                &mut pane_list_dirty,
-                list_dirty,
-                pane_w,
-                pane_h,
-            );
+            touched += list.sync_with_table(&self.table, Some(&summary), frame_state, host);
         }
         touched
     }
 
-    fn sync_viewport(
-        &mut self,
-        frame_state: &FrameStateStore,
-        host: &mut MasonryHost,
-        list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
-        (pane_w, pane_h): (u32, u32),
-    ) {
+    fn sync_viewport(&mut self, frame_state: &FrameStateStore, host: &mut MasonryHost) {
         if let Some(list) = self.list.as_mut() {
-            let mut pane_list_dirty = DirtyRectTracker::new();
-            let _ = list.sync_with_table(
-                &self.table,
-                None,
-                frame_state,
-                host,
-                Some((&mut pane_list_dirty, pane_w, pane_h)),
-            );
-            route_list_dirty_rects(
-                list.widget_id(),
-                host,
-                &mut pane_list_dirty,
-                list_dirty,
-                pane_w,
-                pane_h,
-            );
+            let _ = list.sync_with_table(&self.table, None, frame_state, host);
         }
     }
 
-    fn list_layer_descriptor(&self) -> Option<ListLayerDescriptor> {
-        let list = self.list.as_ref()?;
-        let (min_y, max_y) = list.materialized_scroll_range();
-        Some(ListLayerDescriptor {
-            query_id: self.query_id,
-            widget_id: list.widget_id(),
-            overscan_screens: list.overscan_screens(),
-            scroll_range: ScrollRange {
-                min_y,
-                max_y,
-                current_y: list.scroll_y(),
-            },
-        })
+    fn list_rows(&self) -> Option<ListRows> {
+        self.list.as_ref().map(KeyedList::rows_to_draw)
+    }
+
+    fn list_needs_draw(&self) -> bool {
+        self.list.as_ref().is_some_and(KeyedList::needs_draw)
+    }
+
+    fn list_drawn(&mut self, frame: u64) {
+        if let Some(list) = &mut self.list {
+            list.drawn(frame);
+        }
+    }
+
+    fn list_not_shown(&mut self) {
+        if let Some(list) = &mut self.list {
+            list.not_shown();
+        }
+    }
+
+    fn list_starts_again(&mut self) {
+        if let Some(list) = &mut self.list {
+            list.starts_again();
+        }
+    }
+
+    fn touch_list(&mut self, area: Rect, host: &MasonryHost) {
+        if let Some(list) = &mut self.list {
+            list.touch(area, host);
+        }
+    }
+
+    fn follow_list(
+        &mut self,
+        widget: masonry_core::core::WidgetId,
+        frame: u64,
+        offset: f64,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> bool {
+        let list = self.list.as_mut();
+        let Some(list) = list.filter(|list| list.widget_id() == widget) else {
+            return false;
+        };
+        list.follow(frame, offset, &self.table, frame_state, host);
+        true
     }
 
     fn insert_into_lookup<'a>(&'a self, lookup: &mut TableLookup<'a>) {
@@ -498,7 +509,6 @@ pub struct FrameDriver<C: 'static> {
     tables: Vec<Box<dyn ManagedTable<C>>>,
     table_indices: HashMap<LiveQueryId, usize>,
     dirty: DirtyRectTracker,
-    list_dirty: HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
     compositor: LayerCompositor,
     viewport_resized: bool,
     worker: Option<Worker>,
@@ -527,7 +537,6 @@ impl<C: 'static> FrameDriver<C> {
             tables: Vec::new(),
             table_indices: HashMap::new(),
             dirty,
-            list_dirty: HashMap::new(),
             compositor: LayerCompositor::new(size.width, size.height, clear_color),
             viewport_resized: false,
             worker: None,
@@ -614,29 +623,12 @@ impl<C: 'static> FrameDriver<C> {
         let Some(&idx) = self.table_indices.get(&query_id) else {
             return;
         };
-        let size = self.host.size();
-        let (w, h) = (size.width, size.height);
         if let Some(reg) = self.tables[idx]
             .as_any_mut()
             .downcast_mut::<RegisteredTable<R, C>>()
             && let Some(list) = reg.list.as_mut()
         {
-            let mut pane_list_dirty = DirtyRectTracker::new();
-            list.scroll_by(
-                delta_y,
-                &reg.table,
-                &self.frame_state,
-                &mut self.host,
-                Some((&mut pane_list_dirty, w, h)),
-            );
-            route_list_dirty_rects(
-                list.widget_id(),
-                &self.host,
-                &mut pane_list_dirty,
-                &mut self.list_dirty,
-                w,
-                h,
-            );
+            list.scroll_by(delta_y, &reg.table, &self.frame_state, &mut self.host);
         }
     }
 
@@ -649,30 +641,23 @@ impl<C: 'static> FrameDriver<C> {
         let Some(&idx) = self.table_indices.get(&query_id) else {
             return;
         };
-        let size = self.host.size();
-        let (w, h) = (size.width, size.height);
         if let Some(reg) = self.tables[idx]
             .as_any_mut()
             .downcast_mut::<RegisteredTable<R, C>>()
             && let Some(list) = reg.list.as_mut()
         {
-            let mut pane_list_dirty = DirtyRectTracker::new();
-            list.scroll_to_row(
-                row_index,
-                &reg.table,
-                &self.frame_state,
-                &mut self.host,
-                Some((&mut pane_list_dirty, w, h)),
-            );
-            route_list_dirty_rects(
-                list.widget_id(),
-                &self.host,
-                &mut pane_list_dirty,
-                &mut self.list_dirty,
-                w,
-                h,
-            );
+            list.scroll_to_row(row_index, &reg.table, &self.frame_state, &mut self.host);
         }
+    }
+
+    /// The user has moved a list, which is there already. Its rows around this place come with the next
+    /// frame. The offset counts for the rows as they were in `frame`.
+    pub fn follow(&mut self, frame: u64, layer: LayerId, offset: f64) {
+        let Some(widget) = self.compositor.list_of(layer) else {
+            return;
+        };
+        let mut tables = self.tables.iter_mut();
+        tables.any(|t| t.follow_list(widget, frame, offset, &self.frame_state, &mut self.host));
     }
 
     /// Signal from the store (`Viewer::Changed`) that changes are waiting.
@@ -690,7 +675,8 @@ impl<C: 'static> FrameDriver<C> {
             || !self.pending_frame_states.is_empty()
             || self.host.needs_redraw()
             || !self.dirty.is_empty()
-            || self.list_dirty.values().any(|t| !t.is_empty())
+            || self.compositor.has_more()
+            || self.tables.iter().any(|t| t.list_needs_draw())
             || self.viewport_resized
             || self.tables.iter().any(|t| t.has_preparation())
     }
@@ -731,10 +717,17 @@ impl<C: 'static> FrameDriver<C> {
     /// Draw into other buffers from now on. The next frame has everything in it.
     pub fn use_buffers(&mut self, source: Box<dyn BufferSource>) {
         self.compositor.use_buffers(source);
+        self.tables.iter_mut().for_each(|t| t.list_starts_again());
         self.draw_again();
     }
 
-    /// The last frame did not arrive, so the next one has everything in it.
+    /// The last frame was refused, so the next one has everything in it.
+    pub fn not_shown(&mut self) {
+        self.tables.iter_mut().for_each(|t| t.list_not_shown());
+        self.draw_again();
+    }
+
+    /// The buffers are empty, so the next frame has everything in it.
     pub fn draw_again(&mut self) {
         self.dirty.mark_full();
         self.compositor.on_resize();
@@ -881,32 +874,16 @@ impl<C: 'static> FrameDriver<C> {
             self.host.handle_pointer_event(ev);
             self.drain_commands_and_dirty_focused(outbox);
             if !was_dirty && self.host.needs_redraw() {
-                let size = self.host.size();
-                if let Some((qid, ref row_key)) = resolved_hit {
-                    if let Some(&idx) = self.table_indices.get(&qid)
-                        && let Some(desc) = self.tables[idx].list_layer_descriptor()
-                        && let Some(rect) = self.tables[idx].current_row_rect(row_key, &self.host)
-                    {
-                        let mut tmp = DirtyRectTracker::new();
-                        tmp.mark_logical_rect(rect, scale, size.width, size.height);
-                        route_list_dirty_rects(
-                            desc.widget_id,
-                            &self.host,
-                            &mut tmp,
-                            &mut self.list_dirty,
-                            size.width,
-                            size.height,
-                        );
-                    }
-                } else if let Some(pos) = phys_pos {
-                    let hover_rect = Rect::new(
-                        (pos.x / scale) - 32.0,
-                        (pos.y / scale) - 32.0,
-                        (pos.x / scale) + 32.0,
-                        (pos.y / scale) + 32.0,
-                    );
-                    self.dirty
-                        .mark_logical_rect(hover_rect, scale, size.width, size.height);
+                let row = resolved_hit.as_ref().and_then(|(query, row)| {
+                    let table = &self.tables[*self.table_indices.get(query)?];
+                    table.current_row_rect(row, &self.host)
+                });
+                let near = phys_pos.map(|pos| {
+                    let at = Point::new(pos.x / scale, pos.y / scale);
+                    Rect::from_center_size(at, (64.0, 64.0))
+                });
+                if let Some(area) = row.or(near) {
+                    self.touch(area);
                 }
             }
         }
@@ -1037,18 +1014,12 @@ impl<C: 'static> FrameDriver<C> {
                     &self.frame_state,
                     &mut self.host,
                     &mut self.dirty,
-                    &mut self.list_dirty,
                     (w, h),
                 );
             }
         } else if self.viewport_resized {
             for table in &mut self.tables {
-                table.sync_viewport(
-                    &self.frame_state,
-                    &mut self.host,
-                    &mut self.list_dirty,
-                    (w, h),
-                );
+                table.sync_viewport(&self.frame_state, &mut self.host);
             }
         }
         self.viewport_resized = false;
@@ -1071,7 +1042,8 @@ impl<C: 'static> FrameDriver<C> {
         let t_after_bindings = Instant::now();
 
         // 4. Rule 6: No change, no frame (0 redraws, 0 pixels, 0 LayerCommits).
-        let any_list_dirty = self.list_dirty.values().any(|t| !t.is_empty());
+        let any_list_dirty =
+            self.compositor.has_more() || self.tables.iter().any(|t| t.list_needs_draw());
         let needs_visual = !self.compositor.is_initialized()
             || self.host.needs_redraw()
             || !self.dirty.is_empty()
@@ -1085,11 +1057,7 @@ impl<C: 'static> FrameDriver<C> {
         // + overlay subwindows + gated AccessKit).
         let (visual_plan, a11y_raw) = self.host.redraw();
         let t_after_redraw = Instant::now();
-        let list_descriptors: Vec<ListLayerDescriptor> = self
-            .tables
-            .iter()
-            .filter_map(|t| t.list_layer_descriptor())
-            .collect();
+        let lists: Vec<ListRows> = self.tables.iter().filter_map(|t| t.list_rows()).collect();
         let external_3d = self.bindings.external_3d_widgets();
 
         let (commit, raster) = self
@@ -1100,11 +1068,11 @@ impl<C: 'static> FrameDriver<C> {
                 &visual_plan,
                 a11y_raw,
                 &mut self.dirty,
-                &mut self.list_dirty,
-                &list_descriptors,
+                &lists,
                 external_3d,
             )
             .map_err(FrameError::Render)?;
+        self.tables.iter_mut().for_each(|t| t.list_drawn(frame_no));
         let t_after_raster = Instant::now();
 
         let committed_anything =
@@ -1168,79 +1136,18 @@ impl<C: 'static> FrameDriver<C> {
             && let Some(focused) = self.host.focused_widget()
             && let Some(rect) = self.host.widget_bounding_box(focused)
         {
-            let size = self.host.size();
-            let scale = self.host.scale_factor();
-            let mut routed = false;
-            for table in &self.tables {
-                if let Some(desc) = table.list_layer_descriptor()
-                    && let Some(list_rect) = self.host.widget_window_rect(desc.widget_id)
-                    && list_rect.contains(rect.center())
-                {
-                    let mut pane_tmp = DirtyRectTracker::new();
-                    pane_tmp.mark_logical_rect(rect, scale, size.width, size.height);
-                    route_list_dirty_rects(
-                        desc.widget_id,
-                        &self.host,
-                        &mut pane_tmp,
-                        &mut self.list_dirty,
-                        size.width,
-                        size.height,
-                    );
-                    routed = true;
-                    break;
-                }
-            }
-            if !routed {
-                self.dirty
-                    .mark_logical_rect(rect, scale, size.width, size.height);
-            }
+            self.touch(rect);
         }
     }
-}
 
-fn route_list_dirty_rects(
-    list_widget_id: masonry_core::core::WidgetId,
-    host: &MasonryHost,
-    pane_dirty: &mut DirtyRectTracker,
-    list_dirty: &mut HashMap<masonry_core::core::WidgetId, DirtyRectTracker>,
-    pane_w: u32,
-    pane_h: u32,
-) {
-    if pane_dirty.is_empty() {
-        return;
-    }
-    let scale = host.scale_factor();
-    let list_rect = host.widget_window_rect(list_widget_id).unwrap_or_else(|| {
-        Rect::new(
-            0.0,
-            0.0,
-            f64::from(pane_w) / scale,
-            f64::from(pane_h) / scale,
-        )
-    });
-    let lx0 = (list_rect.x0 * scale).floor().max(0.0) as u32;
-    let ly0 = (list_rect.y0 * scale).floor().max(0.0) as u32;
-    let lw = (list_rect.width() * scale).round().max(1.0) as u32;
-    let lh = (list_rect.height() * scale).round().max(1.0) as u32;
-
-    let tracker = list_dirty.entry(list_widget_id).or_default();
-    for px in pane_dirty.take(pane_w, pane_h) {
-        let ix0 = px.x0.max(lx0);
-        let iy0 = px.y0.max(ly0);
-        let ix1 = px.x1.min(lx0 + lw);
-        let iy1 = px.y1.min(ly0 + lh);
-        if ix1 > ix0 && iy1 > iy0 {
-            tracker.mark_exact_pixel_rect(
-                PixelRect {
-                    x0: ix0 - lx0,
-                    y0: iy0 - ly0,
-                    x1: ix1 - lx0,
-                    y1: iy1 - ly0,
-                },
-                lw,
-                lh,
-            );
+    /// Something looks different in this part of the window.
+    fn touch(&mut self, area: Rect) {
+        for table in &mut self.tables {
+            table.touch_list(area, &self.host);
         }
+        let size = self.host.size();
+        self.dirty
+            .mark_logical_rect(area, self.host.scale_factor(), size.width, size.height);
     }
 }
 

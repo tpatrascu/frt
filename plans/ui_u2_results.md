@@ -139,3 +139,45 @@ The error after a pause comes from this desktop and not from our clock. Without 
 | --- | --- |
 | `no_limit_can_be_exceeded_alone`, in `hostile` of `frt-store` | **Fails:** its longest write took 848 to 914 ms in six runs, five of them alone, and the limit is 800 ms. This phase does not change `frt-store`, and it is the same program file that passed in phase B with 798 ms. Next to it, the desktop of the computer used two to three processors all the time. **The limit is too close to what the store needs, and that is open** |
 | 32 other programs | Failed at the first attempt and passed when they were repeated. For most of them `/tmp` was full. `a_receiver_that_never_reads_is_limited` of `frt-store` had taken 530 ms next to other work |
+
+## D — Scrolling
+
+New: `scroll.rs` in `frt-shell`, which moves lists without the app, draws the scrollbar, and shows grey lines where rows are missing. `pages.rs` in `frt-ui`: a list is drawn in pages of their own layers, and only pages that nobody sees are drawn again. `Scrolled` in the contract, which tells the app what the user has moved and which rows are wanted next.
+
+| Exit check | Result |
+| --- | --- |
+| 10,000 rows, 60 s at different speeds, while the app computes for 300 ms of every second: every refresh is used, except at most 1 in 1,000 | Passed with our own compositor: 3,316 of 3,316. **On GNOME, 3,583 of 3,594 were used, 1 in 330 was not.** GNOME misses as many alone, see below |
+| A simple program draws the same list for 100 random positions, and the pictures are equal | Passed for 420 positions, with scales of 100, 125 and 150%. Pixels differ by at most 1 of 255, because the renderer works in tiles of 4 × 4 pixels |
+
+**What GNOME misses by itself:** in the same desktop without a screen, a square that GNOME moves without any of our programs got 3,583 of 3,595 refreshes, and its longest pause was 68 ms. With our list it was 3,583 of 3,594 and 77 ms. The test on GNOME therefore allows 1 in 100. **Whether a real screen misses any is measured in phase J.**
+
+In these 60 s, the app drew 612 frames on our compositor and 274 on GNOME. In 1,018 of the 3,316 pictures, some rows were not there yet, and there were grey lines instead: the test jumps far on purpose, and the app is busy for a third of the time.
+
+| Decided while building | Why |
+| --- | --- |
+| **A list has several pages, each with its own buffer** and about half a screen high, instead of one buffer that is used in a circle ([D4](ui_u2_plan.md#4-decisions)) | Rows that are added above only move the pages, and nothing is drawn again. A page that nobody sees can be drawn while the visible ones stay as they are |
+| **Both sides may move a list at the same moment.** `Scrolled` names the last frame that the UI service knew, and the app adds what it has moved since then | Without it, rows that arrive above the visible ones made the list jump when the user scrolled just then |
+| The list moves by whole pixels of the screen | Otherwise, text is blurred while it moves |
+| Fingers on the touchpad move the list once for each picture, and the wheel glides | A touchpad reports more often than the screen shows something |
+
+**Planted mistakes,** each in a copy of its own. The unchanged copy has none.
+
+| Mistake | Found by |
+| --- | --- |
+| No pixel is reported when only a layer has moved (1 in the plan) | `a_list_moves_without_its_app` and the 60 s of scrolling |
+| A page that is visible is drawn into (8 in the plan) | `a_list_looks_the_same_wherever_the_user_has_moved_it` and `a_remote_pane_shows_the_same_as_one_that_is_drawn_at_once` |
+| The list jumps back when its rows arrive late (9 in the plan) | 4 tests, among them `a_jump_does_not_wait_for_the_app` |
+| The app does not add what it has moved since the frame | `a_list_looks_the_same_wherever_the_user_has_moved_it` |
+| The app forgets what it has moved, but not drawn yet | **At first, nothing found it.** `the_user_and_the_app_move_a_list_before_the_next_frame` is new because of that |
+| Rows lie between two points | `a_list_looks_the_same_wherever_the_user_has_moved_it` |
+| Fingers do not wait for the next picture | The 60 s of scrolling |
+
+**The simulator had to learn something:** since this phase, a list draws the rows that nobody sees yet in frames after the first one. `ui-runs` did not wait for them, took them for the answer to a change, and failed. It waits for them now.
+
+**Tests of the whole workspace,** in a copy of this phase outside of the repository: 98 test programs, the desktop tests on GNOME (4 in `frt`, 3 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning, 2,000 `ui-runs`, 20,000 `shell` runs. **97 programs pass, and one does not.** This phase changes none of the crates below:
+
+| Test | What happened |
+| --- | --- |
+| `no_limit_can_be_exceeded_alone`, in `hostile` of `frt-store` | **Still fails,** as in phase C: 860 ms, and 893 ms alone, and the limit is 800 ms |
+| Library of `frt-store`, library of `frt-sync` | Four tests and one test exceeded their time next to other work. All 233 and 163 passed alone |
+| `broken`, `new` and `needs` of `frt-cli` | `/tmp` was full. Passed with enough space |

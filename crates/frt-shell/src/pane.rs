@@ -13,8 +13,10 @@ pub const MAX_LAYERS: usize = 64;
 pub const MAX_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
 /// One more pixel would not fit into what a desktop can show anyway.
 pub const MAX_SIDE: u32 = 16_384;
-/// In points. Far more than any screen, and small enough to calculate with.
-const MAX_POINTS: f32 = 1_000_000.0;
+/// In points. More than any list is long, and small enough to calculate with parts of a pixel.
+const MAX_POINTS: f64 = 1e9;
+/// Grey lines that are closer to each other would only be a grey area.
+const SMALLEST_ROW: f32 = 4.0;
 pub const MAX_COMMITS_PER_SECOND: u32 = 200;
 /// A pane that is refused more often than this in a second is stopped.
 pub const MAX_REFUSED_PER_SECOND: u32 = 100;
@@ -197,19 +199,19 @@ impl Pane {
     fn check_layer(&self, layer: &Layer) -> Result<(), Why> {
         let id = layer.id;
         let is_fine = |rect: &Rect| {
-            let place = |at: f32| at.is_finite() && at.abs() <= MAX_POINTS;
-            let length = |length: f32| place(length) && length >= 0.0;
+            let place = |at: f64| at.is_finite() && at.abs() <= MAX_POINTS;
+            let length = |length: f64| place(length) && length >= 0.0;
             place(rect.x) && place(rect.y) && length(rect.width) && length(rect.height)
         };
         if !is_fine(&layer.position) || !layer.clip.iter().all(is_fine) {
             return Err(Why::WrongSize { layer: id });
         }
         if let Some(scroll) = &layer.scroll {
-            let all = [scroll.min, scroll.max, scroll.current];
-            let is_finite = all
-                .iter()
-                .all(|at| at.is_finite() && at.abs() <= f32::MAX / 4.0);
-            if !is_finite || !(scroll.min..=scroll.max).contains(&scroll.current) {
+            let is_fine = (0.0..=MAX_POINTS).contains(&scroll.length)
+                && (0.0..=MAX_POINTS).contains(&scroll.offset)
+                && (-MAX_POINTS..=MAX_POINTS).contains(&scroll.moved)
+                && (SMALLEST_ROW..=MAX_POINTS as f32).contains(&scroll.row);
+            if !is_fine {
                 return Err(Why::WrongSize { layer: id });
             }
         }
@@ -255,13 +257,14 @@ fn check_parents(layers: &HashMap<u32, Layer>) -> Result<(), Why> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Scroll;
 
     const SIZE: Size = Size {
         width: 100,
         height: 50,
     };
 
-    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
         Rect {
             x,
             y,
@@ -362,12 +365,40 @@ mod tests {
     #[test]
     fn numbers_that_nobody_can_calculate_with_are_refused() {
         let mut pane = Pane::default();
-        for bad in [f32::NAN, f32::INFINITY, -1.0, 2e6] {
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 2e9] {
             let mut layer = color(1, None);
             layer.position.width = bad;
             let why = refused(&mut pane, vec![layer], vec![]);
             assert_eq!(why, Why::WrongSize { layer: 1 }, "{bad}");
         }
+        let fine = Scroll {
+            length: 360_000.0,
+            offset: 0.0,
+            moved: -36.0,
+            row: 36.0,
+        };
+        let with = |scroll: Scroll| Layer {
+            scroll: Some(scroll),
+            ..color(1, None)
+        };
+        for (length, offset, moved, row) in [
+            (-1.0, 0.0, 0.0, 36.0),
+            (f64::NAN, 0.0, 0.0, 36.0),
+            (100.0, -1.0, 0.0, 36.0),
+            (100.0, 0.0, f64::INFINITY, 36.0),
+            (100.0, 0.0, 0.0, 0.0),
+            (100.0, 0.0, 0.0, f32::NAN),
+        ] {
+            let bad = with(Scroll {
+                length,
+                offset,
+                moved,
+                row,
+            });
+            let why = refused(&mut pane, vec![bad], vec![]);
+            assert_eq!(why, Why::WrongSize { layer: 1 });
+        }
+        shown(&mut pane, vec![with(fine)], vec![]);
     }
 
     #[test]

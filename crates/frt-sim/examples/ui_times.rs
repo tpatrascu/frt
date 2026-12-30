@@ -877,7 +877,7 @@ fn main() {
         .changed
         .iter()
         .find_map(|l| match l.content {
-            LayerContent::Pixels { size, .. } if l.scroll_range.is_some() => Some(size),
+            LayerContent::Pixels { size, .. } if l.parent.is_some() => Some(size),
             _ => None,
         })
         .unwrap_or((0, 0));
@@ -895,7 +895,7 @@ fn main() {
         driver.buffer().height(),
     );
     println!(
-        "  List 3-screen buffer: {:>8.2} MiB ({}x{})",
+        "  List pages:           {:>8.2} MiB ({}x{})",
         list_bytes as f64 / (1024.0 * 1024.0),
         list_layer_size.0,
         list_layer_size.1,

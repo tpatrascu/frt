@@ -276,7 +276,9 @@ From click to finished drawing, the measured parts add up to **about 2.2–2.5 m
 
 ```text
 Commit { frame, changed: [Layer], removed: [LayerId] }
-Layer  { id, parent, order, position, clip, scroll_range, content }
+Layer  { id, parent, order, position, clip, scroll, content }
+
+scroll  = { length, offset, moved, row }          // only if the user may move its content
 
 content = Pixels { buffer, size, changed areas }   // drawn by the app with the CPU
         | Image  { number }                        // from the app's GPU process
@@ -307,6 +309,10 @@ The desktop compositor already does this with the GPU. The UI service gives it e
 - **Buffers are only sealed against changing their size,** not against writing. The desktop maps every buffer for writing and refuses others. An app can therefore write into a picture that is being shown, which only spoils its own.
 
 **Scrolling:** the app draws a list about three screens high and states how far it may be scrolled. The UI service moves it with the pointer, at the full rate of the display, even if the app is busy. The app only adds rows when the reserve gets short. This costs memory: 24 MiB for three screens at 1920 × 1080, 95 MiB at 3840 × 2160.
+
+- **The list is one layer, and its rows lie in several buffers below it ("pages"),** each about half a screen high. The app draws only into rows that look different, and uses a page again elsewhere when it is no longer needed. Rows that are added above move the pages and draw nothing.
+- **If the app is too slow,** grey lines take the place of missing rows. The list never waits and never jumps back.
+- **Both sides may move the list at the same moment:** the user with the pointer, and the app because rows were added above. `Scrolled` therefore names the last frame that the UI service knew, and the app adds what it has moved since then. `Layer.scroll.moved` says the same in the other direction.
 
 ### 5.3 What drawing costs
 

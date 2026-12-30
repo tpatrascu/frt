@@ -30,9 +30,8 @@ const SMALLEST: f64 = 1.0 / 256.0;
 type Edges = [f64; 4];
 
 fn edges(rect: &Rect, from: (f64, f64)) -> Edges {
-    let [x, y, width, height] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
-    let (x, y) = (from.0 + x, from.1 + y);
-    [x, y, x + width, y + height]
+    let (x, y) = (from.0 + rect.x, from.1 + rect.y);
+    [x, y, x + rect.width, y + rect.height]
 }
 
 fn common(a: Edges, b: Edges) -> Edges {
@@ -48,10 +47,24 @@ fn common(a: Edges, b: Edges) -> Edges {
 ///
 /// The desktop knows places only in whole points. Both edges are rounded, and the picture is cut where
 /// they were before, so it is never stretched by more than half a point.
-fn cut(whole: Edges, clip: Edges, source: &PixelRect) -> Option<Shown> {
-    let seen = common(whole, clip);
+///
+/// Something that moves is never stretched at all, because its text would become blurred. Whatever it
+/// has of a point at its edges is missing, and the next one lies over it by at least a point.
+fn cut(whole: Edges, clip: Edges, source: &PixelRect, moves: bool) -> Option<Shown> {
+    let mut seen = common(whole, clip);
     if seen[2] <= seen[0] || seen[3] <= seen[1] {
         return None;
+    }
+    if moves {
+        // A calculation with parts of a pixel is not exact.
+        const NEARLY: f64 = 1e-6;
+        let [x0, y0, x1, y1] = seen;
+        seen = [
+            (x0 - NEARLY).ceil(),
+            (y0 - NEARLY).ceil(),
+            (x1 + NEARLY).floor(),
+            (y1 + NEARLY).floor(),
+        ];
     }
     let [x0, y0, x1, y1] = seen.map(|at| at.round() as i32);
     if x1 <= x0 || y1 <= y0 {
@@ -59,10 +72,10 @@ fn cut(whole: Edges, clip: Edges, source: &PixelRect) -> Option<Shown> {
     }
     // The part of the picture between two places, from its beginning.
     let part = |from: f64, to: f64, all: f64, pixels: u32| {
-        let (from, to) = (from / all, to / all);
         let pixels = f64::from(pixels);
-        let length = ((to - from) * pixels).max(SMALLEST);
-        ((from * pixels).min(pixels - length), length)
+        let scale = pixels / all;
+        let length = ((to - from) * scale).max(SMALLEST);
+        ((from * scale).min(pixels - length).max(0.0), length)
     };
     let (x, width) = part(
         seen[0] - whole[0],
@@ -95,8 +108,14 @@ fn cut(whole: Edges, clip: Edges, source: &PixelRect) -> Option<Shown> {
 /// All layers of a pane from behind to the front, with what is visible of each. A layer is in front
 /// of its parent, and cut by the clips of all that it belongs to.
 ///
+/// `offsets` says how far the content of a layer has moved, if it can.
+///
 /// The layers have passed the checks of [`crate::pane`], so there is no circle.
-pub fn arrange(layers: &HashMap<u32, Layer>, pane: (i32, i32)) -> Vec<(u32, Option<Shown>)> {
+pub fn arrange(
+    layers: &HashMap<u32, Layer>,
+    offsets: impl Fn(u32) -> f64,
+    pane: (i32, i32),
+) -> Vec<(u32, Option<Shown>)> {
     let mut children: HashMap<Option<u32>, Vec<&Layer>> = HashMap::new();
     for layer in layers.values() {
         children.entry(layer.parent).or_default().push(layer);
@@ -107,13 +126,13 @@ pub fn arrange(layers: &HashMap<u32, Layer>, pane: (i32, i32)) -> Vec<(u32, Opti
     }
     let all = [0.0, 0.0, f64::from(pane.0), f64::from(pane.1)];
     let mut found = Vec::with_capacity(layers.len());
-    let mut next: Vec<(&Layer, (f64, f64), Edges)> = Vec::new();
-    let mut add = |next: &mut Vec<_>, parent, corner, clip| {
+    let mut next: Vec<(&Layer, (f64, f64), Edges, bool)> = Vec::new();
+    let mut add = |next: &mut Vec<_>, parent, corner, clip, moves| {
         let list = children.remove(&parent).unwrap_or_default();
-        next.extend(list.into_iter().map(|layer| (layer, corner, clip)));
+        next.extend(list.into_iter().map(|layer| (layer, corner, clip, moves)));
     };
-    add(&mut next, None, (0.0, 0.0), all);
-    while let Some((layer, from, clip)) = next.pop() {
+    add(&mut next, None, (0.0, 0.0), all, false);
+    while let Some((layer, from, clip, moves)) = next.pop() {
         const ONE: PixelRect = PixelRect {
             x: 0,
             y: 0,
@@ -127,8 +146,15 @@ pub fn arrange(layers: &HashMap<u32, Layer>, pane: (i32, i32)) -> Vec<(u32, Opti
             Content::Color { .. } => &ONE,
             Content::Pixels { source, .. } => source,
         };
-        found.push((layer.id, cut(whole, clip, source)));
-        add(&mut next, Some(layer.id), (whole[0], whole[1]), clip);
+        found.push((layer.id, cut(whole, clip, source, moves)));
+        let mut corner = (whole[0], whole[1]);
+        let mut inner = clip;
+        if layer.scroll.is_some() {
+            corner.1 -= offsets(layer.id);
+            inner = common(whole, clip);
+        }
+        let moves = moves || layer.scroll.is_some();
+        add(&mut next, Some(layer.id), corner, inner, moves);
     }
     found
 }
@@ -136,8 +162,9 @@ pub fn arrange(layers: &HashMap<u32, Layer>, pane: (i32, i32)) -> Vec<(u32, Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Scroll;
 
-    fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
         Rect {
             x,
             y,
@@ -174,6 +201,10 @@ mod tests {
     type Numbers = (u32, Option<([i32; 4], [f64; 4])>);
 
     fn arranged(layers: Vec<Layer>) -> Vec<Numbers> {
+        moved(layers, 0.0)
+    }
+
+    fn moved(layers: Vec<Layer>, offset: f64) -> Vec<Numbers> {
         let layers = layers.into_iter().map(|layer| (layer.id, layer)).collect();
         let numbers = |shown: Shown| {
             let (place, source) = (shown.place, shown.source);
@@ -182,7 +213,7 @@ mod tests {
                 [source.x, source.y, source.width, source.height],
             )
         };
-        let all = arrange(&layers, (200, 100)).into_iter();
+        let all = arrange(&layers, |_| offset, (200, 100)).into_iter();
         all.map(|(id, shown)| (id, shown.map(numbers))).collect()
     }
 
@@ -240,6 +271,53 @@ mod tests {
             .collect();
         let cut = [70, 10, 30, 10];
         assert_eq!(places, [(1, [60, 10, 40, 40]), (2, cut), (3, cut)]);
+    }
+
+    fn list(position: Rect) -> Layer {
+        Layer {
+            scroll: Some(Scroll {
+                length: 100_000.0,
+                offset: 0.0,
+                moved: 0.0,
+                row: 20.0,
+            }),
+            ..layer(1, None, position)
+        }
+    }
+
+    /// Two pages of a list, which lie over each other by two points.
+    #[test]
+    fn the_content_moves_and_its_layer_does_not() {
+        let page = |id, y| layer(id, Some(1), rect(0.0, y, 100.0, 62.0));
+        let layers = || {
+            vec![
+                list(rect(10.0, 20.0, 100.0, 50.0)),
+                page(2, 5_000.0),
+                page(3, 5_060.0),
+            ]
+        };
+        let all = moved(layers(), 5_030.0);
+        assert_eq!(all[0].1.unwrap().0, [10, 20, 100, 50]);
+        let first = ([10, 20, 100, 32], [10.0, 80.0, 200.0, 64.0]);
+        let second = ([10, 50, 100, 20], [10.0, 20.0, 200.0, 40.0]);
+        assert_eq!(all[1..], [(2, Some(first)), (3, Some(second))]);
+        assert_eq!(moved(layers(), 0.0)[1..], [(2, None), (3, None)]);
+        // Between two points, every pixel of the picture is still exactly one of the screen, and nothing
+        // is missing between the pages.
+        for half in 0..=144 {
+            let offset = 5_000.0 + f64::from(half) * 0.5;
+            let mut end = 20;
+            for (_, seen) in moved(layers(), offset).into_iter().skip(1) {
+                let Some((place, source)) = seen else {
+                    continue;
+                };
+                assert_eq!(source[3], f64::from(place[3]) * 2.0, "it is stretched");
+                assert_eq!(source[1].fract(), 0.0, "it is between two pixels");
+                assert!(place[1] <= end, "a gap at {end}, with {offset}");
+                end = place[1] + place[3];
+            }
+            assert_eq!(end.min(70), 70, "the end is missing, with {offset}");
+        }
     }
 
     #[test]

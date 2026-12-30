@@ -8,10 +8,11 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use desktop::{colors, wakeups};
+use desktop::{colors, eval, point, wakeups};
 use frt_ipc::handle::Handle;
 use frt_ipc::{
     AppChannel, AppLoop, ChannelFd, ChannelId, ChannelMode, ChannelPair, HandleSet, IncomingCall,
@@ -29,6 +30,7 @@ use wayland_client::Connection;
 
 #[path = "../../../tests/desk/desktop.rs"]
 mod desktop;
+mod tasks;
 
 const LONG: Duration = Duration::from_secs(10);
 const GREY: u32 = 0xff20_2020;
@@ -72,7 +74,7 @@ fn show_now(desk: &mut Desk, window: WindowId) {
     });
 }
 
-fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
     Rect {
         x,
         y,
@@ -283,7 +285,7 @@ fn an_app_draws_through_the_locked_service() {
         changed: vec![all],
     };
     let layers = vec![
-        layer(1, None, rect(0.0, 0.0, width, height), green),
+        layer(1, None, rect(0.0, 0.0, width.into(), height.into()), green),
         layer(2, Some(1), rect(100.0, 50.0, 64.0, 64.0), orange),
     ];
     let reply = client.commit(frame, layers, vec![]).unwrap();
@@ -395,4 +397,75 @@ fn an_app_draws_through_the_locked_service() {
         0,
         "it wakes up while idle"
     );
+}
+
+/// The exit check of phase D on a real desktop. Two fingers move a list of 10,000 rows, and the app is slow.
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn a_list_moves_in_every_refresh() {
+    const SECONDS: u32 = 60;
+    // Windows only hear of a pointer that was there before them.
+    point((960, 1_070));
+    let started = Started::new();
+    let is_over = &AtomicBool::new(false);
+    thread::scope(|scope| {
+        let over = tasks::Over(is_over);
+        let app = started.app.clone();
+        let app = scope.spawn(move || tasks::busy(app, 10_000, is_over));
+        colors(&[(30, 92)]);
+        let window = "global.display.focus_window";
+        eval(&format!("{window}.maximize()"));
+        thread::sleep(Duration::from_secs(2));
+        // The list is 320 points wide.
+        point((200, 700));
+        // Every 4 ms, another step. The desktop notes when each of its pictures is seen.
+        let script = format!(
+            "const {{ Clutter, GLib }} = imports.gi; \
+             const steps = [1, 5, -2, 25, -13, 49]; \
+             globalThis.frtSeen = []; \
+             const start = GLib.get_monotonic_time(); \
+             const seen = global.stage.connect('after-paint', \
+                 () => globalThis.frtSeen.push(GLib.get_monotonic_time() - start)); \
+             GLib.timeout_add(GLib.PRIORITY_HIGH, 4, () => {{ \
+                 const now = GLib.get_monotonic_time(); \
+                 const step = steps[Math.floor((now - start) / 700000) % steps.length]; \
+                 globalThis.frtPointer.notify_scroll_continuous(now, 0, step, \
+                     Clutter.ScrollSource.FINGER, Clutter.ScrollFinishFlags.NONE); \
+                 if (now - start < {SECONDS}e6) return true; \
+                 global.stage.disconnect(seen); \
+                 globalThis.frtSeen.isOver = true; \
+                 return false; \
+             }}); true"
+        );
+        assert!(eval(&script).contains("(true, 'true')"));
+        thread::sleep(Duration::from_secs(SECONDS.into()));
+        let end = Instant::now() + LONG;
+        while !eval("!!globalThis.frtSeen.isOver").contains("(true, 'true')") {
+            assert!(Instant::now() < end, "the desktop does not end it");
+            thread::sleep(Duration::from_millis(100));
+        }
+        let size = eval(&format!("{window}.get_frame_rect().width"));
+        let size = size
+            .trim_matches(|it: char| !it.is_ascii_digit())
+            .to_owned();
+        let seen = eval("globalThis.frtSeen.join(' ')");
+        drop(over);
+        let seen: Vec<f64> = seen
+            .split(|it: char| !it.is_ascii_digit())
+            .filter_map(|it| it.parse().ok())
+            .collect();
+        // The first ones may be from before.
+        let seen: Vec<_> = seen.into_iter().filter(|at| *at > 1e5).collect();
+        let frames = app.join().unwrap();
+        let all = (seen[seen.len() - 1] - seen[0]) * 60.0 / 1e6 + 1.0;
+        let longest = seen.windows(2).map(|it| it[1] - it[0]).fold(0.0, f64::max) / 1e3;
+        let used = seen.len();
+        println!(
+            "{used} of {all:.0} refreshes used in a window {size}, {longest:.0} ms without a new \
+             picture, {frames} frames of the app"
+        );
+        assert!(all > f64::from(SECONDS * 59), "it moved only for a while");
+        // GNOME alone, with a square of its own that moves, misses as many: 12 of 3,595.
+        assert!(used as f64 > all * 0.99, "too many were not used");
+    });
 }

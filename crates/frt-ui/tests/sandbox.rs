@@ -229,7 +229,7 @@ fn run_workload(fonts: Vec<Vec<u8>>) -> (u64, u64, String) {
         .changed
         .iter()
         .find_map(|l| {
-            if l.scroll_range.is_some()
+            if l.parent.is_some()
                 && let LayerContent::Pixels { rgba_buffer_id, .. } = l.content
             {
                 Some(rgba_buffer_id)
@@ -247,6 +247,14 @@ fn run_workload(fonts: Vec<Vec<u8>>) -> (u64, u64, String) {
                 .expect("list buffer")
                 .pixels(),
         );
+
+    // The rows that nobody sees yet come with the next frames.
+    let mut frames = 1;
+    while driver.frame_requested() {
+        driver.on_frame(1, 0, &mut source).expect("reserve");
+        frames += 1;
+        assert!(frames < 20, "it never ends");
+    }
 
     // Toggle row 1's checkbox via a delta and verify dirty-rect update touches ONLY the list layer.
     let old_r = initial_rows[1];

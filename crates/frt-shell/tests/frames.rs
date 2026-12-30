@@ -111,8 +111,8 @@ impl Drawer {
             (0, 0)
         };
         let (x, y) = position(id, state);
-        let side = SIDE as f32;
-        let place = rect((x - from.0) as f32, (y - from.1) as f32, side, side);
+        let side = SIDE as f64;
+        let place = rect((x - from.0) as f64, (y - from.1) as f64, side, side);
         let color = color_of(id, state);
         let mut layer = if id < WRITTEN {
             pixels(id, place, self.large, [state, id, 1, 1])

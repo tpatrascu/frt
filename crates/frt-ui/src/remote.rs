@@ -17,8 +17,8 @@ use crate::layer::{self, BufferSource, LayerCommit, LayerContent, RgbaBufferId};
 use crate::render::{LayerBuffer, PixelRect, RenderError};
 use proto::pane::{Client, Event};
 use proto::{
-    Content, FontPurpose, Layer, PaneCommitReply, PaneFontReply, PaneNewBufferReply, Rect,
-    ScrollRange, Why,
+    Content, FontPurpose, Layer, PaneCommitReply, PaneFontReply, PaneNewBufferReply, Rect, Scroll,
+    Why,
 };
 
 /// From `crates/frt-shell/interfaces/pane.frt`.
@@ -206,6 +206,14 @@ impl<C: 'static> RemotePane<C> {
             }
             // Nobody has seen the pane for long, so its buffers have been emptied.
             Event::Redraw => self.driver.draw_again(),
+            Event::Scrolled {
+                frame,
+                layer,
+                offset,
+                ..
+            } => self
+                .driver
+                .follow(frame, layer::LayerId(layer.into()), offset),
             // Input comes with phase E.
             _ => {}
         }
@@ -226,7 +234,7 @@ impl<C: 'static> RemotePane<C> {
             // It is shown with a later one, because nothing of it was accepted.
             PaneCommitReply::Refused { why: Why::TooOften } => {
                 self.in_use.clear();
-                self.driver.draw_again();
+                self.driver.not_shown();
                 return Ok(());
             }
             PaneCommitReply::Refused { why } => {
@@ -243,19 +251,11 @@ impl<C: 'static> RemotePane<C> {
 
 fn to_wire(layer: &layer::Layer) -> Layer {
     let rect = |rect: masonry_core::kurbo::Rect| Rect {
-        x: rect.x0 as f32,
-        y: rect.y0 as f32,
-        width: rect.width() as f32,
-        height: rect.height() as f32,
+        x: rect.x0,
+        y: rect.y0,
+        width: rect.width(),
+        height: rect.height(),
     };
-    let scroll = layer.scroll_range.map(|range| {
-        let (min, max) = (range.min_y as f32, range.max_y.max(range.min_y) as f32);
-        ScrollRange {
-            min,
-            max,
-            current: (range.current_y as f32).clamp(min, max),
-        }
-    });
     let content = match &layer.content {
         LayerContent::Pixels {
             size,
@@ -292,7 +292,12 @@ fn to_wire(layer: &layer::Layer) -> Layer {
         order: layer.order,
         position: rect(layer.position),
         clip: layer.clip.map(rect),
-        scroll,
+        scroll: layer.scroll.map(|scroll| Scroll {
+            length: scroll.length,
+            offset: scroll.offset,
+            moved: scroll.moved,
+            row: scroll.row as f32,
+        }),
         content,
     }
 }

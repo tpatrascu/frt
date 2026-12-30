@@ -151,7 +151,7 @@ interface Pane @1 {
   event Frame(number, shown_at)                      @coalesce
   event Shown(number, at)                            @coalesce
   event Released(buffer)
-  event Scrolled(layer, offset, wanted_from, wanted_to)  @coalesce
+  event Scrolled(frame, layer, offset, wanted_from, wanted_to)
 
   // Input. Each event names the frame that was visible then
   event Pointer(frame, kind, x, y, buttons, modifiers, wheel)
@@ -184,7 +184,7 @@ interface Pane @1 {
 | **D1** | **Wayland directly with `wayland-client`,** our own loop | 10 protocols, of which we use a small part. The loop of `frt-ipc` can wait for one more handle | `smithay-client-toolkit`. Less code for windows, but a second loop and more dependencies in a trusted program |
 | **D2** | **We draw the frame of the window ourselves.** The row of tabs is the title bar | GNOME offers nothing else | None on GNOME |
 | **D3** | **A moved layer always reports one changed pixel** | Without it, GNOME did not draw in my trial. Costs nothing measurable | Hand over the whole layer. Four times the work for the desktop |
-| **D4** | **A list has one buffer that is used in a circle.** If the end is reached, drawing goes on at the beginning. It is shown with two subsurfaces where the seam is visible | New rows are drawn only where nobody looks. No second copy of 22 MB, at 4K of 95 MB, and nothing has to be moved | Two buffers and copying. Simpler, twice the memory. This is the fallback if GNOME holds buffers for too long |
+| **D4** | **A list has one buffer that is used in a circle.** If the end is reached, drawing goes on at the beginning. It is shown with two subsurfaces where the seam is visible | New rows are drawn only where nobody looks. No second copy of 22 MB, at 4K of 95 MB, and nothing has to be moved | Two buffers and copying. Simpler, twice the memory. This is the fallback if GNOME holds buffers for too long. **Built instead: several buffers per list** ([why](ui_u2_results.md#d--scrolling)) |
 | **D5** | **Our own controls are drawn with `frt-ui`,** in the same process | One toolkit, and we use it ourselves before others do | GTK. Many libraries in a trusted program |
 | **D6** | **The UI service gets connections to the message bus from the broker,** through its channel, and `accesskit_unix` is changed to accept them | The sandbox stays without new connections. The change is small and useful for others, so we offer it to the project | Allow Unix sockets. Then a UI service that was taken over could talk to every service of the desktop |
 | **D7** | **Fonts are mapped files,** read-only, handed out by the UI service: one for text, one for code, emoji, and others only when an app needs their letters | The memory exists once for all apps | Copies in each app, as in U1 |
@@ -233,12 +233,12 @@ interface Pane @1 {
 ## 8. D — Scrolling
 
 1. **First check whether one buffer is enough** ([D4](#4-decisions)): how long does GNOME hold it after a commit, and does writing into the invisible part disturb the visible one?
-2. **`scroll.rs`** moves the visible part with wheel, touchpad or bar, within `scroll_range`, in every frame and without asking the app. Touchpads go on by themselves for a while, as in other programs.
+2. **`scroll.rs`** moves the visible part with wheel, touchpad or bar, within the length that the app has named, in every frame and without asking the app. Touchpads go on by themselves for a while, as in other programs.
 3. **Reserve:** one screen above and one below. If less than half of a screen is left in the direction of moving, the app gets `Scrolled` with the range that it should draw. It draws only what is missing.
 4. **If the app is too slow,** scrolling goes on, and the missing part shows the background of the list with grey lines instead of text. When rows arrive, they appear in place. The list never jumps back.
 5. **Jumping** with the bar, or to an end: the app gets the new position at once. The old rows stay for at most 50 ms, then the grey lines.
 6. **Rows that are added or removed above** move the list so that the visible rows stay. The app sends the new offset with the commit (`KeyedList` has it already).
-7. **The bar** is drawn by us, from `scroll_range`.
+7. **The bar** is drawn by us, from this length.
 8. Every movement reports one pixel ([D3](#4-decisions)).
 
 **Exit check.** 10,000 rows, 60 s of scrolling at different speeds, while the app computes for 300 ms of every second: every frame of the display is used, except at most 1 in 1,000. A slow, simple program draws the same list for 100 random positions, and the pictures are equal.
@@ -322,7 +322,7 @@ interface Pane @1 {
    | 5 | Give a click the number of the newest frame instead of the visible one |
    | 6 | Check a rectangle with 32 bits, so that it overflows |
    | 7 | Commit layers one by one |
-   | 8 | Write into the visible part of the circular buffer |
+   | 8 | Use a page of a list again while it is visible |
    | 9 | Jump back when rows arrive late |
    | 10 | Keep a popup after the focus has left |
    | 11 | Tell an app that the clipboard has changed |
@@ -380,7 +380,7 @@ tests/desk/run.sh                                                         # from
 | --- | --- | --- |
 | Other surprises like the one with the moved layer, on real graphics cards | C, D, J | The laptop is needed early: a short trial after phase D, not only at the end |
 | Many subsurfaces are slow or flicker while the size changes | C | Fewer layers: everything that does not scroll goes into one |
-| Fractional scales leave a line at the seam of the circular buffer | D | The seam always lies between two rows. Otherwise two buffers |
+| Fractional scales leave a line between two pages of a list | D | Two pages lie over each other by two points |
 | The step is large. It has more parts than any before | All | A to E are useful alone. F to H can be results of their own |
 | A change in GNOME breaks something | Later | `tests/desk` runs with whatever version is installed |
 | Pairing is cryptography of our own | G | The usual order (first commit, then reveal), and the [review by a specialist](../specs/frt_sync.md#4-keys) before real use |

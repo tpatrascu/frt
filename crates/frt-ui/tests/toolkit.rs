@@ -683,10 +683,9 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
         HostConfig::new(width, height, load_test_fonts()),
     );
     let frame_state = FrameStateStore::new();
-    let mut dirty = DirtyRectTracker::new();
 
     // Initial materialize + first draw.
-    list.sync_with_table(&live, Some(&snap_summary), &frame_state, &mut host, None);
+    list.sync_with_table(&live, Some(&snap_summary), &frame_state, &mut host);
     let _ = host.redraw_if_needed().expect("initial draw");
     assert!(!host.needs_redraw());
     let _ = host.take_signals();
@@ -719,13 +718,7 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
 
     let ls0 = list.stats();
     let hs0 = host.stats();
-    let touched = list.sync_with_table(
-        &live,
-        Some(&offscreen_sum),
-        &frame_state,
-        &mut host,
-        Some((&mut dirty, width, height)),
-    );
+    let touched = list.sync_with_table(&live, Some(&offscreen_sum), &frame_state, &mut host);
     let lsd = list.stats().delta_since(ls0);
     let hsd = host.stats().delta_since(hs0);
     assert_eq!(touched, 0);
@@ -736,17 +729,10 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
     assert_eq!(hsd.redraw_calls, 0);
     assert!(!host.needs_redraw());
     assert!(host.redraw_if_needed().is_none());
-    assert!(dirty.is_empty());
 
     // 2. Scroll to row 500 (key 1_500) + fractional offset 12 px, then insert 500 rows ABOVE
     // (keys 0..500): visible keys and their exact pixel offsets MUST NOT JUMP!
-    list.scroll_to_px(
-        500.0 * row_height + 12.0,
-        &live,
-        &frame_state,
-        &mut host,
-        None,
-    );
+    list.scroll_to_px(500.0 * row_height + 12.0, &live, &frame_state, &mut host);
     let _ = host.redraw_if_needed();
     let before_visible = list.visible_rows_in_viewport();
     assert_eq!(before_visible[0], (1_500, -12.0));
@@ -761,13 +747,7 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
         .expect("insert 500 above");
 
     let hs0 = host.stats();
-    list.sync_with_table(
-        &live,
-        Some(&insert_sum),
-        &frame_state,
-        &mut host,
-        Some((&mut dirty, width, height)),
-    );
+    list.sync_with_table(&live, Some(&insert_sum), &frame_state, &mut host);
     let after_visible = list.visible_rows_in_viewport();
     assert_eq!(
         after_visible, before_visible,
@@ -789,7 +769,7 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
     let del_sum = live
         .apply_bundle(delta_many(4, &[(Some(row_1500), None)]))
         .expect("delete anchor");
-    list.sync_with_table(&live, Some(&del_sum), &frame_state, &mut host, None);
+    list.sync_with_table(&live, Some(&del_sum), &frame_state, &mut host);
     let _ = host.redraw_if_needed();
     let after_del = list.visible_rows_in_viewport();
     assert!(
@@ -802,7 +782,7 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
     // pool size MUST remain small and bounded while recycling thousands of slots!
     let mut pos = 0usize;
     while pos < live.len() {
-        list.scroll_to_row(pos, &live, &frame_state, &mut host, None);
+        list.scroll_to_row(pos, &live, &frame_state, &mut host);
         let _ = host.redraw_if_needed();
         pos += 200;
     }
@@ -811,7 +791,6 @@ fn keyed_list_10k_rows_offscreen_zero_work_recycling_and_anchor_stability() {
         &live,
         &frame_state,
         &mut host,
-        None,
     );
     let _ = host.redraw_if_needed();
 
@@ -886,7 +865,7 @@ fn keyed_list_pins_focused_row_across_5000_row_scroll_and_preserves_cursor() {
     );
     let frame_state = FrameStateStore::new();
 
-    list.sync_with_table(&live, Some(&snap), &frame_state, &mut host, None);
+    list.sync_with_table(&live, Some(&snap), &frame_state, &mut host);
     let _ = host.redraw_if_needed();
 
     // Focus row 10's TextArea, edit text and place caret at byte 6.
@@ -905,7 +884,7 @@ fn keyed_list_pins_focused_row_across_5000_row_scroll_and_preserves_cursor() {
     assert_eq!(host.focused_widget(), Some(area_id));
 
     // Scroll 5,000 rows away! Row 10 MUST stay pinned (not recycled) and keep focus.
-    list.scroll_to_row(5_000, &live, &frame_state, &mut host, None);
+    list.scroll_to_row(5_000, &live, &frame_state, &mut host);
     let _ = host.redraw_if_needed();
 
     assert_eq!(
@@ -932,7 +911,7 @@ fn keyed_list_pins_focused_row_across_5000_row_scroll_and_preserves_cursor() {
 
     // Scroll all the way back to row 0: row 10 returns with the EXACT same WidgetId, focus,
     // text, and caret at byte 6!
-    list.scroll_to_row(0, &live, &frame_state, &mut host, None);
+    list.scroll_to_row(0, &live, &frame_state, &mut host);
     let _ = host.redraw_if_needed();
 
     assert_eq!(list.row_widget_id(&target_key), Some(orig_row_widget));
@@ -1553,6 +1532,8 @@ fn frame_driver_cancelling_changes_and_offscreen_edits_emit_no_frame() {
     driver.notify_changed();
     let _ = driver.on_frame(1, 0, &mut source).expect("frame 1");
 
+    reserve(&mut driver, &mut source);
+
     // 1. Two opposite commits that cancel out (toggle done false -> true -> false on row 0).
     let r0 = rows[0];
     let r0_flip = TaskRow {
@@ -1699,6 +1680,23 @@ fn frame_driver_background_prepared_update_commits_atomically() {
 
 // ---- Phase E: LayerCommit tests ----
 
+/// The rows that a list draws before anybody sees them come with the frames after the first one.
+fn reserve<C: 'static>(
+    driver: &mut frt_ui::FrameDriver<C>,
+    source: &mut frt_ui::CoalescingFrameSource,
+) -> Vec<frt_ui::Layer> {
+    let mut layers = Vec::new();
+    let mut frames = 0;
+    while driver.frame_requested() {
+        let frame_no = driver.last_frame_no().unwrap_or(0);
+        let more = driver.on_frame(frame_no, 0, source).expect("reserve");
+        layers.extend(more.into_iter().flat_map(|it| it.commit.changed));
+        frames += 1;
+        assert!(frames < 20, "it never ends");
+    }
+    layers
+}
+
 fn rects_overlap(a: masonry_core::kurbo::Rect, b: masonry_core::kurbo::Rect) -> bool {
     let ix0 = a.x0.max(b.x0);
     let iy0 = a.y0.max(b.y0);
@@ -1791,10 +1789,11 @@ fn layer_commit_header_10k_list_external3d_dirty_row_resize_and_a11y() {
         "AccessKit must remain None when screen reader is inactive"
     );
     assert_eq!(driver.host().stats().accessibility_passes, 0);
+    let of_pane = f1.commit.changed.iter().filter(|it| it.parent.is_none());
     assert_eq!(
-        f1.commit.changed.len(),
+        of_pane.count(),
         3,
-        "expected chrome + list + External3D layers, got {:?}",
+        "expected chrome, a list and External3D, got {:?}",
         f1.commit.changed
     );
 
@@ -1808,7 +1807,7 @@ fn layer_commit_header_10k_list_external3d_dirty_row_resize_and_a11y() {
         .commit
         .changed
         .iter()
-        .find(|l| l.scroll_range.is_some())
+        .find(|l| l.scroll.is_some())
         .expect("scrollable list layer");
     let ext_layer = f1
         .commit
@@ -1822,23 +1821,29 @@ fn layer_commit_header_10k_list_external3d_dirty_row_resize_and_a11y() {
     assert!(!rects_overlap(chrome.position, ext_layer.position));
     assert!(!rects_overlap(list_layer.position, ext_layer.position));
 
-    // Verify the list layer has a 3-screen scrollable buffer & non-empty scroll_range.
-    let list_layer_id = list_layer.id;
-    let LayerContent::Pixels {
-        size: (list_buf_w, list_buf_h),
-        ..
-    } = list_layer.content
-    else {
-        panic!("list layer must be Pixels");
-    };
-    assert!(list_buf_w >= 1200);
+    // The list is one layer that the user moves, with its rows in pages within it.
+    let scroll = list_layer.scroll.expect("scroll");
+    assert_eq!((scroll.length, scroll.offset), (10_000.0 * row_height, 0.0));
+    let list_id = list_layer.id;
+    let mut end = 0.0;
+    for page in f1
+        .commit
+        .changed
+        .iter()
+        .filter(|layer| layer.parent == Some(list_id))
+    {
+        assert!(page.position.y0 <= end, "a gap at {end}");
+        end = page.position.y1;
+    }
     assert!(
-        f64::from(list_buf_h) > list_layer.position.height() * 2.0,
-        "list layer buffer should hold ~3 screens (got {list_buf_h} vs viewport {})",
-        list_layer.position.height()
+        end >= list_layer.position.height(),
+        "rows are missing after {end}"
     );
-    let sr = list_layer.scroll_range.expect("scroll range");
-    assert!(sr.max_y > sr.min_y);
+    // The reserve comes later, and then nothing more.
+    for page in reserve(&mut driver, &mut source) {
+        end = end.max(page.position.y1);
+    }
+    assert!(end >= 2.0 * list_layer.position.height(), "{end}");
 
     let ext_rect_1080p = ext_layer.position;
 
@@ -1881,7 +1886,7 @@ fn layer_commit_header_10k_list_external3d_dirty_row_resize_and_a11y() {
         "toggling one visible checkbox must emit ONLY the list layer, got {:?}",
         f2.commit.changed
     );
-    assert_eq!(f2.commit.changed[0].id, list_layer_id);
+    assert_eq!(f2.commit.changed[0].parent, Some(list_id));
     let LayerContent::Pixels { changed_areas, .. } = &f2.commit.changed[0].content else {
         panic!("expected Pixels list layer");
     };

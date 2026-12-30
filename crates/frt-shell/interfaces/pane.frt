@@ -10,10 +10,10 @@ type BufferId = u32
 type FrameId = u64
 
 record Rect {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
 }
 
 record PixelRect {
@@ -23,11 +23,19 @@ record PixelRect {
     height: u32,
 }
 
-// How far the UI service can move a layer without asking the app.
-record ScrollRange {
-    min: f32,
-    max: f32,
-    current: f32,
+// The user moves what is in this layer, without asking the app. The layers in it have their places from
+// the beginning of the content, and are visible only within this one. Where one is missing, there are
+// grey lines.
+record Scroll {
+    // From the beginning of the content to its end.
+    length: f64,
+    // Where a new layer begins. Afterwards, only the user and `moved` change it.
+    offset: f64,
+    // How far the app has moved the content since its last commit, for example because there are new
+    // rows above the visible ones.
+    moved: f64,
+    // The distance of the grey lines.
+    row: f32,
 }
 
 union Content {
@@ -48,7 +56,7 @@ record Layer {
     position: Rect,
     // Nothing outside of it is visible. From the corner of the parent as well.
     clip: Rect?,
-    scroll: ScrollRange?,
+    scroll: Scroll?,
     content: Content,
 }
 
@@ -158,8 +166,10 @@ interface Pane @1 {
     // Nobody has seen the pane for long, and all of its buffers are empty now. The next commit has
     // everything in it.
     event Redraw() @coalesce
-    // The user has moved a layer. The app draws the rows between these two places next.
-    event Scrolled(layer: LayerId, offset: f32, wanted_from: f32, wanted_to: f32) @coalesce
+    // The user has moved the content of a layer. The app draws what is between these two places next, and
+    // what is visible first. All of them count for the content as it was in this frame, which is the last
+    // one that the UI service knew. If the app has moved the content since then, it adds that.
+    event Scrolled(frame: FrameId, layer: LayerId, offset: f64, wanted_from: f64, wanted_to: f64)
 
     event Pointer(frame: FrameId, kind: PointerKind, x: f32, y: f32, buttons: u8, modifiers: Modifiers)
     // `key` has the name that the web uses for it.

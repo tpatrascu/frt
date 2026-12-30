@@ -417,7 +417,7 @@ impl CpuLayerRenderer {
 
         self.ensure_context(w16, h16);
         let bounds = Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
-        self.record_scene_culled(scene, scene_transform, bounds)?;
+        self.record_scene_culled(scene, scene_transform, None, bounds)?;
 
         let ctx = self.ctx.as_mut().expect("context initialized");
         ctx.flush();
@@ -455,6 +455,30 @@ impl CpuLayerRenderer {
         dirty_rects: &[PixelRect],
         buffer: &mut LayerBuffer,
     ) -> Result<RasterResult, RenderError> {
+        self.render_parts(scene, scene_transform, None, dirty_rects, buffer)
+    }
+
+    /// The same, but only what is in a list, and also what is outside of its visible part. In pixels of
+    /// the buffer, that part is `list`.
+    pub(crate) fn render_list(
+        &mut self,
+        scene: &Scene,
+        scene_transform: Affine,
+        list: Rect,
+        dirty_rects: &[PixelRect],
+        buffer: &mut LayerBuffer,
+    ) -> Result<RasterResult, RenderError> {
+        self.render_parts(scene, scene_transform, Some(list), dirty_rects, buffer)
+    }
+
+    fn render_parts(
+        &mut self,
+        scene: &Scene,
+        scene_transform: Affine,
+        list: Option<Rect>,
+        dirty_rects: &[PixelRect],
+        buffer: &mut LayerBuffer,
+    ) -> Result<RasterResult, RenderError> {
         let w = buffer.width();
         let h = buffer.height();
         if w == 0 || h == 0 {
@@ -478,7 +502,8 @@ impl CpuLayerRenderer {
             });
         }
 
-        if dirty_rects.len() == 1
+        if list.is_none()
+            && dirty_rects.len() == 1
             && dirty_rects[0].x0 == 0
             && dirty_rects[0].y0 == 0
             && dirty_rects[0].x1 == w
@@ -525,7 +550,7 @@ impl CpuLayerRenderer {
 
             // Record only commands intersecting `clamped`, keeping their exact layer coordinates
             // so path flattening and glyph AA match a full-layer render bit-for-bit.
-            self.record_scene_culled(scene, scene_transform, clamped.to_rect())?;
+            self.record_scene_culled(scene, scene_transform, list, clamped.to_rect())?;
 
             let byte_len = usize::from(rw16) * usize::from(rh16) * 4;
             self.scratch.resize(byte_len, 0);
@@ -582,6 +607,7 @@ impl CpuLayerRenderer {
         &mut self,
         scene: &Scene,
         scene_transform: Affine,
+        list: Option<Rect>,
         cull_rect: Rect,
     ) -> Result<(), RenderError> {
         let ctx = self.ctx.as_mut().expect("context initialized");
@@ -599,7 +625,13 @@ impl CpuLayerRenderer {
             group_layers: Vec::new(),
         };
         let mut sink = CullingSink::new(&mut backend, cull_rect, &mut self.glyph_scratch);
-        replay_transformed(scene, &mut sink, scene_transform);
+        match list {
+            None => replay_transformed(scene, &mut sink, scene_transform),
+            Some(list) => {
+                let mut sink = ListSink::new(&mut sink, list, cull_rect);
+                replay_transformed(scene, &mut sink, scene_transform);
+            }
+        }
         if let Some(err) = backend.error.take() {
             return Err(err);
         }
@@ -1231,6 +1263,132 @@ impl<S: PaintSink> PaintSink for CullingSink<'_, S> {
             }
         }
         self.inner.blurred_rounded_rect(draw);
+    }
+}
+
+/// Lets only through what is in a list, which it knows by its clip, and leaves that clip out. So rows are
+/// drawn before they are visible.
+struct ListSink<'a, S: PaintSink> {
+    inner: &'a mut S,
+    list: Rect,
+    /// Large enough for whatever is drawn now.
+    all: Rect,
+    /// For each clip and group, whether it was let through.
+    clips: Vec<bool>,
+    groups: Vec<bool>,
+    /// How many clips there are up to that of the list. Zero outside of it.
+    inside: usize,
+}
+
+impl<'a, S: PaintSink> ListSink<'a, S> {
+    fn new(inner: &'a mut S, list: Rect, drawn: Rect) -> Self {
+        Self {
+            inner,
+            list,
+            all: drawn.inflate(8.0, 8.0),
+            clips: Vec::new(),
+            groups: Vec::new(),
+            inside: 0,
+        }
+    }
+
+    fn is_list(&self, clip: &ClipRef<'_>) -> bool {
+        let ClipRef::Fill {
+            transform, shape, ..
+        } = clip
+        else {
+            return false;
+        };
+        let place = transform.transform_rect_bbox(CullingSink::<S>::geometry_bounds(shape));
+        let list = self.list;
+        [
+            place.x0 - list.x0,
+            place.y0 - list.y0,
+            place.x1 - list.x1,
+            place.y1 - list.y1,
+        ]
+        .iter()
+        .all(|far| far.abs() < 0.05)
+    }
+}
+
+impl<S: PaintSink> PaintSink for ListSink<'_, S> {
+    fn push_context(&mut self, context: ContextRef<'_>) {
+        self.inner.push_context(context);
+    }
+
+    fn pop_context(&mut self) {
+        self.inner.pop_context();
+    }
+
+    fn push_clip(&mut self, clip: ClipRef<'_>) {
+        let is_list = self.is_list(&clip);
+        let passes = self.inside > 0 && !is_list;
+        self.clips.push(passes);
+        if is_list && self.inside == 0 {
+            self.inside = self.clips.len();
+        }
+        if passes {
+            self.inner.push_clip(clip);
+        }
+    }
+
+    fn pop_clip(&mut self) {
+        if self.clips.len() == self.inside {
+            self.inside = 0;
+        }
+        if self.clips.pop().unwrap_or(false) {
+            self.inner.pop_clip();
+        }
+    }
+
+    fn push_group(&mut self, group: GroupRef<'_>) {
+        self.groups.push(self.inside > 0);
+        if self.inside > 0 {
+            self.inner.push_group(group);
+        }
+    }
+
+    fn pop_group(&mut self) {
+        if self.groups.pop().unwrap_or(false) {
+            self.inner.pop_group();
+        }
+    }
+
+    fn fill(&mut self, mut draw: FillRef<'_>) {
+        if self.inside == 0 {
+            // A colour behind the whole list is also behind the rows that are not visible yet.
+            let place = draw
+                .transform
+                .transform_rect_bbox(CullingSink::<S>::geometry_bounds(&draw.shape));
+            let is_plain = matches!(draw.brush.as_raster(), Some(Brush::Solid(_)))
+                && matches!(draw.shape, GeometryRef::Rect(_));
+            let list = self.list.inflate(-0.05, -0.05);
+            if !is_plain || place.union(list) != place {
+                return;
+            }
+            draw.transform = Affine::IDENTITY;
+            draw.shape = GeometryRef::Rect(self.all);
+        }
+        self.inner.fill(draw);
+    }
+
+    fn stroke(&mut self, draw: StrokeRef<'_>) {
+        if self.inside > 0 {
+            self.inner.stroke(draw);
+        }
+    }
+
+    fn glyph_run(&mut self, draw: GlyphRunRef<'_>, glyphs: &mut dyn Iterator<Item = Glyph>) {
+        if self.inside > 0 {
+            self.inner.glyph_run(draw, glyphs);
+        }
+    }
+
+    fn blurred_rounded_rect(&mut self, draw: BlurredRoundedRect) {
+        if self.inside > 0 {
+            self.inner.blurred_rounded_rect(draw);
+        }
     }
 }
 
