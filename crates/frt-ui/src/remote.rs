@@ -9,16 +9,19 @@ use std::time::Instant;
 
 use frt_ipc::staging::WritableStaging;
 use frt_ipc::{AppChannel, CallError, Error};
+use masonry_core::accesskit::{NodeId, TreeUpdate};
 use masonry_core::core::{KeyboardEvent, SubwindowId, TextEvent, WidgetId, WindowEvent};
 use masonry_core::dpi::PhysicalSize;
 use masonry_core::kurbo::{Point, Size};
 
+use crate::access;
 use crate::binding::CommandOutbox;
 use crate::frame::{FrameDriver, FrameError, FrameSource};
 use crate::heard::{self, Received};
 use crate::host::Font;
 use crate::layer::{self, BufferSource, InPopup, LayerCommit, LayerContent, RgbaBufferId};
 use crate::render::{LayerBuffer, PixelRect, RenderError};
+use proto::PaneAccessTreeReply;
 use proto::pane::{Client, Event};
 use proto::{
     Content, Cursor, FontPurpose, Layer, PaneCommitReply, PaneCopyReply, PaneDragReply,
@@ -94,6 +97,9 @@ impl BufferSource for SharedBuffers {
     }
 }
 
+/// More than any pane needs to describe itself.
+pub(crate) const MAX_CONTENT: usize = 16 * 1024 * 1024;
+
 /// A menu that the UI service shows in a window of its own.
 struct Popup {
     id: u32,
@@ -125,6 +131,8 @@ pub struct RemotePane<C: 'static> {
     popups: Vec<Popup>,
     /// Overlays that have a popup, or did not get one and are drawn in the pane.
     placed: HashSet<SubwindowId>,
+    /// There is a screen reader.
+    is_described: bool,
     /// What the UI service knows.
     cursor: Cursor,
     text: Option<(masonry_core::kurbo::Rect, Purpose)>,
@@ -147,6 +155,7 @@ impl<C: 'static> RemotePane<C> {
             purposes: HashMap::new(),
             popups: Vec::new(),
             placed: HashSet::new(),
+            is_described: false,
             cursor: Cursor::Arrow,
             text: None,
             started: Instant::now(),
@@ -168,6 +177,7 @@ impl<C: 'static> RemotePane<C> {
         self.in_use.clear();
         self.popups.clear();
         self.placed.clear();
+        self.describe(false);
         (self.cursor, self.text) = (Cursor::Arrow, None);
     }
 
@@ -222,6 +232,9 @@ impl<C: 'static> RemotePane<C> {
             self.is_asked = false;
             if let Some(output) = self.driver.on_frame(number, shown_at_ns, source)? {
                 self.commit(output.commit)?;
+                if let Some(update) = output.a11y {
+                    self.say(&update)?;
+                }
             }
         }
         self.forget_popups()?;
@@ -361,8 +374,19 @@ impl<C: 'static> RemotePane<C> {
                 let at = Point::new(x.into(), y.into());
                 self.received.extend(Received::new(kind, Some(at), content));
             }
-            // Screen readers come with phase H.
-            _ => {}
+            Event::Shown { .. } => {}
+            Event::AccessWanted { wanted } => self.describe(wanted),
+            Event::AccessAction {
+                node,
+                act,
+                text,
+                number,
+                selection,
+            } => {
+                if let Some(request) = access::request(node, &act, text, number, selection) {
+                    self.driver.on_access_event(request, &mut self.outbox);
+                }
+            }
         }
     }
 
@@ -496,6 +520,39 @@ impl<C: 'static> RemotePane<C> {
         let done = done.map_err(|err| self.failed(err))?;
         client.free_buffer(buffer).map_err(|err| self.failed(err))?;
         Ok(done == PaneDragReply::Ok)
+    }
+
+    fn describe(&mut self, wanted: bool) {
+        // Without a screen reader before and now, nothing is to be done.
+        if wanted || self.is_described {
+            self.is_described = wanted;
+            self.driver.describe(wanted);
+        }
+    }
+
+    /// Tell the UI service what a screen reader says.
+    fn say(&mut self, update: &TreeUpdate) -> Result<(), PaneError> {
+        let secret = (self.purposes.iter())
+            .filter(|(_, purpose)| **purpose == Purpose::Password)
+            .map(|(widget, _)| NodeId::from(*widget));
+        let scale = self.driver.host().scale_factor();
+        let bytes = access::encode(update, scale, &secret.collect());
+        let why = match bytes.map(|bytes| self.fill(&bytes)).transpose()?.flatten() {
+            None => "it is too large".into(),
+            Some((client, buffer, length)) => {
+                let said = client.access_tree(buffer, length);
+                let said = said.map_err(|err| self.failed(err))?;
+                client.free_buffer(buffer).map_err(|err| self.failed(err))?;
+                match said {
+                    PaneAccessTreeReply::Ok => return Ok(()),
+                    PaneAccessTreeReply::Refused { why } => why,
+                }
+            }
+        };
+        // The pane still works for everybody else.
+        eprintln!("a screen reader cannot read this pane: {why}");
+        self.describe(false);
+        Ok(())
     }
 
     /// A buffer with this content. An app cannot send a handle, so large contents go this way.

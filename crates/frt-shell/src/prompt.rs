@@ -69,7 +69,19 @@ struct Page {
     controls: Vec<(Control, Exact)>,
     /// From the left end of the row with the buttons.
     words: Vec<(Word, &'static str, Exact)>,
+    /// All texts from the top to the bottom, each as a whole. Some belong to a control.
+    said: Vec<Said>,
     height: f64,
+}
+
+/// A text on the page, for whoever cannot see it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Said {
+    pub text: String,
+    pub is_heading: bool,
+    pub control: Option<Control>,
+    /// In the window, even if it is scrolled away.
+    pub place: Exact,
 }
 
 /// The width of a text with this size, in bold letters or not.
@@ -245,6 +257,7 @@ impl Writer<'_, '_> {
     fn text(&mut self, left: f64, text: &[Span], size: f32, color: Color) {
         let width = (self.width - left - INSET).max(1.0);
         let height = if size > TEXT { LINE + 6.0 } else { LINE };
+        let start = self.page.height;
         for line in wrap(text, size, width, self.measure) {
             let top = self.page.height;
             for (at, (text, bold)) in line {
@@ -260,6 +273,12 @@ impl Writer<'_, '_> {
             }
             self.page.height += height;
         }
+        self.page.said.push(Said {
+            text: text.iter().map(|(text, _)| text.as_str()).collect(),
+            is_heading: text.iter().all(|(_, is_bold)| *is_bold),
+            control: None,
+            place: Exact::new(left, start, self.width - INSET, self.page.height),
+        });
     }
 
     fn line(&mut self, text: &str) {
@@ -296,6 +315,9 @@ impl Writer<'_, '_> {
         self.space(4.0);
         let place = Exact::new(left, top, self.width - INSET, self.page.height);
         self.page.controls.push((control, place));
+        if let Some(said) = self.page.said.last_mut() {
+            (said.control, said.place) = (Some(control), place);
+        }
     }
 
     /// Those among which the user can choose for a line.
@@ -430,7 +452,7 @@ impl Question {
         }
     }
 
-    fn is_on(&self, control: Control) -> bool {
+    pub fn is_on(&self, control: Control) -> bool {
         let line = |number| self.chosen.get(&number);
         match control {
             Control::Item(number) => line(number).is_some_and(|it| it.is_on),
@@ -569,6 +591,38 @@ impl Question {
             found.map(|(_, area)| *area - Vec2::new(0.0, self.offset))
         });
         found.map(|area| area + Vec2::new(place.x.into(), place.y.into()))
+    }
+
+    /// Everything on the page, with the buttons at the end.
+    pub fn said(&self) -> Vec<Said> {
+        let Some(page) = &self.page else {
+            return vec![];
+        };
+        let place = self.place();
+        let corner = Vec2::new(place.x.into(), f64::from(place.y) - self.offset);
+        let texts = page.said.iter().map(|said| Said {
+            place: said.place + corner,
+            ..said.clone()
+        });
+        let words = page.words.iter().map(|(word, text, _)| {
+            let control = Control::Word(*word);
+            Said {
+                text: (*text).to_owned(),
+                is_heading: false,
+                control: Some(control),
+                place: self.place_of(control).unwrap_or_default(),
+            }
+        });
+        texts.chain(words).collect()
+    }
+
+    pub fn focus(&self) -> Option<Control> {
+        self.focus
+    }
+
+    /// The user has heard all of it, which is as good as seeing it.
+    pub fn was_read(&mut self) {
+        self.seen = self.seen.max(self.height());
     }
 
     /// What is at a place of the window.

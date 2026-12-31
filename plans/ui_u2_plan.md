@@ -4,7 +4,7 @@
 - **Depends on:** phases A to E: U1, B3 and [S2](store_s2_plan.md). Phase F: the [contract of B4](broker_b4_plan.md#31-the-contract-with-the-ui-service). Phase G: [Y3](sync_y3_plan.md#31-what-other-plans-can-build-on) and [phase B of Y4](sync_y4_plan.md#6-b--names-of-people-and-spaces)
 - **Overlaps:** phase A adds `shell.frt` to the broker, together with B4. Phase G changes `frt-net` and `frt-sync` for pairing, so not at the same time as Y4
 - **Results:** record them in `ui_u2_results.md` in this directory
-- **Decisions:** [D1 to D11](#4-decisions) were accepted on 2026-12-29. D2, D4 and D6 change what the spec says
+- **Decisions:** [D1 to D11](#4-decisions) were accepted on 2026-12-29. D2, D4 and D6 change what the spec says. [Phase H](ui_u2_results.md#h--screen-readers) gives the UI service only one of the two connections of D6
 - **Waiting on you:** a laptop with a battery and GNOME for [phase J](#14-j--measure-and-decide). This computer is a virtual machine without power sensors
 
 ## 1. Goal

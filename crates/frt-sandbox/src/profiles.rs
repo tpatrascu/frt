@@ -861,6 +861,13 @@ pub const UI_EXTRA_ENTRIES: &[SyscallEntry] = &[
         SyscallRule::Allow,
         "Read the clipboard, which the other program writes into a pipe",
     ),
+    entry(
+        libc::SYS_epoll_pwait,
+        "epoll_pwait",
+        SyscallGroup::Waiting,
+        SyscallRule::Allow,
+        "Wait for screen readers: the library for their bus does not use `epoll_wait`",
+    ),
 ];
 
 /// Additional system calls permitted for [`Profile::Sync`] beyond [`Profile::App`].

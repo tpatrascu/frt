@@ -1,6 +1,6 @@
 # Results: UI service with windows, tabs and panes (U2)
 
-Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to F, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
+Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to F and H, menus of the toolkit, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
 
 ## What GNOME does
 
@@ -379,6 +379,87 @@ Menus of `frt-ui` are popups of the UI service now. Before, nobody answered when
 One more was not found: without our own loop that closed the menu when the pane lost the keyboard. Masonry does that already, so the loop is gone.
 
 **Open:** the options of a `Selector` are fixed when it is built, and Masonry does not move through them with the arrow keys.
+
+## H — Screen readers
+
+New: `reader.rs` in `frt-broker` (whether there is a screen reader, and where), `access.rs` in `frt-ui` (what an app says about its elements), `elements.rs` in `frt-shell` (checks that) and `access.rs` in `frt-shell` (our own elements, and everything together). [`third_party/accesskit_unix`](../third_party/accesskit_unix/README.md) is the changed library.
+
+| Exit check | Result |
+| --- | --- |
+| A test program asks the desktop's interface for screen readers and finds window, tab, pane, list and row 9,000 by its name, presses its button, and the command arrives | Passed: `a_screen_reader_finds_a_row_far_away_and_presses_its_button`. Nobody had drawn this row before, so it has no button at first. The test scrolls to it, which screen readers do as well |
+| Without a screen reader, no tree is made | Passed: `without_a_screen_reader_no_tree_is_made`. The app hears nothing of it, and whatever it says is refused |
+
+More than the exit check asks for:
+
+- **The whole path on GNOME:** the desktop's own service (`at-spi-bus-launcher`), the real broker, the locked UI service and a locked app. The reader comes, the UI service crashes and gets a new connection, the reader goes and comes back, and closes the pane.
+- **After the reader has gone,** neither the UI service nor the app wakes up during ten seconds. The broker sleeps for a whole minute next to a bus without a screen reader.
+- **A question of the broker** can be heard and answered, with the same half second in which nothing counts. The apps in this window are silent meanwhile.
+- **3,000 random apps** with 12 updates each, half of them spoiled, against the real library: 22,449 were taken, 13,551 refused, and the library never ended.
+- **A field can be written into,** and nobody hears a password: only how many letters it has.
+
+**Found by these tests, and corrected:**
+
+| What was wrong | Now |
+| --- | --- |
+| **The sandbox refused `epoll_pwait`,** with which the library for the bus waits. No screen reader heard anything, and one thread of the UI service never slept | The UI service may use it. It does the same as `epoll_wait`, with a signal mask that each program may set anyway. That makes five calls more than an app has |
+| **An app could stop the UI service for good:** the library moves through a text without end if an empty piece is followed by another one | Such a tree is refused |
+| **An app could end the UI service** with a tree whose root is a piece of text | It is refused |
+| For each row, the library counted all rows before it. With 10,000 rows, that was not done after a minute (debug build) | Our copy counts once for all elements that come together. The whole test takes 2.6 s |
+| The library for the bus opens connections on a thread that then wakes up twice a second, forever | The broker opens them itself |
+| Masonry ignores a text that a screen reader writes into a field | `MasonryHost` replaces it like something that was pasted, so the app hears of it |
+| `tests/desk/run.sh` did not build `frt-net`, and worked only where it was there already | It builds all programs |
+
+| Decided while building | Why |
+| --- | --- |
+| **The UI service gets only one connection,** to the bus of the screen readers. [D6](ui_u2_plan.md#4-decisions) wanted the session bus as well | The broker watches the session bus, so the UI service has nothing to do there. If somebody takes it over, no other service of the desktop is in reach |
+| Our tabs, pages and questions are described by hand, and not by Masonry as the plan says | We paint them ourselves since phase B, so Masonry does not know them |
+| All rows of a list are told, up to 10,000 around the visible ones and 16,000 in a pane. Only those that are drawn have elements of their own | The names come from the columns that the app has anyway. Buttons do not exist before a row is drawn |
+| A line of a page is known by its text, and not by its place | The page may change after somebody has heard it |
+| To press a button of a question counts as having read it | A long question has to be scrolled to its end before a yes counts, and a screen reader reads it without scrolling. The half second counts for everybody |
+| An app may say as much as the library can look at in time: 3 million elements in a second, 20,000 at once, 60 deep | Each update has the UI service look at all elements of this app |
+
+**Planted mistakes,** in a copy, each with the tests of `elements` and `readers`, or those of the broker:
+
+| Mistake | Found by |
+| --- | --- |
+| Apps are asked for their trees although nobody listens (17 of the [plan](ui_u2_plan.md#13-i--prove-that-it-holds)) | `without_a_screen_reader_no_tree_is_made` |
+| A password leaves the app, or only when nothing but its text changes | `a_password_stays_in_the_app`, which was written because nothing found this: the UI service masks it as well |
+| Rows are other elements after each change | `rows_keep_their_elements_when_others_come_and_go` |
+| Only the drawn rows are told, or nobody scrolls to the others | `a_screen_reader_finds_a_row_far_away_and_presses_its_button` |
+| A field ignores what is written, or adds it to the old text | `nobody_hears_a_password` |
+| Too many elements, too deep ones, or too much in a second | `an_app_cannot_say_too_much` |
+| An element below two others, an empty piece of text before another one, or one as the root | `whatever_an_app_says_the_library_gets_a_tree_that_is_in_order` |
+| The focus is on something that is not there, or a refused tree is taken by half | `a_refused_update_changes_nothing` and one more |
+| Apps are heard while the broker asks | `a_question_of_the_broker_can_be_heard_and_answered` |
+| Lines of our pages are known by their place | `a_line_that_was_heard_is_never_another_one` |
+| The end of the reader is not noticed, or the next one hears only what is new | `a_screen_reader_can_go_and_come_back` |
+| Nobody says which tab is selected | `our_own_tabs_and_pages_can_be_used` and one more |
+| The broker does not look, notices no change, tells the same twice, or forgets the next UI service | `a_screen_reader_is_found_whenever_it_comes` |
+
+Three others were not found at first:
+
+- **Lines of our pages.** Whoever pressed a line that they had heard before got the one that was there in the meantime. That was a real mistake: now a line is known by its text.
+- **Presses that come too early** were checked twice, so one of the checks is gone.
+- **Presses in an app during a question.** The library knows the elements of the app no longer, so only a press in the same moment could arrive. That check has no test.
+
+**Open**
+
+- **No real screen reader has read it.** Orca is not installed here, and there is no sound. The test asks on the same bus with the same calls.
+- The change of `accesskit_unix` was not offered to the project yet, as D6 wants.
+- Menus in a popup are told at the place where they would be in the pane.
+- The small line "Paste" that the UI service shows after a click with the right button is not told. The keys work, and a field can be written into directly.
+
+**Tests of the whole workspace:** 105 test programs without `hostile` of `frt-store`, the desktop tests on GNOME (6 in `frt`, 5 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning. In the first run, 94 programs passed. Each test of the other 11 has passed at least once since:
+
+| Test | What happened |
+| --- | --- |
+| `build` and `new` of `frt-cli` | They ran at the same time and built into the same folder, and the first one cannot work in a worktree inside the repository. In a copy outside, one after the other, all of `frt-cli` passed |
+| `a_question_of_the_broker_can_be_heard_and_answered`, new in this phase | A mistake of the test, which pressed until it saw an answer, and so sometimes twice. Corrected, then 5 of 5 next to a compiler |
+| `portions_of_a_new_space_give_views_more_time` in `frt-sync` | **Failed again in one of two runs alone.** It was known only under load before |
+| `a_store_that_cannot_write_asks_to_be_opened_again` in `frt-broker` | Passed in the first run, then **failed once in two runs alone** with `Internal` for a write. Afterwards 12 of 12. In phase F, a test of `frt-store` got an `Internal` once as well. The reason is open |
+| `a_receiver_that_never_reads_is_limited` in `frt-store` | 685 ms next to other tests, and the limit is 500 ms. 5 of 5 alone |
+| `b3`, `sync` and `store_sandbox` of `frt-broker`, `fair_use` of `frt-server`, `frames` of `frt-shell` | One test each, next to the compilers that the tests of `frt-cli` start. Alone, these five passed twice |
+| Library of `frt-app-macros` | Did not start, because the way it was started here did not say where the library of the compiler is. 14 passed afterwards |
 
 ## Asking early
 

@@ -31,3 +31,5 @@ frt-sandbox.workspace = true
 frt-store.workspace = true
 frt-sync.workspace = true
 png = "0.18"
+# A screen reader for the tests.
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }

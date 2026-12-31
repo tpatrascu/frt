@@ -29,6 +29,7 @@ use crate::names::{app_name, fit};
 use crate::page::rights_text;
 use crate::process::ExitReason;
 use crate::proto::broker::Event as BrokerEvent;
+use crate::reader::{self, Watch};
 use crate::serve::LoopControl;
 use crate::shell_proto::shell::{self, Event, Server, VERSION};
 use crate::shell_proto::{
@@ -55,6 +56,8 @@ pub struct UiPaths {
     pub shell_bin: PathBuf,
     /// The socket of the desktop, instead of the one in the environment. Tests have their own.
     pub desktop: Option<PathBuf>,
+    /// The address of the bus on which we look for screen readers, instead of the one in the environment.
+    pub bus: Option<String>,
 }
 
 enum Order {
@@ -80,6 +83,8 @@ enum Order {
     Show,
     /// Another question is open now, or none.
     Asked,
+    /// The bus of the screen readers, or none anymore.
+    Reader(Option<String>),
     Stop,
 }
 
@@ -180,6 +185,8 @@ impl UiThread {
             next: 1,
             hide_at: None,
             has_to_show: false,
+            readers: None,
+            reader: None,
         };
         let thread = thread::Builder::new().name("frt-ui-host".into());
         Ok(Self {
@@ -243,6 +250,10 @@ struct Host {
     hide_at: Option<Instant>,
     /// The UI service has not heard yet that the user wants a window.
     has_to_show: bool,
+    /// Looks for screen readers since the UI service has started for the first time.
+    readers: Option<Watch>,
+    /// The bus of the screen readers, if there is one.
+    reader: Option<String>,
 }
 
 impl Host {
@@ -323,7 +334,44 @@ impl Host {
                     self.tell(Event::PromptsChanged);
                 }
             }
+            Order::Reader(bus) => {
+                self.reader = bus;
+                match &self.reader {
+                    Some(_) => self.read(),
+                    None => self.tell(Event::ReaderGone),
+                }
+            }
             Order::Stop => {}
+        }
+    }
+
+    /// Give the UI service a connection to the screen reader.
+    fn read(&self) {
+        let Some(address) = self.reader.as_ref().filter(|_| self.running.is_some()) else {
+            return;
+        };
+        let bus = reader::connect(address)
+            .and_then(|bus| ChannelFd::from_received(bus.into()).map_err(io::Error::other));
+        match bus {
+            Ok(bus) => {
+                // SAFETY: it only returns a number, and never fails.
+                let user = unsafe { libc::getuid() };
+                self.tell(Event::ReaderHere { bus, user });
+            }
+            Err(err) => eprintln!("frt-broker: the screen reader cannot be reached: {err}"),
+        }
+    }
+
+    /// Without a session bus, there are no screen readers.
+    fn look_for_readers(&mut self) {
+        if self.readers.is_some() {
+            return;
+        }
+        let ui = self.ui.clone();
+        let tell = move |bus| ui.order(Order::Reader(bus));
+        match Watch::new(self.paths.bus.as_deref(), tell) {
+            Ok(watch) => self.readers = Some(watch),
+            Err(err) => eprintln!("frt-broker: no screen reader can be found: {err}"),
         }
     }
 
@@ -406,6 +454,8 @@ impl Host {
                     self.hand_over(pane);
                 }
                 self.show();
+                self.read();
+                self.look_for_readers();
             }
             Err(err) => {
                 eprintln!("frt-broker: the UI service cannot start: {err}");

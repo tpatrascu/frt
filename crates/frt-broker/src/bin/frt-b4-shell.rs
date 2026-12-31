@@ -19,7 +19,7 @@
 
 use std::env;
 use std::io::{BufRead, BufReader, Write};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process;
 use std::sync::{Arc, Mutex, mpsc};
@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use frt_broker::shell_proto::shell::{Client, Event, VERSION};
 use frt_broker::shell_proto::{Choice, InstallChoice, Path, ShellAnswerReply, ShellPromptReply};
+use frt_ipc::handle::{ChannelFd, Handle};
 use frt_ipc::{AppChannel, AppLoop, ChannelMode, Socket};
 
 const STREAM_BYTES: u32 = 1024 * 1024;
@@ -123,6 +124,23 @@ macro_rules! all {
     };
 }
 
+/// What a bus answers to somebody who does not say who they are.
+fn greet(bus: ChannelFd) -> String {
+    let mut bus = UnixStream::from(bus.into_owned_fd());
+    // SAFETY: it only reads the flags.
+    let flags = unsafe { libc::fcntl(bus.as_raw_fd(), libc::F_GETFL) };
+    assert_ne!(
+        flags & libc::O_NONBLOCK,
+        0,
+        "the UI service cannot change that"
+    );
+    bus.set_nonblocking(false).unwrap();
+    bus.write_all(b"\0AUTH\r\n").unwrap();
+    let mut answer = String::new();
+    BufReader::new(bus).read_line(&mut answer).unwrap();
+    answer.trim().to_owned()
+}
+
 fn command(shell: &Shell, line: &str) -> String {
     let words: Vec<_> = line.split_whitespace().collect();
     let number = |word: &str| word.parse::<u64>().unwrap();
@@ -190,6 +208,10 @@ fn main() {
                 Event::PaneGone { pane } => says.say(&format!("! gone {pane}")),
                 Event::StatusChanged => says.say("! status"),
                 Event::Opened => says.say("! opened"),
+                Event::ReaderHere { bus, user } => {
+                    says.say(&format!("! reader {user} {}", greet(bus)));
+                }
+                Event::ReaderGone => says.say("! no reader"),
             }
         }
         process::exit(0);

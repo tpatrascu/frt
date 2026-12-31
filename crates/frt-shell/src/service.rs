@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::RawFd;
+use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 use frt_ipc::handle::{Handle, MAX_REGION_BYTES};
@@ -15,10 +16,12 @@ use frt_ipc::{
 };
 use frt_ui::paint::MarkPainter;
 
+use crate::access::Access;
 use crate::ask::{Answer, Broker, Question};
 use crate::asking::Asked;
 use crate::chrome::{Line, clean};
 use crate::desk::{BufferKey, Desk, DeskError, DeskEvent, WindowId};
+use crate::elements::{self, Elements};
 use crate::fonts::Fonts;
 use crate::layout::{Layout, Node, PaneNo, Place, WindowNo};
 use crate::newest::Newest;
@@ -27,8 +30,9 @@ use crate::place::Shown;
 use crate::popup::{Popup, cut_anchor};
 use crate::proto::pane::{self as wire, Event, Server};
 use crate::proto::{
-    Content, Cursor, FontInfo, Layer, PaneCommitReply, PaneCopyReply, PaneDragReply, PaneFontReply,
-    PaneNewBufferReply, PanePopupReply, PixelRect, PointerKind, Purpose, Rect,
+    Content, Cursor, FontInfo, Layer, PaneAccessTreeReply, PaneCommitReply, PaneCopyReply,
+    PaneDragReply, PaneFontReply, PaneNewBufferReply, PanePopupReply, PixelRect, PointerKind,
+    Purpose, Rect,
 };
 use crate::screen::Screen;
 use crate::scroll::{Scroller, Wanted};
@@ -47,7 +51,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(1);
 /// Then the large buffers of a pane that nobody sees are given back.
 const HIDDEN_LONG: Duration = Duration::from_secs(5 * 60);
 /// Panes of our own, above all numbers that the broker uses.
-const FIRST_PAGE: u64 = 1 << 32;
+pub(crate) const FIRST_PAGE: u64 = 1 << 32;
 
 /// The size of a pane in points, and how many pixels a point has.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -129,6 +133,8 @@ pub(crate) struct Open {
     pub text: Option<(Rect, Purpose)>,
     /// The input method shows something here that is not finished.
     pub composes: bool,
+    /// What the app says to screen readers, if there is one.
+    pub elements: Option<Elements>,
 }
 
 /// The content of a layer that the user moves.
@@ -186,7 +192,7 @@ pub struct Service {
     fonts: Fonts,
     events: AppChannel,
     pub(crate) broker: Broker,
-    handle: ServiceHandle,
+    pub(crate) handle: ServiceHandle,
     /// Why the loop has ended, if it was not the broker.
     ended: std::sync::mpsc::Sender<DeskError>,
     pub(crate) painter: MarkPainter,
@@ -203,7 +209,7 @@ pub struct Service {
     /// The last one that the user has answered.
     pub(crate) answered: Option<u64>,
     /// When we have last looked for something from the desktop.
-    looked_at: Instant,
+    pub(crate) looked_at: Instant,
     /// Whatever the user does in this turn, they did not do it before this. If this program or the whole
     /// computer hangs for a moment, that is long before we hear of it.
     pub(crate) heard_since: Instant,
@@ -219,6 +225,8 @@ pub struct Service {
     focus: Option<u64>,
     pub(crate) drag: Option<crate::input::Dragged>,
     pub(crate) typing: Typing,
+    /// Only while there is a screen reader.
+    pub(crate) access: Option<Access>,
     rest_after: Duration,
 }
 
@@ -264,6 +272,7 @@ impl Service {
             visible: BTreeSet::new(),
             focus: None,
             drag: None,
+            access: None,
             rest_after: HIDDEN_LONG,
         })
     }
@@ -304,7 +313,11 @@ impl Service {
                 self.place(number, &slot);
                 let id = ctx.add_channel(socket, ChannelMode::ServiceToApp);
                 self.channels.insert(id, number);
-                self.panes.insert(number, Open::new(id, launch, slot));
+                let mut open = Open::new(id, launch, slot);
+                if self.access.is_some() {
+                    open.describe(true);
+                }
+                self.panes.insert(number, open);
                 self.write_pages();
             }
             BrokerEvent::PaneGone { pane } => {
@@ -315,6 +328,10 @@ impl Service {
             BrokerEvent::Opened => self.show_all(),
             BrokerEvent::PromptsChanged => self.broker.ask(Question::Prompt),
             BrokerEvent::StatusChanged => self.read_pages_again(),
+            BrokerEvent::ReaderHere { bus, user } => {
+                self.on_reader(UnixStream::from(bus.into_owned_fd()), user);
+            }
+            BrokerEvent::ReaderGone => self.no_reader(),
         }
     }
 
@@ -766,6 +783,7 @@ impl Service {
             self.on_desk(event);
         }
         self.on_arrived();
+        self.hear_reader();
         let now = Instant::now();
         self.repeat(now);
         // Without the layout, it is not known whether there will be a window.
@@ -779,6 +797,7 @@ impl Service {
         self.tell_who_is_seen(now);
         self.follow_pointer();
         self.follow_text();
+        self.tell_reader();
         self.rest(now).map_err(lost)?;
         self.save(now);
         let closed: Vec<_> = self.panes.values().filter(|open| open.is_closed).collect();
@@ -849,6 +868,7 @@ impl Open {
             cursor: Cursor::Arrow,
             text: None,
             composes: false,
+            elements: None,
         }
     }
 
@@ -1053,6 +1073,8 @@ struct App<'a> {
 /// More kinds than any app needs, and the length of their names.
 const MAX_KINDS: usize = 16;
 const MAX_KIND: usize = 200;
+/// Of an update of the elements for screen readers.
+const MAX_TREE: usize = 16 * 1024 * 1024;
 
 impl App<'_> {
     /// Copy a content out of a buffer. Returns false if the app may not do that now.
@@ -1250,7 +1272,26 @@ impl Server for App<'_> {
         Ok(file.map_or(PaneFontReply::NotFound, |file| PaneFontReply::Font { file }))
     }
 
-    fn access_tree(&mut self, _: u32, _: u32) -> Result<(), Error> {
-        Ok(())
+    fn access_tree(&mut self, buffer: u32, length: u32) -> Result<PaneAccessTreeReply, Error> {
+        let refused = |why: &str| Ok(PaneAccessTreeReply::Refused { why: why.into() });
+        let Some(elements) = &mut self.open.elements else {
+            return refused("there is no screen reader");
+        };
+        if !elements.has_time(Instant::now()) {
+            return refused("it changes too often");
+        }
+        let memory = self.desk.memory(BufferKey::Layer(self.number, buffer));
+        let length = length as usize;
+        let Some(memory) = memory.filter(|it| (1..=it.len().min(MAX_TREE)).contains(&length))
+        else {
+            return refused("it is not in this buffer");
+        };
+        // A copy, which the app cannot change anymore.
+        let bytes = memory.as_slice()[..length].to_vec();
+        let done = elements::read(&bytes).and_then(|update| elements.apply(update));
+        match done {
+            Ok(()) => Ok(PaneAccessTreeReply::Ok),
+            Err(why) => refused(why),
+        }
     }
 }

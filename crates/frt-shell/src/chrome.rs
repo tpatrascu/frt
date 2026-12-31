@@ -6,7 +6,7 @@
 use frt_ui::paint::{Color, Mark, Point, Rect as Exact};
 
 use crate::desk::Edge;
-use crate::layout::{Arranged, BUTTON, Direction, PaneNo, Rect, TabNo, Window};
+use crate::layout::{Arranged, BUTTON, Direction, PaneNo, Rect, Tab, TabNo, Window};
 
 const BAR_COLOR: Color = Color::from_rgb8(0x18, 0x18, 0x1a);
 pub(crate) const FRONT_COLOR: Color = Color::from_rgb8(0x34, 0x34, 0x3a);
@@ -107,6 +107,13 @@ fn lines(size: (i32, i32), count: usize, first: usize) -> impl Iterator<Item = (
         .map(move |(at, line)| (line, Rect::new(x, PAGE_TOP + ROW * at as i32, width, ROW)))
 }
 
+/// The place of a line in its pane, even if it is scrolled away.
+pub(crate) fn line_place(size: (i32, i32), first: usize, line: usize) -> Rect {
+    let width = PAGE_WIDTH.min(size.0 - 16).max(0);
+    let y = PAGE_TOP + ROW * (line as i32 - first as i32);
+    Rect::new((size.0 - width) / 2, y, width, ROW)
+}
+
 /// The space for the text of a line, in a pane with this width.
 pub fn text_width(pane: i32) -> f64 {
     f64::from((PAGE_WIDTH.min(pane - 16) - 2 * PAGE_INSET).max(40))
@@ -118,7 +125,7 @@ pub fn last_first_line(height: i32, count: usize) -> usize {
 }
 
 /// The cross at the right end, if there is enough space for more than that.
-fn cross(area: &Rect, from_right: i32) -> Option<Rect> {
+pub(crate) fn cross(area: &Rect, from_right: i32) -> Option<Rect> {
     let x = area.x + area.width - CROSS * (from_right + 1);
     (area.width >= CROSS * (from_right + 3)).then(|| Rect::new(x, area.y, CROSS, area.height))
 }
@@ -186,7 +193,7 @@ pub fn spot<'a>(
     }
 }
 
-fn exact(area: &Rect) -> Exact {
+pub(crate) fn exact(area: &Rect) -> Exact {
     let [x, y, width, height] = [area.x, area.y, area.width, area.height].map(f64::from);
     Exact::new(x, y, x + width, y + height)
 }
@@ -274,6 +281,15 @@ pub fn strips<'a>(
     strips
 }
 
+/// The app that is in front in a tab, and how many others it has.
+pub(crate) fn tab_name<'a>(tab: &Tab, named: &impl Fn(PaneNo) -> Named<'a>) -> String {
+    let name = named(tab.focus).name;
+    match tab.root.panes().len() - 1 {
+        0 => name.to_owned(),
+        more => format!("{name} +{more}"),
+    }
+}
+
 fn bar<'a>(
     window: &Window,
     places: &Arranged,
@@ -295,12 +311,7 @@ fn bar<'a>(
             let color = if is_front { FRONT_COLOR } else { HOVER_COLOR };
             marks.push(area(whole, color, 6.0));
         }
-        let tab = &window.tabs[at];
-        let more = tab.root.panes().len() - 1;
-        let mut name = named(tab.focus).name.to_owned();
-        if more > 0 {
-            name = format!("{name} +{more}");
-        }
+        let name = tab_name(&window.tabs[at], named);
         let cross = cross(tab_area, 0);
         let end = cross.map_or(whole.x1 - 4.0, |cross| f64::from(cross.x));
         let place = Exact::new(whole.x0 + 10.0, whole.y0, end, whole.y1);
@@ -416,7 +427,7 @@ fn page(pane: PaneNo, place: Rect, page: &[Line], first: usize, hover: &Spot) ->
 
 const BANNER: (i32, i32) = (420, 40);
 
-fn banner_area(window: (i32, i32)) -> Rect {
+pub(crate) fn banner_area(window: (i32, i32)) -> Rect {
     let width = BANNER.0.min(window.0);
     Rect::new((window.0 - width) / 2, 0, width, BANNER.1.min(window.1))
 }

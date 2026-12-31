@@ -148,6 +148,119 @@ record FontInfo {
     size: u64,
 }
 
+// What an element is for whoever cannot see it. Others are a Group.
+union AccessRole {
+    Group,
+    Label,
+    Heading,
+    Button,
+    CheckBox,
+    Switch,
+    RadioButton,
+    RadioGroup,
+    TextInput,
+    ManyLines,
+    // Whatever is written in it is never said.
+    Password,
+    Document,
+    // A part of the text of the element above. It has a `run`, and nothing below it.
+    TextRun,
+    Image,
+    List,
+    ListItem,
+    Menu,
+    MenuItem,
+    ComboBox,
+    Slider,
+    SpinButton,
+    Progress,
+    ScrollView,
+    ScrollBar,
+    Splitter,
+    Disclosure,
+    Tooltip,
+}
+
+// What can be done with an element without a pointer.
+union AccessAct {
+    Press,
+    Focus,
+    Increase,
+    Decrease,
+    // To the text or the number that the event has.
+    SetValue,
+    // The part of the text that the event has.
+    Select,
+    // Make it visible. A row that is not drawn has its elements afterwards.
+    ScrollTo,
+}
+
+record AccessNumber {
+    value: f64,
+    min: f64,
+    max: f64,
+}
+
+// A piece of text that looks the same everywhere and is on one line. Its text is the `value`.
+record AccessRun {
+    // Of each letter: its bytes, where it begins and how wide it is, from the left end of the run.
+    lengths: bytes,
+    begins: [f32],
+    widths: [f32],
+    // The letters with which words begin.
+    words: bytes,
+    // It is on the same line as the element before.
+    continues: bool,
+}
+
+record AccessPoint {
+    node: u64,
+    letter: u32,
+}
+
+record AccessSelection {
+    from: AccessPoint,
+    // Where the cursor is.
+    to: AccessPoint,
+}
+
+record AccessNode {
+    // Chosen by the app. It stays the same for as long as the element exists.
+    id: u64,
+    role: AccessRole,
+    // Each element is below exactly one other, and at most 60 deep.
+    children: [u64],
+    // In its own coordinates.
+    bounds: Rect?,
+    // To the coordinates of the element above: six numbers, or none if they are the same.
+    transform: [f64],
+    // At most 4,000 bytes each, and the value 64 KiB.
+    label: text?,
+    description: text?,
+    value: text?,
+    placeholder: text?,
+    number: AccessNumber?,
+    checked: bool?,
+    expanded: bool?,
+    disabled: bool,
+    read_only: bool,
+    hidden: bool,
+    // Which one it is in its list, counted from 0, and how long the list is.
+    position: u32?,
+    count: u32?,
+    acts: [AccessAct],
+    run: AccessRun?,
+    selection: AccessSelection?,
+}
+
+// Everything that has changed since the last one. Whatever is not below the root afterwards is gone.
+record AccessUpdate {
+    // Always the same one.
+    root: u64,
+    focus: u64,
+    changed: [AccessNode],
+}
+
 interface Pane @1 {
     // One Frame follows: at once, or if the app has just drawn, when the desktop takes the next picture.
     RequestFrame()
@@ -179,7 +292,9 @@ interface Pane @1 {
     Fonts() -> [FontInfo]
     Font(id: u32) -> Font(file: handle<file>) | NotFound
 
-    AccessTree(buffer: BufferId, length: u32)
+    // What screen readers say, as an AccessUpdate in a buffer. Only while they are wanted, and at most 20,000
+    // elements. If it is refused, the elements from before stay, and the next one has to have all of them.
+    AccessTree(buffer: BufferId, length: u32) -> Ok | Refused(why: text)
 
     event Configure(width: f32, height: f32, scale: f32, dark: bool) @coalesce
     // It will probably be seen at this time, or zero if nobody knows. The time is that of Shown.
@@ -211,6 +326,8 @@ interface Pane @1 {
     // The user has clicked somewhere else, or the pane has lost the focus or its place.
     event PopupClosed(id: LayerId)
 
+    // There is a screen reader now, or none anymore. The first AccessTree has all elements.
     event AccessWanted(wanted: bool)
-    event AccessAction(request: bytes)
+    // The user has done something with an element through the screen reader.
+    event AccessAction(node: u64, act: AccessAct, text: text?, number: f64?, selection: AccessSelection?)
 }

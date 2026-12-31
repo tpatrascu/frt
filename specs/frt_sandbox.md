@@ -90,6 +90,8 @@ Details that are easy to get wrong:
 
 **Sync profile delta (verified under `strace` with the running service, and in tests with two brokers):** adds `socket`, `bind`, `connect`, `getsockname`, `setsockopt`, `getsockopt`, `sendmsg`, `recvmmsg`, `ioctl(FIONBIO)` only, `uname`, `statx`, `rename`, and `prctl(PR_SET_NAME)` only. `socket` opens nothing but UDP over IPv4 and IPv6, and `NETLINK_ROUTE`, which tells the own addresses and their changes. TCP is refused twice, by the filter and by Landlock. The service keeps the network of the computer (`--share-net`), so abstract Unix sockets of other programs would be in reach: the filter has no Unix sockets, and Landlock forbids them too. Its only folder is `/sync`. Without `uname`, iroh does not know the version of the kernel and sends each packet with a call of its own.
 
+**UI service profile delta:** adds `sendmsg`, `memfd_create`, `ftruncate`, `pipe2`, and `epoll_pwait`, with which the library for screen readers waits. It cannot open a connection, so the broker gives it one to the bus of the screen readers, and none to the session bus ([results](../plans/ui_u2_results.md#h--screen-readers)).
+
 **Linux 6.15+/7.0 note:** the kernel exempts `uretprobe` (335) and `uprobe` (336) from seccomp so host uprobes still work; direct user calls outside the kernel's uprobe trampoline are terminated with `SIGILL` (`uretprobe`) or rejected with `EPROTO` (`uprobe`), verified by `frt-escape`.
 
 A new call gets into this list only with a reason and a test. The list is one file (`crates/frt-sandbox/src/profiles.rs`), from which filter, documentation and the [test program](#7-the-program-that-tries-to-break-out) are generated.

@@ -20,8 +20,8 @@ packages=(-p frt-shell -p frt -p frt-broker -p frt-net -p frt-launch -p frt-esca
 tests=(cargo test --locked --no-fail-fast "${packages[@]}" --bins --examples --test desk)
 # Built before the desktop starts, so that it does not wait for the compiler.
 "${tests[@]}" --no-run
-# The line above makes only tests of the examples, and not the app that is one of them.
-cargo build --locked "${packages[@]}" --examples
+# The line above makes only tests of the programs and examples, and not all of them.
+cargo build --locked "${packages[@]}" --bins --examples
 
 folder=$(mktemp -d "${TMPDIR:-/tmp}/frt-desk.XXXXXX")
 mkdir -m 700 "$folder/run" "$folder/home"

@@ -28,6 +28,7 @@ pub mod person;
 mod pressure;
 pub mod process;
 pub mod queries_file;
+pub mod reader;
 pub mod serve;
 pub mod shell;
 pub mod state;

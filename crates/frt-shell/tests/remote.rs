@@ -216,8 +216,12 @@ impl wire::Server for App<'_> {
         Err(Error::NotFound)
     }
 
-    fn access_tree(&mut self, _: u32, _: u32) -> Result<(), Error> {
-        Ok(())
+    fn access_tree(
+        &mut self,
+        _: u32,
+        _: u32,
+    ) -> Result<frt_shell::proto::PaneAccessTreeReply, Error> {
+        Err(Error::NotFound)
     }
 }
 

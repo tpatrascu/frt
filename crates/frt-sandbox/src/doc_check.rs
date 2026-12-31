@@ -188,7 +188,7 @@ fn generated_profile_markdown_contains_every_entry() {
 }
 
 #[test]
-fn the_ui_service_has_only_four_calls_more_than_an_app() {
+fn the_ui_service_has_only_five_calls_more_than_an_app() {
     let allowed = |profile| -> HashSet<&str> {
         let entries = profile_entries(profile).into_iter();
         let allowed = entries.filter(|e| e.rule == SyscallRule::Allow);
@@ -198,7 +198,13 @@ fn the_ui_service_has_only_four_calls_more_than_an_app() {
     let more: HashSet<_> = ui.difference(&app).copied().collect();
     assert_eq!(
         more,
-        HashSet::from(["sendmsg", "memfd_create", "ftruncate", "pipe2"])
+        HashSet::from([
+            "sendmsg",
+            "memfd_create",
+            "ftruncate",
+            "pipe2",
+            "epoll_pwait"
+        ])
     );
     // It runs no program after it has locked itself.
     let names = profile_entries(Profile::Ui);

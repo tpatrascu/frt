@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+async-io = "2"
 blake3 = "1.8.9"
 getrandom = "0.4.4"
 fdb.workspace = true
@@ -17,6 +18,7 @@ frt-sandbox.workspace = true
 frt-store.workspace = true
 frt-sync.workspace = true
 libc = "0.2"
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [build-dependencies]
 frt-ipc-gen.workspace = true

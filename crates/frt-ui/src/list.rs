@@ -12,7 +12,7 @@ use masonry::widgets::{
     Badge as MasonryBadge, Button as MasonryButton, ButtonPress, Checkbox as MasonryCheckbox,
     CheckboxToggled, Flex, Label as MasonryLabel, TextAction, TextInput as MasonryTextInput,
 };
-use masonry_core::accesskit::{Node, Role};
+use masonry_core::accesskit::{Node, NodeId, Role};
 use masonry_core::core::{
     AccessCtx, ChildrenIds, ComposeCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
     PropertiesRef, RegisterCtx, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
@@ -22,6 +22,7 @@ use masonry_core::kurbo::{Axis, Point, Rect, Size, Vec2};
 use masonry_core::layout::{AsUnit, LenReq, Length};
 use masonry_core::properties::Padding;
 
+use crate::access::{RowNodes, Said};
 use crate::binding::{
     BindingStats, BoundValue, CommandOutbox, FrameStateStore, LiveQueryId, PropertyTarget,
     apply_property_target,
@@ -160,6 +161,9 @@ pub struct KeyedListWidget {
     viewport_size: Size,
     scroll_y: f64,
     total_content_height: f64,
+    /// Only while there is a screen reader.
+    described: Option<RowNodes>,
+    said: Said,
 }
 
 impl KeyedListWidget {
@@ -170,6 +174,8 @@ impl KeyedListWidget {
             viewport_size: preferred_size,
             scroll_y: 0.0,
             total_content_height: 0.0,
+            described: None,
+            said: Said::default(),
         }
     }
 
@@ -231,6 +237,17 @@ impl KeyedListWidget {
         }
         entry.y_px = y_px;
         this.ctx.request_compose();
+    }
+
+    /// What a screen reader says about the rows. `is_new` if it knows nothing yet.
+    pub(crate) fn describe(this: &mut WidgetMut<'_, Self>, rows: Option<RowNodes>, is_new: bool) {
+        if is_new || rows.is_none() {
+            this.widget.said.forget();
+        }
+        if is_new || this.widget.described != rows {
+            this.widget.described = rows;
+            this.ctx.request_accessibility_update();
+        }
     }
 
     /// Update scroll metadata (does NOT trigger layout or paint on its own).
@@ -311,10 +328,13 @@ impl Widget for KeyedListWidget {
 
     fn accessibility(
         &mut self,
-        _ctx: &mut AccessCtx<'_>,
+        ctx: &mut AccessCtx<'_>,
         _props: &PropertiesRef<'_>,
-        _node: &mut Node,
+        node: &mut Node,
     ) {
+        if let Some(rows) = &self.described {
+            self.said.say(rows, self.viewport_size, ctx, node);
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {
@@ -591,6 +611,14 @@ pub struct KeyedList<R: Row, C> {
     /// were added above.
     shifted: i64,
     stats: KeyedListStats,
+    described: Option<Described<R::Key>>,
+}
+
+/// What a screen reader has to know about the rows.
+struct Described<K> {
+    /// A row keeps its node for as long as it exists, wherever it is.
+    nodes: HashMap<K, NodeId>,
+    rows: RowNodes,
 }
 
 impl<R: Row, C> KeyedList<R, C> {
@@ -625,6 +653,7 @@ impl<R: Row, C> KeyedList<R, C> {
             known_before: 0.0,
             shifted: 0,
             stats: KeyedListStats::default(),
+            described: None,
         };
         (list, widget.erased())
     }
@@ -1313,6 +1342,126 @@ impl<R: Row, C> KeyedList<R, C> {
             self.renew(slot_idx);
         }
         applied
+    }
+
+    // --- For screen readers
+
+    /// Tell the widget about up to `most` rows, those that are not drawn as well. `is_new` if nobody knows
+    /// anything yet, and `has_changed` if the rows may have.
+    pub(crate) fn describe(
+        &mut self,
+        table: &LiveTable<R>,
+        most: usize,
+        (is_new, has_changed): (bool, bool),
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) {
+        let total = table.len();
+        let old = self.described.take().filter(|_| !is_new);
+        // In steps, so that a little scrolling in a very long list does not change all of them.
+        let step = (most / 4).max(1);
+        let visible = (self.scroll_y / self.config.row_height) as usize;
+        let first = visible.saturating_sub(most / 2) / step * step;
+        let first = first.min(total.saturating_sub(most));
+        let count = most.min(total);
+        let mut drawn: Vec<_> = (self.slots.iter())
+            .filter(|slot| !slot.stashed && slot.bound_key.is_some())
+            .map(|slot| (slot.row_index, slot.root_widget_id))
+            .filter(|(row, _)| (first..first + count).contains(row))
+            .collect();
+        drawn.sort_unstable_by_key(|(row, _)| *row);
+        let (content, mut nodes, old) = match old {
+            Some(old) => (old.rows.content, old.nodes, Some(old.rows)),
+            None => (AccessCtx::next_node_id(), HashMap::new(), None),
+        };
+        let same = old.filter(|old| {
+            !has_changed && (old.first, old.total, old.rows.len()) == (first, total, count)
+        });
+        let rows = match same {
+            Some(same) => same.rows,
+            None => {
+                let mut kept = HashMap::with_capacity(count);
+                let rows = (first..first + count).filter_map(|at| {
+                    let (key, row) = (table.key_at(at)?, table.at(at)?);
+                    let id = nodes.remove(key).unwrap_or_else(AccessCtx::next_node_id);
+                    kept.insert(key.clone(), id);
+                    Some((id, self.text_of(&row, frame_state)))
+                });
+                let rows = Arc::new(rows.collect());
+                nodes = kept;
+                rows
+            }
+        };
+        let rows = RowNodes {
+            content,
+            rows,
+            first,
+            total,
+            row_height: self.config.row_height,
+            placed_at: self.placed_at(),
+            drawn,
+        };
+        self.described = Some(Described {
+            nodes,
+            rows: rows.clone(),
+        });
+        self.tell(Some(rows), is_new, host);
+    }
+
+    pub(crate) fn describe_no_more(&mut self, host: &mut MasonryHost) {
+        if self.described.take().is_some() {
+            self.tell(None, false, host);
+        }
+    }
+
+    fn tell(&self, rows: Option<RowNodes>, is_new: bool, host: &mut MasonryHost) {
+        host.edit_widget(self.widget_id, |mut widget| {
+            let mut list = widget.downcast::<KeyedListWidget>();
+            KeyedListWidget::describe(&mut list, rows, is_new);
+        });
+    }
+
+    /// All texts of a row, from left to right.
+    fn text_of(&self, row: &R::Borrowed<'_>, frame_state: &FrameStateStore) -> Arc<str> {
+        let bindings = self.slots.first().map_or(&[][..], |slot| &slot.bindings);
+        let mut text = String::new();
+        for binding in bindings {
+            if let BoundValue::Text(part) = (binding.eval)(row, frame_state)
+                && !part.is_empty()
+            {
+                if !text.is_empty() {
+                    text.push_str(", ");
+                }
+                text.push_str(&part);
+            }
+        }
+        text.into()
+    }
+
+    /// Bring the row with this node to where the user can see it. Returns false if it is none of ours.
+    pub(crate) fn show_node(
+        &mut self,
+        node: NodeId,
+        table: &LiveTable<R>,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> bool {
+        let described = self.described.as_ref();
+        let Some(rows) = described.map(|it| &it.rows) else {
+            return false;
+        };
+        let Some(at) = rows.rows.iter().position(|(id, _)| *id == node) else {
+            return false;
+        };
+        let height = self.config.row_height;
+        let top = (rows.first + at) as f64 * height;
+        let end = top + height - self.viewport_height;
+        if top < self.scroll_y {
+            self.scroll_to_px(top, table, frame_state, host);
+        } else if end > self.scroll_y {
+            self.scroll_to_px(end, table, frame_state, host);
+        }
+        true
     }
 
     // --- What the layers need to know

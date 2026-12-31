@@ -3,12 +3,14 @@
 //! Apps draw into its buffers and say where each layer goes. It checks all of that, since an app can
 //! be hostile, and moves the layers itself while the user scrolls.
 
+mod access;
 mod ask;
 mod asking;
 pub mod carry;
 pub mod chrome;
 pub mod clock;
 pub mod desk;
+pub mod elements;
 pub mod fonts;
 mod input;
 pub mod keys;

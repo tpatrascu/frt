@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fontique::Blob;
 use masonry::theme::default_property_set;
-use masonry::widgets::TextAction;
-use masonry_core::accesskit::{ActionRequest, Node, Role, TreeUpdate};
+use masonry::widgets::{TextAction, TextArea};
+use masonry_core::accesskit::{Action, ActionData, ActionRequest, Node, Role, TreeUpdate};
 use masonry_core::app::{
     RenderRoot, RenderRootOptions, RenderRootSignal, VisualLayerPlan, WindowSizePolicy,
 };
@@ -614,8 +614,58 @@ impl MasonryHost {
         }
     }
 
+    /// Replace the whole text of a field, as if the user had pasted another one: Masonry 0.5 does not do it
+    /// for screen readers. Returns false if this is no such field.
+    fn write_into(&mut self, field: WidgetId, text: &str) -> bool {
+        let area = self.root.get_widget(field);
+        let area = area.and_then(|area| {
+            let length = area
+                .downcast::<TextArea<true>>()?
+                .text()
+                .into_iter()
+                .map(str::len)
+                .sum();
+            Some((length, area.ctx().is_disabled()))
+        });
+        let Some((length, is_disabled)): Option<(usize, bool)> = area else {
+            return false;
+        };
+        if is_disabled {
+            return true;
+        }
+        if self.ime_composing {
+            // What the user has begun to write goes away together with the rest.
+            self.handle_text_event(TextEvent::Ime(Ime::Preedit(String::new(), None)));
+        }
+        if self.focus_on(Some(field)) {
+            self.edit_widget(field, |mut area| {
+                TextArea::select_byte_range(&mut area.downcast::<TextArea<true>>(), 0, length);
+            });
+            self.handle_text_event(TextEvent::ClipboardPaste(text.into()));
+        }
+        true
+    }
+
     /// Handle an AccessKit action request.
     pub fn handle_access_event(&mut self, request: ActionRequest) {
+        // Whoever asks may not know yet that the element is gone, and Masonry expects that it exists.
+        let roots = self.overlays.iter().map(|overlay| overlay.root);
+        let mut next: Vec<_> = (roots.chain([self.content_root_id]))
+            .filter_map(|root| self.root.get_widget(root))
+            .collect();
+        let target = loop {
+            match next.pop() {
+                None => return,
+                Some(widget) if widget.ctx().is_stashed() => {}
+                Some(widget) if widget.id() == request.target_node => break widget.id(),
+                Some(widget) => next.extend(widget.children()),
+            }
+        };
+        if let (Action::SetValue, Some(ActionData::Value(text))) = (request.action, &request.data)
+            && self.write_into(target, text)
+        {
+            return;
+        }
         self.root.handle_access_event(request);
         self.sync_ime_focus();
         self.drain_raw_signals(false);

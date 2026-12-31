@@ -9,13 +9,14 @@ use std::time::{Duration, Instant};
 use frt_app::{
     BatchId, Bundle, BundleError, ChangeSummary, LiveTable, Preparation, Row, Version, Worker,
 };
-use masonry_core::accesskit::TreeUpdate;
+use masonry_core::accesskit::{ActionRequest, NodeId, TreeUpdate};
 use masonry_core::app::VisualLayerPlan;
 use masonry_core::core::{Handled, PointerEvent, SubwindowId, TextEvent, WidgetId, WindowEvent};
 use masonry_core::dpi::PhysicalPosition;
 use masonry_core::kurbo::{Point, Rect, Vec2};
 use masonry_core::ui_events::pointer::{PointerButtonEvent, PointerUpdate};
 
+use crate::access::{MAX_ROWS, MAX_ROWS_OF_LIST};
 use crate::binding::{
     BindingTable, CommandOutbox, FrameStateId, FrameStateStore, FrameValue, LiveQueryId, RowKeyId,
     TableLookup, ToRowKeyId,
@@ -309,6 +310,24 @@ trait ManagedTable<C> {
     /// Something of the list looks different in this part of the window.
     fn touch_list(&mut self, area: Rect, host: &MasonryHost);
 
+    /// See [`KeyedList::describe`].
+    fn describe_list(
+        &mut self,
+        most: usize,
+        news: (bool, bool),
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    );
+
+    fn describe_no_more(&mut self, host: &mut MasonryHost);
+
+    fn show_node(
+        &mut self,
+        node: NodeId,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> bool;
+
     /// Whoever shows the list has moved it. Returns false if it is another one.
     fn follow_list(
         &mut self,
@@ -492,6 +511,34 @@ where
         true
     }
 
+    fn describe_list(
+        &mut self,
+        most: usize,
+        news: (bool, bool),
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) {
+        if let Some(list) = &mut self.list {
+            list.describe(&self.table, most, news, frame_state, host);
+        }
+    }
+
+    fn describe_no_more(&mut self, host: &mut MasonryHost) {
+        if let Some(list) = &mut self.list {
+            list.describe_no_more(host);
+        }
+    }
+
+    fn show_node(
+        &mut self,
+        node: NodeId,
+        frame_state: &FrameStateStore,
+        host: &mut MasonryHost,
+    ) -> bool {
+        let list = self.list.as_mut();
+        list.is_some_and(|list| list.show_node(node, &self.table, frame_state, host))
+    }
+
     fn insert_into_lookup<'a>(&'a self, lookup: &mut TableLookup<'a>) {
         lookup.insert(self.query_id, &self.table);
     }
@@ -562,6 +609,8 @@ pub struct FrameDriver<C: 'static> {
     displayed_version: Option<Version>,
     last_frame_no: Option<u64>,
     hit_history: VecDeque<FrameHitSnapshot>,
+    /// A screen reader has just appeared, and knows nothing yet.
+    is_described_first: bool,
     stats: FrameDriverStats,
 }
 
@@ -588,6 +637,7 @@ impl<C: 'static> FrameDriver<C> {
             displayed_version: None,
             last_frame_no: None,
             hit_history: VecDeque::with_capacity(CLICK_FRAME_HISTORY),
+            is_described_first: false,
             stats: FrameDriverStats::default(),
         }
     }
@@ -947,6 +997,29 @@ impl<C: 'static> FrameDriver<C> {
         seen.map(|(query, row, _)| (query, row))
     }
 
+    /// There is a screen reader now, or none anymore. The next frame describes all elements, and those
+    /// after it whatever has changed.
+    pub fn describe(&mut self, wanted: bool) {
+        self.host.set_screen_reader_active(false);
+        self.host.set_screen_reader_active(wanted);
+        self.is_described_first = wanted;
+        if !wanted {
+            for table in &mut self.tables {
+                table.describe_no_more(&mut self.host);
+            }
+        }
+    }
+
+    /// The user has done something with an element or a row through the screen reader.
+    pub fn on_access_event(&mut self, request: ActionRequest, outbox: &mut CommandOutbox<C>) {
+        let (state, host) = (&self.frame_state, &mut self.host);
+        let mut tables = self.tables.iter_mut();
+        if !tables.any(|table| table.show_node(request.target_node, state, host)) {
+            self.host.handle_access_event(request);
+        }
+        self.drain_commands_and_dirty_focused(outbox);
+    }
+
     /// Deliver a pointer event that belongs to an overlay, and never to a row behind it.
     pub(crate) fn on_overlay_event(&mut self, event: PointerEvent, outbox: &mut CommandOutbox<C>) {
         let scale = self.host.scale_factor();
@@ -1125,6 +1198,15 @@ impl<C: 'static> FrameDriver<C> {
                 &mut self.host,
                 Some((&mut self.dirty, w, h)),
             );
+        }
+        if self.host.access_tree_active() {
+            let is_new = std::mem::take(&mut self.is_described_first);
+            let lists = self.tables.iter().filter(|it| it.list_rows().is_some());
+            let most = (MAX_ROWS / lists.count().max(1)).min(MAX_ROWS_OF_LIST);
+            let news = (is_new, is_new || applied_any_data);
+            for table in &mut self.tables {
+                table.describe_list(most, news, &self.frame_state, &mut self.host);
+            }
         }
         let t_after_bindings = Instant::now();
 

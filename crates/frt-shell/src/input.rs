@@ -521,7 +521,7 @@ impl Service {
         }
     }
 
-    fn on_click(&mut self, window: WindowNo, spot: Spot) {
+    pub(crate) fn on_click(&mut self, window: WindowNo, spot: Spot) {
         match spot {
             Spot::CloseTab(tab) => self.close_tab(tab),
             Spot::NewTab => {

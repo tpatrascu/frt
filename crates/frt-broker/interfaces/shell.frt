@@ -164,4 +164,8 @@ interface Shell @1 {
     event StatusChanged() @coalesce
     // The user has opened FRT, so there has to be a window.
     event Opened() @coalesce
+    // There is a screen reader. This is a connection to its bus, on which nobody has said anything yet. The
+    // user has this number there.
+    event ReaderHere(bus: handle<channel>, user: u32)
+    event ReaderGone()
 }

@@ -1,5 +1,6 @@
 //! Headless retained UI toolkit for FRT built on Masonry Core and Vello CPU.
 
+mod access;
 pub mod binding;
 pub mod elements;
 pub mod frame;

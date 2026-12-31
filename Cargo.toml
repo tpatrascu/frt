@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
-# The tests of `frt-cli` put apps there. They are no part of this workspace.
-exclude = ["target"]
+# The tests of `frt-cli` put apps into the first one. The second one has libraries of others that we had
+# to change. Neither is a part of this workspace.
+exclude = ["target", "third_party"]
 members = [
     "crates/frt",
     "crates/frt-app",
@@ -53,6 +54,8 @@ frt-shell = { path = "crates/frt-shell" }
 fdb = { git = "file:///home/gigid/dev/fdb", branch = "main" }
 # The SQL and the views of fdb without storage, for apps.
 fdb-query = { git = "file:///home/gigid/dev/fdb", branch = "main" }
+# Accepts a connection from outside, because the UI service cannot open one.
+accesskit_unix = { path = "third_party/accesskit_unix" }
 # The version that fdb uses, so that both read SQL in the same way. `visitor` finds the columns
 # that an expression uses.
 sqlparser = { version = "0.64", features = ["visitor"] }

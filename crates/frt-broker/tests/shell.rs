@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,14 +31,23 @@ const TOO_EARLY: Duration = Duration::from_millis(500);
 struct Desk {
     home: Home,
     listener: UnixListener,
+    /// Where the broker looks for screen readers.
+    bus: String,
 }
+
+/// Most of these tests do not look for them.
+const NO_BUS: &str = "unix:path=/nonexistent";
 
 impl Desk {
     fn new(tag: &str) -> Self {
         let home = Home::new(&format!("shell-{tag}"));
         home.with_app();
         let listener = UnixListener::bind(home.0.join("test")).unwrap();
-        Self { home, listener }
+        Self {
+            home,
+            listener,
+            bus: NO_BUS.into(),
+        }
     }
 
     /// With these answers to prompts.
@@ -58,6 +68,7 @@ impl Desk {
         paths.ui = Some(UiPaths {
             shell_bin: script,
             desktop: None,
+            bus: Some(self.bus.clone()),
         });
         Broker::open(self.home.0.join("home"), paths).unwrap()
     }
@@ -136,6 +147,126 @@ impl Shell {
             }
         }
     }
+}
+
+/// The service of the desktop that knows whether there is a screen reader.
+struct Readers {
+    is_on: bool,
+}
+
+#[zbus::interface(name = "org.a11y.Status")]
+impl Readers {
+    #[zbus(property)]
+    fn is_enabled(&self) -> bool {
+        self.is_on
+    }
+}
+
+/// It says where their bus is.
+struct ReadersBus(String);
+
+#[zbus::interface(name = "org.a11y.Bus")]
+impl ReadersBus {
+    fn get_address(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// A bus on which nobody is, and which ends with the test.
+struct Bus {
+    process: Child,
+    address: String,
+}
+
+impl Bus {
+    fn new(folder: &Path) -> Self {
+        let config = folder.join("bus.conf");
+        let text = format!(
+            "<busconfig><listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+             <policy context='default'><allow send_destination='*' eavesdrop='true'/>\
+             <allow receive_sender='*' eavesdrop='true'/><allow own='*'/></policy></busconfig>",
+            folder.display()
+        );
+        fs::write(&config, text).unwrap();
+        let mut process = Command::new("dbus-daemon")
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        let out = process.stdout.take().unwrap();
+        BufReader::new(out).read_line(&mut address).unwrap();
+        let address = address.trim().to_owned();
+        Self { process, address }
+    }
+}
+
+impl Drop for Bus {
+    fn drop(&mut self) {
+        _ = self.process.kill();
+        _ = self.process.wait();
+    }
+}
+
+#[test]
+fn a_screen_reader_is_found_whenever_it_comes() {
+    const PATH: &str = "/org/a11y/bus";
+    let mut desk = Desk::new("reader");
+    // One for everybody, and one on which only screen readers are.
+    let (bus, readers) = (Bus::new(&desk.home.0), Bus::new(&desk.home.0));
+    desk.bus = bus.address.clone();
+    let broker = desk.open("");
+    assert!(broker.open_ui());
+    let shell = desk.shell();
+    shell.until("! opened");
+    // There is no such service yet, and asking for it must not start one.
+    assert!(
+        shell
+            .events
+            .recv_timeout(Duration::from_millis(300))
+            .is_err()
+    );
+
+    let service = zbus::blocking::connection::Builder::address(bus.address.as_str())
+        .unwrap()
+        .serve_at(PATH, Readers { is_on: false })
+        .unwrap()
+        .serve_at(PATH, ReadersBus(readers.address.clone()))
+        .unwrap()
+        .name("org.a11y.Bus")
+        .unwrap()
+        .build()
+        .unwrap();
+    let status = service.object_server();
+    let status = status.interface::<_, Readers>(PATH).unwrap();
+    let turn = |is_on| {
+        status.get_mut().is_on = is_on;
+        let now = status.get();
+        zbus::block_on(now.is_enabled_changed(status.signal_emitter())).unwrap();
+    };
+    // SAFETY: it only returns a number.
+    let here = format!("{} REJECTED EXTERNAL", unsafe { libc::getuid() });
+    turn(true);
+    assert_eq!(shell.until("! reader"), here);
+    // Hearing the same again changes nothing.
+    turn(true);
+    let quiet = Duration::from_millis(300);
+    assert!(shell.events.recv_timeout(quiet).is_err());
+    turn(false);
+    let next = shell.events.recv_timeout(LONG).unwrap();
+    assert_eq!(next, "! no reader");
+    turn(true);
+    assert_eq!(shell.until("! reader"), here);
+
+    // The next UI service gets a connection of its own.
+    let before = broker.ui_pid();
+    shell.tell("abort");
+    until(|| broker.ui_pid() != before);
+    assert!(broker.open_ui());
+    let shell = desk.shell();
+    assert_eq!(shell.until("! reader"), here);
+    broker.shutdown();
 }
 
 fn prompt(spaces: &[u64]) -> Prompt {
@@ -427,7 +558,10 @@ fn waits(processes: &[u32]) -> Vec<(PathBuf, String, u64)> {
 #[test]
 #[ignore = "takes a minute, and must run alone"]
 fn nothing_wakes_up_in_a_minute() {
-    let desk = Desk::new("idle");
+    let mut desk = Desk::new("idle");
+    // As on most desktops: there is a bus, and no screen reader.
+    let bus = Bus::new(&desk.home.0);
+    desk.bus = bus.address.clone();
     let broker = desk.open("");
     let app = desk.install(&broker);
     assert!(broker.open_ui());

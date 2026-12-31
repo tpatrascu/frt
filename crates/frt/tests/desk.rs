@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use desktop::{button, colors, eval, keys, place, point, wakeups, windows};
+use reader::Reader;
 
 use frt_broker::life::AppPhase;
 use frt_broker::process::ExitReason;
@@ -20,8 +21,11 @@ use frt_sandbox::systemd::StdioMode;
 
 #[path = "../../../tests/desk/desktop.rs"]
 mod desktop;
+#[path = "../../frt-shell/tests/reader/mod.rs"]
+mod reader;
 
 const LONG: Duration = Duration::from_secs(10);
+const NO_BUS: &str = "unix:path=/nonexistent";
 /// The library's own background, and the place of a picture from the graphics card.
 const BACKGROUND: &str = "1d1d1d";
 const PICTURE: &str = "303030";
@@ -46,9 +50,14 @@ impl Home {
         Self(path)
     }
 
+    /// On a desktop without screen readers.
     fn open(&self, desktop: &Path) -> Broker {
+        self.open_on(desktop, NO_BUS)
+    }
+
+    fn open_on(&self, desktop: &Path, bus: &str) -> Broker {
         let Some(log) = env::var_os("FRT_TEST_WAYLAND_LOG") else {
-            return self.open_with(program("frt-shell"), desktop);
+            return self.open_with(program("frt-shell"), desktop, bus);
         };
         // For whoever wants to read what the UI service and the desktop say to each other.
         let commands = format!(
@@ -56,7 +65,7 @@ impl Home {
             program("frt-shell").display(),
             Path::new(&log).display()
         );
-        self.open_with(self.script(&commands), desktop)
+        self.open_with(self.script(&commands), desktop, bus)
     }
 
     fn script(&self, commands: &str) -> PathBuf {
@@ -66,7 +75,7 @@ impl Home {
         script
     }
 
-    fn open_with(&self, shell_bin: PathBuf, desktop: &Path) -> Broker {
+    fn open_with(&self, shell_bin: PathBuf, desktop: &Path, bus: &str) -> Broker {
         let mut paths = BrokerPaths::with_defaults(
             program("frt-launch"),
             program("frt-escape"),
@@ -76,6 +85,7 @@ impl Home {
         paths.ui = Some(UiPaths {
             shell_bin,
             desktop: Some(desktop.into()),
+            bus: Some(bus.into()),
         });
         Broker::open(self.0.join("home"), paths).unwrap()
     }
@@ -217,7 +227,7 @@ fn without_a_desktop_apps_run_and_nobody_tries_again() {
         starts.display(),
         program("frt-shell").display()
     ));
-    let broker = home.open_with(script, &home.0.join("no-desktop"));
+    let broker = home.open_with(script, &home.0.join("no-desktop"), NO_BUS);
     let app = home.install(&broker, "Hello");
     let launch = broker
         .start_app_with(app, vec![], StdioMode::Piped)
@@ -437,6 +447,90 @@ fn the_user_installs_an_app_and_finds_it_in_the_settings() {
         is_open("Settings")
     });
     click(2);
+    broker.shutdown();
+}
+
+/// The desktop's own service tells whether there is a screen reader, and where its bus is.
+#[test]
+#[ignore = "needs a desktop, see tests/desk/run.sh"]
+fn a_screen_reader_reads_a_locked_app_through_the_locked_ui_service() {
+    let desktop = env::var_os("FRT_TEST_DESKTOP").expect("start this with tests/desk/run.sh");
+    let bus = env::var("FRT_TEST_BUS").unwrap();
+    let ask = |method: &str, arguments: &[&str]| {
+        let out = Command::new("gdbus")
+            .args(["call", "--address", &bus, "--dest", "org.a11y.Bus"])
+            .args(["--object-path", "/org/a11y/bus", "--method", method])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{method}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let turn = |is_on: &str| {
+        let value = format!("<{is_on}>");
+        let set = "org.freedesktop.DBus.Properties.Set";
+        ask(set, &["org.a11y.Status", "IsEnabled", &value]);
+    };
+    turn("false");
+    let address = ask("org.a11y.Bus.GetAddress", &[]);
+    let reader = Reader::at(address.split('\'').nth(1).unwrap());
+
+    let home = Home::new("reader");
+    let broker = home.open_on(Path::new(&desktop), &bus);
+    let app = home.install(&broker, "Hello");
+    let launch = broker
+        .start_app_with(app, vec![], StdioMode::Piped)
+        .unwrap();
+    until_drawn();
+    let ours = || {
+        let mut programs = reader.programs().into_iter();
+        programs.find(|it| reader.name(it) == "FRT")
+    };
+    assert_eq!(ours(), None, "nobody listens yet");
+
+    turn("true");
+    let find = || {
+        let window = reader.wait("frame", "Hello — FRT");
+        assert!(reader.find(&window, "page tab", "Hello").is_some());
+        let pane = reader.find(&window, "panel", "Hello").unwrap();
+        reader.until("the app says nothing", |it| {
+            it.find(&pane, "label", "Hello from the sandbox")
+        })
+    };
+    find();
+
+    // The next UI service gets a connection of its own.
+    let shell = broker.ui_pid().unwrap();
+    // SAFETY: it only sends a signal, and the broker has not collected this process yet.
+    unsafe { libc::kill(shell as i32, libc::SIGKILL) };
+    until("the UI service does not start again", || {
+        broker.ui_pid().is_some_and(|now| now != shell)
+    });
+    until("the old one is still there", || {
+        ours().is_none() || reader.programs().len() == 1
+    });
+    until_drawn();
+    let hello = find();
+
+    // The screen reader goes, and nobody wakes up anymore.
+    turn("false");
+    until("it still answers", || ours().is_none());
+    assert_eq!(reader.name(&hello), "");
+    let shell = broker.ui_pid().unwrap();
+    let inner = innermost(broker.app_pid(launch).unwrap());
+    thread::sleep(Duration::from_secs(2));
+    let before = (wakeups(shell), wakeups(inner));
+    thread::sleep(Duration::from_secs(10));
+    assert_eq!((wakeups(shell), wakeups(inner)), before);
+
+    // It comes back, and closes the pane.
+    turn("true");
+    find();
+    let button = reader.wait("button", "Close Hello");
+    assert!(reader.press(&button));
+    let exit = broker.wait_exit(launch, LONG).unwrap().unwrap();
+    assert_eq!(exit.reason, ExitReason::Closed);
+    turn("false");
     broker.shutdown();
 }
 
