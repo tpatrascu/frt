@@ -755,9 +755,26 @@ Without a limit:
 
 **On battery, the service woke up too often (corrected).** It announced itself every 30 s there too, and looked at all network interfaces before that. This cost about 13 wakeups per minute. The energy test of phase G did not show it, because it runs without announcements. Its result was right, but not for the normal case. On battery and without a visible app, a device now announces itself every 5 minutes, as often as it renews its connections. It still answers whoever asks, and asks as often as before after a change of network.
 
-**A device did not end in the test (not a mistake in frt).** After two minutes without traffic, `kubectl exec` did not pass on that its input had ended. The test ends devices with a command now.
+Not corrected, and in the [known issues](known_issues.md):
 
-Four other points are not corrected, and are in the [known issues](known_issues.md): devices that join together wait in steps of 10 s, changes take long to arrive after a change of address, once a store did not start in time during an installation, and the energy has almost no reserve.
+- devices that join together wait in steps of 10 s,
+- changes take long to arrive after a change of address,
+- once, a store did not start in time during an installation,
+- the energy has almost no reserve,
+- a device that stops joining can block the others for an hour. This was only read in the code, and never happened.
+
+### Problems with the test itself
+
+None of these is a mistake in frt, but whoever changes `tests/kind` meets them again:
+
+| Problem | Why | Now |
+| --- | --- | --- |
+| The containers changed five kernel settings of the computer | Pods share its kernel, see [above](#what-was-checked-first) | `run.py up` puts them back |
+| Images could not be downloaded | The service of Docker does not know the proxy of the user | `podman` downloads and builds them, and hands them to Docker |
+| `kind` has no announcements | Its own network connects pods through a router | The official plugin `bridge`, with a fixed checksum |
+| A device did not end | After two minutes without traffic, `kubectl exec` did not pass on that its input had ended | The test sends the command `end` |
+| Changes after waking up took longer and longer | A connection that ends within a minute counts as one more failure, so the pause doubles. The measurement let the same pair sleep several times | Each pair sleeps once, after 65 s of connection |
+| `run.py down` leaves something behind | It deletes only the images that it has named itself | By hand: the images `kindest/node` and `ubuntu` in `podman`, and the network `kind` in Docker |
 
 ### Decision
 
@@ -765,7 +782,7 @@ Four other points are not corrected, and are in the [known issues](known_issues.
 
 ### Open for the next phases
 
-- **Known issues 1 to 4,** see above.
+- **The [known issues](known_issues.md),** see above.
 - **Real Wi-Fi, real sleep and real power use** stay untested, decided by the user on 2026-12-31.
 - **The long random runs,** which only the user starts.
 
