@@ -1,7 +1,7 @@
 //! Real connections within this computer.
 
-use std::collections::BTreeSet;
-use std::net::Ipv4Addr;
+use std::collections::{BTreeSet, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{DeviceKey, DeviceSecret, Nonce, PersonSecret, Signature, SpaceTag};
@@ -757,6 +757,25 @@ async fn after_sleep_everybody_connects_again() {
     b.slept(Duration::from_secs(5)).await;
     assert_eq!(seen(&b).await.open, 1);
     b.slept(Duration::from_secs(60)).await;
+    let begin = Instant::now();
+    lost(&mut b_events, voice(1, 1)).await;
+    reached(&mut b_events, voice(1, 1)).await;
+    assert!(begin.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_ends_at_once_with_its_address() {
+    let ports = [free_port(), free_port()];
+    let (_a, mut a_events) = start(settings(1, ports[0], &[]), &[(1, &[2])]).await;
+    let own = settings(2, ports[1], &[(1, ports[0])]);
+    let (b, mut b_events) = start(own, &[(1, &[1])]).await;
+    reached(&mut a_events, voice(1, 2)).await;
+    reached(&mut b_events, voice(1, 1)).await;
+    let other = IpAddr::from([192, 0, 2, 1]);
+    let own = HashSet::from([other, Ipv4Addr::LOCALHOST.into()]);
+    b.tell(Command::Have(own)).await;
+    assert_eq!(seen(&b).await.open, 1);
+    b.tell(Command::Have(HashSet::from([other]))).await;
     let begin = Instant::now();
     lost(&mut b_events, voice(1, 1)).await;
     reached(&mut b_events, voice(1, 1)).await;

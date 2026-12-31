@@ -14,13 +14,16 @@
 //!   that is closed throws away what the other side has not read yet, so whoever wants to close it
 //!   says this first.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use frt_sync::message::{MAX_MESSAGE_BYTES, Message, WireMessage};
-use iroh::endpoint::{Connection, ConnectionError, ReadExactError, RecvStream, SendStream, VarInt};
+use iroh::endpoint::{
+    Connection, ConnectionError, LocalTransportAddr, ReadExactError, RecvStream, SendStream, VarInt,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -172,6 +175,17 @@ impl Streams {
     #[cfg(test)]
     pub(crate) fn cut_for_test(&self) {
         self.connection.close(NO_REASON, b"");
+    }
+
+    /// Whether it can still work with these addresses of this computer.
+    pub(crate) fn can_use(&self, own: &HashSet<IpAddr>) -> bool {
+        let paths = self.connection.paths();
+        // Without a path, it ends by itself.
+        paths.is_empty()
+            || paths.iter().any(|path| match path.local_addr() {
+                LocalTransportAddr::Ip(Some(ip)) => own.contains(&ip.to_canonical()),
+                _ => true,
+            })
     }
 
     /// Ends the connection now. What was sent may be lost.

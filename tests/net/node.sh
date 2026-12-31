@@ -95,6 +95,10 @@ net plugged-b link set eth1 down
 # "b" moves to the other network. "a" is in both.
 new_case moved
 net moved-a link set eth2 up
+# Both get another address, one shortly after the other. The cables stay where they are, and there is
+# always something to say, so the connection can notice by itself where the other one is now. If not, a
+# new one begins at once.
+new_case renumbered
 # The cable is unplugged at the switch for a few seconds. The devices do not see that.
 new_case unplugged
 # "b" is killed.
@@ -108,7 +112,7 @@ new_case strangers
 # The kernel first checks for two seconds that nobody else has an IPv6 address.
 sleep 2.5
 begin=$(date +%s%N)
-for case in found ipv6 plugged moved unplugged killed slow; do
+for case in found ipv6 plugged moved renumbered unplugged killed slow; do
   start "$case" a 1 44 4001 announce 2
   start "$case" b 2 44 4002 announce 1
 done
@@ -124,10 +128,15 @@ until_s 10
 net plugged-b link set eth1 up
 net moved-b link set eth1 down
 net moved-b link set eth2 up
+net renumbered-b addr flush dev eth1 scope global
+net renumbered-b addr add 10.77.1.12/24 dev eth1
 net unplugged-switch link set b1 down
 ip netns pids "$prefix-killed-b" | xargs -r kill -9
 until_s 15
 net unplugged-switch link set b1 up
+until_s 18
+net renumbered-a addr flush dev eth1 scope global
+net renumbered-a addr add 10.77.1.11/24 dev eth1
 until_s 46
 
 failed=0
@@ -151,6 +160,19 @@ never() {
 # a loss. It is over by the time at which they must have heard each other.
 stays() { never "$1" "$2" lost "$3"; }
 
+# goes_on <case> <part> <from ms>: whether it hears the other one again within 2.5 s after each loss
+goes_on() {
+  local gaps
+  gaps=$(awk -v from="$3" '
+    { time = 0; for (i = 1; i < NF; i++) if ($i == "after") time = $(i + 1) }
+    time < from || time >= 43000 { next }
+    /^lost/ && !lost { lost = time }
+    /^heard/ && lost { if (time - lost > 2500) print time - lost; lost = 0 }
+    END { if (lost) print "never again" }' "$out/$1-$2" | xargs)
+  [ -z "$gaps" ]
+  check $? "$1: $2 goes on from $3 ms on${gaps:+, but after $gaps ms}"
+}
+
 both found 0 2500
 within found a "addresses 10.77.1.1:4001" 1000 2500
 stays found a 2500
@@ -160,6 +182,11 @@ both plugged 10000 16000
 both moved 0 2500
 both moved 10000 16000
 within moved b "addresses 10.77.2.2:4002" 15000 20000
+both renumbered 0 2500
+goes_on renumbered a 2500
+goes_on renumbered b 2500
+within renumbered b "addresses 10.77.1.12:4002" 15000 20000
+within renumbered a "addresses 10.77.1.11:4001" 23000 28000
 both unplugged 0 2500
 # Shorter than the connection waits, so the messages just go on.
 stays unplugged a 2500

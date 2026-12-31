@@ -101,6 +101,7 @@ CASES = [
     ("41", ["--test", "joining"], ["many_join"], [(STORE + "copies.rs", "        if is_busy {\n", "        if false && is_busy {\n")]),
     ("42", LIB, ["snapshot_tests::a_device_that_is_gone"], [(SYNC + "snapshot.rs", "|copy| !own(copy) && is_left(copy)", "|copy| false && !own(copy) && is_left(copy)")]),
     ("43", LIB, ["links"], [(NET + "links.rs", "                    link.unheard.extend(missed);\n", "                    drop(missed);\n")]),
+    ("44", LIB, ["node::tests::a_connection_ends_at_once"], [(NET + "wire.rs", "own.contains(&ip.to_canonical())", "own.contains(&ip.to_canonical()) || true")]),
 ]
 
 # What each case does wrong.
@@ -152,6 +153,7 @@ WHAT = {
     "41": "forget who waits for a copy while another device gets one",
     "42": "let a device that has stopped joining keep its copy while others wait",
     "43": "do not greet for a store that ended before it heard of a connection",
+    "44": "keep a connection whose address is gone",
 }
 
 # All tests that any case uses.

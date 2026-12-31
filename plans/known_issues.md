@@ -4,12 +4,6 @@ Failures that were seen and are not explained or not corrected yet. Whoever corr
 
 The last eight were corrected on 2026-12-31, see the [results of Y3](sync_y3_results.md#tests-that-fail-now-and-then).
 
-## 2. After a change of address, changes take 12 to 35 s to arrive
-
-The service keeps its connections when its own addresses change, and notices only after up to 15 s of silence that they are dead. Measured with `tests/kind/run.py`: 12 to 16 s with a default route. Without one, the second of two devices that move shortly after each other took 34.5 to 34.8 s in each of four runs. The reason for that is not known. The plan has no limit for this.
-
-**Next step:** give up a connection at once if the address that it uses is gone, as already happens after sleep (`Node::on_slept` in `crates/frt-net/src/node.rs`).
-
 ## 3. Once, a store did not start in time during an installation
 
 A device in a new pod failed with "database unavailable: it does not start in time". The broker gives a store 5 s for this. The computer was not busy. 112 more first starts, eight at a time, took 1.9 s at most, so the reason is not known.

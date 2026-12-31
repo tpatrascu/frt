@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::addresses::{OwnAddresses, Settling};
+use crate::addresses::{self, OwnAddresses, Settling};
 use crate::announce::{self, Announcer, Scope};
 use crate::endpoint::{self, ALPN, Opened, SILENCE, is_link_local};
 use crate::links::{Action, DatabaseId, Ending, LinkId, Links, MessageId, Rules, Space, Voice};
@@ -127,6 +127,9 @@ enum Command {
     Cut,
     #[cfg(test)]
     Look(oneshot::Sender<tests::Seen>),
+    /// The computer has only these addresses.
+    #[cfg(test)]
+    Have(HashSet<IpAddr>),
 }
 
 /// All connections of this computer. They end when it is dropped.
@@ -516,6 +519,11 @@ impl Worker {
                 let _ = sender.send(self.seen());
                 vec![]
             }
+            #[cfg(test)]
+            Command::Have(usable) => {
+                self.give_up_without(&usable);
+                vec![]
+            }
         };
         self.act(actions);
         let known = self.links.known();
@@ -818,10 +826,24 @@ impl Worker {
         self.next_look = Instant::now();
     }
 
+    /// Ends the connections that need another address of this computer. They are over anyway, but it
+    /// would take up to 14 s to notice. Later, their end would also count as a failure, and the next
+    /// attempt would have to wait.
+    fn give_up_without(&mut self, usable: &HashSet<IpAddr>) {
+        let is_over = |open: &Open| !open.streams.can_use(usable);
+        let over = self.open.iter().filter(|(_, open)| is_over(open));
+        let over: Vec<LinkId> = over.map(|(&link, _)| link).collect();
+        for link in over {
+            self.give_up(link);
+        }
+    }
+
     async fn look(&mut self) {
         self.looks_left = self.looks_left.saturating_sub(1);
         self.next_look = Instant::now() + LOOK_PAUSE;
-        let own = OwnAddresses::of(&State::new().await);
+        let state = State::new().await;
+        self.give_up_without(&addresses::all(&state));
+        let own = OwnAddresses::of(&state);
         let has_changed = own != self.own;
         self.own = own;
         let wanted = wanted(&self.own, self.settings.scope);

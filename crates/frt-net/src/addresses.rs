@@ -1,5 +1,6 @@
 //! The own addresses: which others can use, and when they have changed.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
@@ -106,6 +107,14 @@ impl OwnAddresses {
         }
         all
     }
+}
+
+/// Everything that packets can come from, also what is not told to others.
+pub(crate) fn all(state: &State) -> HashSet<IpAddr> {
+    // One that is switched off keeps its addresses.
+    let up = state.interfaces.values().filter(|i| i.is_up());
+    let nets = up.flat_map(|i| i.addrs());
+    nets.map(|net| net.addr().to_canonical()).collect()
 }
 
 /// Waits until something stays the same.
