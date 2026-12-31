@@ -532,6 +532,71 @@ fn scans_do_not_announce_their_last_batch() {
     }
 }
 
+/// The store prepares the queries of an app while its tables are empty, and does not do it again as
+/// they grow. fdb plans them again by itself. Also with a second index that begins with `space`,
+/// which for an empty table is as good as the key.
+#[test]
+fn prepared_queries_follow_tables_that_grow() {
+    let dir = TempDir::new();
+    let db = open(&dir.0);
+    sql(
+        &db,
+        "CREATE TABLE tasks (space BIGINT NOT NULL, id BIGINT NOT NULL, list BIGINT, PRIMARY KEY (space, id))",
+    );
+    sql(
+        &db,
+        "CREATE TABLE lists (space BIGINT NOT NULL, id BIGINT NOT NULL, name TEXT, PRIMARY KEY (space, id))",
+    );
+    sql(&db, "CREATE INDEX tasks_list ON tasks (space, list)");
+    let mut session = SqlSession::new(Arc::clone(&db));
+    // With the most rows that each may read when there are 20,000 tasks.
+    let queries = [
+        ("SELECT list FROM tasks WHERE space = $1 AND id = $2", 2),
+        ("SELECT id FROM tasks WHERE space = $1 AND list = $2", 40),
+        (
+            "SELECT t.id, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list
+             WHERE t.space = $1 AND t.list = $2",
+            60,
+        ),
+        (
+            "SELECT t.id, l.name FROM tasks t LEFT JOIN lists l ON l.space = t.space AND l.id = t.list
+             WHERE t.space = $1 AND t.id = $2",
+            4,
+        ),
+    ];
+    let prepared = queries.map(|(query, most)| (session.prepare(query).unwrap(), query, most));
+    let params = [Value::Int64(1), Value::Int64(500)];
+    for (statement, ..) in &prepared {
+        session.execute_prepared(statement, &params).unwrap();
+    }
+    for (first, last) in [(1, 100), (101, 2_000), (2_001, 20_000)] {
+        sql(
+            &db,
+            &format!(
+                "INSERT INTO tasks SELECT 1, n, n / 20 FROM generate_series({first}, {last}) AS s (n)"
+            ),
+        );
+        sql(
+            &db,
+            &format!(
+                "INSERT INTO lists SELECT 1, n, 'List' FROM generate_series({first} / 20 + 1, {last} / 20) AS s (n)"
+            ),
+        );
+        for table in ["tasks", "lists"] {
+            // Without this, it takes a moment.
+            db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
+        }
+        for (statement, ..) in &prepared {
+            session.execute_prepared(statement, &params).unwrap();
+        }
+    }
+    for (statement, query, most) in &prepared {
+        session.execute_prepared(statement, &params).unwrap();
+        let read = session.last_exec_stats().rows_scanned;
+        assert!(read <= *most, "{read} rows for {query}");
+    }
+}
+
 /// What live queries rely on.
 mod live {
     use fdb::{Error, EvictionReason, SqlResult, StatementKind};

@@ -236,7 +236,8 @@ The last three come from [`channel_times`](../crates/frt-app/examples/channel_ti
 
 - The store prepares the queries of an app when it is installed, so for empty tables. For an empty table, fdb expects 0 rows from any index that begins with `space`, and 1 row from the complete key. So with `UNIQUE (space, title)`, it chose the index of the titles, which finds all rows of the space.
 - The store prepared them again only after its housekeeping, which waits for a pause.
-- **Corrected in [`own.rs`](../crates/frt-store/src/own.rs):** it prepares them again after 64 new rows in a table, and whenever their number has doubled. A [test](../crates/frt-store/src/housekeeping_tests.rs) counts this. The median of that command is now 4.5 ms.
+- **Corrected in [`own.rs`](../crates/frt-store/src/own.rs):** it prepares them again after 64 new rows in a table, and whenever their number has doubled. A test counted this. The median of that command is now 4.5 ms.
+  **Since then,** fdb plans a prepared query again by itself when a table has grown, and the store no longer counts rows ([measured](../../fdb/plans/statistics_results.md)).
 - **Joining a space** (Y3 phase G) brings in rows on another way that was not counted. Noticed when both were merged. The store now also prepares the queries again after that, and a [test](../crates/frt-store/tests/joining.rs) checks it.
 - A1 did not notice it, because its table has no second index.
 - **fdb could avoid the cause:** an index of which the complete key is known should always win over one of which only a part is known. That would be a small change in `pick_index`, now proposed as [FI-51](../../fdb/specs/frt_improvements_9.md). An ordinary second index causes the same as a `UNIQUE` one.

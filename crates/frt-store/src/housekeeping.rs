@@ -573,7 +573,7 @@ impl Housekeeping {
             return Ok(());
         }
         self.checkpoint(notes, writer)?;
-        // Tables may have grown so much that other plans are better now.
+        // fdb plans most queries again itself when their tables have grown, but not recursive ones.
         self.own.renew_plans();
         if self.is_clean_since(changes) && notes.failed_at != changes {
             notes.failed.clear();

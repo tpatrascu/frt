@@ -932,36 +932,6 @@ fn statements_are_prepared_again_for_a_new_index() {
     assert_eq!(test.app.plans_of_writer(), Some(test.store.own().plans()));
 }
 
-/// While somebody writes all the time, there is no pause for housekeeping. The plans of an app were
-/// made for empty tables.
-#[test]
-fn statements_are_prepared_again_when_a_table_has_grown() {
-    let settings = Settings {
-        housekeeping_pause: Duration::from_secs(3_600),
-        ..fast()
-    };
-    let mut test = Test::with(&all(), settings);
-    let plans = |test: &Test| test.store.own().plans();
-    let new = |id: u64| insert(id, &[("title", text(&format!("Task {id}")))]);
-    test.store.own().renew_plans();
-    let begin = plans(&test);
-    test.commit((1_000..1_063).map(new).collect());
-    // Changed rows are not new, and removed ones neither.
-    for _ in 0..100 {
-        test.commit(vec![done(1)]);
-    }
-    assert_eq!(plans(&test), begin);
-    test.commit(vec![new(1_063)]);
-    assert_eq!(plans(&test), begin + 1);
-    // Once more each time that their number has doubled.
-    for id in 1_064..2_000 {
-        test.commit(vec![new(id)]);
-    }
-    assert_eq!(plans(&test), begin + 4);
-    test.commit((1_000..1_100).map(delete).collect());
-    assert_eq!(plans(&test), begin + 4);
-}
-
 #[test]
 fn every_changed_row_counts_for_cleaning() {
     let test = Test::with(&all(), eager());

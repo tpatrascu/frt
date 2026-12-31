@@ -95,7 +95,7 @@ Live queries are a list of their own in the package. The store prepares each que
 
 **fdb must be able to keep a live query up to date.** Time, random values and `ORDER BY` without `LIMIT` are refused. The installer finds that out too, without a database.
 
-**Plans follow the size of the tables.** fdb chooses indexes only when it prepares a query, and at the installation the tables are mostly empty. For an empty table, it can choose an index that begins with `space` and then finds all rows of the space for a single key. With 10,000 rows, reading one then took 14 ms instead of 0.07 ms. So the store prepares queries again after 64 new rows in a table, whenever their number has doubled, after a new index, and after cleaning. After joining a space it always does, because all rows of the copy are new.
+**Plans follow the size of the tables.** At the installation, the tables are mostly empty, and the best index for an empty table can be a bad one later. fdb notices when a table has become much larger or has another index, and [plans a prepared query again](../../fdb/docs/SQL.md#prepared-statements-sqlsessionprepare) before its next execution. The store relies on that, see `prepared_queries_follow_tables_that_grow` in [fdb_facts.rs](../crates/frt-sim/tests/fdb_facts.rs). It only prepares queries again itself after a new index, after cleaning, and after joining a space, which also covers recursive queries: those are the only ones that fdb does not plan again when a table grows.
 
 **The store does not ask for a key.** Only the app needs one, to see that an old and a new row belong together, so [`live_query!`](frt_app.md#3-queries) demands it. A wrong key harms only the app that declares it.
 
