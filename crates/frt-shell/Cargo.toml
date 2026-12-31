@@ -18,6 +18,7 @@ xkbcommon-dl = "0.4.2"
 frt-ipc-gen.workspace = true
 
 [dev-dependencies]
+masonry_core = "0.5.0"
 arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 fdb-query.workspace = true

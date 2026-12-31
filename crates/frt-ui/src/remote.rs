@@ -9,20 +9,20 @@ use std::time::Instant;
 
 use frt_ipc::staging::WritableStaging;
 use frt_ipc::{AppChannel, CallError, Error};
-use masonry_core::core::{KeyboardEvent, TextEvent, WidgetId, WindowEvent};
+use masonry_core::core::{KeyboardEvent, SubwindowId, TextEvent, WidgetId, WindowEvent};
 use masonry_core::dpi::PhysicalSize;
-use masonry_core::kurbo::Point;
+use masonry_core::kurbo::{Point, Size};
 
 use crate::binding::CommandOutbox;
 use crate::frame::{FrameDriver, FrameError, FrameSource};
 use crate::heard::{self, Received};
 use crate::host::Font;
-use crate::layer::{self, BufferSource, LayerCommit, LayerContent, RgbaBufferId};
+use crate::layer::{self, BufferSource, InPopup, LayerCommit, LayerContent, RgbaBufferId};
 use crate::render::{LayerBuffer, PixelRect, RenderError};
 use proto::pane::{Client, Event};
 use proto::{
     Content, Cursor, FontPurpose, Layer, PaneCommitReply, PaneCopyReply, PaneDragReply,
-    PaneFontReply, PaneNewBufferReply, Rect, Scroll, Why,
+    PaneFontReply, PaneNewBufferReply, PanePopupReply, PointerKind, Rect, Scroll, Why,
 };
 
 pub use proto::Purpose;
@@ -94,6 +94,16 @@ impl BufferSource for SharedBuffers {
     }
 }
 
+/// A menu that the UI service shows in a window of its own.
+struct Popup {
+    id: u32,
+    overlay: SubwindowId,
+    /// The element that everything in it belongs to.
+    root: WidgetId,
+    /// How far the user has moved what is in it.
+    offset: f64,
+}
+
 /// Draws the elements of a pane whenever its window needs it, and only then.
 pub struct RemotePane<C: 'static> {
     driver: FrameDriver<C>,
@@ -112,6 +122,9 @@ pub struct RemotePane<C: 'static> {
     received: Vec<Received>,
     keys: Vec<KeyboardEvent>,
     purposes: HashMap<WidgetId, Purpose>,
+    popups: Vec<Popup>,
+    /// Overlays that have a popup, or did not get one and are drawn in the pane.
+    placed: HashSet<SubwindowId>,
     /// What the UI service knows.
     cursor: Cursor,
     text: Option<(masonry_core::kurbo::Rect, Purpose)>,
@@ -132,6 +145,8 @@ impl<C: 'static> RemotePane<C> {
             received: Vec::new(),
             keys: Vec::new(),
             purposes: HashMap::new(),
+            popups: Vec::new(),
+            placed: HashSet::new(),
             cursor: Cursor::Arrow,
             text: None,
             started: Instant::now(),
@@ -151,6 +166,8 @@ impl<C: 'static> RemotePane<C> {
         (self.has_size, self.is_asked) = (false, false);
         self.due = None;
         self.in_use.clear();
+        self.popups.clear();
+        self.placed.clear();
         (self.cursor, self.text) = (Cursor::Arrow, None);
     }
 
@@ -197,6 +214,7 @@ impl<C: 'static> RemotePane<C> {
             return Err(PaneError::Closed);
         }
         self.tell()?;
+        self.open_popups()?;
         // Writing into a buffer that the desktop still reads would tear the picture.
         if self.in_use.is_empty()
             && let Some((number, shown_at_ns)) = self.due.take()
@@ -206,6 +224,7 @@ impl<C: 'static> RemotePane<C> {
                 self.commit(output.commit)?;
             }
         }
+        self.forget_popups()?;
         // Before the frame is asked for, so that both answers are on their way at the same time.
         self.driver.ask(source);
         if self.has_size && !self.is_asked && self.driver.frame_requested() {
@@ -264,8 +283,7 @@ impl<C: 'static> RemotePane<C> {
             Event::Pointer {
                 frame,
                 kind,
-                // This pane opens none.
-                popup: None,
+                popup,
                 x,
                 y,
                 within,
@@ -274,10 +292,43 @@ impl<C: 'static> RemotePane<C> {
             } => {
                 let scale = self.driver.host().scale_factor();
                 let time = self.started.elapsed().as_nanos() as u64;
+                let mut at = Point::new(x.into(), y.into());
+                let mut kind = kind;
+                if let Some(id) = popup {
+                    let host = self.driver.host();
+                    let popup = self.popups.iter_mut().find(|popup| popup.id == id);
+                    // It may have closed in the meantime.
+                    let popup =
+                        popup.and_then(|popup| Some((host.widget_window_rect(popup.root)?, popup)));
+                    let Some((area, popup)) = popup else {
+                        return;
+                    };
+                    if let Some(within) = &within {
+                        popup.offset = within.offset;
+                    }
+                    at += area.origin().to_vec2();
+                    at.y += popup.offset;
+                } else if matches!(kind, PointerKind::Enter | PointerKind::Move)
+                    && self.is_in_popup(at)
+                {
+                    // The elements do not know that the menu is somewhere else than in the pane.
+                    kind = PointerKind::Leave;
+                }
                 let within = within.map(|it| (layer::LayerId(it.layer.into()), it.offset));
-                for event in heard::pointer(kind, (x, y), buttons, &modifiers, scale, time) {
+                let place = (at.x as f32, at.y as f32);
+                for event in heard::pointer(kind, place, buttons, &modifiers, scale, time) {
                     let outbox = &mut self.outbox;
-                    self.driver.on_pointer_event(frame, event, within, outbox);
+                    if popup.is_some() {
+                        self.driver.on_overlay_event(event, outbox);
+                    } else {
+                        self.driver.on_pointer_event(frame, event, within, outbox);
+                    }
+                }
+            }
+            Event::PopupClosed { id } => {
+                let popup = self.popups.iter().find(|popup| popup.id == id);
+                if let Some(overlay) = popup.map(|popup| popup.overlay) {
+                    self.driver.close_overlay(overlay, &mut self.outbox);
                 }
             }
             Event::Key {
@@ -310,13 +361,91 @@ impl<C: 'static> RemotePane<C> {
                 let at = Point::new(x.into(), y.into());
                 self.received.extend(Received::new(kind, Some(at), content));
             }
-            // Popups, which this pane does not open, and screen readers, which come with phase H.
+            // Screen readers come with phase H.
             _ => {}
         }
     }
 
     fn write(&mut self, event: TextEvent) {
         self.driver.on_text_event(event, &mut self.outbox);
+    }
+
+    /// Whether a menu that has a window of its own would be here, if it was in the pane.
+    fn is_in_popup(&self, at: Point) -> bool {
+        let overlay = self.driver.host().overlay_at(at);
+        overlay.is_some_and(|overlay| self.popups.iter().any(|it| it.overlay == overlay.id))
+    }
+
+    /// Menus get a window of their own, so that they can leave this one. If the UI service does not want
+    /// that, for example because the user has done nothing, they are drawn in the pane.
+    fn open_popups(&mut self) -> Result<(), PaneError> {
+        let host = self.driver.host();
+        let new: Vec<_> = (host.overlays().iter())
+            .filter(|overlay| !overlay.is_tooltip && !self.placed.contains(&overlay.id))
+            .copied()
+            .collect();
+        if new.is_empty() || !self.has_size {
+            return Ok(());
+        }
+        let client = Client::new(self.channel.clone());
+        for overlay in new {
+            let host = self.driver.host();
+            let Some(area) = host.widget_window_rect(overlay.root) else {
+                continue;
+            };
+            self.placed.insert(overlay.id);
+            // A menu that was opened from another one hangs from that.
+            let above = self.popups.iter().rev().find_map(|popup| {
+                let area = host.widget_window_rect(popup.root)?;
+                area.contains(overlay.anchor.center())
+                    .then_some((popup, area))
+            });
+            let mut anchor = overlay.anchor;
+            if let Some((popup, area)) = above {
+                anchor = anchor - area.origin().to_vec2();
+                (anchor.y0, anchor.y1) = (anchor.y0 - popup.offset, anchor.y1 - popup.offset);
+            }
+            let parent = above.map(|(popup, _)| popup.id);
+            let (width, height) = (area.width() as f32, area.height() as f32);
+            let opened = client.popup(parent, rect(anchor), width, height, false);
+            if let PanePopupReply::Opened { id, width, height } =
+                opened.map_err(|err| self.failed(err))?
+            {
+                self.popups.push(Popup {
+                    id,
+                    overlay: overlay.id,
+                    root: overlay.root,
+                    offset: 0.0,
+                });
+                let popup = InPopup {
+                    popup: layer::LayerId(id.into()),
+                    size: Size::new(width.into(), height.into()),
+                };
+                self.driver.compositor_mut().use_popup(overlay.root, popup);
+            }
+        }
+        Ok(())
+    }
+
+    /// Close the popups whose menus are gone, as soon as no layer is in them anymore.
+    fn forget_popups(&mut self) -> Result<(), PaneError> {
+        if self.placed.is_empty() && self.popups.is_empty() {
+            return Ok(());
+        }
+        let (host, compositor) = (self.driver.host(), self.driver.compositor());
+        let is_open = |id| host.overlays().iter().any(|overlay| overlay.id == id);
+        self.placed.retain(|id| is_open(*id));
+        let gone: Vec<_> = self
+            .popups
+            .extract_if(.., |it| {
+                !is_open(it.overlay) && !compositor.has_overlay(it.root)
+            })
+            .collect();
+        for popup in gone {
+            let closed = Client::new(self.channel.clone()).close_popup(popup.id);
+            closed.map_err(|err| self.failed(err))?;
+        }
+        Ok(())
     }
 
     /// Tell the UI service what has changed because of the user.

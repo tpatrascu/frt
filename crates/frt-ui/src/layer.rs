@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use masonry_core::accesskit::TreeUpdate;
 use masonry_core::app::{VisualLayerKind, VisualLayerPlan};
 use masonry_core::core::WidgetId;
-use masonry_core::kurbo::{Affine, Rect};
+use masonry_core::kurbo::{Affine, Rect, Size};
 use masonry_core::peniko::Color;
 
 use crate::host::MasonryHost;
@@ -158,7 +158,18 @@ struct LastLayerMeta {
 
 struct OverlayBuffer {
     layer_id: LayerId,
+    /// Moves the layer above in a popup that is too low for it.
+    scroll_id: Option<LayerId>,
     kept: Kept,
+}
+
+/// An overlay that the UI service shows outside of the pane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct InPopup {
+    /// The number of the popup.
+    pub popup: LayerId,
+    /// In points. The overlay may be larger.
+    pub size: Size,
 }
 
 /// Manages persistent RGBA8 buffers for the base chrome layer, scrollable `KeyedList` layers,
@@ -179,6 +190,7 @@ pub struct LayerCompositor {
     external_layer_ids: HashMap<WidgetId, LayerId>,
     external_last_meta: HashMap<WidgetId, LastLayerMeta>,
     overlay_buffers: HashMap<WidgetId, OverlayBuffer>,
+    popups: HashMap<WidgetId, InPopup>,
     active_layers: HashSet<LayerId>,
 }
 
@@ -201,6 +213,7 @@ impl LayerCompositor {
             external_layer_ids: HashMap::new(),
             external_last_meta: HashMap::new(),
             overlay_buffers: HashMap::new(),
+            popups: HashMap::new(),
             active_layers: HashSet::new(),
         }
     }
@@ -213,7 +226,18 @@ impl LayerCompositor {
         self.lists.clear();
         self.external_last_meta.clear();
         self.overlay_buffers.clear();
+        self.popups.clear();
         self.active_layers.clear();
+    }
+
+    /// Show this overlay in a popup. Before it is drawn for the first time.
+    pub(crate) fn use_popup(&mut self, overlay: WidgetId, popup: InPopup) {
+        self.popups.insert(overlay, popup);
+    }
+
+    /// Whether the UI service still shows layers of this overlay.
+    pub(crate) fn has_overlay(&self, overlay: WidgetId) -> bool {
+        self.overlay_buffers.contains_key(&overlay)
     }
 
     /// Borrow the base chrome pixel buffer.
@@ -514,18 +538,47 @@ impl LayerCompositor {
             let ow = (rect.width() * scale).round().max(1.0) as u32;
             let oh = (rect.height() * scale).round().max(1.0) as u32;
 
+            let next = &mut self.next_layer_id;
+            let mut new_layer = || {
+                *next += 1;
+                LayerId(*next - 1)
+            };
             let entry = self
                 .overlay_buffers
                 .entry(overlay.widget_id)
-                .or_insert_with(|| {
-                    let layer_id = LayerId(self.next_layer_id);
-                    self.next_layer_id += 1;
-                    OverlayBuffer {
-                        layer_id,
-                        kept: Kept::none(),
-                    }
+                .or_insert_with(|| OverlayBuffer {
+                    layer_id: new_layer(),
+                    scroll_id: None,
+                    kept: Kept::none(),
                 });
             next_active.insert(entry.layer_id);
+            // From its own corner in a popup, and from that of the pane otherwise.
+            let popup = self.popups.get(&overlay.widget_id);
+            let (mut parent, position) = match popup {
+                Some(popup) => (Some(popup.popup), rect.with_origin((0.0, 0.0))),
+                None => (None, rect),
+            };
+            if let Some(popup) = popup
+                && (rect.height() > popup.size.height || entry.scroll_id.is_some())
+            {
+                let id = *entry.scroll_id.get_or_insert_with(&mut new_layer);
+                next_active.insert(id);
+                changed_layers.push(Layer {
+                    id,
+                    parent,
+                    order: 0,
+                    position: popup.size.to_rect(),
+                    clip: None,
+                    scroll: Some(Scroll {
+                        length: rect.height(),
+                        offset: 0.0,
+                        moved: 0.0,
+                        row: 32.0,
+                    }),
+                    content: LayerContent::Color { rgba: [0; 4] },
+                });
+                parent = Some(id);
+            }
             entry.kept.fit(&mut *self.source, ow, oh)?;
 
             self.renderer.set_clear_color(None);
@@ -535,10 +588,10 @@ impl LayerCompositor {
             total_raster_pixels += res.rasterized_pixels;
             changed_layers.push(Layer {
                 id: entry.layer_id,
-                parent: None,
+                parent,
                 order: 100 + idx as i32,
-                position: rect,
-                clip: Some(rect),
+                position,
+                clip: Some(position),
                 scroll: None,
                 content: LayerContent::Pixels {
                     size: (ow, oh),
@@ -552,8 +605,9 @@ impl LayerCompositor {
         let closed = self
             .overlay_buffers
             .extract_if(|wid, _| !live_overlay_widgets.contains(wid));
-        for (_, overlay) in closed {
+        for (widget, overlay) in closed {
             overlay.kept.free(&mut *self.source);
+            self.popups.remove(&widget);
         }
 
         // 5. Compute removed layer IDs and enforce strict AccessKit gating.

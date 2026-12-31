@@ -15,7 +15,7 @@ use masonry_core::accesskit::{ActionRequest, Node, Role, TreeUpdate};
 use masonry_core::app::{
     RenderRoot, RenderRootOptions, RenderRootSignal, VisualLayerPlan, WindowSizePolicy,
 };
-use masonry_core::core::keyboard::Key;
+use masonry_core::core::keyboard::{Key, KeyState, NamedKey};
 use masonry_core::core::{
     AccessCtx, ChildrenIds, ComposeCtx, CursorIcon, DefaultProperties, ErasedAction, FromDynWidget,
     Handled, Ime, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
@@ -152,19 +152,20 @@ pub enum HostSignal {
     UnhandledTextEvent(TextEvent),
     /// Content-sized window requested a new size.
     SetSize(PhysicalSize<u32>),
-    /// A widget requested an overlay subwindow (popup, tooltip, menu).
-    NewSubwindow {
-        id: SubwindowId,
-        kind: SubwindowType,
-        root: NewWidget<dyn Widget>,
-        position: Point,
-    },
-    /// An overlay subwindow was removed.
-    RemoveSubwindow(SubwindowId),
-    /// An overlay subwindow moved.
-    RepositionSubwindow(SubwindowId, Point),
     /// Any other window-level signal (title, focus, drag, minimize, exit, etc.).
-    Other(RenderRootSignal),
+    Other(Box<RenderRootSignal>),
+}
+
+/// Something in front of all other elements, such as a menu.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Overlay {
+    pub id: SubwindowId,
+    /// The element that everything in it belongs to.
+    pub root: WidgetId,
+    /// It disappears with the next movement, and nobody can click on it.
+    pub is_tooltip: bool,
+    /// The element that it hangs from, or only a point. From the corner of the pane.
+    pub anchor: Rect,
 }
 
 /// Exact counters for Masonry passes and rendering work performed by [`MasonryHost`].
@@ -318,6 +319,10 @@ pub struct MasonryHost {
     copied: Option<String>,
     /// Keys that no element wanted.
     unused_keys: Vec<KeyboardEvent>,
+    /// The last one is in front.
+    overlays: Vec<Overlay>,
+    /// Elements that look different because an overlay has opened or closed.
+    touched: Vec<Rect>,
 }
 
 impl MasonryHost {
@@ -380,6 +385,8 @@ impl MasonryHost {
             takes_text: false,
             copied: None,
             unused_keys: Vec::new(),
+            overlays: Vec::new(),
+            touched: Vec::new(),
         };
         host.drain_raw_signals(false);
         host
@@ -582,6 +589,17 @@ impl MasonryHost {
                 self.drain_raw_signals(true);
                 handled
             }
+            // The menus of Masonry 0.5 do not close with this key.
+            TextEvent::Keyboard(key)
+                if key.key == Key::Named(NamedKey::Escape)
+                    && key.state == KeyState::Down
+                    && self.menu().is_some() =>
+            {
+                if let Some(menu) = self.menu() {
+                    self.close_overlay(menu);
+                }
+                Handled::Yes
+            }
             // Masonry 0.5 writes every letter, also with `Ctrl`. The app gets it instead.
             TextEvent::Keyboard(key) if is_command(&key) => {
                 self.unused_keys.push(key);
@@ -625,8 +643,9 @@ impl MasonryHost {
         let (plan, tree_update) = self.root.redraw();
         // `RenderRoot::redraw()` runs `run_rewrite_passes()` *before* `run_paint_pass()`, which
         // emits a redundant `RequestRedraw` for the paint pass that immediately follows.
+        let before = self.overlays.len();
         let _ = self.drain_raw_signals_inner(false, true);
-        self.needs_redraw = self.root.needs_rewrite_passes();
+        self.needs_redraw = self.root.needs_rewrite_passes() || self.overlays.len() != before;
         let a11y = if self.access_tree_active {
             tree_update
         } else {
@@ -727,21 +746,95 @@ impl MasonryHost {
         root: NewWidget<impl Widget + ?Sized>,
         pos: Point,
     ) -> SubwindowId {
-        let id = self.root.add_subwindow(id, root, pos);
+        self.show_overlay(id, false, root.erased(), pos);
         self.drain_raw_signals(false);
         id
     }
 
-    /// Remove an overlay subwindow.
-    pub fn remove_subwindow(&mut self, id: SubwindowId) {
-        self.root.remove_subwindow(id);
-        self.drain_raw_signals(false);
+    fn show_overlay(
+        &mut self,
+        id: SubwindowId,
+        is_tooltip: bool,
+        root: NewWidget<dyn Widget>,
+        at: Point,
+    ) {
+        let overlay = Overlay {
+            id,
+            root: root.id(),
+            is_tooltip,
+            anchor: self.element_above(at),
+        };
+        self.root.add_subwindow(id, root, at);
+        self.touched.push(overlay.anchor);
+        self.overlays.push(overlay);
+        self.needs_redraw = true;
     }
 
-    /// Reposition an overlay subwindow.
-    pub fn reposition_subwindow(&mut self, id: SubwindowId, new_origin: Point) {
-        self.root.reposition_subwindow(id, new_origin);
-        self.drain_raw_signals(false);
+    /// The element whose lower left corner is at this point. Masonry only says where a menu begins, and
+    /// not to which element it belongs. Those around it may end at the same corner, so the smallest one
+    /// counts.
+    fn element_above(&self, at: Point) -> Rect {
+        let mut found: Option<Rect> = None;
+        let roots = self.overlays.iter().rev().map(|overlay| overlay.root);
+        for root in roots.chain([self.content_root_id]) {
+            let mut next: Vec<_> = self.root.get_widget(root).into_iter().collect();
+            while let Some(widget) = next.pop() {
+                let transform = widget.ctx().window_transform();
+                let area = transform.transform_rect_bbox(widget.ctx().border_box());
+                if area.area() > 0.0
+                    && (Point::new(area.x0, area.y1) - at).hypot() < 1.0
+                    && found.is_none_or(|found| area.area() < found.area())
+                {
+                    found = Some(area);
+                }
+                next.extend(widget.children());
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        found.unwrap_or(Rect::from_origin_size(at, (1.0, 1.0)))
+    }
+
+    /// Everything in front of the other elements. The last one is in front.
+    pub fn overlays(&self) -> &[Overlay] {
+        &self.overlays
+    }
+
+    /// The menu in front of all others.
+    fn menu(&self) -> Option<SubwindowId> {
+        let mut overlays = self.overlays.iter().rev();
+        overlays.find(|it| !it.is_tooltip).map(|it| it.id)
+    }
+
+    /// The one that is at this point of the pane, if an element there could be clicked.
+    pub fn overlay_at(&self, at: Point) -> Option<&Overlay> {
+        let mut overlays = self.overlays.iter().rev().filter(|it| !it.is_tooltip);
+        overlays.find(|it| {
+            let area = self.widget_window_rect(it.root);
+            area.is_some_and(|area| area.contains(at))
+        })
+    }
+
+    /// Whether the pointer can do something at this point of the overlay in front.
+    pub(crate) fn has_overlay_element(&self, at: Point) -> bool {
+        let overlay = self.overlay_at(at);
+        let root = overlay.and_then(|overlay| self.root.get_widget(overlay.root));
+        root.is_some_and(|root| root.find_widget_under_pointer(at).is_some())
+    }
+
+    /// Close an overlay, and tell the element that has opened it.
+    pub fn close_overlay(&mut self, id: SubwindowId) {
+        let overlay = self.overlays.iter().find(|overlay| overlay.id == id);
+        if let Some(root) = overlay.map(|overlay| overlay.root) {
+            self.edit_widget(root, |mut root| root.ctx.remove_subwindow(id));
+        }
+    }
+
+    /// Parts of the pane that look different because an overlay has opened or closed since the last
+    /// call.
+    pub(crate) fn take_touched(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.touched)
     }
 
     /// Access the underlying Masonry [`RenderRoot`] directly when needed.
@@ -827,24 +920,33 @@ impl MasonryHost {
                 RenderRootSignal::SetSize(size) => {
                     self.signals.push(HostSignal::SetSize(size));
                 }
-                RenderRootSignal::NewSubwindow(id, kind, root, position) => {
-                    self.signals.push(HostSignal::NewSubwindow {
-                        id,
-                        kind,
-                        root,
-                        position,
-                    });
+                RenderRootSignal::NewSubwindow(id, kind, root, at) => {
+                    let is_tooltip = matches!(kind, SubwindowType::Tooltip(_));
+                    self.show_overlay(id, is_tooltip, root, at);
                 }
                 RenderRootSignal::RemoveSubwindow(id) => {
-                    self.signals.push(HostSignal::RemoveSubwindow(id));
+                    // Several events may have asked for it before it was gone.
+                    if let Some(at) = self.overlays.iter().position(|it| it.id == id) {
+                        self.touched.push(self.overlays.remove(at).anchor);
+                        self.root.remove_subwindow(id);
+                        self.needs_redraw = true;
+                    }
                 }
-                RenderRootSignal::RepositionSubwindow(id, pos) => {
-                    self.signals.push(HostSignal::RepositionSubwindow(id, pos));
+                RenderRootSignal::RepositionSubwindow(id, at) => {
+                    if self.overlays.iter().any(|it| it.id == id) {
+                        self.root.reposition_subwindow(id, at);
+                        self.needs_redraw = true;
+                    }
                 }
                 other => {
-                    self.signals.push(HostSignal::Other(other));
+                    self.signals.push(HostSignal::Other(Box::new(other)));
                 }
             }
+        }
+        // An overlay that has just been added or removed may have something to say as well.
+        if !self.raw_signals.borrow().is_empty() {
+            saw_anim |=
+                self.drain_raw_signals_inner(suppress_text_changed, ignore_satisfied_redraw);
         }
         saw_anim
     }

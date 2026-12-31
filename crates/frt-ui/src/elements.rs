@@ -7,7 +7,7 @@ use masonry::properties::Gap;
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
 use masonry::widgets::{
     Badge as MasonryBadge, Button as MasonryButton, Checkbox as MasonryCheckbox, Flex,
-    Label as MasonryLabel, TextInput as MasonryTextInput,
+    Label as MasonryLabel, Selector as MasonrySelector, TextInput as MasonryTextInput,
 };
 use masonry_core::accesskit::{Node, Role};
 use masonry_core::core::{
@@ -200,6 +200,47 @@ impl<C: 'static> Element<C> for Button<C> {
         if let Some(handler) = self.on_click {
             cx.table
                 .register_handler(id, WidgetHandler::ButtonClick(handler));
+        }
+        widget.erased()
+    }
+}
+
+/// Shows one of several options. A click opens a menu with all of them, which can leave the window.
+pub struct Selector<C> {
+    options: Vec<String>,
+    selected: usize,
+    on_select: Option<Box<dyn Fn(usize) -> C>>,
+}
+
+impl<C> Selector<C> {
+    /// The first option is selected.
+    pub fn new(options: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            options: options.into_iter().map(Into::into).collect(),
+            selected: 0,
+            on_select: None,
+        }
+    }
+
+    pub fn selected(mut self, option: usize) -> Self {
+        self.selected = option;
+        self
+    }
+
+    /// The user has chosen the option with this number, and sees it already.
+    pub fn on_select(mut self, handler: impl Fn(usize) -> C + 'static) -> Self {
+        self.on_select = Some(Box::new(handler));
+        self
+    }
+}
+
+impl<C: 'static> Element<C> for Selector<C> {
+    fn build(self, cx: &mut BuildCx<C>) -> NewWidget<dyn Widget> {
+        let widget = MasonrySelector::new(self.options).with_selected_option(self.selected);
+        let widget = widget.prepare();
+        if let Some(handler) = self.on_select {
+            cx.table
+                .register_handler(widget.id(), WidgetHandler::Selection(handler));
         }
         widget.erased()
     }

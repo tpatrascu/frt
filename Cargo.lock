@@ -1337,6 +1337,7 @@ dependencies = [
  "frt-sandbox",
  "frt-ui",
  "libc",
+ "masonry_core",
  "png",
  "wayland-client",
  "wayland-protocols",

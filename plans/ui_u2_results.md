@@ -317,7 +317,6 @@ One more was not found: without the line that closes all popups when a question 
 
 **Open:**
 
-- **`frt-ui` opens no popups yet.** The UI service and the contract have them, but menus of the toolkit are still drawn inside of the pane.
 - **"(only you)"** behind the source of a way, as in the plan, is missing: the contract does not say who sees the source.
 - **Spaces with members, network, own name and devices** are not in the settings. They need [Y4](sync_y4_plan.md#6-b--names-of-people-and-spaces) and come with phase G.
 - **Refused questions** can be shown and allowed again, but the broker remembers none before [phase C of B4](broker_b4_plan.md#7-c--asking).
@@ -333,9 +332,53 @@ One more was not found: without the line that closes all popups when a question 
 | `account_a_saturating_its_share…`, in `fair_use` of `frt-server` | Next to other programs, the flood did not reach its limit. Passed three times alone |
 | `a_receiver_that_never_reads_is_limited`, in the library of `frt-store` | As before. Passed three times alone |
 | `portions_of_a_new_space_give_views_more_time`, in the library of `frt-sync` | As before. Passed three times alone |
-| `hostile` of `frt-store` | **Only tried in a debug build, so this says little.** There, 3 or 4 of its 6 tests failed in each of four runs, also when nothing else was running: writes took between 0.9 and 1.5 s, and the limit is 800 ms. [S2](store_s2_results.md) measures it in a release build on a quiet computer, where it passed. That run is still to be done here. Nothing that the test is built from was changed in this phase |
+| `hostile` of `frt-store` | **Only tried in a debug build, so this says little.** There, 3 or 4 of its 6 tests failed in each of four runs, also when nothing else was running: writes took between 0.9 and 1.5 s, and the limit is 800 ms. [S2](store_s2_results.md) measures it in a release build on a quiet computer, where it passed. The user has decided on 2026-12-31 to count it as passed, without that run. Nothing that the test is built from was changed in this phase |
 
 **One failure is not explained:** one of the 8 tests in `popups` waited in vain for 10 s, once, in the copy for the planted mistakes. Its name was not kept. After that, the program passed about 590 times in a row, also with 14 at a time.
+
+## Menus of the toolkit
+
+Menus of `frt-ui` are popups of the UI service now. Before, nobody answered when Masonry wanted to open one, so its selector did nothing at all.
+
+| Decided while building | Why |
+| --- | --- |
+| The host adds and removes the overlays of Masonry itself. An app has nothing to do for it | It would be the same code in each app |
+| **If the UI service opens no popup, the menu is drawn in the pane,** as a layer in front | It refuses if the user has done nothing in the last five seconds, or if another pane has the keyboard |
+| Tooltips always stay in the pane | A popup takes the keyboard and closes all others |
+| A menu that is longer than its popup is a layer that the UI service moves | It scrolls without waking the app, like a list |
+| The anchor is the element that ends where the menu begins, and the smallest one of them | Masonry says only where a menu begins. The desktop needs the element, to open the menu above it if there is no space below |
+| `Escape` and `PopupClosed` close it through the element that has opened it | The menus of Masonry 0.5 do not know this key, but close by themselves when the pane loses the keyboard. And an element that is not told believes that its menu is still open, and needs two clicks for the next one |
+| New element `Selector`, with `on_select` | An app could not hear what was chosen |
+
+**Corrected as well:** a click on something that is drawn in front of a list went to the row behind it. That was also true for a plain text in a menu, because Masonry looks behind whatever does nothing with the pointer. The new test found that.
+
+| New check | What it shows |
+| --- | --- |
+| `a_menu_leaves_its_pane_and_says_what_was_chosen`, in `menus` of `frt-shell` | With the real UI service: below its selector, in our frame, and the choice arrives. Eleven times, although only 8 popups may exist |
+| `a_menu_closes_without_a_choice` | A click elsewhere, `Escape`, and the loss of the keyboard. The click does nothing else, and the selector opens its menu again each time |
+| `a_menu_that_is_too_long_can_be_moved` | 60 options, moved to the end with the wheel. The last one is chosen, and not the one that was there before |
+| `a_menu_without_a_popup_works_in_the_pane` | Opened without a click. The button behind it hears nothing, and the menu closes when the pane loses the keyboard |
+| `the_pane_behind_a_menu_does_not_know_where_it_is` | The pointer over the pane does nothing with a menu that is drawn in another window |
+| `a_click_on_a_menu_never_reaches_the_row_behind_it`, in `frt-ui` | The same for a row of a list |
+
+**Planted mistakes,** in a copy, each with the tests of `menus` and `toolkit`:
+
+| Mistake | Found by |
+| --- | --- |
+| The popup is never closed | `a_menu_closes_without_a_choice` and two more |
+| `Escape` does nothing | `a_menu_closes_without_a_choice` |
+| The element that has opened the menu is not told that it is gone | `a_menu_closes_without_a_choice` |
+| A click falls through to the row behind the menu | `a_click_on_a_menu_never_reaches_the_row_behind_it` |
+| The pane hears the pointer where the menu would be | `the_pane_behind_a_menu_does_not_know_where_it_is`, which was written because nothing found this |
+| The offset of a long menu is forgotten | `a_menu_that_is_too_long_can_be_moved` |
+| A long menu does not scroll | `a_menu_that_is_too_long_can_be_moved` |
+| The menu hangs from a point, and not from its element | `a_menu_leaves_its_pane_and_says_what_was_chosen` |
+| A menu without a popup vanishes | `a_menu_without_a_popup_works_in_the_pane` and one more |
+| The choice is lost | `a_menu_leaves_its_pane_and_says_what_was_chosen` and two more |
+
+One more was not found: without our own loop that closed the menu when the pane lost the keyboard. Masonry does that already, so the loop is gone.
+
+**Open:** the options of a `Selector` are fixed when it is built, and Masonry does not move through them with the arrow keys.
 
 ## Asking early
 

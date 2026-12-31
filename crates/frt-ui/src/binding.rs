@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use frt_app::{ChangeSummary, ChangedRow, ColumnMask, LiveTable, Row};
 use masonry::widgets::{
-    Badge, Button, ButtonPress, Checkbox, CheckboxToggled, Label, TextAction, TextArea, TextInput,
+    Badge, Button, ButtonPress, Checkbox, CheckboxToggled, Label, SelectionChanged, TextAction,
+    TextArea, TextInput,
 };
 use masonry_core::core::WidgetId;
 
@@ -563,6 +564,7 @@ impl From<Binding<String>> for Value<Arc<str>> {
 pub(crate) enum WidgetHandler<C> {
     CheckboxToggle(Box<dyn Fn(bool) -> C>),
     ButtonClick(Box<dyn Fn() -> C>),
+    Selection(Box<dyn Fn(usize) -> C>),
     TextChange(Box<dyn Fn(String) -> C>),
     TextEnter(Box<dyn Fn(String) -> C>),
     TextCancel(Box<dyn Fn() -> C>),
@@ -863,6 +865,11 @@ impl<C> BindingTable<C> {
                     WidgetHandler::ButtonClick(f) => {
                         if action.downcast_ref::<ButtonPress>().is_some() {
                             outbox.push(f());
+                        }
+                    }
+                    WidgetHandler::Selection(f) => {
+                        if let Some(chosen) = action.downcast_ref::<SelectionChanged>() {
+                            outbox.push(f(chosen.index));
                         }
                     }
                     WidgetHandler::TextChange(f) => {

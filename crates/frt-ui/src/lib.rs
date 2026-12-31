@@ -20,7 +20,7 @@ pub use binding::{
 };
 pub use elements::{
     Badge, BuildCx, Button, Checkbox, Column, Element, External3D, External3DWidget, Label,
-    RawWidget, RootWidget, Row, TextInput, When, WhenSlot, build_ui,
+    RawWidget, RootWidget, Row, Selector, TextInput, When, WhenSlot, build_ui,
 };
 pub use frame::{
     CLICK_FRAME_HISTORY, CoalescingFrameSource, DEFAULT_BUNDLE_BUDGET, FrameDriver,
@@ -29,7 +29,7 @@ pub use frame::{
 };
 pub use frt_app::Version;
 pub use heard::Received;
-pub use host::{Font, HostConfig, HostSignal, HostStats, MasonryHost};
+pub use host::{Font, HostConfig, HostSignal, HostStats, MasonryHost, Overlay};
 pub use layer::{
     BufferSource, Layer, LayerCommit, LayerCompositor, LayerContent, LayerId, RgbaBufferId, Scroll,
 };

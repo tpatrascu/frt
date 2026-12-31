@@ -2026,7 +2026,7 @@ fn layer_commit_overlay_subwindows_appear_in_order_and_report_removal() {
     let overlay_layer_id = overlay.id;
 
     // Remove the overlay subwindow -> its LayerId must appear in `removed`!
-    driver.host_mut().remove_subwindow(sub_id);
+    driver.host_mut().close_overlay(sub_id);
     let f3 = driver
         .on_frame(3, 32_000_000, &mut source)
         .expect("f3")
@@ -2037,4 +2037,52 @@ fn layer_commit_overlay_subwindows_appear_in_order_and_report_removal() {
         overlay_layer_id,
         f3.commit.removed
     );
+}
+
+#[test]
+fn a_click_on_a_menu_never_reaches_the_row_behind_it() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart};
+    use masonry::widgets::Label as MasonryLabel;
+    use masonry_core::core::{NewWidget, SubwindowId};
+    use masonry_core::kurbo::Point;
+
+    let (mut driver, _) = build_task_and_count_driver(640, 400);
+    let mut source = CoalescingFrameSource::new();
+    let snapshot = Bundle::snapshot(Version(1), make_batch(&make_task_rows(0..8)));
+    source.push_commit(
+        Version(1),
+        vec![GroupBundlePart {
+            query_id: TASKS_QUERY,
+            bundle: snapshot,
+        }],
+    );
+    driver.notify_changed();
+    driver.on_frame(1, 0, &mut source).unwrap();
+    let list = driver.list::<Task>(TASKS_QUERY).unwrap();
+    let toggle = list.row_focusables(&0).unwrap()[0];
+    let at = driver.host().widget_window_rect(toggle).unwrap().center();
+    let mut outbox = CommandOutbox::new();
+    let click = |driver: &mut frt_ui::FrameDriver<TaskCmd>, outbox: &mut _| {
+        let button = |buttons| PointerButtonEvent {
+            button: Some(PointerButton::Primary),
+            pointer: primary_pointer(),
+            state: pointer_state(at.x, at.y, buttons),
+        };
+        let events = [
+            PointerEvent::Down(button(true)),
+            PointerEvent::Up(button(false)),
+        ];
+        events.map(|event| driver.on_pointer_event(1, event, None, outbox).is_some())
+    };
+
+    let menu = SubwindowId::next();
+    let root = NewWidget::new(MasonryLabel::new("A line of a menu"));
+    let corner = Point::new(at.x - 5.0, at.y - 5.0);
+    driver.host_mut().add_subwindow(menu, root, corner);
+    assert_eq!(click(&mut driver, &mut outbox), [false, false]);
+    assert_eq!(outbox.take_all(), vec![]);
+
+    driver.host_mut().close_overlay(menu);
+    assert_eq!(click(&mut driver, &mut outbox), [true, true]);
+    assert_eq!(outbox.take_all().len(), 1);
 }

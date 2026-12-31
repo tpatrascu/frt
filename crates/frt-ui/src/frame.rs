@@ -11,7 +11,7 @@ use frt_app::{
 };
 use masonry_core::accesskit::TreeUpdate;
 use masonry_core::app::VisualLayerPlan;
-use masonry_core::core::{Handled, PointerEvent, TextEvent, WidgetId, WindowEvent};
+use masonry_core::core::{Handled, PointerEvent, SubwindowId, TextEvent, WidgetId, WindowEvent};
 use masonry_core::dpi::PhysicalPosition;
 use masonry_core::kurbo::{Point, Rect, Vec2};
 use masonry_core::ui_events::pointer::{PointerButtonEvent, PointerUpdate};
@@ -874,6 +874,11 @@ impl<C: 'static> FrameDriver<C> {
     ) -> Option<(LiveQueryId, RowKeyId)> {
         let scale = self.host.scale_factor();
         let at = pointer_position(&event).map(|pos| Point::new(pos.x / scale, pos.y / scale));
+        // Whatever is behind a menu does not matter.
+        if at.is_some_and(|at| self.host.overlay_at(at).is_some()) {
+            self.on_overlay_event(event, outbox);
+            return None;
+        }
         let seen = at.and_then(|at| self.resolve_row_hit(displayed_frame, at, within));
         let is_button = matches!(event, PointerEvent::Down(_) | PointerEvent::Up(_));
 
@@ -940,6 +945,36 @@ impl<C: 'static> FrameDriver<C> {
             self.tables[at].leave(visit, &self.frame_state, &mut self.host);
         }
         seen.map(|(query, row, _)| (query, row))
+    }
+
+    /// Deliver a pointer event that belongs to an overlay, and never to a row behind it.
+    pub(crate) fn on_overlay_event(&mut self, event: PointerEvent, outbox: &mut CommandOutbox<C>) {
+        let scale = self.host.scale_factor();
+        let at = pointer_position(&event).map(|pos| Point::new(pos.x / scale, pos.y / scale));
+        // Masonry looks behind whatever the pointer does nothing with, for example a text in a menu.
+        let is_free = at.is_some_and(|at| !self.host.has_overlay_element(at));
+        match event {
+            PointerEvent::Down(_) | PointerEvent::Scroll(_) | PointerEvent::Gesture(_)
+                if is_free => {}
+            PointerEvent::Move(update) if is_free && update.current.buttons.is_empty() => {
+                self.host
+                    .handle_pointer_event(PointerEvent::Leave(update.pointer));
+            }
+            event => {
+                self.host.handle_pointer_event(event);
+            }
+        }
+        self.drain_commands_and_dirty_focused(outbox);
+    }
+
+    /// The user has closed an overlay.
+    pub(crate) fn close_overlay(&mut self, id: SubwindowId, outbox: &mut CommandOutbox<C>) {
+        self.host.close_overlay(id);
+        self.drain_commands_and_dirty_focused(outbox);
+    }
+
+    pub(crate) fn compositor_mut(&mut self) -> &mut LayerCompositor {
+        &mut self.compositor
     }
 
     /// Execute one frame tick:
@@ -1179,6 +1214,9 @@ impl<C: 'static> FrameDriver<C> {
         self.bindings.dispatch_signals(&signals, outbox);
         for table in &self.tables {
             table.dispatch_list_signals(&signals, outbox);
+        }
+        for area in self.host.take_touched() {
+            self.touch(area);
         }
         if self.host.needs_redraw()
             && let Some(focused) = self.host.focused_widget()
