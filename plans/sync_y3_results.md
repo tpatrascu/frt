@@ -673,7 +673,7 @@ The 200,000 runs also found a gap in one of these corrections: a store that slep
 
 The last four corrections are in the service (`frt-net`): the lost device in two shared spaces, the two sleeping stores, the join that stopped, and the missed notice. These checks are from before some or all of them, and have to be repeated:
 
-1. 200,000 random runs in memory and 10,000 with fdb.
+1. 200,000 random runs in memory and 10,000 with fdb. Only the user starts these, see [AGENTS.md](../AGENTS.md).
 2. The planted mistakes in `frt-net` with the 5 new cases, and the unchanged copy.
 3. The tests of all changed crates, above all those of the broker with a real service.
 4. `setup.sh`, `node.sh` and `announce.sh`.
