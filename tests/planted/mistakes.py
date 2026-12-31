@@ -100,6 +100,7 @@ CASES = [
     ("40", LIB, ["announce"], [(NET + "announce.rs", "self.pause = if saves { SAVING }", "self.pause = if false && saves { SAVING }")]),
     ("41", ["--test", "joining"], ["many_join"], [(STORE + "copies.rs", "        if is_busy {\n", "        if false && is_busy {\n")]),
     ("42", LIB, ["snapshot_tests::a_device_that_is_gone"], [(SYNC + "snapshot.rs", "|copy| !own(copy) && is_left(copy)", "|copy| false && !own(copy) && is_left(copy)")]),
+    ("43", LIB, ["links"], [(NET + "links.rs", "                    link.unheard.extend(missed);\n", "                    drop(missed);\n")]),
 ]
 
 # What each case does wrong.
@@ -150,6 +151,7 @@ WHAT = {
     "40": "announce as often on battery as always",
     "41": "forget who waits for a copy while another device gets one",
     "42": "let a device that has stopped joining keep its copy while others wait",
+    "43": "do not greet for a store that ended before it heard of a connection",
 }
 
 # All tests that any case uses.

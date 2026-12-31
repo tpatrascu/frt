@@ -379,6 +379,10 @@ struct Talk {
     spaces: BTreeSet<u64>,
     part: Vec<u8>,
     haves: BTreeMap<u64, Arc<WireMessage>>,
+    /// Calls that tell the store of a device, and have no answer yet.
+    telling: HashMap<u32, DeviceKey>,
+    /// See [`Ending::InOrder`].
+    heard_of: BTreeSet<DeviceKey>,
     /// Handled since the store last got credit for it.
     handled: u32,
 }
@@ -399,6 +403,8 @@ impl Talk {
             spaces: BTreeSet::new(),
             part: Vec::new(),
             haves: BTreeMap::new(),
+            telling: HashMap::new(),
+            heard_of: BTreeSet::new(),
             handled: 0,
         }
     }
@@ -406,7 +412,10 @@ impl Talk {
     async fn run(mut self, mut orders: mpsc::UnboundedReceiver<Order>) {
         self.node.opened(self.database).await;
         let ending = match self.talk(&mut orders).await {
-            Ok(()) => Ending::InOrder(std::mem::take(&mut self.haves)),
+            Ok(()) => Ending::InOrder {
+                haves: std::mem::take(&mut self.haves),
+                heard_of: std::mem::take(&mut self.heard_of),
+            },
             Err(Broken) => Ending::Crashed,
         };
         self.node.ended(self.database, ending).await;
@@ -484,6 +493,14 @@ impl Talk {
             let Some(order) = self.queue.pop_front() else {
                 return Ok(());
             };
+            if let Order::Reached(device) | Order::Lost(device) = order {
+                self.telling.retain(|_, told| *told != device);
+                self.heard_of.remove(&device);
+            }
+            let reached = match order {
+                Order::Reached(device) => Some(device),
+                _ => None,
+            };
             let call = match order {
                 Order::Reachable(addresses) => StoreCall::SetReachable {
                     connection: self.own.0,
@@ -497,12 +514,17 @@ impl Talk {
                     continue;
                 }
             };
-            self.call(&call)?;
+            let id = self.call(&call)?;
+            self.telling.extend(reached.map(|device| (id, device)));
         }
         Ok(())
     }
 
     async fn on_answer(&mut self, id: u32, payload: &[u8]) -> Result<(), Broken> {
+        if let Some(device) = self.telling.remove(&id) {
+            self.heard_of.insert(device);
+            return Ok(());
+        }
         let Some(sending) = &mut self.sending else {
             return Ok(());
         };

@@ -212,8 +212,12 @@ pub struct Space {
 /// How a store has ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ending {
-    /// With its last signed `Have` of each space.
-    InOrder(BTreeMap<u64, Arc<WireMessage>>),
+    InOrder {
+        /// Its last signed `Have` of each space.
+        haves: BTreeMap<u64, Arc<WireMessage>>,
+        /// The devices that it knew it could reach. It has greeted these, if there was anything to say.
+        heard_of: BTreeSet<DeviceKey>,
+    },
     /// Also if it could not be started.
     Crashed,
 }
@@ -557,7 +561,17 @@ impl Links {
         }
         let crashed = ending == Ending::Crashed;
         match ending {
-            Ending::InOrder(mut haves) => {
+            Ending::InOrder {
+                mut haves,
+                heard_of,
+            } => {
+                // These still have to be greeted, and the store cannot do it anymore.
+                for link in self.links.values_mut() {
+                    let missed = link.reached.iter().filter(|voice| {
+                        voice.database == database && !heard_of.contains(&voice.device)
+                    });
+                    link.unheard.extend(missed);
+                }
                 haves.retain(|space, have| {
                     entry.spaces.contains_key(space) && matches!(have.message, Message::Have(_))
                 });
@@ -1937,12 +1951,7 @@ impl Links {
 
     /// The store sleeps now, and some partners do not know what it has. One of them may know more.
     ///
-    /// Known gap, never seen as a failure: a store that was running when the connection began has to
-    /// greet by itself, see [`Links::tell_stores`]. If it ends before it hears of the connection, it is
-    /// not in `unheard`, and nobody greets for it. Usually the greeting of the other side makes up for
-    /// that. If both stores end like this at the same moment, both sides stay silent until somebody
-    /// writes or the connection begins anew. Do not simply greet for every store that has said nothing:
-    /// one that has nothing new must stay silent. More in `plans/known_issues.md`.
+    /// A store that has heard of a partner and said nothing has nothing new, and stays silent.
     fn speak_for(&mut self, database: DatabaseId, now: u64, out: &mut Actions) {
         for id in self.open_links() {
             let mut voices = self.voices(id);

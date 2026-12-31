@@ -21,9 +21,3 @@ With one idle partner it wakes up 28.6 and 29.7 times per minute, measured over 
 **Next step:** find the timers of iroh. `bpftrace` on the system calls after each wakeup shows only that nothing is sent. Then consider to stop listening on battery too, since the device calls its partners every 5 minutes anyway.
 
 **The automated energy test does not notice if announcements cost too much.** `an_idle_partner_on_battery_costs_few_wakeups` in `crates/frt-broker/tests/sync.rs` runs without them, because tests must not announce anything in the real network. That is why this was found only in phase I. Only `tests/kind/run.py rest` measures the normal case, and somebody has to start it.
-
-## Not seen, but possible: two stores end before they hear of a connection
-
-This was found by reading `crates/frt-net/src/links.rs`, and is noted there at `Links::speak_for`. If a connection begins while the store of a space is running, the service leaves the greeting to that store. If the store ends before it hears of the connection, nobody greets. Usually, the greeting of the other side makes up for it. If the same happens there at the same moment, both sides stay silent until somebody writes or the connection begins anew.
-
-It was not the reason for any failure: 150 of 150 runs under load passed without a correction. A first try let the service greet for every store that had said nothing. It broke `messages_go_from_store_to_store_and_wake_up_one_that_sleeps`, where a store that says nothing new must stay silent, so it was taken out again.

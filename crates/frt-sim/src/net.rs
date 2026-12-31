@@ -289,6 +289,8 @@ struct Computer<D> {
     used: u64,
     /// From the service. Gone with it, or with the store.
     orders: VecDeque<Order>,
+    /// The devices of which the store has heard that it can reach them.
+    heard_of: BTreeSet<DeviceKey>,
     /// From users and the broker.
     wishes: VecDeque<Call>,
     works: bool,
@@ -361,6 +363,7 @@ impl<D: Database> World<D> {
             store_life: 0,
             used: 0,
             orders: VecDeque::new(),
+            heard_of: BTreeSet::new(),
             wishes: VecDeque::new(),
             works: false,
             told: BTreeMap::new(),
@@ -918,7 +921,11 @@ impl<D: Database> World<D> {
 
     /// Something for the store from the service.
     fn order(&mut self, c: usize, order: Order) {
-        self.computers[c].orders.push_back(order);
+        let computer = &mut self.computers[c];
+        if let Order::Call(Call::Reached(device) | Call::Lost(device)) = &order {
+            computer.heard_of.remove(device);
+        }
+        computer.orders.push_back(order);
         self.plan_work(c);
     }
 
@@ -1028,6 +1035,9 @@ impl<D: Database> World<D> {
         let order = computer.orders.pop_front();
         match order {
             Some(Order::Call(call)) => {
+                if let Call::Reached(device) = &call {
+                    computer.heard_of.insert(*device);
+                }
                 self.call(c, call)?;
             }
             Some(Order::Deliver(message, bytes)) => {
@@ -1091,7 +1101,8 @@ impl<D: Database> World<D> {
         let (events, haves) = closed.map_err(|err| format!("computer {c}: {err}"))?;
         self.computers[c].phase = Phase::Asleep;
         self.hear(c, events)?;
-        self.store_is_gone(c, Ending::InOrder(haves))
+        let heard_of = std::mem::take(&mut self.computers[c].heard_of);
+        self.store_is_gone(c, Ending::InOrder { haves, heard_of })
     }
 
     fn crash_store(&mut self, c: usize) -> Result {
@@ -1106,6 +1117,7 @@ impl<D: Database> World<D> {
         let has_crashed = ending == Ending::Crashed;
         let computer = &mut self.computers[c];
         computer.orders.clear();
+        computer.heard_of.clear();
         computer.works = false;
         if computer.up {
             let actions = computer.links.ended(DB, ending, self.now);

@@ -91,7 +91,13 @@ fn have(log_number: u64) -> Message {
 
 fn in_order(log_number: u64) -> Ending {
     let have = Arc::new(wire(0, have(log_number)));
-    Ending::InOrder(BTreeMap::from([(SPACE, have)]))
+    in_order_with(BTreeMap::from([(SPACE, have)]))
+}
+
+/// The store has heard of everybody before.
+fn in_order_with(haves: BTreeMap<u64, Arc<WireMessage>>) -> Ending {
+    let heard_of = (0..=9).map(device).collect();
+    Ending::InOrder { haves, heard_of }
 }
 
 fn join_request(from: u8, space: u64) -> WireMessage {
@@ -984,7 +990,7 @@ fn an_awaited_answer_starts_the_store_that_has_asked() {
             links.refused(link, 1);
             links.refused(link, 1);
         }
-        links.ended(DB, Ending::InOrder(BTreeMap::new()), 2);
+        links.ended(DB, in_order_with(BTreeMap::new()), 2);
         let yes = answer_for(SPACE, JoinStatus::Accepted);
         let actions = receive(&mut links, link, &yes, 10 * SECOND);
         assert_eq!(starts(&actions), is_asleep, "{actions:?}");
@@ -997,7 +1003,7 @@ fn an_awaited_answer_starts_the_store_that_has_asked() {
     }
     // Without an answer, the others have their turn.
     let (mut links, link) = two_joins();
-    links.ended(DB, Ending::InOrder(BTreeMap::new()), 2);
+    links.ended(DB, in_order_with(BTreeMap::new()), 2);
     let until = links.next_due().unwrap();
     assert!(until <= MINUTE, "{until}");
     links.tick(until);
@@ -1184,7 +1190,7 @@ fn a_store_hears_that_a_device_can_still_be_reached_in_another_space() {
 #[test]
 fn a_store_that_has_missed_something_is_spoken_for_if_it_ends_silently() {
     let last = Arc::new(wire(0, have(1)));
-    let ends = || Ending::InOrder(BTreeMap::from([(SPACE, Arc::clone(&last))]));
+    let ends = || in_order_with(BTreeMap::from([(SPACE, Arc::clone(&last))]));
     let unknown = || {
         let Message::Have(mut later) = have(2) else {
             unreachable!()
@@ -1218,6 +1224,23 @@ fn a_store_that_has_missed_something_is_spoken_for_if_it_ends_silently() {
     }
 }
 
+/// If the same happens to the store of the partner, nobody else would ever say something.
+#[test]
+fn a_store_that_ends_before_it_hears_of_a_connection_is_spoken_for() {
+    let last = Arc::new(wire(0, have(1)));
+    for heard_of in [BTreeSet::new(), BTreeSet::from([device(1)])] {
+        let mut links = new_links();
+        links.opened(DB, 0);
+        let actions = links.set_space(DB, SPACE, space(&[1]), 0);
+        let link = connect(&mut links, &actions, 0);
+        let has_heard = !heard_of.is_empty();
+        let haves = BTreeMap::from([(SPACE, Arc::clone(&last))]);
+        let actions = links.ended(DB, Ending::InOrder { haves, heard_of }, 1);
+        let says = send(link, Arc::clone(&last));
+        assert_eq!(actions.contains(&says), !has_heard, "{actions:?}");
+    }
+}
+
 /// Nobody was there to hear the first refusal, so the store asks again, and needs a turn for that.
 #[test]
 fn a_store_that_slept_during_a_refusal_hears_the_next_one() {
@@ -1230,7 +1253,7 @@ fn a_store_that_slept_during_a_refusal_hears_the_next_one() {
     links.set_space(DB, SPACE, here, 0);
     let link = LinkId(1);
     links.connected(link, 0);
-    links.ended(DB, Ending::InOrder(BTreeMap::new()), 1);
+    links.ended(DB, in_order_with(BTreeMap::new()), 1);
     links.refused(link, 2);
     let actions = links.opened(DB, 3);
     assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
@@ -1241,7 +1264,7 @@ fn a_store_that_slept_during_a_refusal_hears_the_next_one() {
 /// A store that was started again does not know that it was let in, and asks once more.
 #[test]
 fn a_store_that_was_started_again_hears_a_refusal() {
-    for ending in [Ending::InOrder(BTreeMap::new()), Ending::Crashed] {
+    for ending in [in_order_with(BTreeMap::new()), Ending::Crashed] {
         let mut links = new_links();
         links.opened(DB, 0);
         links.set_space(DB, SPACE, hosted(&[]), 0);
@@ -1277,7 +1300,7 @@ fn a_store_that_sleeps_before_it_has_everything_is_started_again() {
     }
     // It goes on by itself while it runs.
     assert_eq!(links.next_due(), None);
-    links.ended(DB, Ending::InOrder(BTreeMap::new()), 2 * MINUTE);
+    links.ended(DB, in_order_with(BTreeMap::new()), 2 * MINUTE);
     let (now, actions) = wait(&mut links);
     assert_eq!(now, 7 * MINUTE);
     assert_eq!(actions, [Action::Start(DB)]);

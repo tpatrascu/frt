@@ -1144,11 +1144,13 @@ impl World {
         own.phase = Phase::Asleep;
         own.life += 1;
         own.inbox.clear();
-        own.connected.clear();
+        let heard_of = std::mem::take(&mut own.connected);
+        let heard_of = heard_of.into_iter().map(|voice| voice.device).collect();
         let id = own.id;
         if self.computers[c].up {
             self.computers[c].watch.store_ended(self.now, id, false);
-            self.call(c, |links, now| links.ended(id, Ending::InOrder(haves), now))?;
+            let ending = Ending::InOrder { haves, heard_of };
+            self.call(c, |links, now| links.ended(id, ending, now))?;
         }
         Ok(())
     }
