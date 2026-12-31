@@ -576,7 +576,7 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 
 ## H — Prove that it holds
 
-**Done, except for the long random runs,** which only the user starts (see [AGENTS.md](../AGENTS.md)). The last complete one in memory still found two mistakes. Both are corrected, but it was not repeated in full. Some older tests also [fail now and then](#tests-that-fail-now-and-then), on `main` too.
+**Done, except for the long random runs,** which only the user starts (see [AGENTS.md](../AGENTS.md)). The last complete one in memory still found two mistakes. Both are corrected, but it was not repeated in full. Some tests also [fail now and then](#tests-that-fail-now-and-then). One of these failures was seen only with this phase, and should be explained before phase I.
 
 **Built** on 2026-12-30 and 31 on the branch `worktree-sync-y3-phase-h`. Random runs with real stores, hostile partners, a test network with a router, and planted mistakes. They found eighteen mistakes in the code of the earlier phases, and all of them are corrected. A nineteenth, in the queries of apps, was known from an earlier phase, and is explained and corrected too.
 
@@ -594,6 +594,7 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 - **`--test links`** is the test of phase D with stores that only count. It has more of the rules, and checks them against a model.
 - **`--test net-hostile`** has eight of the nine lines of the plan, mostly with real connections within this computer. The ninth, a service that asks for stores all the time, is a test of the broker with a hostile service of its own (`frt-hostile-sync`).
 - **`tests/net/setup.sh`** has three namespaces for each case: two devices, and the network between them. Two more hold the routers of the last cases.
+- **`tests/planted/mistakes.py`** plants the mistakes, each in a copy that only it can see, and shows which tests notice it. `--check` only looks whether the changes still fit the code, in less than a second.
 - **A store begins with the complete list of its spaces** (`Out::Spaces`). The service forgets all others.
 
 ### Decided while building
@@ -655,15 +656,10 @@ The 200,000 runs also found a gap in one of these corrections: a store that slep
 
 ### Tests that fail now and then
 
-None of them is new in this phase, as far as they were compared with `main`. The numbers of the first line come from a second, slower virtual machine, with ten copies at the same time.
+The details, the numbers and the next steps are in the [known issues](known_issues.md). Two of them can be mistakes in frt:
 
-| Test | What is known |
-| --- | --- |
-| `apps_that_are_killed_leave_both_sides_equal` | **Can be a real mistake.** In 31 of 940 runs, the two sides had different rows at the end, and on `main` in 27 of 740. Either the test looks too early, or something is lost. Now and then, two sides also never connect: many pairs at once, also on `main` (6 of 10 in one round). Both services and one store run then, and nothing is sent |
-| `a_port_is_used_again_unless_somebody_has_it` | Somebody else can get the port in between. With four at once, 76 of 100 pass, and 77 on `main` |
-| `every_kind_of_question_is_drawn_and_answered` | From U2, in a crate that this phase does not change. 2 of 8 failed alone. Not compared with `main` |
-| `small_queries_survive_unrelated_grants_and_index_changes`, `whoever_leaves_is_removed_once_an_owner_is_there` | Only once under load. Alone, 8 of 8 and 40 of 40 pass |
-| `tests/net/node.sh` | It starts both programs at once. If `b` calls before `a` has its port, the kernel of `a` answers, and the script takes that for a question to somebody else. If both call at the same moment, one connection replaces the other, and the script counts that as lost. The second is as frequent on `main`. Once it also reported an announcement that must not happen. That did not come back in 9 repeats, and is not explained |
+- **[Both sides have different rows after apps were killed](known_issues.md#1-both-sides-have-different-rows-after-apps-were-killed).** About 3 of 100 runs under load, and as often on `main`.
+- **[Two sides never connect](known_issues.md#2-two-sides-never-connect).** 20 of 780 runs under load, but in only about four groups. It was not seen in 500 runs on `main`, so this phase can have caused it.
 
 ### Verification (H)
 
@@ -674,8 +670,8 @@ None of them is new in this phase, as far as they were compared with `main`. The
 | Before the rebase: changed crates one program after the other, all other crates, and `frt-sync` in a normal release build | 813 of 813, 472 of 472, and 172 of 172 |
 | `frt-sim --test net`, `links`, `net-hostile`, `sync-hostile` | Pass, with 2,000 runs of `links`, and 3,000 of `net` in memory and 200 with fdb |
 | `frt-sim --store memory --runs 50000`, and 500 with fdb, before the rebase | Pass |
-| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 and 30 of 30 for `setup.sh` and `announce.sh`. `node.sh` passes all 27 in 5 of 9 repeats, see above |
-| Planted mistakes | 41 of 42 cases are found, each by a test that is meant for it. 691 of 691 tests pass in the unchanged copy |
+| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 and 30 of 30 for `setup.sh` and `announce.sh`. `node.sh` passes all 27 in 5 of 9 repeats, see the [known issues](known_issues.md#4-nodesh-fails-in-about-half-of-all-runs) |
+| Planted mistakes | 41 of 42 cases are found, each by a test that is meant for it. 691 of 691 tests pass in the unchanged copy. To repeat it: `tests/planted/mistakes.py` |
 | The new test for the dropped index | With the older fdb: fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
 | Energy test, alone on a second virtual machine | Passes: 0.47 wakeups per second on battery, 1.68 while connected |
 | Two real computers | Not tested |
