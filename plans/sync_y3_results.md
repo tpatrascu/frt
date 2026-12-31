@@ -576,17 +576,17 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 
 ## H — Prove that it holds
 
-**Not finished:** everything is built, but the last corrections came out of the last long run, and the 200,000 runs in memory have not passed yet without a failure. See [what is missing](#still-missing-in-h).
+**Done, except for the long random runs,** which only the user starts (see [AGENTS.md](../AGENTS.md)). The last complete one in memory still found two mistakes. Both are corrected, but it was not repeated in full. Some older tests also [fail now and then](#tests-that-fail-now-and-then), on `main` too.
 
 **Built** on 2026-12-30 and 31 on the branch `worktree-sync-y3-phase-h`. Random runs with real stores, hostile partners, a test network with a router, and planted mistakes. They found eighteen mistakes in the code of the earlier phases, and all of them are corrected. A nineteenth, in the queries of apps, was known from an earlier phase, and is explained and corrected too.
 
 | Exit check | Result |
 | --- | --- |
-| Random runs: 200,000 in memory, 10,000 with fdb | **Open.** With fdb, all 10,000 passed. In memory, 4 of 400 parts with 500 runs each failed, because of the two mistakes that were corrected last. Since then, their seeds and 3,300 other runs pass, but neither long run was repeated |
+| Random runs: 200,000 in memory, 10,000 with fdb | **Open.** With fdb, all 10,000 passed. In memory, 4 of 400 parts with 500 runs each failed, because of the two mistakes that were corrected last. Since then, all seeds that ever failed pass, and so do 63,500 new runs in memory and 3,200 with fdb. After the rebase onto `main` with its newer fdb, 3,000 and 200 more pass |
 | Hostile partners, one test for each line of the plan | All pass: 8 in `--test net-hostile`, and the ninth in the tests of the broker |
 | Test network with a switch and a router | `tests/net/setup.sh`: 32 of 32 |
-| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 14 cases undo corrections of this phase, and are found too. All 668 tests that were used for it passed in the unchanged copy. 5 more cases for the last four corrections are written, but were not run yet |
-| `sync-hostile` of Y2 and the tests of S1 and B1 to B3 | Pass. All suites together: 1,285 tests in the last complete run. More were added after it. With the last corrections, only the tests of `frt-net` and `sync-hostile` were repeated |
+| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 19 cases undo corrections of this phase, and 18 of them are found. The other one is the correction for the dropped index, which the newer fdb no longer needs. All 691 tests that were used for it pass in the unchanged copy |
+| `sync-hostile` of Y2 and the tests of S1 and B1 to B3 | All suites together on the rebased code: 1,345 tests passed and 6 failed, while programs ran next to each other. One of the 6 passes when it runs alone as `cargo test` does it, and the other 5 are [listed below](#tests-that-fail-now-and-then) |
 
 ### What there is now
 
@@ -629,7 +629,7 @@ All of these were in the code before this phase.
 - **A removed device could miss its notice on a connection that stayed open.** Its store crashed with the first notice, opened again, and said once what it has. The service had answered less than 10 s before, so it said nothing, and had no reason to do so later. Now the second notice only waits until the 10 s are over.
 - **Whoever left while a new owner removed it** went on asking forever.
 - **After a change of the network, the service often came back with another port,** because iroh needs up to 3 s to let go of the old one. A router that forwards the port would not find it anymore.
-- **A query of an app could fail with `Internal`** if housekeeping dropped its index at that moment. This is what `nobody_fails_during_housekeeping` showed once in an earlier phase. fdb looks whether a prepared statement can still be used, and takes its indexes only after that. In between, a missing index was a fault of the store, and now the statement is prepared again. The test failed in 5 of 400 runs before, and in none of 400 after it. The new test `a_query_does_not_notice_that_its_index_is_dropped_just_now` fails every time without the correction. Live queries have the same correction, but no test of their own for it.
+- **A query of an app could fail with `Internal`** if housekeeping dropped its index at that moment. This is what `nobody_fails_during_housekeeping` showed once in an earlier phase. fdb looks whether a prepared statement can still be used, and takes its indexes only after that. In between, a missing index was a fault of the store, and now the statement is prepared again. The test failed in 5 of 400 runs before, and in none of 400 after it. The new test `a_query_does_not_notice_that_its_index_is_dropped_just_now` fails every time without the correction. Live queries have the same correction, but no test of their own for it. **The fdb that `main` uses now notices this itself:** the test also passed there without the correction (one run), so it can probably go.
 
 The 200,000 runs also found a gap in one of these corrections: a store that slept while the host refused its request asked again later, but never heard the next refusal, and so could not leave. This happened in one of the 200,000 runs.
 
@@ -649,32 +649,33 @@ The 200,000 runs also found a gap in one of these corrections: a store that slep
 - **A member that was removed before its contact was known** is never told.
 - **Members that are not owners cannot tell a removed device.** It tries again about every 13 minutes.
 - **A joining device whose invitation has expired** is told nothing, and asks every 5 minutes.
-- **Energy:** why iroh wakes up about once in 4 s without a connection is still not known.
+- **Energy:** why iroh wakes up about once in 4 s without a connection is still not known. The energy test counts only how often the service wakes up, in a virtual machine and without a real battery, and its result is just below the limit. Real power use has to be measured on a laptop.
 - **Some tests have tight time limits.** `portions_of_a_new_space_give_views_more_time` allows 100 ms, and exceeded it in one of 20 runs on a quiet computer.
 - **I:** two devices in `kind`, measurements, and two real computers.
+
+### Tests that fail now and then
+
+None of them is new in this phase, as far as they were compared with `main`. The numbers of the first line come from a second, slower virtual machine, with ten copies at the same time.
+
+| Test | What is known |
+| --- | --- |
+| `apps_that_are_killed_leave_both_sides_equal` | **Can be a real mistake.** In 31 of 940 runs, the two sides had different rows at the end, and on `main` in 27 of 740. Either the test looks too early, or something is lost. Now and then, two sides also never connect: many pairs at once, also on `main` (6 of 10 in one round). Both services and one store run then, and nothing is sent |
+| `a_port_is_used_again_unless_somebody_has_it` | Somebody else can get the port in between. With four at once, 76 of 100 pass, and 77 on `main` |
+| `every_kind_of_question_is_drawn_and_answered` | From U2, in a crate that this phase does not change. 2 of 8 failed alone. Not compared with `main` |
+| `small_queries_survive_unrelated_grants_and_index_changes`, `whoever_leaves_is_removed_once_an_owner_is_there` | Only once under load. Alone, 8 of 8 and 40 of 40 pass |
+| `tests/net/node.sh` | It starts both programs at once. If `b` calls before `a` has its port, the kernel of `a` answers, and the script takes that for a question to somebody else. If both call at the same moment, one connection replaces the other, and the script counts that as lost. The second is as frequent on `main`. Once it also reported an announcement that must not happen. That did not come back in 9 repeats, and is not explained |
 
 ### Verification (H)
 
 | Check | Result |
 | --- | --- |
 | `cargo fmt --check`, `cargo clippy --all-targets` | Pass |
-| Tests of the changed crates, one program after the other | 813 of 813, in release with less optimization for our own crates |
-| Tests of all other crates | 472 of 472 |
-| `frt-sync` in a normal release build | 172 of 172 |
-| `frt-sim --test net`, `links`, `net-hostile`, `sync-hostile` | Pass, with 2,000 runs of `links` and 300 of `net` |
-| `frt-sim --store memory --runs 50000`, and 500 with fdb | Pass |
-| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 (twice), 27 of 27, and 30 of 30 (twice) |
-| Planted mistakes | 37 of 37 cases were found. The 5 newest were not run yet |
-| The new test for the dropped index | Fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
-| Tests of `frt-net` with the last corrections | 94 of 94 |
+| Tests of all crates on the rebased code, in release with less optimization for our own crates | 1,345 passed, 6 failed, see above. The programs of `frt-cli` and `frt-app-macros` were repeated with `cargo test`: 34 of 34 |
+| Before the rebase: changed crates one program after the other, all other crates, and `frt-sync` in a normal release build | 813 of 813, 472 of 472, and 172 of 172 |
+| `frt-sim --test net`, `links`, `net-hostile`, `sync-hostile` | Pass, with 2,000 runs of `links`, and 3,000 of `net` in memory and 200 with fdb |
+| `frt-sim --store memory --runs 50000`, and 500 with fdb, before the rebase | Pass |
+| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 and 30 of 30 for `setup.sh` and `announce.sh`. `node.sh` passes all 27 in 5 of 9 repeats, see above |
+| Planted mistakes | 41 of 42 cases are found, each by a test that is meant for it. 691 of 691 tests pass in the unchanged copy |
+| The new test for the dropped index | With the older fdb: fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
+| Energy test, alone on a second virtual machine | Passes: 0.47 wakeups per second on battery, 1.68 while connected |
 | Two real computers | Not tested |
-
-### Still missing in H
-
-The last four corrections are in the service (`frt-net`): the lost device in two shared spaces, the two sleeping stores, the join that stopped, and the missed notice. These checks are from before some or all of them, and have to be repeated:
-
-1. 200,000 random runs in memory and 10,000 with fdb. Only the user starts these, see [AGENTS.md](../AGENTS.md).
-2. The planted mistakes in `frt-net` with the 5 new cases, and the unchanged copy.
-3. The tests of all changed crates, above all those of the broker with a real service.
-4. `setup.sh`, `node.sh` and `announce.sh`.
-5. The energy test. It passed before with 0.49 wakeups per second on battery.
