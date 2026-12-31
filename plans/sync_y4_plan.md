@@ -311,7 +311,7 @@ In a release build, with every commit safely on disk where a real store is invol
 | Weekly check of a million rows | More than 1% of a processor over ten minutes |
 | Own change to *Confirmed* with five steps in between, 20 ms each | More than 1 s |
 
-Also without a limit: size of `frt_carried` and `frt_receipt` with 1,000 devices, and the energy of a laptop in such a space. Because of the 5 s sign of life of iroh, six partners cost more than one.
+Also without a limit: size of `frt_carried` and `frt_receipt` with 1,000 devices, and the wakeups of a device on battery in such a space. Real power use is not measured. Because of the 5 s sign of life of iroh, six partners cost more than one.
 
 Then write `sync_y4_results.md` and correct the specs: [sync](../specs/frt_sync.md) (5.1, 5.2, 6.1, 6.5, 9, 11, order of work), and section 3.1 of the [plan for Y3](sync_y3_plan.md#31-what-other-plans-can-build-on).
 

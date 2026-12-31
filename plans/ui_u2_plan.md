@@ -5,7 +5,7 @@
 - **Overlaps:** phase A adds `shell.frt` to the broker, together with B4. Phase G changes `frt-net` and `frt-sync` for pairing, so not at the same time as Y4
 - **Results:** record them in `ui_u2_results.md` in this directory
 - **Decisions:** [D1 to D11](#4-decisions) were accepted on 2026-12-29. D2, D4 and D6 change what the spec says. [Phase H](ui_u2_results.md#h--screen-readers) gives the UI service only one of the two connections of D6
-- **Waiting on you:** a laptop with a battery and GNOME for [phase J](#14-j--measure-and-decide). This computer is a virtual machine without power sensors
+- **Waiting on you:** a laptop with GNOME for [phase J](#14-j--measure-and-decide). Power use is not measured, decided by the user on 2026-12-31
 
 ## 1. Goal
 
@@ -15,7 +15,6 @@ Apps get windows. The user arranges them in tabs and panes, scrolls, types, invi
 
 - 10,000 rows scroll at the display's full rate while the app is busy,
 - an unchanged window wakes nobody: neither app nor UI service nor store,
-- power use is measured,
 - a tab can be dragged out into a new window, and the app goes on running,
 - text in Japanese and with accents can be typed, and a screen reader reads the list,
 - an app that sends nonsense, floods, hangs or ends harms only its own pane,
@@ -342,7 +341,7 @@ interface Pane @1 {
 
 ## 14. J — Measure and decide
 
-On a real laptop with a battery, in a release build. What works in the desktop without a screen is also measured there, for comparison over time.
+On a real laptop with GNOME, in a release build. Power use is not measured, only wakeups and processor time. What works in the desktop without a screen is also measured there, for comparison over time.
 
 | | The design has to change before U3 if |
 | --- | --- |
@@ -351,8 +350,6 @@ On a real laptop with a battery, in a release build. What works in the desktop w
 | Wakeups with an unchanged window, in 60 s | More than 0 in the app, more than 1 in the UI service |
 | Key press until the changed row is on the screen, commit included | More than 50 ms (p95) |
 | Processor time of the UI service while scrolling | More than 5% of one core |
-| Power while scrolling, compared with a list in GNOME Files | More than 1.5 times as much |
-| Power with an unchanged window, compared with none | A difference that can be measured |
 | Memory of the UI service with 2 windows and 6 panes, without buffers | More than 120 MB |
 | Buffers per visible pane with a list, 1920 × 1080 | More than 40 MB |
 | Opening a hidden tab until its old picture is there | More than 2 frames |

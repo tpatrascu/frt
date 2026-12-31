@@ -556,7 +556,7 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 - **When the service of the host crashes,** a joining device notices it only after about 10 s, once the connection is silent. The host cannot connect by itself, because it does not know the address yet.
 - **Energy has almost no reserve.** Without any connection, iroh still wakes up about once in 4 s. H or I should find out what for.
 - **H:** `--test net-hostile`, and joins and removals in the random runs with real stores.
-- **I:** two computers, and a real battery. Nothing outside the tests calls `set_power` before U2.
+- **I:** the test with two real computers and measuring real power use were cancelled by the user on 2026-12-31. Nothing outside the tests calls `set_power` before U2.
 
 ### Verification (G)
 
@@ -572,7 +572,7 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 | `frt-sim`: `apps` 300 runs, `twins` 2,000, `crashes` 100 with fdb, `sync-hostile` | Pass |
 | `tests/net/node.sh` | 27 of 27. It now expects the first addresses after 1 s |
 | `tests/net/announce.sh` | 30 of 30, twice. In one earlier run, a connection timed out with 30% packet loss, as in phase F |
-| Two real computers | Not tested |
+| Two real computers | Not tested, and cancelled on 2026-12-31 |
 
 ## H — Prove that it holds
 
@@ -651,9 +651,9 @@ The 200,000 runs also found a gap in one of these corrections: a store that slep
 - **A member that was removed before its contact was known** is never told.
 - **Members that are not owners cannot tell a removed device.** It tries again about every 13 minutes.
 - **A joining device whose invitation has expired** is told nothing, and asks every 5 minutes.
-- **Energy:** why iroh wakes up about once in 4 s without a connection is still not known. The energy test counts only how often the service wakes up, in a virtual machine and without a real battery, and its result is just below the limit. Real power use has to be measured on a laptop.
+- **Energy:** why iroh wakes up about once in 4 s without a connection is still not known. The energy test counts only how often the service wakes up, in a virtual machine and without a real battery, and its result is just below the limit. Measuring real power use was cancelled by the user on 2026-12-31, so wakeups stay the only measure.
 - **Some tests have tight time limits.** `portions_of_a_new_space_give_views_more_time` allows 100 ms, and exceeded it in one of 20 runs on a quiet computer.
-- **I:** two devices in `kind`, measurements, and two real computers.
+- **I:** two devices in `kind`, and measurements. The test with two real computers was cancelled by the user on 2026-12-31, so real Wi-Fi and real sleep stay untested.
 
 ### Tests that fail now and then
 
@@ -686,4 +686,4 @@ These were mistakes in tests and scripts, and are corrected:
 | Planted mistakes | 42 of 42 cases are found, each by a test that is meant for it. After the last correction, only the 6 in the changed files and the unchanged copy were repeated: 693 of 693 tests pass there. To repeat it: `tests/planted/mistakes.py` |
 | The new test for the dropped index | With the older fdb: fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
 | Energy test, alone on a second virtual machine | Passes: 0.47 wakeups per second on battery, 1.68 while connected |
-| Two real computers | Not tested |
+| Two real computers | Not tested, and cancelled on 2026-12-31 |

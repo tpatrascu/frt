@@ -485,7 +485,7 @@ U1 to U4 are step 3 of the [runtime design](frt_design_v1.md#13-order-of-work), 
 | Step | Content | Done when |
 | --- | --- | --- |
 | **U1** | Bindings, lists and bundles on Masonry Core, tested without a window. A short test of text input with an input method | **Done** ([results](../plans/ui_u1_results.md)). Off-screen commits cause 0 layout and 0 drawing; list and counter always agree across 2,000 random runs; 500-commit bursts cause 1 update; 1-row 1080p edits complete in <= 1.74 ms p99; 16/16 planted mistakes caught and minimal `bwrap` sandbox verified |
-| **U2** | UI service with several windows, tabs, split views, layers, scrolling, popups and status | 10,000 rows scroll at the display's full rate while the app is busy. An unchanged window wakes nobody. Power use is measured |
+| **U2** | UI service with several windows, tabs, split views, layers, scrolling, popups and status | 10,000 rows scroll at the display's full rate while the app is busy. An unchanged window wakes nobody |
 | **U3** | Staged edits, held rows, drafts | Two users edit the same form, and neither loses an input or clicks a wrong row |
 | **U4** | GPU process per app, locked, with limits. Loading in parts. Capturing the pointer | Sample scenes run. A model larger than the video memory can be viewed without stopping. A test program with random commands ends at most its own GPU process. A shader that never ends does not stop the desktop for more than a few seconds |
 | **U5** | The toolkit draws through U4 in apps with the right to 3D. Then a small game, with sound and gamepad | Energy and memory are compared with step A. The game holds the full rate of the display, and its delay from input to picture is measured |

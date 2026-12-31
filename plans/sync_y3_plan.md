@@ -365,6 +365,8 @@ SpaceState {
 
 It has to cover, on two devices in one network, without internet access and then with it: install, invite, join, edit on both, sleep and wake up, change the network, kill each process. The same once through a known address with announcements turned off.
 
+**There is no test with two real computers,** decided by the user on 2026-12-31. The test in `kind` is the only one with two devices, so real Wi-Fi and real sleep stay untested.
+
 **Measured,** in a release build with every commit safely on disk:
 
 | | The design has to change before Y4 if |
@@ -405,7 +407,7 @@ cargo run --locked --release -p frt-sim -- --test net-hostile             # from
 
 | Risk | Where it shows | Response |
 | --- | --- | --- |
-| Finding each other does not work in real networks: some Wi-Fi blocks messages between devices | E, I | Known addresses always work as well. A relay comes with O1 |
+| Finding each other does not work in real networks: some Wi-Fi blocks messages between devices | Only in real use, because [phase I](#13-i--two-devices-measurements-and-decision) has no test with real computers | Known addresses always work as well. A relay comes with O1 |
 | iroh uses its public servers after an update | E | Exact version, one place that creates the endpoint, a test of its settings |
 | Foreign changes slow down apps, since all share one writer | C | Portions and turns by time, measured in I |
 | Two-step signing by the broker is slow or gets stuck between processes | A, C | The writer never waits for the broker. If it is still too complicated, D2 has a simpler way, at the cost of a weaker store |
