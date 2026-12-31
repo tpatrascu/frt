@@ -101,7 +101,21 @@ impl Leaving {
     /// Whether this notice is the end of it.
     pub fn is_done_by(&self, notice: &RemovedNotice) -> bool {
         let may = notice.by == self.request.person || self.owners.contains(&notice.by);
-        may && notice.space == self.request.space
+        may && self.is_about_this(notice)
+    }
+
+    /// The same if `from` has passed it on. A new owner can have decided it, of whom this device has
+    /// never heard, and it would go on asking forever. So it believes those that could remove it
+    /// themselves. A member that wants to stay needs more, because it would lose its rows. Here they
+    /// are gone already.
+    pub fn is_done_through(&self, from: DeviceKey, notice: &RemovedNotice) -> bool {
+        let host = self.invitation.as_ref().map(|i| i.owner_device);
+        let can_help = host == Some(from) || self.helpers.iter().any(|c| c.device() == from);
+        self.is_done_by(notice) || (can_help && self.is_about_this(notice))
+    }
+
+    fn is_about_this(&self, notice: &RemovedNotice) -> bool {
+        notice.space == self.request.space
             && notice.device == self.request.device
             && notice.verify().is_ok()
     }
@@ -247,6 +261,35 @@ mod tests {
         for (space, other) in [(8, 20), (7, 21)] {
             let notice = RemovedNotice::sign(&person(1), space, device(other).public());
             assert!(!leaving.is_done_by(&notice));
+        }
+    }
+
+    #[test]
+    fn whoever_leaves_believes_a_new_owner_if_a_known_one_passes_it_on() {
+        let roles = [(1, Role::Owner), (2, Role::Writer), (3, Role::Writer)];
+        let members = members(&roles, &[(10, 1), (20, 2), (30, 3)]);
+        let request = LeaveRequest::sign(&person(2), 7, device(20).public());
+        let known = [10, 30].map(contact);
+        let leaving = Leaving::new(request, &members, known, None).unwrap();
+        let from = |number| device(number).public();
+        let notice = RemovedNotice::sign(&person(4), 7, from(20));
+        assert!(!leaving.is_done_by(&notice));
+        assert!(leaving.is_done_through(from(10), &notice));
+        // A writer could have made it up.
+        assert!(!leaving.is_done_through(from(30), &notice));
+        // Of a known owner, it counts from anybody.
+        let known = RemovedNotice::sign(&person(1), 7, from(20));
+        assert!(leaving.is_done_through(from(30), &known));
+        // It has to be about this, and signed.
+        for wrong in [
+            RemovedNotice::sign(&person(4), 8, from(20)),
+            RemovedNotice::sign(&person(4), 7, from(30)),
+            RemovedNotice {
+                by: person(5).public(),
+                ..notice
+            },
+        ] {
+            assert!(!leaving.is_done_through(from(10), &wrong));
         }
     }
 

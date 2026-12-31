@@ -204,6 +204,8 @@ pub struct Space {
     pub invited_until: Option<u64>,
     /// Has invited this device, and first has to say yes on each connection.
     pub host: Option<Partner>,
+    /// The host has let this device in already, so it may know it without the invitation.
+    pub has_joined: bool,
 }
 
 /// How a store has ended.
@@ -398,15 +400,28 @@ struct Link {
     guests: BTreeSet<Voice>,
     /// What the stores know about it.
     reached: BTreeSet<Voice>,
+    /// Those that have said something that their store never got, and that it has said nothing to since.
+    /// If it ends before that, nobody would notice that something is missing.
+    unheard: BTreeSet<Voice>,
     /// When a device was last told something because its message could not be used: that it was
     /// removed, or what this side has.
     corrected: BTreeMap<Voice, u64>,
+    /// Those that have shown again too early that they do not know of their removal. They hear of it as
+    /// soon as it is time, because they may have nothing more to say.
+    unaware: BTreeSet<Voice>,
     /// The store that is asking the host at the other end, and until when it has its turn.
     asks: Option<(Voice, u64)>,
     /// The others that want to ask, and when their next turn may begin.
     turns: BTreeMap<Voice, u64>,
     /// Those that got a yes over this connection.
     admitted: BTreeSet<Voice>,
+    /// Of these, those whose store has ended since then, or was not running. When it opens, it does not
+    /// know what the host has said, and asks again. Without a turn for that, it would never hear a no.
+    outdated: BTreeSet<Voice>,
+    /// Until when only the store that asks may speak, because this side has called a host. The host may
+    /// have removed this device from another space, and then it takes it for a stranger, who may say
+    /// only one thing. `None` once the host has answered, or has shown that it knows this device.
+    quiet: Option<u64>,
     /// When a message was sent or received.
     last_use: u64,
 }
@@ -505,6 +520,12 @@ impl Links {
         entry.haves.clear();
         entry.owed = None;
         for link in self.open_links() {
+            let state = self.links.get_mut(&link).expect("it is open");
+            let is_its = |voice: &Voice| voice.database == database;
+            for voice in state.outdated.extract_if(.., is_its) {
+                state.admitted.remove(&voice);
+                state.turns.remove(&voice);
+            }
             self.tell_stores(link, &mut out);
         }
         for (&message, incoming) in &mut self.messages {
@@ -552,6 +573,11 @@ impl Links {
         }
         for link in self.links.values_mut() {
             link.reached.retain(|voice| voice.database != database);
+            let admitted = link.admitted.iter();
+            for voice in admitted.filter(|voice| voice.database == database) {
+                link.outdated.insert(*voice);
+                link.turns.insert(*voice, now);
+            }
             // If it has ended in order, the answer can still come, and starts it again.
             if crashed
                 && let Some((voice, _)) = link.asks.filter(|(voice, _)| voice.database == database)
@@ -562,6 +588,9 @@ impl Links {
         }
         self.forget_requests(database, &mut out);
         self.hold_again(database, crashed, now, &mut out);
+        if !crashed {
+            self.speak_for(database, now, &mut out);
+        }
         // It may have lost what somebody has sent, and nobody knows what it has.
         if crashed && let Some(voice) = self.connected_voice(database) {
             let _ = self.want(database, Cause::Device(voice.device), now, &mut out);
@@ -609,6 +638,18 @@ impl Links {
         if let Some(entry) = self.databases.get_mut(&database) {
             entry.spaces.remove(&number);
             entry.haves.remove(&number);
+        }
+        self.list_again(now, &mut out);
+        self.finish(now, out)
+    }
+
+    /// The database has these spaces and no others. It says so when its store opens, because one that
+    /// has crashed may not have said which are gone.
+    pub fn keep_spaces(&mut self, database: DatabaseId, all: &BTreeSet<u64>, now: u64) -> Actions {
+        let (now, mut out) = self.begin(now);
+        if let Some(entry) = self.databases.get_mut(&database) {
+            entry.spaces.retain(|number, _| all.contains(number));
+            entry.haves.retain(|number, _| all.contains(number));
         }
         self.list_again(now, &mut out);
         self.finish(now, out)
@@ -701,6 +742,13 @@ impl Links {
         self.now = self.now.max(now);
         if let Some(link) = self.links.get_mut(&link) {
             link.last_use = self.now;
+        }
+    }
+
+    /// It was a message of this store to this device.
+    pub fn said(&mut self, link: LinkId, voice: Voice) {
+        if let Some(link) = self.links.get_mut(&link) {
+            link.unheard.remove(&voice);
         }
     }
 
@@ -797,8 +845,20 @@ impl Links {
             && let Some((voice, _)) = link.asks.take()
         {
             link.turns.insert(voice, again);
+            // A host that knows this device already refuses it too, because it needs no invitation.
+            // Then the store has to be able to say something else. All others do not listen to it.
+            let database = self.databases.get(&voice.database);
+            let space = database.and_then(|database| database.spaces.get(&voice.space));
+            if space.is_some_and(|space| space.has_joined) {
+                link.admitted.insert(voice);
+                // Nobody hears this now, so the store asks again when it runs.
+                if database.is_none_or(|database| !database.is_running()) {
+                    link.outdated.insert(voice);
+                }
+            }
             out.push(Action::Refused(voice));
             self.tell_stores(id, &mut out);
+            self.end_quiet(id, now, &mut out);
         }
         self.finish(now, out)
     }
@@ -852,6 +912,10 @@ impl Links {
             self.close(link, now, &mut out);
             vec![]
         } else {
+            // Only somebody who takes this device for a partner says something about a space.
+            if wire.message.space_tag().is_some() {
+                self.end_quiet(link, now, &mut out);
+            }
             let targets = self.on_message(link, wire, now, &mut out);
             self.on_answer(link, &wire.message, now, &mut out);
             targets
@@ -886,7 +950,9 @@ impl Links {
     pub fn next_due(&self) -> Option<u64> {
         let links = self.links.values().filter_map(Link::until);
         let turns = (self.open.values()).filter_map(|link| self.next_turn(&self.links[link]));
+        let quiet = (self.open.values()).filter_map(|link| self.links[link].quiet);
         let rests = (self.open.values()).filter_map(|link| self.rests_at(*link));
+        let notices = (self.open.values()).filter_map(|link| self.next_notice(*link));
         let messages = self.messages.values().filter_map(|m| match m.progress {
             Progress::Reading { until } => Some(until),
             _ => None,
@@ -898,7 +964,9 @@ impl Links {
             .map(|(_, peer)| peer.next);
         (links.chain(messages))
             .chain(turns)
+            .chain(quiet)
             .chain(rests)
+            .chain(notices)
             .chain(starts.map(|(at, _)| at))
             .chain(dials)
             .min()
@@ -910,8 +978,30 @@ impl Links {
     /// space.
     #[must_use]
     pub fn link_to(&self, voice: Voice) -> Option<LinkId> {
-        let speaks = |&&link: &&LinkId| self.voices(link).contains(&voice);
+        let speaks = |&&link: &&LinkId| self.speaking(link).contains(&voice);
         self.open.values().find(speaks).copied()
+    }
+
+    /// The actions as a store has to hear them. It only knows devices, so whom it has lost in one space
+    /// is gone for it in all. If the device can still be reached in another one, it hears that again,
+    /// or it would say nothing there until the connection or the store begins anew.
+    #[must_use]
+    pub fn for_stores(&self, mut actions: Vec<Action>) -> Vec<Action> {
+        let mut again = BTreeMap::new();
+        for action in &actions {
+            match action {
+                Action::Lost(lost) => {
+                    let whom = (lost.database, lost.device);
+                    let reached = self.open.values().flat_map(|id| &self.links[id].reached);
+                    let mut same = reached.filter(|voice| (voice.database, voice.device) == whom);
+                    again.extend(same.next().map(|voice| (whom, *voice)));
+                }
+                Action::Reached(voice) => drop(again.remove(&(voice.database, voice.device))),
+                _ => {}
+            }
+        }
+        actions.extend(again.into_values().map(Action::Reached));
+        actions
     }
 
     /// Whether a store may still need the bytes of a message that is complete.
@@ -944,6 +1034,7 @@ impl Links {
     fn finish(&mut self, now: u64, mut out: Actions) -> Actions {
         self.end_what_is_late(now, &mut out);
         self.take_turns(now, &mut out);
+        self.remind_late(now, &mut out);
         self.rest(now, &mut out);
         self.forget_debts();
         self.start_stores(now, &mut out);
@@ -979,7 +1070,9 @@ impl Links {
         let hosts = self.peers.get(&link.peer).map(|peer| &peer.hosts);
         let waits = hosts.into_iter().flatten();
         waits.filter_map(|voice| {
-            if link.admitted.contains(voice) {
+            // With a yes, a running store goes on by itself. One that has ended may not have everything
+            // yet, for example because the host was busy with somebody else.
+            if link.admitted.contains(voice) && !link.outdated.contains(voice) {
                 return None;
             }
             let last = link.turns.get(voice).copied();
@@ -997,8 +1090,12 @@ impl Links {
 
     fn take_turns(&mut self, now: u64, out: &mut Actions) {
         for id in self.open_links() {
+            let is_late = self.links[&id].quiet.is_some_and(|until| until <= now);
             let is_due = self.next_turn(&self.links[&id]).is_some_and(|at| at <= now);
             if !is_due {
+                if is_late {
+                    self.end_quiet(id, now, out);
+                }
                 continue;
             }
             let again = now + self.rules.ask_again_ms;
@@ -1007,6 +1104,7 @@ impl Links {
             if let Some((late, _)) = link.asks.take() {
                 link.turns.insert(late, again);
             }
+            link.quiet = link.quiet.filter(|_| !is_late);
             let due = self.waiting_turns(&self.links[&id]);
             let due: BTreeSet<_> = due.filter(|(at, _)| *at <= now).collect();
             for (_, voice) in due {
@@ -1014,6 +1112,7 @@ impl Links {
                 let link = self.links.get_mut(&id).expect("it is open");
                 if is_running {
                     link.asks = Some((voice, until));
+                    link.quiet = link.quiet.map(|_| until);
                     break;
                 }
                 // It gets its turn when it runs.
@@ -1021,6 +1120,9 @@ impl Links {
                 let _ = self.want(voice.database, Cause::Device(voice.device), now, out);
             }
             self.tell_stores(id, out);
+            if is_late {
+                self.greet_partners(id, now, out);
+            }
         }
     }
 
@@ -1039,10 +1141,12 @@ impl Links {
         link.asks = None;
         if status == Some(JoinStatus::Accepted) {
             link.admitted.insert(voice);
+            link.outdated.remove(&voice);
         } else {
             link.turns.insert(voice, again);
         }
         self.tell_stores(id, out);
+        self.end_quiet(id, now, out);
     }
 
     /// When a connection can rest. `None` if somebody needs it.
@@ -1197,6 +1301,18 @@ impl Links {
         voices
     }
 
+    /// The same without those that have to be quiet. They hear everything.
+    fn speaking(&self, link: LinkId) -> BTreeSet<Voice> {
+        let mut voices = self.voices(link);
+        let link = &self.links[&link];
+        if link.quiet.is_some()
+            && let Some(peer) = self.peers.get(&link.peer)
+        {
+            voices.retain(|voice| !peer.listed.contains(voice));
+        }
+        voices
+    }
+
     /// Everybody for whom a store should run, also if it has to wait for its turn.
     fn all_voices(&self, link: LinkId) -> BTreeSet<Voice> {
         let mut voices = self.voices(link);
@@ -1248,7 +1364,15 @@ impl Links {
         link.last_use = now;
         self.open.insert(key, id);
 
-        for (&database, entry) in &self.databases {
+        // Whoever is asked as the host of another space may not know this device, and then it accepts
+        // nothing but the request. If it still takes itself for a member, it says something first, and
+        // hears of the removal then.
+        let is_host = dialed && self.peers.get(&key).is_some_and(|p| !p.hosts.is_empty());
+        if is_host {
+            let until = now + self.rules.answer_ms + self.rules.silent_ms;
+            self.links.get_mut(&id).expect("still open").quiet = Some(until);
+        }
+        for (&database, entry) in self.databases.iter().filter(|_| !is_host) {
             for (&space, content) in &entry.spaces {
                 let removed = content.removed.iter();
                 for removed in removed.filter(|removed| removed.connection == Some(key)) {
@@ -1285,7 +1409,12 @@ impl Links {
         }
         if self.links.contains_key(&id) {
             self.tell_stores(id, out);
-            self.greet(id, now, out);
+            let voices = if is_host {
+                self.peers[&key].hosts.clone()
+            } else {
+                self.all_voices(id)
+            };
+            self.greet(id, voices, now, out);
         }
         for voice in replaced {
             if !(self.links.get(&id)).is_some_and(|link| link.reached.contains(&voice)) {
@@ -1295,9 +1424,9 @@ impl Links {
     }
 
     /// Speak for the stores that sleep, and start those that nobody can speak for.
-    fn greet(&mut self, id: LinkId, now: u64, out: &mut Actions) {
+    fn greet(&mut self, id: LinkId, voices: BTreeSet<Voice>, now: u64, out: &mut Actions) {
         let mut said = BTreeSet::new();
-        for voice in self.all_voices(id) {
+        for voice in voices {
             let database = &self.databases[&voice.database];
             if database.store != Store::Asleep {
                 continue;
@@ -1317,9 +1446,26 @@ impl Links {
         }
     }
 
+    /// From now on, everybody may speak to the host.
+    fn end_quiet(&mut self, id: LinkId, now: u64, out: &mut Actions) {
+        let Some(link) = self.links.get_mut(&id) else {
+            return;
+        };
+        if link.quiet.take().is_some() {
+            self.tell_stores(id, out);
+            self.greet_partners(id, now, out);
+        }
+    }
+
+    fn greet_partners(&mut self, id: LinkId, now: u64, out: &mut Actions) {
+        let peer = self.peers.get(&self.links[&id].peer);
+        let listed = peer.map(|peer| peer.listed.clone()).unwrap_or_default();
+        self.greet(id, listed, now, out);
+    }
+
     /// Tell the running stores what they do not know about a connection.
     fn tell_stores(&mut self, id: LinkId, out: &mut Actions) {
-        let mut voices = self.voices(id);
+        let mut voices = self.speaking(id);
         voices.retain(|voice| self.databases[&voice.database].is_running());
         let link = self.links.get_mut(&id).expect("it is open");
         let reached = std::mem::replace(&mut link.reached, voices.clone());
@@ -1464,6 +1610,7 @@ impl Links {
         link.asks = link.asks.filter(|(voice, _)| is_host(voice));
         link.turns.retain(|voice, _| is_host(voice));
         link.admitted.retain(is_host);
+        let hosts_nobody = hosts.is_none_or(BTreeSet::is_empty);
         let had_own_place = link.stranger.is_some() || !link.guests.is_empty();
         let listed = self.peers.get(&link.peer).map(|peer| &peer.listed);
         link.guests.retain(|guest| {
@@ -1484,6 +1631,8 @@ impl Links {
         self.tell_stores(id, out);
         if !expected || too_many {
             self.close(id, now, out);
+        } else if hosts_nobody {
+            self.end_quiet(id, now, out);
         }
     }
 
@@ -1643,6 +1792,9 @@ impl Links {
                     cause,
                     delivered: false,
                 });
+            } else {
+                let link = self.links.get_mut(&id).expect("it has sent something");
+                link.unheard.insert(voice);
             }
         }
         targets
@@ -1653,6 +1805,8 @@ impl Links {
     /// which can take weeks.
     fn on_unknown_tag(&mut self, id: LinkId, from: DeviceKey, now: u64, out: &mut Actions) {
         for voice in self.voices(id).into_iter().filter(|v| v.device == from) {
+            let link = self.links.get_mut(&id).expect("it has sent something");
+            link.unheard.insert(voice);
             if self.databases[&voice.database].store == Store::Asleep {
                 // It says it to everybody when it opens.
                 let _ = self.want(voice.database, Cause::Device(from), now, out);
@@ -1674,6 +1828,55 @@ impl Links {
         now: u64,
         out: &mut Actions,
     ) {
+        for (voice, message) in self.notices_for(from, is_meant) {
+            let is_time = self.corrects(id, voice, now);
+            let link = self.links.get_mut(&id).expect("it has sent something");
+            if !is_time {
+                link.unaware.insert(voice);
+                continue;
+            }
+            link.unaware.remove(&voice);
+            out.push(Action::Send {
+                link: id,
+                about: (voice.database, voice.space),
+                message,
+            });
+        }
+    }
+
+    /// When the next notice is due that came too early before. `None` while the device is saying
+    /// something, because it may hear the notice as the answer to that.
+    fn next_notice(&self, id: LinkId) -> Option<u64> {
+        let link = &self.links[&id];
+        let is_coming = |m: &Incoming| m.link == id && !matches!(m.progress, Progress::Held(_));
+        if link.unaware.is_empty() || self.messages.values().any(is_coming) {
+            return None;
+        }
+        let last = |voice| link.corrected.get(voice).copied();
+        let due = |voice| last(voice).map_or(0, |at| at + self.rules.start_ms);
+        link.unaware.iter().map(due).min()
+    }
+
+    fn remind_late(&mut self, now: u64, out: &mut Actions) {
+        for id in self.open_links() {
+            if self.next_notice(id).is_none_or(|at| at > now) {
+                continue;
+            }
+            // Those that are not due yet are only put back.
+            let link = self.links.get_mut(&id).expect("it is open");
+            for voice in std::mem::take(&mut link.unaware) {
+                let is_meant = |space, _: &Space| space == voice.space;
+                self.remind_removed(id, voice.device, is_meant, now, out);
+            }
+        }
+    }
+
+    /// The notices about this device.
+    fn notices_for(
+        &self,
+        from: DeviceKey,
+        is_meant: impl Fn(u64, &Space) -> bool,
+    ) -> Vec<(Voice, Arc<WireMessage>)> {
         let mut notices = Vec::new();
         for (&database, entry) in &self.databases {
             for (&space, content) in entry.spaces.iter().filter(|(n, s)| is_meant(**n, s)) {
@@ -1689,15 +1892,7 @@ impl Links {
                 notices.extend(removed.map(|removed| (voice, Arc::clone(&removed.notice))));
             }
         }
-        for (voice, message) in notices {
-            if self.corrects(id, voice, now) {
-                out.push(Action::Send {
-                    link: id,
-                    about: (voice.database, voice.space),
-                    message,
-                });
-            }
-        }
+        notices
     }
 
     /// Whether to say something to a device whose message could not be used. Not too often, because
@@ -1731,10 +1926,37 @@ impl Links {
         incoming.progress = Progress::Held(targets);
     }
 
+    /// The store sleeps now, and some partners do not know what it has. One of them may know more.
+    fn speak_for(&mut self, database: DatabaseId, now: u64, out: &mut Actions) {
+        for id in self.open_links() {
+            let mut voices = self.voices(id);
+            // Hosts are asked in turn, and only by a store.
+            if let Some(peer) = self.peers.get(&self.links[&id].peer) {
+                voices.retain(|voice| !peer.hosts.contains(voice));
+            }
+            let link = self.links.get_mut(&id).expect("it is open");
+            voices.retain(|voice| voice.database == database && link.unheard.remove(voice));
+            self.greet(id, voices, now, out);
+        }
+    }
+
     /// The store has ended before it took these messages. After a crash, they are not tried again,
     /// because one of them may be the reason.
     fn hold_again(&mut self, database: DatabaseId, crashed: bool, now: u64, out: &mut Actions) {
         if crashed {
+            for incoming in self.messages.values() {
+                let targets = incoming.targets().iter();
+                for target in targets.filter(|target| target.database == database) {
+                    if let (Cause::Device(device), Some(&id)) =
+                        (target.cause, self.open.get(&incoming.peer))
+                    {
+                        let mut voices = self.voices(id);
+                        voices.retain(|v| v.database == database && v.device == device);
+                        let link = self.links.get_mut(&id).expect("it is open");
+                        link.unheard.extend(voices);
+                    }
+                }
+            }
             self.let_go(|target| target.database == database, out);
             return;
         }
@@ -1836,11 +2058,15 @@ impl Link {
             asked: None,
             guests: BTreeSet::new(),
             reached: BTreeSet::new(),
+            unheard: BTreeSet::new(),
             corrected: BTreeMap::new(),
+            unaware: BTreeSet::new(),
             asks: None,
             is_doubled: false,
             turns: BTreeMap::new(),
             admitted: BTreeSet::new(),
+            outdated: BTreeSet::new(),
+            quiet: None,
             last_use: 0,
         }
     }

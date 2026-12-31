@@ -252,6 +252,26 @@ fn a_joiner_that_is_closed_continues() {
     }
 }
 
+/// The computer goes off after the space is here, or the disk has damaged the file.
+#[test]
+fn a_file_that_nobody_needs_is_deleted_when_the_database_is_opened() {
+    let home = Home::new();
+    let (joiner, mut donor) = (Joiner::new(), home.donor());
+    let file = joiner.dir.path().join("frt_join_7");
+    let mut to = joiner.receiver(1, &home.responses[0]);
+    while next(&home, &mut donor, &mut to) {}
+    let content = std::fs::read(&file).unwrap();
+    to.finish(&joiner.store, None).unwrap();
+    std::fs::write(&file, content).unwrap();
+    assert_eq!(unfinished(&joiner.store, joiner.dir.path()), []);
+    joiner.assert_joined(&home);
+
+    let joiner = Joiner::new();
+    std::fs::write(joiner.dir.path().join("frt_join_7"), b"nothing").unwrap();
+    assert_eq!(unfinished(&joiner.store, joiner.dir.path()), []);
+    joiner.assert_nothing_arrived();
+}
+
 #[test]
 fn a_donor_that_is_opened_again_begins_a_new_copy() {
     let home = Home::new();

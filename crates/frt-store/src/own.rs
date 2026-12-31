@@ -17,7 +17,8 @@ use fdb::{
 use frt_sync::apply::Refusal;
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{
-    CryptoError, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, SpaceTag,
+    ConnectionKey, CryptoError, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+    SpaceTag,
 };
 use frt_sync::errors::{Error as SyncError, Result as SyncResult};
 use frt_sync::governance::DeviceRecord;
@@ -1641,6 +1642,10 @@ impl Tx for ExchangeTx<'_> {
 
     fn removals(&self) -> SyncResult<BTreeMap<DeviceKey, RemovedNotice>> {
         self.tx.removals()
+    }
+
+    fn removed_keys(&self) -> SyncResult<BTreeMap<DeviceKey, ConnectionKey>> {
+        self.tx.removed_keys()
     }
 
     fn contacts(&self) -> SyncResult<BTreeMap<DeviceKey, Contact>> {

@@ -1,7 +1,7 @@
 //! Real connections within this computer.
 
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{DeviceKey, DeviceSecret, Nonce, PersonSecret, Signature, SpaceTag};
@@ -12,6 +12,7 @@ use iroh::endpoint::VarInt;
 
 use super::*;
 use crate::links::{Partner, Removed};
+use crate::test_ports::free_port;
 use crate::wire::{MAX_WAITING, STREAMS};
 
 const DB: DatabaseId = DatabaseId(1);
@@ -72,11 +73,6 @@ fn voice(space: u64, number: u8) -> Voice {
         space,
         device: device(number),
     }
-}
-
-fn free_port() -> u16 {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    socket.local_addr().unwrap().port()
 }
 
 fn here(port: u16) -> SocketAddr {
@@ -351,7 +347,9 @@ async fn messages_arrive_complete_and_in_order_or_not_at_all() {
     let mut random = Random(1);
     let begin = Instant::now();
     let mut last = (0, begin);
-    while a.received + b.received < MESSAGES {
+    // How often it breaks is random. It goes on until that was often enough.
+    let breaks = |a: &Side, b: &Side| (a.breaks + b.breaks) / 2 / SPACES as usize;
+    while a.received + b.received < MESSAGES || breaks(&a, &b) < 10 {
         assert!(begin.elapsed() < Duration::from_secs(300), "it hangs");
         a.send(&mut random, SPACES).await;
         b.send(&mut random, SPACES).await;
@@ -383,7 +381,7 @@ async fn messages_arrive_complete_and_in_order_or_not_at_all() {
         }
     }
     let (received, lost) = (a.received + b.received, a.lost + b.lost);
-    let breaks = (a.breaks + b.breaks) / 2 / SPACES as usize;
+    let breaks = breaks(&a, &b);
     println!(
         "{received} arrived, {lost} lost, {breaks} breaks, {:?}",
         begin.elapsed()
@@ -603,6 +601,33 @@ async fn a_length_that_is_too_large_ends_the_connection() {
     assert_eq!((seen(&node).await.held, seen(&node).await.open), (0, 0));
 }
 
+/// The most address space that this process has had. Memory that was reserved but never written to is
+/// not in use, so only this shows it.
+fn most_reserved() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmPeak:"));
+    let kib = line.unwrap().trim().trim_end_matches(" kB");
+    kib.parse::<u64>().unwrap() * 1_024
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_memory_is_reserved_for_a_length_before_it_is_checked() {
+    let port = free_port();
+    let (node, mut events) = start(settings(1, port, &[]), &[(1, &[8])]).await;
+    let raw = Raw::new(8).await;
+    let before = most_reserved();
+    let connection = raw.connect(1, port).await;
+    reached(&mut events, voice(1, 8)).await;
+    let mut stream = connection.open_uni().await.unwrap();
+    let length = u32::MAX - 1;
+    stream.write_all(&length.to_le_bytes()).await.unwrap();
+    lost(&mut events, voice(1, 8)).await;
+    // Other tests of this process run at the same time, but none needs this much.
+    let more = most_reserved() - before;
+    assert!(more < u64::from(length) / 2, "{more} bytes");
+    drop(node);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stranger_is_sent_away_and_nobody_hears_of_it() {
     let port = free_port();
@@ -623,6 +648,22 @@ async fn a_stranger_is_sent_away_and_nobody_hears_of_it() {
     assert_eq!(seen(&node).await.open, 0);
     let event = timeout(Duration::from_millis(200), next(&mut events)).await;
     assert!(event.is_err(), "{event:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partner_that_leaves_one_space_stays_reached_in_the_other() {
+    let (a, b) = (free_port(), free_port());
+    // Only one side calls, or one of two connections would be closed again.
+    let (second, _others) = start(settings(2, b, &[]), &[(1, &[1]), (2, &[1])]).await;
+    let (first, mut events) = start(settings(1, a, &[(2, b)]), &[(1, &[2]), (2, &[2])]).await;
+    for space in [1, 2] {
+        reached(&mut events, voice(space, 2)).await;
+    }
+    first.set_space(DB, 1, space(1, &[])).await;
+    lost(&mut events, voice(1, 2)).await;
+    reached(&mut events, voice(2, 2)).await;
+    first.close().await;
+    second.close().await;
 }
 
 /// The side that sends the notice closes the connection right after it.

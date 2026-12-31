@@ -15,6 +15,8 @@ pub mod links;
 pub mod news;
 pub mod node;
 pub mod service;
+#[cfg(test)]
+mod test_ports;
 mod wake;
 pub mod wire;
 

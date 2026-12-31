@@ -573,3 +573,108 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 | `tests/net/node.sh` | 27 of 27. It now expects the first addresses after 1 s |
 | `tests/net/announce.sh` | 30 of 30, twice. In one earlier run, a connection timed out with 30% packet loss, as in phase F |
 | Two real computers | Not tested |
+
+## H — Prove that it holds
+
+**Not finished:** everything is built, but the last corrections came out of the last long run, and the 200,000 runs in memory have not passed yet without a failure. See [what is missing](#still-missing-in-h).
+
+**Built** on 2026-12-30 and 31 on the branch `worktree-sync-y3-phase-h`. Random runs with real stores, hostile partners, a test network with a router, and planted mistakes. They found eighteen mistakes in the code of the earlier phases, and all of them are corrected. A nineteenth, in the queries of apps, was known from an earlier phase, and is explained and corrected too.
+
+| Exit check | Result |
+| --- | --- |
+| Random runs: 200,000 in memory, 10,000 with fdb | **Open.** With fdb, all 10,000 passed. In memory, 4 of 400 parts with 500 runs each failed, because of the two mistakes that were corrected last. Since then, their seeds and 3,300 other runs pass, but neither long run was repeated |
+| Hostile partners, one test for each line of the plan | All pass: 8 in `--test net-hostile`, and the ninth in the tests of the broker |
+| Test network with a switch and a router | `tests/net/setup.sh`: 32 of 32 |
+| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 14 cases undo corrections of this phase, and are found too. All 668 tests that were used for it passed in the unchanged copy. 5 more cases for the last four corrections are written, but were not run yet |
+| `sync-hostile` of Y2 and the tests of S1 and B1 to B3 | Pass. All suites together: 1,285 tests in the last complete run. More were added after it. With the last corrections, only the tests of `frt-net` and `sync-hostile` were repeated |
+
+### What there is now
+
+- **`--test net`** plays 2 to 6 computers with real stores, the real rules of the service, and simple versions of the broker and the users. Joins, removals, leaving, crashes in the middle of a transaction, and new addresses happen at random. `--store memory` uses a simple store that is much faster, and `--store fdb` the real one.
+- **`--test links`** is the test of phase D with stores that only count. It has more of the rules, and checks them against a model.
+- **`--test net-hostile`** has eight of the nine lines of the plan, mostly with real connections within this computer. The ninth, a service that asks for stores all the time, is a test of the broker with a hostile service of its own (`frt-hostile-sync`).
+- **`tests/net/setup.sh`** has three namespaces for each case: two devices, and the network between them. Two more hold the routers of the last cases.
+- **A store begins with the complete list of its spaces** (`Out::Spaces`). The service forgets all others.
+
+### Decided while building
+
+| Decision | Why |
+| --- | --- |
+| The connection key of a removed device is kept in `frt_removed_keys`, next to its notice. Its contact is deleted as before | Without the key, nobody recognized the device when it came back, so it never heard of its removal |
+| A device is told of its removal only after the home has confirmed it | The home can still refuse it. The device would have deleted its rows for nothing |
+| The host of a new member stays its host until its own contact is here | Otherwise the new member knows nobody, and refuses everybody |
+| Whoever leaves believes a notice of an owner it does not know, if a device that could remove it passes it on. A member that wants to stay does not | A new owner can have removed it at the same moment. Whoever leaves has nothing more to lose. A member would lose its rows, and then the word of a store must not be enough |
+| No notice goes to a device that was called as the host of another space | It may not know this device, and accepts nothing but a request then |
+| When a host is called, only the store that asks may speak, until the host has answered, has said something about a space, or 40 s are over | The same reason. The other spaces lose about one round trip if the host knows this device |
+
+### Found by the tests
+
+All of these were in the code before this phase.
+
+- **The last message before the end of a connection could get lost.** The end came through another queue, and the service took one of the two at random. So a removed device did not hear of its removal, although the other side believed that it had. An unchanged copy of `main` lost it in 14 of 250 runs of an existing test, and the corrected one in none of 500.
+- **A service that was taken over could fill the memory of the broker** by asking for the same store again and again. The broker went through the whole list each time, and answered nobody anymore.
+- **A removed device was not recognized** after its contact was deleted.
+- **A device was told of its removal too early,** before the home had confirmed it.
+- **A new member could be left without anybody that it knows,** if the contact of its host got lost.
+- **Leaving directly after joining was done too early.** A refusal of the invitation counted as the answer, and all others kept the device as a member.
+- **A device that had joined could not speak to a host** that knew it already, and so refused its invitation.
+- **A store that was started again on an open connection never heard a refusal.**
+- **A store that crashed directly after a space was gone** had told nobody, and the service went on calling for it.
+- **An owner without the newest key reported a fault** when somebody wanted to join. Now the new member waits and asks again.
+- **A host that had left another space could not be joined** for more than an hour. It was told of the old removal first, and closed the connection because it did not know the other side.
+- **A device that did not know of its removal could not join or leave another space at the same host.** It took the host for a partner, and said what it had in the old space together with its request. For the host it was a stranger, who may say only one thing, and so the host closed the connection before it had answered. This happened in one of 200,000 runs.
+- **Who left one of two shared spaces got nothing in the other one either.** The rules of the service know spaces, but a store hears only which device was lost, and stopped sending to it everywhere. That lasted until the store or the connection began anew. Now the store hears directly after it that the device can still be reached.
+- **Two stores could sleep with different rows,** although they were connected. One had never got the last message, because it had crashed or did not know the tag, and ended before it had said what it has. Now the service says it for this store.
+- **A join could stop halfway for as long as the connection lasted.** If a host was busy with somebody else, or its store crashed with the request, the new member asked again every 10 s, but only until its store went to sleep after 2 minutes. The service woke it up again only if the host had not said yes yet. Now it does so every 5 minutes until everything is there. The random runs saw this because half of them let a store sleep after 5 s.
+- **A removed device could miss its notice on a connection that stayed open.** Its store crashed with the first notice, opened again, and said once what it has. The service had answered less than 10 s before, so it said nothing, and had no reason to do so later. Now the second notice only waits until the 10 s are over.
+- **Whoever left while a new owner removed it** went on asking forever.
+- **After a change of the network, the service often came back with another port,** because iroh needs up to 3 s to let go of the old one. A router that forwards the port would not find it anymore.
+- **A query of an app could fail with `Internal`** if housekeeping dropped its index at that moment. This is what `nobody_fails_during_housekeeping` showed once in an earlier phase. fdb looks whether a prepared statement can still be used, and takes its indexes only after that. In between, a missing index was a fault of the store, and now the statement is prepared again. The test failed in 5 of 400 runs before, and in none of 400 after it. The new test `a_query_does_not_notice_that_its_index_is_dropped_just_now` fails every time without the correction. Live queries have the same correction, but no test of their own for it.
+
+The 200,000 runs also found a gap in one of these corrections: a store that slept while the host refused its request asked again later, but never heard the next refusal, and so could not leave. This happened in one of the 200,000 runs.
+
+**In the tests themselves:**
+
+- **Three gaps:** nothing noticed a clock of the limits that stands still (mistake 7), or a contact with a wrong signature that a member passes on (mistake 9). Memory that is reserved before a length is checked (mistake 12) was not found every time, because Linux counts it only once it is written to. All have a test now.
+- **`services_that_are_killed_lose_nothing` failed on a quiet computer,** also on `main`. There, more than about 4,100 rows are written in the same time. The test app printed them all into a pipe that nobody reads before the app ends, and waited forever. It now prints only the number.
+- **`messages_arrive_complete_and_in_order_or_not_at_all` failed now and then,** also on `main` (1 of 25 runs). It wants 10 broken connections, but how many there are is random. Now it goes on until there were 10.
+- **The random runs opened all stores before they compared them.** That repaired the difference between two sleeping stores, so nobody saw it. Now they do it in every other run only. That is how the last three mistakes were found: the two sleeping stores, the join that stopped, and the missed notice.
+- **The random runs with fdb took one right answer for a fault:** a user who removes somebody from a space directly after leaving it gets an error. This happened in 2 of 10,000 runs.
+- **Tests of the service failed now and then because of their ports.** Another socket could get the same one. They now use ports that the system does not give to others.
+
+### Open for the next phases
+
+- **A member can be left alone.** If the owner that has invited it is removed before it has told anybody how to reach the new member, nobody recognizes the new one. Its changes stay on its own device. It is very rare in the random runs: 11 changes in 200,000 runs. They count it, and do not see it as a mistake.
+- **A member that was removed by an owner it does not know** does not believe it, unless it is leaving anyway. It keeps its rows, but gets nothing new.
+- **A member that was removed before its contact was known** is never told.
+- **Members that are not owners cannot tell a removed device.** It tries again about every 13 minutes.
+- **A joining device whose invitation has expired** is told nothing, and asks every 5 minutes.
+- **Energy:** why iroh wakes up about once in 4 s without a connection is still not known.
+- **Some tests have tight time limits.** `portions_of_a_new_space_give_views_more_time` allows 100 ms, and exceeded it in one of 20 runs on a quiet computer.
+- **I:** two devices in `kind`, measurements, and two real computers.
+
+### Verification (H)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | Pass |
+| Tests of the changed crates, one program after the other | 813 of 813, in release with less optimization for our own crates |
+| Tests of all other crates | 472 of 472 |
+| `frt-sync` in a normal release build | 172 of 172 |
+| `frt-sim --test net`, `links`, `net-hostile`, `sync-hostile` | Pass, with 2,000 runs of `links` and 300 of `net` |
+| `frt-sim --store memory --runs 50000`, and 500 with fdb | Pass |
+| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 (twice), 27 of 27, and 30 of 30 (twice) |
+| Planted mistakes | 37 of 37 cases were found. The 5 newest were not run yet |
+| The new test for the dropped index | Fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
+| Tests of `frt-net` with the last corrections | 94 of 94 |
+| Two real computers | Not tested |
+
+### Still missing in H
+
+The last four corrections are in the service (`frt-net`): the lost device in two shared spaces, the two sleeping stores, the join that stopped, and the missed notice. These checks are from before some or all of them, and have to be repeated:
+
+1. 200,000 random runs in memory and 10,000 with fdb.
+2. The planted mistakes in `frt-net` with the 5 new cases, and the unchanged copy.
+3. The tests of all changed crates, above all those of the broker with a real service.
+4. `setup.sh`, `node.sh` and `announce.sh`.
+5. The energy test. It passed before with 0.49 wakeups per second on battery.

@@ -413,7 +413,11 @@ impl Loop {
                 if !sync.directory.lock().has_database(database) {
                     return self.call_sync(Call::Unavailable { database });
                 }
-                sync.needed.insert(database);
+                // Once is enough until there is an answer. Otherwise, a service that was taken over
+                // could fill the memory of the broker with requests.
+                if !sync.needed.insert(database) {
+                    return;
+                }
                 self.need_store(database, Waiter::Sync, now + self.times.open, now);
             }
             Event::Addresses { addresses } => {

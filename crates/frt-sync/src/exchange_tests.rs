@@ -7,7 +7,9 @@ use std::sync::Arc;
 use crate::apply::Outcome;
 use crate::change::{Change, Step};
 use crate::contact::Contact;
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag, space_tag};
+use crate::crypto::{
+    ConnectionKey, DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag, space_tag,
+};
 use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem, WrappedKey};
 use crate::errors::{Error, Result, Stop};
 use crate::exchange::{Handled, Outgoing, Session};
@@ -1115,6 +1117,11 @@ impl Tx for Failing<'_> {
     fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
         self.call()?;
         self.inner.removals()
+    }
+
+    fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>> {
+        self.call()?;
+        self.inner.removed_keys()
     }
 
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {

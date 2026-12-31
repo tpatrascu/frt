@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::apply::Refusal;
 use crate::contact::Contact;
-use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
+use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
 use crate::envelope::HomeCheckpoint;
 use crate::errors::{Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role};
@@ -174,6 +174,8 @@ pub struct Records {
     pub new_keys: BTreeMap<SpaceTag, Option<EpochKey>>,
     /// Notices for removed devices (upserts).
     pub removals: BTreeMap<DeviceKey, RemovedNotice>,
+    /// The connection keys of removed devices whose contact is deleted (upserts).
+    pub removed_keys: BTreeMap<DeviceKey, ConnectionKey>,
     /// Contacts of devices (`None` deletes).
     pub contacts: BTreeMap<DeviceKey, Option<Contact>>,
     /// The own changes that have got their place in the log and did not apply, and why. A decision
@@ -230,6 +232,10 @@ pub trait Tx {
     /// What removed devices will be told (`frt_removals`). A notice is here before the removal is
     /// in the log, so it counts only once the device is no longer active.
     fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>>;
+
+    /// Who is at the other end when a removed device comes for its notice (`frt_removed_keys`).
+    /// Its contact is deleted, and with it where it was.
+    fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>>;
 
     /// Where the devices can be reached (`frt_contacts`), also this one.
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>>;

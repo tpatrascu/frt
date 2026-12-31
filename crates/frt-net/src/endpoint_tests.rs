@@ -60,6 +60,25 @@ async fn a_port_is_used_again_unless_somebody_has_it() {
     assert_eq!(again.port, port);
 }
 
+#[tokio::test]
+async fn a_port_that_is_still_taken_for_a_moment_is_used_again() {
+    let first = open(&secret(1), None, &[], Scope::ThisComputer)
+        .await
+        .unwrap();
+    let port = first.port;
+    let holds = tokio::spawn(async move {
+        sleep(Duration::from_millis(300)).await;
+        first.endpoint.close().await;
+    });
+    let again = open_again(&secret(1), port, &[], Scope::ThisComputer).await;
+    let again = again.unwrap();
+    assert_eq!(again.port, port);
+    holds.await.unwrap();
+    // Somebody else keeps it.
+    let other = open_again(&secret(2), port, &[], Scope::ThisComputer).await;
+    assert_ne!(other.unwrap().port, port);
+}
+
 fn workspace() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     here.ancestors().nth(2).unwrap().to_path_buf()

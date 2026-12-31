@@ -14,6 +14,7 @@ use iroh::endpoint::{
     BindOpts, Builder, IdleTimeout, PortmapperConfig, QuicTransportConfig, VarInt, presets,
 };
 use iroh::{Endpoint, NetReportConfig, RelayMode, SecretKey};
+use tokio::time::{Instant, sleep};
 
 use crate::announce::{Ports, Scope};
 use crate::wire::STREAMS;
@@ -25,6 +26,10 @@ pub const ALPN: &[u8] = b"frt/sync/1";
 /// Both sides send a sign of life every 5 s. The first one that gets no answer begins this time
 /// again, so a partner that is gone is noticed after 14 s at most.
 pub const SILENCE: Duration = Duration::from_secs(9);
+
+/// How long a port of this computer can still be in use after its endpoint was closed. iroh first tries
+/// for up to three seconds to tell all partners, and those of a network that is gone never answer.
+const BUSY: Duration = Duration::from_secs(6);
 
 /// The most bytes of a stream that wait in QUIC because nobody reads them.
 const STREAM_WINDOW: u32 = 256 * 1024;
@@ -171,6 +176,25 @@ pub async fn open(
             Err(_) => attempt += 1,
         }
     }
+}
+
+/// The same after the last endpoint was closed. Its tasks can keep the port for a moment, and with
+/// another one, nobody would find this computer behind a router that forwards the port.
+pub(crate) async fn open_again(
+    secret: &ConnectionSecret,
+    port: u16,
+    link_local: &[LinkLocal],
+    scope: Scope,
+) -> io::Result<Opened> {
+    const PAUSE: Duration = Duration::from_millis(50);
+    let end = Instant::now() + BUSY;
+    while Instant::now() < end {
+        if let Ok(opened) = open_at(secret, port, link_local, scope).await {
+            return Ok(opened);
+        }
+        sleep(PAUSE).await;
+    }
+    open(secret, None, link_local, scope).await
 }
 
 async fn open_at(

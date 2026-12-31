@@ -185,6 +185,56 @@ fn joining_goes_on_after_every_interruption() {
     world.assert_equal();
 }
 
+/// Until then, the one that has invited it is the only one that it can recognize.
+#[test]
+fn the_host_stays_until_its_contact_is_here() {
+    let mut world = donor_and_stranger();
+    let invited = invite(&world, 0, Role::Writer);
+    let host = world.device(0);
+    world.store(1).join(invited).unwrap();
+    world.link(0, 1);
+    // The first contacts of the host get lost.
+    let mut lost = 0;
+    loop {
+        world.listen();
+        let Some(letter) = world.wire.pop_front() else {
+            break;
+        };
+        if letter.from == 0 && matches!(letter.message(), Message::Contacts(_)) {
+            lost += 1;
+            continue;
+        }
+        world.deliver(&letter);
+    }
+    assert!(lost > 0);
+    // The host knows this device already, and so refuses its invitation.
+    world.store(1).refused(SPACE);
+    std::thread::sleep(Duration::from_millis(100));
+    let last = |world: &mut World| {
+        let news = world.news(1).into_iter();
+        let mut partners = news.filter_map(|event| match event {
+            SyncEvent::Partners { contacts, host, .. } => {
+                Some((contacts.into_keys().collect::<Vec<_>>(), host.is_some()))
+            }
+            _ => None,
+        });
+        partners
+            .next_back()
+            .expect("it has told who its partners are")
+    };
+    let (contacts, has_host) = last(&mut world);
+    assert!(!contacts.contains(&host) && has_host);
+    // With the next connection, everything is as usual.
+    for _ in 0..2 {
+        world.cut(0, 1);
+        world.link(0, 1);
+        world.settle();
+    }
+    let (contacts, has_host) = last(&mut world);
+    assert!(contacts.contains(&host) && !has_host);
+    assert_eq!(world.store(1).outside(), Default::default());
+}
+
 #[test]
 fn an_app_goes_on_writing_in_another_space_while_a_copy_arrives() {
     let mut world = donor_and_stranger();
@@ -399,6 +449,58 @@ fn whoever_leaves_at_once_shows_the_invitation_again() {
         assert_gone(&world, 1);
         assert_eq!(world.store(0).members(SPACE).unwrap().len(), 1);
     }
+}
+
+/// Whoever has its contact already refuses the invitation, although it is still a member there.
+#[test]
+fn whoever_leaves_is_removed_although_its_invitation_is_refused() {
+    let mut world = donor_and_stranger();
+    let invited = invite(&world, 0, Role::Writer);
+    world.store(1).join(invited).unwrap();
+    world.link(0, 1);
+    while world.store(1).members(SPACE).is_none() {
+        let letter = world.wire.pop_front().unwrap();
+        world.deliver(&letter);
+        world.listen();
+    }
+    world.cut_all(1);
+    assert_eq!(leave(&world, 1, SPACE), Ok(()));
+    world.wire.clear();
+    world.link(0, 1);
+    world.listen();
+    // The host of the store refuses the request to join, so the store never sees it.
+    let is_join = |bytes: &[u8]| {
+        let wire = frt_sync::message::WireMessage::decode(bytes).unwrap();
+        matches!(wire.message, Message::JoinRequest(_))
+    };
+    let before = world.wire.len();
+    (world.wire).retain(|letter| letter.from != 1 || !is_join(&letter.bytes));
+    assert_eq!(world.wire.len(), before - 1);
+    world.store(1).refused(SPACE);
+    world.settle();
+    assert_eq!(stages(&mut world, 1).last(), Some(&Stage::Gone));
+    assert_gone(&world, 1);
+    assert_eq!(world.store(0).members(SPACE).unwrap().len(), 1);
+}
+
+/// A store that crashes directly after a space is gone has not told anybody.
+#[test]
+fn whoever_connects_first_hears_which_spaces_there_are() {
+    let mut world = donor_and_stranger();
+    let mut all = |at: usize| {
+        world.news(at);
+        world.store(at).connect_anew();
+        let mut news = Vec::new();
+        while news.is_empty() {
+            news = world.news(at);
+        }
+        let SyncEvent::Spaces { all } = news.swap_remove(0) else {
+            panic!("{news:?}");
+        };
+        all.into_iter().collect::<Vec<_>>()
+    };
+    assert!(all(0).contains(&SPACE));
+    assert_eq!(all(1), []);
 }
 
 #[test]

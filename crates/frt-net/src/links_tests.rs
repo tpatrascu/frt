@@ -1,7 +1,7 @@
 //! Each rule of [`crate::links`] by itself. What happens if they meet is in the random runs of
 //! `frt-sim` (`--test net`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -567,6 +567,21 @@ fn a_store_that_ends_in_order_gets_what_it_has_not_taken() {
     assert_eq!(links.used_bytes(), 0);
 }
 
+/// It has crashed before it could say that the space is gone.
+#[test]
+fn a_store_that_opens_says_which_spaces_are_left() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let actions = links.set_space(DB, SPACE, space(&[1]), 0);
+    connect(&mut links, &actions, 0);
+    links.set_space(DB, OTHER, space(&[2]), 0);
+    links.ended(DB, Ending::Crashed, 1);
+    links.opened(DB, 2 * SECOND);
+    links.keep_spaces(DB, &BTreeSet::from([OTHER]), 2 * SECOND);
+    assert_eq!(links.link_to(voice(1)), None);
+    assert_eq!(links.known(), [key(2)].into());
+}
+
 fn invited(links: &mut Links, partners: &[u8], until: u64, now: u64) {
     let space = Space {
         invited_until: Some(until),
@@ -747,6 +762,32 @@ fn whoever_was_removed_from_one_space_can_be_told_later() {
     assert!(!actions.contains(&reminder));
     let actions = receive(&mut links, link, &late, 31 * SECOND);
     assert!(actions.contains(&reminder));
+}
+
+/// Its store can crash with the first notice, and says what it has only once after that.
+#[test]
+fn whoever_shows_too_early_that_it_was_not_told_is_told_later() {
+    let (mut links, actions) = links_with(&[1]);
+    let other = Space {
+        tags: vec![SpaceTag([8; 32])],
+        ..space(&[1])
+    };
+    links.set_space(DB, SPACE + 1, other, 0);
+    let link = connect(&mut links, &actions, 0);
+    let (without, message) = without_the_first(&[]);
+    links.set_space(DB, SPACE, without, SECOND);
+    let reminder = send(link, message);
+    let late = wire(1, have(1));
+    let actions = receive(&mut links, link, &late, 20 * SECOND);
+    assert!(actions.contains(&reminder));
+    let actions = receive(&mut links, link, &late, 24 * SECOND);
+    assert!(!actions.contains(&reminder));
+    assert_eq!(links.next_due(), Some(30 * SECOND));
+    // Something else can happen at the same moment.
+    let actions = links.set_saving(false, 30 * SECOND);
+    assert_eq!(actions, [reminder]);
+    // Once is enough, as long as it says nothing more.
+    assert_eq!(links.next_due(), None);
 }
 
 #[test]
@@ -942,6 +983,265 @@ fn stores_ask_a_host_one_after_the_other() {
     assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
     // Somebody who has asked for nothing cannot be refused.
     assert_eq!(links.refused(link, 3), []);
+}
+
+/// The host knows this device already and so refuses its invitation. But this one cannot know it, so
+/// it has to be able to go on.
+#[test]
+fn a_device_that_has_joined_can_speak_after_its_invitation_is_refused() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let here = Space {
+        has_joined: true,
+        ..hosted(&[])
+    };
+    links.set_space(DB, SPACE, here.clone(), 0);
+    links.set_space(DB, OTHER, hosted(&[]), 0);
+    let link = LinkId(1);
+    links.connected(link, 0);
+    // The next one has its turn, and the first one stays.
+    let next = [
+        Action::Refused(voice_in(SPACE)),
+        Action::Reached(voice_in(OTHER)),
+    ];
+    assert_eq!(links.refused(link, 1), next);
+    assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
+    // This counts for one connection only.
+    links.closed(link, 2);
+    let (now, actions) = wait(&mut links);
+    let link = dials(&actions)[0].0;
+    let actions = links.connected(link, now);
+    assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
+}
+
+/// For the host, this device is a stranger, and strangers can only ask to join. It would close the
+/// connection each time, and nobody could ever join.
+#[test]
+fn a_host_that_has_left_another_space_is_asked_and_not_told() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let (without, notice) = without_the_first(&[]);
+    links.set_space(DB, SPACE, without, 0);
+    let actions = links.set_space(DB, OTHER, hosted(&[]), 0);
+    let link = dials(&actions)[0].0;
+    let actions = links.connected(link, 0);
+    assert_eq!(actions, [Action::Reached(voice_in(OTHER))]);
+    // It has not heard of the removal yet, and says what it has.
+    let actions = receive(&mut links, link, &wire(1, have(1)), 1);
+    assert!(actions.contains(&send(link, Arc::clone(&notice))));
+    // If it comes by itself, it knows this device.
+    let (link, actions) = links.accepted(key(1), MINUTE);
+    assert!(actions.contains(&send(link, notice)));
+}
+
+/// This device was removed from a space and does not know it, so it takes the host for a partner. The
+/// host takes it for a stranger, who may say only one thing. That has to be the request.
+#[test]
+fn only_the_request_is_said_to_a_host_until_it_shows_that_it_knows_this_device() {
+    let begin = || {
+        let mut links = new_links();
+        links.opened(DB, 0);
+        links.set_space(DB, SPACE, space(&[1]), 0);
+        links.set_space(DB, OTHER, hosted(&[]), 0);
+        let link = LinkId(1);
+        let actions = links.connected(link, 0);
+        assert_eq!(actions, [Action::Reached(voice_in(OTHER))]);
+        assert_eq!(links.link_to(voice_in(SPACE)), None);
+        assert_eq!(links.link_to(voice_in(OTHER)), Some(link));
+        (links, link)
+    };
+    let reached = Action::Reached(voice_in(SPACE));
+
+    // It has let this device in, or refuses it and stays.
+    let (mut links, link) = begin();
+    let yes = answer_for(OTHER, JoinStatus::Accepted);
+    assert!(receive(&mut links, link, &yes, 1).contains(&reached));
+    assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
+    let (mut links, link) = begin();
+    assert!(links.refused(link, 1).contains(&reached));
+
+    // It says something about the other space.
+    let (mut links, link) = begin();
+    assert!(receive(&mut links, link, &wire(1, have(1)), 1).contains(&reached));
+
+    // Nobody answers.
+    let (mut links, _) = begin();
+    let (now, actions) = wait(&mut links);
+    assert_eq!(now, 40 * SECOND);
+    assert!(actions.contains(&reached));
+
+    // Whoever calls by itself knows this device.
+    let (mut links, link) = begin();
+    links.closed(link, 1);
+    let (_, actions) = links.accepted(key(1), 2);
+    assert!(actions.contains(&reached));
+}
+
+/// The other side tells of the removal before it hangs up. That does not show that more may be said.
+#[test]
+fn a_notice_reaches_the_store_while_the_host_is_asked() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    links.set_space(DB, SPACE, space(&[1]), 0);
+    links.set_space(DB, OTHER, hosted(&[]), 0);
+    let link = LinkId(1);
+    links.connected(link, 0);
+    let (_, notice) = without_the_first(&[]);
+    let notice = wire(1, notice.message.clone());
+    let actions = receive(&mut links, link, &notice, 1);
+    assert!(
+        matches!(actions[..], [Action::Deliver { .. }]),
+        "{actions:?}"
+    );
+    assert_eq!(links.link_to(voice_in(SPACE)), None);
+}
+
+/// Nobody is started only to say nothing, and nothing is said for it either.
+#[test]
+fn a_store_that_sleeps_greets_a_host_only_after_the_answer() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    links.opened(DatabaseId(9), 0);
+    links.set_space(DatabaseId(9), SPACE, space(&[1]), 0);
+    links.ended(DatabaseId(9), in_order(1), 0);
+    links.set_space(DB, OTHER, hosted(&[]), 0);
+    let link = LinkId(1);
+    let actions = links.connected(link, 0);
+    assert_eq!(actions, [Action::Reached(voice_in(OTHER))]);
+    let yes = answer_for(OTHER, JoinStatus::Accepted);
+    let actions = receive(&mut links, link, &yes, 1);
+    let says =
+        |action: &Action| matches!(action, Action::Send { about, .. } if about.0 == DatabaseId(9));
+    assert!(actions.iter().any(says), "{actions:?}");
+}
+
+/// A store knows only devices. When a partner left one of two spaces, the store sent nothing in the
+/// other one either.
+#[test]
+fn a_store_hears_that_a_device_can_still_be_reached_in_another_space() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let actions = links.set_space(DB, SPACE, space(&[1]), 0);
+    let link = connect(&mut links, &actions, 0);
+    links.set_space(DB, OTHER, space(&[1]), 0);
+    let actions = links.set_space(DB, OTHER, space(&[]), 1);
+    assert_eq!(actions, [Action::Lost(voice_in(OTHER))]);
+    let again = [
+        Action::Lost(voice_in(OTHER)),
+        Action::Reached(voice_in(SPACE)),
+    ];
+    assert_eq!(links.for_stores(actions), again);
+    // Once is enough, or it would ask a host twice.
+    assert_eq!(links.for_stores(again.to_vec()), again);
+    // Without a connection, it is gone for all.
+    let actions = links.closed(link, 2);
+    assert_eq!(links.for_stores(actions.clone()), actions);
+}
+
+/// The store never got what the partner has said, and ends before it could compare. If the partner
+/// sleeps too, nobody else can notice the difference.
+#[test]
+fn a_store_that_has_missed_something_is_spoken_for_if_it_ends_silently() {
+    let last = Arc::new(wire(0, have(1)));
+    let ends = || Ending::InOrder(BTreeMap::from([(SPACE, Arc::clone(&last))]));
+    let unknown = || {
+        let Message::Have(mut later) = have(2) else {
+            unreachable!()
+        };
+        later.space_tag = SpaceTag([9; 32]);
+        wire(1, Message::Have(later))
+    };
+    for (crashes, speaks) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut links = new_links();
+        links.opened(DB, 0);
+        let actions = links.set_space(DB, SPACE, space(&[1]), 0);
+        let link = connect(&mut links, &actions, 0);
+        let says = send(link, Arc::clone(&last));
+        if crashes {
+            receive(&mut links, link, &wire(1, have(2)), 1);
+            links.ended(DB, Ending::Crashed, 2);
+            links.opened(DB, MINUTE);
+        } else {
+            // With a tag that is not known here.
+            let actions = receive(&mut links, link, &unknown(), 1);
+            assert!(actions.contains(&Action::Reached(voice(1))));
+        }
+        if speaks {
+            links.said(link, voice(1));
+        }
+        let actions = links.ended(DB, ends(), 2 * MINUTE);
+        assert_eq!(actions.contains(&says), !speaks, "{actions:?}");
+        // Once is enough.
+        links.opened(DB, 3 * MINUTE);
+        assert!(!links.ended(DB, ends(), 4 * MINUTE).contains(&says));
+    }
+}
+
+/// Nobody was there to hear the first refusal, so the store asks again, and needs a turn for that.
+#[test]
+fn a_store_that_slept_during_a_refusal_hears_the_next_one() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let here = Space {
+        has_joined: true,
+        ..hosted(&[])
+    };
+    links.set_space(DB, SPACE, here, 0);
+    let link = LinkId(1);
+    links.connected(link, 0);
+    links.ended(DB, Ending::InOrder(BTreeMap::new()), 1);
+    links.refused(link, 2);
+    let actions = links.opened(DB, 3);
+    assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
+    let actions = links.refused(link, 4);
+    assert_eq!(actions[0], Action::Refused(voice_in(SPACE)));
+}
+
+/// A store that was started again does not know that it was let in, and asks once more.
+#[test]
+fn a_store_that_was_started_again_hears_a_refusal() {
+    for ending in [Ending::InOrder(BTreeMap::new()), Ending::Crashed] {
+        let mut links = new_links();
+        links.opened(DB, 0);
+        links.set_space(DB, SPACE, hosted(&[]), 0);
+        let link = LinkId(1);
+        links.connected(link, 0);
+        let yes = answer_for(SPACE, JoinStatus::Accepted);
+        for action in receive(&mut links, link, &yes, 1) {
+            if let Action::Deliver { message, database } = action {
+                links.taken(message, database, 1);
+            }
+        }
+        links.ended(DB, ending, 2);
+        let actions = links.opened(DB, 3);
+        assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
+        let actions = links.refused(link, 4);
+        assert_eq!(actions[0], Action::Refused(voice_in(SPACE)));
+    }
+}
+
+/// The host can be busy with another device for longer than a store waits.
+#[test]
+fn a_store_that_sleeps_before_it_has_everything_is_started_again() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    links.set_space(DB, SPACE, hosted(&[]), 0);
+    let link = LinkId(1);
+    links.connected(link, 0);
+    let yes = answer_for(SPACE, JoinStatus::Accepted);
+    for action in receive(&mut links, link, &yes, 1) {
+        if let Action::Deliver { message, database } = action {
+            links.taken(message, database, 1);
+        }
+    }
+    // It goes on by itself while it runs.
+    assert_eq!(links.next_due(), None);
+    links.ended(DB, Ending::InOrder(BTreeMap::new()), 2 * MINUTE);
+    let (now, actions) = wait(&mut links);
+    assert_eq!(now, 7 * MINUTE);
+    assert_eq!(actions, [Action::Start(DB)]);
+    let actions = links.opened(DB, now);
+    assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
 }
 
 #[test]

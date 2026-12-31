@@ -18,6 +18,7 @@ use frt_sync::decide::Wish;
 use frt_sync::errors::Error;
 use frt_sync::identity::{DeviceCert, JoinRequest, SpaceDatabase};
 use frt_sync::join::NewInvitation;
+use frt_sync::limits::FloodConfig;
 use frt_sync::message::{JoinStatus, Message, WireMessage};
 use frt_sync::snapshot::SnapshotReceiver;
 use frt_sync::tx_fdb::{FdbStore, Point};
@@ -243,6 +244,23 @@ fn many_own_changes_wait_for_more_entries() {
 
 /// If the files of a device are replaced by an old copy, it uses numbers a second time. Only this
 /// space stops, also after a restart.
+/// Each device may send only some messages at once, and more as time passes. If the time stood
+/// still, a partner would be ignored forever after the first ones.
+#[test]
+fn whoever_sends_a_little_all_day_is_never_ignored() {
+    let burst = u64::from(FloodConfig::default().message_burst);
+    let mut world = World::new(&[Role::Writer]);
+    world.link(0, 1);
+    world.settle();
+    for id in 0..burst + 20 {
+        world.commit(1, vec![insert(SPACE, id, "x")]);
+        world.pass(60_000);
+        world.settle();
+        assert_eq!(world.count(0, "tasks"), id + 1);
+    }
+    world.assert_equal();
+}
+
 #[test]
 fn a_space_that_stops_holds_up_no_other_one() {
     let mut world = World::new(&[Role::Writer, Role::Writer]);
@@ -517,6 +535,34 @@ fn a_decision_waits_for_nobody() {
 }
 
 /// The key of the new epoch waits for whoever is away, and all of it survives a restart.
+/// The home could still refuse it, and whoever was told that it was removed believes it forever.
+#[test]
+fn nobody_is_told_of_a_removal_before_the_home_has_confirmed_it() {
+    let mut world = World::new(&[Role::Owner, Role::Writer]);
+    world.link(0, 1);
+    world.link(1, 2);
+    world.settle();
+    world.cut(0, 1);
+    world.news(1);
+    let wish = Wish::RemoveMember { person: key_of(2) };
+    assert!(matches!(govern(&world, 1, wish), Decision::Saved { .. }));
+    world.settle();
+    let told = |world: &mut World| {
+        let news = world.news(1).into_iter();
+        let removed = news.filter_map(|event| match event {
+            SyncEvent::Partners { removed, .. } => Some(removed),
+            _ => None,
+        });
+        let all = removed.flatten().map(|removed| removed.device);
+        all.collect::<Vec<_>>().contains(&world.device(2))
+    };
+    assert!(!told(&mut world));
+    assert_eq!(world.state(2, SPACE).removed_by, None);
+    world.link(0, 1);
+    world.settle();
+    assert!(told(&mut world));
+}
+
 #[test]
 fn a_removed_device_learns_nothing_more() {
     let mut world = World::new(&[Role::Writer, Role::Writer]);

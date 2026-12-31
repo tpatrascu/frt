@@ -160,6 +160,23 @@ impl Link {
                     at: 0,
                 }]);
             }
+            SyncEvent::Spaces { all } => {
+                let all: Vec<_> = all.into_iter().collect();
+                let parts: Vec<_> = all.chunks(MAX_KEYS).collect();
+                let mut items: Vec<_> = (parts.iter().enumerate())
+                    .map(|(at, part)| Out::Spaces {
+                        spaces: part.to_vec(),
+                        last: at + 1 == parts.len(),
+                    })
+                    .collect();
+                if items.is_empty() {
+                    items.push(Out::Spaces {
+                        spaces: vec![],
+                        last: true,
+                    });
+                }
+                self.say(items.into_iter().map(Item::Out));
+            }
             SyncEvent::SpaceGone { space } => self.say([Item::Out(Out::SpaceGone { space })]),
             SyncEvent::Outside { space, stage } => {
                 let stage = away_stage(stage);
@@ -210,6 +227,7 @@ impl Link {
                         addresses: texts
                             .map(|&address| SocketAddr::from(address).to_string())
                             .collect(),
+                        joined: host.has_joined,
                     }
                 }));
                 items.push(Out::SpaceEnds);

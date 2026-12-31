@@ -12,8 +12,8 @@ use crate::apply::{Outcome, apply_change};
 use crate::change::Change;
 use crate::contact::Contact;
 use crate::crypto::{
-    ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, Signature,
-    SpaceTag, space_tag,
+    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+    Signature, SpaceTag, space_tag,
 };
 use crate::envelope::HomeCheckpoint;
 use crate::errors::{Error, Result};
@@ -179,6 +179,7 @@ fn start() -> (Vec<RowChange>, Records) {
             .map(|(tag, key)| (tag, Some(key)))
             .into(),
         removals: BTreeMap::from([(dev.public(), notice(2))]),
+        removed_keys: BTreeMap::from([(dev.public(), contact(2, 1).cert.connection)]),
         contacts: [2, 3]
             .map(|n| (contact(n, 1).device(), Some(contact(n, 1))))
             .into(),
@@ -226,6 +227,7 @@ type Content = (
 type ForOthers = (
     BTreeMap<SpaceTag, EpochKey>,
     BTreeMap<DeviceKey, RemovedNotice>,
+    BTreeMap<DeviceKey, ConnectionKey>,
     BTreeMap<DeviceKey, Contact>,
 );
 
@@ -247,7 +249,12 @@ fn content(tx: &dyn Tx) -> Result<Content> {
         tx.devices()?,
         tx.epochs()?,
         tx.invites()?,
-        (tx.new_keys()?, tx.removals()?, tx.contacts()?),
+        (
+            tx.new_keys()?,
+            tx.removals()?,
+            tx.removed_keys()?,
+            tx.contacts()?,
+        ),
     ))
 }
 
@@ -323,6 +330,7 @@ fn rows_and_records_are_written_together() {
             (
                 BTreeMap::from([new_key(3)]),
                 BTreeMap::from([(dev.public(), notice(4))]),
+                BTreeMap::from([(dev.public(), contact(2, 1).cert.connection)]),
                 BTreeMap::from([(contact(3, 2).device(), contact(3, 2))]),
             ),
         );

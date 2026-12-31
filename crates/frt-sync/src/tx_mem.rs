@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::apply::Refusal;
 use crate::contact::Contact;
-use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
+use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, Role};
 use crate::message::RemovedNotice;
@@ -43,6 +43,7 @@ pub struct MemTx<'a> {
     invites: BTreeMap<Hash, InviteRecord>,
     new_keys: BTreeMap<SpaceTag, EpochKey>,
     removals: BTreeMap<DeviceKey, RemovedNotice>,
+    removed_keys: BTreeMap<DeviceKey, ConnectionKey>,
     contacts: BTreeMap<DeviceKey, Contact>,
     refused: BTreeMap<u64, Option<Refusal>>,
 }
@@ -69,6 +70,7 @@ impl<'a> MemTx<'a> {
             invites: BTreeMap::new(),
             new_keys: BTreeMap::new(),
             removals: BTreeMap::new(),
+            removed_keys: BTreeMap::new(),
             contacts: BTreeMap::new(),
             refused: BTreeMap::new(),
         }
@@ -188,6 +190,10 @@ impl Tx for MemTx<'_> {
         Ok(self.removals.clone())
     }
 
+    fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>> {
+        Ok(self.removed_keys.clone())
+    }
+
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
         Ok(self.contacts.clone())
     }
@@ -263,6 +269,7 @@ impl Tx for MemTx<'_> {
         }
         put_or_delete(&mut self.new_keys, &records.new_keys);
         self.removals.extend(records.removals.clone());
+        self.removed_keys.extend(&records.removed_keys);
         put_or_delete(&mut self.contacts, &records.contacts);
         self.refused.extend(&records.refused);
         Ok(())

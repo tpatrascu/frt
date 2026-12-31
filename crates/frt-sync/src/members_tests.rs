@@ -770,6 +770,79 @@ fn contacts_of_removed_devices_disappear() {
     assert_eq!(net.contacts(HOME), BTreeMap::from([(dev(1), 6)]));
 }
 
+/// Everybody checks it, and not only whoever has got it from the device itself.
+#[test]
+fn a_contact_that_its_device_has_not_signed_is_not_kept() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Owner, Writer, Writer]);
+    let mut other_address = contact(2, 5);
+    other_address.number = 6;
+    let mut other_key = contact(2, 5);
+    other_key.cert.connection = ConnectionSecret::from_seed([9; 32]).public();
+    for wrong in [other_address, other_key] {
+        let offer = Message::Contacts(crate::message::Contacts {
+            space_tag: net.txs[1].epochs().unwrap()[&1].space_tag,
+            contacts: vec![wrong],
+        });
+        let offer = WireMessage::sign(&secret(1), offer);
+        let (session, tx) = (&mut net.sessions[HOME], &mut net.txs[HOME]);
+        assert_eq!(session.handle(tx, &offer).unwrap(), []);
+        assert_eq!(net.contacts(HOME), BTreeMap::new());
+    }
+}
+
+/// The entries of a removal can arrive before the key of the new epoch.
+#[test]
+fn an_owner_without_the_newest_key_lets_somebody_wait() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Owner, Owner, Writer]);
+    net.add_empty(3);
+    let request = net.invite(1, 3);
+    net.redeem(1, &request);
+    net.meet(1, HOME);
+    net.remove(HOME, 2).unwrap();
+    while net.meta(1).epoch == 1 {
+        let is_key = |(_, to, wire): &(usize, usize, WireMessage)| {
+            *to == 1 && matches!(wire.message, Message::KeyWrap(_))
+        };
+        net.letters.retain(|letter| !is_key(letter));
+        assert_eq!(net.deliver(1), 1);
+    }
+    assert_eq!(net.epochs(1), [1]);
+    let answer = net.redeem(1, &request).response;
+    assert_eq!(answer.status, JoinStatus::WaitingForHome);
+    net.restart();
+    net.meet(1, HOME);
+    let answer = net.redeem(1, &request).response;
+    assert_eq!(answer.key_package.unwrap().epoch, 2);
+}
+
+/// Its contact is gone, but whoever has removed it still has to know who comes for the notice.
+#[test]
+fn a_removed_device_is_recognized_without_its_contact() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Owner, Writer, Writer]);
+    for at in [1, 2] {
+        net.sessions[at]
+            .set_contact(&mut net.txs[at], contact(at, 5))
+            .unwrap();
+        net.meet(at, HOME);
+    }
+    net.remove(HOME, 2).unwrap();
+    net.settle();
+    let messages = net.sessions[1]
+        .set_contact(&mut net.txs[1], contact(1, 6))
+        .unwrap();
+    net.post(1, messages);
+    net.settle();
+    assert!(!net.contacts(HOME).contains_key(&dev(2)));
+    let key = contact(2, 5).cert.connection;
+    let keys = net.txs[HOME].removed_keys().unwrap();
+    assert_eq!(keys, BTreeMap::from([(dev(2), key)]));
+    // Whoever cannot tell it anything does not keep the key either.
+    assert_eq!(net.txs[1].removed_keys().unwrap(), BTreeMap::new());
+}
+
 #[test]
 fn a_device_with_older_files_gets_its_own_contact_back() {
     let schema = schema();

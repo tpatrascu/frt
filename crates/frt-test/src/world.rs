@@ -478,6 +478,7 @@ impl World {
                 }
                 // Whoever wants to know them asks for them.
                 SyncEvent::Partners { .. }
+                | SyncEvent::Spaces { .. }
                 | SyncEvent::Members { .. }
                 | SyncEvent::State { .. } => {}
                 // In these worlds, everybody is in the space from the beginning.

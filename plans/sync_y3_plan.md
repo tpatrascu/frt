@@ -4,7 +4,7 @@
 - **Includes:** the part of store step [S3](../specs/frt_store.md#12-order-of-work) without which there is nothing to synchronize: signed own changes, and applying foreign ones. Switching schemas is not included
 - **Database:** always the latest `main` of `fdb` (checked at `2c54a2b`). No change in fdb is needed
 - **Overlaps:** the [plan for live queries](store_s2_plan.md) changes `writer.rs`, `store_host.rs` and `serve.rs` too. Do not work on both at once. S2 first is better, because then live queries see foreign changes from the first day
-- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to G are done. Members can remove their own devices since phase B, and leave by themselves since phase G
+- **Results:** [sync_y3_results.md](sync_y3_results.md). Phases A to G are done. H is built, but its [last checks](sync_y3_results.md#still-missing-in-h) are missing. Members can remove their own devices since phase B, and leave by themselves since phase G
 - **Decisions:** [D1 to D10](#4-decisions) were accepted on 2026-12-28, and D11 and D12 on 2026-12-29
 - **For other plans:** [section 3.1](#31-what-other-plans-can-build-on) says what they can rely on before this step is built
 - **Waiting on you:** nothing. `sudo` for the test network ([phase H](#12-h--prove-that-it-holds)) is allowed since 2026-12-29

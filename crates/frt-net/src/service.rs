@@ -4,7 +4,7 @@
 //! store, so a store that is busy holds up no other one. The service saves nothing but its port.
 //! What it knows about spaces comes from the stores, so each has to be opened once after a start.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -375,6 +375,8 @@ struct Talk {
     sending: Option<Sending>,
     /// The number of the space that the store is talking about.
     space: Option<(u64, Space)>,
+    /// The part of the list of all spaces that is here.
+    spaces: BTreeSet<u64>,
     part: Vec<u8>,
     haves: BTreeMap<u64, Arc<WireMessage>>,
     /// Handled since the store last got credit for it.
@@ -394,6 +396,7 @@ impl Talk {
             queue: VecDeque::new(),
             sending: None,
             space: None,
+            spaces: BTreeSet::new(),
             part: Vec::new(),
             haves: BTreeMap::new(),
             handled: 0,
@@ -604,8 +607,10 @@ impl Talk {
                 device,
                 connection,
                 addresses,
+                joined,
             } => {
                 let (_, space) = self.space.as_mut().ok_or(Broken)?;
+                space.has_joined = joined;
                 if addresses.len() > MAX_ADDRESSES {
                     return Err(Broken);
                 }
@@ -615,6 +620,16 @@ impl Talk {
                     ConnectionKey(connection),
                     addresses.collect(),
                 ));
+            }
+            Out::Spaces { spaces, last } => {
+                self.spaces.extend(spaces);
+                if self.spaces.len() > MAX_LISTED {
+                    return Err(Broken);
+                }
+                if last {
+                    let all = std::mem::take(&mut self.spaces);
+                    self.node.keep_spaces(self.database, all).await;
+                }
             }
             Out::SpaceGone { space } => self.node.remove_space(self.database, space).await,
             Out::SpaceEnds => {

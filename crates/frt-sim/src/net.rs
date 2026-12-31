@@ -1,49 +1,61 @@
-//! Random runs of the rules of the sync service ([`frt_net::links`]) with an invented network.
+//! Random runs of whole computers with an invented network: real stores, the rules of the sync
+//! service ([`frt_net::links`]), and simple versions of the broker and the users.
 //!
-//! 2 to 6 computers, each with its own rules, share one or two spaces. Connections break or cannot
-//! be made in one direction, addresses change, services and stores crash, stores end when nobody
-//! needs them, members are removed, and strangers and members send whatever they like.
+//! 2 to 6 computers share one or two spaces. Everybody but the first one joins with an invitation
+//! over the network. Meanwhile, connections break or cannot be made in one direction, addresses
+//! change, services and stores crash, also in the middle of a transaction, stores end when nobody
+//! needs them, members are removed or leave, and users change rows.
 //!
-//! **What must hold:** [`Watch`] writes down everything that happens at a computer, and finds out
-//! from the whole list, each time anew, what is allowed. At the end, everything works again. Then
-//! all who can reach each other must be connected within the longest pause, unless one of them had no
-//! place left. All who are connected must have the same, and nothing may happen anymore.
+//! **What must hold all the time:**
 //!
-//! The stores here are very simple: they only know how many changes of each device they have.
+//! - A store sends contents only to members, and nobody but members gets them.
+//! - A store never says that it has something that a crash can still take away.
+//! - Nothing fails that is not a crash.
+//!
+//! **What must hold at the end,** when nothing breaks anymore:
+//!
+//! - All members who know how to reach each other are connected and have the same.
+//! - Every change that a user has made is there, unless a rule was against it.
+//! - Whoever was removed knows it, joins and leaves are done, and nothing of them is left.
+//! - Nobody sends anything, and no store starts.
+//!
+//! [`crate::links`] tests the rules of the service alone, but more of them, and against a model.
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use frt_net::links::{
     Action, DatabaseId, Ending, LinkId, Links, MessageId, Partner, Removed, Rules, Space, Voice,
 };
+use frt_store::outside::{Host, Stage};
+use frt_store::sync::{Member, SyncEvent};
 use frt_sync::contact::{Address, Contact};
-use frt_sync::crypto::{
-    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, Nonce, PersonKey, Signature,
-    SpaceTag, X25519Public,
-};
-use frt_sync::envelope::{Envelope, OrderBatch, OrderedItem};
-use frt_sync::identity::{DeviceCert, JoinRequest};
-use frt_sync::message::{
-    Changes, Contacts, Entries, Have, JoinResponse, JoinStatus, Message, RemovedNotice,
-    SnapshotRequest, WireMessage,
-};
-use frt_sync::tx::Hash;
+use frt_sync::crypto::{ConnectionKey, ConnectionSecret, DeviceKey, PersonKey};
+use frt_sync::governance::Role;
+use frt_sync::identity::Invitation;
+use frt_sync::message::{Have, Message, WireMessage};
 
+use crate::net_memory::Memory;
+use crate::net_store::{Answer, BEGIN_MS, Call, Database, Real, Result, Shared, Write, identity};
 use crate::rng::Rng;
 use crate::shorten::Seeded;
+use crate::store::StoreKind;
 
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
 /// A side that hears nothing notices the end of a connection within this time.
 const SILENCE: u64 = 15 * SECOND;
 const LONGEST_DELAY: u64 = 3 * SECOND;
-const GENUINE: Signature = Signature([1; 64]);
-const FORGED: Signature = Signature([2; 64]);
+/// Each computer has one database.
+const DB: DatabaseId = DatabaseId(1);
+/// The stream of refusals. The numbers of spaces are small.
+const REFUSALS: u64 = 1_000;
+const COPIES: u64 = 1_001;
 
-type Result<T = ()> = std::result::Result<T, String>;
+/// As rarely as real devices do it when nothing changes.
+const ANNOUNCE_MS: u64 = 30_000;
 
 macro_rules! counts {
     ($($field:ident: $name:literal,)*) => {
@@ -54,7 +66,7 @@ macro_rules! counts {
         }
 
         impl Counts {
-            pub fn add(&mut self, other: &Self) {
+            fn add(&mut self, other: &Self) {
                 self.steps += other.steps;
                 $(self.$field += other.$field;)*
             }
@@ -67,144 +79,113 @@ macro_rules! counts {
 }
 
 counts! {
-    dials: "attempts to connect",
-    failed_dials: "failed attempts",
+    changes: "changes",
+    no_changes: "changes that were not possible",
+    messages: "messages",
     connections: "connections",
-    both_began: "connections that both sides began",
-    no_place: "closed, because all places were taken",
-    starts: "stores started for somebody",
-    failed_starts: "stores that crashed while starting",
-    stayed_asleep: "messages that started no store, because nothing was new",
-    late_starts: "stores that had to wait before they started",
-    store_crashes: "crashes of stores",
-    service_crashes: "crashes of the service",
+    cuts: "connections that broke",
+    lost: "messages lost with their connection",
     new_addresses: "new addresses",
+    service_crashes: "crashes of the service",
+    store_starts: "stores started",
+    store_ends: "stores ended in order",
+    store_crashes: "crashes of stores between calls",
+    crashes_inside: "crashes of stores during a call",
+    failed_starts: "stores that crashed while starting",
+    invitations: "invitations",
+    looks: "previews of an invitation",
+    joined: "joins",
+    refused: "refused joins",
+    interrupted: "joins that began again",
     removals: "removed members",
-    notices: "removed members that were told",
-    strangers: "strangers",
-    joined: "strangers that joined",
-    refused: "refused requests to join",
-    ignored: "messages that no store was told of",
-    waited: "messages that waited for room",
-    stalled: "messages that were never complete",
+    told: "removed members that know it",
+    unbelieved: "removed members that do not know the owner who did it",
+    stranded: "changes that never leave a member, because the one that has invited it is gone",
+    left: "members that left",
     rests: "connections that rested to save energy",
-    unknown_tags: "messages with a tag that is not known yet",
     connected_pairs: "pairs that were connected in the end",
-    crowded: "pairs that had to wait for a place",
     apart: "pairs that could not reach each other in the end",
 }
 
 impl Counts {
+    /// Without the changes of stranded members, which about one in 100,000 runs has and nobody wants,
+    /// and without members that do not know who has removed them, which one in 14,000 has.
     pub fn too_rare(&self) -> Vec<&'static str> {
-        let all = self.all().into_iter();
+        let wanted = Self {
+            stranded: 1,
+            unbelieved: 1,
+            ..self.clone()
+        };
+        let all = wanted.all().into_iter();
         all.filter(|(_, count)| *count == 0)
             .map(|(name, _)| name)
             .collect()
     }
 }
 
-pub fn run(seed: u64, counts: &mut Counts) -> Result {
+pub fn run(kind: StoreKind, seed: u64, counts: &mut Counts) -> Result {
+    match kind {
+        StoreKind::Memory => run_with::<Memory>(seed, counts),
+        StoreKind::Fdb => run_with::<Real>(seed, counts),
+    }
+}
+
+fn run_with<D: Database>(seed: u64, counts: &mut Counts) -> Result {
     let mut rng = Rng::new(seed);
-    let count = 5 + rng.below(40);
+    let count = 5 + rng.below(35);
     let (start, steps) = (rng.next(), Seeded::some(&mut rng, count));
     let mut done = Counts::default();
     Seeded::play(steps, |steps| {
-        done = play(start, steps)?;
+        done = play::<D>(start, steps)?;
         Ok(())
     })?;
     counts.add(&done);
     Ok(())
 }
 
-fn play(start: u64, steps: &[Seeded]) -> Result<Counts> {
-    let mut world = World::new(start);
-    world.run_for(MINUTE)?;
-    for step in steps {
-        world.rng = Rng::new(step.seed);
-        world.step(step.calm)?;
-        world.counts.steps += 1;
-        let pauses = [10, 500, 5 * SECOND, MINUTE, 20 * MINUTE];
-        let pause = *world.rng.pick(&pauses);
-        world.run_for(pause)?;
-    }
-    world.finish()?;
+fn play<D: Database>(start: u64, steps: &[Seeded]) -> Result<Counts> {
+    let mut world = World::<D>::new(start);
+    let result = world.play(steps);
+    result.map_err(|err| format!("{err}\nafter {} ms:\n{}", world.now, world.story()))?;
     Ok(world.counts)
 }
 
-// Keys and signed contacts. They are expensive, so each thread makes them once.
-
-fn connection_key(computer: usize) -> ConnectionKey {
-    ConnectionSecret::from_seed([computer as u8 + 1; 32]).public()
+fn connection_key(number: usize) -> ConnectionKey {
+    ConnectionSecret::from_seed([number as u8 + 1; 32]).public()
 }
 
-fn device_secret(computer: usize, database: usize) -> DeviceSecret {
-    DeviceSecret::from_seed([(computer * 2 + database) as u8 + 50; 32])
-}
-
-/// The address of a computer after some changes. The numbers of contacts begin with 1.
-fn address(computer: usize, number: u64) -> Address {
-    let ip = Ipv4Addr::new(10, computer as u8, number as u8, 1);
+/// The address of a computer after some changes.
+fn address(number: usize, change: u64) -> Address {
+    let ip = Ipv4Addr::new(10, number as u8, change as u8, 1);
     Address::new(IpAddr::V4(ip), 7).expect("allowed")
-}
-
-type Origin = (usize, usize, u64);
-
-struct Known {
-    connections: Vec<ConnectionKey>,
-    devices: Vec<[DeviceKey; 2]>,
-    contacts: BTreeMap<Origin, (Contact, Partner)>,
-}
-
-thread_local! {
-    static KNOWN: RefCell<Known> = RefCell::new(Known {
-        connections: (0..6).map(connection_key).collect(),
-        devices: (0..6).map(|c| [0, 1].map(|d| device_secret(c, d).public())).collect(),
-        contacts: BTreeMap::new(),
-    });
-}
-
-fn with_contact<T>(origin: Origin, use_it: impl FnOnce(&(Contact, Partner)) -> T) -> T {
-    KNOWN.with_borrow_mut(|known| {
-        use_it(known.contacts.entry(origin).or_insert_with(|| {
-            let (computer, database, number) = origin;
-            let secret = device_secret(computer, database);
-            let addresses = vec![address(computer, number)];
-            let contact = Contact::sign(&secret, connection_key(computer), addresses, number);
-            let contact = contact.expect("a valid number");
-            let partner = Partner::new(&contact).expect("signed");
-            (contact, partner)
-        }))
-    })
 }
 
 // The invented network.
 
 #[derive(Debug, Clone)]
-struct Packet {
-    message: Arc<WireMessage>,
-    bytes: u64,
-    /// The rest of it never comes.
-    stalls: bool,
-    garbled: bool,
+enum Content {
+    Message(Arc<WireMessage>, Arc<Vec<u8>>),
+    Refused,
 }
 
 #[derive(Debug, Default)]
 struct Stream {
-    waiting: VecDeque<Packet>,
+    waiting: VecDeque<Content>,
     busy: bool,
 }
 
 /// One side of a connection.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct End {
-    /// `None` for a stranger, which has no rules.
-    computer: Option<usize>,
-    key: ConnectionKey,
+    computer: usize,
     link: Option<LinkId>,
     closed: bool,
-    /// Whatever comes later arrives later.
+    /// Nothing arrives before the connection itself.
+    opens: u64,
+    /// Whatever comes later on the same stream arrives later.
+    arrivals: BTreeMap<u64, u64>,
     last_arrival: u64,
-    /// One for each space, on the way in.
+    /// On the way in.
     streams: BTreeMap<u64, Stream>,
 }
 
@@ -219,6 +200,8 @@ struct Conn {
 }
 
 #[derive(Debug)]
+// There are never many of them.
+#[allow(clippy::large_enum_variant)]
 enum Event {
     /// An attempt arrives at the other side.
     Arrives(usize),
@@ -226,29 +209,24 @@ enum Event {
     Connected(usize),
     /// A side learns that the connection is gone.
     Gone(usize, usize),
-    Packet(usize, usize, u64, Packet),
+    Packet(usize, usize, u64, Content),
     Complete(usize, u32, MessageId),
-    Opened(usize, usize, u32),
-    OpenAgain(usize, usize),
-    Work(usize, usize, u32),
-    Idle(usize, usize, u32),
-    ServiceStarts(usize),
-    NewContact(usize, u64),
+    Opened(usize, u32),
+    /// The broker opens the store so that the service hears from it.
+    Greet(usize),
+    /// The store does the next thing.
+    Work(usize, u32),
+    Idle(usize, u32),
     Tick(usize, u32),
+    StoreTick(usize, u32),
+    ServiceStarts(usize),
+    /// Everybody in the local network says where it is.
+    Announce,
+    /// A user or a broker wants something from a store.
+    Wish(usize, Call),
 }
 
-// The stores.
-
-#[derive(Debug, Clone, Default)]
-struct State {
-    seen: BTreeMap<DeviceKey, u64>,
-    contacts: BTreeMap<DeviceKey, u64>,
-    /// How many of the lists of members it knows. Stands for the log and the epoch.
-    version: u64,
-    invited_until: Option<u64>,
-    /// It was told that it is not a member anymore.
-    left: bool,
-}
+// The computers.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -257,269 +235,227 @@ enum Phase {
     Running,
 }
 
-#[derive(Debug)]
-struct Store {
-    id: DatabaseId,
-    device: DeviceKey,
-    /// Safely on the disk.
-    states: BTreeMap<u64, State>,
-    phase: Phase,
-    life: u32,
-    /// The service has asked for it.
-    asked_for: bool,
-    /// The service knows its spaces. Until then, the broker tries to open it.
-    introduced: bool,
-    inbox: VecDeque<MessageId>,
-    connected: BTreeSet<Voice>,
-    /// As each has said last. Forgotten with the process.
-    versions: BTreeMap<(u64, DeviceKey), u64>,
-    used: u64,
-    /// What the user has done while it did not run.
-    changes: Vec<u64>,
-    new_contact: bool,
+/// What the store of a computer has told about a space.
+#[derive(Debug, Default)]
+struct Told {
+    members: Vec<Member>,
+    is_removed: bool,
+    contacts: BTreeMap<DeviceKey, Contact>,
+    host: Option<Host>,
+    /// Those that it can tell that they were removed. Only the home and whoever has decided it can.
+    notices: BTreeMap<DeviceKey, PersonKey>,
+    /// Those whose contact it had at any time, so it recognizes them.
+    known: BTreeSet<DeviceKey>,
 }
 
-struct Reading {
-    packet: Packet,
-    conn: usize,
-    side: usize,
-    stream: u64,
-    /// The stores that may get it.
-    allowed: BTreeSet<DatabaseId>,
-}
-
-struct Computer {
-    key: ConnectionKey,
-    links: Links,
-    up: bool,
-    life: u32,
-    contact: u64,
-    stores: Vec<Store>,
-    ends: BTreeMap<LinkId, (usize, usize)>,
-    messages: BTreeMap<MessageId, Reading>,
-    watch: Watch,
-    /// Since when all its places are taken, or are not. Only from the end of the failures on.
-    places: Vec<(u64, bool)>,
-}
-
-struct World {
-    rng: Rng,
-    rules: Rules,
-    now: u64,
-    last_event: u64,
-    events: BTreeMap<(u64, u64), Event>,
-    computers: Vec<Computer>,
-    conns: Vec<Conn>,
-    /// The first one cannot send anything to the second one.
-    walls: BTreeSet<(usize, usize)>,
-    /// Which devices are members, in each version of each space.
-    members: Vec<Vec<BTreeSet<DeviceKey>>>,
-    origins: BTreeMap<DeviceKey, (usize, usize)>,
-    /// So long after its last use, a store ends.
-    idle: u64,
-    /// Nothing fails anymore.
-    healed: bool,
-    counts: Counts,
-}
-
-fn tag(space: u64, version: u64) -> SpaceTag {
-    let mut tag = [7; 32];
-    tag[0] = space as u8;
-    tag[1..9].copy_from_slice(&version.to_le_bytes());
-    SpaceTag(tag)
-}
-
-fn signed(from: DeviceKey, message: Message) -> Arc<WireMessage> {
-    let sig = GENUINE;
-    Arc::new(WireMessage { from, message, sig })
-}
-
-fn notice(space: u64, device: DeviceKey) -> Message {
-    let (by, sig) = (PersonKey([9; 32]), GENUINE);
-    Message::RemovedNotice(RemovedNotice {
-        space,
-        by,
-        device,
-        sig,
-    })
-}
-
-fn envelope(space_tag: SpaceTag, from: DeviceKey, number: u64, count: u32) -> Envelope {
-    Envelope {
-        space_tag,
-        epoch: 1,
-        from,
-        number,
-        count,
-        nonce: Nonce::default(),
-        body: vec![],
-        sig: GENUINE,
+impl Told {
+    fn has(&self, device: DeviceKey) -> bool {
+        self.members
+            .iter()
+            .any(|member| member.devices.contains(&device))
     }
 }
 
-fn entries(space_tag: SpaceTag, after: u64, last: u64) -> Message {
-    let item = OrderedItem::full(envelope(
-        space_tag,
-        DeviceKey::default(),
-        1,
-        (last - after) as u32,
-    ));
-    let batch = OrderBatch {
-        space_tag,
-        term: 1,
-        first_number: after + 1,
-        before_hash: Hash::default(),
-        after_hash: Hash::default(),
-        entries: vec![item],
-        home_sig: GENUINE,
-        checkpoint_sig: GENUINE,
-    };
-    let batches = vec![batch];
-    Message::Entries(Entries { space_tag, batches })
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum Order {
+    Call(Call),
+    Deliver(MessageId, Arc<Vec<u8>>),
 }
 
-fn request(space: u64, device: DeviceKey) -> Message {
-    let cert = DeviceCert {
-        person: PersonKey([8; 32]),
-        device,
-        x25519: X25519Public::default(),
-        sig_by_person: GENUINE,
-    };
-    Message::JoinRequest(JoinRequest {
-        space,
-        is_look: false,
-        cert,
-        invite_mac: [0; 32],
-        sig_by_device: GENUINE,
-    })
+struct Reading {
+    wire: Arc<WireMessage>,
+    bytes: Arc<Vec<u8>>,
+    conn: usize,
+    side: usize,
+    stream: u64,
+    is_complete: bool,
 }
 
-/// What is higher or missing in `other`.
-fn missing(
-    own: &BTreeMap<DeviceKey, u64>,
-    other: &BTreeMap<DeviceKey, u64>,
-) -> Vec<(DeviceKey, u64, u64)> {
-    let theirs = |device| other.get(device).copied().unwrap_or(0);
-    let all = own.iter().map(|(device, &n)| (*device, theirs(device), n));
-    all.filter(|(_, theirs, own)| theirs < own).collect()
+/// A space that is not here: how far it is, who has invited this computer, and who can let it go.
+type Away = (Stage, Option<Host>, BTreeMap<DeviceKey, Contact>);
+
+struct Computer<D> {
+    key: ConnectionKey,
+    device: DeviceKey,
+    links: Links,
+    up: bool,
+    life: u32,
+    /// How often its address has changed.
+    address: u64,
+    db: D,
+    phase: Phase,
+    store_life: u32,
+    used: u64,
+    /// From the service. Gone with it, or with the store.
+    orders: VecDeque<Order>,
+    /// From users and the broker.
+    wishes: VecDeque<Call>,
+    works: bool,
+    /// The spaces that are here.
+    told: BTreeMap<u64, Told>,
+    /// The others.
+    away: BTreeMap<u64, Away>,
+    /// Those that a user only looks at.
+    looks: BTreeSet<u64>,
+    /// What others were told that it has.
+    claims: BTreeMap<u64, Have>,
+    ends: BTreeMap<LinkId, (usize, usize)>,
+    messages: BTreeMap<MessageId, Reading>,
+    /// The next call ends with a crash.
+    crash_at: Option<usize>,
 }
 
-impl World {
+struct World<D> {
+    rng: Rng,
+    now: u64,
+    last_event: u64,
+    events: BTreeMap<(u64, u64), Event>,
+    shared: Shared,
+    computers: Vec<Computer<D>>,
+    conns: Vec<Conn>,
+    /// The first one cannot connect to the second one.
+    walls: BTreeSet<(usize, usize)>,
+    /// All are in the same local network and hear each other.
+    is_local: bool,
+    spaces: u64,
+    /// Whoever has a space or has asked for it.
+    begun: BTreeSet<(usize, u64)>,
+    /// Until when somebody can use the invitation that it has.
+    expires: BTreeMap<(usize, u64), u64>,
+    /// Who has invited a computer into a space.
+    hosts: BTreeMap<(usize, u64), DeviceKey>,
+    /// Whoever knows that it was removed. A store forgets it at its end, and the broker does not.
+    removed: BTreeSet<(usize, u64)>,
+    /// Tasks that a user has inserted, and by whom. Nobody has deleted them.
+    written: BTreeMap<(u64, u64), usize>,
+    next_id: u64,
+    /// So long after its last use, a store ends.
+    idle: u64,
+    /// Whether all stores are opened before the end is compared. That repairs what nobody would have
+    /// noticed otherwise, so it happens in every other run only.
+    opens_all: bool,
+    /// Nothing fails anymore.
+    healed: bool,
+    counts: Counts,
+    /// The last things that happened, `FRT_STORY` lines of them.
+    log: VecDeque<String>,
+    log_lines: usize,
+}
+
+impl<D: Database> World<D> {
     fn new(seed: u64) -> Self {
         let mut rng = Rng::new(seed);
+        let shared = Shared::default();
+        shared.clock.store(BEGIN_MS, Ordering::Release);
         let count = 2 + rng.below(5);
-        let mut rules = Rules::default();
-        if rng.percent(30) {
-            rules.connections = 1 + rng.below(3);
-        }
-        if rng.percent(40) {
-            // Little room, so that messages have to wait for each other.
-            rules.partner_bytes = 10_000;
-            rules.all_bytes = 15_000;
-            rules.strangers = 2;
-        }
-        let two_databases = rng.percent(50);
-        let spaces = 1 + rng.below(2) as u64;
-        let (connections, devices) =
-            KNOWN.with_borrow(|known| (known.connections.clone(), known.devices.clone()));
-        let database_of = |space: u64| usize::from(two_databases && space == 1);
-        let members: Vec<Vec<BTreeSet<DeviceKey>>> = (0..spaces)
-            .map(|space| {
-                // Everybody is in the first one.
-                let is_in = |c: &usize| space == 0 || *c < 2 || c % 2 == 0;
-                let all = (0..count).filter(is_in);
-                vec![all.map(|c| devices[c][database_of(space)]).collect()]
-            })
-            .collect();
-        let mut origins = BTreeMap::new();
-        for (computer, own) in devices.iter().enumerate() {
-            origins.extend((own.iter().enumerate()).map(|(d, &key)| (key, (computer, d))));
-        }
-        let idle = *rng.pick(&[2 * SECOND, 2 * MINUTE]);
-        let mut computers = Vec::new();
-        for c in 0..count {
-            let store = |d: usize| {
-                let device = devices[c][d];
-                let is_in = |&space: &u64| {
-                    database_of(space) == d && members[space as usize][0].contains(&device)
-                };
-                let states = (0..spaces).filter(is_in).map(|space| {
-                    let state = State {
-                        version: 1,
-                        ..State::default()
-                    };
-                    (space, state)
-                });
-                Store {
-                    id: DatabaseId(d as u64 + 1),
-                    device,
-                    states: states.collect(),
-                    phase: Phase::Asleep,
-                    life: 0,
-                    asked_for: false,
-                    introduced: false,
-                    inbox: VecDeque::new(),
-                    connected: BTreeSet::new(),
-                    versions: BTreeMap::new(),
-                    used: 0,
-                    changes: vec![],
-                    new_contact: true,
-                }
-            };
-            let stores = (0..2).map(store).filter(|store| !store.states.is_empty());
-            computers.push(Computer {
-                key: connections[c],
-                links: Links::new(rules, connections[c], rng.next()),
-                up: false,
-                life: 0,
-                contact: 1,
-                stores: stores.collect(),
-                ends: BTreeMap::new(),
-                messages: BTreeMap::new(),
-                watch: Watch::new(rules),
-                places: Vec::new(),
-            });
-        }
-        // They know each other, or only the first one, who has invited them all.
-        let all_known = rng.percent(70);
-        for (c, computer) in computers.iter_mut().enumerate() {
-            for store in &mut computer.stores {
-                for (&space, state) in &mut store.states {
-                    for &device in &members[space as usize][0] {
-                        let is_first = origins[&device].0 == 0;
-                        if device == store.device || all_known || c == 0 || is_first {
-                            state.contacts.insert(device, 1);
-                        }
-                    }
-                }
-            }
-        }
+        let computers = (0..count).map(|c| Computer {
+            key: connection_key(c),
+            device: identity(c).device(),
+            links: Links::new(Rules::default(), connection_key(c), rng.next()),
+            up: false,
+            life: 0,
+            address: 1,
+            db: D::new(&shared, c),
+            phase: Phase::Asleep,
+            store_life: 0,
+            used: 0,
+            orders: VecDeque::new(),
+            wishes: VecDeque::new(),
+            works: false,
+            told: BTreeMap::new(),
+            away: BTreeMap::new(),
+            looks: BTreeSet::new(),
+            claims: BTreeMap::new(),
+            ends: BTreeMap::new(),
+            messages: BTreeMap::new(),
+            crash_at: None,
+        });
+        let computers = computers.collect();
         let mut world = Self {
-            rng,
-            rules,
             now: 1,
             last_event: 0,
             events: BTreeMap::new(),
+            shared,
             computers,
-            conns: Vec::new(),
+            conns: vec![],
             walls: BTreeSet::new(),
-            members,
-            origins,
-            idle,
+            is_local: rng.percent(40),
+            spaces: 1 + u64::from(rng.percent(30)),
+            begun: BTreeSet::new(),
+            expires: BTreeMap::new(),
+            hosts: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            written: BTreeMap::new(),
+            next_id: 1,
+            idle: *rng.pick(&[5 * SECOND, 2 * MINUTE]),
+            opens_all: !seed.is_multiple_of(2),
             healed: false,
             counts: Counts::default(),
+            log: VecDeque::new(),
+            log_lines: std::env::var("FRT_STORY").map_or(60, |n| n.parse().unwrap_or(60)),
+            rng,
         };
-        for computer in 0..count {
-            let at = world.rng.below(3_000) as u64;
-            world.later(at, Event::ServiceStarts(computer));
+        for c in 0..count {
+            let at = world.rng.below(1_000) as u64;
+            world.later(at, Event::ServiceStarts(c));
+        }
+        if world.is_local {
+            world.later(ANNOUNCE_MS, Event::Announce);
+        }
+        for space in 1..=world.spaces {
+            let home = world.home(space);
+            world.begun.insert((home, space));
+            world.wish(home, Call::CreateSpace(space));
         }
         world
     }
 
+    /// The home of a space is the computer that has created it.
+    fn home(&self, space: u64) -> usize {
+        space as usize - 1
+    }
+
+    fn play(&mut self, steps: &[Seeded]) -> Result {
+        self.run_for(2 * SECOND)?;
+        for space in 1..=self.spaces {
+            for c in 0..self.computers.len() {
+                if self.rng.percent(70) {
+                    self.invite(self.home(space), c, space);
+                }
+            }
+        }
+        self.run_for(MINUTE)?;
+        for step in steps {
+            self.rng = Rng::new(step.seed);
+            self.step(step.calm)?;
+            self.counts.steps += 1;
+            let pauses = [10, 500, 5 * SECOND, MINUTE, 20 * MINUTE];
+            let pause = *self.rng.pick(&pauses);
+            self.run_for(pause)?;
+        }
+        self.finish()
+    }
+
+    fn note(&mut self, text: impl FnOnce() -> String) {
+        if self.log.len() >= self.log_lines {
+            self.log.pop_front();
+        }
+        self.log.push_back(format!("{:>9} {}", self.now, text()));
+    }
+
+    fn story(&self) -> String {
+        self.log.iter().map(|line| format!("  {line}\n")).collect()
+    }
+
     fn later(&mut self, after: u64, event: Event) {
         self.last_event += 1;
-        self.events
-            .insert((self.now + after, self.last_event), event);
+        (self.events).insert((self.now + after, self.last_event), event);
+    }
+
+    fn set_now(&mut self, now: u64) {
+        self.now = now;
+        self.shared.clock.store(BEGIN_MS + now, Ordering::Release);
     }
 
     fn run_for(&mut self, time: u64) -> Result {
@@ -528,10 +464,10 @@ impl World {
             && entry.key().0 <= end
         {
             let ((at, _), event) = entry.remove_entry();
-            self.now = at;
+            self.set_now(at);
             self.handle(event)?;
         }
-        self.now = end;
+        self.set_now(end);
         Ok(())
     }
 
@@ -544,162 +480,167 @@ impl World {
         1 + self.rng.below(longest as usize) as u64
     }
 
-    // Calls of the rules.
+    fn at(&self, device: DeviceKey) -> Option<usize> {
+        self.computers.iter().position(|c| c.device == device)
+    }
 
-    /// Call the rules of a computer, check the answer, and do it.
-    fn call(
-        &mut self,
-        c: usize,
-        call: impl FnOnce(&mut Links, u64) -> Vec<Action>,
-    ) -> Result<Vec<Action>> {
-        let now = self.now;
-        let computer = &mut self.computers[c];
-        let actions = call(&mut computer.links, now);
-        (computer.watch.check(now, &actions, &computer.links))
-            .map_err(|err| format!("computer {c} at {now} ms: {err}\n{actions:?}"))?;
-        if self.rng.percent(10) {
-            let computer = &self.computers[c];
-            (computer.watch.check_all(now)).map_err(|err| format!("{c} at {now} ms: {err}"))?;
+    fn by_key(&self, key: ConnectionKey) -> Option<usize> {
+        self.computers.iter().position(|c| c.key == key)
+    }
+
+    // The service.
+
+    /// Do what the rules say, and look when they want to be asked again.
+    fn act(&mut self, c: usize, actions: Vec<Action>) -> Result {
+        for action in self.computers[c].links.for_stores(actions) {
+            self.act_one(c, action)?;
         }
-        for action in actions.clone() {
-            self.act(c, action)?;
-        }
-        self.note_places(c);
         let computer = &self.computers[c];
-        if let Some(due) = computer.links.next_due() {
-            if due <= now {
-                return Err(format!("computer {c} at {now} ms: still due since {due}"));
+        if let Some(due) = computer.links.next_due().filter(|_| computer.up) {
+            if due <= self.now {
+                return Err(format!("computer {c}: still due since {due}"));
             }
             let life = computer.life;
-            self.later(due - now, Event::Tick(c, life));
+            self.later(due - self.now, Event::Tick(c, life));
         }
-        Ok(actions)
+        Ok(())
     }
 
-    fn note_places(&mut self, c: usize) {
-        if self.healed {
-            let computer = &mut self.computers[c];
-            let is_full = computer.watch.connected_partners() >= self.rules.connections;
-            if computer.places.last().map(|&(_, full)| full) != Some(is_full) {
-                computer.places.push((self.now, is_full));
-            }
-        }
-    }
-
-    fn act(&mut self, c: usize, action: Action) -> Result {
+    fn act_one(&mut self, c: usize, action: Action) -> Result {
         match action {
             Action::Dial {
                 link,
                 to,
                 addresses,
             } => {
-                self.counts.dials += 1;
-                let key = self.computers[c].key;
-                let end = |computer, key, link| End {
-                    computer,
-                    key,
-                    link,
-                    closed: false,
-                    last_arrival: 0,
-                    streams: BTreeMap::new(),
-                };
-                let other = self.computers.iter().position(|other| other.key == to);
-                let other = other.ok_or("nobody has this key")?;
+                let other = self.by_key(to).ok_or("nobody has this key")?;
                 let id = self.conns.len();
                 self.computers[c].ends.insert(link, (id, 0));
+                let end = |computer, link| End {
+                    computer,
+                    link,
+                    ..End::default()
+                };
                 self.conns.push(Conn {
-                    ends: [end(Some(c), key, Some(link)), end(Some(other), to, None)],
+                    ends: [end(c, Some(link)), end(other, None)],
                     cut: false,
                     rests: false,
                 });
-                let goal = address(other, self.computers[other].contact);
-                let reachable = !self.walls.contains(&(c, other)) && addresses.contains(&goal);
+                let goal = address(other, self.computers[other].address);
+                let is_open = !self.walls.contains(&(c, other)) && addresses.contains(&goal);
+                self.note(|| {
+                    let how = if is_open { "" } else { " in vain" };
+                    format!("{c} calls {other}{how} as {link:?}")
+                });
                 let delay = self.delay();
-                if reachable && self.computers[other].up {
+                if is_open && self.computers[other].up {
                     self.later(delay, Event::Arrives(id));
-                } else {
-                    self.counts.failed_dials += 1;
+                } else if self.rng.percent(50) {
                     // Some say no, and others nothing.
-                    if self.rng.percent(50) {
-                        self.later(delay, Event::Gone(id, 0));
-                    }
+                    self.later(delay, Event::Gone(id, 0));
                 }
             }
             Action::Close(link) => {
+                self.note(|| format!("{c} closes {link:?}"));
                 if let Some(&(conn, side)) = self.computers[c].ends.get(&link) {
                     self.close_end(conn, side);
                 }
             }
             Action::Rest(link) => {
                 self.counts.rests += 1;
+                self.note(|| format!("{c} lets {link:?} rest"));
                 let (conn, side) = self.computers[c].ends[&link];
                 self.conns[conn].rests = true;
                 self.close_end(conn, side);
             }
-            Action::Refused(voice) => return Err(format!("{voice:?} has not asked anybody")),
-            Action::Send { link, message, .. } => {
-                let (conn, side) = self.computers[c].ends[&link];
-                if matches!(message.message, Message::RemovedNotice(_)) {
-                    self.counts.notices += 1;
-                }
-                self.transmit(conn, side, message);
+            Action::Send {
+                link,
+                about,
+                message,
+            } => {
+                self.note(|| {
+                    let what = short(&message.message);
+                    format!("the service of {c} says {what} over {link:?}")
+                });
+                self.transmit(c, link, about.1, message);
             }
             Action::Refuse(link) => {
-                self.counts.refused += 1;
-                if !self.computers[c].ends.contains_key(&link) {
-                    return Err("refused somebody who is gone".into());
+                if let Some(&(conn, side)) = self.computers[c].ends.get(&link) {
+                    self.packet(conn, side, REFUSALS, Content::Refused);
                 }
             }
             Action::Read(message) => {
-                let reading = &self.computers[c].messages[&message];
-                let life = self.computers[c].life;
-                if reading.packet.stalls {
-                    self.counts.stalled += 1;
-                } else {
-                    let delay = self.delay();
-                    self.later(delay, Event::Complete(c, life, message));
-                }
+                let (life, delay) = (self.computers[c].life, self.delay());
+                self.later(delay, Event::Complete(c, life, message));
             }
-            Action::Deliver { message, database } => {
-                let reading = (self.computers[c].messages.get(&message))
-                    .ok_or("a store gets a message that is gone")?;
-                if !reading.allowed.contains(&database) {
-                    let message = &reading.packet.message;
-                    return Err(format!("{database:?} must not get {message:?}"));
-                }
-                let store = self.store_no(c, database);
-                let delay = 1 + self.rng.below(50) as u64;
-                let delay = if self.rng.percent(3) && !self.healed {
-                    delay + 30 * SECOND
-                } else {
-                    delay
-                };
-                let store_life = self.computers[c].stores[store].life;
-                self.computers[c].stores[store].inbox.push_back(message);
-                self.later(delay, Event::Work(c, store, store_life));
+            Action::Deliver { message, .. } => {
+                let reading = &self.computers[c].messages[&message];
+                let order = Order::Deliver(message, Arc::clone(&reading.bytes));
+                self.order(c, order);
             }
             Action::Drop(message) => {
                 self.computers[c].messages.remove(&message);
             }
-            Action::Start(database) => {
-                self.counts.starts += 1;
-                let store = self.store_no(c, database);
-                self.computers[c].stores[store].asked_for = true;
-                self.start_store(c, store);
-            }
-            Action::Reached(voice) => {
-                let store = self.store_no(c, voice.database);
-                let store = &mut self.computers[c].stores[store];
-                if store.phase != Phase::Running {
-                    return Err(format!("told a store that does not run about {voice:?}"));
+            Action::Start(_) => self.start_store(c),
+            Action::Reached(voice) => self.order(c, Order::Call(Call::Reached(voice.device))),
+            Action::Lost(voice) => self.order(c, Order::Call(Call::Lost(voice.device))),
+            Action::Refused(voice) => self.order(c, Order::Call(Call::Refused(voice.space))),
+        }
+        Ok(())
+    }
+
+    fn start_service(&mut self, c: usize) -> Result {
+        if self.computers[c].up {
+            return Ok(());
+        }
+        let seed = self.rng.next();
+        let computer = &mut self.computers[c];
+        computer.up = true;
+        computer.life += 1;
+        computer.links = Links::new(Rules::default(), computer.key, seed);
+        self.announce(c)?;
+        if self.computers[c].phase == Phase::Running {
+            self.attach(c)
+        } else {
+            self.start_store(c);
+            Ok(())
+        }
+    }
+
+    fn crash_service(&mut self, c: usize) {
+        if !self.computers[c].up {
+            return;
+        }
+        self.counts.service_crashes += 1;
+        self.note(|| format!("the service of {c} crashes"));
+        self.cut_all_of(c);
+        let computer = &mut self.computers[c];
+        computer.up = false;
+        computer.messages.clear();
+        computer.orders.clear();
+        for (conn, side) in std::mem::take(&mut computer.ends).into_values() {
+            let end = &mut self.conns[conn].ends[side];
+            end.closed = true;
+            end.streams.clear();
+        }
+        let after = 1 + self.rng.below(30_000) as u64;
+        self.later(after, Event::ServiceStarts(c));
+    }
+
+    /// In the same local network, everybody hears where a computer is, and it hears the others.
+    fn announce(&mut self, c: usize) -> Result {
+        if !self.is_local {
+            return Ok(());
+        }
+        for other in 0..self.computers.len() {
+            for (from, to) in [(c, other), (other, c)] {
+                if from != to && self.computers[from].up && self.computers[to].up {
+                    let key = self.computers[from].key;
+                    let addresses = vec![address(from, self.computers[from].address)];
+                    let links = &mut self.computers[to].links;
+                    let actions = links.announced(key, addresses, self.now);
+                    self.act(to, actions)?;
                 }
-                store.connected.insert(voice);
-                store.used = self.now;
-                self.say_have(c, voice);
-            }
-            Action::Lost(voice) => {
-                let store = self.store_no(c, voice.database);
-                self.computers[c].stores[store].connected.remove(&voice);
             }
         }
         Ok(())
@@ -711,26 +652,24 @@ impl World {
     fn close_end(&mut self, conn: usize, side: usize) {
         self.forget_end(conn, side);
         let delay = self.delay();
-        // It can still read what was sent.
         let other = &self.conns[conn].ends[1 - side];
         let at = (self.now + delay).max(other.last_arrival + LONGEST_DELAY + 1);
-        let silent = self.conns[conn].cut;
-        let after = at - self.now + if silent { SILENCE } else { 0 };
-        self.later(after, Event::Gone(conn, 1 - side));
+        let silent = if self.conns[conn].cut { SILENCE } else { 0 };
+        self.later(at - self.now + silent, Event::Gone(conn, 1 - side));
     }
 
     fn forget_end(&mut self, conn: usize, side: usize) {
         let end = &mut self.conns[conn].ends[side];
         end.closed = true;
         end.streams.clear();
-        let (computer, link) = (end.computer, end.link);
-        if let (Some(c), Some(link)) = (computer, link) {
-            let computer = &mut self.computers[c];
-            computer.ends.remove(&link);
-            // Those that are complete are still held for a store.
-            let is_held = |reading: &Reading| !reading.allowed.is_empty();
-            let own = |reading: &Reading| (reading.conn, reading.side) == (conn, side);
-            (computer.messages).retain(|_, reading| !own(reading) || is_held(reading));
+        if let Some(link) = end.link {
+            let computer = &mut self.computers[end.computer];
+            if computer.ends.remove(&link).is_some() {
+                let before = computer.messages.len();
+                (computer.messages)
+                    .retain(|_, r| (r.conn, r.side) != (conn, side) || r.is_complete);
+                self.counts.lost += (before - computer.messages.len()) as u64;
+            }
         }
     }
 
@@ -739,102 +678,95 @@ impl World {
         if std::mem::replace(&mut self.conns[conn].cut, true) {
             return;
         }
+        self.counts.cuts += 1;
+        let [one, other] = [0, 1].map(|side: usize| self.conns[conn].ends[side].computer);
+        self.note(|| format!("the connection of {one} and {other} breaks"));
         for side in 0..2 {
             let after = 1 + self.rng.below(SILENCE as usize) as u64;
             self.later(after, Event::Gone(conn, side));
         }
     }
 
+    fn open_conns(&self) -> Vec<usize> {
+        let is_open = |&conn: &usize| !self.conns[conn].ends.iter().all(|end| end.closed);
+        (0..self.conns.len()).filter(is_open).collect()
+    }
+
     fn cut_all_of(&mut self, c: usize) {
-        for conn in 0..self.conns.len() {
-            let ends = &self.conns[conn].ends;
-            let open = !ends.iter().all(|end| end.closed);
-            if open && ends.iter().any(|end| end.computer == Some(c)) {
+        for conn in self.open_conns() {
+            if self.conns[conn].ends.iter().any(|end| end.computer == c) {
                 self.cut(conn);
             }
         }
     }
 
-    /// `side` sends a message.
-    fn transmit(&mut self, conn: usize, side: usize, message: Arc<WireMessage>) {
-        let most = self.rules.partner_bytes;
-        let bytes = if self.rng.percent(10) {
-            1 + self.rng.below(most)
-        } else {
-            1 + self.rng.below(2_000)
+    fn transmit(&mut self, c: usize, link: LinkId, space: u64, message: Arc<WireMessage>) {
+        let Some(&(conn, side)) = self.computers[c].ends.get(&link) else {
+            return;
         };
-        let packet = Packet {
-            message,
-            bytes: bytes as u64,
-            stalls: false,
-            garbled: false,
-        };
-        let end = &self.conns[conn].ends[side];
-        if let (Some(c), Some(link)) = (end.computer, end.link) {
-            self.computers[c].links.sent(link, self.now);
-        }
-        self.transmit_packet(conn, side, packet);
+        self.counts.messages += 1;
+        let to = self.conns[conn].ends[1 - side].computer;
+        self.note(|| format!("{c} -> {to}: {}", short(&message.message)));
+        let is_copy = matches!(message.message, Message::SnapshotPart(_));
+        let bytes = Arc::new(message.encode());
+        let stream = if is_copy { COPIES } else { space };
+        self.packet(conn, side, stream, Content::Message(message, bytes));
     }
 
-    fn transmit_packet(&mut self, conn: usize, side: usize, packet: Packet) {
-        let stream = match (&packet.message.message, packet.message.message.space_tag()) {
-            (_, Some(tag)) => u64::from(tag.0[0]),
-            _ => 9,
-        };
+    fn packet(&mut self, conn: usize, side: usize, stream: u64, content: Content) {
         let delay = self.delay();
         let to = &mut self.conns[conn].ends[1 - side];
-        let at = (self.now + delay).max(to.last_arrival + 1);
-        to.last_arrival = at;
-        self.later(at - self.now, Event::Packet(conn, 1 - side, stream, packet));
+        let last = to.arrivals.entry(stream).or_default();
+        let at = (self.now + delay).max(*last + 1).max(to.opens + 1);
+        *last = at;
+        to.last_arrival = to.last_arrival.max(at);
+        self.later(
+            at - self.now,
+            Event::Packet(conn, 1 - side, stream, content),
+        );
     }
 
     /// Offer the next message of a stream, unless the last one is still being read.
     fn offer(&mut self, conn: usize, side: usize, number: u64) -> Result {
         let end = &mut self.conns[conn].ends[side];
-        let (Some(c), Some(link)) = (end.computer, end.link) else {
+        let (c, Some(link)) = (end.computer, end.link) else {
             return Ok(());
         };
         let stream = end.streams.entry(number).or_default();
         if end.closed || stream.busy {
             return Ok(());
         }
-        let Some(packet) = stream.waiting.pop_front() else {
-            return Ok(());
+        let now = self.now;
+        let computer = &mut self.computers[c];
+        let actions = match stream.waiting.pop_front() {
+            None => return Ok(()),
+            Some(Content::Refused) => computer.links.refused(link, now),
+            Some(Content::Message(wire, bytes)) => {
+                stream.busy = true;
+                let length = bytes.len() as u64;
+                let (message, actions) = computer.links.offered(link, length, now);
+                if let Some(message) = message {
+                    let reading = Reading {
+                        wire,
+                        bytes,
+                        conn,
+                        side,
+                        stream: number,
+                        is_complete: false,
+                    };
+                    computer.messages.insert(message, reading);
+                }
+                actions
+            }
         };
-        stream.busy = true;
-        let mut offered = None;
-        let bytes = packet.bytes;
-        // The rules answer at once, but the packet has to be there before that is done.
-        let (now, computer) = (self.now, &mut self.computers[c]);
-        let (message, actions) = computer.links.offered(link, bytes, now);
-        if let Some(message) = message {
-            offered = Some(message);
-            let reading = Reading {
-                packet,
-                conn,
-                side,
-                stream: number,
-                allowed: BTreeSet::new(),
-            };
-            computer.messages.insert(message, reading);
-            computer.watch.offered(message, link, bytes);
-        }
-        self.call(c, |_, _| actions.clone())?;
-        if let Some(message) = offered
-            && !actions.contains(&Action::Read(message))
-        {
-            self.counts.waited += 1;
-        }
-        Ok(())
+        self.act(c, actions)
     }
 
     fn handle(&mut self, event: Event) -> Result {
         match event {
             Event::Arrives(conn) => {
                 let [from, to] = &self.conns[conn].ends;
-                let (from_key, other) = (from.key, to.computer);
-                let is_known = from.computer.is_some();
-                let c = other.expect("strangers do not get connections");
+                let (from_key, c) = (self.computers[from.computer].key, to.computer);
                 if !self.computers[c].up || self.conns[conn].cut {
                     return Ok(());
                 }
@@ -842,1607 +774,1157 @@ impl World {
                 if std::mem::replace(&mut self.conns[conn].ends[1].closed, false) {
                     self.later(LONGEST_DELAY, Event::Gone(conn, 1));
                 }
-                let now = self.now;
-                let computer = &mut self.computers[c];
-                let had = computer.watch.is_open(from_key);
-                let (link, actions) = computer.links.accepted(from_key, now);
-                computer.ends.insert(link, (conn, 1));
-                computer.watch.accepted(now, link, from_key);
+                let (link, actions) = self.computers[c].links.accepted(from_key, self.now);
+                self.computers[c].ends.insert(link, (conn, 1));
                 self.conns[conn].ends[1].link = Some(link);
-                self.counts.both_began += u64::from(had);
-                let closed = actions.contains(&Action::Close(link));
-                if closed && !had && self.computers[c].watch.is_listed(from_key) {
-                    self.counts.no_place += 1;
-                }
                 let delay = self.delay();
-                if is_known {
-                    let to = &mut self.conns[conn].ends[0];
-                    to.last_arrival = now + delay;
-                    self.later(delay, Event::Connected(conn));
-                }
-                self.call(c, |_, _| actions)?;
+                let end = &mut self.conns[conn].ends[0];
+                (end.opens, end.last_arrival) = (self.now + delay, self.now + delay);
+                self.later(delay, Event::Connected(conn));
+                self.act(c, actions)
             }
             Event::Connected(conn) => {
                 let end = &self.conns[conn].ends[0];
                 if end.closed || self.conns[conn].cut {
                     return Ok(());
                 }
-                let (c, link) = (end.computer.expect("known"), end.link.expect("known"));
+                let (c, link) = (end.computer, end.link.expect("it began"));
                 self.counts.connections += 1;
-                self.computers[c].watch.connected(self.now, link);
-                self.call(c, |links, now| links.connected(link, now))?;
+                let other = self.conns[conn].ends[1].computer;
+                self.note(|| format!("{c} is connected to {other}"));
+                let (c, link) = (self.conns[conn].ends[0].computer, link);
+                let actions = self.computers[c].links.connected(link, self.now);
+                self.act(c, actions)
             }
             Event::Gone(conn, side) => {
                 let end = &self.conns[conn].ends[side];
                 if end.closed {
                     return Ok(());
                 }
-                let (computer, link) = (end.computer, end.link);
+                let (c, link) = (end.computer, end.link);
                 self.forget_end(conn, side);
-                if let (Some(c), Some(link)) = (computer, link) {
-                    if self.conns[conn].rests && !self.conns[conn].cut {
-                        self.computers[c].watch.rested(self.now, link);
-                        self.call(c, |links, now| links.rested(link, now))?;
-                    } else {
-                        self.computers[c].watch.gone(self.now, link);
-                        self.call(c, |links, now| links.closed(link, now))?;
-                    }
-                }
-            }
-            Event::Packet(conn, side, stream, packet) => {
-                let is_cut = self.conns[conn].cut;
-                let end = &mut self.conns[conn].ends[side];
-                if !end.closed && !is_cut {
-                    let stream = end.streams.entry(stream).or_default();
-                    stream.waiting.push_back(packet);
-                }
-                self.offer(conn, side, stream)?;
-            }
-            Event::Complete(c, life, message) => self.complete(c, life, message)?,
-            Event::Opened(c, store, life) => self.store_opens(c, store, life)?,
-            Event::OpenAgain(c, store) => {
-                if !self.computers[c].stores[store].introduced {
-                    self.start_store(c, store);
-                }
-            }
-            Event::Work(c, store, life) => {
-                let computer = &mut self.computers[c];
-                let own = &mut computer.stores[store];
-                if own.life != life || own.phase != Phase::Running {
+                let Some(link) = link.filter(|_| self.computers[c].up) else {
                     return Ok(());
-                }
-                if let Some(message) = own.inbox.pop_front() {
-                    let id = own.id;
-                    own.used = self.now;
-                    if let Some(reading) = computer.messages.get_mut(&message) {
-                        reading.allowed.remove(&id);
-                        let wire = Arc::clone(&reading.packet.message);
-                        let conn = reading.conn;
-                        if reading.allowed.is_empty() {
-                            computer.messages.remove(&message);
-                        }
-                        self.work(c, store, conn, &wire)?;
-                        self.computers[c].watch.taken(message, id);
-                        self.call(c, |links, now| links.taken(message, id, now))?;
-                    }
-                }
-            }
-            Event::Idle(c, store, life) => {
-                let own = &self.computers[c].stores[store];
-                if own.life != life || own.phase != Phase::Running {
-                    return Ok(());
-                }
-                let impatient = !self.healed && self.rng.percent(10);
-                let until = own.used + self.idle;
-                if until > self.now {
-                    self.later(until - self.now, Event::Idle(c, store, life));
-                } else if !own.inbox.is_empty() && !impatient {
-                    self.later(SECOND, Event::Idle(c, store, life));
+                };
+                self.note(|| format!("{c} hears that {link:?} is gone"));
+                let links = &mut self.computers[c].links;
+                let actions = if self.conns[conn].rests && !self.conns[conn].cut {
+                    links.rested(link, self.now)
                 } else {
-                    self.store_ends(c, store)?;
-                }
+                    links.closed(link, self.now)
+                };
+                self.act(c, actions)
             }
-            Event::ServiceStarts(c) => self.service_starts(c)?,
-            Event::NewContact(c, number) => {
-                if self.computers[c].contact == number {
-                    for store in 0..self.computers[c].stores.len() {
-                        self.computers[c].stores[store].new_contact = true;
-                        self.open_or_use(c, store)?;
-                    }
+            Event::Packet(conn, side, stream, content) => {
+                if self.conns[conn].cut || self.conns[conn].ends[side].closed {
+                    self.counts.lost += 1;
+                    return Ok(());
                 }
+                let streams = &mut self.conns[conn].ends[side].streams;
+                streams
+                    .entry(stream)
+                    .or_default()
+                    .waiting
+                    .push_back(content);
+                self.offer(conn, side, stream)
+            }
+            Event::Complete(c, life, message) => {
+                let computer = &mut self.computers[c];
+                if computer.life != life || !computer.up {
+                    return Ok(());
+                }
+                let Some(reading) = computer.messages.get_mut(&message) else {
+                    return Ok(());
+                };
+                if self.conns[reading.conn].cut {
+                    return Ok(());
+                }
+                reading.is_complete = true;
+                let (conn, side, stream) = (reading.conn, reading.side, reading.stream);
+                let wire = Arc::clone(&reading.wire);
+                let actions = computer.links.arrived(message, &wire, self.now);
+                self.act(c, actions)?;
+                if let Some(stream) = self.conns[conn].ends[side].streams.get_mut(&stream) {
+                    stream.busy = false;
+                }
+                self.offer(conn, side, stream)
+            }
+            Event::Opened(c, life) => self.store_opens(c, life),
+            Event::Greet(c) => {
+                self.start_store(c);
+                Ok(())
+            }
+            Event::Work(c, life) => self.work(c, life),
+            Event::Idle(c, life) => {
+                let computer = &self.computers[c];
+                if computer.store_life != life || computer.phase != Phase::Running {
+                    return Ok(());
+                }
+                let until = computer.used + self.idle;
+                // A store never ends in order before the service has heard about its spaces.
+                let greets = |order: &Order| matches!(order, Order::Call(Call::ConnectAnew));
+                let is_new = computer.up && computer.orders.iter().any(greets);
+                if until > self.now || !computer.wishes.is_empty() || is_new {
+                    let after = until.saturating_sub(self.now).max(SECOND);
+                    self.later(after, Event::Idle(c, life));
+                    return Ok(());
+                }
+                // Until the user has seen what it is, or does not want to know anymore.
+                if let Some(&space) = computer.looks.first() {
+                    if computer.used + 10 * MINUTE <= self.now {
+                        self.wish(c, Call::Leave(space));
+                    }
+                    self.later(MINUTE, Event::Idle(c, life));
+                    return Ok(());
+                }
+                self.store_ends(c)
             }
             Event::Tick(c, life) => {
+                let computer = &mut self.computers[c];
+                if computer.life != life || !computer.up {
+                    return Ok(());
+                }
+                if computer.links.next_due().is_none_or(|due| due > self.now) {
+                    // Another one comes later.
+                    return Ok(());
+                }
+                let actions = computer.links.tick(self.now);
+                self.act(c, actions)
+            }
+            Event::StoreTick(c, life) => {
                 let computer = &self.computers[c];
-                let is_due = computer.links.next_due() == Some(self.now);
-                if computer.up && computer.life == life && is_due {
-                    let actions = self.call(c, Links::tick)?;
-                    if actions.is_empty() {
-                        return Err(format!("computer {c} woke up at {} for nothing", self.now));
+                if computer.store_life != life || computer.phase != Phase::Running {
+                    return Ok(());
+                }
+                let is_due = |due| due <= BEGIN_MS + self.now;
+                if !computer.away.is_empty() || computer.db.next_due().is_some_and(is_due) {
+                    self.call(c, Call::Tick)?;
+                }
+                Ok(())
+            }
+            Event::ServiceStarts(c) => self.start_service(c),
+            Event::Announce => {
+                self.later(ANNOUNCE_MS, Event::Announce);
+                (0..self.computers.len()).try_for_each(|c| self.announce(c))
+            }
+            Event::Wish(c, call) => {
+                self.wish(c, call);
+                Ok(())
+            }
+        }
+    }
+
+    // The stores.
+
+    /// Something for the store from the service.
+    fn order(&mut self, c: usize, order: Order) {
+        self.computers[c].orders.push_back(order);
+        self.plan_work(c);
+    }
+
+    /// Something for the store from anybody else. It starts for that.
+    fn wish(&mut self, c: usize, call: Call) {
+        self.computers[c].wishes.push_back(call);
+        self.start_store(c);
+        self.plan_work(c);
+    }
+
+    fn plan_work(&mut self, c: usize) {
+        let computer = &self.computers[c];
+        let has_work = !computer.orders.is_empty() || !computer.wishes.is_empty();
+        if computer.phase == Phase::Running && !computer.works && has_work {
+            let life = computer.store_life;
+            self.computers[c].works = true;
+            let is_slow = self.rng.percent(2) && !self.healed;
+            let after = 1 + self.rng.below(if is_slow { 20_000 } else { 20 }) as u64;
+            self.later(after, Event::Work(c, life));
+        }
+    }
+
+    fn start_store(&mut self, c: usize) {
+        if self.computers[c].phase != Phase::Asleep {
+            return;
+        }
+        let computer = &mut self.computers[c];
+        computer.phase = Phase::Starting;
+        computer.store_life += 1;
+        let life = computer.store_life;
+        let after = 5 + self.rng.below(300) as u64;
+        self.later(after, Event::Opened(c, life));
+    }
+
+    fn store_opens(&mut self, c: usize, life: u32) -> Result {
+        let computer = &mut self.computers[c];
+        if computer.store_life != life || computer.phase != Phase::Starting {
+            return Ok(());
+        }
+        if !self.healed && self.rng.percent(2) {
+            self.counts.failed_starts += 1;
+            computer.phase = Phase::Asleep;
+            return self.store_is_gone(c, Ending::Crashed);
+        }
+        self.counts.store_starts += 1;
+        let events = computer
+            .db
+            .open()
+            .map_err(|err| format!("computer {c}: {err}"))?;
+        computer.phase = Phase::Running;
+        computer.used = self.now;
+        computer.works = false;
+        self.note(|| format!("the store of {c} opens"));
+        self.check_claims(c)?;
+        // The service does not listen yet.
+        let is_heard = |event: &SyncEvent| {
+            !matches!(
+                event,
+                SyncEvent::Message { .. } | SyncEvent::Answer { .. } | SyncEvent::Partners { .. }
+            )
+        };
+        self.hear(c, events.into_iter().filter(is_heard).collect())?;
+        // Looking at an invitation ends with the process.
+        let computer = &mut self.computers[c];
+        computer.looks.clear();
+        let outside = computer.db.outside();
+        computer.away.retain(|space, _| outside.contains_key(space));
+        self.later(self.idle, Event::Idle(c, life));
+        if self.computers[c].up {
+            self.attach(c)?;
+        }
+        self.plan_work(c);
+        self.plan_tick(c);
+        Ok(())
+    }
+
+    /// The service gets a channel to the store.
+    fn attach(&mut self, c: usize) -> Result {
+        let computer = &mut self.computers[c];
+        computer.orders.clear();
+        let own = vec![address(c, computer.address)];
+        let reachable = Call::Reachable(computer.key, own);
+        let actions = computer.links.opened(DB, self.now);
+        self.order(c, Order::Call(Call::ConnectAnew));
+        self.order(c, Order::Call(reachable));
+        self.act(c, actions)
+    }
+
+    fn plan_tick(&mut self, c: usize) {
+        let computer = &self.computers[c];
+        if computer.phase == Phase::Running
+            && let Some(due) = computer.db.next_due()
+        {
+            let life = computer.store_life;
+            let after = due.saturating_sub(BEGIN_MS + self.now).max(1);
+            self.later(after, Event::StoreTick(c, life));
+        }
+    }
+
+    fn work(&mut self, c: usize, life: u32) -> Result {
+        let computer = &mut self.computers[c];
+        if computer.store_life != life || computer.phase != Phase::Running {
+            return Ok(());
+        }
+        computer.works = false;
+        // What the service says first tells the store whom it can reach.
+        let order = computer.orders.pop_front();
+        match order {
+            Some(Order::Call(call)) => {
+                self.call(c, call)?;
+            }
+            Some(Order::Deliver(message, bytes)) => {
+                computer.used = self.now;
+                match self.call(c, Call::Deliver(Arc::clone(&bytes)))? {
+                    // It has crashed, or the service has.
+                    None => {}
+                    Some(Answer::Busy) => {
+                        let orders = &mut self.computers[c].orders;
+                        orders.push_front(Order::Deliver(message, bytes));
+                    }
+                    Some(_) => {
+                        self.computers[c].messages.remove(&message);
+                        let actions = self.computers[c].links.taken(message, DB, self.now);
+                        self.act(c, actions)?;
                     }
                 }
             }
+            None => {
+                if let Some(call) = computer.wishes.pop_front() {
+                    computer.used = self.now;
+                    self.grant(c, call)?;
+                }
+            }
+        }
+        self.plan_work(c);
+        Ok(())
+    }
+
+    /// Returns the answer, or `None` if the store has crashed.
+    fn call(&mut self, c: usize, call: Call) -> Result<Option<Answer>> {
+        self.note(|| format!("{c} {:.70}", format!("{call:?}")));
+        let computer = &mut self.computers[c];
+        let crash_at = computer.crash_at.take();
+        let name = crash_at.map(|_| format!("{call:?}").chars().take(60).collect::<String>());
+        let done = computer.db.call(call, crash_at);
+        let done = done.map_err(|err| format!("computer {c}: {err}"))?;
+        if !done.crashed {
+            self.hear(c, done.events)?;
+            self.plan_tick(c);
+            return Ok(Some(done.answer));
+        }
+        self.counts.crashes_inside += 1;
+        self.note(|| {
+            format!(
+                "the store of {c} crashes during {}",
+                name.unwrap_or_default()
+            )
+        });
+        // It is gone for the broker and the service only after they have heard this.
+        self.computers[c].phase = Phase::Asleep;
+        self.hear(c, done.events)?;
+        self.store_is_gone(c, Ending::Crashed)?;
+        Ok(None)
+    }
+
+    fn store_ends(&mut self, c: usize) -> Result {
+        self.counts.store_ends += 1;
+        self.note(|| format!("the store of {c} ends"));
+        let closed = self.computers[c].db.close();
+        let (events, haves) = closed.map_err(|err| format!("computer {c}: {err}"))?;
+        self.computers[c].phase = Phase::Asleep;
+        self.hear(c, events)?;
+        self.store_is_gone(c, Ending::InOrder(haves))
+    }
+
+    fn crash_store(&mut self, c: usize) -> Result {
+        self.counts.store_crashes += 1;
+        self.note(|| format!("the store of {c} crashes"));
+        self.computers[c].db.crash()?;
+        self.computers[c].phase = Phase::Asleep;
+        self.store_is_gone(c, Ending::Crashed)
+    }
+
+    fn store_is_gone(&mut self, c: usize, ending: Ending) -> Result {
+        let has_crashed = ending == Ending::Crashed;
+        let computer = &mut self.computers[c];
+        computer.orders.clear();
+        computer.works = false;
+        if computer.up {
+            let actions = computer.links.ended(DB, ending, self.now);
+            self.act(c, actions)?;
+        }
+        if has_crashed {
+            // The service may not have heard everything.
+            let after = SECOND + self.rng.below(5_000) as u64;
+            self.later(after, Event::Greet(c));
+        }
+        if !self.computers[c].wishes.is_empty() {
+            self.start_store(c);
         }
         Ok(())
     }
 
-    fn complete(&mut self, c: usize, life: u32, message: MessageId) -> Result {
-        if self.computers[c].life != life {
-            return Ok(());
-        }
-        let Some(reading) = self.computers[c].messages.get(&message) else {
-            return Ok(());
-        };
-        let (packet, conn) = (reading.packet.clone(), reading.conn);
-        let (side, stream) = (reading.side, reading.stream);
-        let wire = packet.message;
+    /// What others were told is still there.
+    fn check_claims(&mut self, c: usize) -> Result {
         let computer = &mut self.computers[c];
-        let key = self.conns[conn].ends[1 - side].key;
-        let allowed = computer.watch.may_get(self.now, key, &wire);
-        let running = |id: &DatabaseId| {
-            let mut stores = computer.stores.iter();
-            stores.any(|store| store.id == *id && store.phase == Phase::Running)
-        };
-        let expected: Vec<_> = allowed.iter().copied().filter(running).collect();
-        let is_known = computer.watch.is_listed(key);
-        let is_request = matches!(wire.message, Message::JoinRequest(_));
-        if packet.garbled {
-            self.call(c, |links, now| links.garbled(message, now))?;
+        if computer.claims.is_empty() {
             return Ok(());
         }
-        let is_partner = computer.watch.has_device(key, wire.from);
-        if is_partner && wire.message.space_tag().is_some() && allowed.is_empty() {
-            self.counts.unknown_tags += 1;
-        }
-        let nobody = allowed.is_empty();
-        if let Some(held) = computer.watch.messages.get_mut(&message) {
-            held.is_request = is_request;
-        }
-        let reading = computer.messages.get_mut(&message).expect("just seen");
-        reading.allowed = allowed;
-        let actions = self.call(c, |links, now| links.arrived(message, &wire, now))?;
-        // Unless it is gone together with its connection, it now waits for a store.
-        if let Some(held) = self.computers[c].watch.messages.get_mut(&message) {
-            held.complete = true;
-        }
-        for database in expected {
-            // Requests to join are limited.
-            if !is_request && !actions.contains(&Action::Deliver { message, database }) {
-                return Err(format!("{database:?} did not get {wire:?}"));
-            }
-        }
-        if actions.contains(&Action::Drop(message)) && is_known && !is_request {
-            if nobody {
-                self.counts.ignored += 1;
-            } else if !actions.iter().any(|a| matches!(a, Action::Start(_))) {
-                self.counts.stayed_asleep += 1;
-            }
-        }
-        if let Some(stream) = self.conns[conn].ends[side].streams.get_mut(&stream) {
-            stream.busy = false;
-        }
-        self.offer(conn, side, stream)
-    }
-
-    // The service and the stores.
-
-    fn store_no(&self, c: usize, id: DatabaseId) -> usize {
-        let mut stores = self.computers[c].stores.iter();
-        stores.position(|store| store.id == id).expect("it exists")
-    }
-
-    fn service_starts(&mut self, c: usize) -> Result {
-        let seed = self.rng.next();
-        let computer = &mut self.computers[c];
-        computer.up = true;
-        computer.links = Links::new(self.rules, computer.key, seed);
-        computer.watch = Watch::new(self.rules);
-        // The broker opens all stores once, because the service knows nothing.
-        for store in 0..self.computers[c].stores.len() {
-            if self.computers[c].stores[store].phase == Phase::Running {
-                self.introduce(c, store)?;
-            } else {
-                self.start_store(c, store);
+        let haves = computer.db.haves()?;
+        for (space, claimed) in &computer.claims {
+            let Some(have) = haves.get(space) else {
+                continue;
+            };
+            let is_less = |(device, number): (&DeviceKey, &u64)| {
+                have.seen.get(device).is_some_and(|has| has < number)
+            };
+            if have.log_number < claimed.log_number
+                || have.epoch < claimed.epoch
+                || claimed.seen.iter().any(is_less)
+            {
+                return Err(format!(
+                    "computer {c} has said that it has {claimed:?}, but after a crash it has {have:?}"
+                ));
             }
         }
         Ok(())
     }
 
-    fn service_crashes(&mut self, c: usize) {
+    /// Everything that a store says.
+    fn hear(&mut self, c: usize, events: Vec<SyncEvent>) -> Result {
+        let mut sent = Vec::new();
+        for event in events {
+            match event {
+                SyncEvent::Message { space, out } => {
+                    if let Message::Have(have) = &out.message.message {
+                        self.computers[c].claims.insert(space, have.clone());
+                    }
+                    sent.push((
+                        space,
+                        out.to,
+                        short(&out.message.message),
+                        is_content(&out.message),
+                    ));
+                    let voice = Voice {
+                        database: DB,
+                        space,
+                        device: out.to,
+                    };
+                    let computer = &mut self.computers[c];
+                    if let Some(link) = computer.links.link_to(voice).filter(|_| computer.up) {
+                        computer.links.said(link, voice);
+                        computer.links.sent(link, self.now);
+                        self.transmit(c, link, space, Arc::new(out.message));
+                    }
+                }
+                SyncEvent::Answer { space, to, message } => {
+                    let voice = Voice {
+                        database: DB,
+                        space,
+                        device: to,
+                    };
+                    let computer = &mut self.computers[c];
+                    if computer.up {
+                        let message = Arc::new(*message);
+                        let actions = computer.links.answered(voice, message, self.now);
+                        self.act(c, actions)?;
+                    }
+                }
+                SyncEvent::Partners {
+                    space,
+                    tags,
+                    contacts,
+                    removed,
+                    invited_until,
+                    host,
+                } => {
+                    let partners = contacts.values().map(Partner::new);
+                    let partners = partners.collect::<std::result::Result<_, _>>();
+                    let of_host = |host: &Host| {
+                        Partner::host(host.device, host.connection, host.addresses.clone())
+                    };
+                    let notices = removed
+                        .iter()
+                        .filter_map(|gone| match &gone.notice.message {
+                            Message::RemovedNotice(notice) => Some((gone.device, notice.by)),
+                            _ => None,
+                        });
+                    let notices = notices.collect();
+                    let left = |until: u64| (until * 1_000).checked_sub(BEGIN_MS);
+                    let new = Space {
+                        tags: tags.into_iter().collect(),
+                        partners: partners.map_err(|err| format!("a wrong contact: {err}"))?,
+                        removed: (removed.into_iter())
+                            .map(|gone| Removed {
+                                device: gone.device,
+                                connection: gone.connection,
+                                notice: Arc::new(gone.notice),
+                            })
+                            .collect(),
+                        invited_until: invited_until.and_then(left).filter(|&at| at > self.now),
+                        host: host.as_ref().map(of_host),
+                        has_joined: host.as_ref().is_some_and(|host| host.has_joined),
+                    };
+                    let computer = &mut self.computers[c];
+                    if let Some(told) = computer.told.get_mut(&space) {
+                        told.known.extend(contacts.keys());
+                        (told.contacts, told.host, told.notices) = (contacts, host, notices);
+                    } else if let Some(away) = computer.away.get_mut(&space) {
+                        (away.1, away.2) = (host, contacts);
+                    } else {
+                        computer.away.insert(space, (Stage::Asking, host, contacts));
+                    }
+                    if computer.up {
+                        let actions = computer.links.set_space(DB, space, new, self.now);
+                        self.act(c, actions)?;
+                    }
+                }
+                SyncEvent::Spaces { all } => {
+                    let computer = &mut self.computers[c];
+                    if computer.up {
+                        let actions = computer.links.keep_spaces(DB, &all, self.now);
+                        self.act(c, actions)?;
+                    }
+                }
+                SyncEvent::SpaceGone { space } => {
+                    let computer = &mut self.computers[c];
+                    if computer.up {
+                        let actions = computer.links.remove_space(DB, space, self.now);
+                        self.act(c, actions)?;
+                    }
+                }
+                SyncEvent::Members {
+                    space,
+                    members,
+                    is_removed,
+                    ..
+                } => {
+                    self.computers[c].away.remove(&space);
+                    let told = self.computers[c].told.entry(space).or_default();
+                    if is_removed && self.removed.insert((c, space)) {
+                        self.counts.told += 1;
+                    }
+                    let is_removed = self.removed.contains(&(c, space));
+                    (told.members, told.is_removed) = (members, is_removed);
+                }
+                SyncEvent::Outside { space, stage } => self.on_stage(c, space, stage),
+                SyncEvent::Asked { request, .. } => {
+                    let after = 1 + self.rng.below(200) as u64;
+                    self.later(after, Event::Wish(c, Call::Admit(request)));
+                }
+                SyncEvent::LeaveAsked { request, .. } => {
+                    let after = 1 + self.rng.below(200) as u64;
+                    self.later(after, Event::Wish(c, Call::LetGo(request)));
+                }
+                SyncEvent::State { .. } => {}
+                SyncEvent::Failed { space, reason } => {
+                    return Err(format!("computer {c}, space {space}: {reason}"));
+                }
+            }
+        }
+        // Behind everything, because whoever joins or leaves is a member only then, or no longer.
+        let computer = &self.computers[c];
+        for (space, to, what, is_content) in sent {
+            let is_member = computer.told.get(&space).is_some_and(|told| told.has(to));
+            if is_content && !is_member {
+                return Err(format!(
+                    "computer {c} sends {what} to somebody who is no member"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn on_stage(&mut self, c: usize, space: u64, stage: Stage) {
+        self.note(|| format!("space {space} at {c}: {stage:?}"));
         let computer = &mut self.computers[c];
-        if !computer.up {
+        match stage {
+            Stage::Joined => {
+                if let Some(told) = computer.told.get(&space)
+                    && !told.is_removed
+                    && computer.away.is_empty()
+                {
+                    self.counts.joined += 1;
+                }
+            }
+            Stage::Refused | Stage::Gone | Stage::Preview { .. } => {
+                computer.away.remove(&space);
+                computer.told.remove(&space);
+                computer.claims.remove(&space);
+                computer.looks.remove(&space);
+                match stage {
+                    Stage::Refused => {
+                        self.counts.refused += 1;
+                        self.begun.remove(&(c, space));
+                    }
+                    Stage::Preview { .. } => self.counts.looks += 1,
+                    _ => {}
+                }
+            }
+            Stage::Leaving { .. } | Stage::Deleting => {
+                computer.told.remove(&space);
+                computer.claims.remove(&space);
+                let away = computer.away.entry(space);
+                away.or_insert((stage, None, BTreeMap::new())).0 = stage;
+            }
+            Stage::Asking | Stage::WaitingForHome | Stage::Copying { .. } => {
+                let away = computer.away.entry(space);
+                let away = away.or_insert((stage, None, BTreeMap::new()));
+                if stage == Stage::Asking && matches!(away.0, Stage::Copying { .. }) {
+                    self.counts.interrupted += 1;
+                }
+                away.0 = stage;
+            }
+        }
+    }
+
+    // The users.
+
+    /// Do what somebody wants from a store that runs.
+    fn grant(&mut self, c: usize, call: Call) -> Result {
+        let again = call.clone();
+        let Some(answer) = self.call(c, call)? else {
+            // It may have been saved.
+            if let Call::Write(space, writes) = &again {
+                for write in writes {
+                    if let Write::Delete { id } = write {
+                        self.written.remove(&(*space, *id));
+                    }
+                }
+            }
+            // The user sees that, and does the important things again.
+            if matches!(again, Call::CreateSpace(_) | Call::Join(_)) {
+                let after = 10 * SECOND;
+                self.later(after, Event::Wish(c, again));
+            }
+            return Ok(());
+        };
+        let is_done = matches!(answer, Answer::Done);
+        if let Call::Look(invitation) = &again
+            && self.computers[c].away.contains_key(&invitation.space)
+        {
+            self.computers[c].looks.insert(invitation.space);
+        }
+        if let Call::Join(invitation) = &again {
+            let expires = invitation.expires * 1_000 - BEGIN_MS;
+            self.expires.insert((c, invitation.space), expires);
+            let host = invitation.owner_device;
+            self.hosts.insert((c, invitation.space), host);
+            self.computers[c].looks.remove(&invitation.space);
+        }
+        match (again, answer) {
+            (Call::Write(space, writes), _) => {
+                let count = if is_done {
+                    &mut self.counts.changes
+                } else {
+                    &mut self.counts.no_changes
+                };
+                *count += 1;
+                for write in writes.iter().filter(|_| is_done) {
+                    match write {
+                        // Somebody else can take the same number.
+                        Write::Insert { id, n: None, .. } => {
+                            self.written.insert((space, *id), c);
+                        }
+                        Write::Delete { id } => drop(self.written.remove(&(space, *id))),
+                        _ => {}
+                    }
+                }
+                // With one that is refused later, everything in it is.
+                if writes
+                    .iter()
+                    .any(|write| !matches!(write, Write::Insert { n: None, .. }))
+                {
+                    for write in &writes {
+                        self.written.remove(&(space, write.parts().2));
+                    }
+                }
+            }
+            (Call::Invite(..), Answer::Invitation(invitation)) => self.send_invitation(*invitation),
+            (Call::Leave(space), _) if is_done => {
+                if self.begun.contains(&(c, space)) {
+                    self.counts.left += 1;
+                }
+            }
+            (Call::Remove(..), _) if is_done => self.counts.removals += 1,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Invite somebody who does not have the space yet.
+    fn invite(&mut self, by: usize, who: usize, space: u64) {
+        if self.begun.contains(&(who, space)) {
             return;
         }
-        self.counts.service_crashes += 1;
-        computer.up = false;
-        computer.life += 1;
-        computer.messages.clear();
-        for store in &mut computer.stores {
-            store.inbox.clear();
-            store.connected.clear();
-            store.asked_for = false;
-            store.introduced = false;
-        }
-        for (_, (conn, side)) in std::mem::take(&mut computer.ends) {
-            self.conns[conn].ends[side].closed = true;
-            self.cut(conn);
-        }
-        self.later(200, Event::ServiceStarts(c));
+        let computer = &self.computers[by];
+        let own = vec![address(by, computer.address)];
+        let role = *self
+            .rng
+            .pick(&[Role::Writer, Role::Writer, Role::Owner, Role::Reader]);
+        self.counts.invitations += 1;
+        self.wish(by, Call::Invite(space, role, computer.key, own));
     }
 
-    fn start_store(&mut self, c: usize, store: usize) {
-        let own = &mut self.computers[c].stores[store];
-        if own.phase == Phase::Asleep {
-            own.phase = Phase::Starting;
-            own.life += 1;
-            let life = own.life;
-            let delay = 50 + self.rng.below(500) as u64;
-            self.later(delay, Event::Opened(c, store, life));
+    /// Somebody gets an invitation, in some other way.
+    fn send_invitation(&mut self, invitation: Invitation) {
+        let space = invitation.space;
+        let all = 0..self.computers.len();
+        let free: Vec<usize> = all.filter(|&c| !self.begun.contains(&(c, space))).collect();
+        if free.is_empty() {
+            return;
         }
+        let who = *self.rng.pick(&free);
+        let after = *self.rng.pick(&[10, 10, SECOND, MINUTE, 20 * MINUTE]);
+        let after = if self.healed { 10 } else { after };
+        if self.rng.percent(20) {
+            self.later(after, Event::Wish(who, Call::Look(invitation.clone())));
+        }
+        self.begun.insert((who, space));
+        let after = after + 30 * SECOND * u64::from(self.rng.percent(30));
+        if self.rng.percent(10)
+            && let Some(&other) = free.iter().find(|&&other| other != who)
+        {
+            // Two have it, and only one can use it.
+            self.begun.insert((other, space));
+            self.later(after, Event::Wish(other, Call::Join(invitation.clone())));
+        }
+        self.later(after, Event::Wish(who, Call::Join(invitation)));
     }
 
-    fn store_opens(&mut self, c: usize, store: usize, life: u32) -> Result {
-        let own = &mut self.computers[c].stores[store];
-        if own.life != life || own.phase != Phase::Starting {
-            return Ok(());
-        }
-        if !self.healed && self.rng.percent(5) {
-            self.counts.failed_starts += 1;
-            return self.store_crashes(c, store);
-        }
-        own.phase = Phase::Running;
-        own.used = self.now;
-        own.versions.clear();
-        self.later(self.idle, Event::Idle(c, store, life));
-        if self.computers[c].up {
-            self.introduce(c, store)?;
-        }
-        self.do_wishes(c, store)
+    /// A computer that has the space, with a role that may do something.
+    fn some_member(&mut self, space: u64, is_owner: bool) -> Option<usize> {
+        let may = |c: &usize| {
+            let computer = &self.computers[*c];
+            let told = computer.told.get(&space).filter(|told| !told.is_removed);
+            let own = told.and_then(|told| {
+                let mut members = told.members.iter();
+                members.find(|member| member.devices.contains(&computer.device))
+            });
+            own.is_some_and(|own| own.role == Role::Owner || !is_owner)
+        };
+        let all: Vec<usize> = (0..self.computers.len()).filter(may).collect();
+        (!all.is_empty()).then(|| *self.rng.pick(&all))
     }
 
-    fn introduce(&mut self, c: usize, store: usize) -> Result {
-        let own = &mut self.computers[c].stores[store];
-        own.asked_for = false;
-        own.introduced = true;
-        let id = own.id;
-        self.computers[c].watch.store_opened(self.now, id);
-        self.call(c, |links, now| links.opened(id, now))?;
-        self.publish(c, store)
+    fn some_writes(&mut self, space: u64) -> Vec<Write> {
+        let known: Vec<u64> = self
+            .written
+            .range((space, 0)..(space + 1, 0))
+            .map(|(k, _)| k.1)
+            .collect();
+        let mut writes = Vec::new();
+        for _ in 0..1 + self.rng.below(4) {
+            let id = self.next_id;
+            self.next_id += 1;
+            let title = format!("{id}");
+            writes.push(match self.rng.below(20) {
+                0..=2 if !known.is_empty() => Write::Rename {
+                    id: *self.rng.pick(&known),
+                    title,
+                },
+                3 if !known.is_empty() => Write::Delete {
+                    id: *self.rng.pick(&known),
+                },
+                4 => {
+                    let n = Some(self.rng.below(5) as u64);
+                    Write::Insert { id, title, n }
+                }
+                5 => {
+                    let length = 1 + self.rng.below(20_000);
+                    let text = title.repeat(length / title.len() + 1);
+                    Write::Note { id, text }
+                }
+                _ => Write::Insert { id, title, n: None },
+            });
+        }
+        writes
     }
 
-    fn store_crashes(&mut self, c: usize, store: usize) -> Result {
-        let own = &mut self.computers[c].stores[store];
-        // The service does not know of a start that it has not asked for.
-        let is_known = own.phase == Phase::Running || own.asked_for;
-        own.phase = Phase::Asleep;
-        own.asked_for = false;
-        own.life += 1;
-        own.inbox.clear();
-        own.connected.clear();
-        let (id, introduced) = (own.id, own.introduced);
-        if !introduced {
-            self.later(10 * SECOND, Event::OpenAgain(c, store));
-        }
-        if self.computers[c].up && is_known {
-            self.computers[c].watch.store_ended(self.now, id, true);
-            self.call(c, |links, now| links.ended(id, Ending::Crashed, now))?;
-        }
-        Ok(())
-    }
-
-    fn store_ends(&mut self, c: usize, store: usize) -> Result {
-        let own = &self.computers[c].stores[store];
-        let mut haves = BTreeMap::new();
-        for (&space, state) in own.states.iter().filter(|(_, state)| !state.left) {
-            // It can forget one. Then it is started more often, and nothing else changes.
-            if self.healed || !self.rng.percent(5) {
-                let have = self.have(space, state, state.version);
-                haves.insert(space, signed(own.device, Message::Have(have)));
+    fn step(&mut self, calm: bool) -> Result {
+        let c = self.rng.below(self.computers.len());
+        let space = 1 + self.rng.below(self.spaces as usize) as u64;
+        match self.rng.below(100) {
+            0..=39 => {
+                for _ in 0..1 + self.rng.below(4) {
+                    if let Some(by) = self.some_member(space, false) {
+                        let writes = self.some_writes(space);
+                        self.wish(by, Call::Write(space, writes));
+                    }
+                }
             }
-        }
-        let own = &mut self.computers[c].stores[store];
-        own.phase = Phase::Asleep;
-        own.life += 1;
-        own.inbox.clear();
-        own.connected.clear();
-        let id = own.id;
-        if self.computers[c].up {
-            self.computers[c].watch.store_ended(self.now, id, false);
-            self.call(c, |links, now| links.ended(id, Ending::InOrder(haves), now))?;
+            40..=47 => {
+                if let Some(by) = self.some_member(space, true) {
+                    self.invite(by, c, space);
+                }
+            }
+            48..=53 => {
+                let by = self.some_member(space, true);
+                let is_known = self.computers[c].told.contains_key(&space);
+                if let Some(by) = by.filter(|&by| by != c && c != self.home(space) && is_known) {
+                    self.note(|| format!("{by} removes {c} from {space}"));
+                    let person = identity(c).person();
+                    self.wish(by, Call::Remove(space, person));
+                }
+            }
+            54..=57 => {
+                if self.computers[c].told.contains_key(&space) && c != self.home(space) {
+                    self.note(|| format!("{c} leaves {space}"));
+                    self.wish(c, Call::Leave(space));
+                }
+            }
+            58..=63 => {
+                self.counts.new_addresses += 1;
+                self.note(|| format!("{c} gets a new address"));
+                self.cut_all_of(c);
+                self.computers[c].address += 1;
+                self.tell_address(c)?;
+            }
+            64..=71 => {
+                let open = self.open_conns();
+                if !open.is_empty() {
+                    let conn = *self.rng.pick(&open);
+                    self.cut(conn);
+                }
+            }
+            72..=75 => {
+                let other = self.rng.below(self.computers.len());
+                if other != c && !self.walls.remove(&(c, other)) {
+                    self.walls.insert((c, other));
+                }
+            }
+            76..=79 => {
+                let saves = self.rng.percent(70);
+                if self.computers[c].up {
+                    let actions = self.computers[c].links.set_saving(saves, self.now);
+                    self.act(c, actions)?;
+                }
+            }
+            80..=84 if !calm => self.crash_service(c),
+            85..=90 if !calm => {
+                if self.computers[c].phase == Phase::Running {
+                    self.crash_store(c)?;
+                }
+            }
+            91..=99 if !calm => self.computers[c].crash_at = Some(self.rng.below(6)),
+            _ => {}
         }
         Ok(())
     }
 
-    /// Tell the service who belongs to the spaces.
-    fn publish(&mut self, c: usize, store: usize) -> Result {
+    fn tell_address(&mut self, c: usize) -> Result {
         if !self.computers[c].up {
             return Ok(());
         }
-        let own = &self.computers[c].stores[store];
-        let id = own.id;
-        for (number, state) in own.states.clone() {
-            if state.left {
-                self.computers[c]
-                    .watch
-                    .set_space(self.now, id, number, None);
-                self.call(c, |links, now| links.remove_space(id, number, now))?;
-                continue;
-            }
-            let device = self.computers[c].stores[store].device;
-            let versions = &self.members[number as usize];
-            let active = &versions[state.version as usize - 1];
-            let partner = |(device, &contact): (&DeviceKey, &u64)| {
-                let (computer, database) = self.origins[device];
-                with_contact((computer, database, contact), |(_, partner)| {
-                    partner.clone()
-                })
-            };
-            let is_partner =
-                |(other, _): &(&DeviceKey, &u64)| active.contains(*other) && **other != device;
-            let once: BTreeSet<_> = versions[..state.version as usize].concat_all();
-            let removed = once.difference(active).map(|&gone| Removed {
-                device: gone,
-                connection: Some(self.computers[self.origins[&gone].0].key),
-                notice: signed(device, notice(number, gone)),
-            });
-            let space = Space {
-                tags: (1..=state.version).map(|v| tag(number, v)).collect(),
-                partners: state
-                    .contacts
-                    .iter()
-                    .filter(is_partner)
-                    .map(partner)
-                    .collect(),
-                removed: removed.collect(),
-                invited_until: state.invited_until,
-                host: None,
-            };
-            let watch = &mut self.computers[c].watch;
-            watch.set_space(self.now, id, number, Some(space.clone()));
-            self.call(c, |links, now| links.set_space(id, number, space, now))?;
+        let actions = self.computers[c].links.network_changed(self.now);
+        self.act(c, actions)?;
+        if self.computers[c].phase == Phase::Running {
+            let computer = &self.computers[c];
+            let own = vec![address(c, computer.address)];
+            self.order(c, Order::Call(Call::Reachable(computer.key, own)));
         }
-        Ok(())
-    }
-
-    fn have(&self, space: u64, state: &State, tag_version: u64) -> Have {
-        let active = &self.members[space as usize][state.version as usize - 1];
-        let contacts = state.contacts.iter().filter(|(d, _)| active.contains(*d));
-        Have {
-            space_tag: tag(space, tag_version),
-            term: 1,
-            epoch: state.version,
-            log_number: state.version,
-            log_hash: Hash([state.version as u8; 32]),
-            row_hash: Hash::default(),
-            checkpoint: None,
-            seen: state.seen.clone(),
-            contacts: contacts
-                .map(|(&device, &number)| (device, number))
-                .collect(),
-        }
-    }
-
-    /// The tag that a partner knows, as far as the store knows.
-    fn tag_version(&self, c: usize, store: usize, space: u64, to: DeviceKey) -> u64 {
-        let own = &self.computers[c].stores[store];
-        let version = own.states[&space].version;
-        (own.versions.get(&(space, to))).map_or(version, |&theirs| theirs.min(version))
-    }
-
-    fn say_have(&mut self, c: usize, to: Voice) {
-        let store = self.store_no(c, to.database);
-        let own = &self.computers[c].stores[store];
-        let Some(state) = own.states.get(&to.space).filter(|state| !state.left) else {
-            return;
-        };
-        let version = self.tag_version(c, store, to.space, to.device);
-        let message = Message::Have(self.have(to.space, state, version));
-        self.send(c, to, signed(own.device, message));
-    }
-
-    fn send(&mut self, c: usize, to: Voice, message: Arc<WireMessage>) {
-        if let Some(link) = self.computers[c].links.link_to(to)
-            && let Some(&(conn, side)) = self.computers[c].ends.get(&link)
-        {
-            self.transmit(conn, side, message);
-        }
-    }
-
-    /// Something was saved.
-    fn tell_all(&mut self, c: usize, store: usize, space: u64) {
-        for voice in self.computers[c].stores[store].connected.clone() {
-            if voice.space == space {
-                self.say_have(c, voice);
-            }
-        }
-    }
-
-    fn open_or_use(&mut self, c: usize, store: usize) -> Result {
-        if self.computers[c].stores[store].phase == Phase::Running {
-            return self.do_wishes(c, store);
-        }
-        self.start_store(c, store);
-        Ok(())
-    }
-
-    /// What the user has done, and the own contact.
-    fn do_wishes(&mut self, c: usize, store: usize) -> Result {
-        let contact = self.computers[c].contact;
-        let own = &mut self.computers[c].stores[store];
-        own.used = self.now;
-        let device = own.device;
-        let mut changed: BTreeSet<u64> = own.changes.drain(..).collect();
-        for space in &changed {
-            let state = own.states.get_mut(space).expect("one of its spaces");
-            *state.seen.entry(device).or_default() += 1;
-        }
-        if std::mem::take(&mut own.new_contact) {
-            for (&space, state) in &mut own.states {
-                state.contacts.insert(device, contact);
-                changed.insert(space);
-            }
-        }
-        for space in changed {
-            self.tell_all(c, store, space);
-        }
-        Ok(())
-    }
-
-    /// The store does what a message says.
-    fn work(&mut self, c: usize, store: usize, conn: usize, wire: &WireMessage) -> Result {
-        let own = &self.computers[c].stores[store];
-        let (id, from) = (own.id, wire.from);
-        if wire.sig != GENUINE {
-            return Ok(());
-        }
-        if let Message::JoinRequest(request) = &wire.message {
-            return self.answer_request(c, store, conn, request);
-        }
-        if let Message::RemovedNotice(notice) = &wire.message {
-            let own = &mut self.computers[c].stores[store];
-            if notice.device == own.device
-                && let Some(state) = own.states.get_mut(&notice.space)
-            {
-                state.left = true;
-                return self.publish(c, store);
-            }
-            return Ok(());
-        }
-        let Some(tag) = wire.message.space_tag() else {
-            return Ok(());
-        };
-        let space = u64::from(tag.0[0]);
-        let Some(state) = own.states.get(&space).filter(|state| !state.left) else {
-            return Ok(());
-        };
-        let to = Voice {
-            database: id,
-            space,
-            device: from,
-        };
-        if !self.members[space as usize][state.version as usize - 1].contains(&from) {
-            return Ok(());
-        }
-        let mut state = state.clone();
-        match &wire.message {
-            Message::Have(have) => {
-                let own = &mut self.computers[c].stores[store];
-                own.versions.insert((space, from), have.epoch);
-                return self.answer_have(c, store, to, have);
-            }
-            Message::Changes(changes) => {
-                for envelope in &changes.envelopes {
-                    let end = envelope.number + u64::from(envelope.count) - 1;
-                    let seen = state.seen.entry(envelope.from).or_default();
-                    *seen = end.max(*seen);
-                }
-            }
-            Message::Entries(entries) => {
-                let last = entries.batches[0].last_number().expect("not empty");
-                state.version = last.max(state.version);
-            }
-            Message::Contacts(contacts) => {
-                for contact in &contacts.contacts {
-                    let known = state.contacts.entry(contact.device()).or_default();
-                    *known = contact.number.max(*known);
-                }
-            }
-            _ => return Ok(()),
-        }
-        let own = self.computers[c].stores[store].states.get_mut(&space);
-        let own = own.expect("just seen");
-        let is_new = (&own.seen, &own.contacts, own.version)
-            != (&state.seen, &state.contacts, state.version);
-        *own = state;
-        if is_new {
-            self.publish(c, store)?;
-            self.tell_all(c, store, space);
-        }
-        Ok(())
-    }
-
-    /// Send what the partner lacks. Ask only if there is nothing to send.
-    fn answer_have(&mut self, c: usize, store: usize, to: Voice, have: &Have) -> Result {
-        let own = &self.computers[c].stores[store];
-        let (device, state) = (own.device, own.states[&to.space].clone());
-        let space_tag = tag(to.space, have.epoch.min(state.version));
-        let mut messages = Vec::new();
-        if have.log_number < state.version {
-            messages.push(entries(space_tag, have.log_number, state.version));
-        }
-        let envelopes: Vec<_> = missing(&state.seen, &have.seen)
-            .into_iter()
-            .map(|(from, theirs, own)| envelope(space_tag, from, theirs + 1, (own - theirs) as u32))
-            .collect();
-        if !envelopes.is_empty() {
-            messages.push(Message::Changes(Changes {
-                space_tag,
-                envelopes,
-            }));
-        }
-        let own_have = self.have(to.space, &state, state.version);
-        let contacts: Vec<_> = missing(&own_have.contacts, &have.contacts)
-            .into_iter()
-            .map(|(device, _, number)| {
-                let (computer, database) = self.origins[&device];
-                with_contact((computer, database, number), |(contact, _)| contact.clone())
-            })
-            .collect();
-        if !contacts.is_empty() {
-            messages.push(Message::Contacts(Contacts {
-                space_tag,
-                contacts,
-            }));
-        }
-        let lacks = !missing(&have.seen, &state.seen).is_empty()
-            || !missing(&have.contacts, &own_have.contacts).is_empty();
-        if have.log_number > state.version || (messages.is_empty() && lacks) {
-            self.say_have(c, to);
-        }
-        for message in messages {
-            self.send(c, to, signed(device, message));
-        }
-        Ok(())
-    }
-
-    fn answer_request(
-        &mut self,
-        c: usize,
-        store: usize,
-        conn: usize,
-        request: &JoinRequest,
-    ) -> Result {
-        let own = &self.computers[c].stores[store];
-        let statuses = [
-            JoinStatus::Refused,
-            JoinStatus::WaitingForHome,
-            JoinStatus::Accepted,
-        ];
-        let status = *self.rng.pick(&statuses);
-        let response = Message::JoinResponse(JoinResponse {
-            space: request.space,
-            status,
-            home: own.device,
-            key_package: None,
-            checkpoint: None,
-        });
-        let to = Voice {
-            database: own.id,
-            space: request.space,
-            device: request.cert.device,
-        };
-        let response = signed(own.device, response);
-        let key = self.conns[conn].ends[0].key;
-        let watch = &self.computers[c].watch;
-        // Unless the space is gone in the meantime.
-        let is_accepted =
-            status == JoinStatus::Accepted && watch.spaces.contains_key(&(to.database, to.space));
-        if is_accepted && !self.conns[conn].ends[1].closed {
-            self.computers[c].watch.guests.insert((key, to));
-        }
-        self.call(c, |links, now| links.answered(to, response, now))?;
-        if is_accepted && self.conns[conn].ends[0].computer.is_none() {
-            // Now it may speak.
-            self.counts.joined += 1;
-            let space_tag = tag(request.space, 1);
-            let ask = Message::SnapshotRequest(SnapshotRequest {
-                space_tag,
-                copy: None,
-                from: 0,
-            });
-            if !self.conns[conn].ends[0].closed {
-                self.transmit(conn, 0, signed(to.device, ask));
-            }
-        }
-        Ok(())
-    }
-
-    // What happens to them.
-
-    fn step(&mut self, calm: bool) -> Result {
-        let count = self.computers.len();
-        let c = self.rng.below(count);
-        let other = (c + 1 + self.rng.below(count - 1)) % count;
-        let store = self.rng.below(self.computers[c].stores.len());
-        // Leaving out trouble makes a failure easier to understand.
-        match if calm { 0 } else { self.rng.below(19) } {
-            0..=2 => {
-                let own = &mut self.computers[c].stores[store];
-                let spaces = own.states.iter().filter(|(_, state)| !state.left);
-                let spaces: Vec<u64> = spaces.map(|(&space, _)| space).collect();
-                if !spaces.is_empty() {
-                    let space = *self.rng.pick(&spaces);
-                    own.changes.push(space);
-                    self.open_or_use(c, store)?;
-                }
-            }
-            3 | 4 => {
-                // Nobody finds out at once. Often only one direction is closed.
-                for pair in [(c, other), (other, c)] {
-                    if self.rng.percent(70) && !self.walls.remove(&pair) {
-                        self.walls.insert(pair);
-                    }
-                }
-                self.cut_between(c, other);
-            }
-            5 | 6 => self.cut_between(c, other),
-            7 => {
-                self.counts.new_addresses += 1;
-                self.computers[c].contact += 1;
-                self.cut_all_of(c);
-                if self.computers[c].up {
-                    self.computers[c].watch.network(self.now);
-                    self.call(c, Links::network_changed)?;
-                }
-                let number = self.computers[c].contact;
-                self.later(5 * SECOND, Event::NewContact(c, number));
-            }
-            8 => self.service_crashes(c),
-            9 => {
-                if self.computers[c].stores[store].phase == Phase::Running {
-                    self.counts.store_crashes += 1;
-                    self.store_crashes(c, store)?;
-                }
-            }
-            10 => self.remove_somebody(c, store)?,
-            11 => {
-                let until = self.now + [SECOND, 10 * MINUTE][self.rng.below(2)];
-                let own = &mut self.computers[c].stores[store];
-                if own.phase == Phase::Running {
-                    for state in own.states.values_mut() {
-                        state.invited_until = Some(until);
-                    }
-                    self.publish(c, store)?;
-                    for _ in 0..1 + self.rng.below(14) {
-                        self.stranger(c);
-                    }
-                }
-            }
-            12 => self.stranger(c),
-            13 | 14 => self.odd_message(c),
-            17 | 18 => {
-                // On battery, or not anymore.
-                let saves = self.rng.percent(70);
-                if self.computers[c].up {
-                    self.call(c, |links, now| links.set_saving(saves, now))?;
-                }
-            }
-            15 => {
-                // Everybody can say anything there.
-                let right = address(other, self.computers[other].contact);
-                let wrong = address(other, 200 + self.rng.below(3) as u64);
-                let heard = if self.rng.percent(70) { right } else { wrong };
-                let key = self.computers[other].key;
-                if self.computers[c].up {
-                    self.computers[c].watch.heard(self.now, key, heard);
-                    self.call(c, |links, now| links.announced(key, vec![heard], now))?;
-                }
-            }
-            _ => {
-                if self.computers[c].up {
-                    self.computers[c].watch.network(self.now);
-                    self.call(c, Links::network_changed)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn cut_between(&mut self, one: usize, other: usize) {
-        for conn in 0..self.conns.len() {
-            let ends = self.conns[conn].ends.each_ref();
-            let open = !ends.iter().all(|end| end.closed);
-            let pair = ends.map(|end| end.computer);
-            if open && (pair == [Some(one), Some(other)] || pair == [Some(other), Some(one)]) {
-                self.cut(conn);
-            }
-        }
-    }
-
-    fn remove_somebody(&mut self, c: usize, store: usize) -> Result {
-        let own = &mut self.computers[c].stores[store];
-        if own.phase != Phase::Running {
-            return Ok(());
-        }
-        let device = own.device;
-        let last = |space: u64| self.members[space as usize].len() as u64;
-        let mut states = own.states.iter_mut();
-        let state = states.find(|(space, state)| state.version == last(**space) && !state.left);
-        let Some((&space, state)) = state else {
-            return Ok(());
-        };
-        let versions = &mut self.members[space as usize];
-        let mut active = versions[versions.len() - 1].clone();
-        let others: Vec<_> = active.iter().copied().filter(|&d| d != device).collect();
-        if !active.contains(&device) || others.len() < 2 {
-            return Ok(());
-        }
-        active.remove(self.rng.pick(&others));
-        versions.push(active);
-        state.version += 1;
-        self.counts.removals += 1;
-        self.publish(c, store)?;
-        self.tell_all(c, store, space);
-        Ok(())
-    }
-
-    fn stranger(&mut self, c: usize) {
-        self.counts.strangers += 1;
-        let mut key = [0; 32];
-        key[..8].copy_from_slice(&self.rng.next().to_le_bytes());
-        let end = |computer, key| End {
-            computer,
-            key,
-            link: None,
-            closed: false,
-            last_arrival: 0,
-            streams: BTreeMap::new(),
-        };
-        let conn = self.conns.len();
-        let ends = [
-            end(None, ConnectionKey(key)),
-            end(Some(c), self.computers[c].key),
-        ];
-        self.conns.push(Conn {
-            ends,
-            cut: false,
-            rests: false,
-        });
-        self.later(1, Event::Arrives(conn));
-        self.conns[conn].ends[1].last_arrival = self.now + 1;
-        let device = DeviceKey(key);
-        let space = self.rng.below(3) as u64;
-        let count = [0, 1, 1, 1, 1, 2][self.rng.below(6)];
-        for _ in 0..count {
-            let message = match self.rng.below(10) {
-                0 => notice(space, device),
-                1 => entries(tag(space, 1), 0, 1),
-                2 => request(space, DeviceKey([3; 32])),
-                _ => request(space, device),
-            };
-            let bytes = if self.rng.percent(10) { 5_000 } else { 400 };
-            let packet = Packet {
-                message: signed(device, message),
-                bytes,
-                stalls: self.rng.percent(5),
-                garbled: self.rng.percent(5),
-            };
-            self.transmit_packet(conn, 0, packet);
-        }
-    }
-
-    /// A member sends something that it should not, or that nobody needs.
-    fn odd_message(&mut self, c: usize) {
-        let ends: Vec<_> = self.computers[c].ends.values().copied().collect();
-        if ends.is_empty() {
-            return;
-        }
-        let (conn, side) = *self.rng.pick(&ends);
-        let devices: Vec<_> = self.origins.keys().copied().collect();
-        // Somebody else, a device of another space, or its own.
-        let from = *self.rng.pick(&devices);
-        let space = self.rng.below(2) as u64;
-        let tag = tag(space, 1 + self.rng.below(3) as u64);
-        let state = State {
-            version: 1,
-            ..State::default()
-        };
-        let message = match self.rng.below(7) {
-            0 => Message::Have(self.have(space.min(self.members.len() as u64 - 1), &state, 1)),
-            1 => entries(tag, 0, 1),
-            2 => Message::Changes(Changes {
-                space_tag: tag,
-                envelopes: vec![envelope(tag, from, 1, 1)],
-            }),
-            3 => notice(space, from),
-            4 => request(space, from),
-            5 => Message::SnapshotRequest(SnapshotRequest {
-                space_tag: tag,
-                copy: None,
-                from: 0,
-            }),
-            _ => entries(SpaceTag([99; 32]), 0, 1),
-        };
-        // The store sees that it is not signed, so it changes nothing there.
-        let sig = FORGED;
-        let message = Arc::new(WireMessage { from, message, sig });
-        let packet = Packet {
-            message,
-            bytes: [0, 100, 9_000, u64::MAX][self.rng.below(4)],
-            stalls: self.rng.percent(10),
-            garbled: self.rng.percent(10),
-        };
-        self.transmit_packet(conn, side, packet);
+        self.announce(c)
     }
 
     // The end.
 
+    /// Whether `from` knows how to reach `to`, because of any space.
+    fn can_reach(&self, from: usize, to: usize) -> bool {
+        if self.walls.contains(&(from, to)) {
+            return false;
+        }
+        let now = address(to, self.computers[to].address);
+        let (device, key) = (self.computers[to].device, self.computers[to].key);
+        let is_host = |host: &Option<Host>| {
+            let is_there = |host: &Host| host.addresses.contains(&now) || self.is_local;
+            host.as_ref()
+                .is_some_and(|host| host.connection == key && is_there(host))
+        };
+        let knows = |contacts: &BTreeMap<DeviceKey, Contact>| {
+            let contact = contacts.get(&device);
+            contact.is_some_and(|contact| contact.addresses.contains(&now) || self.is_local)
+        };
+        let computer = &self.computers[from];
+        computer
+            .told
+            .values()
+            .any(|told| knows(&told.contacts) || is_host(&told.host))
+            || (computer.away.values()).any(|(_, host, helpers)| knows(helpers) || is_host(host))
+    }
+
+    fn can_meet(&self, a: usize, b: usize) -> bool {
+        (self.can_reach(a, b) && self.recognizes(b, a))
+            || (self.can_reach(b, a) && self.recognizes(a, b))
+    }
+
+    /// Whether `at` accepts a connection of `c`, also without an invitation.
+    fn recognizes(&self, at: usize, c: usize) -> bool {
+        let device = self.computers[c].device;
+        let is_known = |host: &Option<Host>, contacts: &BTreeMap<DeviceKey, Contact>| {
+            contacts.contains_key(&device) || host.as_ref().is_some_and(|h| h.device == device)
+        };
+        let computer = &self.computers[at];
+        computer
+            .told
+            .values()
+            .any(|told| is_known(&told.host, &told.contacts))
+            || (computer.away.values()).any(|(_, host, helpers)| is_known(host, helpers))
+    }
+
+    /// Whoever has joined knows at least the one that has invited it. Otherwise it would refuse
+    /// everybody, forever.
+    fn check_knows_somebody(&self, c: usize) -> Result {
+        let computer = &self.computers[c];
+        for (&space, told) in &computer.told {
+            let knows = told.host.is_some() || told.contacts.keys().any(|&d| d != computer.device);
+            let is_known_by_all = self.counts.removals == 0 && self.counts.left == 0;
+            if c != self.home(space) && is_known_by_all && !knows {
+                return Err(format!("{c} knows nobody in {space}"));
+            }
+        }
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result {
         self.healed = true;
-        for c in 0..self.computers.len() {
-            self.note_places(c);
-        }
-        if self.rng.percent(60) {
+        self.note(|| "nothing breaks anymore".into());
+        if self.rng.percent(80) {
             self.walls.clear();
         }
-        // Everybody looks at an app again. Otherwise the connections would rest most of the time.
         for c in 0..self.computers.len() {
-            if self.computers[c].up {
-                self.call(c, |links, now| links.set_saving(false, now))?;
+            self.computers[c].crash_at = None;
+            self.start_service(c)?;
+            let actions = self.computers[c].links.set_saving(false, self.now);
+            self.act(c, actions)?;
+        }
+        // The longest pause, a few times: whoever is reached first can tell how to reach others.
+        self.run_for(90 * MINUTE)?;
+        if self.opens_all {
+            for c in 0..self.computers.len() {
+                self.start_store(c);
             }
         }
-        for c in 0..self.computers.len() {
-            for store in 0..self.computers[c].stores.len() {
-                let own = &self.computers[c].stores[store];
-                if !own.changes.is_empty() || own.new_contact {
-                    self.open_or_use(c, store)?;
-                }
+        self.run_for(MINUTE)?;
+        // Somebody may just have come to ask again.
+        for _ in 0..20 {
+            let is_busy = |c: &Computer<D>| {
+                !c.orders.is_empty() || !c.wishes.is_empty() || c.links.used_bytes() > 0
+            };
+            if self.computers.iter().any(is_busy) {
+                self.run_for(SECOND)?;
             }
         }
-        let could: Vec<_> = self.pairs().filter(|&pair| self.can_meet(pair)).collect();
-        // The end of the last connections, the last attempts of others, and the longest pause.
-        self.run_for(self.rules.longest_pause_ms + 2 * MINUTE)?;
-        for pair in could {
-            let (one, other) = pair;
-            if !self.are_connected(pair)? && self.can_meet(pair) {
-                if self.was_full(pair) {
-                    self.counts.crowded += 1;
-                    continue;
-                }
-                let text = format!("{one} and {other} did not connect at {} ms", self.now);
-                return Err(text);
-            }
-        }
-        // They may have learned new addresses from each other since.
-        self.run_for(3 * self.rules.longest_pause_ms)?;
-        for (one, other) in self.pairs().collect::<Vec<_>>() {
-            let pair = (one, other);
-            if self.are_connected(pair)? {
-                self.counts.connected_pairs += 1;
-                self.check_equal(one, other)?;
-            } else if self.can_meet(pair) && !self.was_full(pair) {
-                return Err(format!("{one} and {other} are not connected in the end"));
-            } else {
-                self.counts.apart += 1;
-            }
-        }
-        self.check_removed()?;
-
-        // Everything sleeps, and stays like that.
-        let starts = self.counts.starts;
-        for (c, computer) in self.computers.iter().enumerate() {
-            computer.watch.check_all(self.now)?;
-            if computer.stores.iter().any(|s| s.phase != Phase::Asleep) {
-                return Err(format!("a store of computer {c} still runs"));
-            }
-            if computer.links.used_bytes() != 0 {
-                return Err(format!("computer {c} still holds messages"));
-            }
-            let waits = computer.watch.waits_for_somebody();
-            if !waits && let Some(due) = computer.links.next_due() {
-                return Err(format!(
-                    "computer {c} will wake up at {due} without a reason"
-                ));
-            }
-        }
-        self.run_for(60 * MINUTE)?;
-        // While places are missing, somebody can still get one, and has something to say then.
-        let is_full = self.pairs().any(|pair| self.was_full(pair));
-        if self.counts.starts != starts && !is_full {
-            return Err("a store was started, although nothing has happened".into());
-        }
-        for computer in &self.computers {
-            self.counts.late_starts += computer.watch.late_starts;
+        self.check_end()?;
+        // From now on, nothing happens.
+        let before = (self.counts.messages, self.counts.store_starts);
+        self.run_for(MINUTE)?;
+        let is_waiting =
+            |c: &Computer<D>| !c.away.is_empty() || c.told.values().any(|t| t.host.is_some());
+        // Whoever was removed from one of two spaces still comes for its notice now and then.
+        let is_quiet = self.walls.is_empty()
+            && self.removed.is_empty()
+            && !self.computers.iter().any(is_waiting)
+            && !(0..self.computers.len()).any(|c| self.is_unaware(c));
+        self.run_for(40 * MINUTE)?;
+        let after = (self.counts.messages, self.counts.store_starts);
+        if is_quiet && before != after {
+            return Err(format!(
+                "it does not come to rest: {before:?}, then {after:?}"
+            ));
         }
         Ok(())
     }
 
-    fn pairs(&self) -> impl Iterator<Item = (usize, usize)> + use<> {
+    fn check_end(&mut self) -> Result {
         let count = self.computers.len();
-        (0..count).flat_map(move |one| (one + 1..count).map(move |other| (one, other)))
-    }
-
-    /// Both know each other, and at least one knows the right address and is not walled off.
-    fn can_meet(&self, (one, other): (usize, usize)) -> bool {
-        let lists = |a: usize, b: usize| {
-            let (a, b) = (&self.computers[a], &self.computers[b]);
-            a.watch.is_listed(b.key)
-        };
-        let reaches = |a: usize, b: usize| {
-            let known = self.computers[a].watch.addresses(self.computers[b].key);
-            let right = address(b, self.computers[b].contact);
-            !self.walls.contains(&(a, b)) && known.contains(&right)
-        };
-        lists(one, other) && lists(other, one) && (reaches(one, other) || reaches(other, one))
-    }
-
-    /// Whether one of them had no place for a while within the time of the longest pause. The
-    /// attempts of others can take the last one, even if they are refused by the other side.
-    fn was_full(&self, (one, other): (usize, usize)) -> bool {
-        let since = self.now - self.rules.longest_pause_ms - 2 * MINUTE;
-        let full = |c: usize| {
-            let places = &self.computers[c].places;
-            let before = places.partition_point(|&(at, _)| at <= since);
-            let relevant = &places[before.saturating_sub(1)..];
-            relevant.iter().any(|&(_, is_full)| is_full)
-        };
-        full(one) || full(other)
-    }
-
-    fn are_connected(&self, (one, other): (usize, usize)) -> Result<bool> {
-        let to = |a: usize, b: usize| {
-            let watch = &self.computers[a].watch;
-            let link = watch.open_link(self.computers[b].key)?;
-            Some(self.computers[a].ends[&link].0)
-        };
-        match (to(one, other), to(other, one)) {
-            (None, None) => Ok(false),
-            (a, b) if a == b => Ok(true),
-            // One side is still waiting for the end of it, because the other one has no place or
-            // does not know it.
-            _ if !self.can_meet((one, other)) || self.was_full((one, other)) => Ok(false),
-            (a, b) => Err(format!(
-                "{one} and {other} do not have the same connection: {a:?} and {b:?}"
-            )),
+        let mut contents = BTreeMap::new();
+        for (c, computer) in self.computers.iter_mut().enumerate() {
+            if !computer.orders.is_empty() || !computer.wishes.is_empty() {
+                return Err(format!("computer {c} still has something to do"));
+            }
+            if computer.links.used_bytes() > 0 {
+                return Err(format!("the service of {c} still holds messages"));
+            }
+            if computer.phase != Phase::Running {
+                computer.phase = Phase::Running;
+                computer.db.open()?;
+            }
+            for &space in computer.told.keys() {
+                if let Some(content) = computer.db.content(space)? {
+                    if let Some(stop) = content.stopped {
+                        return Err(format!("space {space} of {c} has stopped: {stop:?}"));
+                    }
+                    contents.insert((c, space), content);
+                }
+            }
+            let is_done =
+                computer.away.is_empty() && computer.told.values().all(|t| t.host.is_none());
+            let left = computer.db.leftovers()?;
+            if is_done && !left.is_empty() {
+                return Err(format!("computer {c} still has {left:?}"));
+            }
         }
-    }
-
-    fn check_equal(&self, one: usize, other: usize) -> Result {
-        for store in &self.computers[one].stores {
-            for (&space, state) in store.states.iter().filter(|(_, state)| !state.left) {
-                let stores = self.computers[other].stores.iter();
-                let partner = stores
-                    .filter(|other| other.id == store.id)
-                    .find_map(|other| {
-                        let state = other.states.get(&space).filter(|state| !state.left)?;
-                        Some((other.device, state))
-                    });
-                let Some((device, theirs)) = partner else {
+        for a in 0..count {
+            self.check_away(a)?;
+            self.check_knows_somebody(a)?;
+            for b in 0..count {
+                if a != b {
+                    self.check_pair(a, b, &contents)?;
+                }
+            }
+        }
+        for (&(space, id), &by) in &self.written {
+            let home = self.home(space);
+            let told = self.computers[by].told.get(&space);
+            let is_member = told.is_some_and(|told| !told.is_removed);
+            let was_heard = by == home || self.is_connected(by, home);
+            let Some(content) = contents
+                .get(&(home, space))
+                .filter(|_| is_member && was_heard)
+            else {
+                continue;
+            };
+            if self.is_member_at(home, by, space) && !content.ids.contains(&id) {
+                let own = contents.get(&(by, space));
+                if self.is_stranded(by, space) && own.is_some_and(|own| own.ids.contains(&id)) {
+                    self.counts.stranded += 1;
                     continue;
-                };
-                // Each has to know the contact of the other one there.
-                let lists = |a: usize, b: usize, device| {
-                    let watch = &self.computers[a].watch;
-                    let space = watch.spaces.get(&(store.id, space));
-                    let key = self.computers[b].key;
-                    let is_it = |p: &Partner| (p.connection(), p.device()) == (key, device);
-                    space.is_some_and(|space| space.partners.iter().any(is_it))
-                };
-                if lists(one, other, device)
-                    && lists(other, one, store.device)
-                    && self.have(space, state, 1) != self.have(space, theirs, 1)
-                {
-                    return Err(format!(
-                        "{one} and {other} have different contents of space {space}:\n{state:?}\n{theirs:?}"
-                    ));
                 }
+                return Err(format!("task {id} of {by} is gone from space {space}"));
             }
         }
         Ok(())
     }
 
-    /// Whoever was removed and can reach somebody who knows that was told.
-    fn check_removed(&self) -> Result {
-        for (c, computer) in self.computers.iter().enumerate() {
-            for store in &computer.stores {
-                for (&space, state) in store.states.iter().filter(|(_, state)| !state.left) {
-                    let versions = &self.members[space as usize];
-                    let last = versions.len() as u64;
-                    if versions[last as usize - 1].contains(&store.device) {
-                        continue;
-                    }
-                    for (o, other) in self.computers.iter().enumerate() {
-                        let knows = |s: &Store| {
-                            let known = s.states.get(&space);
-                            known.is_some_and(|known| known.version == last && !known.left)
-                        };
-                        let right = address(o, other.contact);
-                        let reaches = !self.walls.contains(&(c, o))
-                            && computer.watch.addresses(other.key).contains(&right);
-                        let is_full = self.was_full((c, o));
-                        if o != c && reaches && other.stores.iter().any(knows) && !is_full {
-                            return Err(format!(
-                                "{c} was not told by {o} that it was removed from {space}: {state:?}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-trait ConcatAll {
-    fn concat_all(&self) -> BTreeSet<DeviceKey>;
-}
-
-impl ConcatAll for [BTreeSet<DeviceKey>] {
-    fn concat_all(&self) -> BTreeSet<DeviceKey> {
-        self.iter().flatten().copied().collect()
-    }
-}
-
-// What is allowed.
-
-#[derive(Debug, Clone, PartialEq)]
-enum Note {
-    Dial(LinkId, ConnectionKey),
-    Up(LinkId, ConnectionKey),
-    End(LinkId),
-    /// It has ended because one side saves energy.
-    Rest(LinkId),
-    /// Everybody that the spaces list now.
-    Listed(BTreeMap<ConnectionKey, BTreeSet<Address>>),
-    Heard(ConnectionKey, Address),
-    Network,
-    Start(DatabaseId),
-    Opened(DatabaseId),
-    Ended(DatabaseId, bool),
-    /// A request to join was handed to a store.
-    Request,
-}
-
-/// Everything that has happened at a computer since its service has started. Slow and simple: each
-/// question is answered from the whole list.
-struct Watch {
-    rules: Rules,
-    notes: Vec<(u64, Note)>,
-    spaces: BTreeMap<(DatabaseId, u64), Space>,
-    guests: BTreeSet<(ConnectionKey, Voice)>,
-    messages: BTreeMap<MessageId, Held>,
-    /// Until when somebody could speak who is not listed anymore.
-    former: BTreeMap<(DatabaseId, DeviceKey), u64>,
-    late_starts: u64,
-}
-
-struct Held {
-    link: LinkId,
-    key: ConnectionKey,
-    cost: usize,
-    read: bool,
-    is_request: bool,
-    /// The stores that have it.
-    at: BTreeSet<DatabaseId>,
-    complete: bool,
-}
-
-/// How things are between two computers.
-#[derive(Debug, Default)]
-struct Relation {
-    listed: BTreeSet<Address>,
-    is_listed: bool,
-    heard: Option<(Address, u64)>,
-    failures: u32,
-    ended: Option<u64>,
-    /// One of both sides saves energy, and nobody has to try before.
-    rests_until: u64,
-    refreshed: Option<u64>,
-    /// Since when, or none during an attempt.
-    links: BTreeMap<LinkId, Option<u64>>,
-}
-
-impl Relation {
-    fn refresh(&mut self, rules: &Rules, at: u64) {
-        if self
-            .refreshed
-            .is_none_or(|last| last + rules.refresh_ms <= at)
-        {
-            self.refreshed = Some(at);
-            self.failures = 0;
-        }
-    }
-}
-
-impl Watch {
-    fn new(rules: Rules) -> Self {
-        Self {
-            rules,
-            notes: Vec::new(),
-            spaces: BTreeMap::new(),
-            guests: BTreeSet::new(),
-            messages: BTreeMap::new(),
-            former: BTreeMap::new(),
-            late_starts: 0,
-        }
+    /// Whether the one that has invited `c` was gone before it could tell the home how to reach `c`.
+    /// Then nobody else can, and the home does not recognize it.
+    fn is_stranded(&self, c: usize, space: u64) -> bool {
+        let home = &self.computers[self.home(space)].told[&space];
+        let host = self.hosts.get(&(c, space));
+        host.is_some_and(|host| !home.has(*host))
+            && !home.contacts.contains_key(&self.computers[c].device)
     }
 
-    fn note(&mut self, at: u64, note: Note) {
-        self.notes.push((at, note));
+    /// Whether `c` was removed, but has met nobody who can tell it. It goes on looking for them.
+    fn is_unaware(&self, c: usize) -> bool {
+        let told = self.computers[c].told.iter();
+        told.filter(|(_, told)| !told.is_removed)
+            .any(|(&space, _)| {
+                let home = self.home(space);
+                // The same for whoever cannot find the home.
+                !self.is_member_at(home, c, space) || (c != home && !self.is_connected(c, home))
+            })
     }
 
-    fn accepted(&mut self, at: u64, link: LinkId, key: ConnectionKey) {
-        self.note(at, Note::Up(link, key));
+    /// Whether `at` counts `c` as a member.
+    fn is_member_at(&self, at: usize, c: usize, space: u64) -> bool {
+        let told = self.computers[at].told.get(&space);
+        told.is_some_and(|told| told.has(self.computers[c].device))
     }
 
-    fn connected(&mut self, at: u64, link: LinkId) {
-        let key = self.notes.iter().find_map(|(_, note)| match note {
-            Note::Dial(other, key) if *other == link => Some(*key),
-            _ => None,
-        });
-        if self.all_links().contains_key(&link) {
-            self.note(at, Note::Up(link, key.expect("it was dialed")));
-        }
-    }
-
-    fn gone(&mut self, at: u64, link: LinkId) {
-        if self.all_links().contains_key(&link) {
-            self.note(at, Note::End(link));
-        }
-        self.forget_messages(link);
-    }
-
-    fn rested(&mut self, at: u64, link: LinkId) {
-        if self.all_links().contains_key(&link) {
-            self.note(at, Note::Rest(link));
-        }
-        self.forget_messages(link);
-    }
-
-    fn forget_messages(&mut self, link: LinkId) {
-        (self.messages).retain(|_, held| held.link != link || held.complete);
-    }
-
-    fn network(&mut self, at: u64) {
-        self.note(at, Note::Network);
-    }
-
-    fn heard(&mut self, at: u64, key: ConnectionKey, address: Address) {
-        self.note(at, Note::Heard(key, address));
-    }
-
-    fn store_opened(&mut self, at: u64, id: DatabaseId) {
-        self.note(at, Note::Opened(id));
-    }
-
-    fn store_ended(&mut self, at: u64, id: DatabaseId, crashed: bool) {
-        self.note(at, Note::Ended(id, crashed));
-        if crashed {
-            for held in self.messages.values_mut() {
-                held.at.remove(&id);
-            }
-        }
-    }
-
-    /// Whoever can start stores now.
-    fn speakers(&self) -> BTreeSet<(DatabaseId, DeviceKey)> {
-        let spaces = self.spaces.iter();
-        let listed = spaces.flat_map(|((id, _), space)| {
-            let partners = space.partners.iter();
-            partners.map(|partner| (*id, partner.device()))
-        });
-        let guests = self.guests.iter();
-        let guests = guests.map(|(_, voice)| (voice.database, voice.device));
-        listed.chain(guests).collect()
-    }
-
-    fn set_space(&mut self, at: u64, id: DatabaseId, number: u64, space: Option<Space>) {
-        let before = self.speakers().into_iter();
-        self.former.extend(before.map(|speaker| (speaker, at)));
-        match space {
-            Some(space) => self.spaces.insert((id, number), space),
-            None => self.spaces.remove(&(id, number)),
-        };
-        let mut listed: BTreeMap<ConnectionKey, BTreeSet<Address>> = BTreeMap::new();
-        for partner in self.spaces.values().flat_map(|space| &space.partners) {
-            let number = self.number_of(partner);
-            let (computer, _) = KNOWN.with_borrow(|known| {
-                let keys = &known.connections;
-                (keys.iter().position(|k| *k == partner.connection()), ())
-            });
-            let address = address(computer.expect("a known key"), number);
-            let all = listed.entry(partner.connection()).or_default();
-            all.insert(address);
-        }
-        self.note(at, Note::Listed(listed));
-        let spaces = &self.spaces;
-        self.guests.retain(|(_, voice)| {
-            let space = spaces.get(&(voice.database, voice.space));
-            space.is_some_and(|s| !s.removed.iter().any(|r| r.device == voice.device))
-        });
-    }
-
-    /// The number of the contact that a partner was made of.
-    fn number_of(&self, partner: &Partner) -> u64 {
-        KNOWN.with_borrow(|known| {
-            let mut all = known.contacts.iter();
-            let same = all.find(|(_, (_, other))| other == partner);
-            same.expect("made from a contact").0.2
+    fn is_connected(&self, a: usize, b: usize) -> bool {
+        self.open_conns().into_iter().any(|conn| {
+            let [one, other] = &self.conns[conn].ends;
+            let ends = [one.computer, other.computer];
+            // An attempt that has not arrived is no connection.
+            let is_open = !one.closed && !other.closed && other.link.is_some();
+            is_open && (ends == [a, b] || ends == [b, a])
         })
     }
 
-    fn offered(&mut self, message: MessageId, link: LinkId, bytes: u64) {
-        let key = self.all_links()[&link].0;
-        let held = Held {
-            link,
-            key,
-            cost: bytes as usize,
-            read: false,
-            is_request: false,
-            at: BTreeSet::new(),
-            complete: false,
-        };
-        self.messages.insert(message, held);
-    }
-
-    fn taken(&mut self, message: MessageId, id: DatabaseId) {
-        if let Some(held) = self.messages.get_mut(&message) {
-            held.at.remove(&id);
-            if held.at.is_empty() {
-                self.messages.remove(&message);
+    /// Joining and leaving are done if anybody can be reached who can help.
+    fn check_away(&self, c: usize) -> Result {
+        let computer = &self.computers[c];
+        for (space, (stage, host, helpers)) in &computer.away {
+            // Nobody answers anymore, and nobody says why.
+            let expires = self.expires.get(&(c, *space)).copied().unwrap_or(0);
+            if *stage == Stage::Asking && expires < self.now {
+                continue;
             }
-        }
-    }
-
-    /// All links that have not ended, with the time since they are open.
-    fn all_links(&self) -> BTreeMap<LinkId, (ConnectionKey, Option<u64>)> {
-        let mut links = BTreeMap::new();
-        for (at, note) in &self.notes {
-            match note {
-                Note::Dial(link, key) => drop(links.insert(*link, (*key, None))),
-                Note::Up(link, key) => drop(links.insert(*link, (*key, Some(*at)))),
-                Note::End(link) | Note::Rest(link) => drop(links.remove(link)),
-                _ => {}
-            }
-        }
-        links
-    }
-
-    fn open_link(&self, key: ConnectionKey) -> Option<LinkId> {
-        let links = self.all_links().into_iter();
-        let mut open = links.filter(|(_, (other, since))| *other == key && since.is_some());
-        open.next().map(|(link, _)| link)
-    }
-
-    fn is_open(&self, key: ConnectionKey) -> bool {
-        self.open_link(key).is_some()
-    }
-
-    fn listed(&self) -> BTreeMap<ConnectionKey, BTreeSet<Address>> {
-        let last = self.notes.iter().rev().find_map(|(_, note)| match note {
-            Note::Listed(listed) => Some(listed.clone()),
-            _ => None,
-        });
-        last.unwrap_or_default()
-    }
-
-    fn is_listed(&self, key: ConnectionKey) -> bool {
-        self.listed().contains_key(&key)
-    }
-
-    fn connected_partners(&self) -> usize {
-        let listed = self.listed();
-        let links = self.all_links();
-        let open = links.values().filter(|(_, since)| since.is_some());
-        open.filter(|(key, _)| listed.contains_key(key)).count()
-    }
-
-    fn has_device(&self, key: ConnectionKey, device: DeviceKey) -> bool {
-        let mut partners = self.spaces.values().flat_map(|space| &space.partners);
-        partners.any(|p| (p.connection(), p.device()) == (key, device))
-    }
-
-    fn addresses(&self, key: ConnectionKey) -> BTreeSet<Address> {
-        let relation = self.relation(key);
-        let heard = relation.heard.map(|(address, _)| address);
-        relation.listed.into_iter().chain(heard).collect()
-    }
-
-    /// Somebody is missing whose address is known.
-    fn waits_for_somebody(&self) -> bool {
-        let mut keys = self.listed().into_keys();
-        keys.any(|key| !self.is_open(key) && !self.addresses(key).is_empty())
-    }
-
-    /// Go through everything that has happened with one computer.
-    fn relation(&self, key: ConnectionKey) -> Relation {
-        let mut now = Relation::default();
-        for &(at, ref note) in &self.notes {
-            match note {
-                Note::Listed(listed) => match listed.get(&key) {
-                    Some(addresses) => {
-                        now.is_listed = true;
-                        if !addresses.is_subset(&now.listed) {
-                            now.refresh(&self.rules, at);
-                        }
-                        now.listed.clone_from(addresses);
-                    }
-                    None => {
-                        let links = std::mem::take(&mut now.links);
-                        now = Relation {
-                            links,
-                            ..Relation::default()
-                        };
-                    }
-                },
-                Note::Heard(other, address) if *other == key && now.is_listed => {
-                    let is_new = now.heard.is_none_or(|(known, last)| {
-                        known != *address || last + self.rules.lost_ms <= at
-                    });
-                    now.heard = Some((*address, at));
-                    if is_new {
-                        now.refresh(&self.rules, at);
-                    }
-                }
-                Note::Network => {
-                    now.heard = None;
-                    now.failures = 0;
-                }
-                Note::Dial(link, other) if *other == key => drop(now.links.insert(*link, None)),
-                Note::Up(link, other) if *other == key => {
-                    now.links.insert(*link, Some(at));
-                }
-                Note::Rest(link) => {
-                    if now.links.remove(link).is_some() {
-                        // It is no failure, but nobody comes back in the same second.
-                        now.failures = 0;
-                        now.ended = Some(at);
-                        now.rests_until = at + self.rules.rest_ms * 5 / 4;
-                    }
-                }
-                Note::End(link) => {
-                    let Some(since) = now.links.remove(link) else {
-                        continue;
-                    };
-                    if now.is_listed && !now.links.values().any(Option::is_some) {
-                        let healthy = since.is_some_and(|s| at - s >= self.rules.healthy_ms);
-                        now.failures = if healthy { 1 } else { now.failures + 1 };
-                        now.ended = Some(at);
-                    }
-                }
-                _ => {}
-            }
-        }
-        now
-    }
-
-    /// The pause without its random part.
-    fn pause(&self, first: u64, failures: u32) -> u64 {
-        let mut pause = first;
-        for _ in 1..failures {
-            pause = (pause * 2).min(self.rules.longest_pause_ms * 4 / 5);
-        }
-        pause
-    }
-
-    /// Which stores may get this message of whoever has this key.
-    fn may_get(&self, now: u64, key: ConnectionKey, wire: &WireMessage) -> BTreeSet<DatabaseId> {
-        let may = |(&(id, number), space): (&(DatabaseId, u64), &Space)| {
-            let voice = Voice {
-                database: id,
-                space: number,
-                device: wire.from,
+            let devices = host
+                .iter()
+                .map(|host| host.device)
+                .chain(helpers.keys().copied());
+            let mut others = devices.filter_map(|device| self.at(device));
+            let left = Stage::Leaving { is_deleted: true };
+            let is_host = |other: usize| {
+                let device = self.computers[other].device;
+                host.as_ref().is_some_and(|host| host.device == device)
             };
-            let mut partners = space.partners.iter();
-            let speaks = partners.any(|p| (p.connection(), p.device()) == (key, wire.from))
-                || self.guests.contains(&(key, voice));
-            let is_meant = match &wire.message {
-                Message::JoinRequest(request) => {
-                    return (request.space == number
-                        && request.cert.device == wire.from
-                        && space.invited_until.is_some_and(|until| until > now))
-                    .then_some(id);
-                }
-                Message::RemovedNotice(notice) => notice.space == number,
-                message => message
-                    .space_tag()
-                    .is_some_and(|tag| space.tags.contains(&tag)),
-            };
-            (speaks && is_meant).then_some(id)
-        };
-        self.spaces.iter().filter_map(may).collect()
-    }
-
-    /// Look at what the rules want to do.
-    fn check(&mut self, now: u64, actions: &[Action], links: &Links) -> Result {
-        for action in actions {
-            match action {
-                Action::Dial {
-                    link,
-                    to,
-                    addresses,
-                } => {
-                    self.check_dial(now, *to, addresses)?;
-                    self.note(now, Note::Dial(*link, *to));
-                }
-                Action::Rest(link) => self.rested(now, *link),
-                Action::Close(link) => {
-                    // One that lost against another connection was not a failure. So this must be
-                    // known before it is written down that it has ended.
-                    if self.all_links().contains_key(link) {
-                        self.note(now, Note::End(*link));
-                    }
-                    self.forget_messages(*link);
-                    let guest = |key| self.open_link(key).is_some();
-                    let gone: Vec<_> = (self.guests.iter())
-                        .filter(|(key, _)| !guest(*key))
-                        .copied()
-                        .collect();
-                    for one in gone {
-                        self.guests.remove(&one);
-                        let (_, voice) = one;
-                        self.former.insert((voice.database, voice.device), now);
-                    }
-                }
-                Action::Start(id) => {
-                    self.check_start(now, *id)?;
-                    self.note(now, Note::Start(*id));
-                }
-                Action::Read(message) => {
-                    let held = self.messages.get_mut(message);
-                    held.ok_or("reads a message that is gone")?.read = true;
-                }
-                Action::Deliver { message, database } => {
-                    let held = self.messages.get_mut(message).ok_or("it is gone")?;
-                    held.at.insert(*database);
-                    held.complete = true;
-                    if held.is_request {
-                        self.note(now, Note::Request);
-                    }
-                }
-                Action::Drop(message) => drop(self.messages.remove(message)),
-                Action::Send { link, .. } => {
-                    if !self.all_links().contains_key(link) {
-                        return Err(format!("sends something to {link:?}, which is gone"));
-                    }
-                }
-                Action::Refuse(_) | Action::Refused(_) | Action::Reached(_) | Action::Lost(_) => {}
-            }
-        }
-        // More than what is counted here may be in use: small ones count as more, and messages that
-        // wait for a store are not known here.
-        let used = |held: &&Held| held.read;
-        let used: usize = self.messages.values().filter(used).map(|h| h.cost).sum();
-        if used > links.used_bytes() || links.used_bytes() > self.rules.all_bytes {
-            return Err(format!("{used} bytes used, {} known", links.used_bytes()));
-        }
-        let mut each: BTreeMap<ConnectionKey, usize> = BTreeMap::new();
-        for held in self.messages.values().filter(used_by) {
-            *each.entry(held.key).or_default() += held.cost;
-        }
-        if each.values().any(|&used| used > self.rules.partner_bytes) {
-            return Err("one partner uses too much".into());
-        }
-        Ok(())
-    }
-
-    fn check_dial(&self, now: u64, to: ConnectionKey, addresses: &[Address]) -> Result {
-        let relation = self.relation(to);
-        if !relation.is_listed {
-            return Err("connects to somebody who is not listed".into());
-        }
-        if !relation.links.is_empty() {
-            return Err("connects twice".into());
-        }
-        let known = self.addresses(to);
-        if addresses.is_empty() || !addresses.iter().all(|a| known.contains(a)) {
-            return Err(format!("uses {addresses:?} instead of {known:?}"));
-        }
-        let listed = self.listed();
-        let links = self.all_links();
-        let keys: BTreeSet<_> = links.values().map(|(key, _)| *key).collect();
-        if keys.iter().filter(|key| listed.contains_key(key)).count() >= self.rules.connections {
-            return Err("has no place for another connection".into());
-        }
-        if let Some(ended) = relation.ended {
-            let pause = self.pause(self.rules.pause_ms, relation.failures);
-            if now < ended + pause {
+            let helper = others.find(|&other| {
+                let told = self.computers[other].told.get(space);
+                self.can_reach(c, other)
+                    && told.is_some_and(|told| {
+                        !told.is_removed
+                            && (*stage != left || self.can_let_go(told, c, is_host(other)))
+                    })
+            });
+            // An owner who is not the home has to reach it first.
+            let waits = helper.is_some_and(|helper| {
+                let home = self.home(*space);
+                helper != home && !self.is_connected(helper, home)
+            });
+            if let Some(helper) = helper.filter(|_| !waits) {
                 return Err(format!(
-                    "the pause after {} failures was only {} ms",
-                    relation.failures,
-                    now - ended
+                    "{c} is still at {stage:?} of {space}, and can reach {helper}"
                 ));
             }
         }
         Ok(())
     }
 
-    fn check_start(&mut self, now: u64, id: DatabaseId) -> Result {
-        let mut crashes = 0;
-        let (mut runs, mut ended, mut opened) = (false, None, None);
-        let mut starts = Vec::new();
-        for &(at, ref note) in &self.notes {
-            match note {
-                Note::Start(other) if *other == id => {
-                    starts.push(at);
-                    runs = true;
-                    opened = None;
-                }
-                Note::Opened(other) if *other == id => {
-                    runs = true;
-                    opened = Some(at);
-                }
-                Note::Ended(other, crashed) if *other == id => {
-                    runs = false;
-                    let healthy = opened.is_some_and(|o| at - o >= self.rules.healthy_ms);
-                    crashes = match (crashed, healthy) {
-                        (false, _) => 0,
-                        (true, true) => 1,
-                        (true, false) => crashes + 1,
-                    };
-                    ended = Some(at);
-                }
-                _ => {}
-            }
+    /// Whether a computer knows who comes to leave, and has an answer.
+    fn can_let_go(&self, told: &Told, c: usize, is_host: bool) -> bool {
+        let device = self.computers[c].device;
+        if told.has(device) {
+            // To the one that has invited it, it can show its invitation again.
+            told.contacts.contains_key(&device) || is_host
+        } else {
+            told.notices.contains_key(&device) && told.known.contains(&device)
         }
-        if runs {
-            return Err("starts a store that runs".into());
-        }
-        let pause = self.pause(self.rules.start_ms, crashes);
-        if crashes > 0 && ended.is_some_and(|ended| now < ended + pause) {
-            return Err(format!("starts a store too early after {crashes} crashes"));
-        }
-        self.late_starts += u64::from(crashes > 0);
-        let recent = starts.iter().filter(|at| **at + self.rules.start_ms > now);
-        let former = self.former.iter();
-        let former = former.filter(|(_, at)| **at + self.rules.start_ms > now);
-        let mut devices = self.speakers();
-        devices.extend(former.map(|(speaker, _)| *speaker));
-        devices.retain(|(other, _)| *other == id);
-        // All requests to join count as one.
-        if recent.count() > devices.len() + 1 {
-            return Err("starts a store too often".into());
-        }
-        Ok(())
     }
 
-    /// Whatever must hold at any time.
-    fn check_all(&self, now: u64) -> Result {
-        let listed = self.listed();
-        let links = self.all_links();
-        let mut open = BTreeSet::new();
-        for (key, since) in links.values() {
-            let Some(since) = since else {
+    fn check_pair(
+        &mut self,
+        a: usize,
+        b: usize,
+        contents: &BTreeMap<(usize, u64), crate::net_store::Content>,
+    ) -> Result {
+        for space in 1..=self.spaces {
+            let (one, other) = (
+                self.computers[a].told.get(&space),
+                self.computers[b].told.get(&space),
+            );
+            let (Some(one), Some(other)) = (one, other) else {
                 continue;
             };
-            if !open.insert(*key) {
-                return Err("two connections with the same computer".into());
+            if other.is_removed {
+                continue;
             }
-            let is_guest = self.guests.iter().any(|(guest, _)| guest == key);
-            let longest = self.rules.silent_ms + self.rules.answer_ms + self.rules.message_ms;
-            if !listed.contains_key(key) && !is_guest && since + longest < now {
-                return Err("a stranger stays".into());
-            }
-        }
-        if self.connected_partners() > self.rules.connections {
-            return Err("too many connections".into());
-        }
-        let is_request = |(at, note): &&(u64, Note)| *note == Note::Request && at + MINUTE > now;
-        let requests = self.notes.iter().filter(is_request).count();
-        if requests > self.rules.requests_per_minute {
-            return Err(format!("{requests} requests to join in a minute"));
-        }
-        // Whoever can be reached is tried in time. Others can take the places in between.
-        if self.rules.connections >= 6 {
-            for &key in listed.keys() {
-                let relation = self.relation(key);
-                let pause = self.pause(self.rules.pause_ms, relation.failures);
-                let latest = relation.ended.map_or(0, |ended| ended + pause + pause / 4);
-                let latest = latest.max(relation.rests_until);
-                if relation.links.is_empty() && !self.addresses(key).is_empty() && latest < now {
+            let (a_counts, b_counts) = (
+                self.is_member_at(b, a, space),
+                self.is_member_at(a, b, space),
+            );
+            let can_meet = self.can_meet(a, b);
+            if !a_counts {
+                let device = self.computers[a].device;
+                let by = other
+                    .notices
+                    .get(&device)
+                    .filter(|_| other.known.contains(&device));
+                let me = identity(a).person();
+                let believes = |by: &PersonKey| {
+                    let is_owner = |m: &Member| m.person == *by && m.role.is_owner();
+                    *by == me || one.members.iter().any(is_owner)
+                };
+                if by.is_some_and(|by| !believes(by)) {
+                    self.counts.unbelieved += 1;
+                } else if !one.is_removed && by.is_some() && self.can_reach(a, b) {
                     return Err(format!(
-                        "nobody was tried since {latest} ms, after {} failures",
-                        relation.failures
+                        "{a} does not know that it was removed from {space}, and can reach {b}"
                     ));
+                }
+                continue;
+            }
+            if one.is_removed || !b_counts || a > b {
+                continue;
+            }
+            if !can_meet {
+                self.counts.apart += 1;
+                continue;
+            }
+            if !self.is_connected(a, b) {
+                return Err(format!("{a} and {b} could be connected for space {space}"));
+            }
+            // They can be connected because of another space, and nobody has introduced them in this one.
+            let knows = |told: &Told, other: usize| {
+                let device = self.computers[other].device;
+                let is_host = told.host.as_ref().is_some_and(|host| host.device == device);
+                is_host || told.contacts.contains_key(&device)
+            };
+            if !knows(one, b) || !knows(other, a) {
+                self.counts.apart += 1;
+                continue;
+            }
+            self.counts.connected_pairs += 1;
+            let (Some(one), Some(other)) = (contents.get(&(a, space)), contents.get(&(b, space)))
+            else {
+                return Err(format!("{a} or {b} does not have space {space}"));
+            };
+            let log = |have: &Have| (have.log_number, have.log_hash, have.row_hash, have.epoch);
+            if log(&one.have) != log(&other.have) || one.have.contacts != other.have.contacts {
+                return Err(format!(
+                    "{a} and {b} differ in {space}:\n{:?}\n{:?}",
+                    one.have, other.have
+                ));
+            }
+            let home = self.home(space);
+            if a == home || b == home {
+                for (c, content) in [(a, one), (b, other)] {
+                    if content.waiting > 0 || content.own_last != content.confirmed {
+                        return Err(format!("changes of {c} still wait in {space}: {content:?}"));
+                    }
+                }
+                if one.rows != other.rows {
+                    return Err(format!("{a} and {b} have different rows in {space}"));
                 }
             }
         }
@@ -2450,20 +1932,71 @@ impl Watch {
     }
 }
 
-fn used_by(held: &&Held) -> bool {
-    held.read
+/// Whether only members may read it.
+fn is_content(wire: &WireMessage) -> bool {
+    matches!(
+        wire.message,
+        Message::Have(_)
+            | Message::Changes(_)
+            | Message::Entries(_)
+            | Message::KeyWrap(_)
+            | Message::Contacts(_)
+            | Message::SnapshotPart(_)
+    )
+}
+
+fn short(message: &Message) -> String {
+    match message {
+        Message::Have(have) => {
+            let seen: Vec<u64> = have.seen.values().copied().collect();
+            let contacts = have.contacts.len();
+            format!(
+                "Have {} {:?} epoch {}, {contacts} contacts",
+                have.log_number, seen, have.epoch
+            )
+        }
+        Message::Changes(changes) => format!("Changes from {}", changes.envelopes[0].number),
+        Message::Entries(entries) => format!("Entries from {}", entries.batches[0].first_number),
+        Message::KeyWrap(_) => "KeyWrap".into(),
+        Message::JoinRequest(request) if request.is_look => "Look".into(),
+        Message::JoinRequest(_) => "JoinRequest".into(),
+        Message::JoinResponse(response) => format!("{:?}", response.status),
+        Message::RemovedNotice(_) => "RemovedNotice".into(),
+        Message::Contacts(contacts) => format!("{} Contacts", contacts.contacts.len()),
+        Message::SnapshotRequest(request) => format!("SnapshotRequest {}", request.from),
+        Message::SnapshotPart(part) => format!("SnapshotPart {} of {}", part.from, part.total),
+        Message::Preview(_) => "Preview".into(),
+        Message::LeaveRequest(_) => "LeaveRequest".into(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn random_runs() {
+    fn runs(kind: StoreKind, seeds: u64) -> Counts {
         let mut counts = Counts::default();
-        for seed in 1..=60 {
-            run(seed, &mut counts).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
+        for seed in 1..=seeds {
+            run(kind, seed, &mut counts).unwrap_or_else(|err| panic!("seed {seed}: {err}"));
         }
-        assert!(counts.connected_pairs > 0, "{counts:?}");
+        counts
+    }
+
+    #[test]
+    fn random_runs_in_memory() {
+        let counts = runs(StoreKind::Memory, 40);
+        assert!(
+            counts.joined > 0 && counts.connected_pairs > 0,
+            "{counts:?}"
+        );
+    }
+
+    #[test]
+    fn random_runs_with_real_stores() {
+        let counts = runs(StoreKind::Fdb, 5);
+        assert!(
+            counts.joined > 0 && counts.connected_pairs > 0,
+            "{counts:?}"
+        );
     }
 }

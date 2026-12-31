@@ -1,14 +1,16 @@
-//! Connects to other devices and sends them small messages, for `tests/net/node.sh`.
+//! Connects to other devices and sends them small messages, for `tests/net/node.sh` and
+//! `tests/net/setup.sh`.
 //!
 //! ```text
 //! node <own number> <run for seconds> <port> <announce or quiet> <number of a partner>[@<address>]...
 //! ```
 //!
-//! Partners are found by their announcements, or at the address if there is one.
+//! Partners are found by their announcements, or at the address if there is one. At the end, it says
+//! who was not reachable all the time.
 //!
 //! **It can announce itself in every local network,** so run it only in a test network.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -77,6 +79,7 @@ async fn main() {
     });
     let hello = WireMessage::sign(&device(own), hello);
     let mut connected: HashMap<Voice, u64> = HashMap::new();
+    let mut never_reached: BTreeSet<u8> = names.values().copied().collect();
     let mut pulse = tokio::time::interval(Duration::from_millis(100));
     let end = tokio::time::sleep(Duration::from_secs(seconds.parse().expect("seconds")));
     tokio::pin!(end);
@@ -96,6 +99,7 @@ async fn main() {
             Event::Reached(voice) => {
                 // Counts from the start again, also if this one replaces another connection.
                 connected.insert(voice, 0);
+                never_reached.remove(&names[&voice.device]);
                 println!("reached {} after {time} ms", names[&voice.device]);
             }
             Event::Lost(voice) => {
@@ -126,6 +130,12 @@ async fn main() {
             }
             event => println!("{event:?} after {time} ms"),
         }
+    }
+    for name in never_reached {
+        println!(
+            "not reachable {name} after {} ms",
+            start.elapsed().as_millis()
+        );
     }
     node.close().await;
 }

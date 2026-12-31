@@ -17,7 +17,7 @@ use fdb::{
 use crate::apply::Refusal;
 use crate::change::{decode_effect, encode_effect};
 use crate::contact::Contact;
-use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag, X25519Public};
+use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag, X25519Public};
 use crate::envelope::HomeCheckpoint;
 use crate::errors::{Error, Result, Stop, committed};
 use crate::governance::{DeviceRecord, LogPayload, Role};
@@ -93,6 +93,8 @@ struct OwnTables {
     new_keys: Ids,
     /// `(space, device, notice)`
     removals: Ids,
+    /// `(space, device, connection)`
+    removed_keys: Ids,
     /// `(space, device, contact)`
     contacts: Ids,
     /// `(space, record)`, for spaces that are not here, see [`crate::outside`]
@@ -282,6 +284,16 @@ impl FdbStore {
                     ("space", DataType::UInt64),
                     ("device", DataType::VarBytes),
                     ("notice", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            removed_keys: open_own(
+                &db,
+                "frt_removed_keys",
+                &[
+                    ("space", DataType::UInt64),
+                    ("device", DataType::VarBytes),
+                    ("connection", DataType::VarBytes),
                 ],
                 2,
             )?,
@@ -539,6 +551,7 @@ impl FdbStore {
             self.own.invites,
             self.own.new_keys,
             self.own.removals,
+            self.own.removed_keys,
             self.own.contacts,
             self.own.refused,
             self.own.space,
@@ -1307,6 +1320,10 @@ impl<'a> FdbTx<'a> {
             let key = [UInt64(self.space), VarBytes(device.0.into())];
             self.put_values(own.removals, &key, vec![VarBytes(notice.encode())])?;
         }
+        for (device, connection) in &records.removed_keys {
+            let key = [UInt64(self.space), VarBytes(device.0.into())];
+            self.put_values(own.removed_keys, &key, vec![VarBytes(connection.0.into())])?;
+        }
         for (device, contact) in &records.contacts {
             let key = [UInt64(self.space), VarBytes(device.0.into())];
             match contact {
@@ -1529,6 +1546,12 @@ impl Tx for FdbTx<'_> {
     fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
         self.of_devices(self.store.own.removals, "frt_removals", |bytes| {
             RemovedNotice::decode(bytes).ok()
+        })
+    }
+
+    fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>> {
+        self.of_devices(self.store.own.removed_keys, "frt_removed_keys", |bytes| {
+            bytes32(bytes).map(ConnectionKey)
         })
     }
 

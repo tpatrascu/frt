@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use fdb::CancelToken;
 use frt_sync::contact::Contact;
-use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
+use frt_sync::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
 use frt_sync::errors::{Error, Result};
 use frt_sync::governance::{DeviceRecord, Role};
 use frt_sync::message::RemovedNotice;
@@ -165,6 +165,10 @@ impl<T: Tx> Tx for Seen<'_, T> {
 
     fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
         self.all.removals()
+    }
+
+    fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>> {
+        self.all.removed_keys()
     }
 
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {

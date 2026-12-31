@@ -665,6 +665,65 @@ fn a_store_that_has_ended_starts_for_a_message_and_ends_again() {
     same(&sides);
 }
 
+/// The service sees messages of strangers, so it is the first one that could be taken over. It may
+/// ask for stores all the time, but a store that crashes still gets its pauses, and nobody else has
+/// to wait for the broker.
+#[test]
+fn a_service_that_was_taken_over_cannot_start_stores_all_the_time() {
+    // A broker that is busy with nothing but requests does not answer this test either.
+    let test = thread::spawn(ask_all_the_time);
+    let end = Instant::now() + Duration::from_secs(60);
+    while !test.is_finished() {
+        assert!(Instant::now() < end, "the broker has no time for anybody");
+        thread::sleep(Duration::from_millis(10));
+    }
+    test.join().unwrap();
+}
+
+fn ask_all_the_time() {
+    let [side, _other] = two_sides("hostile");
+    let paths = BrokerPaths {
+        sync_bin: env!("CARGO_BIN_EXE_frt-hostile-sync").into(),
+        sync_stdio: StdioMode::Piped,
+        ..Home::paths()
+    };
+    let times = Times {
+        stores: Rules {
+            idle: Duration::from_millis(500),
+            pause: Duration::from_secs(1),
+            ..Rules::default()
+        },
+        ..times()
+    };
+    let b = Broker::open_with(&side.home.0, paths, times, None).unwrap();
+    // Without the service, it would have ended after half a second, and stayed so. It can still end for
+    // a moment, but is needed again at once.
+    until(|| phase(&b, &side) == Phase::Running);
+    thread::sleep(Duration::from_secs(1));
+    until(|| phase(&b, &side) == Phase::Running);
+
+    let name = frt_package::format_hex_32(&side.db);
+    let (mut kills, mut slowest) = (0, Duration::ZERO);
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(12) {
+        let asked = Instant::now();
+        let status = b.store_status(side.db).unwrap();
+        slowest = slowest.max(asked.elapsed());
+        if status.phase == Phase::Running && kill(b.store_pid(&name)) {
+            kills += 1;
+            until(|| phase(&b, &side) != Phase::Running);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    // At once, and then after 1, 2, 4 and 8 seconds.
+    assert!((3..=5).contains(&kills), "{kills} starts");
+    // If it was busy with the requests, it would not answer within 5 s.
+    assert!(slowest < Duration::from_secs(2), "{slowest:?}");
+    // It was there all the time.
+    assert!(b.sync_pid().is_some());
+    b.shutdown();
+}
+
 // Joining and leaving over the network.
 
 const REACHED: Duration = Duration::from_secs(20);

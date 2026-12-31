@@ -386,7 +386,7 @@ mod tests {
 
     use super::*;
     use crate::contact::Contact;
-    use crate::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
+    use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
     use crate::errors::Error;
     use crate::governance::{DeviceRecord, Role};
     use crate::message::RemovedNotice;
@@ -701,6 +701,10 @@ mod tests {
         }
 
         fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+            unreachable!()
+        }
+
+        fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>> {
             unreachable!()
         }
 

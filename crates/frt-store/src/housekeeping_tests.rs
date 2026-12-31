@@ -2,14 +2,15 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fdb::ExecBatch;
+use fdb::{CancelToken, ExecBatch};
 use frt_sync::schema::ColumnType;
 use frt_sync::value::Value;
 
+use crate::answer::Answer;
 use crate::app::{App, Package, Query};
 use crate::batch::{BatchStep, ChangeBatch, MAX_ROWS, Reject, RowStep, Submitted};
 use crate::errors::Error;
@@ -23,6 +24,9 @@ use crate::test_store::{Logged, TempDir, ask, crash_copy, open_with, queries, re
 use crate::write_tests::{
     APP, OTHER, SESSION, Test, all, content, delete, done, editor, insert, patient, text, update,
 };
+
+/// So often, an index is dropped while others read with it.
+const DROPS: usize = 300;
 
 fn fast() -> Settings {
     Settings {
@@ -314,6 +318,56 @@ fn an_index_is_dropped_while_a_query_is_open() {
     quiet(store);
     assert!(pages() > kept, "{} of {kept}", pages());
     assert_eq!(store.housekeeping().last_error, None);
+}
+
+/// fdb looks whether a statement can still be used, and only then takes its indexes. One that is
+/// dropped in between must not become a fault that the app sees.
+#[test]
+fn a_query_does_not_notice_that_its_index_is_dropped_just_now() {
+    let test = Test::with(&all(), patient());
+    let store = &test.store;
+    many_tasks(store, 2_000);
+    // It takes the index once for each part, so there is a lot of time in between.
+    let parts = (1..=30).map(|n| format!("SELECT id FROM tasks WHERE title = 'Task {n}'"));
+    let sql = parts.collect::<Vec<_>>().join(" UNION ALL ");
+    let sql = queries(&[&sql]);
+    let index = &names(&["2"])[0];
+    let never = CancelToken::new();
+    let app = store.open_app(APP, &sql).unwrap();
+    let over = AtomicBool::new(false);
+    let asked = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                while !over.load(Ordering::Acquire) {
+                    match ask(&app, 0, &[]) {
+                        // Somebody else may have all the places.
+                        Ok(_) | Err(Answer::Busy) => {}
+                        Err(err) => {
+                            over.store(true, Ordering::Release);
+                            panic!("{err:?}: {:?}", test.logged.take());
+                        }
+                    }
+                    asked.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        for _ in 0..DROPS {
+            if over.load(Ordering::Acquire) {
+                break;
+            }
+            store.own().create_index(index, &never).unwrap();
+            let begin = asked.load(Ordering::Relaxed);
+            while asked.load(Ordering::Relaxed) < begin + 4 && !over.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            while !store.own().drop_index(index).unwrap() {
+                std::thread::yield_now();
+            }
+        }
+        over.store(true, Ordering::Release);
+    });
+    assert_eq!(test.logged.take(), [] as [String; 0]);
 }
 
 /// Everything happens all the time, and nobody notices.

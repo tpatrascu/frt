@@ -396,8 +396,10 @@ pub fn admission<T: Tx>(
     }
     // Always the current key, since the epoch can have changed after an earlier answer.
     let epoch = meta.epoch;
-    let record = (tx.epochs()?.remove(&epoch))
-        .ok_or_else(|| Error::Device(format!("waiting for epoch {epoch} key before inviting")))?;
+    let Some(record) = tx.epochs()?.remove(&epoch) else {
+        // The entry with the new epoch is here, and its key is still on the way.
+        return Ok(Admission::Answer(response(JoinStatus::WaitingForHome)));
+    };
     Ok(Admission::Key(KeyFor {
         epoch,
         key: record.key,

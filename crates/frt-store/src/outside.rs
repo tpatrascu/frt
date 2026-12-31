@@ -68,6 +68,8 @@ pub struct Host {
     pub device: DeviceKey,
     pub connection: ConnectionKey,
     pub addresses: Vec<Address>,
+    /// It has let this device in already.
+    pub has_joined: bool,
 }
 
 /// What others see of a space here.
@@ -159,11 +161,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
 }
 
-fn host_of(invitation: &Invitation) -> Host {
+fn host_of(invitation: &Invitation, has_joined: bool) -> Host {
     Host {
         device: invitation.owner_device,
         connection: invitation.connection,
         addresses: invitation.addresses.clone(),
+        has_joined,
     }
 }
 
@@ -428,7 +431,7 @@ fn handle(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, order: Order)
             // It knows this device already, so there is no invitation anymore.
             Some(State::Join(join)) if join.is_here => known_by_host(sync, spaces, number),
             Some(State::Look(_) | State::Join(_)) => end(sync, spaces, number, Stage::Refused),
-            Some(State::Leave { .. }) => has_left(sync, spaces, number),
+            Some(State::Leave { .. }) => leave_without_invitation(sync, spaces, number),
             _ => {}
         },
         Order::Message(number, wire) => on_message(sync, spaces, number, &wire),
@@ -481,7 +484,20 @@ fn end(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, number: u64, sta
 }
 
 /// The device that has invited this one can recognize it from now on.
+///
+/// It stays the host until its own contact is here. Otherwise this device would know nobody in the
+/// space, and end every connection that somebody else begins.
 fn known_by_host(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, number: u64) {
+    if let Some(space) = spaces.get_mut(&number)
+        && let State::Join(join) = &mut space.state
+        && !sync.has_contact(number, join.invitation.owner_device)
+    {
+        // It listens to this device, and sends its contact once it hears what is here.
+        join.is_accepted = true;
+        let host = join.invitation.owner_device;
+        space.note(sync, number);
+        return sync.meet(number, host);
+    }
     if let Some(space) = spaces.get_mut(&number)
         && let Err(err) = sync.own().set_outside(number, None)
     {
@@ -494,6 +510,19 @@ fn known_by_host(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, number
     });
     lock(&sync.outside().shared).seen.remove(&number);
     sync.has_moved_in(number, host);
+}
+
+/// The invitation of a device that leaves is not valid anymore. That says nothing about whether it is
+/// still a member: the other side refuses it too once it recognizes the device by itself. Only a
+/// notice is an answer, so ask for that.
+fn leave_without_invitation(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, number: u64) {
+    if let Some(space) = spaces.get_mut(&number)
+        && let State::Leave { is_accepted, .. } = &mut space.state
+        && !*is_accepted
+    {
+        *is_accepted = true;
+        space.ask(sync, number);
+    }
 }
 
 /// Nobody counts this device as a member anymore.
@@ -542,7 +571,7 @@ fn on_message(
             }
         }
         (State::Leave { leaving, .. }, Message::RemovedNotice(notice)) => {
-            if leaving.is_done_by(notice) {
+            if leaving.is_done_through(wire.from, notice) {
                 has_left(sync, spaces, number);
             }
         }
@@ -557,8 +586,7 @@ fn on_message(
             let host = leaving.invitation.as_ref().map(|i| i.owner_device);
             match response.status {
                 _ if host != Some(wire.from) => {}
-                // Without an invitation for this device, it is not a member there either.
-                JoinStatus::Refused => has_left(sync, spaces, number),
+                JoinStatus::Refused => leave_without_invitation(sync, spaces, number),
                 JoinStatus::Accepted => {
                     *is_accepted = true;
                     space.ask(sync, number);
@@ -657,11 +685,11 @@ impl Space {
         let mut waits = false;
         let stage = match &self.state {
             State::Look(invitation) => {
-                host = Some(host_of(invitation));
+                host = Some(host_of(invitation, false));
                 Stage::Asking
             }
             State::Join(join) => {
-                host = Some(host_of(&join.invitation));
+                host = Some(host_of(&join.invitation, join.is_here));
                 waits = join.is_here && !join.is_accepted;
                 tag = join.receiver.as_ref().map(|r| r.request().space_tag);
                 match &join.receiver {
@@ -681,7 +709,7 @@ impl Space {
                 is_deleted,
                 ..
             } => {
-                host = leaving.invitation.as_ref().map(host_of);
+                host = leaving.invitation.as_ref().map(|i| host_of(i, true));
                 let all = leaving.helpers.iter();
                 helpers = all
                     .map(|helper| (helper.device(), helper.clone()))

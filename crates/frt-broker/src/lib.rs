@@ -48,7 +48,7 @@ pub mod shell_proto {
 
 /// What the sync service says.
 #[allow(clippy::all, dead_code)]
-pub(crate) mod sync_proto {
+pub mod sync_proto {
     include!(concat!(env!("OUT_DIR"), "/ipc_sync.rs"));
 }
 

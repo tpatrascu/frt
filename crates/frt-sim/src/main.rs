@@ -15,10 +15,14 @@ mod hostile;
 mod ipc;
 mod ipc_fixtures;
 mod ipc_runs;
+mod links;
 mod live;
 mod live_link;
 mod memory;
 mod net;
+mod net_hostile;
+mod net_memory;
+mod net_store;
 mod reference;
 mod rng;
 mod run;
@@ -38,7 +42,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|net|flow] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|net-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|links|net|flow] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -54,6 +58,8 @@ enum Test {
     OldCopies,
     /// Automated hostile-member security suite covering `frt_sync.md` section 12.
     SyncHostile,
+    /// Hostile partners and a hostile sync service, with real connections and stores.
+    NetHostile,
     /// Batches of several apps with different rights. Always with fdb.
     Apps,
     /// SQL statements of an app, compared with fdb. Always with fdb.
@@ -77,19 +83,22 @@ enum Test {
     /// Windows, tabs and panes of the UI service.
     Shell,
     /// The rules of the sync service with an invented network, compared with a simple model.
+    Links,
+    /// Whole computers with real stores and an invented network. In memory or with fdb.
     Net,
     /// Which data could reach whom through apps, compared with marks that spread.
     Flow,
 }
 
 impl Test {
-    const ALL: [Test; 19] = [
+    const ALL: [Test; 21] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
         Test::World,
         Test::OldCopies,
         Test::SyncHostile,
+        Test::NetHostile,
         Test::Apps,
         Test::Statements,
         Test::Twins,
@@ -101,6 +110,7 @@ impl Test {
         Test::AppWorld,
         Test::UiRuns,
         Test::Shell,
+        Test::Links,
         Test::Net,
         Test::Flow,
     ];
@@ -114,6 +124,7 @@ impl Test {
             Test::World => "world",
             Test::OldCopies => "old-copies",
             Test::SyncHostile => "sync-hostile",
+            Test::NetHostile => "net-hostile",
             Test::Apps => "apps",
             Test::Statements => "statements",
             Test::Twins => "twins",
@@ -125,6 +136,7 @@ impl Test {
             Test::AppWorld => "app-world",
             Test::UiRuns => "ui-runs",
             Test::Shell => "shell",
+            Test::Links => "links",
             Test::Net => "net",
             Test::Flow => "flow",
         }
@@ -214,6 +226,13 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         println!("done in {:.1?}", start.elapsed());
         return Ok(());
     }
+    if test == Test::NetHostile {
+        let start = Instant::now();
+        println!("--test net-hostile");
+        net_hostile::run_all()?;
+        println!("done in {:.1?}", start.elapsed());
+        return Ok(());
+    }
     let schema = tables::schema();
     let store = options.store;
     let start = Instant::now();
@@ -233,6 +252,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut app_world = app_world::Counts::default();
     let mut ui_runs = ui::Counts::default();
     let mut shell_runs = shell::Counts::default();
+    let mut link_runs = links::Counts::default();
     let mut net = net::Counts::default();
     let mut flow = flow::Counts::default();
     let wide = wide_schema();
@@ -247,7 +267,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::World | Test::OldCopies => {
                 world::run(store, &schema, seed, old_copies, &mut world)
             }
-            Test::SyncHostile => unreachable!("handled above"),
+            Test::SyncHostile | Test::NetHostile => unreachable!("handled above"),
             Test::Apps => apps::run(&schema, seed, &mut apps),
             Test::Statements => statements::run(&wide, seed, &mut statements),
             Test::Twins => twins::run(&wide, seed, &mut twins),
@@ -260,7 +280,8 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::AppWorld => app_world::run(seed, &mut app_world),
             Test::UiRuns => ui::run(seed, &mut ui_runs),
             Test::Shell => shell::run(seed, &mut shell_runs),
-            Test::Net => net::run(seed, &mut net),
+            Test::Links => links::run(seed, &mut link_runs),
+            Test::Net => net::run(store, seed, &mut net),
             Test::Flow => flow::run(seed, &mut flow),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
@@ -270,7 +291,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Changes => (changes.changes, changes.all(), changes.too_rare()),
         Test::Device | Test::Crashes => (device.steps, device.all(), device.too_rare(store)),
         Test::World | Test::OldCopies => (world.events, world.all(), world.too_rare(old_copies)),
-        Test::SyncHostile => unreachable!("handled above"),
+        Test::SyncHostile | Test::NetHostile => unreachable!("handled above"),
         Test::Apps => (apps.steps, apps.all(), apps.too_rare()),
         Test::Statements => (
             statements.statements,
@@ -291,6 +312,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::AppWorld => (app_world.steps, app_world.all(), app_world.too_rare()),
         Test::UiRuns => (ui_runs.steps, ui_runs.all(), ui_runs.too_rare()),
         Test::Shell => (shell_runs.steps, shell_runs.all(), shell_runs.too_rare()),
+        Test::Links => (link_runs.steps, link_runs.all(), link_runs.too_rare()),
         Test::Net => (net.steps, net.all(), net.too_rare()),
         Test::Flow => (flow.steps, flow.all(), flow.too_rare()),
     };

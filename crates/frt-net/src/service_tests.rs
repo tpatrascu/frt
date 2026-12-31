@@ -1,6 +1,6 @@
 //! Two services within this computer. The test plays their brokers and stores.
 
-use std::net::{Ipv4Addr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use frt_ipc::{ChannelFd, ChannelMode, ChannelPair, Handle};
@@ -11,6 +11,7 @@ use frt_sync::message::{Changes, Have, JoinResponse, JoinStatus, Message, Previe
 use frt_sync::tx::Hash;
 
 use super::*;
+use crate::test_ports::free_port;
 
 const DATABASE: [u8; 32] = [5; 32];
 const SPACE: u64 = 7;
@@ -46,11 +47,6 @@ fn device(number: u8) -> DeviceSecret {
 
 fn key(number: u8) -> ConnectionKey {
     ConnectionSecret::from_seed([number; 32]).public()
-}
-
-fn free_port() -> u16 {
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    socket.local_addr().unwrap().port()
 }
 
 fn contact(number: u8) -> Vec<u8> {
@@ -190,6 +186,7 @@ impl Store {
                 device: device(1).public().0,
                 connection: key(1).0,
                 addresses: vec!["192.0.2.1:9".into()],
+                joined: false,
             });
         });
         self.end.flush().await;

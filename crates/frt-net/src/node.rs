@@ -6,7 +6,7 @@
 //! The host, which knows the stores and the broker, calls [`Node`] and gets an [`Event`] for
 //! everything that it has to do.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -113,6 +113,7 @@ enum Command {
     Ended(DatabaseId, Ending),
     SetSpace(DatabaseId, u64, Space),
     RemoveSpace(DatabaseId, u64),
+    KeepSpaces(DatabaseId, BTreeSet<u64>),
     RemoveDatabase(DatabaseId),
     Taken(MessageId, DatabaseId),
     Answered(Voice, Arc<WireMessage>),
@@ -198,6 +199,11 @@ impl Node {
 
     pub async fn remove_space(&self, database: DatabaseId, number: u64) {
         self.tell(Command::RemoveSpace(database, number)).await;
+    }
+
+    /// See [`Links::keep_spaces`].
+    pub async fn keep_spaces(&self, database: DatabaseId, all: BTreeSet<u64>) {
+        self.tell(Command::KeepSpaces(database, all)).await;
     }
 
     pub async fn remove_database(&self, database: DatabaseId) {
@@ -382,7 +388,12 @@ impl Worker {
                     Some(command) => self.on_command(command).await,
                     None => return,
                 },
-                Some(input) = self.inputs.1.recv() => self.on_input(input),
+                Some(input) = self.inputs.1.recv() => {
+                    if matches!(input, Input::Closed(..)) {
+                        self.hear_the_rest();
+                    }
+                    self.on_input(input);
+                }
                 Some((link, heard)) = self.heard.1.recv() => self.on_heard(link, heard),
                 Some(event) = self.found.1.recv() => self.on_found(event),
                 changed = async {
@@ -453,6 +464,7 @@ impl Worker {
             Command::RemoveSpace(database, number) => {
                 self.links.remove_space(database, number, now)
             }
+            Command::KeepSpaces(database, all) => self.links.keep_spaces(database, &all, now),
             Command::RemoveDatabase(database) => self.links.remove_database(database, now),
             Command::Taken(message, database) => {
                 let actions = self.links.taken(message, database, now);
@@ -462,6 +474,7 @@ impl Worker {
             Command::Answered(to, response) => self.links.answered(to, response, now),
             Command::Send(to, message) => {
                 if let Some(link) = self.links.link_to(to) {
+                    self.links.said(link, to);
                     self.send(link, (to.database, to.space), message);
                 }
                 vec![]
@@ -509,7 +522,7 @@ impl Worker {
     // The rules.
 
     fn act(&mut self, actions: Vec<Action>) {
-        let mut todo = VecDeque::from(actions);
+        let mut todo = VecDeque::from(self.links.for_stores(actions));
         while let Some(action) = todo.pop_front() {
             match action {
                 Action::Dial {
@@ -702,6 +715,16 @@ impl Worker {
         self.open.insert(link, open);
     }
 
+    /// What has arrived before a connection ended can still wait in the other queue. The sender believes
+    /// that it was read, and it can be a last word like the notice of a removal.
+    fn hear_the_rest(&mut self) {
+        for _ in 0..self.heard.1.len() {
+            if let Ok((link, heard)) = self.heard.1.try_recv() {
+                self.on_heard(link, heard);
+            }
+        }
+    }
+
     fn on_heard(&mut self, link: LinkId, heard: Heard) {
         let now = self.now();
         let actions = match heard {
@@ -819,10 +842,12 @@ impl Worker {
         links.extend(self.open.drain().map(|(link, _)| link));
         self.rooms.clear();
         if let Some(opened) = self.opened.take() {
-            let _ = timeout(CLOSING, opened.endpoint.close()).await;
+            // It goes on in the background. Whoever stops it in the middle does not get the port back.
+            let closing = tokio::spawn(async move { opened.endpoint.close().await });
+            let _ = timeout(CLOSING, closing).await;
         }
         let (secret, scope) = (&self.settings.secret, self.settings.scope);
-        match endpoint::open(secret, Some(self.port), &link_local, scope).await {
+        match endpoint::open_again(secret, self.port, &link_local, scope).await {
             Ok(opened) => {
                 if opened.link_local.len() < link_local.len() {
                     let text = "not all link-local addresses can be used".to_owned();

@@ -83,6 +83,9 @@ pub enum SyncEvent {
     },
     /// Nobody has to be connected for this space anymore.
     SpaceGone { space: u64 },
+    /// Comes first after [`crate::store::Store::connect_anew`]. There are no others, also if the
+    /// store has crashed before it could say that one is gone.
+    Spaces { all: BTreeSet<u64> },
     /// Comes when something happens to a space that is not here, see [`crate::outside`].
     Outside { space: u64, stage: Stage },
     /// The answer to a request to join. The device is not a partner yet, or its answer has no other
@@ -392,12 +395,21 @@ impl Exchange {
             self.lost(device);
         }
         self.job(|sync| {
-            let mut spaces: BTreeSet<_> = lock(&sync.shared).spaces.keys().copied().collect();
-            spaces.extend(sync.outside.all_seen().into_keys());
-            for space in spaces {
+            sync.event(SyncEvent::Spaces { all: sync.all() });
+            // Collected again, because another thread can have begun with one before the list was out.
+            for space in sync.all() {
                 sync.tell_partners(space);
             }
         });
+    }
+
+    /// The spaces that are here, and those that are on their way in or out.
+    fn all(&self) -> BTreeSet<u64> {
+        let mut spaces: BTreeSet<_> = lock(&self.shared).spaces.keys().copied().collect();
+        let outside = self.outside.all_seen().into_iter();
+        let outside = outside.filter(|(_, seen)| seen.stage != Stage::Deleting);
+        spaces.extend(outside.map(|(space, _)| space));
+        spaces
     }
 
     /// Do at once what waits for a better moment, because the store is about to end.
@@ -1366,6 +1378,12 @@ impl Exchange {
         });
     }
 
+    /// Whether this device knows how to reach a member.
+    pub(crate) fn has_contact(&self, space: u64, device: DeviceKey) -> bool {
+        let shared = lock(&self.shared);
+        (shared.spaces.get(&space)).is_some_and(|known| known.contacts.contains_key(&device))
+    }
+
     /// `host` knows how to reach this device, so it is a partner like all others.
     pub(crate) fn has_moved_in(self: &Arc<Self>, space: u64, host: Option<DeviceKey>) {
         self.tell_partners(space);
@@ -1531,14 +1549,20 @@ impl Exchange {
             .map(|epoch| epoch.space_tag)
             .collect();
         let contacts = tx.contacts()?;
-        let removed = tx.removals()?.into_iter().map(|(device, notice)| {
-            let connection = contacts.get(&device).map(|known| known.cert.connection);
+        let removed_keys = tx.removed_keys()?;
+        let is_member =
+            |device: &DeviceKey| members.iter().any(|member| member.devices.contains(device));
+        // Before the home has confirmed a removal, it can still refuse it. Whoever has heard of it
+        // would believe it forever.
+        let removals = tx.removals()?.into_iter();
+        let removals = removals.filter(|(device, _)| !is_member(device));
+        let removed = removals.map(|(device, notice)| {
+            let connection = (contacts.get(&device).map(|known| known.cert.connection))
+                .or_else(|| removed_keys.get(&device).copied());
             (device, (connection, notice))
         });
         let removed = removed.collect();
         let invites = tx.invites()?.into_values();
-        let is_member =
-            |device: &DeviceKey| members.iter().any(|member| member.devices.contains(device));
         let invited = invites.filter_map(|invite| match invite.used_by {
             None => Some(invite.expires),
             Some(device) if contacts.contains_key(&device) || !is_member(&device) => None,

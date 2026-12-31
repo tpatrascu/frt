@@ -1160,12 +1160,20 @@ impl Session {
         if news.is_empty() {
             return Ok(vec![]);
         }
-        let gone = known
-            .into_keys()
-            .filter(|&d| !space_members.is_active_device(d));
-        news.extend(gone.map(|device| (device, None)));
+        let removals = tx.removals()?;
+        let mut removed_keys = BTreeMap::new();
+        for (device, contact) in known {
+            if !space_members.is_active_device(device) {
+                news.insert(device, None);
+                // Otherwise nobody would recognize it when it comes for its notice.
+                if removals.contains_key(&device) {
+                    removed_keys.insert(device, contact.cert.connection);
+                }
+            }
+        }
         let records = Records {
             contacts: news,
+            removed_keys,
             ..Records::default()
         };
         tx.write(&[], &records)?;

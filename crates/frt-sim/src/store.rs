@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fdb::{CdcEntry, CdcReader, Database, DbConfig, SqlSession};
 use frt_sync::contact::Contact;
-use frt_sync::crypto::{DeviceKey, EpochKey, PersonKey, SpaceTag};
+use frt_sync::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
 use frt_sync::errors::{Error, Result};
 use frt_sync::governance::{DeviceRecord, Role};
 use frt_sync::message::RemovedNotice;
@@ -140,6 +140,11 @@ impl<T: Tx> Tx for Faulty<'_, T> {
     fn removals(&self) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
         self.call()?;
         self.inner.removals()
+    }
+
+    fn removed_keys(&self) -> Result<BTreeMap<DeviceKey, ConnectionKey>> {
+        self.call()?;
+        self.inner.removed_keys()
     }
 
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {

@@ -19,8 +19,11 @@ frt-store.workspace = true
 frt-sync.workspace = true
 frt-test.workspace = true
 frt-ui.workspace = true
+# For partners that break the rules of `frt-net`. The same version.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"] }
 masonry = "0.5.0"
 masonry_core = "0.5.0"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 frt-app = { workspace = true, features = ["in-process-store"] }

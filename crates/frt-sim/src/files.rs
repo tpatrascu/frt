@@ -10,7 +10,8 @@ use frt_sync::apply::Outcome;
 use frt_sync::change::Change;
 use frt_sync::contact::Contact;
 use frt_sync::crypto::{
-    ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret, SpaceTag,
+    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
+    SpaceTag,
 };
 use frt_sync::errors::{Error, Result};
 use frt_sync::exchange::{Outgoing, Session};
@@ -305,13 +306,21 @@ impl<'a> Files<'a> for MemFiles<'a> {
         let Some(moment) = crash_of(trouble) else {
             return (perform_with(session, &mut self.0, call, trouble), None);
         };
-        let mut tx = Crashing {
+        let mut copy = None;
+        let mut hook = |tx: &MemTx<'a>, point| {
+            let is_now = match point {
+                Point::Commit => matches!(moment, Moment::Writing(_) | Moment::Commit),
+                _ => moment == Moment::Committed,
+            };
+            if is_now && copy.is_none() {
+                copy = Some((tx.clone(), moment));
+            }
+        };
+        let mut tx = Hooked {
             tx: &mut self.0,
-            moment,
-            copy: None,
+            hook: &mut hook,
         };
         let result = perform(session, &mut tx, call);
-        let copy = tx.copy.take();
         let copy = copy.unwrap_or_else(|| (self.copy(), Moment::Later));
         (result, Some(copy))
     }
@@ -410,14 +419,14 @@ impl<'a> Files<'a> for MemFiles<'a> {
     }
 }
 
-/// Copies the maps before or after the first transaction.
-struct Crashing<'t, 'a> {
-    tx: &'t mut MemTx<'a>,
-    moment: Moment,
-    copy: Option<(MemTx<'a>, Moment)>,
+/// Lets somebody look at the maps before and after each transaction.
+pub struct Hooked<'t, 'a> {
+    pub tx: &'t mut MemTx<'a>,
+    /// With [`Point::Commit`] and [`Point::Committed`].
+    pub hook: &'t mut dyn FnMut(&MemTx<'a>, Point),
 }
 
-impl Tx for Crashing<'_, '_> {
+impl Tx for Hooked<'_, '_> {
     fn get(&self, table: TableNo, key: &Key) -> Result<Option<Row>> {
         self.tx.get(table, key)
     }
@@ -466,19 +475,18 @@ impl Tx for Crashing<'_, '_> {
         self.tx.removals()
     }
 
+    fn removed_keys(&self) -> Result<std::collections::BTreeMap<DeviceKey, ConnectionKey>> {
+        self.tx.removed_keys()
+    }
+
     fn contacts(&self) -> Result<std::collections::BTreeMap<DeviceKey, Contact>> {
         self.tx.contacts()
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
-        let before = matches!(self.moment, Moment::Writing(_) | Moment::Commit);
-        if before && self.copy.is_none() {
-            self.copy = Some((self.tx.clone(), self.moment));
-        }
+        (self.hook)(self.tx, Point::Commit);
         self.tx.write(difference, records)?;
-        if self.moment == Moment::Committed && self.copy.is_none() {
-            self.copy = Some((self.tx.clone(), self.moment));
-        }
+        (self.hook)(self.tx, Point::Committed);
         Ok(())
     }
 }

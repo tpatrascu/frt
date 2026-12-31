@@ -29,6 +29,8 @@ interface SyncControl @1 {
 
 // What a store says. Everything that can be long comes in parts.
 union Out {
+    // Comes first, before any space. The service forgets all others. With `last`, this is complete.
+    Spaces(spaces: [u64], last: bool),
     // What follows is about this space, up to `SpaceEnds`. It replaces everything that was said about
     // it before. `invited_until` is in Unix seconds.
     SpaceBegins(space: u64, invited_until: u64?),
@@ -38,8 +40,9 @@ union Out {
     Partners(contacts: [bytes]),
     // It is no longer a member. If it comes, it gets this `WireMessage` and nothing else.
     Removed(device: bytes32, connection: bytes32?, notice: bytes),
-    // Has invited this device, and may not know it yet. The addresses are from the invitation.
-    Host(device: bytes32, connection: bytes32, addresses: [text]),
+    // Has invited this device, and may not know it yet. The addresses are from the invitation. With
+    // `joined`, it has let this device in already.
+    Host(device: bytes32, connection: bytes32, addresses: [text], joined: bool),
     SpaceEnds,
     // Nobody has to be connected because of this space anymore.
     SpaceGone(space: u64),

@@ -563,7 +563,13 @@ fn run_script(commands: &[String]) {
                     params,
                     |found| matches!(found, Ok((_, rows)) if rows.len() == count),
                 );
-                println!("{reply:?}");
+                // The test reads this only after the end, and a pipe holds no more than 64 KiB. The
+                // app would wait forever.
+                if count > 1_000 {
+                    println!("{count} rows");
+                } else {
+                    println!("{reply:?}");
+                }
             }
             ["cut", query, params @ ..] => {
                 // While the rights change, the answer can also be `Busy`.
