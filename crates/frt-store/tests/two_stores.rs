@@ -261,6 +261,48 @@ fn whoever_sends_a_little_all_day_is_never_ignored() {
     world.assert_equal();
 }
 
+/// A partner that has sent too much is ignored for a moment. What it says then can be the last thing
+/// for a long time, so whoever has ignored it speaks to it again a little later, but only once.
+#[test]
+fn what_was_ignored_still_arrives() {
+    let burst = FloodConfig::default().message_burst;
+    for (from, to) in [(0, 1), (1, 0)] {
+        for ends in [false, true] {
+            let mut world = World::new(&[Role::Writer]);
+            world.link(0, 1);
+            world.settle();
+            world.commit(from, vec![insert(SPACE, 1, "x")]);
+            world.pass(50);
+            let last = world.wire.pop_back().unwrap();
+            assert!(world.wire.is_empty());
+            // The first one of them is not ignored, but its answer is lost.
+            for _ in 0..burst + 10 {
+                world.deliver(&last);
+            }
+            world.listen();
+            world.wire.clear();
+            world.commit(from, vec![insert(SPACE, 2, "x")]);
+            world.pass(0);
+            world.deliver(&last);
+            world.listen();
+            assert_eq!(world.count(to, "tasks"), 0);
+            let spoken = |world: &World| world.wire.iter().filter(|it| it.from == to).count();
+            assert_eq!(spoken(&world), 0);
+            if ends {
+                world.store(to).hurry();
+                world.listen();
+            } else {
+                world.pass(999);
+                assert_eq!(spoken(&world), 0);
+                world.pass(1);
+            }
+            assert_eq!(spoken(&world), 1);
+            world.settle();
+            world.assert_equal();
+        }
+    }
+}
+
 #[test]
 fn a_space_that_stops_holds_up_no_other_one() {
     let mut world = World::new(&[Role::Writer, Role::Writer]);

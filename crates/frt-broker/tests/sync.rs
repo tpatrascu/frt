@@ -355,6 +355,15 @@ fn apps_that_are_killed_leave_both_sides_equal() {
     for turn in 0..2 * KILLS {
         let n = (turn % 2) as usize;
         let app = save(&brokers[n], 1_000 * u64::from(turn), CHUNK);
+        // With slow starts, none of them would write anything before its end.
+        if turn < 2 {
+            let end = Instant::now() + Duration::from_secs(30);
+            let state = || brokers[n].space_state(sides[n].db, SPACE);
+            while !state().is_ok_and(|state| state.own_last > 0) {
+                assert!(Instant::now() < end, "{n} saves nothing");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
         // At another place each time.
         thread::sleep(Duration::from_millis(20 + 5 * u64::from(turn % 9)));
         assert!(kill(brokers[n].app_pid(app)), "it was done too early");

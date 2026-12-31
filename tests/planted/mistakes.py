@@ -95,6 +95,7 @@ CASES = [
     ("35", LIB, ["links"], [(NET + "links.rs", "                        link.unheard.extend(voices);\n", "                        let _ = (link, voices);\n")]),
     ("36", LIB, ["links"], [(NET + "links.rs", "if link.admitted.contains(voice) && !link.outdated.contains(voice) {", "if link.admitted.contains(voice) {")]),
     ("37", LIB, ["links"], [(NET + "links.rs", "        self.remind_late(now, &mut out);\n", "")]),
+    ("38", ["--test", "two_stores"], ["what_was_ignored"], [(STORE + "sync.rs", "        self.remember_ignored(working, space);\n", "")]),
 ]
 
 # What each case does wrong.
@@ -140,6 +141,7 @@ WHAT = {
     "35": "forget that a store has missed a message",
     "36": "do not go on with a join after the store has ended",
     "37": "do not repeat a removal notice that came too early",
+    "38": "never speak again to a partner whose messages were ignored because of the limit",
 }
 
 # All tests that any case uses.

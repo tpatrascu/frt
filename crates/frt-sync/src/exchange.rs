@@ -127,6 +127,8 @@ pub struct Session {
     /// Only on the home: whose removal has come without its key.
     without_key: BTreeSet<DeviceKey>,
     flood: FloodGuard,
+    /// Whose messages were ignored because there were too many.
+    ignored: BTreeSet<DeviceKey>,
     /// The authenticated notice that this device was removed, if any.
     received_removal: Option<RemovedNotice>,
 }
@@ -153,6 +155,7 @@ impl Session {
             offered: BTreeMap::new(),
             without_key: BTreeSet::new(),
             flood: FloodGuard::new(flood_config),
+            ignored: BTreeSet::new(),
             received_removal: None,
         }
     }
@@ -194,6 +197,13 @@ impl Session {
 
     pub fn flood_guard_mut(&mut self) -> &mut FloodGuard {
         &mut self.flood
+    }
+
+    /// Whose messages were ignored since the last call because there were too many. An honest
+    /// partner does not repeat them, so [connect](Session::connect) again a little later. Otherwise
+    /// both sides stay different if nobody has anything else to say.
+    pub fn take_ignored(&mut self) -> BTreeSet<DeviceKey> {
+        std::mem::take(&mut self.ignored)
     }
 
     /// The authenticated notice that this device was removed, if it has received one.
@@ -514,6 +524,7 @@ impl Session {
             self.flood
                 .check_message(from, charge_bytes, envelopes, changes)
         {
+            self.ignored.insert(from);
             return nothing();
         }
 

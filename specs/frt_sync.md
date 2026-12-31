@@ -391,7 +391,7 @@ Apps are hostile, members are trusted within their role. But a device can be sto
 | Send different things to Ana and Bob | Ordered changes: only the home decides, and the hashes show a difference. Merged data: the next exchange finds two envelopes with the same number. The author is blocked, and the owner is informed |
 | As home, delay or leave out changes | Possible. The author sees that a change stays unconfirmed. An owner can move the home (Y4) |
 | Invent receipts of others (Y4) | The signature does not match. A device can lie only about itself |
-| Flood the space | Limits per device. The owner can remove it |
+| Flood the space | Limits per device. Whoever ignores a message because of them says what it has a second later, once, so that an honest partner loses nothing. The owner can remove it |
 | Stop all devices with one short change to many long rows | The change [does not apply](#64-which-changes-conflict) |
 | Read data that they may see, and pass it on | Cannot be prevented |
 

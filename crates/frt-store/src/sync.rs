@@ -54,6 +54,9 @@ const COLLECT_MS: u64 = 1_000;
 /// The first pause after a problem of this device. Each one is twice as long as the one before.
 const PAUSE_MS: u64 = 1_000;
 const MAX_PAUSE_MS: u64 = 60_000;
+/// Whoever has sent too much hears what this device has after so many milliseconds. What was ignored
+/// can be the last thing that it wanted to say.
+const IGNORED_MS: u64 = 1_000;
 /// How often a transaction is tried again because somebody began to follow a table meanwhile.
 const MAX_RACES: usize = 3;
 /// How often a decision is signed again because its number was taken.
@@ -267,6 +270,9 @@ struct Space {
     /// Messages that say that somebody has a few new entries, and until when they wait for more.
     held: BTreeMap<DeviceKey, WireMessage>,
     held_until: Option<u64>,
+    /// Whose messages were ignored, and when to speak to them again.
+    ignored: BTreeSet<DeviceKey>,
+    ignored_until: Option<u64>,
     /// After a problem of this device.
     again_at: Option<u64>,
     pause_ms: u64,
@@ -280,6 +286,8 @@ impl Space {
             tell_at: None,
             held: BTreeMap::new(),
             held_until: None,
+            ignored: BTreeSet::new(),
+            ignored_until: None,
             again_at: None,
             pause_ms: PAUSE_MS,
         }
@@ -296,7 +304,12 @@ impl Space {
     }
 
     fn next(&self) -> Option<u64> {
-        let times = [self.tell_at, self.held_until, self.again_at];
+        let times = [
+            self.tell_at,
+            self.held_until,
+            self.ignored_until,
+            self.again_at,
+        ];
         times.into_iter().flatten().min()
     }
 }
@@ -420,6 +433,7 @@ impl Exchange {
                 let working = &mut *lock(&sync.working);
                 for space in working.spaces.values_mut() {
                     space.held_until = space.held_until.map(|_| now);
+                    space.ignored_until = space.ignored_until.map(|_| now);
                     if space.tell_at.is_some() {
                         space.free_ms = 0;
                     }
@@ -1167,7 +1181,9 @@ impl Exchange {
 
     /// Returns what is left to do of a message.
     fn begin(&self, working: &mut Working, space: u64, wire: &WireMessage) -> Option<Box<Work>> {
-        match self.attempt(working, space, &mut |session, tx| session.begin(tx, wire))? {
+        let handled = self.attempt(working, space, &mut |session, tx| session.begin(tx, wire));
+        self.remember_ignored(working, space);
+        match handled? {
             Handled::More(work) => Some(work),
             Handled::Done(messages) => {
                 self.send(space, messages);
@@ -1177,6 +1193,18 @@ impl Exchange {
                 }
                 None
             }
+        }
+    }
+
+    fn remember_ignored(&self, working: &mut Working, number: u64) {
+        let Some(space) = working.spaces.get_mut(&number) else {
+            return;
+        };
+        let ignored = space.session.take_ignored();
+        if !ignored.is_empty() {
+            space.ignored.extend(ignored);
+            let until = self.now_ms() + IGNORED_MS;
+            space.ignored_until.get_or_insert(until);
         }
     }
 
@@ -1254,6 +1282,12 @@ impl Exchange {
             };
             let tells = space.tell_at.is_some() && space.may_tell_at(visible) <= now;
             let (asks, again) = (is_due(space.held_until), is_due(space.again_at));
+            let ignored = if is_due(space.ignored_until) {
+                space.ignored_until = None;
+                std::mem::take(&mut space.ignored)
+            } else {
+                BTreeSet::new()
+            };
             if tells {
                 space.tell_at = None;
                 space.free_ms = space.free_ms.max(now) + TELL_MS;
@@ -1274,6 +1308,11 @@ impl Exchange {
             }
             for wire in held.into_values() {
                 self.begin(working, number, &wire);
+            }
+            for device in ignored {
+                if lock(&self.shared).connected.contains(&device) {
+                    self.connect(working, number, device);
+                }
             }
             if tells
                 && let Some(messages) =

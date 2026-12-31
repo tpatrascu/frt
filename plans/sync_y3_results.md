@@ -578,14 +578,14 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 
 **Done, except for the long random runs,** which only the user starts (see [AGENTS.md](../AGENTS.md)). The last complete one in memory still found two mistakes. Both are corrected, but it was not repeated in full. Some tests also [fail now and then](#tests-that-fail-now-and-then). One of these failures was seen only with this phase, and should be explained before phase I.
 
-**Built** on 2026-12-30 and 31 on the branch `worktree-sync-y3-phase-h`. Random runs with real stores, hostile partners, a test network with a router, and planted mistakes. They found eighteen mistakes in the code of the earlier phases, and all of them are corrected. A nineteenth, in the queries of apps, was known from an earlier phase, and is explained and corrected too.
+**Built** on 2026-12-30 and 31 on the branch `worktree-sync-y3-phase-h`. Random runs with real stores, hostile partners, a test network with a router, and planted mistakes. They found nineteen mistakes in the code of the earlier phases, and all of them are corrected. One more, in the queries of apps, was known from an earlier phase, and is explained and corrected too.
 
 | Exit check | Result |
 | --- | --- |
 | Random runs: 200,000 in memory, 10,000 with fdb | **Open.** With fdb, all 10,000 passed. In memory, 4 of 400 parts with 500 runs each failed, because of the two mistakes that were corrected last. Since then, all seeds that ever failed pass, and so do 63,500 new runs in memory and 3,200 with fdb. After the rebase onto `main` with its newer fdb, 3,000 and 200 more pass |
 | Hostile partners, one test for each line of the plan | All pass: 8 in `--test net-hostile`, and the ninth in the tests of the broker |
 | Test network with a switch and a router | `tests/net/setup.sh`: 32 of 32 |
-| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 18 cases undo corrections of this phase, and are found too. All 691 tests that were used for it pass in the unchanged copy |
+| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 19 cases undo corrections of this phase, and are found too. All 693 tests that were used for it pass in the unchanged copy |
 | `sync-hostile` of Y2 and the tests of S1 and B1 to B3 | All suites together on the rebased code: 1,345 tests passed and 6 failed, while programs ran next to each other. One of the 6 passes when it runs alone as `cargo test` does it, and the other 5 are [listed below](#tests-that-fail-now-and-then) |
 
 ### What there is now
@@ -612,6 +612,7 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 
 All of these were in the code before this phase.
 
+- **Both sides could keep different rows** although they were connected, until somebody wrote again. Each device may send only 64 messages per second and 128 at once, and what is more is ignored. Two apps that write at the same time reach that, and nobody repeated what was ignored. If it was the last message, the end was missing: the last changes in the home, or the last entries in the other device. This had been there since Y2. Now whoever has ignored something says what it has a second later, only to that device. In `apps_that_are_killed_leave_both_sides_equal` with ten cold starts at once, 7 of 150 pairs differed before and 0 of 150 after it. A recording of all messages with `bpftrace` showed it: in the pair that differed, the very last message was over the limit.
 - **The last message before the end of a connection could get lost.** The end came through another queue, and the service took one of the two at random. So a removed device did not hear of its removal, although the other side believed that it had. An unchanged copy of `main` lost it in 14 of 250 runs of an existing test, and the corrected one in none of 500.
 - **A service that was taken over could fill the memory of the broker** by asking for the same store again and again. The broker went through the whole list each time, and answered nobody anymore.
 - **A removed device was not recognized** after its contact was deleted.
@@ -656,7 +657,7 @@ The 200,000 runs also found a gap in one of these corrections: a store that slep
 
 ### Tests that fail now and then
 
-One is left, and it can be a mistake in frt: [both sides have different rows after apps were killed](known_issues.md#1-both-sides-have-different-rows-after-apps-were-killed). It happens in 3 to 10 of 100 runs under load, and on `main` too.
+All of them are explained and corrected. One was a mistake in frt, the first one in the list [above](#found-by-the-tests).
 
 These were mistakes in tests and scripts, and are corrected:
 
@@ -668,6 +669,7 @@ These were mistakes in tests and scripts, and are corrected:
 | A question of the UI was not answered in time | The test clicked where the button would be before the window had drawn the longer page | It waits for the page. 48 of 48 with eight at once, and before that 26 of 32 |
 | The old port was taken | Another program got it in between | The test takes ports that the system gives to nobody. 100 of 100 with four at once |
 | `small_queries_survive_unrelated_grants_and_index_changes` | It wanted a number of changes in a fixed time | It goes on until it has them. 40 of 40 with 14 at once |
+| `apps_that_are_killed_leave_both_sides_equal` found nothing written (9 of 450) | With an empty page cache, all apps were killed before they had written anything | The first app of each side is killed only once something is saved. 100 of 100 with 20 at once |
 | `whoever_leaves_is_removed_once_an_owner_is_there` | It looked for the rows before the store had deleted them | It waits for that. 60 of 60 with 20 at once |
 
 ### Verification (H)
@@ -676,11 +678,12 @@ These were mistakes in tests and scripts, and are corrected:
 | --- | --- |
 | `cargo fmt --check`, `cargo clippy --all-targets` | Pass |
 | Tests of all crates on the rebased code, in release with less optimization for our own crates | 1,345 passed, 6 failed, see above. The programs of `frt-cli` and `frt-app-macros` were repeated with `cargo test`: 34 of 34 |
+| After the known issues were corrected: `frt-sync`, `frt-net`, `frt-store`, `frt-broker` | 172, 94, 292 and 187 passed, none failed |
 | Before the rebase: changed crates one program after the other, all other crates, and `frt-sync` in a normal release build | 813 of 813, 472 of 472, and 172 of 172 |
 | `frt-sim --test net`, `links`, `net-hostile`, `sync-hostile` | Pass, with 2,000 runs of `links`, and 3,000 of `net` in memory and 200 with fdb |
 | `frt-sim --store memory --runs 50000`, and 500 with fdb, before the rebase | Pass |
 | `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 and 30 of 30 for `setup.sh` and `announce.sh`. `node.sh`: 27 of 27, in 15 of 15 runs after the script was corrected |
-| Planted mistakes | 41 of 41 cases are found, each by a test that is meant for it. 691 of 691 tests pass in the unchanged copy. To repeat it: `tests/planted/mistakes.py` |
+| Planted mistakes | 42 of 42 cases are found, each by a test that is meant for it. After the last correction, only the 6 in the changed files and the unchanged copy were repeated: 693 of 693 tests pass there. To repeat it: `tests/planted/mistakes.py` |
 | The new test for the dropped index | With the older fdb: fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
 | Energy test, alone on a second virtual machine | Passes: 0.47 wakeups per second on battery, 1.68 while connected |
 | Two real computers | Not tested |
