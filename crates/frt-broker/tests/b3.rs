@@ -5,8 +5,7 @@
 mod common;
 use common::*;
 use frt_broker::{
-    AppEntry, AppEvent, AppStatus, Broker, BrokerPaths, Choices, ExitReason, FixedConfig, Times,
-    Update,
+    AppEvent, AppStatus, Broker, BrokerPaths, Choices, ExitReason, Times, Update,
     grants::{GrantTable, now_unix_secs},
     life::{AppPhase, Phase},
     process::{ProcessTable, spawn_app},
@@ -31,33 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Processor time that the broker's loop has used so far.
-fn loop_time(b: &Broker) -> Duration {
-    let tid = b.broker_thread_tid().unwrap();
-    let stat = fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).unwrap();
-    Duration::from_nanos(stat.split(' ').next().unwrap().parse().unwrap())
-}
-
 fn printed_time(b: &Broker, id: u64) -> Duration {
     let (out, _) = b.take_app_output(id);
     Duration::from_nanos(out.trim().strip_prefix("time ").unwrap().parse().unwrap())
-}
-
-fn fixed(commands: &[&[&str]], memory: u64) -> Broker {
-    let apps = commands.iter().enumerate().map(|(i, args)| {
-        let mut app = AppEntry::binary(i as u64 + 1, env!("CARGO_BIN_EXE_frt-b1-app"));
-        app.args = args.iter().map(Into::into).collect();
-        app.stdio = StdioMode::Piped;
-        app.limits.memory_max_bytes = memory;
-        app
-    });
-    Broker::start(FixedConfig {
-        paths: Home::paths(),
-        stores: vec![],
-        apps: apps.collect(),
-        quick_escape_timeout: Duration::from_secs(5),
-    })
-    .unwrap()
 }
 
 /// All cases in one test, because an exit without memory next to a crash can confuse the reasons
@@ -745,74 +720,7 @@ fn revoking_during_a_start_wins() {
     assert_eq!(apps.iter().map(|a| a.app_id).collect::<Vec<_>>(), [2]);
 }
 
-fn scope_of_app(b: &Broker, launch: u64) -> Scope {
-    Scope::open(scope(b.app_pid(launch).unwrap())).unwrap()
-}
-
-fn phase(b: &Broker, launch: u64) -> Option<AppPhase> {
-    b.app_phase(launch).unwrap()
-}
-
-/// Hide a running app and return how long it took until all of it stood still.
-fn freeze(b: &Broker, launch: u64) -> Duration {
-    let scope = scope_of_app(b, launch);
-    until(|| phase(b, launch) == Some(AppPhase::Running));
-    // The broker thaws an app a moment after it has said so.
-    until(|| scope.is_frozen().unwrap() == Some(false));
-    let start = Instant::now();
-    b.set_visible(launch, false).unwrap();
-    while scope.is_frozen().unwrap() != Some(true) {
-        assert!(start.elapsed() < Duration::from_secs(5), "not frozen");
-        thread::sleep(Duration::from_micros(100));
-    }
-    let took = start.elapsed();
-    assert_eq!(phase(b, launch), Some(AppPhase::Frozen));
-    took
-}
-
 const SAVE: Duration = Duration::from_millis(100);
-
-#[test]
-fn a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time() {
-    let modes = ["at-once", "late 30", "never", "wrong", "late 300"];
-    let modes = modes.map(|m| format!("saving {m}"));
-    let mut commands: Vec<Vec<&str>> = modes.iter().map(|m| vec!["--script", m, "hold"]).collect();
-    commands.push(vec!["--script", "saving never", "spin"]);
-    let commands: Vec<_> = commands.iter().map(Vec::as_slice).collect();
-    let b = fixed(&commands, 1 << 30);
-    for launch in 1..=6 {
-        let mut times: Vec<_> = (0..9)
-            .map(|_| {
-                let took = freeze(&b, launch);
-                b.set_visible(launch, true).unwrap();
-                took
-            })
-            .collect();
-        times.sort_unstable();
-        let (least, median) = (times[0], times[4]);
-        let expected = match launch {
-            1 => Duration::ZERO..SAVE / 10,
-            2 => Duration::from_millis(30)..Duration::from_millis(40),
-            _ => SAVE..SAVE * 11 / 10,
-        };
-        assert!(least >= expected.start, "{launch}: {times:?}");
-        assert!(median < expected.end, "{launch}: {times:?}");
-    }
-    // The last one would use a whole processor.
-    let stat = scope(b.app_pid(6).unwrap()).join("cpu.stat");
-    let used = || {
-        fs::read_to_string(&stat)
-            .unwrap()
-            .lines()
-            .next()
-            .map(str::to_owned)
-    };
-    freeze(&b, 6);
-    let before = (used(), loop_time(&b));
-    thread::sleep(Duration::from_secs(1));
-    assert_eq!(used(), before.0);
-    assert!(loop_time(&b) - before.1 < Duration::from_millis(5));
-}
 
 #[test]
 fn a_thousand_switches_end_as_asked_last() {

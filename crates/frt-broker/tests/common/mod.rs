@@ -4,13 +4,17 @@
 pub mod bench;
 
 use frt_broker::{
-    Broker, BrokerPaths, Choices,
+    AppEntry, Broker, BrokerPaths, Choices, FixedConfig,
     grants::{GrantTable, now_unix_secs},
+    life::AppPhase,
     proto::{GrantChoices, GrantUntil, StoredTableGrant},
     state::StateStore,
 };
 use frt_package::{self as pkg, Entry, PackageIndex, SigningKey, format_publisher_key};
-use frt_sandbox::systemd::{StdioMode, list_active_frt_scopes};
+use frt_sandbox::{
+    Scope,
+    systemd::{StdioMode, list_active_frt_scopes},
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -261,4 +265,55 @@ pub fn nothing_runs(broker: u32) {
         let scopes = list_active_frt_scopes().unwrap();
         !scopes.iter().any(|s| s.contains(&started_by))
     });
+}
+
+// Fixed test apps, and how they are hidden.
+
+/// Processor time that the broker's loop has used so far.
+pub fn loop_time(b: &Broker) -> Duration {
+    let tid = b.broker_thread_tid().unwrap();
+    let stat = fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")).unwrap();
+    Duration::from_nanos(stat.split(' ').next().unwrap().parse().unwrap())
+}
+
+pub fn fixed(commands: &[&[&str]], memory: u64) -> Broker {
+    let apps = commands.iter().enumerate().map(|(i, args)| {
+        let mut app = AppEntry::binary(i as u64 + 1, env!("CARGO_BIN_EXE_frt-b1-app"));
+        app.args = args.iter().map(Into::into).collect();
+        app.stdio = StdioMode::Piped;
+        app.limits.memory_max_bytes = memory;
+        app
+    });
+    Broker::start(FixedConfig {
+        paths: Home::paths(),
+        stores: vec![],
+        apps: apps.collect(),
+        quick_escape_timeout: Duration::from_secs(5),
+    })
+    .unwrap()
+}
+
+pub fn scope_of_app(b: &Broker, launch: u64) -> Scope {
+    Scope::open(scope(b.app_pid(launch).unwrap())).unwrap()
+}
+
+pub fn phase(b: &Broker, launch: u64) -> Option<AppPhase> {
+    b.app_phase(launch).unwrap()
+}
+
+/// Hide a running app and return how long it took until all of it stood still.
+pub fn freeze(b: &Broker, launch: u64) -> Duration {
+    let scope = scope_of_app(b, launch);
+    until(|| phase(b, launch) == Some(AppPhase::Running));
+    // The broker thaws an app a moment after it has said so.
+    until(|| scope.is_frozen().unwrap() == Some(false));
+    let start = Instant::now();
+    b.set_visible(launch, false).unwrap();
+    while scope.is_frozen().unwrap() != Some(true) {
+        assert!(start.elapsed() < Duration::from_secs(5), "not frozen");
+        thread::sleep(Duration::from_micros(100));
+    }
+    let took = start.elapsed();
+    assert_eq!(phase(b, launch), Some(AppPhase::Frozen));
+    took
 }

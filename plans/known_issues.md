@@ -22,12 +22,6 @@ With one idle partner it wakes up 28.6 and 29.7 times per minute, measured over 
 
 **The automated energy test does not notice if announcements cost too much.** `an_idle_partner_on_battery_costs_few_wakeups` in `crates/frt-broker/tests/sync.rs` runs without them, because tests must not announce anything in the real network. That is why this was found only in phase I. Only `tests/kind/run.py rest` measures the normal case, and somebody has to start it.
 
-## 5. A test of the broker is too slow next to others
-
-`a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time` in `crates/frt-broker/tests/b3.rs` allows an app 110 ms to be frozen, or less. Next to other tests it takes a little longer now and then, last 112 ms. It is also in the results of S2, B4, U2, A2 and phase D of Y3. Alone, it passed 20 of 20 times. So a failure says nothing about the code, and somebody has to check that by hand each time.
-
-**Next step:** run it alone, for example in a test program of its own. Do not raise the limits, because they are what it is meant to check.
-
 ## Not seen, but possible: a device that stops joining blocks the others for an hour
 
 This was found by reading the code. A host writes one copy at a time (`SnapshotDonor::answer` in `crates/frt-sync/src/snapshot.rs`). It frees the place only when the joining device asks once more after the last part, and this request is sent only once (`Space::go_on` in `crates/frt-store/src/outside.rs`). If it gets lost, or if the device is switched off in the middle, all others get "not now" until the copy has not been used for an hour (`COPY_IDLE_MS`), or until the store of the host starts again. The hour is there on purpose, so that a join can go on after a break.

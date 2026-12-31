@@ -802,3 +802,5 @@ None of these is a mistake in frt, but whoever changes `tests/kind` meets them a
 These were in the [known issues](known_issues.md).
 
 **Devices that joined together waited in steps of 10 s.** A host writes one copy at a time. It gave the others no answer, and they asked again only after 10 s. Now it remembers up to 64 of them, and answers the next one as soon as it has deleted a copy (`crates/frt-store/src/copies.rs`). They keep the order in which they came. Whoever has not asked again for 30 s is taken for gone. `many_join_at_once_without_waiting_for_nothing` lets five devices join, and fails without the correction (planted mistake 41).
+
+**A test of the broker was too slow next to others.** `a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time` is now in a test program of its own, `crates/frt-broker/tests/freezing.rs`. `cargo test` runs one program after the other, so nothing else of this repository runs next to it. Its limits are the same as before.
