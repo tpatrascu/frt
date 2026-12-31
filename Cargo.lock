@@ -942,7 +942,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#b5066e154736d6f8c3983d933970d9ca91fdc756"
+source = "git+file:///home/gigid/dev/fdb?branch=main#6b7bcbc144d6fdd5e6c6b97baa8914d96dadf0c4"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -958,7 +958,7 @@ dependencies = [
 [[package]]
 name = "fdb-query"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#b5066e154736d6f8c3983d933970d9ca91fdc756"
+source = "git+file:///home/gigid/dev/fdb?branch=main#6b7bcbc144d6fdd5e6c6b97baa8914d96dadf0c4"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -968,6 +968,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "getrandom 0.4.4",
+ "hashbrown",
  "sqlparser",
  "stacker",
 ]
@@ -975,12 +976,12 @@ dependencies = [
 [[package]]
 name = "fdb-udf"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#b5066e154736d6f8c3983d933970d9ca91fdc756"
+source = "git+file:///home/gigid/dev/fdb?branch=main#6b7bcbc144d6fdd5e6c6b97baa8914d96dadf0c4"
 
 [[package]]
 name = "fdb-udf-worker"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#b5066e154736d6f8c3983d933970d9ca91fdc756"
+source = "git+file:///home/gigid/dev/fdb?branch=main#6b7bcbc144d6fdd5e6c6b97baa8914d96dadf0c4"
 dependencies = [
  "fdb-udf",
  "libc",
