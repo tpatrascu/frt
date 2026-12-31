@@ -333,7 +333,7 @@ One more was not found: without the line that closes all popups when a question 
 | `account_a_saturating_its_share…`, in `fair_use` of `frt-server` | Next to other programs, the flood did not reach its limit. Passed three times alone |
 | `a_receiver_that_never_reads_is_limited`, in the library of `frt-store` | As before. Passed three times alone |
 | `portions_of_a_new_space_give_views_more_time`, in the library of `frt-sync` | As before. Passed three times alone |
-| `hostile` of `frt-store` | **Still fails,** also when nothing else is running: 3 or 4 of its 6 tests in each of four runs. Writes took between 0.9 and 1.5 s, and the limit is 800 ms. It was 814 to 862 ms before. Nothing that it is built from was changed here, and the reason is open |
+| `hostile` of `frt-store` | **Only tried in a debug build, so this says little.** There, 3 or 4 of its 6 tests failed in each of four runs, also when nothing else was running: writes took between 0.9 and 1.5 s, and the limit is 800 ms. [S2](store_s2_results.md) measures it in a release build on a quiet computer, where it passed. That run is still to be done here. Nothing that the test is built from was changed in this phase |
 
 **One failure is not explained:** one of the 8 tests in `popups` waited in vain for 10 s, once, in the copy for the planted mistakes. Its name was not kept. After that, the program passed about 590 times in a row, also with 14 at a time.
 
