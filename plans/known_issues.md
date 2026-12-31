@@ -4,10 +4,6 @@ Failures that were seen and are not explained or not corrected yet. Whoever corr
 
 The last eight were corrected on 2026-12-31, see the [results of Y3](sync_y3_results.md#tests-that-fail-now-and-then).
 
-## 3. Once, a store did not start in time during an installation
-
-A device in a new pod failed with "database unavailable: it does not start in time". The broker gives a store 5 s for this. The computer was not busy. 112 more first starts, eight at a time, took 1.9 s at most, so the reason is not known.
-
 ## 4. On battery, the service is only just within its limit
 
 With one idle partner it wakes up 28.6 and 29.7 times per minute, measured over 10 minutes with `tests/kind/run.py rest`. The limit is 30. Without a connection and without announcements, about 20 per minute are left. They come from iroh, about one every 3 s, and it is not known what for. Each connection, once in 5 minutes, costs about 70 more. Other devices in the network that announce themselves come on top, because each announcement wakes up everybody: roughly 2 to 4 per minute for each device that is not on battery. So even one of them can exceed the limit. That is estimated from a recording of 75 s, not measured.

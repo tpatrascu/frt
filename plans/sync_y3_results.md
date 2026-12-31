@@ -759,7 +759,7 @@ Not corrected, and in the [known issues](known_issues.md):
 
 - devices that join together wait in steps of 10 s ([corrected later](#corrected-after-phase-i)),
 - changes take long to arrive after a change of address ([corrected later](#corrected-after-phase-i)),
-- once, a store did not start in time during an installation,
+- once, a store did not start in time during an installation ([corrected later](#corrected-after-phase-i)),
 - the energy has almost no reserve,
 - a device that stops joining can block the others for an hour. This was only read in the code, and never happened ([corrected later](#corrected-after-phase-i)).
 
@@ -810,3 +810,5 @@ These were in the [known issues](known_issues.md).
 **Two stores could end before they heard of a connection.** Then neither side greeted the other. This was found by reading the code, and has never been seen. The service now remembers which devices a store has really heard of: the store confirms each one. When it ends, the service greets for it only where that is missing. A store that has heard of a partner and says nothing still stays silent, as `messages_go_from_store_to_store_and_wake_up_one_that_sleeps` demands. `a_store_that_ends_before_it_hears_of_a_connection_is_spoken_for` fails without the correction (planted mistake 43).
 
 **After a change of address, changes took 12 to 35 s to arrive.** A connection whose address was gone stayed open until it had been silent for too long. When it ended at last, that also counted as a failure, so the next attempt had to wait even longer. This explains why the second of two devices took longest. Now the service ends such a connection as soon as it notices the change. Measured in `kind` with `measure_moving`: 1.4 to 2.1 s with a default route, and 1.2 to 1.9 s without one. If there is much traffic, a connection can notice the new address by itself, and then it survives. The case `renumbered` in `tests/net/node.sh` allows both. `a_connection_ends_at_once_with_its_address` fails without the correction (planted mistake 44).
+
+**Once, a store did not start in time during an installation.** Most likely, the disk was busy. That is not proven for this one failure, but a busy disk causes the same error. A new store saves its first files safely, and each time the kernel first has to write what others have left. Before the failure, `run.py up` had copied images of several gigabytes. Repeated on purpose next to other writes of a few gigabytes, the first start took 18 to more than 30 s instead of 2.5 s, and the same error came. The limit of 5 s stays, because revoking a right waits for a running installation. An installation that fails like this leaves nothing behind, so it can simply be repeated. The error now says so, and `up` waits until the images are on the disk.

@@ -1480,7 +1480,10 @@ impl Loop {
                 Action::Refuse(Waiter::Worker(number)) => {
                     let life = self.lives.get(&db);
                     let reason = life.and_then(|l| l.last_failure());
-                    let reason = reason.unwrap_or("it does not start in time");
+                    // A new store has to wait for everything that others write at the moment.
+                    let reason = reason.unwrap_or(
+                        "it does not start in time. Perhaps the disk is busy, so try again",
+                    );
                     let result = Err(io::Error::other(format!("database unavailable: {reason}")));
                     self.tell(Work::Served { number, result });
                 }

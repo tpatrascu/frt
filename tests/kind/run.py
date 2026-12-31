@@ -384,6 +384,8 @@ def up():
                 print(f"put back: {key} = {value}")
                 call("sudo", "sysctl", "-q", "-w", f"{key}={value}")
     kubectl("wait", "--for=create", "serviceaccount/default", "--timeout=50s")
+    # The images are not on the disk yet. Until then, a new store starts too slowly for an installation.
+    call("sync", time_limit=600)
     print("ready")
 
 
