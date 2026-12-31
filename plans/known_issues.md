@@ -4,12 +4,6 @@ Failures that were seen and are not explained or not corrected yet. Whoever corr
 
 The last eight were corrected on 2026-12-31, see the [results of Y3](sync_y3_results.md#tests-that-fail-now-and-then).
 
-## 1. Whoever joins next to others waits in steps of 10 s
-
-A host writes one copy at a time. All others that want one get no answer, and ask again after 10 s (`PART_MS` in `crates/frt-store/src/outside.rs`). The copy itself takes 0.1 s for 1,000 rows. So eight devices that joined at once needed 30 s, and nearly all of it was waiting.
-
-**Next step:** the host remembers who has asked, and answers the next one as soon as it has deleted a copy (`crates/frt-store/src/copies.rs`).
-
 ## 2. After a change of address, changes take 12 to 35 s to arrive
 
 The service keeps its connections when its own addresses change, and notices only after up to 15 s of silence that they are dead. Measured with `tests/kind/run.py`: 12 to 16 s with a default route. Without one, the second of two devices that move shortly after each other took 34.5 to 34.8 s in each of four runs. The reason for that is not known. The plan has no limit for this.

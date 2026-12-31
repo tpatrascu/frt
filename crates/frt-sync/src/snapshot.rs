@@ -171,6 +171,11 @@ impl SnapshotDonor {
         (self.copy.as_ref()).map_or((0, 0), |copy| (copy.frames, copy.total))
     }
 
+    /// Whom the current copy is for, and of which space.
+    pub fn serves(&self) -> Option<(u64, DeviceKey)> {
+        self.copy.as_ref().map(|copy| (copy.space, copy.device))
+    }
+
     /// Answer a device that has signed its request.
     ///
     /// The first request takes as long as reading the whole space. `now_ms` only has to go forward.

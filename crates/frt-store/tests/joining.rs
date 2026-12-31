@@ -2,6 +2,7 @@
 
 mod stores;
 
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use frt_store::outside::Stage;
@@ -122,6 +123,33 @@ fn somebody_looks_first_and_then_joins() {
     // It is here now.
     assert!(world.store(1).look(invited.clone()).is_err());
     assert!(world.store(1).join(invited).is_err());
+}
+
+/// The host writes only one copy at a time. Whoever has to wait gets the next one at once, and not only
+/// after asking again.
+#[test]
+fn many_join_at_once_without_waiting_for_nothing() {
+    let mut world = World::empty(6);
+    (0..6).for_each(|at| can_be_reached(&world, at));
+    world.store(0).create_space(SPACE).unwrap();
+    world.commit(0, vec![insert(SPACE, 1, "Hello")]);
+    for at in 1..6 {
+        let invited = invite(&world, 0, Role::Writer);
+        world.link(0, at);
+        world.store(at).join(invited).unwrap();
+    }
+    let begin = world.clock.load(Ordering::Acquire);
+    while (1..6).any(|at| world.store(at).members(SPACE).is_none()) {
+        world.settle();
+        let took = world.clock.load(Ordering::Acquire) - begin;
+        assert!(took < 5_000, "still waiting after {took} ms");
+    }
+    for at in 1..6 {
+        assert_eq!(stages(&mut world, at).last(), Some(&Stage::Joined));
+        world.joined.insert(at);
+    }
+    world.settle();
+    world.assert_equal();
 }
 
 /// An app was installed while its tables were empty. Its statements must not stay as they were

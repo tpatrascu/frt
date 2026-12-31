@@ -30,7 +30,7 @@ use crate::sync::{Delivered, Exchange, SyncEvent};
 /// Messages that wait. A donor sends the next part only after a request.
 const MAX_MESSAGES: usize = 16;
 /// Ask for a part again if nothing has come. The donor may have been busy with another device.
-const PART_MS: u64 = 10_000;
+pub(crate) const PART_MS: u64 = 10_000;
 /// Longer than one part of a copy takes, but shorter than anybody waits for the store.
 const STOP_TIME: Duration = Duration::from_secs(4);
 /// Ask again to be removed, as long as nobody has done it.

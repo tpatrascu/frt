@@ -3,6 +3,7 @@
 //! Writing one takes as long as reading the space, so it has a thread of its own. The thread begins
 //! with the first request and ends when it has had nothing to do for a while.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -13,10 +14,15 @@ use frt_sync::exchange::Outgoing;
 use frt_sync::message::{Message, Preview, SnapshotRequest, WireMessage};
 use frt_sync::snapshot::{Answer, SnapshotDonor};
 
+use crate::outside::PART_MS;
 use crate::sync::{Delivered, Exchange, SyncEvent};
 
 /// Requests that wait. A device sends the next one only after an answer.
 const MAX_REQUESTS: usize = 8;
+/// Devices that wait until another one has its copy.
+const MAX_WAITING: usize = 64;
+/// Whoever waits asks again and again. After so long without a word, it is gone.
+const GONE_MS: u64 = 3 * PART_MS;
 /// How often the thread looks whether the last copy is too old.
 const LOOK: Duration = Duration::from_secs(60);
 
@@ -53,10 +59,24 @@ impl Drop for Open {
     }
 }
 
+/// A request that comes too early, because there is only one copy at a time.
+struct Waiting {
+    space: u64,
+    device: DeviceKey,
+    request: SnapshotRequest,
+    asked_ms: u64,
+}
+
+struct Donor {
+    donor: SnapshotDonor,
+    /// In the order in which they came.
+    waiting: VecDeque<Waiting>,
+}
+
 type Thread = (SyncSender<Request>, JoinHandle<()>);
 
 pub(crate) struct Copies {
-    donor: Arc<Mutex<SnapshotDonor>>,
+    donor: Arc<Mutex<Donor>>,
     /// `Err` once the store closes.
     thread: Mutex<Result<Option<Thread>, ()>>,
 }
@@ -67,8 +87,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Copies {
     pub(crate) fn new(donor: SnapshotDonor) -> Self {
+        let waiting = VecDeque::new();
         Self {
-            donor: Arc::new(Mutex::new(donor)),
+            donor: Arc::new(Mutex::new(Donor { donor, waiting })),
             thread: Mutex::new(Ok(None)),
         }
     }
@@ -128,7 +149,7 @@ impl Copies {
             drop(requests);
             let _ = thread.join();
         }
-        let _ = lock(&self.donor).close();
+        let _ = lock(&self.donor).donor.close();
     }
 }
 
@@ -149,49 +170,89 @@ fn work(requests: &Receiver<Request>, give: impl Fn(Option<Request>) -> bool) {
 }
 
 /// Returns whether there is a copy that somebody can still ask for.
-fn give(sync: &Arc<Exchange>, donor: &mut SnapshotDonor, request: Option<Request>) -> bool {
+fn give(sync: &Arc<Exchange>, copies: &mut Donor, request: Option<Request>) -> bool {
+    // Also while it answers those that wait.
+    let _open = Open::new(sync);
     let now_ms = sync.unix_ms();
-    let Some(Request {
-        space,
-        device,
-        wanted,
-        _open,
-    }) = request
-    else {
-        let _ = donor.expire(now_ms);
-        return donor.size().0 > 0;
-    };
-    let request = match wanted {
-        Wanted::Part(request) => request,
-        Wanted::Preview { members } => {
-            match sync.own().count_rows(space) {
-                Ok(rows) => {
-                    let preview = Preview {
-                        space,
-                        members,
-                        rows,
-                    };
-                    sync.answer(space, device, Message::Preview(preview));
-                }
-                Err(err) => sync.has_failed(space, &err),
-            }
-            return donor.size().0 > 0;
-        }
-    };
-    match (sync.own()).give_copy(donor, space, device, &request, now_ms) {
-        Ok(Answer::Part(part)) => {
-            let secret = sync.own().identity().secret();
-            let message = WireMessage::sign(secret, Message::SnapshotPart(part));
-            let to = device;
-            sync.send(space, vec![Outgoing { to, message }]);
-        }
-        Ok(Answer::NotAMember) => sync.answer_stranger(space, device),
-        // The device asks again.
-        Ok(Answer::Done | Answer::NotNow) => {}
-        Err(err) => sync.event(SyncEvent::Failed {
+    match request {
+        None => drop(copies.donor.expire(now_ms)),
+        Some(Request {
             space,
-            reason: err.to_string(),
-        }),
+            device,
+            wanted: Wanted::Preview { members },
+            ..
+        }) => match sync.own().count_rows(space) {
+            Ok(rows) => {
+                let preview = Preview {
+                    space,
+                    members,
+                    rows,
+                };
+                sync.answer(space, device, Message::Preview(preview));
+            }
+            Err(err) => sync.has_failed(space, &err),
+        },
+        Some(Request {
+            space,
+            device,
+            wanted: Wanted::Part(request),
+            ..
+        }) => copies.give_part(
+            sync,
+            Waiting {
+                space,
+                device,
+                request,
+                asked_ms: now_ms,
+            },
+            now_ms,
+        ),
     }
-    donor.size().0 > 0
+    // The copy can be gone now. The others would ask again only after a while.
+    while copies.donor.serves().is_none()
+        && let Some(next) = copies.waiting.pop_front()
+    {
+        if now_ms.saturating_sub(next.asked_ms) < GONE_MS {
+            copies.give_part(sync, next, now_ms);
+        }
+    }
+    copies.donor.serves().is_some()
+}
+
+impl Donor {
+    fn give_part(&mut self, sync: &Arc<Exchange>, asked: Waiting, now_ms: u64) {
+        let (space, device) = (asked.space, asked.device);
+        let answer = (sync.own()).give_copy(&mut self.donor, space, device, &asked.request, now_ms);
+        let is_same = |other: &Waiting| (other.space, other.device) == (space, device);
+        let place = self.waiting.iter().position(is_same);
+        let is_busy = matches!(answer, Ok(Answer::NotNow))
+            && (self.donor.serves()).is_some_and(|serves| serves != (space, device));
+        if is_busy {
+            match place {
+                // It keeps its place.
+                Some(place) => self.waiting[place] = asked,
+                None if self.waiting.len() < MAX_WAITING => self.waiting.push_back(asked),
+                None => {}
+            }
+            return;
+        }
+        if let Some(place) = place {
+            self.waiting.remove(place);
+        }
+        match answer {
+            Ok(Answer::Part(part)) => {
+                let secret = sync.own().identity().secret();
+                let message = WireMessage::sign(secret, Message::SnapshotPart(part));
+                let to = device;
+                sync.send(space, vec![Outgoing { to, message }]);
+            }
+            Ok(Answer::NotAMember) => sync.answer_stranger(space, device),
+            // The device asks again.
+            Ok(Answer::Done | Answer::NotNow) => {}
+            Err(err) => sync.event(SyncEvent::Failed {
+                space,
+                reason: err.to_string(),
+            }),
+        }
+    }
 }

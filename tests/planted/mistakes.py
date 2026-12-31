@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Do the tests notice mistakes in the sync? Plants one mistake at a time and runs the tests that
 should find it. The numbers up to 18 are those of the plan (plans/sync_y3_plan.md, phase H). All
-others undo a correction that was made in phase H or I.
+others undo a correction that was made in phase H or later.
 
     tests/planted/mistakes.py                    all cases, then the unchanged copy
     tests/planted/mistakes.py 07 12 unchanged    only these (12 means 12a and 12b)
@@ -98,6 +98,7 @@ CASES = [
     ("38", ["--test", "two_stores"], ["what_was_ignored"], [(STORE + "sync.rs", "        self.remember_ignored(working, space);\n", "")]),
     ("39", LIB, ["links"], [(NET + "links.rs", "let requests = if is_stranger {", "let requests = if is_stranger || true {")]),
     ("40", LIB, ["announce"], [(NET + "announce.rs", "self.pause = if saves { SAVING }", "self.pause = if false && saves { SAVING }")]),
+    ("41", ["--test", "joining"], ["many_join"], [(STORE + "copies.rs", "        if is_busy {\n", "        if false && is_busy {\n")]),
 ]
 
 # What each case does wrong.
@@ -146,6 +147,7 @@ WHAT = {
     "38": "never speak again to a partner whose messages were ignored because of the limit",
     "39": "partners count as strangers when they ask again",
     "40": "announce as often on battery as always",
+    "41": "forget who waits for a copy while another device gets one",
 }
 
 # All tests that any case uses.

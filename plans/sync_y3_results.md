@@ -757,7 +757,7 @@ Without a limit:
 
 Not corrected, and in the [known issues](known_issues.md):
 
-- devices that join together wait in steps of 10 s,
+- devices that join together wait in steps of 10 s ([corrected later](#corrected-after-phase-i)),
 - changes take long to arrive after a change of address,
 - once, a store did not start in time during an installation,
 - the energy has almost no reserve,
@@ -796,3 +796,9 @@ None of these is a mistake in frt, but whoever changes `tests/kind` meets them a
 | `frt-sim --test net --store memory --runs 3000` | Pass. That was before the announcements changed, which this simulation does not contain |
 | `tests/net/setup.sh`, `announce.sh`, `node.sh` | 32 of 32, 30 of 30, 27 of 27 |
 | Planted mistakes in the changed files `links.rs` and `announce.rs`, among them the two new cases 39 and 40 | 20 of 20 are found, each by a test that is meant for it. The other 25 were not repeated |
+
+### Corrected after phase I
+
+These were in the [known issues](known_issues.md).
+
+**Devices that joined together waited in steps of 10 s.** A host writes one copy at a time. It gave the others no answer, and they asked again only after 10 s. Now it remembers up to 64 of them, and answers the next one as soon as it has deleted a copy (`crates/frt-store/src/copies.rs`). They keep the order in which they came. Whoever has not asked again for 30 s is taken for gone. `many_join_at_once_without_waiting_for_nothing` lets five devices join, and fails without the correction (planted mistake 41).
