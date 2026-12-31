@@ -60,6 +60,32 @@ fn it_asks_every_second_for_30_seconds_and_then_becomes_quiet() {
 }
 
 #[test]
+fn it_becomes_even_quieter_to_save_energy_but_still_answers() {
+    let start = Instant::now();
+    let mut pace = Pace::start(start);
+    pace.save(true, start);
+    // It asks as often as always, or nobody would find it after a change of network.
+    pace.sent(start);
+    assert_eq!(pace.next, start + OFTEN);
+    let quiet = start + ASKING;
+    pace.sent(quiet);
+    assert_eq!(pace.next, quiet + SAVING);
+
+    let asked = quiet + Duration::from_secs(100);
+    let delay = Duration::from_millis(50);
+    pace.asked(asked, delay);
+    assert_eq!(pace.next, asked + delay);
+    pace.sent(asked + delay);
+
+    // Back to normal, and at once, because the last one can be minutes ago.
+    let later = asked + Duration::from_secs(200);
+    pace.save(false, later);
+    assert_eq!(pace.next, later);
+    pace.sent(later);
+    assert_eq!(pace.next, later + RARELY);
+}
+
+#[test]
 fn an_answer_comes_soon_but_never_more_often_than_once_per_second() {
     let start = Instant::now();
     let delay = Duration::from_millis(50);

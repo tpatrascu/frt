@@ -1,6 +1,6 @@
 # FRT: broker, V1
 
-**Status:** steps B1 to B3 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md), [B2](../plans/broker_b2_results.md) and [B3](../plans/broker_b3_results.md)), 2026-12-27. One limit of B3 is [slightly exceeded](../plans/broker_b3_results.md#decision). Steps B4 to B6 (prompts, app-to-app, connectors) are not yet implemented.
+**Status:** steps B1 to B3 implemented and verified (results of [B1](../plans/sandbox_broker_b1_results.md), [B2](../plans/broker_b2_results.md) and [B3](../plans/broker_b3_results.md)), 2026-12-27. The key of the person, and the start and life of the sync service, came with step [Y3](../plans/sync_y3_results.md). One limit of B3 is [slightly exceeded](../plans/broker_b3_results.md#decision). Steps B4 to B6 (prompts, app-to-app, connectors) are not yet implemented.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 2, 3 and 5.4.
 **Based on:** the implementation of B1 to B3 and measurements ([appendix A](#appendix-a-tests)).
 **Waiting on you:** whether the small [excess of one limit](../plans/broker_b3_results.md#decision) is acceptable. Your decisions are in [section 9](#9-decided).

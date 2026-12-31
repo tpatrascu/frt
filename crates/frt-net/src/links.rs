@@ -66,7 +66,8 @@ pub struct Rules {
     pub strangers: usize,
     /// The most bytes that a stranger may send.
     pub stranger_bytes: usize,
-    /// Of all together.
+    /// Requests to join, of all strangers together. A partner has as many for itself, because it often
+    /// asks again after it was accepted, and would wait for the answer.
     pub requests_per_minute: usize,
     /// A stranger has to ask within this time.
     pub silent_ms: u64,
@@ -396,6 +397,8 @@ struct Link {
     stranger: Option<Stranger>,
     /// A request to join that its store has not answered yet.
     asked: Option<Voice>,
+    /// When it has asked in the last minute, since it is no stranger anymore.
+    requests: VecDeque<u64>,
     /// Devices that have just joined over this connection. Their contacts are not known yet.
     guests: BTreeSet<Voice>,
     /// What the stores know about it.
@@ -480,7 +483,7 @@ pub struct Links {
     queue: VecDeque<MessageId>,
     used: BTreeMap<ConnectionKey, usize>,
     used_by_all: usize,
-    /// When somebody has asked to join, in the last minute.
+    /// When a stranger has asked to join, in the last minute.
     requests: VecDeque<u64>,
     /// Whether to save energy.
     saves: bool,
@@ -1656,12 +1659,18 @@ impl Links {
         now: u64,
         out: &mut Actions,
     ) -> Vec<Target> {
-        let (invited, link) = (self.is_invited(now), &self.links[&id]);
+        let invited = self.is_invited(now);
+        let link = self.links.get_mut(&id).expect("it is open");
         let is_stranger = link.stranger.is_some();
-        while (self.requests.front()).is_some_and(|&at| at + MINUTE_MS <= now) {
-            self.requests.pop_front();
+        let requests = if is_stranger {
+            &mut self.requests
+        } else {
+            &mut link.requests
+        };
+        while requests.front().is_some_and(|&at| at + MINUTE_MS <= now) {
+            requests.pop_front();
         }
-        let too_many = self.requests.len() >= self.rules.requests_per_minute;
+        let too_many = requests.len() >= self.rules.requests_per_minute;
         // One after the other.
         if !invited || too_many || link.asked.is_some() {
             if is_stranger {
@@ -1671,7 +1680,7 @@ impl Links {
             }
             return vec![];
         }
-        self.requests.push_back(now);
+        requests.push_back(now);
 
         let is_open = |(_, database): &(&DatabaseId, &Database)| {
             let space = database.spaces.get(&space);
@@ -2063,6 +2072,7 @@ impl Link {
             },
             stranger: None,
             asked: None,
+            requests: VecDeque::new(),
             guests: BTreeSet::new(),
             reached: BTreeSet::new(),
             unheard: BTreeSet::new(),

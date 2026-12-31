@@ -687,3 +687,95 @@ These were mistakes in tests and scripts, and are corrected:
 | The new test for the dropped index | With the older fdb: fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
 | Energy test, alone on a second virtual machine | Passes: 0.47 wakeups per second on battery, 1.68 while connected |
 | Two real computers | Not tested, and cancelled on 2026-12-31 |
+
+## I — Two devices, measurements and decision
+
+**Built** on 2026-12-31 on the branch `worktree-sync-y3-phase-i`. Two devices with the real programs run in two pods of a cluster made with `kind`, each with its own systemd, user session, broker and network address.
+
+```sh
+cargo build --locked --release -p frt-launch -p frt-escape -p frt-net -p frt-broker --bins
+cargo test --locked --release -p frt-broker --test device --no-run
+tests/kind/run.py up        # needs sudo, docker, podman and kind
+tests/kind/run.py test
+tests/kind/run.py measure
+tests/kind/run.py rest      # ten minutes
+tests/kind/run.py down
+```
+
+### What was checked first
+
+| Question | Answer |
+| --- | --- |
+| systemd in a pod | Works in a privileged one, with a session for a normal user, scopes, limits and freezing |
+| bubblewrap and Landlock | Work, version 8 of Landlock. The tests of `frt-launch` and 17 of the 18 of `frt-escape` pass in a pod. The other one needs fonts, which the image does not have |
+| Announcements over the bridge | Work, but `kind` brings no bridge. Its own network connects pods only through a router. `run.py` adds the official plugin |
+
+**The pods share the kernel of the computer, and so do its settings.** The node of `kind`, its kubelet and systemd in the pods changed five of them, among them what happens after a crash and `vm.overcommit_memory`. `run.py up` puts back whatever has changed, and systemd in the pods no longer sets any.
+
+### The test
+
+Three pairs at the same time, in 73 s: without a way out of their network, with one, and through a known address without announcements. Each pair invites, looks, joins, writes on both sides at once, sleeps, and leaves again. The first two also move to another address, one after the other. Then the service, the store, an app and the broker of each side are killed while both write. After every step, both must have the same rows, and every own change must be confirmed.
+
+### Measured
+
+Release build, each measurement in new pods, every commit safely on disk. The disk is that of a virtual machine.
+
+| | Result | The design has to change if |
+| --- | --- | --- |
+| Own change until the other device shows it | Median 7.7 ms, p95 14.0 ms, longest 64 ms | p95 over 100 ms |
+| Own change until it is *Confirmed* | Median 13.6 ms, p95 58.6 ms | p95 over 200 ms |
+| Catching up 10,000 changes | 3,063 to 3,262 per second in three runs | Less than 3,000 |
+| Joining with 100,000 rows | 1.95 s | Over 6 s |
+| Batch of an app that writes every 10 ms while the store catches up | p99 29.5 ms, and 41 ms in an earlier run | p99 over 150 ms |
+| Has the changes after 4, 12, 18 and 30 s of imitated sleep, longest of 6 each | 134, 138, 137 and 1,302 ms | Over 5 s |
+| Memory of the service with 32 partners, most | 20.3 MB | Over 128 MB |
+| Wakeups with nothing to do, on battery, over 10 minutes | 29.7 and 28.6 per minute, after a [correction](#found-by-the-test). Before it, 40.4 and 38.7 | Over 30 per minute |
+
+Without a limit:
+
+| | Result |
+| --- | --- |
+| Confirmed by a home whose store has to start first | 46 to 69 ms in five tries |
+| With 100 ms of delay and 2% loss | Shown: median 121 ms, p95 290 ms. *Confirmed*: p95 413 ms |
+| Joining with 50 rows | 72 ms |
+| Size of an invitation | 421 characters |
+| Until a change arrives after a device has moved to another address | 12 to 16 s, and up to 35 s in the test |
+| Eight devices join at the same time | All have the rows after 30 s |
+
+**Four of these need care:**
+
+- **Catching up is close to its limit.** Each change was saved by itself, so each is an envelope of its own. That is the slowest case: Y2 measured 3,119 per second for it without a network, and 6,373 with 500 changes per envelope. While an app writes every 10 ms, it was only 1,462 and 1,752 per second. The limit is meant for catching up alone, because an app that writes has a limit of its own.
+- **Battery is even closer to its limit,** with one partner that saves energy as well. More devices in the network that announce themselves would exceed it, see the [known issues](known_issues.md).
+- **Sleep is only imitated.** The service recognizes sleep by a clock of the kernel that differs only after real sleep. In a frozen pod it only sees that others are silent. So what it does after real sleep ran in no test with two devices.
+- **The pods have no internet.** "With a way out" means only that they have a default route.
+
+### Found by the test
+
+**Devices that joined at the same time got stuck (corrected).** Of eight, only two to five had the rows after more than four minutes. The others were members, but waited for an answer that never came. The limit of ten requests to join per minute is meant for strangers. It also counted those that had been accepted already, and they ask again whenever a connection is replaced. Now strangers share the ten, and each partner has ten of its own. `whoever_was_accepted_can_ask_again_however_many_others_have_asked` fails without the correction.
+
+**On battery, the service woke up too often (corrected).** It announced itself every 30 s there too, and looked at all network interfaces before that. This cost about 13 wakeups per minute. The energy test of phase G did not show it, because it runs without announcements. Its result was right, but not for the normal case. On battery and without a visible app, a device now announces itself every 5 minutes, as often as it renews its connections. It still answers whoever asks, and asks as often as before after a change of network.
+
+**A device did not end in the test (not a mistake in frt).** After two minutes without traffic, `kubectl exec` did not pass on that its input had ended. The test ends devices with a command now.
+
+Four other points are not corrected, and are in the [known issues](known_issues.md): devices that join together wait in steps of 10 s, changes take long to arrive after a change of address, once a store did not start in time during an installation, and the energy has almost no reserve.
+
+### Decision
+
+**The design does not have to change before Y4.** All limits of the plan hold, two of them only just: catching up, and wakeups on battery. For the second one, the announcements had to change. Y4 makes both harder, because devices then pass on changes of others and have more partners. So Y4 should measure both again early.
+
+### Open for the next phases
+
+- **Known issues 1 to 4,** see above.
+- **Real Wi-Fi, real sleep and real power use** stay untested, decided by the user on 2026-12-31.
+- **The long random runs,** which only the user starts.
+
+### Verification (I)
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --check`, `cargo clippy --all-targets` | Pass |
+| Tests of `frt-net` and `frt-broker`, the two changed crates | 96 of 96, and 186 of 187. `a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time` measures milliseconds, and was too slow once next to the other tests, as in earlier phases. In the run before, it had passed, and alone it passes 20 of 20 times |
+| `tests/kind/run.py test` | Passes with the final code, in 69 s, with three pairs |
+| `frt-sim --test net --store memory --runs 3000` | Pass. That was before the announcements changed, which this simulation does not contain |
+| `tests/net/setup.sh`, `announce.sh`, `node.sh` | 32 of 32, 30 of 30, 27 of 27 |
+| Planted mistakes in the changed files `links.rs` and `announce.rs`, among them the two new cases 39 and 40 | 20 of 20 are found, each by a test that is meant for it. The other 25 were not repeated |

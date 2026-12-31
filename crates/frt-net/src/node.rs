@@ -304,6 +304,8 @@ struct Worker {
     held: HashMap<MessageId, Arc<Vec<u8>>>,
 
     announcer: Option<Announcer>,
+    /// See [`Links::set_saving`].
+    saves: bool,
     found: Inbox<announce::Event>,
     known: HashSet<ConnectionKey>,
     /// Where others have announced themselves, and when.
@@ -343,6 +345,7 @@ impl Worker {
             rooms: HashMap::new(),
             held: HashMap::new(),
             announcer: None,
+            saves: false,
             found: mpsc::channel(64),
             known: HashSet::new(),
             near: HashMap::new(),
@@ -489,7 +492,13 @@ impl Worker {
                 self.see_contact();
                 vec![]
             }
-            Command::SetSaving(saves) => self.links.set_saving(saves, now),
+            Command::SetSaving(saves) => {
+                self.saves = saves;
+                if let Some(announcer) = &self.announcer {
+                    announcer.save(saves);
+                }
+                self.links.set_saving(saves, now)
+            }
             Command::Slept(time) => {
                 self.on_slept(time).await;
                 vec![]
@@ -758,13 +767,15 @@ impl Worker {
     fn announce(&mut self) {
         self.announcer = None;
         if let Some(opened) = self.opened.as_ref().filter(|_| self.settings.announce) {
-            self.announcer = Some(Announcer::start(
+            let announcer = Announcer::start(
                 self.settings.secret.clone(),
                 opened.ports(),
                 self.known.clone(),
                 self.settings.scope,
                 self.found.0.clone(),
-            ));
+            );
+            announcer.save(self.saves);
+            self.announcer = Some(announcer);
         }
     }
 

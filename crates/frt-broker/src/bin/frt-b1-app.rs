@@ -3,7 +3,9 @@
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::collections::HashSet;
 use std::env;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::process;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -377,6 +379,62 @@ fn script_query(
     }
 }
 
+fn granted(broker: &BrokerClient<frt_ipc::AppChannel>, name: &str) -> (ChannelFd, ChannelFd) {
+    match broker.request_database(name.to_owned()).unwrap() {
+        RequestDatabaseReply::Granted { channel, live } => (channel, live),
+        reply => panic!("{name}: {reply:?}"),
+    }
+}
+
+/// The first column of the query has to be the number of the row.
+fn watch(group: &LiveGroup, query: usize, space: Value, count: usize) {
+    let live = group.add(query, &[space]).unwrap();
+    let mut known: Option<HashSet<u64>> = None;
+    let (mut held, mut seen) = (Vec::new(), Vec::new());
+    while seen.len() < count {
+        let bundle = group.take(&std::mem::take(&mut held)).unwrap();
+        let now = monotonic_ns();
+        for part in bundle.parts {
+            assert_eq!(part.live, live);
+            let batches = match part.change {
+                Change::Snapshot(batches) => batches,
+                Change::Delta(batch) => vec![batch],
+                Change::Ended(answer) => panic!("the live query has ended: {answer:?}"),
+            };
+            let mut ids = Vec::new();
+            for batch in batches {
+                let mut rows = Vec::new();
+                batch.batch.append_rows(&mut rows).unwrap();
+                for row in rows {
+                    let row = frt_sync::tx_fdb::row_from_fdb(row).unwrap();
+                    let Value::UInt64(id) = row[0] else {
+                        panic!("{row:?}")
+                    };
+                    ids.push(id);
+                }
+                held.push(batch.id);
+            }
+            match &mut known {
+                Some(known) => seen.extend(
+                    ids.into_iter()
+                        .filter(|id| known.insert(*id))
+                        .map(|id| (id, now)),
+                ),
+                // They were there before.
+                None => known = Some(ids.into_iter().collect()),
+            }
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    // A pipe holds no more than 64 KiB, and the test reads it only after the end.
+    if count > 1_000 {
+        seen = vec![seen[0], seen[seen.len() - 1]];
+    }
+    for (id, at) in seen {
+        println!("seen {id} {at}");
+    }
+}
+
 /// Need more memory than a soft limit of the own scope allows. The kernel slows this down, which
 /// counts as waiting for memory. Only while the file `on` exists. Outside the sandbox.
 fn run_wait_for_memory(on: &str) {
@@ -478,6 +536,7 @@ fn handle_events(
 /// - `open NAME`: request a database. The commands below use the one opened last
 /// - `denied NAME`: the request must be denied
 /// - `rows QUERY COUNT PARAM...`: repeat the query until it has that many rows, and print them
+/// - `ids QUERY SPACE`: print how many rows there are, and a hash of their first column
 /// - `cut QUERY PARAM...`: repeat the query until its rights are revoked
 /// - `insert TABLE SPACE ID COLUMN=VALUE...`: must be committed. `_` in a text means a space
 /// - `event`: wait for `Broker::Revoked` and print its grant
@@ -500,6 +559,10 @@ fn handle_events(
 /// - `save NAME TABLE SPACE FIRST COUNT`: insert that many rows, each until it is committed. When the
 ///   channel ends, open the database again, send the same batch once more, and print the time when
 ///   it was committed
+/// - `paced NAME TABLE SPACE FIRST COUNT MS`: insert a row every so many milliseconds, and print for
+///   each one when it was sent and when it was committed
+/// - `watch NAME QUERY SPACE COUNT`: follow a live query until so many new rows have come, and print
+///   when the app saw each one, or only the first and the last one if there are many
 /// - `exit CODE`, `segfault`, `eat-memory`: end in that way
 /// - `sleep MS`: do nothing for so long
 /// - `linger`: close the channel to the broker and go on
@@ -570,6 +633,16 @@ fn run_script(commands: &[String]) {
                 } else {
                     println!("{reply:?}");
                 }
+            }
+            ["ids", query, space] => {
+                let found = script_query(dbs.last().unwrap(), query, &[space], Result::is_ok);
+                let (_, rows) = found.unwrap();
+                let mut hash = DefaultHasher::new();
+                rows.iter().for_each(|row| match row[0] {
+                    Value::UInt64(id) => id.hash(&mut hash),
+                    _ => panic!("{row:?}"),
+                });
+                println!("{} {:016x}", rows.len(), hash.finish());
             }
             ["cut", query, params @ ..] => {
                 // While the rights change, the answer can also be `Busy`.
@@ -712,6 +785,40 @@ fn run_script(commands: &[String]) {
                 }
                 println!("saved {count}, opened {opened}");
                 dbs.extend(db);
+            }
+            ["paced", name, table, space, first, count, ms] => {
+                let numbers = [space, first, count, ms].map(|n| n.parse::<u64>().unwrap());
+                let [space, first, count, ms] = numbers;
+                let (channel, live) = granted(&broker, name);
+                let db = connect_store(&driver, channel, live).0;
+                let begin = Instant::now();
+                for n in 0..count {
+                    // Not later and later if one batch takes long.
+                    let due = begin + Duration::from_millis(n * ms);
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let set = vec![("title".into(), Value::Text(format!("Row {}", first + n)))];
+                    let batch = row(table, Op::Insert, [space, first + n], set);
+                    seq += 1;
+                    let sent = monotonic_ns();
+                    let reply = db.submit(session, seq, batch);
+                    let committed = monotonic_ns();
+                    let is_done = matches!(reply, Ok(Submitted::Committed { .. }));
+                    assert!(is_done, "row {}: {reply:?}", first + n);
+                    println!("sent {} {sent} {committed}", first + n);
+                }
+                dbs.push(db);
+            }
+            ["watch", name, query, space, count] => {
+                let (channel, live) = granted(&broker, name);
+                let (db, group) = connect_store(&driver, channel, live);
+                let space = Value::UInt64(space.parse().unwrap());
+                watch(
+                    &group,
+                    query.parse().unwrap(),
+                    space,
+                    count.parse().unwrap(),
+                );
+                dbs.push(db);
             }
             ["exit", code] => process::exit(code.parse().unwrap()),
             ["segfault"] => unsafe { std::ptr::null_mut::<u8>().write_volatile(1) },

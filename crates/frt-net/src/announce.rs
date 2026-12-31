@@ -39,6 +39,10 @@ pub const ASKING: Duration = Duration::from_secs(30);
 pub const OFTEN: Duration = Duration::from_secs(1);
 /// The pause afterwards.
 pub const RARELY: Duration = Duration::from_secs(30);
+/// The pause while saving energy, as long as that between two connections then. Each time wakes up
+/// this device and all others in the network. Whoever looks for this device asks, and gets an answer
+/// anyway.
+pub const SAVING: Duration = Duration::from_secs(5 * 60);
 /// Answers wait up to this long, so that not everybody answers at the same moment.
 const MAX_ANSWER_DELAY_MS: u64 = 100;
 
@@ -107,6 +111,8 @@ struct Pace {
     ask_until: Instant,
     last: Option<Instant>,
     next: Instant,
+    /// The pause when it does not ask.
+    pause: Duration,
 }
 
 impl Pace {
@@ -115,6 +121,7 @@ impl Pace {
             ask_until: now + ASKING,
             last: None,
             next: now,
+            pause: RARELY,
         }
     }
 
@@ -124,7 +131,15 @@ impl Pace {
 
     fn sent(&mut self, now: Instant) {
         self.last = Some(now);
-        self.next = now + if self.asks(now) { OFTEN } else { RARELY };
+        self.next = now + if self.asks(now) { OFTEN } else { self.pause };
+    }
+
+    fn save(&mut self, saves: bool, now: Instant) {
+        self.pause = if saves { SAVING } else { RARELY };
+        if !saves {
+            // The last one can be minutes ago.
+            self.asked(now, Duration::ZERO);
+        }
     }
 
     /// Somebody asked. The answer is an ordinary announcement that comes earlier.
@@ -322,6 +337,7 @@ pub enum Event {
 
 enum Command {
     Know(HashSet<ConnectionKey>),
+    Save(bool),
     Restart,
 }
 
@@ -356,6 +372,11 @@ impl Announcer {
     /// Replaces the devices that are reported and get answers.
     pub fn know(&self, devices: HashSet<ConnectionKey>) {
         let _ = self.commands.send(Command::Know(devices));
+    }
+
+    /// Whether to save energy: then it announces itself only every five minutes.
+    pub fn save(&self, saves: bool) {
+        let _ = self.commands.send(Command::Save(saves));
     }
 
     /// Asks again, as after a start. A change of network does this by itself, sleep does not.
@@ -454,6 +475,7 @@ async fn run(
                 }
                 let before = open_networks.remove(&network);
                 let (mut new, error) = open(&network, now, &packet_sender);
+                new.pace.pause = look.pause;
                 if let Some(before) = before {
                     // Still the same attempt, so do not ask for longer.
                     new.pace.ask_until = before.pace.ask_until;
@@ -506,6 +528,13 @@ async fn run(
             }
             command = commands.recv() => match command {
                 Some(Command::Know(devices)) => known = devices,
+                Some(Command::Save(saves)) => {
+                    let now = Instant::now();
+                    look.save(saves, now);
+                    for open in open_networks.values_mut() {
+                        open.pace.save(saves, now);
+                    }
+                }
                 Some(Command::Restart) => restart(&mut look, &mut open_networks),
                 None => return,
             },
@@ -534,7 +563,10 @@ async fn run(
 /// Asks in all networks again. Also in those that look the same, because a cable can lead somewhere
 /// else now.
 fn restart(look: &mut Pace, open_networks: &mut BTreeMap<Network, Open>) {
-    *look = Pace::start(Instant::now());
+    *look = Pace {
+        pause: look.pause,
+        ..Pace::start(Instant::now())
+    };
     for open in open_networks.values_mut() {
         open.pace = *look;
     }

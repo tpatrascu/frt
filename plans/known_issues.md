@@ -2,7 +2,29 @@
 
 Failures that were seen and are not explained or not corrected yet. Whoever corrects one deletes it here and writes in the results of that step what it was. Limits that were decided on purpose are in the results of each step, for example in those of [Y3](sync_y3_results.md#open-for-the-next-phases-7).
 
-The last eight were corrected on 2026-12-31, see the [results of Y3](sync_y3_results.md#tests-that-fail-now-and-then). No failure is open at the moment.
+The last eight were corrected on 2026-12-31, see the [results of Y3](sync_y3_results.md#tests-that-fail-now-and-then).
+
+## 1. Whoever joins next to others waits in steps of 10 s
+
+A host writes one copy at a time. All others that want one get no answer, and ask again after 10 s (`PART_MS` in `crates/frt-store/src/outside.rs`). The copy itself takes 0.1 s for 1,000 rows. So eight devices that joined at once needed 30 s, and nearly all of it was waiting.
+
+**Next step:** the host remembers who has asked, and answers the next one as soon as it has deleted a copy (`crates/frt-store/src/copies.rs`).
+
+## 2. After a change of address, changes take 12 to 35 s to arrive
+
+The service keeps its connections when its own addresses change, and notices only after up to 15 s of silence that they are dead. Measured with `tests/kind/run.py`: 12 to 16 s with a default route. Without one, the second of two devices that move shortly after each other took 34.5 to 34.8 s in each of four runs. The reason for that is not known. The plan has no limit for this.
+
+**Next step:** give up a connection at once if the address that it uses is gone, as already happens after sleep (`Node::on_slept` in `crates/frt-net/src/node.rs`).
+
+## 3. Once, a store did not start in time during an installation
+
+A device in a new pod failed with "database unavailable: it does not start in time". The broker gives a store 5 s for this. The computer was not busy. 112 more first starts, eight at a time, took 1.9 s at most, so the reason is not known.
+
+## 4. On battery, the service is only just within its limit
+
+With one idle partner it wakes up 28.6 and 29.7 times per minute, measured over 10 minutes with `tests/kind/run.py rest`. The limit is 30. Without a connection and without announcements, about 20 per minute are left. They come from iroh, about one every 3 s, and it is not known what for. Each connection, once in 5 minutes, costs about 70 more. Other devices in the network that announce themselves come on top, because each announcement wakes up everybody: roughly 2 to 4 per minute for each device that is not on battery. So even one of them can exceed the limit. That is estimated from a recording of 75 s, not measured.
+
+**Next step:** find the timers of iroh. `bpftrace` on the system calls after each wakeup shows only that nothing is sent. Then consider to stop listening on battery too, since the device calls its partners every 5 minutes anyway.
 
 ## Not seen, but possible: two stores end before they hear of a connection
 

@@ -716,6 +716,47 @@ fn ten_requests_a_minute_of_all_together() {
     assert!(ask(22, MINUTE + 10));
 }
 
+/// Many join at the same time, and some have to ask again because their connection was replaced. If
+/// nobody answers, they wait for a long time, although they are members already.
+#[test]
+fn whoever_was_accepted_can_ask_again_however_many_others_have_asked() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    invited(&mut links, &[], 10 * MINUTE, 0);
+    let ask = |links: &mut Links, link, number: u8, now| {
+        let actions = receive(links, link, &join_request(number, SPACE), now);
+        let [Action::Deliver { message, database }] = actions[..] else {
+            return false;
+        };
+        links.taken(message, database, now);
+        links.answered(voice(number), join_response(JoinStatus::Accepted), now);
+        true
+    };
+    let all: Vec<(LinkId, u8)> = (10..18).map(|n| (links.accepted(key(n), 0).0, n)).collect();
+    for &(link, number) in &all {
+        assert!(ask(&mut links, link, number, 0));
+    }
+    for &(link, number) in &all {
+        assert!(ask(&mut links, link, number, 1), "{number}");
+    }
+    // The store tells their contacts. They have used up nothing of what is left for strangers.
+    invited(
+        &mut links,
+        &[10, 11, 12, 13, 14, 15, 16, 17],
+        10 * MINUTE,
+        2,
+    );
+    for (number, is_heard) in [(30, true), (31, true), (32, false)] {
+        let (link, _) = links.accepted(key(number), 2);
+        assert_eq!(ask(&mut links, link, number, 2), is_heard, "{number}");
+    }
+    // Each has a limit of its own.
+    let (link, number) = all[0];
+    let heard = (0..20).filter(|_| ask(&mut links, link, number, 3)).count();
+    assert_eq!(heard, 9);
+    assert!(ask(&mut links, link, number, MINUTE + 3));
+}
+
 /// The space after the removal of device 1, and what this device is told.
 fn without_the_first(partners: &[u8]) -> (Space, Arc<WireMessage>) {
     let notice = Arc::new(wire(
