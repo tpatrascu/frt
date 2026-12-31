@@ -248,7 +248,7 @@ If a path leads from a source to a drain whose audience contains people who cann
 
 The shortest way is shown, and among equal ones that with the smallest numbers. A person with several devices counts once. The user is asked only about new ways. A way is new if somebody could see the data afterwards who could not before.
 
-The same check runs when a member joins a space, because then its audience grows. The result says what is possible, not what an app does. An app could still pass data on by means that the runtime does not see ([3.5](frt_design_v1.md#35-what-a-hostile-app-can-still-do)).
+The same check runs when a member joins a space, because then its audience grows. It also runs when a member is removed or leaves, because an app can still carry new rows of this space to another one that the person can see. The result says what is possible, not what an app does. An app could still pass data on by means that the runtime does not see ([3.5](frt_design_v1.md#35-what-a-hostile-app-can-still-do)).
 
 ### 4.5 Connectors to outside services
 

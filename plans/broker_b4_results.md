@@ -80,7 +80,7 @@ More than the exit check asks for:
 | The comparison with the map before has no limit of its own. It takes at most 0.3 s, if all 89,700 ways are new | It holds up nobody but the one who asks, and in practice few ways are new |
 | New ways are grouped by the space where they end, those with the most new people first | The user sees at most five |
 
-**The plan is wrong in one point: whoever leaves a space can get a new way.** While Bea is in spaces A and B, an app that copies from A to B shows her nothing new. If she is removed from A, the same app still carries new rows of A to her. [Phase D](broker_b4_plan.md#8-d--when-the-audience-grows), item 6, says that removing somebody only makes ways disappear, and so shows no notice. That has to be decided before phase D. The map already finds this way, and a test shows it.
+**The plan is wrong in one point: whoever leaves a space can get a new way.** While Bea is in spaces A and B, an app that copies from A to B shows her nothing new. If she is removed from A, the same app still carries new rows of A to her. [Phase D](broker_b4_plan.md#8-d--when-the-audience-grows), item 6, said that removing somebody only makes ways disappear, and so showed no notice. On 2026-12-31, the user decided that a notice appears then too, and the plan is corrected. The map already finds this way, and a test shows it.
 
 **Open:**
 

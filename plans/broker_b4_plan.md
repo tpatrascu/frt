@@ -6,7 +6,7 @@
 - **Next to:** [U2](ui_u2_plan.md), which draws what this plan asks for. Both build on [section 3.1](#31-the-contract-with-the-ui-service), so they can be built at the same time
 - **Results:** [phases A and B](broker_b4_results.md)
 - **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29. D1, D5, D6 and D7 change what the specs say
-- **Waiting on you:** whether a notice should also appear when somebody is removed from a space. Item 6 of [phase D](#8-d--when-the-audience-grows) says no, because ways could only disappear, but [new ones can appear](broker_b4_results.md#b--the-map-of-data-flows)
+- **Waiting on you:** nothing. On 2026-12-31, the user decided that a notice also appears when somebody is removed from a space (item 6 of [phase D](#8-d--when-the-audience-grows))
 
 ## 1. Goal
 
@@ -244,9 +244,9 @@ record Path { from: SpaceName, to: SpaceName, through: [AppName], seen_by: [Pers
 3. **`Deny` in such a notice** takes the space of the drain out of the choices of the last app on the way. If the app then has no space left, the grant ends.
 4. **Several at once:** if ten people join within a minute, there is one notice.
 5. **While the broker was not running,** others may have joined. It stores the hash of the members of each space for which it has shown a map, and compares after the first report.
-6. **Removing a member** only makes paths disappear. No notice.
+6. **Somebody is removed or leaves:** this can make new paths too. While Bea is in spaces A and B, an app that copies from A to B shows her nothing new. Once she is removed from A, the same app still carries new rows of A to her. So the worker compares the maps as in item 2, and if there are new paths, the same notice appears, also if the user has removed the person. The removal never waits for it. Decided by the user on 2026-12-31.
 
-**Exit check.** Two stores connected by the queue of Y3: Ana invites Eva and sees that Eva could get **Private notes** through Reports. Bob invites Max, and Ana gets a notice. After `Deny`, Reports can no longer write into the space, and its other rights are unchanged. 10 joins in one minute, one notice.
+**Exit check.** Two stores connected by the queue of Y3: Ana invites Eva and sees that Eva could get **Private notes** through Reports. Bob invites Max, and Ana gets a notice. After `Deny`, Reports can no longer write into the space, and its other rights are unchanged. 10 joins in one minute, one notice. Bea is in two spaces, and an app copies from the first to the second: after she is removed from the first, Ana gets a notice. Without such an app, she gets none.
 
 ## 9. E — Picking files
 
