@@ -47,6 +47,8 @@ const PART_MS: u64 = 10_000;
 const LEAVE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * 60_000;
 const MAX_COPIES_PER_HOUR: usize = 5;
+/// Somebody else can have the place of a device that has asked for nothing for so long.
+const COPY_LEFT_MS: u64 = 60 * 1_000;
 
 /// What donors have copied. In the real store, this is an encrypted file that is sent.
 #[derive(Debug, Clone, Default)]
@@ -111,6 +113,7 @@ struct Gives {
     tag: SpaceTag,
     space: u64,
     device: DeviceKey,
+    asked_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -661,10 +664,17 @@ impl Memory {
             self.answer_stranger(space, device);
             return;
         }
-        let gives = self.run().gives;
-        if gives.is_some_and(|gives| (gives.space, gives.device) != (space, device)) {
+        let now = self.shared.now_ms();
+        let is_other = |gives: &mut Gives| (gives.space, gives.device) != (space, device);
+        let is_left = |gives: &Gives| now - gives.asked_ms >= COPY_LEFT_MS;
+        (self.run().gives).take_if(|gives| is_other(gives) && is_left(gives));
+        if self.run().gives.as_mut().is_some_and(is_other) {
             return;
         }
+        if let Some(gives) = &mut self.run().gives {
+            gives.asked_ms = now;
+        }
+        let gives = self.run().gives;
         if request.copy.is_some() && request.copy == self.run().finished {
             return;
         }
@@ -677,7 +687,6 @@ impl Memory {
         let copy = match usable {
             Some(gives) => gives.copy,
             None => {
-                let now = self.shared.now_ms();
                 let run = self.run();
                 run.gives = None;
                 run.written.retain(|(at, _)| now - at < HOUR_MS);
@@ -702,6 +711,7 @@ impl Memory {
                     tag: request.space_tag,
                     space,
                     device,
+                    asked_ms: now,
                 });
                 CopyId(id)
             }

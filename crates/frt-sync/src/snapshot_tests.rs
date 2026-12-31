@@ -14,7 +14,8 @@ use crate::join::{NewInvitation, create_invitation, redeem_invitation, remove_de
 use crate::message::{JoinResponse, Message, RemovedNotice, SnapshotPart, SnapshotRequest};
 use crate::ordered::Member;
 use crate::snapshot::{
-    Answer, COPY_IDLE_MS, MAX_COPIES_PER_HOUR, SnapshotDonor, SnapshotReceiver, unfinished_joins,
+    Answer, COPY_IDLE_MS, COPY_LEFT_MS, MAX_COPIES_PER_HOUR, SnapshotDonor, SnapshotReceiver,
+    unfinished_joins,
 };
 use crate::test_tables::{TASKS, insert, schema, task_key};
 use crate::tx::Tx as _;
@@ -354,6 +355,49 @@ fn only_one_device_at_a_time_gets_a_copy() {
     finish(&home, &mut donor, to, &first);
     assert!(matches!(ask(&home, &mut donor, &other, 2), Answer::Part(_)));
     other.give_up(&second.store).unwrap();
+}
+
+/// The first one is switched off in the middle.
+#[test]
+fn a_device_that_is_gone_holds_up_others_for_a_minute() {
+    let home = Home::new();
+    let (first, second, mut donor) = (Joiner::new(), Joiner::new(), home.donor());
+    let mut to = first.receiver(1, &home.responses[0]);
+    let mut other = second.receiver(2, &home.responses[1]);
+    let mut answer = |device: u8, request: &SnapshotRequest, now| {
+        let device = secret(device).public();
+        (donor.answer(&home.store, SPACE, device, request, now)).unwrap()
+    };
+    let mut asked = 0;
+    // It keeps its copy for as long as it asks for more, however slow it is.
+    for _ in 0..3 {
+        asked += COPY_LEFT_MS - 1;
+        let Answer::Part(part) = answer(1, &to.request(), asked) else {
+            panic!("no part");
+        };
+        to.take(&part).unwrap();
+        let now = asked + COPY_LEFT_MS - 1;
+        assert_eq!(answer(2, &other.request(), now), Answer::NotNow);
+    }
+    let id = to.request().copy;
+    // Somebody who is not a member cannot take it away.
+    let now = asked + COPY_LEFT_MS;
+    assert_eq!(answer(9, &other.request(), now), Answer::NotAMember);
+    let Answer::Part(part) = answer(2, &other.request(), now) else {
+        panic!("still held up");
+    };
+    assert_ne!(Some(part.copy), id);
+    other.take(&part).unwrap();
+    // When the first one comes back, it has to wait, and then begins anew.
+    assert_eq!(answer(1, &to.request(), now), Answer::NotNow);
+    while let Answer::Part(part) = answer(2, &other.request(), now) {
+        other.take(&part).unwrap();
+    }
+    assert_eq!(other.finish(&second.store, None).unwrap().0, ROWS);
+    second.assert_joined(&home);
+    assert!(next(&home, &mut donor, &mut to));
+    assert_ne!(to.request().copy, id);
+    finish(&home, &mut donor, to, &first);
 }
 
 #[test]

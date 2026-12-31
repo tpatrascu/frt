@@ -99,6 +99,7 @@ CASES = [
     ("39", LIB, ["links"], [(NET + "links.rs", "let requests = if is_stranger {", "let requests = if is_stranger || true {")]),
     ("40", LIB, ["announce"], [(NET + "announce.rs", "self.pause = if saves { SAVING }", "self.pause = if false && saves { SAVING }")]),
     ("41", ["--test", "joining"], ["many_join"], [(STORE + "copies.rs", "        if is_busy {\n", "        if false && is_busy {\n")]),
+    ("42", LIB, ["snapshot_tests::a_device_that_is_gone"], [(SYNC + "snapshot.rs", "|copy| !own(copy) && is_left(copy)", "|copy| false && !own(copy) && is_left(copy)")]),
 ]
 
 # What each case does wrong.
@@ -148,6 +149,7 @@ WHAT = {
     "39": "partners count as strangers when they ask again",
     "40": "announce as often on battery as always",
     "41": "forget who waits for a copy while another device gets one",
+    "42": "let a device that has stopped joining keep its copy while others wait",
 }
 
 # All tests that any case uses.

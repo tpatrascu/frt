@@ -52,6 +52,8 @@ const MAX_FILE_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
 /// The donor deletes a copy after so much time without a request.
 pub const COPY_IDLE_MS: u64 = 60 * 60 * 1_000;
+/// The same if somebody else wants one.
+pub const COPY_LEFT_MS: u64 = 60 * 1_000;
 
 /// So many copies a device can get from a donor within an hour. Each one reads a whole space, and a
 /// member could ask again and again. A connection that breaks needs no new one.
@@ -195,6 +197,16 @@ impl SnapshotDonor {
                 self.close()?;
             }
             return Ok(Answer::NotAMember);
+        }
+        // A joiner asks again every few seconds, so one that says nothing is gone. If it comes back, it
+        // gets another copy.
+        let is_left = |copy: &Spool| now_ms.saturating_sub(copy.last_request_ms) >= COPY_LEFT_MS;
+        if self
+            .copy
+            .as_ref()
+            .is_some_and(|copy| !own(copy) && is_left(copy))
+        {
+            self.close()?;
         }
         if self.copy.as_ref().is_some_and(|copy| !own(copy)) {
             return Ok(Answer::NotNow);

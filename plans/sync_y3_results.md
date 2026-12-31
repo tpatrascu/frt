@@ -761,7 +761,7 @@ Not corrected, and in the [known issues](known_issues.md):
 - changes take long to arrive after a change of address,
 - once, a store did not start in time during an installation,
 - the energy has almost no reserve,
-- a device that stops joining can block the others for an hour. This was only read in the code, and never happened.
+- a device that stops joining can block the others for an hour. This was only read in the code, and never happened ([corrected later](#corrected-after-phase-i)).
 
 ### Problems with the test itself
 
@@ -804,3 +804,5 @@ These were in the [known issues](known_issues.md).
 **Devices that joined together waited in steps of 10 s.** A host writes one copy at a time. It gave the others no answer, and they asked again only after 10 s. Now it remembers up to 64 of them, and answers the next one as soon as it has deleted a copy (`crates/frt-store/src/copies.rs`). They keep the order in which they came. Whoever has not asked again for 30 s is taken for gone. `many_join_at_once_without_waiting_for_nothing` lets five devices join, and fails without the correction (planted mistake 41).
 
 **A test of the broker was too slow next to others.** `a_hidden_app_is_frozen_when_it_is_ready_or_after_its_time` is now in a test program of its own, `crates/frt-broker/tests/freezing.rs`. `cargo test` runs one program after the other, so nothing else of this repository runs next to it. Its limits are the same as before.
+
+**A device that stopped joining could block the others for an hour.** This was found by reading the code, and has never happened. If somebody else wants a copy now, the host gives up one that nobody has asked for in the last minute. A slow device keeps its copy, because it asks again every 10 s. If the first device comes back, it gets a new copy. If nobody else waits, a copy still stays for an hour, so that a join can go on after a break. `a_device_that_is_gone_holds_up_others_for_a_minute` and `whoever_disappears_while_joining_holds_up_others_for_a_minute` fail without the correction (planted mistake 42).

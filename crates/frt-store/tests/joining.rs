@@ -152,6 +152,53 @@ fn many_join_at_once_without_waiting_for_nothing() {
     world.assert_equal();
 }
 
+/// Somebody closes a laptop in the middle of joining.
+#[test]
+fn whoever_disappears_while_joining_holds_up_others_for_a_minute() {
+    let mut world = World::empty(3);
+    (0..3).for_each(|at| can_be_reached(&world, at));
+    world.store(0).create_space(SPACE).unwrap();
+    world.commit(0, vec![insert(SPACE, 1, "Hello")]);
+    let invited = invite(&world, 0, Role::Writer);
+    world.link(0, 1);
+    world.store(1).join(invited.clone()).unwrap();
+    // Its copy exists, and the first part is on its way.
+    let begin = world.clock.load(Ordering::Acquire);
+    loop {
+        let Some(letter) = world.wire.pop_front() else {
+            world.pass(100);
+            let took = world.clock.load(Ordering::Acquire) - begin;
+            assert!(took < 5_000, "no copy after {took} ms");
+            continue;
+        };
+        if matches!(letter.message(), Message::SnapshotPart(_)) {
+            break;
+        }
+        world.deliver(&letter);
+    }
+    world.cut(0, 1);
+
+    let other = invite(&world, 0, Role::Writer);
+    world.link(0, 2);
+    world.store(2).join(other).unwrap();
+    let begin = world.clock.load(Ordering::Acquire);
+    while world.store(2).members(SPACE).is_none() {
+        world.settle();
+        let took = world.clock.load(Ordering::Acquire) - begin;
+        assert!(took < 80_000, "still waiting after {took} ms");
+    }
+    // The first one comes back, and gets everything too.
+    world.link(0, 1);
+    while world.store(1).members(SPACE).is_none() {
+        world.settle();
+        let took = world.clock.load(Ordering::Acquire) - begin;
+        assert!(took < 100_000, "still waiting after {took} ms");
+    }
+    world.joined.extend([1, 2]);
+    world.settle();
+    world.assert_equal();
+}
+
 /// An app was installed while its tables were empty. Its statements must not stay as they were
 /// prepared then.
 #[test]

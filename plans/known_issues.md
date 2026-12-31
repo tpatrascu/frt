@@ -22,12 +22,6 @@ With one idle partner it wakes up 28.6 and 29.7 times per minute, measured over 
 
 **The automated energy test does not notice if announcements cost too much.** `an_idle_partner_on_battery_costs_few_wakeups` in `crates/frt-broker/tests/sync.rs` runs without them, because tests must not announce anything in the real network. That is why this was found only in phase I. Only `tests/kind/run.py rest` measures the normal case, and somebody has to start it.
 
-## Not seen, but possible: a device that stops joining blocks the others for an hour
-
-This was found by reading the code. A host writes one copy at a time (`SnapshotDonor::answer` in `crates/frt-sync/src/snapshot.rs`). It frees the place only when the joining device asks once more after the last part, and this request is sent only once (`Space::go_on` in `crates/frt-store/src/outside.rs`). If it gets lost, or if the device is switched off in the middle, all others get "not now" until the copy has not been used for an hour (`COPY_IDLE_MS`), or until the store of the host starts again. The hour is there on purpose, so that a join can go on after a break.
-
-**Next step:** if others wait, give up a copy that nobody has asked for in the last minute or so. The device that comes back then gets a new one. A test with two joining devices, of which the first one disappears, can show both.
-
 ## Not seen, but possible: two stores end before they hear of a connection
 
 This was found by reading `crates/frt-net/src/links.rs`, and is noted there at `Links::speak_for`. If a connection begins while the store of a space is running, the service leaves the greeting to that store. If the store ends before it hears of the connection, nobody greets. Usually, the greeting of the other side makes up for it. If the same happens there at the same moment, both sides stay silent until somebody writes or the connection begins anew.
