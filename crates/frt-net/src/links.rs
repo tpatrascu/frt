@@ -1927,6 +1927,13 @@ impl Links {
     }
 
     /// The store sleeps now, and some partners do not know what it has. One of them may know more.
+    ///
+    /// Known gap, never seen as a failure: a store that was running when the connection began has to
+    /// greet by itself, see [`Links::tell_stores`]. If it ends before it hears of the connection, it is
+    /// not in `unheard`, and nobody greets for it. Usually the greeting of the other side makes up for
+    /// that. If both stores end like this at the same moment, both sides stay silent until somebody
+    /// writes or the connection begins anew. Do not simply greet for every store that has said nothing:
+    /// one that has nothing new must stay silent. More in `plans/known_issues.md`.
     fn speak_for(&mut self, database: DatabaseId, now: u64, out: &mut Actions) {
         for id in self.open_links() {
             let mut voices = self.voices(id);
