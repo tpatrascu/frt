@@ -88,7 +88,6 @@ CASES = [
     ("28", LIB, ["links"], [(NET + "links.rs", "let is_host = dialed && self", "let is_host = false && self")]),
     ("29", LIB, ["outside"], [(SYNC + "outside.rs", "self.is_done_by(notice) || (can_help && self.is_about_this(notice))", "self.is_done_by(notice) || (can_help && false)")]),
     ("27", LIB, ["links"], [(NET + "links.rs", "            entry.spaces.retain(|number, _| all.contains(number));\n", "")]),
-    ("30", LIB, ["housekeeping_tests::a_query_does_not_notice"], [(STORE + "answer.rs", "    matches!(err, Fdb::IndexIdNotFound(_))\n", "    false && matches!(err, Fdb::IndexIdNotFound(_))\n")]),
     ("31", LIB, ["links"], [(NET + "links.rs", "if database.is_none_or(|database| !database.is_running()) {", "if false && database.is_none_or(|database| !database.is_running()) {")]),
     ("32", LIB, ["links"], [(NET + "links.rs", "expect(\"still open\").quiet = Some(until);", "expect(\"still open\").quiet = Some(until).filter(|_| false);")]),
     ("33", LIB, ["node::tests::a_partner_that_leaves_one"], [(NET + "node.rs", "VecDeque::from(self.links.for_stores(actions))", "VecDeque::from(actions)")]),
@@ -134,7 +133,6 @@ WHAT = {
     "27": "keep spaces in the service that are gone in the store",
     "28": "say other things to a host before it has answered",
     "29": "do not believe a new owner while leaving, if a known one passes it on",
-    "30": "do not prepare a query again if its index is gone",
     "31": "do not repeat a refusal that a sleeping store has missed",
     "32": "do not wait for the answer of a host at all",
     "33": "do not tell the store that a device is still reached for another space",
@@ -147,9 +145,6 @@ WHAT = {
 # All tests that any case uses.
 UNCHANGED = ("unchanged", ["--lib", "--bin", "frt-sim", "--test", "two_stores", "--test", "joining",
                            "--test", "sync", "--test", "failed_sync", "--test", "escape"], [], [])
-
-# These are not found, and that is right.
-NOT_NEEDED = {"30": "fdb notices by itself now that an index is gone"}
 
 
 def changed(edits):
@@ -216,8 +211,6 @@ def run(case):
         state = "passed" if case is UNCHANGED else "NOT FOUND"
     else:
         state = f"CODE {code}"
-    if state == "NOT FOUND" and name in NOT_NEEDED:
-        state = "not needed"
     what = f"{passed} passed" + (f", failed: {', '.join(failed)}" if failed else "")
     return name, state, what, took
 
@@ -260,7 +253,7 @@ def main():
     def report(result):
         nonlocal good
         name, state, what, took = result
-        good &= state in ("found", "passed", "not needed")
+        good &= state in ("found", "passed")
         print(f"{name:10} {state:17} {took:5.0f} s  {WHAT.get(name, 'nothing is changed')}\n{'':37}{what}", flush=True)
 
     with ThreadPoolExecutor(args.workers) as pool:

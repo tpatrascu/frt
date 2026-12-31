@@ -585,7 +585,7 @@ Not run: the tests that are ignored by default, which are mostly measurements, a
 | Random runs: 200,000 in memory, 10,000 with fdb | **Open.** With fdb, all 10,000 passed. In memory, 4 of 400 parts with 500 runs each failed, because of the two mistakes that were corrected last. Since then, all seeds that ever failed pass, and so do 63,500 new runs in memory and 3,200 with fdb. After the rebase onto `main` with its newer fdb, 3,000 and 200 more pass |
 | Hostile partners, one test for each line of the plan | All pass: 8 in `--test net-hostile`, and the ninth in the tests of the broker |
 | Test network with a switch and a router | `tests/net/setup.sh`: 32 of 32 |
-| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 19 cases undo corrections of this phase, and 18 of them are found. The other one is the correction for the dropped index, which the newer fdb no longer needs. All 691 tests that were used for it pass in the unchanged copy |
+| All 18 planted mistakes are found, and the unchanged copy has none | Yes. Some have several variants, so there are 23 cases for the 18. Another 18 cases undo corrections of this phase, and are found too. All 691 tests that were used for it pass in the unchanged copy |
 | `sync-hostile` of Y2 and the tests of S1 and B1 to B3 | All suites together on the rebased code: 1,345 tests passed and 6 failed, while programs ran next to each other. One of the 6 passes when it runs alone as `cargo test` does it, and the other 5 are [listed below](#tests-that-fail-now-and-then) |
 
 ### What there is now
@@ -630,7 +630,7 @@ All of these were in the code before this phase.
 - **A removed device could miss its notice on a connection that stayed open.** Its store crashed with the first notice, opened again, and said once what it has. The service had answered less than 10 s before, so it said nothing, and had no reason to do so later. Now the second notice only waits until the 10 s are over.
 - **Whoever left while a new owner removed it** went on asking forever.
 - **After a change of the network, the service often came back with another port,** because iroh needs up to 3 s to let go of the old one. A router that forwards the port would not find it anymore.
-- **A query of an app could fail with `Internal`** if housekeeping dropped its index at that moment. This is what `nobody_fails_during_housekeeping` showed once in an earlier phase. fdb looks whether a prepared statement can still be used, and takes its indexes only after that. In between, a missing index was a fault of the store, and now the statement is prepared again. The test failed in 5 of 400 runs before, and in none of 400 after it. The new test `a_query_does_not_notice_that_its_index_is_dropped_just_now` fails every time without the correction. Live queries have the same correction, but no test of their own for it. **The fdb that `main` uses now notices this itself:** the test also passed there without the correction (one run), so it can probably go.
+- **A query of an app could fail with `Internal`** if housekeeping dropped its index at that moment. This is what `nobody_fails_during_housekeeping` showed once in an earlier phase. fdb looks whether a prepared statement can still be used, and takes its indexes only after that. In between, a missing index was a fault of the store, and now the statement is prepared again. The test failed in 5 of 400 runs before, and in none of 400 after it. The new test `a_query_does_not_notice_that_its_index_is_dropped_just_now` fails every time without the correction. **The newer fdb notices this itself,** so the correction is gone again. Without it, `nobody_fails_during_housekeeping` passed 400 of 400 times, and the new test 160 of 160. Live queries now have a test of their own, `a_live_query_does_not_notice_that_its_index_is_dropped_just_now`: 30 of 30.
 
 The 200,000 runs also found a gap in one of these corrections: a store that slept while the host refused its request asked again later, but never heard the next refusal, and so could not leave. This happened in one of the 200,000 runs.
 
@@ -656,10 +656,19 @@ The 200,000 runs also found a gap in one of these corrections: a store that slep
 
 ### Tests that fail now and then
 
-The details, the numbers and the next steps are in the [known issues](known_issues.md). Two of them can be mistakes in frt:
+One is left, and it can be a mistake in frt: [both sides have different rows after apps were killed](known_issues.md#1-both-sides-have-different-rows-after-apps-were-killed). It happens in 3 to 10 of 100 runs under load, and on `main` too.
 
-- **[Both sides have different rows after apps were killed](known_issues.md#1-both-sides-have-different-rows-after-apps-were-killed).** About 3 of 100 runs under load, and as often on `main`.
-- **[Two sides never connect](known_issues.md#2-two-sides-never-connect).** 20 of 780 runs under load, but in only about four groups. It was not seen in 500 runs on `main`, so this phase can have caused it.
+These were mistakes in tests and scripts, and are corrected:
+
+| What failed | Why | Now |
+| --- | --- | --- |
+| Two sides never connected (20 of 780 runs) | The test began before the two devices had told each other how to reach them. The debugger showed that each service knew only itself. The service and the network did nothing wrong, and phase H did not cause it | `two_sides` waits for both contacts. 0 of 420 runs |
+| `node.sh` reported an announcement | It searched for the port in the whole line, also in the time | It looks only at the port |
+| `node.sh` failed in 4 of 9 repeats | One side called before the other had opened its port, or both called at once and one connection replaced the other | It waits for the port, and counts a loss only once both have found each other. 15 of 15 |
+| A question of the UI was not answered in time | The test clicked where the button would be before the window had drawn the longer page | It waits for the page. 48 of 48 with eight at once, and before that 26 of 32 |
+| The old port was taken | Another program got it in between | The test takes ports that the system gives to nobody. 100 of 100 with four at once |
+| `small_queries_survive_unrelated_grants_and_index_changes` | It wanted a number of changes in a fixed time | It goes on until it has them. 40 of 40 with 14 at once |
+| `whoever_leaves_is_removed_once_an_owner_is_there` | It looked for the rows before the store had deleted them | It waits for that. 60 of 60 with 20 at once |
 
 ### Verification (H)
 
@@ -670,8 +679,8 @@ The details, the numbers and the next steps are in the [known issues](known_issu
 | Before the rebase: changed crates one program after the other, all other crates, and `frt-sync` in a normal release build | 813 of 813, 472 of 472, and 172 of 172 |
 | `frt-sim --test net`, `links`, `net-hostile`, `sync-hostile` | Pass, with 2,000 runs of `links`, and 3,000 of `net` in memory and 200 with fdb |
 | `frt-sim --store memory --runs 50000`, and 500 with fdb, before the rebase | Pass |
-| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 and 30 of 30 for `setup.sh` and `announce.sh`. `node.sh` passes all 27 in 5 of 9 repeats, see the [known issues](known_issues.md#4-nodesh-fails-in-about-half-of-all-runs) |
-| Planted mistakes | 41 of 42 cases are found, each by a test that is meant for it. 691 of 691 tests pass in the unchanged copy. To repeat it: `tests/planted/mistakes.py` |
+| `tests/net/setup.sh`, `node.sh`, `announce.sh` | 32 of 32 and 30 of 30 for `setup.sh` and `announce.sh`. `node.sh`: 27 of 27, in 15 of 15 runs after the script was corrected |
+| Planted mistakes | 41 of 41 cases are found, each by a test that is meant for it. 691 of 691 tests pass in the unchanged copy. To repeat it: `tests/planted/mistakes.py` |
 | The new test for the dropped index | With the older fdb: fails in 48 of 48 runs without the correction, and passes in 16 of 16 with it |
 | Energy test, alone on a second virtual machine | Passes: 0.47 wakeups per second on battery, 1.68 while connected |
 | Two real computers | Not tested |

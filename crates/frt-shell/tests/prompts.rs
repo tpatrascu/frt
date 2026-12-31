@@ -152,8 +152,13 @@ impl Twin {
     /// Click it, in the window as well.
     fn click(&mut self, setup: &Setup, control: Control) {
         setup.desktop.desktop().click(1, self.at(control));
+        let before = self.question.place();
         self.question.press(control, Instant::now());
         self.lay_out();
+        // The next click is for what the user sees then, and not for what comes a moment later.
+        if self.question.place() != before {
+            setup.until_shown(1, "the page stays as it was", |it| is_shown(it, self));
+        }
     }
 }
 

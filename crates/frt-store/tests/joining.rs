@@ -390,6 +390,8 @@ fn whoever_leaves_is_removed_once_an_owner_is_there() {
     world.settle();
     assert_eq!(world.store(0).members(SPACE).unwrap().len(), 3);
     world.open_again(1);
+    // It looks again whether something is left to delete.
+    world.wait(1);
     assert_eq!(
         world.store(1).outside(),
         [(SPACE, Stage::Leaving { is_deleted: true })].into()

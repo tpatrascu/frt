@@ -175,14 +175,29 @@ fn two_sides(tag: &str) -> [Side; 2] {
     for n in [0, 1] {
         stores[n].reached(identities[1 - n].device());
     }
-    // They learn how to reach each other. Nothing has to happen for some time at the end.
-    let mut last = Instant::now();
-    while last.elapsed() < Duration::from_millis(100) || !stores.iter().all(Store::sync_is_quiet) {
+    // They learn how to reach each other. Nothing has to happen for some time at the end. That alone
+    // is not enough: a store waits before it sends the next message, and on a busy computer that can
+    // take longer. Without the contact of the other side, nobody could ever call.
+    let begin = Instant::now();
+    let mut last = begin;
+    let mut known = [0; 2];
+    while known != [2; 2]
+        || last.elapsed() < Duration::from_millis(100)
+        || !stores.iter().all(Store::sync_is_quiet)
+    {
+        assert!(
+            begin.elapsed() < Duration::from_secs(30),
+            "contacts: {known:?}"
+        );
         for n in [0, 1] {
             for event in std::mem::take(&mut *said[n].lock().unwrap()) {
-                if let SyncEvent::Message { out, .. } = event {
-                    stores[1 - n].deliver(&out.message.encode());
-                    last = Instant::now();
+                match event {
+                    SyncEvent::Message { out, .. } => {
+                        stores[1 - n].deliver(&out.message.encode());
+                        last = Instant::now();
+                    }
+                    SyncEvent::Partners { contacts, .. } => known[n] = contacts.len(),
+                    _ => {}
                 }
             }
         }

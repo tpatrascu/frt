@@ -33,13 +33,6 @@ pub(crate) fn is_outdated(err: &Fdb) -> bool {
     )
 }
 
-/// An index was dropped after fdb had looked whether the statement can still be used, and before the
-/// query began to read it. Preparing it again helps too. An app only learns [`Fdb::Withheld`], so
-/// ask [`UserSession::is_outdated`](crate::app::UserSession::is_outdated).
-pub(crate) fn is_index_gone(err: &Fdb) -> bool {
-    matches!(err, Fdb::IndexIdNotFound(_))
-}
-
 /// There is no wildcard, so that a new error of fdb stops the build until somebody decides.
 pub(crate) fn answer(err: &Fdb) -> Answer {
     match err {

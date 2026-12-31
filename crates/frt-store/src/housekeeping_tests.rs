@@ -17,6 +17,7 @@ use crate::errors::Error;
 use crate::grant::AppId;
 use crate::index::Index;
 use crate::limits::Rate;
+use crate::live_tests::Seen;
 use crate::own::Moment;
 use crate::reader::QueryRows;
 use crate::store::{Settings, Store};
@@ -368,6 +369,69 @@ fn a_query_does_not_notice_that_its_index_is_dropped_just_now() {
         over.store(true, Ordering::Release);
     });
     assert_eq!(test.logged.take(), [] as [String; 0]);
+}
+
+/// The same for a live query. It begins again and again, because only its begin can use the index.
+#[test]
+fn a_live_query_does_not_notice_that_its_index_is_dropped_just_now() {
+    let test = Test::with(&all(), patient());
+    let store = &test.store;
+    many_tasks(store, 2_000);
+    let parts = (1..=30).map(|n| format!("SELECT title FROM tasks WHERE title = 'Task {n}'"));
+    let sql = parts.collect::<Vec<_>>().join(" UNION ALL ");
+    let live = &queries(&[&sql, "SELECT title FROM tasks WHERE title = 'Task 7'"]);
+    let index = &names(&["2"])[0];
+    let never = CancelToken::new();
+    let package = Package {
+        live,
+        ..Package::default()
+    };
+    // Each has only one group.
+    let apps = [11, 12, 13].map(|id| store.install(AppId(id), &all(), package).unwrap());
+    let over = AtomicBool::new(false);
+    let begun = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for (app, number) in apps.iter().zip([0, 0, 1]) {
+            let (over, begun) = (&over, &begun);
+            scope.spawn(move || {
+                let _ends = Ends(over);
+                let group = app.open_group(|| {}).unwrap();
+                while !over.load(Ordering::Acquire) {
+                    let mut seen = Seen::default();
+                    let id = group.add(number, &[]).unwrap();
+                    seen.load(&group, id);
+                    let count = if number == 0 { 30 } else { 1 };
+                    assert_eq!(seen.titles(id).len(), count);
+                    group.remove(id);
+                    begun.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let _ends = Ends(&over);
+        for _ in 0..DROPS {
+            store.own().create_index(index, &never).unwrap();
+            let begin = begun.load(Ordering::Relaxed);
+            while begun.load(Ordering::Relaxed) < begin + 2 && !over.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            while !store.own().drop_index(index).unwrap() {
+                std::thread::yield_now();
+            }
+            if over.load(Ordering::Acquire) {
+                break;
+            }
+        }
+    });
+    assert_eq!(test.logged.take(), [] as [String; 0]);
+}
+
+/// All others stop as well if one thread fails.
+struct Ends<'a>(&'a AtomicBool);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 /// Everything happens all the time, and nobody notices.

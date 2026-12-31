@@ -55,6 +55,17 @@ start() {
     "$program" "$@" >"$out/$case-$part" 2>&1 &
 }
 
+# wait_open <case> <a or b> <port>: until the program has it. Before that, the kernel answers a call with
+# an error, and the other side waits a second before it calls again.
+wait_open() {
+  local _
+  for _ in $(seq 250); do
+    [ -n "$(ip netns exec "$prefix-$1-$2" ss -Hlun "sport = :$3")" ] && return
+    sleep 0.02
+  done
+  echo "$1: $2 does not open its port"
+}
+
 # listen <case>: every packet of the network, except those that the kernel sends to find neighbours
 # and routers, and to join a group.
 listen() {
@@ -102,8 +113,10 @@ for case in found ipv6 plugged moved unplugged killed slow; do
   start "$case" b 2 44 4002 announce 1
 done
 start strangers a 1 20 4001 announce 3
-start strangers b 2 20 4002 quiet 1@10.77.1.1:4001
 start address a 1 20 4001 quiet 2
+wait_open strangers a 4001
+start strangers b 2 20 4002 quiet 1@10.77.1.1:4001
+wait_open address a 4001
 start address b 2 20 4002 quiet 1@10.77.1.1:4001
 until_s() { local left=$((begin / 1000000 + $1 * 1000 - $(date +%s%N) / 1000000)); [ "$left" -gt 0 ] && sleep "$(printf '%d.%03d' $((left / 1000)) $((left % 1000)))"; }
 
@@ -127,17 +140,20 @@ within() {
   check $? "$1: $2 $3 after ${time:-(never)} ms"
 }
 both() { within "$1" a "heard 2" "$2" "$3"; within "$1" b "heard 1" "$2" "$3"; }
-# never <case> <part> <event>: until the others stop after 44 s
+# never <case> <part> <event> [<from ms>]: until the others stop after 44 s
 never() {
-  local times
-  times=$(grep -F "$3" "$out/$1-$2" | sed -n 's/.* after \([0-9]*\) ms.*/\1/p' | awk '$1 < 43000' | xargs)
+  local times from=${4:-0}
+  times=$(grep -F "$3" "$out/$1-$2" | sed -n 's/.* after \([0-9]*\) ms.*/\1/p' | awk -v from="$from" '$1 >= from && $1 < 43000' | xargs)
   [ -z "$times" ]
-  check $? "$1: $2 has never $3 before the end${times:+, but after $times ms}"
+  check $? "$1: $2 has never $3 before the end${4:+ from $4 ms on}${times:+, but after $times ms}"
 }
+# If both call at the same moment, one of the two connections replaces the other, and that can look like
+# a loss. It is over by the time at which they must have heard each other.
+stays() { never "$1" "$2" lost "$3"; }
 
 both found 0 2500
 within found a "addresses 10.77.1.1:4001" 1000 2500
-never found a lost
+stays found a 2500
 both address 0 2500
 both ipv6 0 10000
 both plugged 10000 16000
@@ -146,10 +162,10 @@ both moved 10000 16000
 within moved b "addresses 10.77.2.2:4002" 15000 20000
 both unplugged 0 2500
 # Shorter than the connection waits, so the messages just go on.
-never unplugged a lost
+stays unplugged a 2500
 within killed a "lost 2" 10000 25500
 both slow 0 5000
-never slow a lost
+stays slow a 5000
 never strangers a reached
 never strangers b heard
 
@@ -162,7 +178,9 @@ only() {
 }
 only found
 only address
-! grep -q 47271 "$out/address-packets"; check $? "address: nothing is announced"
+# Only the port. The same digits can also be part of a time.
+announced=$(grep -E '\.47271(:| >)' "$out/address-packets" | head -3)
+[ -z "$announced" ]; check $? "address: nothing is announced${announced:+: $announced}"
 
 if [ $failed = 1 ] || [ -n "${SHOW:-}" ]; then for file in "$out"/*-[ab]; do echo "== ${file##*/}"; head -30 "$file"; done; fi
 exit $failed

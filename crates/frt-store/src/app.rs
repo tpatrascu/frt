@@ -16,7 +16,7 @@ use frt_sync::value::{Key, Row, Value, row_bytes};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 
-use crate::answer::{Answer, is_index_gone, is_outdated};
+use crate::answer::{Answer, is_outdated};
 use crate::batch::{
     BatchStep, ChangeBatch, MAX_ROW_BYTES, MAX_ROWS, Pending, Previewed, RowStep, Submitted, Tell,
 };
@@ -501,20 +501,6 @@ impl UserSession {
             self.query_memory_bytes = limit;
         }
         Ok(())
-    }
-
-    /// Whether what this session has just failed with goes away if everything is prepared again. Must
-    /// come before the next call, which forgets the original error.
-    pub(crate) fn is_outdated(&self, err: &fdb::Error) -> bool {
-        is_outdated(err) || self.has_lost_index(err)
-    }
-
-    /// The same, but only for an index.
-    pub(crate) fn has_lost_index(&self, err: &fdb::Error) -> bool {
-        let original = || self.fdb.last_original_error();
-        is_index_gone(err)
-            || (matches!(err, fdb::Error::Withheld)
-                && original().is_some_and(|err| is_index_gone(&err)))
     }
 }
 

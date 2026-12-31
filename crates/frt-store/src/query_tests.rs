@@ -1073,12 +1073,18 @@ fn small_queries_survive_unrelated_grants_and_index_changes() {
     let pause_readers = AtomicBool::new(false);
     let active_readers = AtomicUsize::new(0);
     let grant_changes = AtomicUsize::new(0);
+    let queries = AtomicUsize::new(0);
     let created_before = store.housekeeping().indexes_created;
     let dropped_before = store.housekeeping().indexes_dropped;
 
     let (store_ref, app_ref) = (&store, &app);
-    let (done_ref, pause_ref, active_ref, grants_ref) =
-        (&done, &pause_readers, &active_readers, &grant_changes);
+    let (done_ref, pause_ref, active_ref, grants_ref, queries_ref) = (
+        &done,
+        &pause_readers,
+        &active_readers,
+        &grant_changes,
+        &queries,
+    );
     let target_ref = &target_title;
     let target_expected_ref = &target_expected;
     let nothing_ref = &nothing;
@@ -1118,6 +1124,7 @@ fn small_queries_survive_unrelated_grants_and_index_changes() {
                                 assert_eq!(ask(app_ref, 1, &[]).map(|r| r.len()), Ok(5));
                             }
                             calls += 1;
+                            queries_ref.fetch_add(1, Ordering::Relaxed);
                         }
                         active_ref.fetch_sub(1, Ordering::AcqRel);
                     }
@@ -1173,6 +1180,10 @@ fn small_queries_survive_unrelated_grants_and_index_changes() {
                 .contains("frt_index_4_on_tasks")
         });
 
+        // On a busy computer, all of this can be over before enough has happened next to it.
+        soon(|| {
+            grants_ref.load(Ordering::Relaxed) >= 50 && queries_ref.load(Ordering::Relaxed) > 50
+        });
         done_ref.store(true, Ordering::Release);
         grant_churn.join().unwrap();
         readers

@@ -249,12 +249,7 @@ async fn query(
         let last = attempt == REPEATS;
         match query_once(app, &mut session, key, place, token, last).await {
             Ok(snapshot) => break Ok(snapshot),
-            Err(Broken { failed, err })
-                if !last
-                    && !token.is_cancelled()
-                    && (failed == Failed::Outdated
-                        || err.as_ref().is_some_and(|err| session.is_outdated(err))) =>
-            {
+            Err(broken) if broken.failed == Failed::Outdated && !last && !token.is_cancelled() => {
                 attempt += 1;
             }
             Err(Broken { failed, err }) => {
@@ -337,7 +332,7 @@ fn in_session<T>(
                 result = Ok(done);
                 break;
             }
-            Err(err) if !last && session.is_outdated(&err) && !token.is_cancelled() => {}
+            Err(err) if !last && is_outdated(&err) && !token.is_cancelled() => {}
             Err(err) if sql.is_none() && is_outdated(&err) => {
                 result = Err(Failed::Outdated);
                 break;

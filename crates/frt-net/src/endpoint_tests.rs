@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::*;
+use crate::test_ports;
 
 fn secret(number: u8) -> ConnectionSecret {
     ConnectionSecret::from_seed([number; 32])
@@ -50,7 +51,10 @@ async fn a_port_is_used_again_unless_somebody_has_it() {
         let none = &[];
         async move { open(&secret(number), port, none, Scope::ThisComputer).await }
     };
-    let first = open(1, None).await.unwrap();
+    // One that the system gives to nobody else between closing and opening.
+    let wish = test_ports::free_port();
+    let first = open(1, Some(wish)).await.unwrap();
+    assert_eq!(first.port, wish);
     let other = open(2, Some(first.port)).await.unwrap();
     assert_ne!(other.port, first.port);
     first.endpoint.close().await;
@@ -62,10 +66,11 @@ async fn a_port_is_used_again_unless_somebody_has_it() {
 
 #[tokio::test]
 async fn a_port_that_is_still_taken_for_a_moment_is_used_again() {
-    let first = open(&secret(1), None, &[], Scope::ThisComputer)
+    let port = test_ports::free_port();
+    let first = open(&secret(1), Some(port), &[], Scope::ThisComputer)
         .await
         .unwrap();
-    let port = first.port;
+    assert_eq!(first.port, port);
     let holds = tokio::spawn(async move {
         sleep(Duration::from_millis(300)).await;
         first.endpoint.close().await;

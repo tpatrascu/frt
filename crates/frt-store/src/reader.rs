@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use fdb::{CancelToken, ExecBatch, PreparedStatement, SqlBatchStream};
 
-use crate::answer::{Answer, answer, answer_to_preparing_again, is_index_gone, is_outdated};
+use crate::answer::{Answer, answer, answer_to_preparing_again, is_outdated};
 use crate::app::{Inner, REPEATS, UserSession};
 use crate::grant::{AppId, Rights};
 use crate::housekeeping::Housekeeping;
@@ -807,10 +807,6 @@ async fn run(call: Arc<Call>) -> Result<(), Answer> {
                 let answer = answer_to_preparing_again(&err);
                 (err, answer)
             }
-            // The app has already got a part of the result.
-            Failure::Running(err) if session.has_lost_index(&err) => {
-                return ask_again(&call, &mut session);
-            }
             Failure::Running(err) => {
                 let answer = answer(&err);
                 (err, answer)
@@ -842,17 +838,13 @@ async fn read(call: &Call, session: &mut UserSession) -> Result<(), Failure> {
         };
         let begun = match begun {
             Ok(begun) => begun,
-            Err(failure) => {
-                let again = match &failure {
-                    Failure::Preparing(err) | Failure::Running(err) => session.is_outdated(err),
-                    Failure::Interrupted => false,
-                };
-                if !again || attempt == REPEATS {
-                    return Err(failure);
-                }
+            Err(Failure::Preparing(err) | Failure::Running(err))
+                if attempt < REPEATS && is_outdated(&err) =>
+            {
                 attempt += 1;
                 continue;
             }
+            Err(failure) => return Err(failure),
         };
         let put = |batch, rights: &Option<Arc<Rights>>| {
             let mut output = lock(&call.output);
@@ -929,12 +921,7 @@ fn begin<'a>(
             let (first, more) = next_and_more(&mut stream)?;
             Ok((stream, first, more))
         });
-    // Behind `Withheld` can be an index that is gone. If it is something else, preparing the statement
-    // once more does no harm.
-    let unusable = |err: &fdb::Error| {
-        is_outdated(err) || is_index_gone(err) || matches!(err, fdb::Error::Withheld)
-    };
-    if begun.as_ref().is_err_and(unusable) {
+    if begun.as_ref().is_err_and(is_outdated) {
         call.app.forget(call.number, &statement);
     }
     let (stream, first, more) = begun?;
