@@ -339,7 +339,8 @@ INSERT INTO tasks_v14 (space, id, title, priority)
 SELECT space, id, title, CASE WHEN urgent THEN 1 ELSE 3 END FROM tasks_v13 WHERE space = $space;
 ```
 
-- **A migration must give the same result everywhere.** Only rows of this space may be read, and time, random values and the row number are not allowed. The build tool checks this.
+- **A migration must give the same result everywhere.** Only rows of this space may be read, and time, random values and the row number are not allowed. The build tool checks this, but that only helps honest developers.
+- **The store checks each migration itself,** before the page for installing and again before it runs, and refuses anything else: one `INSERT INTO ... SELECT` per table, into a table of the new version and only from tables of the old version **of the same app**, each with the condition `space = $space`. Only functions from a list whose result depends on nothing but their input are allowed. It runs the `SELECT` in the session of the app, so a table of another app cannot be read even if the check has a mistake.
 - **Two versions of an app can be installed at the same time** until the last space has switched. The newer one lists the projects that are still on the old version. Queries across projects contain only those on the same version.
 - **Large tables are moved in portions.** Until the last one, the space can only be read.
 - **When no space uses the old tables any more,** they are deleted, and with them everything the new version left out, such as personal data. Backups and devices that have not updated still have it.
