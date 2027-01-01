@@ -9,7 +9,7 @@ use frt_ui::{
 };
 use masonry::theme::BACKGROUND_COLOR;
 use masonry::widgets::{Flex, Label, TextAction, TextArea, TextInput};
-use masonry_core::core::{Ime, NewWidget, TextEvent, Widget, WidgetId, WidgetTag};
+use masonry_core::core::{Ime, NewWidget, StyleProperty, TextEvent, Widget, WidgetId, WidgetTag};
 use masonry_core::kurbo::Affine;
 use masonry_core::layout::AsUnit;
 use masonry_core::properties::Padding;
@@ -372,4 +372,53 @@ fn dirty_rect_redraw_matches_full_redraw_pixel_for_pixel() {
         non_bg_pixels > 100,
         "expected visible rendered text pixels, found {non_bg_pixels}"
     );
+}
+
+/// The original needs 11 ms for each frame with a new letter, see `third_party/vello_cpu/README.md`. After
+/// an update of Masonry, cargo would use it again without an error.
+#[test]
+fn the_renderer_is_the_one_that_was_changed() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2);
+    let lock = std::fs::read_to_string(root.unwrap().join("Cargo.lock")).unwrap();
+    let packages = lock.split("[[package]]");
+    let used: Vec<_> = packages
+        .filter(|it| it.contains("\nname = \"vello_cpu\"\n"))
+        .collect();
+    assert_eq!(used.len(), 1);
+    // One from the repository has no source.
+    assert!(!used[0].contains("\nsource = "), "{}", used[0]);
+}
+
+/// The letters need several pages of the atlas, and old ones make room for new ones.
+#[test]
+fn many_letters_look_the_same_as_in_a_new_atlas() {
+    let (width, height) = (640, 120);
+    let tag = WidgetTag::<Label>::unique();
+    let label = Label::new("").with_style(StyleProperty::FontSize(40.0));
+    let root = Flex::column()
+        .with_fixed(NewWidget::new(label).with_tag(tag))
+        .prepare();
+    let mut host = MasonryHost::new(root, HostConfig::new(width, height, load_test_fonts()));
+    let mut renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let letters: Vec<_> = (0x21..0x250).chain(0x370..0x530).collect();
+    for step in 0..150 {
+        let from = step * 16 % (letters.len() - 16);
+        // Every third one comes back after a while.
+        let from = if step % 3 == 0 { from / 8 } else { from };
+        let text = letters[from..from + 16].iter().copied();
+        let text: String = text.filter_map(char::from_u32).collect();
+        host.edit_widget_with_tag(tag, |mut label| Label::set_text(&mut label, text.as_str()));
+        let (plan, _) = host.redraw_if_needed().expect("another text");
+        let mut pictures = [(); 2].map(|()| LayerBuffer::new(width, height));
+        let mut new = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+        for (renderer, picture) in [&mut renderer, &mut new].into_iter().zip(&mut pictures) {
+            rasterize_root_layer(renderer, &plan, 1.0, &[], picture).expect("it is drawn");
+        }
+        // Where a letter lies in the atlas changes how its edges are rounded, by 1 of 255.
+        let (old, new) = (pictures[0].pixels(), pictures[1].pixels());
+        let is_same = old.iter().zip(new).all(|(a, b)| a.abs_diff(*b) <= 1);
+        assert!(is_same, "{text}");
+        let is_blank = old.as_chunks::<4>().0.iter().all(|it| it[..] == old[..4]);
+        assert!(!is_blank, "there is no text");
+    }
 }

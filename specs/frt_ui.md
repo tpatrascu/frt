@@ -139,7 +139,7 @@ A binding can read three sources: columns of a live query, **frame state** such 
 - `TextArea` had two IME bugs (`Ime::Commit` dropping leading bytes while composing, and `Ime::Preedit` emitting `TextAction::Changed`), both worked around in `MasonryHost::handle_text_event`.
 - `VisualLayerPlan` outputs full scenes without dirty rects and `run_paint_pass` does not yet clip-cull off-screen children; `frt-ui` tracks dirty rects externally (`DirtyRectTracker`) and culls/clips `vello_cpu` via `RasterizerSettings::offset`, achieving pixel-for-pixel equality with full redraws.
 - Stashing a widget clears Masonry focus, so `KeyedList` pins focused off-screen rows unstashed outside its viewport `clip_path` while stashing free-list recycled slots.
-- `masonry 0.5.0` pins `imaging 0.0.2` (`vello_cpu 0.4.0`), where `GlyphRunBuilder::atlas_cache(true)` is opt-in and allocates a 4096 × 4096 (64 MiB) atlas page per `Resources`; `LayerCompositor` shares one `Resources` across all layers. Upgrading to `vello_cpu 0.5` waits on Masonry adopting `imaging 0.0.3`.
+- `masonry 0.5.0` pins `imaging 0.0.2` (`vello_cpu 0.4.0`), where `GlyphRunBuilder::atlas_cache(true)` is opt-in. A new letter makes it read and write the whole page of its atlas, which has 4096 × 4096 pixels. That took 11 ms for each such frame, and 64 MiB per `Resources`. So FRT has [a copy with pages of 512 × 512](../third_party/vello_cpu/README.md), where it takes less than 1.4 ms; `LayerCompositor` shares one `Resources` across all layers. Upgrading to `vello_cpu 0.5` waits on Masonry adopting `imaging 0.0.3`.
 
 This changes my earlier advice to start with Slint. The reasons are the layers and the placeholder for 3D.
 
@@ -550,10 +550,11 @@ An earlier version of this document gave 196 MiB per process as a fixed cost. Th
 | End-to-end 1-row checkbox toggle (`PaintOnly`, 0 layouts) | 1920 × 1080 (dirty 1920 × 38) | 0.53–0.62 ms | 1.06–1.26 ms | `apply` 23–28 µs, `bindings` 10–12 µs, Masonry redraw 195–261 µs, Vello dirty-rect draw + `LayerCommit` 291–315 µs |
 | End-to-end 1-row title edit (`Layout`) | 1920 × 1080 (dirty 1920 × 38) | 0.67–0.95 ms | 1.25–1.74 ms | `apply` 29–44 µs, `bindings` 87–134 µs, Masonry redraw 236–379 µs, Vello dirty-rect draw + `LayerCommit` 314–367 µs |
 | End-to-end 1-row badge toggle (`Structure`) | 1920 × 1080 (dirty 1920 × 38) | 0.62–0.97 ms | 1.11–1.70 ms | Mounts/unmounts `WhenSlot` badge |
+| End-to-end 1-row title edit with a letter that is new, or not needed for a while (2027-01-01, small atlas pages) | 1920 × 1080 (dirty 1920 × 39) | 0.54–0.71 ms | 0.76–1.32 ms | The maximum of 3,120 frames was 2.35 ms, with other work on the computer. With the original page of 4096 × 4096, the median was 11.3 ms and the maximum 20 ms |
 | 1 off-screen row / 1,000 off-screen rows | 10,000-row list | 11–17 µs / 1.06–1.22 ms | 0.18–0.29 ms / 1.20–1.53 ms | 0 layout, 0 paint, 0 draw, 0 `LayerCommit` |
 | Isolated `vello_cpu 0.4.0` full pane / 1 row | 1920 × 1080 / 1920 × 36 | 5.35–5.44 ms / 0.23 ms | 6.23–7.55 ms / 0.28–0.54 ms | ~2.2× slower single-core Zen 1 vs Tiger Lake i7-1165G7; 1-row is 23× faster than full pane |
 | Isolated `vello_cpu 0.4.0` full pane / 1 row (4K) | 3840 × 2160 / 3840 × 72 | 15.07–15.58 ms / 0.65–0.75 ms | 17.61–18.28 ms / 1.31–1.39 ms | Full 4K `on_frame` checkbox toggle: 1.28–1.41 ms median |
-| Memory (10,000 rows, 1080p) | 3-screen list + chrome | 23.20 MiB pixel buffers | 145.5–146.1 MiB `VmRSS` | 88 recycled widget slots after scrolling all 10,000 rows; `VmRSS` includes `vello_cpu 0.4.0`'s hardcoded 64 MiB `4096 × 4096` glyph atlas page (92.81 MiB pixel buffers at 4K) |
+| Memory (10,000 rows, 1080p) | 3-screen list + chrome | 23.20 MiB pixel buffers | 145.5–146.1 MiB `VmRSS` | 88 recycled widget slots after scrolling all 10,000 rows; `VmRSS` then included a page of 64 MiB for letters. With the small pages and lists in pages it is 70–72 MiB (92.81 MiB pixel buffers at 4K) |
 
 **Not measured:** power use, the extra cost of sending WebGPU commands to another process, the work of the desktop compositor, AMD and Intel graphics, a sandboxed GPU process with a complete filter, and what a shader that never ends does to the desktop.
 

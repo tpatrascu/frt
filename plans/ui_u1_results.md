@@ -31,7 +31,7 @@ Belongs to the [plan](ui_u1_plan.md) and the [UI specification](../specs/frt_ui.
 | `WidgetState::new` sets `request_anim = true, needs_anim = true` on every new widget | Spurious `RequestAnimFrame` on static trees | `MasonryHost::new` executes a single `WindowEvent::AnimFrame(Duration::ZERO)` on startup and tracks `needs_redraw` independently of `RequestAnimFrame` |
 | Stashing a widget clears focus (`is_still_interactive` checks `!is_stashed`) | Recycling or stashing a focused off-screen list row loses focus/cursor/IME | `KeyedList` pins the focused off-screen slot unstashed outside `KeyedListWidget`'s viewport `clip_path`, while stashing only free-list recycled slots |
 | `imaging_vello_cpu::VelloCpuRenderer::resize` recreates `vello_cpu::Resources` (dropping glyph cache), and translating a scene by `(-x0, -y0)` alters `f32` exponents by 1 LSB on glyph edges | Lost glyph cache and 1-LSB AA drift between dirty-rect and full draws | `CpuLayerRenderer` drives `vello_cpu::RenderContext::render_with` directly with `RasterizerSettings::offset`, `CullingSink`, and one shared persistent `Resources` |
-| `vello_cpu 0.4.0` defaults `GlyphRunBuilder::atlas_cache_enabled = false` and uses a hardcoded `4096 × 4096` (64 MiB) atlas page | Without `.atlas_cache(true)`, 1-row draw took 1.0 ms instead of 0.23–0.33 ms; enabling it adds ~64 MiB RSS per `Resources` | `VelloSink::glyph_run` enables `.atlas_cache(true)` explicitly, and `LayerCompositor` shares one `CpuLayerRenderer` / `Resources` across chrome, list, and overlay layers |
+| `vello_cpu 0.4.0` defaults `GlyphRunBuilder::atlas_cache_enabled = false` and uses a hardcoded `4096 × 4096` (64 MiB) atlas page | *(Since 2027-01-01, a changed copy has pages of 512 × 512, see section 1.)* Without `.atlas_cache(true)`, 1-row draw took 1.0 ms instead of 0.23–0.33 ms; enabling it adds ~64 MiB RSS per `Resources` | `VelloSink::glyph_run` enables `.atlas_cache(true)` explicitly, and `LayerCompositor` shares one `CpuLayerRenderer` / `Resources` across chrome, list, and overlay layers |
 | `masonry_core 0.5.0` `run_paint_pass` does not skip children outside `clip_path` (`TODO` in `passes/paint.rs`) and allocates a fresh `Scene` per `redraw()` | Overscan rows in `KeyedList` still copy cached scenes into `full_scene` (~200–350 µs at 1080p) | `MasonryHost::redraw_if_needed()` skips `redraw()` completely on clean/off-screen frames; `CullingSink` drops off-dirty-rect commands before `vello_cpu` |
 | Ubuntu 26.04 `bwrap` requires `/lib -> usr/lib` and `/lib64 -> usr/lib64` symlinks | Dynamic loader fails without them | `tests/sandbox.rs` passes `--symlink usr/lib /lib --symlink usr/lib64 /lib64` with `--ro-bind /usr/lib /usr/lib`, `--ro-bind /usr/lib64 /usr/lib64`, `--ro-bind /etc/ld.so.cache /etc/ld.so.cache`, `--dev-bind /dev/null /dev/null`, and `--remount-ro /` |
 
@@ -146,6 +146,17 @@ Measured in release mode (`cargo run --locked --release -p frt-sim --example ui_
 - Every visible row edit emitted a `LayerCommit` with **only** the list layer (`changed.len() == 1`) and at most **72,960 dirty pixels** (`1920 × 38` px, 3.5% of a 1080p pane).
 - Checkbox toggle ran **0 layout passes** across all 1,000 iterations.
 - **Optimization found during Phase G:** Before enabling `.atlas_cache(true)` on `vello_cpu 0.4.0`'s `GlyphRunBuilder`, tightening `CullingSink`'s vertical glyph margin, and sizing the shared `RenderContext` to active dirty bounds instead of the 3-screen buffer height, 1-row `vello_raster+commit` took `1.01–1.03 ms` median (`on_frame` p99 `2.10–2.37 ms`). Those three fixes cut `vello_raster+commit` by **3.2×** (to `291–367 µs`) and brought 1080p `on_frame` p99 cleanly to `1.06–1.74 ms`.
+- **Correction (2027-01-01).** These cases have nearly no new letters, so they hid the price of the atlas: a letter that is not in it makes `vello_cpu` process the whole page of 4096 × 4096 pixels. This also happens to letters that nobody needed for 64 frames, and 1 of 100 badge toggles had it. Now there are two more cases, and [a copy of `vello_cpu`](../third_party/vello_cpu/README.md) with pages of 512 × 512. Both were measured with a load of 8 to 10 from other programs, the small pages three times:
+
+| Case (`n=520`) | Page of 4096: median / p99 / maximum | Pages of 512: median / p99 / maximum |
+| --- | --- | --- |
+| 1a. Checkbox toggle (`n=1,000`) | 0.88 / 1.34 / 4.86 ms | 0.53–0.83 / 0.72–0.99 / 0.79–2.01 ms |
+| 1b. Title edit (`n=1,000`) | 1.10 / 1.55 / 4.07 ms | 0.59–0.95 / 0.72–1.12 / 0.95–1.54 ms |
+| 1c. Badge toggle (`n=400`) | 0.62 / **11.4** / 12.0 ms | 0.53–0.97 / 0.71–1.41 / 0.77–2.30 ms |
+| 1d. A title with a new letter in each frame | **11.3 / 13.6 / 20.0 ms** | 0.67–0.71 / 0.86–1.04 / 0.98–1.16 ms |
+| 1e. One row for 130 frames, then another one | 1.03 / **11.0** / 11.3 ms | 0.54–0.56 / 0.76–1.32 / 0.83–2.35 ms |
+| First frame (1080p) | 82–120 ms | 28–53 ms |
+| Memory after all rows (`VmRSS`) | 134 MiB | 70–72 MiB |
 
 ### 2. Off-screen edits & 500-commit burst (1920 × 1080, 10,000 rows)
 
@@ -163,7 +174,7 @@ Measured in release mode (`cargo run --locked --release -p frt-sim --example ui_
 | CPU, one row (`n=1,000`) | 1920 × 36 | **0.23 ms** (232–233 µs) | 0.24–0.25 ms | 0.07–0.08 ms | **23× faster** than full pane; includes `CullingSink` traversal of all 59 rows in Masonry's `Scene` + `CommandBucketer` reset over the 1080p context |
 | CPU, full pane (`n=200`) | 3840 × 2160 | 15.07–15.58 ms | 15.32–15.58 ms | 5.5–5.8 ms | Same ~2.6× host/version ratio |
 | CPU, one row (`n=1,000`) | 3840 × 72 | **0.65–0.75 ms** | 0.68–0.80 ms | 0.17 ms | **20× faster** than full 4K pane |
-| Initial cold 1080p `on_frame` (10k snapshot + atlas init) | 1920 × 1080 | 84.8–90.8 ms | 84.8–90.8 ms | — | One-time startup cost: ~65–67 ms is `vello_cpu 0.4.0` allocating/zeroing its 64 MiB `4096 × 4096` glyph atlas page on first draw |
+| Initial cold 1080p `on_frame` (10k snapshot + atlas init) | 1920 × 1080 | 84.8–90.8 ms | 84.8–90.8 ms | — | ~65–67 ms is `vello_cpu 0.4.0` allocating/zeroing its 64 MiB `4096 × 4096` glyph atlas page on first draw |
 | Initial cold 4K `on_frame` (10k snapshot + atlas init) | 3840 × 2160 | 136–146 ms | — | — | Same one-time atlas allocation + 8.29M pixel full draw |
 
 *(Under transient host load ~8–11 in one run, isolated 1080p full-pane rose to 8.5–8.6 ms and 1-row to 0.42–0.46 ms; the numbers in the table reflect the quiet runs on the same VM.)*
@@ -181,7 +192,7 @@ Measured in release mode (`cargo run --locked --release -p frt-sim --example ui_
 
 ## Open items for U2 / later
 
-- **Upgrade `vello_cpu` from `0.4.0` to `0.5.x` (and smaller glyph atlas pages):** Currently pinned by `masonry 0.5.0 -> imaging 0.0.2 -> imaging_vello_cpu 0.0.3 -> vello_cpu 0.4.0`. Once Masonry adopts `imaging 0.0.3` / `vello_cpu 0.5`, upgrading should shrink the one-time 64 MiB glyph atlas allocation (`DEFAULT_GLYPH_ATLAS_SIZE = 4096`) and cold-start draw time (~65 ms) as well as further reduce per-row rasterization time.
+- **Upgrade `vello_cpu` from `0.4.0` to `0.5.x` (and smaller glyph atlas pages):** Currently pinned by `masonry 0.5.0 -> imaging 0.0.2 -> imaging_vello_cpu 0.0.3 -> vello_cpu 0.4.0`. Once Masonry adopts `imaging 0.0.3` / `vello_cpu 0.5`, upgrading should shrink the one-time 64 MiB glyph atlas allocation (`DEFAULT_GLYPH_ATLAS_SIZE = 4096`) and cold-start draw time (~65 ms) as well as further reduce per-row rasterization time. *(Done for the atlas on 2027-01-01 with a changed copy, see section G.1.)*
 - **Dirty-rect scene generation inside Masonry:** `masonry_core 0.5.0` still walks all unstashed children (including clipped overscan rows) and rebuilds a fresh `Scene` in `run_paint_pass()` (~200–350 µs at 1080p). If U2 needs even tighter 120 Hz headroom on low-power CPUs, painting only visible/dirty rows into the list layer (or upstreaming clip-culling in Masonry) would cut both `masonry_redraw` and `CullingSink` overhead roughly in half.
 - **Scrollable 3-screen buffer refill protocol (U2):** U1 allocates the 3-screen `KeyedList` layer buffer (`22.94 MiB` at 1080p), rasterizes the visible viewport (`0..lh_visible`), and emits `ScrollRange`; U2's Wayland UI service will drive compositor-side scrolling within `scroll_range` and wake the app to populate newly exposed bands when the reserve runs short.
 - **Staged edits and held rows (U3):** Deferred to U3 as planned (`frt_ui.md#44`, `#46`, `#8`).

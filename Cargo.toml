@@ -84,3 +84,5 @@ sha2 = { opt-level = 3 }
 # the original again. A test in frt-net notices that.
 [patch.crates-io]
 netwatch = { path = "third_party/netwatch" }
+# The original needs 11 ms for each frame with a new letter. A test in frt-ui notices another version.
+vello_cpu = { path = "third_party/vello_cpu" }

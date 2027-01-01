@@ -407,6 +407,24 @@ fn build_pane_driver(
     (driver, source, rows)
 }
 
+/// The rows around the visible ones are drawn in the frames after the first one.
+fn finish_reserve(
+    driver: &mut FrameDriver<()>,
+    source: &mut CoalescingFrameSource,
+    frame_no: &mut u64,
+) {
+    for _ in 0..50 {
+        if !driver.frame_requested() {
+            return;
+        }
+        *frame_no += 1;
+        driver
+            .on_frame(*frame_no, *frame_no * 8_333_333, source)
+            .expect("a frame of the reserve");
+    }
+    panic!("the reserve is never complete");
+}
+
 fn measure_isolated_vello(scale_factor: f64, fonts: Vec<Vec<u8>>, label: &str) {
     let phys_w = (LOGICAL_WIDTH * scale_factor).round() as u32;
     let phys_h = (LOGICAL_HEIGHT * scale_factor).round() as u32;
@@ -524,6 +542,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // 1. One visible row changes (1080p)
     // -------------------------------------------------------------------------
+    finish_reserve(&mut driver, &mut source, &mut frame_no);
     println!("[1] One visible row changes (1920x1080, 10,000-row KeyedList):");
 
     // 1a. Checkbox toggle (PaintOnly)
@@ -561,10 +580,9 @@ fn main() {
         let dcpu = process_cpu_time().saturating_sub(c0);
         let hd = driver.host().stats().delta_since(h0);
 
-        assert_eq!(
-            out.commit.changed.len(),
-            1,
-            "checkbox toggle must touch only the list layer"
+        assert!(
+            out.commit.changed.len() <= 2,
+            "only the list and one of its pages"
         );
         assert!(!out.raster.full_redraw);
         if i >= 20 {
@@ -614,7 +632,10 @@ fn main() {
         let dt = t0.elapsed();
         let dcpu = process_cpu_time().saturating_sub(c0);
 
-        assert_eq!(out.commit.changed.len(), 1);
+        assert!(
+            out.commit.changed.len() <= 2,
+            "only the list and one of its pages"
+        );
         assert!(!out.raster.full_redraw);
         if i >= 20 {
             wall_1b.push(dt);
@@ -626,6 +647,50 @@ fn main() {
     print_dist("1b. title edit (Layout)", wall_1b.clone(), cpu_1b);
     print_stage_medians("1b", &timings_1b);
     println!("    dirty pixels/frame <= {max_pixels_1b}");
+
+    // 1d. A title with a letter that was never drawn before, in each frame, and 1e. one row that changes
+    // for a while, and then another one, whose letters nobody has needed since.
+    let mut wall_1d = Vec::new();
+    let mut wall_1e = Vec::new();
+    for (case, wall) in [&mut wall_1d, &mut wall_1e].into_iter().enumerate() {
+        let (mut timings, mut cpu) = (Vec::new(), Duration::ZERO);
+        for i in 0..520 {
+            let row_idx = if case == 0 { i % VISIBLE_ROWS } else { i / 130 };
+            let old = rows[row_idx].clone();
+            rows[row_idx].title = if case == 0 {
+                let letter = char::from_u32(0x0400 + i as u32 % 260).unwrap();
+                format!("Task #{row_idx:05} — {letter} in size {i}")
+            } else {
+                let words = ["structural", "FOUNDATION", "quick zebra", "JUMP KVW"];
+                format!("Task #{row_idx:05} — {} {i}", words[i / 130])
+            };
+            let new = rows[row_idx].clone();
+            version += 1;
+            frame_no += 1;
+            source.push_commit(
+                Version(version),
+                vec![GroupBundlePart {
+                    query_id: TASKS_QUERY,
+                    bundle: make_delta(version, &[(Some(&old), Some(&new))]),
+                }],
+            );
+            driver.notify_changed();
+            let (c0, t0) = (process_cpu_time(), Instant::now());
+            let out = driver
+                .on_frame(frame_no, frame_no * 8_333_333, &mut source)
+                .expect("frame with new letters")
+                .expect("commit with new letters");
+            wall.push(t0.elapsed());
+            cpu += process_cpu_time().saturating_sub(c0);
+            timings.push(out.timings);
+        }
+        let name = [
+            "1d. new letter in each frame",
+            "1e. another row after a while",
+        ][case];
+        print_dist(name, wall.clone(), cpu);
+        print_stage_medians(["1d", "1e"][case], &timings);
+    }
 
     // 1c. Conditional badge toggle (Structure: When mount/unmount)
     let iters_1c = 400usize;
@@ -657,7 +722,10 @@ fn main() {
         let dt = t0.elapsed();
         let dcpu = process_cpu_time().saturating_sub(c0);
 
-        assert_eq!(out.commit.changed.len(), 1);
+        assert!(
+            out.commit.changed.len() <= 2,
+            "only the list and one of its pages"
+        );
         assert!(!out.raster.full_redraw);
         if i >= 10 {
             wall_1c.push(dt);
@@ -672,6 +740,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // 2. Off-screen row changes (1 row and 1,000 rows)
     // -------------------------------------------------------------------------
+    finish_reserve(&mut driver, &mut source, &mut frame_no);
     println!("[2] Off-screen row changes (asserting 0 layout, 0 paint, 0 draw, 0 LayerCommit):");
 
     // 2a. 1 off-screen row changes
@@ -778,6 +847,7 @@ fn main() {
     // -------------------------------------------------------------------------
     // 3. 500-commit burst between two frames
     // -------------------------------------------------------------------------
+    finish_reserve(&mut driver, &mut source, &mut frame_no);
     println!(
         "[3] 500-commit burst between two frames (asserting 1 Take, 1 apply, 1 frame commit):"
     );
@@ -985,29 +1055,21 @@ fn main() {
     println!();
 
     // Decision gate checks (`plans/ui_u1_plan.md` §11.7)
-    let mut s1a = wall_1a;
-    s1a.sort_unstable();
-    let mut s1b = wall_1b;
-    s1b.sort_unstable();
-    let p99_1a = percentile(&s1a, 0.99);
-    let p99_1b = percentile(&s1b, 0.99);
     println!("=== Decision Gate Check (<= 2.000 ms p99 at 1080p) ===");
-    println!(
-        "  1a checkbox toggle p99 = {} ({})",
-        fmt_ms(p99_1a),
-        if p99_1a <= Duration::from_millis(2) {
-            "PASS"
-        } else {
-            "OVER 2 ms"
-        }
-    );
-    println!(
-        "  1b title edit p99      = {} ({})",
-        fmt_ms(p99_1b),
-        if p99_1b <= Duration::from_millis(2) {
-            "PASS"
-        } else {
-            "OVER 2 ms"
-        }
-    );
+    for (name, mut wall) in [
+        ("1a checkbox toggle", wall_1a),
+        ("1b title edit", wall_1b),
+        ("1d new letters", wall_1d),
+        ("1e another row", wall_1e),
+    ] {
+        wall.sort_unstable();
+        let p99 = percentile(&wall, 0.99);
+        let is_fine = p99 <= Duration::from_millis(2);
+        println!(
+            "  {name:<20} p99 = {} max = {} ({})",
+            fmt_ms(p99),
+            fmt_ms(*wall.last().unwrap()),
+            if is_fine { "PASS" } else { "OVER 2 ms" }
+        );
+    }
 }
