@@ -1,12 +1,12 @@
 # Audit of `d2173c1` · update fdb
 
-Commit of 2026-12-26, range `d2173c1^..d2173c1`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-26, range `d2173c1^..d2173c1`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
 **Pass** · no findings
 
-The commit only takes over a newer version of fdb, the same one for both packages.
+The commit moves both fdb crates in `Cargo.lock` from `312142a` to `66196af`. Both entries name the same revision, which exists on the main branch of fdb. The manifests of fdb did not change between the two revisions, so no other entry had to change. I have no findings.
 
 ## 2. Subsystem slice map
 
@@ -20,7 +20,7 @@ Source: derived from the purpose of the commit, as no plan covers it.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | Pin is valid and equal for both crates | `sub:deps` | Met | — | Cargo.lock |
+| R-01 | Pin is valid and equal for both crates | `sub:deps` | Met | — | `Cargo.lock:582` and `Cargo.lock:597` name `66196af7ea75f2711237b2727a31377c8005c9c9` |
 
 ## 4. Canonical findings
 
@@ -42,6 +42,8 @@ None beyond the regression tests named in the findings.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice. The orchestrator then compared every Critical, High and Medium finding with the code or text at its location. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** nothing further.
+**Not verified:**
+
+- I did not build the commit.

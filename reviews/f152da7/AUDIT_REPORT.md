@@ -1,21 +1,18 @@
 # Audit of `f152da7` · sync implement phase C
 
-Commit of 2026-12-24, range `f152da7^..f152da7`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-24, range `f152da7^..f152da7`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Pass with Conditions** · 1 Medium, 3 Low
+**Pass with Conditions** · 1 Medium, 2 Low
 
-The order of undoing and repeating, the hashes over confirmed rows only and the numbers were traced and are right. The crash and failure tests can really fail, because their model computes rows, effects and numbers independently.
-
-Portions count entries but not bytes, so long rows could block a device for good (F-001, corrected by `734e0f5`). Three smaller points remain open today.
+The commit adds the rules for one device: `local`, `order` and `receive` in `ordered.rs`, the two hashes, and random runs with crashes before and after every commit. The order of undoing and repeating, the numbers and the hashes are right, and the model in `device.rs` computes the expected result independently. The most important finding is F-001: a transaction takes at least 100 entries however large their rows are, so long rows could stop a device for good. `734e0f5` fixed this. F-002 and F-003 are small and still open today.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | Medium | A portion is at least 100 entries, however large their rows are | `crates/frt-sync/src/ordered.rs:167` |
-| F-002 | Low | A refused call leaves its read transaction open | `crates/frt-sync/src/ordered.rs:81` |
-| F-003 | Low | A unique index that is still being built is not noticed | `crates/frt-sync/src/tx_fdb.rs:424` |
-| F-004 | Low | No random run ever takes only a part of a message | `crates/frt-sim/src/device.rs:290` |
+| F-001 | Medium | Portions ignore the size of rows, so long rows stop a device for good | `crates/frt-sync/src/ordered.rs:167` |
+| F-002 | Low | A foreign unique index in its last building step is reported as our mistake | `crates/frt-sync/src/tx_fdb.rs:424` |
+| F-003 | Low | No random run ever takes only a part of the entries it gets | `crates/frt-sim/src/device.rs:290` |
 
 ## 2. Subsystem slice map
 
@@ -29,76 +26,70 @@ Portions count entries but not bytes, so long rows could block a device for good
 
 Source: plans/sync_two_stores_plan.md, section 6 "C", at this commit.
 
-| Req ID | Requirement | Slice | Status | Findings |
-| --- | --- | --- | --- | --- |
-| R-01 | `local`: apply, put into outbox with effect (old/new rows), raise next_number, one transaction; on the home straight into the log | `sub:frt-sim+frt-sync` | Met | F-002 |
-| R-02 | `order` (home only): accept only the exact next number of a device, skip known, ignore on gap, log also if it does not apply, raise frt_seen | `sub:frt-sim+frt-sync` | Met | — |
-| R-03 | `receive`: skip known, refuse gaps; undo own changes newest first with each row as the change left it; apply entries, update both hashes; own entries compared with the outbox then removed; repeat remaining oldest first; failing ones become blocked and stay; write only the difference | `sub:frt-sim+frt-sync` | Met | — |
-| R-04 | Running hash covers device, number, content and previous hash; hash of rows is an incremental sum over CONFIRMED rows only | `sub:frt-sim+frt-sync` | Met | — |
-| R-05 | Large amounts are taken in portions | `sub:frt-sim+frt-sync` | Partial | F-001, F-004 |
-| R-06 | Exit check: rows equal reference(log + outbox), row hash equals recomputed, live view reports exactly the difference, no number gaps, no change in both outbox and log; crash before/after every write | `sub:frt-sim+frt-sync` | Met | F-004 |
+| Req ID | Requirement | Slice | Status | Findings | Evidence |
+| --- | --- | --- | --- | --- | --- |
+| R-01 | `local`: apply, put into outbox with effect (old/new rows), raise next_number, one transaction; on the home straight into the log | `sub:frt-sim+frt-sync` | Met | — | crates/frt-sync/src/ordered.rs:76-102: one `write` with the rows, the outbox with its effect, and `next_number`. On the home, the change goes into the log (:87-93) |
+| R-02 | `order` (home only): accept only the exact next number of a device, skip known, ignore on gap, log also if it does not apply, raise frt_seen | `sub:frt-sim+frt-sync` | Met | — | crates/frt-sync/src/ordered.rs:109-146 and `after` :260-264. `append` also writes entries that do not apply, and raises `frt_seen` (:267-289) |
+| R-03 | `receive`: skip known, refuse gaps; undo own changes newest first with each row as the change left it; apply entries, update both hashes; own entries compared with the outbox then removed; repeat remaining oldest first; failing ones become blocked and stay; write only the difference | `sub:frt-sim+frt-sync` | Met | — | crates/frt-sync/src/ordered.rs:153-202 and `check_number` :210-242. I followed swaps, deletions and blocked changes through `rows.rs` by hand |
+| R-04 | Running hash covers device, number, content and previous hash; hash of rows is an incremental sum over CONFIRMED rows only | `sub:frt-sim+frt-sync` | Met | — | `after_entry` at crates/frt-sync/src/hash.rs:15-22 and `RowSum` at :26-67. `append` runs only for confirmed entries (crates/frt-sync/src/ordered.rs:267-289) |
+| R-05 | Large amounts are taken in portions | `sub:frt-sim+frt-sync` | Partial | F-001, F-003 | `receive` cuts by the number of entries (crates/frt-sync/src/ordered.rs:167), but not by bytes. `order` does not cut at all (:132) |
+| R-06 | Exit check: rows equal reference(log + outbox), row hash equals recomputed, live view reports exactly the difference, no number gaps, no change in both outbox and log; crash before/after every write | `sub:frt-sim+frt-sync` | Met | F-003 | crates/frt-sim/src/device.rs:556-650 compares rows, hashes, numbers and the report of the views. crates/frt-sim/src/store.rs:123-228 copies the files at every commit. No random run cuts a message. The number of runs was not checked |
 
 ## 4. Canonical findings
 
-### F-001 · Medium · A portion is at least 100 entries, however large their rows are
+### F-001 · Medium · Portions ignore the size of rows, so long rows stop a device for good
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `perf` / `sub:frt-sync` / R-05
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `perf` / `sub:frt-sim+frt-sync` / R-05
 - **Location:** `crates/frt-sync/src/ordered.rs:167`
 
-**Issue.** 100 small entries that each change 50 rows with 100 KB of text give a difference of about 1 GB. fdb refuses it with its memory limit, `receive` returns "try again later", and the next attempt takes the same 100 entries. The space never advances on this device, although ten entries at a time would fit. On the home, `order` takes the whole message and fails in the same way for everybody.
+**Issue.** `receive` takes up to `MIN_PORTION` entries in one transaction, or as many as there are own changes, and never looks at the size of their rows. `order` takes all changes that it gets.
+1. A device makes 100 changes. Each adds 1 to a counter in 200 rows of 25 KB, and every change has other rows. One change is short and has about 10 MB of old and new rows, so its author can save it.
+2. Another device gets these 100 entries in one call and takes all of them. Old and new rows together are about 1 GB.
+3. fdb refuses more than 512 MiB with `MemoryLimitExceeded`. `frt-sync` returns `Error::Device`, which means "try again later".
+4. The next attempt takes the same 100 entries and fails again. This device never gets any further, although ten entries at a time would fit.
+On the home, `order` fails in the same way, and then nobody gets these changes. I keep this at Medium, because rows of this size are rare by design: large contents belong into objects, not into rows.
 
-**Evidence.** `receive` cuts only by count (`:167`) → `tx.write` → `apply_zset` → `MemoryLimitExceeded` → `Class::Device`.
+**Evidence.** crates/frt-sync/src/ordered.rs:25 and :167 (limit by number only), :132 (no limit in `order`) → `tx.write` :200 → `apply_zset` (crates/frt-sync/src/tx_fdb.rs:469) → fdb `src/ingest/apply.rs:460` (`fold_input` charges every old and new row) with 512 MiB from fdb `src/exec/mod.rs:74`, both at `8366dba` → crates/frt-sync/src/errors.rs:84.
 
-**Fix.** End a portion after a number of row bytes, but take at least one entry, also in `order`. Limit the bytes of a single change.
+**Fix.** End a portion after a number of bytes of rows, but always take at least one entry, also in `order`. Limit the bytes of the rows that a single change can touch.
 
-**Test.** 100 entries on long rows with a small memory limit: repeated `receive` reaches the last one.
+**Test.** 100 short entries on long rows, with a small memory limit for fdb. Repeated calls of `receive` must reach the last entry.
 
-**At HEAD.** Fixed by `734e0f5` (`MAX_PORTION_ROW_BYTES`).
+**At HEAD.** Fixed in `734e0f5` (`MAX_PORTION_ROW_BYTES` and the reason `RowsTooLarge`, today crates/frt-sync/src/ordered.rs:36, :745 and :852).
 
-### F-002 · Low · A refused call leaves its read transaction open
+### F-002 · Low · A foreign unique index in its last building step is reported as our mistake
 
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `architecture` / `sub:frt-sync` / R-01
-- **Location:** `crates/frt-sync/src/ordered.rs:81`
-
-**Issue.** The plan says that each function is one transaction. With `FdbTx`, only `write` ends it. After a refused `local`, a gap or known entries, the transaction stays open as long as the caller keeps the `FdbTx`. The next function then works on an old snapshot and can fail once with a conflict, and fdb refuses every `DROP INDEX` meanwhile.
-
-**Evidence.** `tx.meta()` begins the transaction → early return at `:81` → nothing ends it except `write` and `Drop` → fdb `has_active_txns` (`src/db/catalog.rs:417`).
-
-**Fix.** Add an end to `Tx` and call it on every return without a write, or let `Member` open the `FdbTx`.
-
-**Test.** A refused `local`, a commit through a second `FdbTx`, then a valid `local` on the first.
-
-**At HEAD.** The pattern is still there. The write path of the store makes a new `FdbTx` for each call, which avoids it.
-
-### F-003 · Low · A unique index that is still being built is not noticed
-
-- **Severity / Confidence / Category / Slice / Req:** Low / medium / `bug` / `sub:frt-sync` / R-03
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-sim+frt-sync` / R-03
 - **Location:** `crates/frt-sync/src/tx_fdb.rs:424`
 
-**Issue.** The comment says that a unique index created after the check makes the target of the write invalid. That is not true for one that fdb is still building. A duplicate that arrives meanwhile leads to `UniqueViolation` and so to `Error::Bug` instead of a problem of the device.
+**Issue.** `check_unique` refuses a foreign unique index on a shared table as a problem of the device. Its comment says that an index that is created after this check makes the target of the write invalid. That is not true for an index that fdb is still building.
+1. Somebody creates a unique index on a shared table outside of the store. fdb adds the entries and then compares all equal keys. During this last step it already checks new rows, but it does not list the index yet.
+2. A change of another device arrives with a value that is already there.
+3. `check_unique` does not see the index, and the target counts as valid. fdb returns `UniqueViolation`, and `frt-sync` turns it into `Error::Bug`, so the space stops.
+The results name this case as not tested, but they do not say that the answer is wrong. The case is short and needs an index that the store itself never creates.
 
-**Evidence.** `list_indexes` returns only finished indexes, while writes use `table_index_handles`, which includes `building` (fdb `src/db/catalog.rs:1153`) and checks as soon as `enforce` was called (`src/index/mod.rs:61`). The results list the case as not tested.
+**Evidence.** crates/frt-sync/src/tx_fdb.rs:425-442 uses `list_indexes`, which returns only finished indexes (fdb `src/db/catalog.rs:490-510` at `8366dba`). Writes use `table_index_handles`, which includes those being built (:1153-1158), and check them after `enforce` (fdb `src/db/index_build.rs:254`, `src/db/txn.rs:549`). `IngestTarget::check` also compares only finished ones. Then crates/frt-sync/src/errors.rs:122 and :170.
 
-**Fix.** On `UniqueViolation` for an index that is not ours, return `Device`, and correct the comment.
+**Fix.** If fdb reports a `UniqueViolation` for an index that is not ours, return `Error::Device`. Correct the comment.
 
-**Test.** Hold the build of a unique index in its last phase and write a duplicate.
+**Test.** Hold the building of a unique index after `enforce`, and write a row with a duplicate value. Expect `Error::Device`.
 
-**At HEAD.** Still present (`crates/frt-sync/src/tx_fdb.rs:1020`, `errors.rs:150`).
+**At HEAD.** Still present (the comment above crates/frt-sync/src/tx_fdb.rs:1021, and crates/frt-sync/src/errors.rs:150).
 
-### F-004 · Low · No random run ever takes only a part of a message
+### F-003 · Low · No random run ever takes only a part of the entries it gets
 
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `test-gap` / `sub:frt-sim` / R-05, R-06
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `test-gap` / `sub:frt-sim+frt-sync` / R-05, R-06
 - **Location:** `crates/frt-sim/src/device.rs:290`
 
-**Issue.** A random message has at most eight entries, and a portion at least 100. If `receive` removed own changes from the outbox for entries behind the cut, they would be lost, and no test would notice. The only test of portions uses entries of others, in memory.
+**Issue.** A random message has at most four known and four new entries, but a portion has at least 100. So no random run and no crash test ever cuts a message. If `receive` removed own changes from the outbox although their entries are behind the cut, they would be lost, and no test would notice. The only test of portions runs in memory, uses only entries of others, and compares little more than their number.
 
-**Evidence.** `1 + below(4)` and `below(5)` (`:290`) against `MIN_PORTION.max(outbox.len())` (`ordered.rs:167`).
+**Evidence.** crates/frt-sim/src/device.rs:290-291 and :319 against crates/frt-sync/src/ordered.rs:25 and :167. The unit test is at crates/frt-sync/src/ordered_tests.rs:282-300.
 
-**Fix.** Make the smallest portion a parameter and use 1 to 3 in random runs.
+**Fix.** Make the smallest portion a parameter of `Member`, and use 1 to 3 in random runs.
 
-**Test.** Own entries on both sides of the cut, with fdb and crash copies.
+**Test.** Random runs with a smallest portion of 1 to 3, with own and blocked changes on both sides of the cut, in memory and with fdb.
 
-**At HEAD.** Not checked.
+**At HEAD.** Still present (crates/frt-sim/src/device.rs:361, and crates/frt-sync/src/ordered.rs:32 and :837).
 
 ## 5. Prioritized remediation plan
 
@@ -108,18 +99,25 @@ Nothing.
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `dom:concurrency-perf`: F-001 (A portion is at least 100 entries, however large their rows are)
-- `sub:frt-sync`: F-002 (A refused call leaves its read transaction open); F-003 (A unique index that is still being built is not noticed)
-- `dom:testing`: F-004 (No random run ever takes only a part of a message)
+- `sub:frt-sync`: F-002 (A foreign unique index in its last building step is reported as our mistake)
+- `dom:testing`: F-003 (No random run ever takes only a part of the entries it gets)
+
+Nothing to do at HEAD: F-001
 
 ## 6. High-leverage tests to add
 
-1. Random runs with a portion size of 1 to 3, with own and blocked changes behind the cut.
-2. `Error::Unknown` at the commit of `local`, `order` and `receive`, then reopen and go on: no number is used twice.
-3. Fixed expected bytes for the hash of an entry and of a row. The model uses the functions of the library, so a changed format passes all random runs.
+- `Error::Unknown` at the commit of `local`, `order` and `receive`, then open the files again and go on. No number may be used twice, and no change may be lost.
+- Fixed expected bytes for the hash of one entry and of one row. The model uses the functions of the library, so a changed format passes all random runs.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** The counts in the results (12,050 crash copies, 20 of 21 planted mistakes). A crash inside `commit` itself, between writing the log and publishing.
+Not taken over from the earlier report:
+
+- Low, "A refused call leaves its read transaction open": This is the documented contract of `Tx`, not a mistake: only `write` ends a transaction, and dropping the `FdbTx` does too (crates/frt-sync/src/tx.rs:93-96, crates/frt-sync/src/tx_fdb.rs:677-685). In the worst case, a second call on the same `FdbTx` gets `Error::Device`, and the next attempt succeeds, because `write` drops the transaction (:664-674). I found no wrong result.
+
+**Not verified:**
+
+- The numbers in the results, such as 200,000 runs in memory and 5,000 with fdb, and which planted mistakes the runs found. No test was run for this audit.
+- A crash inside of the commit of fdb. The copies are made directly before and after it.

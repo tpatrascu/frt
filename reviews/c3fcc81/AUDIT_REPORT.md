@@ -1,22 +1,23 @@
 # Audit of `c3fcc81` · ipc implement phase G: cross-process benchmarks, hot-path optimizations, results and spec updates
 
-Commit of 2026-12-26, range `c3fcc81^..c3fcc81`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-26, range `c3fcc81^..c3fcc81`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Needs Remediation** · 1 High, 3 Medium, 1 Low
+**Needs Remediation** · 1 High, 4 Medium, 3 Low
 
-The measuring program covers all listed cases, and the packing of Arrow data without an intermediate copy was read through without finding a wrong result.
-
-The test of the hostile app does not flood, so the exit check for honest apps (at most 5 ms) was neither met nor tested, and the missing limit of `a511f2e` F-002 stayed hidden (F-001). Sending directly from the calling thread opened a race that loses the last messages of a peer (F-002).
+The commit adds the measuring program `ipc_times`, packs Arrow columns directly into shared memory, sends calls directly from the calling thread, and writes `plans/ipc_results.md`. The packing code is correct as far as I could read it, and all planned cases are measured. The decision at the end is not supported. The hostile app does not flood, so the limit of 5 ms is not tested (F-001). Several measured values are above the limits of the plan, and the document still demands no change of the design (F-002). The direct sends also opened a race that discards replies which have already arrived (F-003). F-001, F-002, F-003, F-005, F-006, F-007 and F-008 are still open today. F-004 is mostly settled in the spec.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | High | The hostile app of the benchmark does not flood, and the 5 ms limit is missed | `crates/frt-sim/examples/ipc_times.rs:661` |
-| F-002 | Medium | A failed direct send closes the channel before waiting messages are read | `crates/frt-ipc/src/loop.rs:1284` |
-| F-003 | Medium | The spec promises a prepared region that nothing prepares | `crates/frt-ipc/src/region.rs:339` |
-| F-004 | Medium | 700 new lines that hide `NULL` values come without a test | `crates/frt-ipc/src/arrow.rs:316` |
-| F-005 | Low | `close()` can be overtaken by a later call | `crates/frt-ipc/src/loop.rs:1233` |
+| F-001 | High | The hostile app of the benchmark never floods, so the 5 ms limit is untested | `crates/frt-sim/examples/ipc_times.rs:660` |
+| F-002 | Medium | The results demand no design change although several values exceed the limits | `plans/ipc_results.md:207` |
+| F-003 | Medium | A failed direct send discards replies that have already arrived | `crates/frt-ipc/src/loop.rs:1283` |
+| F-004 | Medium | Nothing prepares the reserve region that the spec and comments promise | `crates/frt-ipc/src/region.rs:317` |
+| F-005 | Medium | The new packing code that hides `NULL` values has almost no tests | `crates/frt-ipc/src/arrow.rs:717` |
+| F-006 | Low | A call after `close()` still reaches the service | `crates/frt-ipc/src/loop.rs:1233` |
+| F-007 | Low | A channel that could not be registered keeps its socket open | `crates/frt-ipc/src/loop.rs:1684` |
+| F-008 | Low | The results name commits that do not exist and wrong line counts | `plans/ipc_results.md:7` |
 
 ## 2. Subsystem slice map
 
@@ -32,132 +33,198 @@ Source: plans/ipc_plan.md, section "11. G — Measure and decide", as of c3fcc81
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | **Control round trip** (256 B message): back-to-back, after 2 ms idle, and after 16 ms idle (median and p99). | `sub:frt-ipc+frt-sim` | Met | — | ipc_times.rs `child_control`; plans/ipc_results.md:201 |
-| R-02 | **Region write + zero-copy Arrow read** (`BatchDesc` with `Utf8View`, numbers, bools and weights): 64 KiB and 1 MiB, into a new region vs a reused region, and with vs without `MAP_POPULATE`. | `sub:frt-ipc+frt-sim` | Met | — | ipc_times.rs `child_arrow` (the "1 MiB" case is really 916 KiB; the results say so) |
-| R-03 | **Sealed buffer round trip:** 64 KiB, 1 MiB and 4 MiB (allocate, fill, unmap, seal, read in place). | `sub:frt-ipc+frt-sim` | Met | — | ipc_times.rs `child_buffer` |
-| R-04 | **20 concurrent apps** on one service `epoll` thread: 19 honest apps doing round trips while 1 hostile app floods calls, stalls reading and holds regions. Record median, p99 and longest latency of the 19 honest apps. | `sub:frt-ipc+frt-sim` | Partial | F-001 | ipc_times.rs:661-705 |
-| R-05 | **Idle wakeups:** 60 s with 20 open idle channels — verify 0 wakeups and 0 processor time. | `sub:frt-ipc+frt-sim` | Met | — | ipc_times.rs `run_idle_benchmark` (both loops in one process) |
-| R-06 | **Code size:** count lines of `frt-ipc` and `frt-ipc-gen`, and check against the spec's expectation (~1,500 lines for decoder and generator). | `sub:frt-ipc+frt-sim` | Met | — | results section 6; `frt-ipc` total is 10,526 lines in the snapshot, not 10,497 |
-| R-07 | Write `ipc_results.md`, and correct [frt_ipc.md] wherever the implementation differed. | `sub:frt-ipc+frt-sim` | Partial | F-003 | specs/frt_ipc.md:167 |
-| R-08 | (step 8) an idle control round trip exceeds **0.5 ms p99** (or back-to-back exceeds 30 µs median), | `sub:frt-ipc+frt-sim` | Partial | F-001 | back-to-back median 28.4–31.5 µs at the limit; idle p99 2.06–3.41 ms against 0.5 ms, left as "Needs idle-machine re-run" |
-| R-09 | (step 8) packing and reading a 1 MiB batch in a reused region exceeds **0.5 ms**, | `sub:frt-ipc+frt-sim` | Partial | — | medians 412 and 529 µs at load 5.1, 684 and 815 µs at load 7.6 (without / with `MAP_POPULATE` varies by run) |
-| R-10 | (step 8) a hostile app can delay honest apps on the same service by more than **5 ms**, | `sub:frt-ipc+frt-sim` | Missing | F-001 | longest honest call 4.27 / 8.21 / 15.98 ms against 5 ms |
-| R-11 | (step 8) idle channels cause any wakeups, or | `sub:frt-ipc+frt-sim` | Met | — | — |
-| R-12 | (step 8) any handle leaks over 100,000 connections. | `sub:frt-ipc+frt-sim` | Met | — | — |
-| R-13 | Exit check: every phase leaves all checks passing | `sub:frt-ipc+frt-sim` | Unverified | — | — |
-| R-14 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show c3fcc81^:plans/ipc_plan.md`) | `sub:frt-ipc+frt-sim` | Partial | F-001, F-003 | A, C |
+| R-01 | **Control round trip** (256 B message): back-to-back, after 2 ms idle, and after 16 ms idle (median and p99). | `sub:frt-ipc+frt-sim` | Met | — | crates/frt-sim/examples/ipc_times.rs:364-408; plans/ipc_results.md:134-140 |
+| R-02 | **Region write + zero-copy Arrow read** (`BatchDesc` with `Utf8View`, numbers, bools and weights): 64 KiB and 1 MiB, into a new region vs a reused region, and with vs without `MAP_POPULATE`. | `sub:frt-ipc+frt-sim` | Met | — | crates/frt-sim/examples/ipc_times.rs:410-568; plans/ipc_results.md:142-155. The "1 MiB" batch has 916 KiB, and the document says so |
+| R-03 | **Sealed buffer round trip:** 64 KiB, 1 MiB and 4 MiB (allocate, fill, unmap, seal, read in place). | `sub:frt-ipc+frt-sim` | Met | — | crates/frt-sim/examples/ipc_times.rs:570-613; plans/ipc_results.md:159-165 |
+| R-04 | **20 concurrent apps** on one service `epoll` thread: 19 honest apps doing round trips while 1 hostile app floods calls, stalls reading and holds regions. Record median, p99 and longest latency of the 19 honest apps. | `sub:frt-ipc+frt-sim` | Partial | F-001 | 19 honest apps and a hostile one that holds regions exist (ipc_times.rs:910-963), but the hostile one does not flood (ipc_times.rs:660-706) |
+| R-05 | **Idle wakeups:** 60 s with 20 open idle channels — verify 0 wakeups and 0 processor time. | `sub:frt-ipc+frt-sim` | Met | — | crates/frt-sim/examples/ipc_times.rs:751-787; plans/ipc_results.md:177-180 |
+| R-06 | **Code size:** count lines of `frt-ipc` and `frt-ipc-gen`, and check against the spec's expectation (~1,500 lines for decoder and generator). | `sub:frt-ipc+frt-sim` | Partial | F-008 | plans/ipc_results.md:182-194; the numbers of `arrow.rs` and the total are wrong |
+| R-07 | Write `ipc_results.md`, and correct [frt_ipc.md] wherever the implementation differed. | `sub:frt-ipc+frt-sim` | Partial | F-002, F-004, F-008 | Both documents are written, but the spec describes a prepared region that nothing prepares, and the decision does not follow from the numbers |
+| R-08 | (step 8) an idle control round trip exceeds **0.5 ms p99** (or back-to-back exceeds 30 µs median), | `sub:frt-ipc+frt-sim` | Partial | F-002 | Back to back median 28.4 to 31.5 µs against 30 µs; idle p99 2.06 to 3.41 ms against 0.5 ms; not measured on an idle computer (plans/ipc_results.md:138-140) |
+| R-09 | (step 8) packing and reading a 1 MiB batch in a reused region exceeds **0.5 ms**, | `sub:frt-ipc+frt-sim` | Partial | F-002 | 411.6 and 529.2 µs at load 5.1, 683.6 and 814.5 µs at load 7.6, against 0.5 ms (plans/ipc_results.md:154-155) |
+| R-10 | (step 8) a hostile app can delay honest apps on the same service by more than **5 ms**, | `sub:frt-ipc+frt-sim` | Broken | F-001, F-002 | Longest honest call 8.21 and 15.98 ms against 5 ms, and that without a real flood (plans/ipc_results.md:173-174) |
+| R-11 | (step 8) idle channels cause any wakeups, or | `sub:frt-ipc+frt-sim` | Met | — | plans/ipc_results.md:179-180 reports no wakeups; crates/frt-sim/examples/ipc_times.rs:751-787 measures it |
+| R-12 | (step 8) any handle leaks over 100,000 connections. | `sub:frt-ipc+frt-sim` | Unverified | — | plans/ipc_results.md:205 claims it. `tests/leaks.rs` uses the raw `Socket` and not the `AppLoop` that this commit rewrote |
+| R-13 | Exit check: every phase leaves all checks passing | `sub:frt-ipc+frt-sim` | Unverified | — | The audit is read only, so I ran no checks |
+| R-14 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show c3fcc81^:plans/ipc_plan.md`) | `sub:frt-ipc+frt-sim` | Partial | F-001, F-002, F-004, F-008 | The document discloses the load, but it claims `Busy` and a flood that cannot occur, leaves out values above the limit, and names commits that do not exist |
 
 ## 4. Canonical findings
 
-### F-001 · High · The hostile app of the benchmark does not flood, and the 5 ms limit is missed
+### F-001 · High · The hostile app of the benchmark never floods, so the 5 ms limit is untested
 
-- **Severity / Confidence / Category / Slice / Req:** High / high / `missing-req` / `sub:frt-ipc+frt-sim` / R-04, R-10
-- **Location:** `crates/frt-sim/examples/ipc_times.rs:661`
+- **Severity / Confidence / Category / Slice / Req:** High / high / `test-gap` / `sub:frt-ipc+frt-sim` / R-04, R-10, R-14
+- **Location:** `crates/frt-sim/examples/ipc_times.rs:660`
 
-**Issue.** The hostile app does not flood. `flood_stall` sleeps 200 µs after each call, and each wave is followed by a 150 ms pause. `region_and_busy` sends 40 calls, then sleeps 400 ms. That is a few hundred calls/s, against about 8,000/s from the 19 honest apps. The claimed `Busy` case (comment at :662, plans/ipc_results.md:169) cannot occur: `M_ECHO` and `M_BIG_REPLY` (:218, :221) reply inside `on_call`, so `active_inbound` never reaches 32.
-Failure scenario: an app finishes call 1, then several of its threads send `Cancel(call=1)` in a tight loop. No reply is sent, so there is no overflow and no close. The service stays on this channel as long as the socket is non-empty, and the other apps wait.
+**Issue.** The plan demands a hostile app that "floods calls, stalls reading and holds regions". The app of the benchmark is slower than the honest ones.
+- `flood_stall` sends one call and then sleeps 200 µs. The service closes the channel after about 38 replies of 32 KiB. The app then sleeps 50 ms, and the next one starts 150 ms later.
+- `region_and_busy` makes 60 region calls one after the other. Then it sends 5 bursts of 40 tiny calls, 400 ms apart.
+- This is a few hundred calls per second. The 19 honest apps together make about 8,000.
+- The claimed `Busy` never occurs, because the service answers both methods at once and so never has 33 open calls.
 
-**Evidence.** loop.rs:641 `while let Some(entry) = channels.get(&cid)` leaves only on WouldBlock, EOF, error or close, with no budget per channel → channel.rs:406 `IgnoredLateControl` → next recv. The unbounded drain is older (phase C); this phase had to detect it.
-Even the paced run exceeded 5 ms twice. plans/ipc_results.md:207 still concludes "No design changes are required", blaming VM load.
+A real flood does hurt (measured, see section 7). The service drains one channel without any limit before it turns to the next one. An app can finish call 1 and then send `Cancel` for call 1 in a tight loop from several threads. The service ignores each of these frames without a reply and without closing the channel. As long as the socket is not empty, all other apps of this service wait. The loop itself is from `a511f2e` ("ipc implement phase C: channel state machine, flow control and epoll loops"). This phase had the task to find it.
 
-All places: crates/frt-sim/examples/ipc_times.rs:661-705
+**Evidence.** The pauses are in ipc_times.rs:663-673 and 695-706, and the pause between two hostile processes in ipc_times.rs:938. `M_ECHO` and `M_BIG_REPLY` reply inside `on_call` (ipc_times.rs:218-223), so the check of the open calls (crates/frt-ipc/src/channel.rs:356) never fires. The comment in ipc_times.rs:662 and plans/ipc_results.md:169 claim the opposite. The drain loop in crates/frt-ipc/src/loop.rs:641-741 ends only at `WouldBlock`, end of file, an error or a close. A late `Cancel` becomes `IgnoredLateControl` (channel.rs:400-409). The result of the hostile process is ignored as well (ipc_times.rs:937, 956), so a child that ends early stays unnoticed.
 
-**Fix.** Limit frames per channel per wakeup (level-triggered epoll resumes the rest). Make the hostile child send without pauses from several threads. Fail the run if the hostile child exits early (:956 ignores its status).
+**Fix.** Let the hostile app send without pauses from several threads for the whole run, once with calls whose replies it reads and once with late `Cancel` frames. Fail the run if it ends early. Then limit the number of frames that `run_service_loop` takes from one channel in each round; `epoll` reports the rest again.
 
-**Test.** One child loops on late `Cancel`; an honest child's longest round trip must stay under 5 ms.
+**Test.** One process sends late `Cancel` frames from four threads for 3 s. The longest round trip of an honest process on the same service must stay below 5 ms.
 
-**At HEAD.** Still present (loop.rs:780; ipc_times.rs:670, 705; results unchanged)
+**At HEAD.** Still present (crates/frt-sim/examples/ipc_times.rs:660-706 is unchanged; the drain loop is at crates/frt-ipc/src/loop.rs:780 and still has no limit).
 
-### F-002 · Medium · A failed direct send closes the channel before waiting messages are read
+### F-002 · Medium · The results demand no design change although several values exceed the limits
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / medium-high / `concurrency` / `sub:frt-ipc+frt-sim` / —
-- **Location:** `crates/frt-ipc/src/loop.rs:1284`
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `missing-req` / `sub:docs` / R-07, R-08, R-09, R-10, R-14
+- **Location:** `plans/ipc_results.md:207`
 
-**Issue.** Caller threads now send directly. If that send fails because the peer has closed, the shared state is closed before the loop thread has read the frames still in the socket. This breaks the rule "drain all readable frames before acting on HUP".
-Failure scenario: a service sends the last stream item and END, then closes. The app thread calls `grant_credit` for an earlier item before `frt-ipc-app` has run. The app gets `Closed` instead of the last item and END. The same loses the pending reply of call 1 when a second thread starts call 2.
+**Issue.** The plan says that the design has to change before broker B1 or store S2 if one of its limits is exceeded "on an idle computer". The document has no measurement on an idle computer. Its values at a load of 5 to 18 exceed three limits, and it still concludes "No design changes are required before broker B1 or store S2".
+- Idle round trip: p99 of 2.06 to 3.41 ms against 0.5 ms.
+- Delay of honest apps: up to 8.21 and 15.98 ms against 5 ms.
+- Back to back: the table says 28.4 to 31.5 µs. The verdict drops the 31.5 and says "Pass (28.4 to 29.5 µs)" against a limit of 30 µs.
+- 1 MiB in a reused region: the table has 411.6, 529.2, 683.6 and 814.5 µs against 500 µs. The verdict names only 411.6 and 684.
 
-**Evidence.** `grant_credit` → `flush_to_socket` → EPIPE → `state.close(PeerClosed)` → loop thread receives the queued frame → `on_frame` returns `Err` because closed (channel.rs:317) → `close_app_channel` → inbox gets `Error(Closed)`.
-Before this commit, commands ran on the loop thread after all ready sockets of that round were drained. The window was the time between `epoll_wait` and the command; now it is the whole wakeup latency of the loop thread.
+The document does disclose the load, marks two values with "Needs idle-machine re-run" and asks for the run. So nothing is hidden completely, but the gate of the plan was passed without a decision. Broker B1 phase C (`d891b06`) followed about one hour later.
 
-All places: crates/frt-ipc/src/loop.rs:1284, 1340, 1411, 1438
+**Evidence.** The limits are in plans/ipc_plan.md, section 11, step 8 (`c3fcc81^`). The values are in plans/ipc_results.md:138-140, 154-155 and 173-175, the verdicts in 200-203, the conclusion in 207, and the load in 125.
 
-**Fix.** On a failed send, do not close the state. Mark "send side dead", push `SyncChannel`, and let the loop drain first.
+**Fix.** Run `ipc_times` on a quiet computer after F-001 is fixed, and replace the values. Name all values in the verdicts, and mark a limit as open or missed if it was not met.
 
-**Test.** Hold the loop thread, let the peer send item + END and close, call `grant_credit`, then expect item and END.
+**Test.** Let `ipc_times` compare its own values with the limits of the plan, print a verdict for each, and end with an error if one is missed.
 
-**At HEAD.** Still present (loop.rs:1362, 1452, 1523, 1550; channel.rs:317)
+**At HEAD.** Still present (plans/ipc_results.md is unchanged since this commit, so the quiet run was never recorded).
 
-### F-003 · Medium · The spec promises a prepared region that nothing prepares
+### F-003 · Medium · A failed direct send discards replies that have already arrived
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `concurrency` / `sub:frt-ipc+frt-sim` / -
+- **Location:** `crates/frt-ipc/src/loop.rs:1283`
+
+**Issue.** Calls, credit and cancels are now sent on the thread of the caller. If such a send fails because the peer has closed, the caller closes the shared state at once. Frames that still wait in the socket are then lost. This breaks the rule in the comment of the module (loop.rs:8-10) that all readable frames are read before the end of the connection counts.
+1. A service sends the last reply for call A, or the last items of a stream and its end, and closes the channel.
+2. Before the thread `frt-ipc-app` has run, another thread starts call B, or the reader of the stream grants credit.
+3. `sendto` fails with `EPIPE`, and the state becomes closed.
+4. The thread `frt-ipc-app` reads the reply for A, but the closed state refuses it. Call A ends with `Closed`, although its reply was there.
+
+If call A was a write, the app now believes that its result is unknown. Before this commit the sends ran on the thread of the loop after it had read all ready channels of the round, so the window was tiny. Now it is the whole time until that thread wakes up.
+
+**Evidence.** loop.rs:1283-1289, 1339-1346, 1411-1415 and 1438-1442 call `flush_to_socket`, which closes the state on an error (crates/frt-ipc/src/channel.rs:821-823). `close` clears all open calls (channel.rs:293-307). `on_frame` returns the error at once if the state is closed (channel.rs:317-319). The loop then stops to read (loop.rs:1633-1636), and `close_app_channel` gives `Closed` to every waiting call (loop.rs:1467-1474).
+
+**Fix.** Do not close the state when a direct send fails. Mark only the sending side as dead, wake the loop with `SyncChannel`, and let it read everything before it closes the channel.
+
+**Test.** Hold the thread of the loop. Let the service reply to call A and close. Start call B on a second thread, then release the loop. Call A must get its reply.
+
+**At HEAD.** Still present (crates/frt-ipc/src/loop.rs:1362, 1452, 1523 and 1550; the refused frame is at loop.rs:1680).
+
+### F-004 · Medium · Nothing prepares the reserve region that the spec and comments promise
 
 - **Severity / Confidence / Category / Slice / Req:** Medium / high / `integration` / `sub:frt-ipc+frt-sim` / R-07, R-14
-- **Location:** `crates/frt-ipc/src/region.rs:339`
+- **Location:** `crates/frt-ipc/src/region.rs:317`
 
-**Issue.** The plan (phase D) and the spec text edited here say the store keeps one prefaulted reserve region. After this commit nothing calls `ensure_reserve`, tests included. Every further standard region is created unprefaulted on the hot path. `RegionMap::insert` (:847-853) still defaults to `MAP_POPULATE`, which this commit's own results measure at 2.5–3.8 ms for such a region.
+**Issue.** The commit removes the only call of `ensure_reserve` from `begin_batch`. That is right for the speed of a single batch, but nothing else calls it now. Plan phase D and the sentence that this commit writes into the spec still say that the store keeps one prepared region. Every new region is now created without its pages while the store writes a batch. In addition, `RegionMap::insert` still maps with `MAP_POPULATE`. This is exactly the combination that the results of this commit measure as slow: 2.5 to 3.8 ms instead of 0.16 to 0.25 ms for a small first batch. No test notices it. The comment in region.rs:974 still says "moves to reserve region 2", but the test passes without a reserve.
 
-**Evidence.** `begin_batch` → `pick_or_create_standard_region` step 4 → `PoolRegion::create(.., prefault = false)`; app: `insert` → `insert_with_populate(.., true)`.
+**Evidence.** `ensure_reserve` (region.rs:317-333) has no caller in the snapshot. `begin_batch` creates the region with `prefault = false` (region.rs:518). `insert` uses `populate = true` (region.rs:847-853). The claims are in region.rs:6 and specs/frt_ipc.md:167, and the measured values in plans/ipc_results.md:148-149.
 
-All places: crates/frt-ipc/src/region.rs:339-370 (`ensure_reserve` removed from `begin_batch`), specs/frt_ipc.md:167
+**Fix.** Call `ensure_reserve` at an idle moment of the service, or remove the claims. Make mapping without `MAP_POPULATE` the default of `insert`.
 
-**Fix.** Call `ensure_reserve` from an idle point, or drop the claim and make lazy mapping the default.
+**Test.** Fill the first region, let the service become idle, and assert that a prepared region exists before the next `begin_batch`.
 
-**Test.** After filling the first region, assert that a prepared region exists before the next `begin_batch`.
+**At HEAD.** Mostly fixed in `5a9e716` ("store s2 phase D: regions and channels"). specs/frt_ipc.md:174 now says that the store does not use the reserve yet, and crates/frt-store/src/client.rs:95 maps without `MAP_POPULATE`. The comment in crates/frt-ipc/src/region.rs:6 is still wrong, and `ensure_reserve` (region.rs:354) still has no caller.
 
-**At HEAD.** Resolved as a decision in the spec (specs/frt_ipc.md:174, "The store does not use it yet"); frt-store maps lazily. The module comment region.rs:6 is still wrong.
+### F-005 · Medium · The new packing code that hides `NULL` values has almost no tests
 
-### F-004 · Medium · 700 new lines that hide `NULL` values come without a test
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-ipc+frt-sim` / R-02
+- **Location:** `crates/frt-ipc/src/arrow.rs:717`
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-ipc+frt-sim` / —
-- **Location:** `crates/frt-ipc/src/arrow.rs:316`
+**Issue.** About 700 new lines decide which bytes of a batch an app may see. They repeat the work of the old `stage_*` functions, which nested columns still use. The commit adds no test for them. I found no wrong output by reading, but the existing tests would miss these mistakes:
+- Texts of at most 12 bytes sit inside the view itself. If a column has only such texts, the branch in arrow.rs:715-730 writes them. Remove `slot.fill(0)` for `NULL` there, and a short secret behind a `NULL` reaches the app. All tests still pass, because every text in the test for hidden bytes is longer than 12 bytes.
+- Bits of `Boolean` and of the validity are copied as whole bytes if the slice starts at a multiple of 8. A missing mask of the last byte would publish bits of hidden rows. No test uses such a slice.
+- Views with more than one data buffer (`buf_idx`) are never packed in a test.
+- `LargeUtf8`, `LargeBinary` and `FixedSizeBinary` are never packed in a test.
 
-**Issue.** About 700 lines re-implement the NULL and slice sanitizing beside the old `stage_*` code, which nested columns still use. The commit adds no `#[test]`, here or for the new multi-threaded send path. I found no wrong output by reading.
-Uncovered: the all-inline view branch (:717-724). Existing tests always include a string over 12 bytes, so they take the other branch.
-Failure scenario: remove `slot.fill(0); continue;` at :722. A secret of up to 12 bytes behind a NULL then enters the app's region and all arrow tests still pass. Also without a hidden-byte test: Boolean, `FixedSizeBinary`, `LargeUtf8`, `LargeBinary`.
+**Evidence.** The untested paths are arrow.rs:544-552, 715-730, 756-765, 788-793, 838-861 and 951-997. The tests use one batch with 4 rows and no slice (1766-1870), one slice `(1, 2)` with long texts, `Int64` and a list (2009-2112), and empty batches (2115). The benchmark never compares contents.
 
-**Evidence.** All places: crates/frt-ipc/src/arrow.rs:316-1006
+**Fix.** Add a test with random types, slices and `NULL` masks that packs each batch with the direct path and with `stage_array`, and compares the descriptors and bytes.
 
-**Fix.** Property test over random type, slice and null mask: the direct path and `stage_array` must give identical descriptors and bytes.
+**Test.** Pack a `Utf8View` column with only short texts, one of them behind a `NULL`, and a `Boolean` column sliced at row 8 with hidden rows after it. Scan the whole region for the hidden bytes and bits.
 
-**At HEAD.** Still present (branch at arrow.rs:747; same test functions)
+**At HEAD.** Still present (the branch is at crates/frt-ipc/src/arrow.rs:747; the only later change of the file, in `5a9e716`, adds no test for it).
 
-**Checked.** The existing test for hidden bytes always has a visible text of more than 12 bytes, so the branch at `:717` never runs with a `NULL`.
+### F-006 · Low · A call after `close()` still reaches the service
 
-### F-005 · Low · `close()` can be overtaken by a later call
-
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-ipc+frt-sim` / —
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-ipc+frt-sim` / -
 - **Location:** `crates/frt-ipc/src/loop.rs:1233`
 
-**Issue.** `close()` is only queued, while calls now bypass the queue. `ch.close(); ch.call_unary(write)` on one thread can still reach and execute in the service. Before, FIFO order guaranteed `Closed` without sending.
-Also, if registration fails (:1693), the socket stays in the shared entry, so the peer sees no close until every `AppChannel` clone is dropped.
+**Issue.** `AppChannel::close` only puts a command into the queue of the loop. Calls no longer use this queue. So `ch.close(); ch.call_unary(write)` on one thread can send the call before the loop has handled the close. The service executes the write, and the app gets `Closed`. Before this commit both went through the same queue, so the call after the close was never sent.
 
-**Evidence.** All places: crates/frt-ipc/src/loop.rs:1233, 1256
+**Evidence.** `close` pushes `AppCmd::CloseChannel` (loop.rs:1233-1235). `call_unary` takes the lock, finds the socket still there and sends directly (loop.rs:1256-1290). Before the commit, `call_unary` pushed `AppCmd::CallUnary` into the same queue.
 
-**Fix.** Take the socket or set a closing flag under the entry lock in `close()`, and on failed registration.
+**Fix.** Set a flag in the shared entry under its lock in `close`, and refuse every later send if it is set.
 
-**Test.** Call after `close()`; the service must record no call.
+**Test.** Hold the loop, call `close` and then `call_unary`. The service must not see a call.
 
-**At HEAD.** Call bypass still present; registration part not checked
+**At HEAD.** Still present (crates/frt-ipc/src/loop.rs:1311-1313; `start_unary` at 1323 does not check for a requested close either).
+
+### F-007 · Low · A channel that could not be registered keeps its socket open
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-ipc+frt-sim` / -
+- **Location:** `crates/frt-ipc/src/loop.rs:1684`
+
+**Issue.** If the first flush or `poller.add` fails while the loop adds a channel, the loop marks the handshake as failed but leaves the socket in the shared entry. The peer sees no end of the connection until the app drops every `AppChannel` of it. Before this commit the loop owned the socket and dropped it at this point.
+
+**Evidence.** Both error branches in loop.rs:1684-1708 set the handshake to `Closed` and return `false`, but neither takes `entry.socket` nor closes the state.
+
+**Fix.** Take the socket out of the entry and close the state in both branches.
+
+**Test.** Close the peer before `add_channel`, keep the `AppChannel`, and assert that the number of open handles falls back to the value before.
+
+**At HEAD.** Still present (crates/frt-ipc/src/loop.rs:1789-1821).
+
+### F-008 · Low · The results name commits that do not exist and wrong line counts
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:docs` / R-06, R-07, R-14
+- **Location:** `plans/ipc_results.md:7`
+
+**Issue.** The document names the commits `ef892c8`, `14c8609`, `9f6e5f8`, `775a9a7`, `250d017` and `6f4f281` for the phases A to F. None of them exists in the repository. The real ones are `f9bf045`, `73f6279`, `a511f2e`, `7a92874`, `106b6e4` and `a36bbf8`. So nobody can look up what a phase changed. The line counts of `arrow.rs` are also those of an earlier state.
+
+**Evidence.** plans/ipc_results.md:7, 20, 39, 58, 69 and 81; `git cat-file` knows none of the six names. `arrow.rs` has 2,154 lines (1,746 and 408 of tests), not 2,125 (line 189). The total is 10,526, not 10,497 (line 190). The other counts are right.
+
+**Fix.** Write the real commits and counts into the document.
+
+**Test.** A small check that every commit named under `plans/` exists.
+
+**At HEAD.** Still present (plans/ipc_results.md is unchanged).
 
 ## 5. Prioritized remediation plan
 
 **Tier 1: must fix (Critical, High, missing requirements)**
 
-- `sub:frt-ipc+frt-sim`: F-001 (The hostile app of the benchmark does not flood, and the 5 ms limit is missed)
+- `dom:testing`: F-001 (The hostile app of the benchmark never floods, so the 5 ms limit is untested)
+- `dom:architecture`: F-002 (The results demand no design change although several values exceed the limits)
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `dom:concurrency-perf`: F-002 (A failed direct send closes the channel before waiting messages are read)
-- `sub:frt-ipc+frt-sim`: F-003 (The spec promises a prepared region that nothing prepares); F-005 (`close()` can be overtaken by a later call)
-- `dom:testing`: F-004 (700 new lines that hide `NULL` values come without a test)
+- `dom:concurrency-perf`: F-003 (A failed direct send discards replies that have already arrived)
+- `sub:frt-ipc`: F-004 (Nothing prepares the reserve region that the spec and comments promise); F-006 (A call after `close()` still reaches the service); F-007 (A channel that could not be registered keeps its socket open); F-008 (The results name commits that do not exist and wrong line counts)
+- `dom:testing`: F-005 (The new packing code that hides `NULL` values has almost no tests)
 
 ## 6. High-leverage tests to add
 
-1. Sustained late-`Cancel` flood against an honest app (F-001).
-2. Reply/END followed by close, racing with `grant_credit` or a second call (F-002).
-3. Differential test direct vs staged packing, with a scan for hidden bytes (F-004).
+- All important tests are named in the findings (F-001), F-003 and F-005.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. Apart from the following, nothing of the commit was built or run.
 
-**Not verified:** - Whether one sender thread is enough to keep the service from reaching WouldBlock (F-001); several threads should be.
-- All numbers in the results document.
+For F-001, the missing flood was tried. A hostile process and an honest one used the same `ServiceLoop` for 3 seconds, built from the code of `c3fcc81` in a copy outside of the repository. Two runs each:
+
+- Without a flood, the longest honest call took 0.32 and 0.35 ms.
+
+- With one thread that sends late `Cancel` frames, it took 232 and 596 ms.
+
+- With four such threads, it took 1.9 and 2.6 s, and an honest app got only 47 and 49 calls through instead of more than 1,300.
+
+- With one thread that sends ignored events of 64 KiB, it took 1.1 and 1.4 ms. Large frames are therefore no good way to flood.
+
+- The code of `d656ee4` gives the same picture: 156 and 228 ms with one thread, 1.4 and 3.0 s with four.
+
+**Not verified:**
+
+- All measured numbers, and whether the checks and `tests/leaks.rs` ran again after the rewrite of `AppLoop`. The document does not say it, and I ran nothing.

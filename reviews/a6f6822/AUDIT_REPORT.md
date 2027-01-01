@@ -1,16 +1,16 @@
 # Audit of `a6f6822` · store find out why changes miss 8 ms during queries
 
-Commit of 2026-12-25, range `a6f6822^..a6f6822`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-25, range `a6f6822^..a6f6822`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
 **Pass with Conditions** · 1 Medium
 
-The three parts of a change are measured at the right places. The decision to leave the store as it is rests on a disk with a constant delay that is not in the repository, and on 400 changes for each run (F-001).
+The commit explains why changes take longer than 8 ms during expensive queries, and decides to leave the store as it is. `store_times` now shows three parts of the time of a change, and it measures them at the right places. But the decision rests on a disk with a constant delay that is not in the repository (F-001). The user has since accepted the missed target, but nobody can repeat the measurement, also not today.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | Medium | The measurement behind the decision cannot be repeated | `crates/frt-sim/examples/store_times.rs:386` |
+| F-001 | Medium | The measurement that the decision rests on cannot be repeated | `plans/store_s1_results.md:450` |
 
 ## 2. Subsystem slice map
 
@@ -25,34 +25,35 @@ Source: commit message "store find out why changes miss 8 ms during queries".
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | The measurement code measures what the results claim | `sub:frt-sim` | Partial | F-001 | The three parts of the time are measured correctly (store_times.rs:459-479; the hook runs directly before and after the commit). The main conclusion comes from something that is not in the code. |
+| R-01 | The measurement code measures what the results claim | `sub:frt-sim` | Partial | F-001 | The three parts are measured directly before and after the commit and when the view has the change (crates/frt-sim/examples/store_times.rs:459-479, :975-1000). The constant disk, on which the conclusion rests, is missing |
 
 ## 4. Canonical findings
 
-### F-001 · Medium · The measurement behind the decision cannot be repeated
+### F-001 · Medium · The measurement that the decision rests on cannot be repeated
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `missing-req` / `sub:frt-sim` / R-01
-- **Location:** `crates/frt-sim/examples/store_times.rs:386`
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `missing-req` / `sub:docs` / R-01
+- **Location:** `plans/store_s1_results.md:450`
 
-**Issue.** The results close problem 6 with "With a constant disk the target of 8 ms holds". That disk ("files in memory, each sync waits for 1.5 ms") exists neither in this program nor anywhere else in the commit, and the results do not say how it was made. The program itself says that `TMPDIR` must not be in memory. The four endless loops and the trial with `nice` are missing too. Nobody can repeat the measurement that the decision rests on.
-- The evidence is also thin. 400 changes leave 320 in the view, so p99 is the fourth-largest value. Two runs gave 7.1 and 7.7 ms against a limit of 8 ms. The same table shows 16 ms as soon as other programs use 2 to 3 processors.
-- The trial with three threads compares with "10, 24 and 34 ms" for eight threads without naming the disk (plans/store_s1_results.md:465).
+**Issue.** The results close problem 6 with the sentence "With a constant disk the target of 8 ms holds". For this disk, the files are in memory and each sync waits for 1.5 ms. Neither `store_times` nor any other file of the commit can do that, and the results do not say how it was done. The program itself says that `TMPDIR` must not be in memory. The trial with a lower priority for the threads is missing as well.
+The evidence is also weaker than the sentence says:
+- Each run has 400 changes, so p99 is the fourth-largest value. The two runs gave 7.1 and 7.7 ms, and the limit is 8 ms.
+- With the same constant disk, p99 is 16 ms as soon as other programs use two to three processors. So the disk is not the only cause, although the table of problems and the specification name only the disk. The commit message says "p99 stays below 8 ms" without this condition.
+- The trial with three threads compares "6.5, 19 and 35 ms" with "10, 24 and 34 ms", but it does not say which disk was used.
+Whoever wants to check the decision on another computer cannot separate the disk from the processors.
 
-**Evidence.** `count` = 400 → :448-467 (every fifth change is not in the view) → `part(.., 99)` in measure/mod.rs:98 → plans/store_s1_results.md:450-454 → specs/frt_store.md:186.
+**Evidence.** crates/frt-sim/examples/store_times.rs:386-516 always syncs the real files (:394), and :7-9 forbids a directory in memory. plans/store_s1_results.md:383, :448-455 and :465. specs/frt_store.md:186. `part` in crates/frt-sim/examples/measure/mod.rs:98-99 returns the value at position 396 of 400.
 
-All places: crates/frt-sim/examples/store_times.rs:386-516 (usage text :7-9)
+**Fix.** Add the constant delay as an option of `store_times`, for example as a pause in the write hook at `Point::Commit` with files that are not synced. Repeat the runs with the 3,000 changes of phase G, and name the disk for every number.
 
-**Fix.** Add the constant delay as an option of the program, for example a sleep in the write hook at `Point::Commit` with unsynced files, and use at least the 3,000 changes of phase G.
+**Test.** With the option on, the part "the commit" is at least 1.5 ms for every change.
 
-**Test.** With the delay on, the part "the commit" is at least 1.5 ms for every change.
-
-**At HEAD.** Still present (store_times.rs:396; plans/store_s1_results.md:448-465).
+**At HEAD.** Still present (plans/store_s1_results.md:448-465, and crates/frt-sim/examples/store_times.rs has no such option). The missed target was accepted on 2026-12-26 and 2026-12-28.
 
 ## 5. Prioritized remediation plan
 
 **Tier 1: must fix (Critical, High, missing requirements)**
 
-- `sub:frt-sim`: F-001 (The measurement behind the decision cannot be repeated)
+- `sub:frt-sim`: F-001 (The measurement that the decision rests on cannot be repeated)
 
 **Tier 2: optional and polish (Medium, Low)**
 
@@ -60,12 +61,13 @@ Nothing.
 
 ## 6. High-leverage tests to add
 
-1. The check in F-001.
-2. Print the number of values above 8 ms next to p99, so that a result from four values is visible.
-3. Repeat the run with three and eight threads on the same named disk.
+- Print next to p99 how many values are above 8 ms. Then it is visible when only four values decide.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** - Whether the disk really gets slower because of busy processors. The results say themselves that this was not checked.
+**Not verified:**
+
+- Whether busy processors really slow down the disk of this computer. The results say themselves that this was not checked.
+- All measured times.

@@ -1,12 +1,12 @@
 # Audit of `7606d16` · docs: the store is replaced since broker B3 phase C, and leaves AddApp unanswered before
 
-Commit of 2026-12-27, range `7606d16^..7606d16`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-27, range `7606d16^..7606d16`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
 **Pass** · no findings
 
-Comments, plan and specifications now say that the store is replaced since phase C of broker B3, and that agrees with the code.
+This commit updates comments and documents. They now say that phase C of broker B3 replaces a store that must be opened again, and that such a store leaves `AddApp` unanswered. Both agree with the code. I found no defect.
 
 ## 2. Subsystem slice map
 
@@ -21,7 +21,7 @@ Source: derived from the purpose of the commit, as no plan covers it.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | The interface comment describes the unanswered `AddApp` correctly | `sub:frt-broker` | Met | — | crates/frt-broker/interfaces/broker.frt:159, matches crates/frt-broker/src/store_host.rs:820-826 |
+| R-01 | The interface comment describes the unanswered `AddApp` correctly | `sub:frt-broker` | Met | — | crates/frt-broker/interfaces/broker.frt:159-160. The store does not answer (crates/frt-broker/src/store_host.rs:820-826). When its channel closes, the broker gives the waiting requests to the next store (crates/frt-broker/src/serve.rs:1474-1486) |
 
 ## 4. Canonical findings
 
@@ -39,10 +39,12 @@ Nothing.
 
 ## 6. High-leverage tests to add
 
-None beyond the regression tests named in the findings.
+- None.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice. The orchestrator then compared every Critical, High and Medium finding with the code or text at its location. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** nothing further.
+**Not verified:**
+
+- Nothing.

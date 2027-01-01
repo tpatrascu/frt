@@ -1,12 +1,12 @@
 # Audit of `82ae732` · update fdb: partly written pages are repaired
 
-Commit of 2026-12-27, range `82ae732^..82ae732`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-27, range `82ae732^..82ae732`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
 **Pass** · no findings
 
-The version of fdb and the description of the repaired pages agree.
+This commit updates both fdb crates to `1b7c30a`, which repairs pages that were only partly written. It changes no code of FRT. The pin, the description and the figures agree with the commit of fdb. The new version drops changes from an older log without an error. The spec says this clearly and explains what to do before the update. I found no defect.
 
 ## 2. Subsystem slice map
 
@@ -21,8 +21,8 @@ Source: derived from the purpose of the commit, as no plan covers it.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | Pin and description agree | `sub:deps`, `sub:docs` | Met | — | Cargo.lock; specs/improvements_for_fdb1.md section 5 |
-| R-02 | The upgrade does not lose data unnoticed | `sub:deps`, `sub:docs` | Met | — | specs/improvements_for_fdb1.md:6, specs/improvements_for_fdb1.md:8 |
+| R-01 | Pin and description agree | `sub:deps`, `sub:docs` | Met | — | Cargo.lock:582 and 597; specs/improvements_for_fdb1.md:4, 14, 160-164. The numbers for the size of the log are the same as in review/51f530f/BUG_REPORT.md of fdb `1b7c30a` |
+| R-02 | The upgrade does not lose data unnoticed | `sub:deps`, `sub:docs` | Met | — | specs/improvements_for_fdb1.md:8 warns in bold letters and gives the steps. fdb cannot recognize the old records, so a warning is all that is possible here. `AGENTS.md` asks for no compatibility with older files |
 
 ## 4. Canonical findings
 
@@ -40,10 +40,12 @@ Nothing.
 
 ## 6. High-leverage tests to add
 
-None beyond the regression tests named in the findings.
+- None.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice. The orchestrator then compared every Critical, High and Medium finding with the code or text at its location. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** The figures for log size (0.28 -> 0.53 KB) and opening time (147 -> 345 ms) are in fdb's reports.
+**Not verified:**
+
+- I did not run the listed checks, and I did not test the repair of a page with a real power failure.

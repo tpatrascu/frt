@@ -1,12 +1,12 @@
 # Audit of `26d0dba` · update fdb
 
-Commit of 2026-12-27, range `26d0dba^..26d0dba`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-27, range `26d0dba^..26d0dba`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
 **Pass** · no findings
 
-The commit only takes over a newer version of fdb, the same one for both packages.
+The commit moves both fdb crates from `cb8b1af` to `2c54a2b`. The new revision lets a sort write its data to disk when no other memory is free, and it makes one test of fdb more reliable. It changes neither the file format nor an interface that FRT uses. I have no findings.
 
 ## 2. Subsystem slice map
 
@@ -20,7 +20,7 @@ Source: derived from the purpose of the commit, as no plan covers it.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | Pin is valid and equal for both crates | `sub:deps` | Met | — | Cargo.lock |
+| R-01 | Pin is valid and equal for both crates | `sub:deps` | Met | — | Cargo.lock:582 and 597 name the same commit. It is an ancestor of fdb `main`, and no `Cargo.toml` of fdb changed in between |
 
 ## 4. Canonical findings
 
@@ -38,10 +38,12 @@ Nothing.
 
 ## 6. High-leverage tests to add
 
-None beyond the regression tests named in the findings.
+- None.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice. The orchestrator then compared every Critical, High and Medium finding with the code or text at its location. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** nothing further.
+**Not verified:**
+
+- I read the change of the sort in fdb, but I did not audit it. I did not build FRT with this pin.
