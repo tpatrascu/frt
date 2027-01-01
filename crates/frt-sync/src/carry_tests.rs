@@ -306,19 +306,112 @@ fn an_author_has_one_share_whoever_brings_its_changes() {
     let (ana, key) = (secret(ANA), first_key());
     let envelopes: Vec<_> = (1..=90).map(|n| envelope(&key, &ana, n, &[n])).collect();
     let burst = net.sessions[DAN].flood_guard().config().envelope_burst as usize;
-    for _ in 0..3 {
+    // Not more, or Eva would use up her own share.
+    for _ in 0..2 {
         net.send(EVA, DAN, envelopes[..10].to_vec());
     }
     for (at, some) in envelopes.chunks(10).enumerate() {
         net.send([EVA, HOME][at % 2], DAN, some.to_vec());
     }
     let last = net.carried(DAN)[&ANA] as usize;
-    assert_eq!(last, burst / 10 * 10);
+    assert_eq!(last, burst);
     // The sender hears nothing. So it has to begin again later.
     assert!(!net.sessions[DAN].take_ignored().is_empty());
     net.advance(60_000);
     net.send(EVA, DAN, envelopes[last..90].to_vec());
     assert_eq!(net.carried(DAN)[&ANA], 90);
+}
+
+/// The one whose key comes first, and the other one.
+fn first_and_second() -> [usize; 2] {
+    let mut both = [ANA, EVA];
+    both.sort_by_key(|&at| dev(at));
+    both
+}
+
+/// The first author has sent the home too much, so the home takes nothing of it for a while. The
+/// carrier does not hear that.
+#[test]
+fn refused_changes_of_one_author_hold_up_nobody_else() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Owner, Writer, Writer, Writer]);
+    let ([first, second], key) = (first_and_second(), first_key());
+    let many: Vec<_> = (1..=40)
+        .map(|n| envelope(&key, &secret(first), n, &[n]))
+        .collect();
+    for some in many.chunks(10) {
+        net.send(first, DAN, some.to_vec());
+    }
+    net.send(
+        second,
+        DAN,
+        vec![envelope(&key, &secret(second), 1, &[100])],
+    );
+    assert_eq!(net.carried(DAN), BTreeMap::from([(first, 40), (second, 1)]));
+    let burst = u64::from(net.sessions[HOME].flood_guard().config().envelope_burst);
+    for n in 0..burst {
+        let useless = envelope(&key, &secret(first), 1_000 + n, &[n]);
+        net.send(first, HOME, vec![useless]);
+    }
+    net.meet_shortly(DAN, HOME);
+    assert!(net.has_row(HOME, 100));
+    // Afterwards, the rest arrives too.
+    for _ in 0..3 {
+        net.advance(60_000);
+        net.meet_shortly(DAN, HOME);
+    }
+    assert!((1..=40).all(|id| net.has_row(HOME, id)));
+}
+
+/// A share that is not enough for all envelopes of a message is enough for some.
+#[test]
+fn an_author_gets_what_is_left_of_its_share() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Owner, Writer, Writer, Writer]);
+    let (ana, key) = (secret(ANA), first_key());
+    let burst = u64::from(net.sessions[DAN].flood_guard().config().envelope_burst);
+    let used = burst - 3;
+    for n in 0..used {
+        let useless = envelope(&key, &ana, 1_000 + n, &[n]);
+        net.send(ANA, DAN, vec![useless]);
+    }
+    let envelopes = (1..=10).map(|n| envelope(&key, &ana, n, &[n])).collect();
+    net.send(EVA, DAN, envelopes);
+    assert_eq!(net.carried(DAN), BTreeMap::from([(ANA, 3)]));
+}
+
+/// The first author has given two carriers different changes with the same numbers. One of them has no
+/// room left for it, and says nothing when it gets more.
+#[test]
+fn a_full_carrier_still_gets_the_changes_of_others() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Owner, Writer, Writer, Writer, Writer]);
+    let (full, other) = (DAN, 4);
+    let ([first, second], key) = (first_and_second(), first_key());
+    let long = "x".repeat(3_900_000);
+    for n in 1..=4 {
+        let steps = vec![update(n, &[(NOTE, text(&long))])];
+        let change = crate::change::Change::new(&schema, steps).unwrap();
+        let items = [LogPayload::Data(change).encode()];
+        let large = Envelope::seal(SPACE, 1, &key, &secret(first), n, &items).unwrap();
+        net.send(first, full, vec![large]);
+        net.advance(60_000);
+    }
+    assert_eq!(net.carried(full), BTreeMap::from([(first, 4)]));
+    let many: Vec<_> = (1..=50)
+        .map(|n| envelope(&key, &secret(first), n, &[n]))
+        .collect();
+    for some in many.chunks(10) {
+        net.send(first, other, some.to_vec());
+        net.advance(60_000);
+    }
+    net.send(
+        second,
+        other,
+        vec![envelope(&key, &secret(second), 1, &[100])],
+    );
+    net.meet_shortly(other, full);
+    assert_eq!(net.carried(full)[&second], 1);
 }
 
 /// Somebody shows an impossible number of an author. Nothing breaks, and nobody asks again and again.

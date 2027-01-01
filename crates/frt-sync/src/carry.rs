@@ -8,7 +8,7 @@
 //! What is kept follows the last change of its author that is in the log, without a gap. So a single
 //! number says all that a device has of an author, see [`Have::seen`](crate::message::Have::seen).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::crypto::DeviceKey;
 use crate::envelope::{Envelope, MAX_ENVELOPE_BODY_BYTES};
@@ -71,42 +71,78 @@ impl Room {
     }
 }
 
-/// Add what somebody lacks who has these numbers, as much as fits into the message. Whoever gets a
-/// part says again what it has.
-pub(crate) fn add_lacking<T: Tx>(
+/// An envelope that somebody lacks.
+enum Lacking {
+    Own(Box<Envelope>),
+    Kept { number: u64, about: Carried },
+}
+
+/// What somebody lacks who has these numbers, as much as fits into a message. Whoever gets a part says
+/// again what it has.
+///
+/// The partner says nothing about what it refuses. So the authors take turns, this device among them,
+/// and the message begins with `first`. Returns with whom the next one begins: whoever had to wait.
+pub(crate) fn lacking<T: Tx>(
     tx: &T,
     carried: &AllCarried,
     theirs: &BTreeMap<DeviceKey, u64>,
     is_wanted: impl Fn(DeviceKey) -> bool,
-    envelopes: &mut Vec<Envelope>,
-) -> Result<()> {
-    let mut count: usize = envelopes.iter().map(|e| e.count as usize).sum();
-    let mut bytes: usize = envelopes.iter().map(Envelope::encoded_len).sum();
-    let mut full = None;
+    own: Option<Envelope>,
+    first: Option<DeviceKey>,
+) -> Result<(Vec<Envelope>, Option<DeviceKey>)> {
+    let mut all: BTreeMap<DeviceKey, VecDeque<Lacking>> = BTreeMap::new();
     let mut last: BTreeMap<DeviceKey, u64> = BTreeMap::new();
     for (&(author, number), about) in carried {
         let last = (last.entry(author)).or_insert(theirs.get(&author).copied().unwrap_or(0));
-        // What follows something that does not fit is useless without it.
-        if about.last <= *last || full == Some(author) || !is_wanted(author) {
-            continue;
+        // With a gap, something of this author has just come into the log of the other one only. What
+        // follows is useless without it.
+        if about.last > *last && number <= *last + 1 && is_wanted(author) {
+            *last = about.last;
+            let about = about.clone();
+            (all.entry(author).or_default()).push_back(Lacking::Kept { number, about });
         }
-        let changes = usize::try_from(about.last - number + 1).unwrap_or(usize::MAX);
-        let length = usize::try_from(about.bytes).unwrap_or(usize::MAX);
-        let fits = count.saturating_add(changes) <= MESSAGE_LIMIT.count
-            && (envelopes.is_empty() || bytes.saturating_add(length) <= MESSAGE_LIMIT.bytes);
-        // With a gap, something of this author has just come into the log of the other one only.
-        if envelopes.len() == MAX_ENVELOPES || !fits || number > *last + 1 {
-            full = Some(author);
-            continue;
-        }
-        let envelope = (tx.carried_envelope(author, number)?)
-            .ok_or_else(|| Error::Bug(format!("the envelope {number} of {author:?} is missing")))?;
-        envelopes.push(envelope);
-        count += changes;
-        bytes += length;
-        *last = about.last;
     }
-    Ok(())
+    if let Some(own) = own {
+        all.insert(own.from, [Lacking::Own(Box::new(own))].into());
+    }
+
+    let (mut count, mut bytes, mut envelopes) = (0usize, 0usize, 0);
+    let mut taken: BTreeMap<DeviceKey, Vec<Envelope>> = BTreeMap::new();
+    let mut waits = None;
+    let mut turns: VecDeque<_> = all.keys().copied().collect();
+    let begin = turns.iter().position(|author| Some(*author) >= first);
+    turns.rotate_left(begin.unwrap_or(0));
+    while let Some(author) = turns.pop_front() {
+        let Some(next) = all.get_mut(&author).and_then(VecDeque::pop_front) else {
+            continue;
+        };
+        let (changes, length) = match &next {
+            Lacking::Own(own) => (own.count as usize, own.encoded_len()),
+            Lacking::Kept { number, about } => (
+                usize::try_from(about.last - number + 1).unwrap_or(usize::MAX),
+                usize::try_from(about.bytes).unwrap_or(usize::MAX),
+            ),
+        };
+        let fits = envelopes < MAX_ENVELOPES
+            && count.saturating_add(changes) <= MESSAGE_LIMIT.count
+            && (envelopes == 0 || bytes.saturating_add(length) <= MESSAGE_LIMIT.bytes);
+        if !fits {
+            waits.get_or_insert(author);
+            continue;
+        }
+        let envelope = match next {
+            Lacking::Own(own) => *own,
+            Lacking::Kept { number, .. } => {
+                (tx.carried_envelope(author, number)?).ok_or_else(|| {
+                    Error::Bug(format!("the envelope {number} of {author:?} is missing"))
+                })?
+            }
+        };
+        taken.entry(author).or_default().push(envelope);
+        (count, bytes, envelopes) = (count + changes, bytes + length, envelopes + 1);
+        turns.push_back(author);
+    }
+    Ok((taken.into_values().flatten().collect(), waits))
 }
 
 /// What is no longer needed: the log has it, or its epoch is over. The home refuses an older epoch, and

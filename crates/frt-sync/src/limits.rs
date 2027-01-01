@@ -258,27 +258,22 @@ impl FloodGuard {
         FloodDecision::Allow
     }
 
-    /// Check and consume the share of the author of changes that somebody else has brought. Call this
+    /// Check and consume the share of the author of an envelope that somebody else has brought. Call this
     /// only for changes that are new here and have its signature, or others could use it up by
     /// repeating them.
-    pub fn check_author(
-        &mut self,
-        author: DeviceKey,
-        bytes: usize,
-        envelopes: usize,
-    ) -> FloodDecision {
+    pub fn check_author(&mut self, author: DeviceKey, bytes: usize) -> FloodDecision {
         let (now_ms, cfg) = (self.now_ms, self.config);
         let state = self
             .devices
             .entry(author)
             .or_insert_with(|| DeviceState::new(cfg, now_ms));
         let cost = (bytes as u64).min(cfg.byte_burst);
-        let reason = if !state.envelopes.can_take(envelopes as u64, now_ms) {
+        let reason = if !state.envelopes.can_take(1, now_ms) {
             FloodReason::EnvelopeRate
         } else if !state.bytes.can_take(cost, now_ms) {
             FloodReason::ByteRate
         } else {
-            state.envelopes.take(envelopes as u64, now_ms);
+            state.envelopes.take(1, now_ms);
             state.bytes.take(cost, now_ms);
             return FloodDecision::Allow;
         };

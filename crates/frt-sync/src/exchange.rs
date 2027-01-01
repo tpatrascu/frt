@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::apply::Outcome;
-use crate::carry::{AllCarried, Room, add_lacking, last_numbers};
+use crate::carry::{AllCarried, Room, lacking, last_numbers};
 use crate::change::Change;
 use crate::contact::Contact;
 use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag};
@@ -156,6 +156,8 @@ pub struct Session {
     asked: BTreeMap<DeviceKey, (u64, BTreeMap<DeviceKey, u64>)>,
     /// The same for contacts and names, and which of them this device had.
     asked_news: BTreeMap<DeviceKey, (u64, News)>,
+    /// With whose changes the next message to a partner begins, if not all fit into the last one.
+    turns: BTreeMap<DeviceKey, DeviceKey>,
     flood: FloodGuard,
     /// Whose messages were ignored because there were too many.
     ignored: BTreeSet<DeviceKey>,
@@ -187,6 +189,7 @@ impl Session {
             without_key: BTreeSet::new(),
             asked: BTreeMap::new(),
             asked_news: BTreeMap::new(),
+            turns: BTreeMap::new(),
             flood: FloodGuard::new(flood_config),
             ignored: BTreeSet::new(),
             received_removal: None,
@@ -992,18 +995,18 @@ impl Session {
         let carried = tx.carried()?;
         if number == meta.log_number && have.epoch == meta.epoch && epochs.contains_key(&meta.epoch)
         {
-            let mut envelopes = Vec::new();
-            if from == meta.home {
-                envelopes.extend(self.changes(tx, meta, epochs, ours_there, None)?);
-                if !envelopes.is_empty() {
-                    let tag = have.space_tag;
-                    answers.extend(self.offer(tx, space_members, from, ours_there, tag)?);
-                }
-            } else {
-                envelopes.extend(self.changes_to_carry(tx, meta, epochs, ours_there)?);
-            }
+            let own = match from == meta.home {
+                true => self.changes(tx, meta, epochs, ours_there, None)?,
+                false => self.changes_to_carry(tx, meta, epochs, ours_there)?,
+            };
             let is_wanted = |author| author != from && author != meta.home;
-            add_lacking(tx, &carried, &have.seen, is_wanted, &mut envelopes)?;
+            let first = self.turns.remove(&from);
+            let (envelopes, waits) = lacking(tx, &carried, &have.seen, is_wanted, own, first)?;
+            self.turns.extend(waits.map(|author| (from, author)));
+            if from == meta.home && envelopes.iter().any(|envelope| envelope.from == me) {
+                let tag = have.space_tag;
+                answers.extend(self.offer(tx, space_members, from, ours_there, tag)?);
+            }
             if !envelopes.is_empty() {
                 answers.push(Message::Changes(Changes {
                     space_tag: meta.epoch_tag,
@@ -1105,22 +1108,24 @@ impl Session {
                 out.extend(self.tell(tx, from)?);
                 return Ok(Handled::Done(out));
             }
-            let checked: Checked = (new.into_iter())
-                .map_while(|env| Some((env.clone(), self.decrypted(epoch, env)?)))
-                .collect();
-            if checked.is_empty() {
-                continue;
+            let mut checked = Checked::new();
+            for env in new {
+                let Some(payloads) = self.decrypted(epoch, env) else {
+                    break;
+                };
+                // Whoever sends this has paid for it. But an author must not get more by using several.
+                if author != from
+                    && let FloodDecision::Drop(_) =
+                        self.flood.check_author(author, env.encoded_len())
+                {
+                    self.ignored.insert(from);
+                    break;
+                }
+                checked.push((env.clone(), payloads));
             }
-            // Whoever sends this has paid for it. But an author must not get more by using several.
-            let bytes = checked.iter().map(|(env, _)| env.encoded_len()).sum();
-            if author != from
-                && let FloodDecision::Drop(_) =
-                    self.flood.check_author(author, bytes, checked.len())
-            {
-                self.ignored.insert(from);
-                continue;
+            if !checked.is_empty() {
+                authors.push_back(checked);
             }
-            authors.push_back(checked);
         }
         if authors.is_empty() {
             return nothing();
