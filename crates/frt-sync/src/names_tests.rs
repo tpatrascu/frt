@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use crate::decide::{Decided, Draft, Wish};
 use crate::errors::Result;
 use crate::governance::Role::*;
+use crate::governance::{GovOp, SignedGovOp};
 use crate::join::join_in_memory;
-use crate::members_tests::{HOME, Net, person, secret};
+use crate::members_tests::{HOME, Net, SPACE, person, secret};
 use crate::message::{Cards, JoinStatus, MAX_CARDS, Message, WireMessage};
 use crate::names::{Name, PersonCard};
 use crate::test_tables::{insert, schema};
@@ -169,6 +170,80 @@ fn whoever_joins_brings_a_name() {
             assert_eq!(net.names(at), names, "device {at}, {owner}");
         }
     }
+}
+
+/// Dan has a copy, so he cannot give Eva the entry that she lacks. She answers his question for the
+/// name of Ana with a question of her own, which may overtake the name.
+///
+/// From seed 1945 of the random runs.
+#[test]
+fn a_question_that_overtakes_a_name_is_not_repeated_forever() {
+    for latest_first in [false, true] {
+        let schema = schema();
+        let mut net = Net::new(&schema, &[Owner, Writer, Writer]);
+        net.latest_first = latest_first;
+        net.call(ANA, "Ana", 1);
+        net.meet(ANA, EVA);
+        join_with_copy(&mut net, 3);
+        net.restart();
+
+        let count = net.meet(3, EVA);
+        assert!(count <= 10, "{count} messages");
+        assert_eq!(net.names(3), BTreeMap::from([(ANA, "Ana".into())]));
+    }
+}
+
+/// Dan removes Ana while the home is off, and drops her name. Eva still has it, and does not know
+/// about the removal. Dan cannot give her the entry that she lacks, because he has a copy.
+#[test]
+fn a_name_that_is_not_taken_is_not_asked_for_forever() {
+    for latest_first in [false, true] {
+        let schema = schema();
+        let mut net = Net::new(&schema, &[Owner, Writer, Writer]);
+        net.latest_first = latest_first;
+        net.call(ANA, "Ana", 1);
+        net.meet(ANA, EVA);
+        net.meet(ANA, HOME);
+        net.restart();
+        join_with_copy(&mut net, 3);
+        let role = GovOp::SetRole {
+            person: person(3).public(),
+            role: Owner,
+        };
+        let number = net.meta(HOME).next_number;
+        let op = SignedGovOp::sign(SPACE, &person(HOME), secret(HOME).public(), number, role);
+        let (session, tx) = (&mut net.sessions[HOME], &mut net.txs[HOME]);
+        session.local_gov(tx, &op).unwrap();
+        net.meet(3, HOME);
+        net.restart();
+
+        net.remove(3, ANA).unwrap();
+        net.call(3, "Dan", 1);
+        assert_eq!(net.names(3), BTreeMap::from([(3, "Dan".into())]));
+        let count = net.meet(3, EVA);
+        assert!(count <= 10, "{count} messages");
+    }
+}
+
+fn join_with_copy(net: &mut Net, at: usize) {
+    net.add_empty(at);
+    let request = net.invite(HOME, at);
+    let response = net.redeem(HOME, &request).response;
+    net.people.push(at);
+    // Eva hears that he was admitted, but not what comes next.
+    net.meet(HOME, EVA);
+    net.restart();
+    net.local(HOME, insert(1, "a"));
+    let (others, joiner) = net.txs.split_at_mut(at);
+    let schema = net.schema;
+    join_in_memory(
+        &others[HOME],
+        &mut joiner[0],
+        schema,
+        &secret(at),
+        &response,
+    )
+    .unwrap();
 }
 
 #[test]

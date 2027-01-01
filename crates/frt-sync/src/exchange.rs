@@ -48,8 +48,11 @@ use crate::ordered::{
 use crate::schema::Schema;
 use crate::tx::{EpochRecord, Hash, Limit, Meta, Records, Tx};
 
-/// So long, a partner is not asked for the same changes again.
+/// So long, a partner is not asked for the same changes, contacts or names again.
 const ASK_AGAIN_MS: u64 = 1_000;
+
+/// The numbers of the contacts and names that a device has.
+type News = (BTreeMap<DeviceKey, u64>, BTreeMap<PersonKey, u64>);
 
 /// What a device says about all others in a [`Have`].
 #[derive(Debug, Clone)]
@@ -145,6 +148,8 @@ pub struct Session {
     without_key: BTreeSet<DeviceKey>,
     /// Which changes a partner was asked for, and when: the last numbers that this device had.
     asked: BTreeMap<DeviceKey, (u64, BTreeMap<DeviceKey, u64>)>,
+    /// The same for contacts and names, and which of them this device had.
+    asked_news: BTreeMap<DeviceKey, (u64, News)>,
     flood: FloodGuard,
     /// Whose messages were ignored because there were too many.
     ignored: BTreeSet<DeviceKey>,
@@ -174,6 +179,7 @@ impl Session {
             offered: BTreeMap::new(),
             without_key: BTreeSet::new(),
             asked: BTreeMap::new(),
+            asked_news: BTreeMap::new(),
             flood: FloodGuard::new(flood_config),
             ignored: BTreeSet::new(),
             received_removal: None,
@@ -240,12 +246,14 @@ impl Session {
         }
         self.partners.insert(partner);
         self.asked.remove(&partner);
+        self.asked_news.remove(&partner);
         self.tell(tx, partner)
     }
 
     pub fn disconnect(&mut self, partner: DeviceKey) {
         self.partners.remove(&partner);
         self.asked.remove(&partner);
+        self.asked_news.remove(&partner);
     }
 
     /// The same, and say who else can help now. Without the home, others can carry the changes that
@@ -862,6 +870,19 @@ impl Session {
                 answers.extend(next_key()?);
             }
             if answers.is_empty() && lacks_news {
+                // The partner lacks entries that this device does not have either, so it answers with
+                // a question of its own. If that overtakes the news, or if they are not taken, the
+                // two would ask each other forever.
+                let now = self.flood.now_ms();
+                let ours = (
+                    contacts.iter().map(|(&key, c)| (key, c.number)).collect(),
+                    cards.iter().map(|(&key, c)| (key, c.number)).collect(),
+                );
+                let asked = self.asked_news.get(&from);
+                if asked.is_some_and(|(at, before)| now < at + ASK_AGAIN_MS && *before == ours) {
+                    return Ok(vec![]);
+                }
+                self.asked_news.insert(from, (now, ours));
                 return self.tell(tx, from);
             }
             return Ok(answers
