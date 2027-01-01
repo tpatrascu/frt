@@ -16,6 +16,10 @@ mod schema {
     frt_app::schema!("tests/schema.sql");
 }
 
+mod names {
+    frt_app::schema!("tests/names.sql");
+}
+
 mod queries {
     use super::schema::{KindId, ListId};
     use frt_app::Timestamp;
@@ -374,6 +378,26 @@ fn every_type_can_be_a_parameter_a_column_and_a_key() {
     assert!(table.get(&key(0.0, "empty")).is_none());
     let row = table.get(&key(-0.0, "empty")).unwrap();
     assert_eq!((row.small(), row.at(), row.maybe()), (None, None, None));
+}
+
+/// A column called `value` once got the value of the column before it.
+#[test]
+fn a_column_can_have_any_name() {
+    use names::{NewSetting, Tables};
+    let mut area = Area::default();
+    let new = NewSetting::new(1, 2, 3, 4, 5);
+    Tables::settings(&mut area).insert(new.clone()).unwrap();
+    Tables::settings(&mut area)
+        .insert(new.given(8).column_(9))
+        .unwrap();
+    let numbers = |all: [u64; 7]| all.map(Value::UInt64).to_vec();
+    assert_eq!(
+        area.inserted,
+        [
+            numbers([1, 2, 3, 4, 5, 6, 7]),
+            numbers([1, 2, 3, 4, 5, 9, 8])
+        ]
+    );
 }
 
 #[test]

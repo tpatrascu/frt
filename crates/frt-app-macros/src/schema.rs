@@ -234,6 +234,11 @@ fn key(
     }
 }
 
+/// A variable that no name from `schema.sql` can hide.
+fn local(name: &str) -> Ident {
+    Ident::new(name, Span::mixed_site())
+}
+
 /// A parameter and its conversion. Text can also be a `&str`.
 fn argument(field: &Field<'_>) -> (TokenStream, TokenStream) {
     let (name, owned) = (&field.name, field.column.owned());
@@ -263,16 +268,21 @@ fn new(
     let set = |field: &Field<'_>| {
         let (position, owned) = (field.position, field.column.owned());
         let (argument, value) = argument(field);
+        // The names of the arguments come from the columns. With their own span, `row` and `value` are
+        // others, even if a column is called like that.
+        let (row, given) = (local("row"), local("value"));
         let set = quote! {
-            let value: #owned = #value;
-            row.set(#position, ::__frt::ToValue::to_value(&value));
+            #row.set(#position, ::__frt::ToValue::to_value(&{
+                let #given: #owned = #value;
+                #given
+            }));
         };
         (argument, set)
     };
     let required: Vec<_> = fields.iter().filter(|field| !has_default(field)).collect();
     let (arguments, values): (Vec<_>, Vec<_>) = required.iter().map(|field| set(field)).unzip();
     let required = marks.columns("Insert", required);
-    let mut functions = TokenStream::new();
+    let (row, mut functions) = (local("row"), TokenStream::new());
     for field in fields.iter().filter(has_default) {
         let name = &field.name;
         if name == "new" {
@@ -288,9 +298,9 @@ fn new(
             #[must_use]
             pub fn #name(self, #argument) -> Self {
                 #mark
-                let mut row = self.0;
+                let mut #row = self.0;
                 #value
-                Self(row)
+                Self(#row)
             }
         });
     }
@@ -309,9 +319,9 @@ fn new(
             /// The other columns get their default from `schema.sql`, or `None`.
             pub fn new(#(#arguments),*) -> Self {
                 #required
-                let mut row = ::__frt::NewRow::new(::std::vec![#(#defaults),*]);
+                let mut #row = ::__frt::NewRow::new(::std::vec![#(#defaults),*]);
                 #(#values)*
-                Self(row)
+                Self(#row)
             }
 
             #functions
