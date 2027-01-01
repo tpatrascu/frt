@@ -174,6 +174,13 @@ The hostile app holds regions past the 64 MiB cap (`RegionFull`), blasts 40-call
 | Load 7.6–7.8 (full, 3 s) | 24,258 | 0 | 111.4 µs | 2.14 ms | 15.98 ms |
 | Earlier busy run (load 17.4, 1 s) | 7,934 | 0 | 113.2 µs | 2.37 ms | 4.27 ms |
 
+These runs had no real flood: the hostile app waited for its answers. Since 2027-01-01, `ipc_times --hostile` also measures an app that never stops sending, next to the same 19 honest ones (load 8.6, `--quick`, 0 errors):
+
+| Flood | Frames per second | Median | p99 | Longest |
+| --- | --- | --- | --- | --- |
+| Calls | 184,356 | 808 µs | 4.62 ms | 16.0 ms |
+| `Cancel` for calls that are over | 489,851 | 1.04 ms | 5.69 ms | 20.5 ms |
+
 ### 5. Idle wakeups (60 s, 20 open channels)
 
 - `frt-ipc-service`: **0 ns CPU**, **0 voluntary context switches**
@@ -200,7 +207,7 @@ Compared with the spec's rough estimate (~1,500 lines for decoder and generator)
 | Back-to-back control round trip <= 30 µs median | **Pass** (`28.4–29.5 µs`) | Measured across two real processes via `AppLoop` + `ServiceLoop` |
 | Idle control round trip <= 0.5 ms p99 | **Needs idle-machine re-run** | Median is `169–246 µs`; p99 was `2.06–3.41 ms` under VM load 5.1–18.3 from sibling `fdb` benchmarks |
 | 1 MiB batch in reused region <= 0.5 ms | **Pass at lower load** (`411.6 µs` median at load 5.1; `684 µs` at load 7.6) | Re-verify on idle hardware; `ArrayData::try_new` UTF-8 + view validation accounts for ~157 µs |
-| Hostile app delays honest apps <= 5 ms | **Needs idle-machine re-run** | 0 errors across 24,258 calls; p99 `1.70–2.14 ms`; max `4.27–15.98 ms` tracks VM scheduler spikes |
+| Hostile app delays honest apps <= 5 ms | **Needs idle-machine re-run** | Without a flood p99 `1.70–2.14 ms`. With one that never stops, p99 is `4.62 ms` for calls and `5.69 ms` for late `Cancel`s at load 8.6, and the longest `16.0–20.5 ms`. 0 errors |
 | 0 idle wakeups (60 s, 20 channels) | **Pass** (0 wakeups, 0 ns CPU) | Verified in both `tests/idle.rs` and `ipc_times` |
 | 0 leaked handles over 100,000 connections | **Pass** (0 FDs leaked, 0 KiB RSS growth) | Verified in `tests/leaks.rs` |
 
