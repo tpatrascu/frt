@@ -355,10 +355,24 @@ pub(crate) fn translate(
     if !rights.has_space(space) {
         return Err(Reject::Denied);
     }
+    // Next to a change, a check needs no more than reading. But the log gets whatever is sent, so an app
+    // that may change nothing could tell others something with checks alone.
+    let may_update = |step: &Step| {
+        let allowed = rights.table(step.table);
+        allowed.is_some_and(|allowed| !allowed.update.is_empty())
+    };
+    if steps.iter().all(only_checks) && !steps.iter().all(may_update) {
+        return Err(Reject::Denied);
+    }
     Change::new(schema.tables(), steps).map_err(|err| match err {
         Malformed::TooLarge | Malformed::TooManySteps => Reject::TooLarge,
         _ => Reject::WrongForm { step: 0 },
     })
+}
+
+/// Whether the row stays as it is.
+fn only_checks(step: &Step) -> bool {
+    step.op == Op::Update && step.set.is_empty() && step.add.is_empty()
 }
 
 fn sees_all(schema: &StoreSchema, rights: &Rights, step: &Step) -> bool {
@@ -398,10 +412,11 @@ impl RowStep {
             Op::Insert => {
                 !allowed.insert.is_empty() && set.iter().all(|(no, _)| allowed.insert.contains(no))
             }
+            // Without a new value, it only checks the row, see [`only_checks`].
             Op::Update => {
-                let changed = (set.iter().map(|(no, _)| no)).chain(add.iter().map(|(no, _)| no));
-                !allowed.update.is_empty()
-                    && changed.into_iter().all(|no| allowed.update.contains(no))
+                let mut changed =
+                    (set.iter().map(|(no, _)| no)).chain(add.iter().map(|(no, _)| no));
+                changed.all(|no| allowed.update.contains(no))
             }
             Op::Delete => allowed.delete,
         };

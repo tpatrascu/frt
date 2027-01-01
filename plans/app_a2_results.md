@@ -34,7 +34,7 @@ Belongs to the [plan](app_a2_plan.md) and the [app library specification](../spe
 - **The columns of a query are found by trying:** [each column is renamed in turn](../crates/frt-app-schema/src/used.rs), and fdb plans the query again. If the plan is not the same, the query uses the column. This has no list of SQL constructs that could be incomplete.
 - **`NewTask` is built with `new` and setters**, and counters are functions (`|t| t.votes()`), because only functions can leave marks. A column with a default that is called `new` is refused, because its setter would have the name of the constructor.
 - **A new row remembers which values it was given.** Changing a default with `update` in the same area is an error (`NotGiven`). My first attempt sent an insert and then an update, as the marks say. The store refused that, because fdb checks the finished row, and only the right to insert a column allows another value than its default. So an app would have failed only once it is installed.
-- **`expect_unchanged` on a table that no command updates stops the build.** The store checks conditions only for those who may update the table.
+- **`expect_unchanged` on a table that no command updates stops the build.** A batch that only checks rows needs the right to update them. Next to a change, the right to read is enough since 2027-01-01.
 
 ### Verification
 

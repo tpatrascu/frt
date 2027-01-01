@@ -408,6 +408,28 @@ fn each_step_needs_its_right() {
     assert_eq!(number(&test.store, price), 5);
 }
 
+/// After a statement, a command sends its conditions as a step of their own, before it deletes the row.
+#[test]
+fn a_check_next_to_a_change_needs_no_right_to_update() {
+    let mut grant = all();
+    grant.tables[0].update.clear();
+    let mut test = Test::new(&grant);
+    let check = |id, done| {
+        let mut step = update(id, &[]);
+        step.expect = named(&[("done", Value::Bool(done))]);
+        step
+    };
+    assert_eq!(test.reject(vec![check(1, false)]), Reject::Denied);
+    test.conflict(vec![check(1, true), delete(1)]);
+    test.commit(vec![check(1, false), delete(1)]);
+    // It says no more about a hidden row than about one that does not exist.
+    grant.tables[0].condition = Some("price < 55".into());
+    let mut test = Test::new(&grant);
+    let both = |id| vec![check(id, false), delete(1)];
+    let (hidden, missing) = (test.conflict(both(2)), test.conflict(both(9)));
+    assert_eq!(hidden.kind, missing.kind);
+}
+
 /// fdb checks the condition of the grant against the rows.
 #[test]
 fn an_app_cannot_write_outside_of_its_condition() {

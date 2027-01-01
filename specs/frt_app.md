@@ -96,7 +96,7 @@ One key signs all apps of a publisher. It is in `~/.config/frt/publisher.key`, o
   | `t.title(…)` in `update`, `t.votes()` in `add` | Update and read it |
   | `NewTask::new(…)` and its setters | Insert and read these columns |
   | `delete(id)` | Delete |
-  | `expect_unchanged(&id)` | Read the key. Some command must also update the table, or the build stops, because the store would refuse the check |
+  | `expect_unchanged(&id)` | Read the key. Some command must also update the table, or the build stops: a batch that only checks rows needs this right |
   | A query or SQL statement | Its columns, also those in conditions, joins and `ORDER BY` |
 
 - **The key of a table** is part of reading it.
@@ -284,7 +284,7 @@ fn claim_task(tx: &mut Stage, id: TaskId, me: UserId) -> Result<()> {
 
 The store then checks them again within its transaction. So it does not matter if something changed in between: the answer is a conflict, never a wrong write.
 
-**A row that is only read is not checked.** The store asks for the right to change a table before it checks a row, and most commands do not have that for everything they read. If the result depends on such a row, the command says so: `tx.expect_unchanged(&list)?`.
+**A row that is only read is not checked.** A batch that only checks rows needs the right to update them, and most commands read more than they depend on. If the result depends on such a row, the command says so: `tx.expect_unchanged(&list)?`.
 
 **`get` does not know what an SQL statement of the same area will do,** because only the store knows. Conditions for a row that a statement might change are checked before it.
 
