@@ -35,6 +35,7 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 | --- | --- |
 | **Add a device** | The new one shows a code, the old one reads it. Both show the same six digits, and the user agrees on the old one ([below](#31-a-second-device)). Then the new one has the person key as well |
 | **Lose a device** | Any other device of the person removes it. All spaces get a new key ([section 4](#4-keys)) |
+| **A device is stolen and can be used** | It has the key of the person, and that key cannot be changed. So an owner removes the **person** with all devices, and invites them again with a new key ([section 12](#12-what-a-hostile-member-can-do)) |
 | **Lose all devices** | An owner removes the old ones and invites the person again. Private spaces come back only from an encrypted backup, on a server or a USB disk, with the recovery code that the person has written down. Without the code, they are lost. Nobody else has a key |
 | **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change. If this happens unnoticed, for example because a disk lost its last commits, the [exchange](#51-one-rule-for-everything) detects it |
 
@@ -436,6 +437,7 @@ Apps are hostile, members are trusted within their role. But a device can be sto
 | Flood the space | Limits per device. Whoever ignores a message because of them says what it has a second later, once, so that an honest partner loses nothing. The owner can remove it |
 | Stop all devices with one short change to many long rows | The change [does not apply](#64-which-changes-conflict) |
 | Read data that they may see, and pass it on | Cannot be prevented |
+| With a stolen device that is unlocked: certify another device, or remove the honest ones | **Possible,** because each device of a person has the key of the person ([why](../plans/ui_u2_plan.md#4-decisions)). Removing only the stolen device does not help, since the thief can make a new one. An owner removes the person, and every device then refuses whatever this key has certified, also later. The person comes back with a new key. If it was the only owner, nobody can do that, and the others need a new space. So a space should have two owners |
 
 ## 13. Order of work
 
