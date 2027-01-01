@@ -6,8 +6,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use frt_box::{
-    AccountSecret, ConnectionSecret, DoneOutcome, GetOutcome, HelloOutcome, PutOutcome,
-    RegisterOutcome, SpaceList, SpaceTag, StreamId, StreamRef,
+    AccountSecret, ConnectionSecret, DoneOutcome, GetOutcome, HelloOutcome, ListOutcome,
+    PutOutcome, RegisterOutcome, SpaceList, SpaceTag, StreamId, StreamRef,
 };
 
 use crate::client::MailboxClient;
@@ -143,9 +143,7 @@ async fn send_and_collect(
         PutOutcome::Ok => done("the first device has brought a change and is gone"),
         other => return Err(format!("the server did not take the change: {other:?}")),
     }
-    if sender.done(tag, stream, 1).await? != DoneOutcome::Ok {
-        return Err("the server has forgotten the first device".into());
-    }
+    confirm(&sender, tag, stream).await?;
     sender.close().await;
 
     let receiver = connect(code, address, bob).await?;
@@ -160,9 +158,21 @@ async fn send_and_collect(
         }
         other => return Err(format!("the second device got something else: {other:?}")),
     }
-    if receiver.done(tag, stream, 1).await? != DoneOutcome::Ok {
-        return Err("the server has forgotten the second device".into());
-    }
+    confirm(&receiver, tag, stream).await?;
     receiver.close().await;
     Ok(())
+}
+
+/// The device has the only piece there is.
+async fn confirm(device: &MailboxClient, tag: SpaceTag, stream: StreamRef) -> Result<(), String> {
+    let listed = device.list(tag, vec![(stream, 1)]).await?;
+    let ListOutcome::Streams { position, .. } = listed else {
+        return Err("the server has forgotten a device".into());
+    };
+    match device.done(tag, position).await? {
+        DoneOutcome::Ok => Ok(()),
+        other => Err(format!(
+            "the server did not take the confirmation: {other:?}"
+        )),
+    }
 }

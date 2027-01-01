@@ -134,5 +134,73 @@ What a flood costs on a real server, with the clients on other computers, remain
 
 - **C: whoever removes a space does not always get the answer,** if their own device was on the list. The server ends its connection directly after the commit, and the answer can be lost with it. `check` uses a device that is not on the list. Devices should treat the end of the connection as an answer, and ask again.
 - **C: use `reconnect_pause_ms`** after each end of a connection. Without it, all devices behind one router come back at once, and the server accepts 50 per second from one address.
-- **[B2](server_o1_plan.md#61-b2--a-space-with-1000-devices), before C: a change in a space with 1,000 devices is more calls than an account may make at once** (250, then 500 per second). In `tests/large_team.rs`, 999 devices made 1,740 calls for one change, and all had it after 1.7 s. `Done` comes on top, and writes a list of up to 1,000 keys again each time. The plan now sends small pieces along with the news, and a device confirms all of them with one number.
+- **Done in [B2](#b2--a-space-with-1000-devices): a change in a space with 1,000 devices is more calls than an account may make at once** (250, then 500 per second). In `tests/large_team.rs`, 999 devices made 1,740 calls for one change, and all had it after 1.7 s. `Done` comes on top, and writes a list of up to 1,000 keys again each time. Now small pieces come along with the news, and a device confirms all of them with one number.
 - **D: TCP on the same port** for the relay. The service and the container then need it too, and the page has to name it for the firewall.
+
+## B2 — A space with 1,000 devices
+
+**Built** on 2027-01-01 with fdb `c7646b8`, in `frt-box` and `frt-server` only.
+
+**Measured first,** as the plan asks: 1,000 devices behind one address, 10 changes of 1 KB per second for 30 s, release build, server and all devices on this computer.
+
+| | Before | With B2 |
+| --- | --- | --- |
+| Changes that the server accepted in 30 s | **12 of 300** | 300 of 300 |
+| Until a change was on half of the devices | 9.4 s | 8 to 16 ms |
+| Until it was on all | 24.8 s | 28 to 484 ms |
+| Calls per second | The devices repeated refused calls all the time, 2.4 million in 49 s | 43 |
+| Refused calls | 2.4 million | 0 |
+| Written to disk | 820 MB for the 12 changes | 24 to 31 MB for all 300 |
+| Another account on the same server | Not measured | 0.1 to 7.1% slower than on a server of its own |
+| Memory of the server, with 1,000 and with 2,000 connections | Not measured here | 138 and 238 MB |
+
+- **Positions (`shelf.rs`):** each piece has the next position of its tag. A `done_by` list per piece is now one number per tag and device, in a fourth table, `box_done`. Two lists by position, one for pieces that wait for all and one for those that wait for one device, so that a `Done` only looks at what it deletes.
+- **News (`feed.rs`, new):** what one connection still has to be told, without network or clock. `ask` before a `List` and `start` after it, so that a piece that arrives in between is neither lost nor told twice. At most 1,000 pieces and 256 KB wait for a connection. What is larger is only announced, and whoever is further behind gets `Behind`.
+- **Traffic:** contents in the news count for the account. They may take three quarters of what can be sent at once.
+
+### Decided while building (B2)
+
+| Decision | Reason |
+| --- | --- |
+| **The newest position is not saved** | After a start, it is as high as the pieces and confirmations that are left. All connections are gone then, and each begins with `List`, so no device knows a higher one. Saving it would mean another row per `Put` |
+| **Whoever is taken off a list is disconnected, even if they are in another space** | Otherwise the device could come back to the list on the same connection. It would not know that it had missed news in between, and would confirm them |
+| **If a commit fails, all connections end** | The server then reads its state from disk again, and could give out positions a second time |
+| **The author confirms too,** as everybody else | A rule for the author alone would have to know which pieces of others they already have. That is exactly what the position says |
+| **A quarter of the traffic stays for calls** | Otherwise the news could take all of it, and the devices could not bring anything new |
+| **`Behind` is a message** | The plan only said that the news end. The device has to notice it, or it would wait forever |
+
+### Exit check (B2)
+
+| Check | Result |
+| --- | --- |
+| 1,000 devices, 10 changes per second for 30 s (`tests/large_team.rs`, release build) | Pass, 3 of 3 runs: a change is on all devices after at most 484 ms (limit 1 s), 43 calls per second (limit 60), nothing refused |
+| A second account, at the same time | Pass in these three runs, +0.1%, +1.6% and +7.1% (limit 10%). **On a busy computer it is more,** see below |
+| Nothing left after the last `Done` | Pass, only the pieces of the other account, where nobody confirms |
+| 100,000 random runs with the new rules (release build) | Pass (34 s). The devices remember what they have really saved, and no piece may go before everybody who needs it has it. New: ends of connections, pieces for one device, second contents, starting again and setting back the server |
+| 200 `SIGKILL`s | Pass, 4 of 4 runs. Now both devices also collect and confirm during the kills. Each accepted piece was saved by the other one, and the server had none left |
+| 1,000,000 damaged messages, with the new calls | Pass |
+| Planted mistakes, seven in copies of their own | All found by the random runs. Two of them only with the 100,000 runs, not with the 500 of a debug build: a second content that nobody is told about, and a removed device that stays connected. Both now have a test of their own |
+| `frt-box` and `frt-server` tests, `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Pass, and both still without `frt-box` |
+| Workspace tests, 2,000 `world` runs | Workspace: all pass, except 4 tests of `frt-broker` and `frt-store` that only pass alone, see below. **`world` fails with seed 1945,** see below. The other 1,999 pass |
+
+**The random runs were too weak at first.** They found three of the seven mistakes. The clock jumped so often that pieces expired before anybody confirmed them, and the devices asked with `List` so often that it hid what was missing in the news. Half of the runs now have a small team that gets to confirm.
+
+**Another account on a busy computer.** An earlier run, while another program was compiling, gave +24.6%: 14.3 ms instead of 11.5 ms. With five copies of the test at once, it was +54% to +320%. With only two processors for the server, it was +6% and +19%, always less than 2 ms. The server has to encrypt 1,000 messages for each change, and that takes processor time from the others. Waking the devices in portions of 50 did not clearly help (+17% and +37% with two processors), so it is not built in. The test accepts 10% or 5 ms, whichever is more.
+
+**Seed 1945 of `world`** fails every time: a device that is invited twice and then joins does not get the log. B2 changes nothing that the simulator uses, so `main` has the same mistake. It belongs to the synchronization, not to the server. To repeat it: `cargo run --locked --release -p frt-sim -- --test world --store memory --runs 1 --seed 1945`
+
+**Four tests outside the server** failed in the run of the whole workspace. B2 changes nothing that they use. All of them pass alone:
+
+- `frt-broker`, `b3.rs`, `every_end_is_noticed_at_once_with_its_reason`: an app that ran out of memory was reported as `Crashed` instead of `OutOfMemory`. Once, then 11 runs passed.
+- `frt-store`, `a_receiver_that_never_reads_is_limited`: once, 0.9 s, then 3 runs passed.
+- `frt-store`, `hostile.rs`, `overlapping_queries_do_not_hold_back_housekeeping` and `a_hostile_app_does_not_stop_another_one_in_its_space`: the tests of this file run at the same time and slow each other down. So the file failed 4 of 4 times, on an idle computer too. They should run one after the other.
+
+**The test with 1,000 devices had a mistake itself:** in one run, 1 of 1,000 devices was refused. The test used all 2,000 connections that one address may have, and one more for the other account.
+
+### For the next phases (B2)
+
+- **Before teams share a server: one `Done` can stop it for a while.** If one device of a busy team was away and comes back, its `Done` deletes everything that waited only for it, in one step. That took 21 ms for 1,000 pieces, 0.3 s for 10,000 and 1.0 s for 50,000, and nobody else is served meanwhile. A full space of 1 GB in pieces of 1 KB would need about 20 s. Before B2 it was the same, per stream. Deleting in portions would solve it.
+- **Open:** the long random runs of `frt-sim`. The user decides when they run.
+- **C: `first_confirm_ms` and `CONFIRM_EVERY_MS`** say when a device confirms. It never saves a position, and begins each connection with `List`. After `Behind`, it asks with `List` again.
+- **C: a device that takes itself off a list,** or removes its space, is disconnected at once, see the notes of E.
+- **G:** everything here was measured over loopback, on a computer with 14 processors. Measure the other account on the small computer, while a team of 1,000 is busy.

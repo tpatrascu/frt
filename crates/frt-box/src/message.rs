@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use crate::account::{SpaceLimits, SpaceList, validate_contact};
 use crate::{
     AccountKey, ConnectionKey, MAX_CONTACT_BYTES, MAX_GET_BYTES, MAX_GET_PIECES, MAX_LIST_HAVE,
-    MAX_LIST_KEYS, MAX_LIST_STREAMS, MAX_MESSAGE_BYTES, MAX_VARIANTS_PER_NUMBER, Signature,
-    SpaceTag, StreamId, StreamKind, StreamRef,
+    MAX_LIST_KEYS, MAX_LIST_STREAMS, MAX_MESSAGE_BYTES, MAX_NEWS_PIECE_BYTES, MAX_NEWS_PIECES,
+    MAX_VARIANTS_PER_NUMBER, Signature, SpaceTag, StreamId, StreamKind, StreamRef,
 };
 
 /// Maximum wire bytes of any single encoded client [`Request`].
@@ -107,12 +107,14 @@ pub struct GetRequest {
     pub max_bytes: u32,
 }
 
-/// Request acknowledging receipt of all currently stored pieces `<= number` in `stream`.
+/// Confirms that the device has everything up to `position`, in all streams of the tag.
+///
+/// The position comes from the answer to [`ListRequest`], or from [`News`]. A device never saves it:
+/// each connection begins with a `List`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoneRequest {
     pub tag: SpaceTag,
-    pub stream: StreamRef,
-    pub number: u64,
+    pub position: u64,
 }
 
 /// Server-to-client response or coalesced event.
@@ -162,7 +164,12 @@ pub struct StreamRange {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListOutcome {
     Unknown,
-    Streams(Vec<StreamRange>),
+    Streams {
+        /// The position of the newest piece of this tag, or 0 if there was none yet. Whoever has
+        /// all of `streams` may confirm it. The news of this connection begin after it.
+        position: u64,
+        streams: Vec<StreamRange>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,15 +198,33 @@ pub enum GetOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DoneOutcome {
     Ok,
+    /// There is no such position yet.
+    Refused,
     Unknown,
 }
 
-/// Server-pushed coalesced notification that a stream has new pieces up to `last`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct News {
-    pub tag: SpaceTag,
+/// What the server sends without being asked, in the order of the positions, after a `List`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum News {
+    /// With these pieces, and those of the news before, the device has been told about everything
+    /// up to `position` that concerns it.
+    Pieces {
+        tag: SpaceTag,
+        position: u64,
+        /// Empty if the pieces came from this device.
+        pieces: Vec<NewsPiece>,
+    },
+    /// The device was too slow. There are no more news of this tag until its next `List`.
+    Behind { tag: SpaceTag },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsPiece {
     pub stream: StreamRef,
-    pub last: u64,
+    pub number: u64,
+    pub size: u32,
+    /// Without the bytes, the device needs a `Get`.
+    pub bytes: Option<Vec<u8>>,
 }
 
 struct Writer(Vec<u8>);
@@ -433,8 +458,7 @@ impl Request {
             }
             Request::Done(req) => {
                 body.bytes(&req.tag.0);
-                body.stream_ref(req.stream);
-                body.u64(req.number);
+                body.u64(req.position);
                 6u16
             }
         };
@@ -578,13 +602,8 @@ fn decode_get_request(body: &mut Reader<'_>) -> Result<GetRequest, Malformed> {
 
 fn decode_done_request(body: &mut Reader<'_>) -> Result<DoneRequest, Malformed> {
     let tag = SpaceTag(body.array()?);
-    let stream = body.stream_ref()?;
-    let number = check_piece_number(body.u64()?)?;
-    Ok(DoneRequest {
-        tag,
-        stream,
-        number,
-    })
+    let position = check_piece_number(body.u64()?)?;
+    Ok(DoneRequest { tag, position })
 }
 
 impl Response {
@@ -626,10 +645,11 @@ impl Response {
             Response::List(outcome) => {
                 match outcome {
                     ListOutcome::Unknown => body.byte(0),
-                    ListOutcome::Streams(ranges) => {
+                    ListOutcome::Streams { position, streams } => {
                         body.byte(1);
-                        body.length(ranges.len());
-                        for range in ranges {
+                        body.u64(*position);
+                        body.length(streams.len());
+                        for range in streams {
                             body.stream_ref(range.stream);
                             body.u64(range.first);
                             body.u64(range.last);
@@ -666,14 +686,41 @@ impl Response {
             Response::Done(outcome) => {
                 body.byte(match outcome {
                     DoneOutcome::Ok => 0,
-                    DoneOutcome::Unknown => 1,
+                    DoneOutcome::Refused => 1,
+                    DoneOutcome::Unknown => 2,
                 });
                 6u16
             }
             Response::News(news) => {
-                body.bytes(&news.tag.0);
-                body.stream_ref(news.stream);
-                body.u64(news.last);
+                match news {
+                    News::Behind { tag } => {
+                        body.byte(0);
+                        body.bytes(&tag.0);
+                    }
+                    News::Pieces {
+                        tag,
+                        position,
+                        pieces,
+                    } => {
+                        body.byte(1);
+                        body.bytes(&tag.0);
+                        body.u64(*position);
+                        body.length(pieces.len());
+                        for piece in pieces {
+                            body.stream_ref(piece.stream);
+                            body.u64(piece.number);
+                            body.u32(piece.size);
+                            match &piece.bytes {
+                                Some(bytes) => {
+                                    body.byte(1);
+                                    // Its length is `size`.
+                                    body.bytes(bytes);
+                                }
+                                None => body.byte(0),
+                            }
+                        }
+                    }
+                }
                 7u16
             }
         };
@@ -716,14 +763,11 @@ impl Response {
             5 => Response::Get(decode_get_outcome(&mut body)?),
             6 => Response::Done(match body.byte()? {
                 0 => DoneOutcome::Ok,
-                1 => DoneOutcome::Unknown,
+                1 => DoneOutcome::Refused,
+                2 => DoneOutcome::Unknown,
                 other => return Err(Malformed::UnknownCase(u16::from(other))),
             }),
-            7 => Response::News(News {
-                tag: SpaceTag(body.array()?),
-                stream: body.stream_ref()?,
-                last: check_piece_number(body.u64()?)?,
-            }),
+            7 => Response::News(decode_news(&mut body)?),
             other => return Err(Malformed::UnknownMessage(other)),
         };
         body.end()?;
@@ -769,7 +813,11 @@ fn decode_list_outcome(body: &mut Reader<'_>) -> Result<ListOutcome, Malformed> 
     match body.byte()? {
         0 => Ok(ListOutcome::Unknown),
         1 => {
-            let ranges = body.list(MAX_LIST_STREAMS, MIN_STREAM_REF + 2 * NUMBER, |r| {
+            let position = body.u64()?;
+            if position == u64::MAX {
+                return Err(Malformed::WrongNumber(position));
+            }
+            let streams = body.list(MAX_LIST_STREAMS, MIN_STREAM_REF + 2 * NUMBER, |r| {
                 let stream = r.stream_ref()?;
                 let first = check_piece_number(r.u64()?)?;
                 let last = check_piece_number(r.u64()?)?;
@@ -782,12 +830,60 @@ fn decode_list_outcome(body: &mut Reader<'_>) -> Result<ListOutcome, Malformed> 
                     last,
                 })
             })?;
-            for pair in ranges.windows(2) {
+            for pair in streams.windows(2) {
                 if pair[0].stream >= pair[1].stream {
                     return Err(Malformed::StreamOrder);
                 }
             }
-            Ok(ListOutcome::Streams(ranges))
+            Ok(ListOutcome::Streams { position, streams })
+        }
+        other => Err(Malformed::UnknownCase(u16::from(other))),
+    }
+}
+
+fn decode_news(body: &mut Reader<'_>) -> Result<News, Malformed> {
+    match body.byte()? {
+        0 => Ok(News::Behind {
+            tag: SpaceTag(body.array()?),
+        }),
+        1 => {
+            let tag = SpaceTag(body.array()?);
+            let position = check_piece_number(body.u64()?)?;
+            let min = MIN_STREAM_REF + NUMBER + LENGTH + 1;
+            let pieces = body.list(MAX_NEWS_PIECES, min, |r| {
+                let stream = r.stream_ref()?;
+                let number = check_piece_number(r.u64()?)?;
+                let size = r.u32()?;
+                if size == 0 {
+                    return Err(Malformed::EmptyPayload);
+                }
+                if size as usize > MAX_MESSAGE_BYTES {
+                    return Err(Malformed::TooLarge);
+                }
+                let bytes = match r.byte()? {
+                    0 => None,
+                    1 if size as usize > MAX_NEWS_PIECE_BYTES => return Err(Malformed::TooLarge),
+                    1 => {
+                        let (bytes, rest) =
+                            r.0.split_at_checked(size as usize)
+                                .ok_or(Malformed::Truncated)?;
+                        r.0 = rest;
+                        Some(bytes.to_vec())
+                    }
+                    other => return Err(Malformed::InvalidOptionTag(other)),
+                };
+                Ok(NewsPiece {
+                    stream,
+                    number,
+                    size,
+                    bytes,
+                })
+            })?;
+            Ok(News::Pieces {
+                tag,
+                position,
+                pieces,
+            })
         }
         other => Err(Malformed::UnknownCase(u16::from(other))),
     }
@@ -880,11 +976,7 @@ mod tests {
                 from: 1,
                 max_bytes: 65_536,
             }),
-            Request::Done(DoneRequest {
-                tag,
-                stream: s2,
-                number: 18,
-            }),
+            Request::Done(DoneRequest { tag, position: 18 }),
         ]
     }
 
@@ -926,7 +1018,14 @@ mod tests {
                 limits: AccountLimits::open_registration().space_limits(),
             }),
             Response::List(ListOutcome::Unknown),
-            Response::List(ListOutcome::Streams(ranges)),
+            Response::List(ListOutcome::Streams {
+                position: 20,
+                streams: ranges,
+            }),
+            Response::List(ListOutcome::Streams {
+                position: 0,
+                streams: vec![],
+            }),
             Response::Put(PutOutcome::Ok),
             Response::Put(PutOutcome::Full),
             Response::Put(PutOutcome::TooLarge),
@@ -949,11 +1048,31 @@ mod tests {
                 },
             ])),
             Response::Done(DoneOutcome::Ok),
+            Response::Done(DoneOutcome::Refused),
             Response::Done(DoneOutcome::Unknown),
-            Response::News(News {
+            Response::News(News::Behind { tag }),
+            Response::News(News::Pieces {
                 tag,
-                stream: s1,
-                last: 42,
+                position: 41,
+                pieces: vec![],
+            }),
+            Response::News(News::Pieces {
+                tag,
+                position: 42,
+                pieces: vec![
+                    NewsPiece {
+                        stream: s1,
+                        number: 19,
+                        size: 3,
+                        bytes: Some(vec![7, 8, 9]),
+                    },
+                    NewsPiece {
+                        stream: s2,
+                        number: 3,
+                        size: 2_000_000,
+                        bytes: None,
+                    },
+                ],
             }),
         ]
     }
@@ -1005,8 +1124,7 @@ mod tests {
         for bad_num in [0, u64::MAX] {
             let req = Request::Done(DoneRequest {
                 tag: SpaceTag([1; 32]),
-                stream: StreamRef::numbered(StreamId([2; 32])),
-                number: bad_num,
+                position: bad_num,
             });
             assert_eq!(
                 Request::decode(&req.encode()),
@@ -1055,14 +1173,35 @@ mod tests {
         );
 
         // First > last in List response.
-        let bad_range = Response::List(ListOutcome::Streams(vec![StreamRange {
-            stream: StreamRef::numbered(StreamId([1; 32])),
-            first: 10,
-            last: 9,
-        }]));
+        let bad_range = Response::List(ListOutcome::Streams {
+            position: 1,
+            streams: vec![StreamRange {
+                stream: StreamRef::numbered(StreamId([1; 32])),
+                first: 10,
+                last: 9,
+            }],
+        });
         assert_eq!(
             Response::decode(&bad_range.encode()),
             Err(Malformed::WrongNumber(10))
         );
+
+        // Contents in the news that are too large for it, or empty.
+        for (size, expected) in [
+            (MAX_NEWS_PIECE_BYTES + 1, Malformed::TooLarge),
+            (0, Malformed::EmptyPayload),
+        ] {
+            let news = Response::News(News::Pieces {
+                tag: SpaceTag([1; 32]),
+                position: 1,
+                pieces: vec![NewsPiece {
+                    stream: StreamRef::numbered(StreamId([2; 32])),
+                    number: 1,
+                    size: size as u32,
+                    bytes: Some(vec![1; size]),
+                }],
+            });
+            assert_eq!(Response::decode(&news.encode()), Err(expected));
+        }
     }
 }

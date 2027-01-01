@@ -5,6 +5,7 @@
 //! and timestamp in milliseconds) and returns an answer alongside disk operations to commit.
 
 pub mod account;
+pub mod feed;
 pub mod message;
 pub mod shelf;
 
@@ -40,6 +41,22 @@ pub const MAX_RECONNECT_PAUSE_MS: u64 = 30_000;
 pub const fn reconnect_pause_ms(random: u32) -> u64 {
     (MAX_RECONNECT_PAUSE_MS * random as u64) >> 32
 }
+
+/// A device confirms what it has saved every 30 seconds, if there is something new, and before it ends
+/// the connection. 1,000 devices then make 33 calls per second, however many changes there are.
+pub const CONFIRM_EVERY_MS: u64 = 30_000;
+
+/// When the 30 seconds of a device begin, from a random number. Otherwise all devices that came back
+/// at the same time would also confirm at the same time.
+pub const fn first_confirm_ms(random: u32) -> u64 {
+    (CONFIRM_EVERY_MS * random as u64) >> 32
+}
+
+/// Pieces up to this size are sent along with the news. Larger ones are only announced.
+pub const MAX_NEWS_PIECE_BYTES: usize = 16 * 1024;
+
+/// How many pieces one [`News`] may contain.
+pub const MAX_NEWS_PIECES: usize = 256;
 
 /// One hour in milliseconds, used for per-device and per-IP hourly rate limits.
 pub const HOUR_MS: u64 = 60 * 60 * 1_000;
@@ -121,8 +138,8 @@ impl StreamId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StreamKind {
     /// Numbered sequence of pieces (envelopes of an author, or log of a term).
-    /// Deleted once all keys on the tag's list have said `Done`, after 30 days, or when evicted
-    /// oldest-first at the space or account byte quota.
+    /// Deleted once all keys on the tag's list have confirmed its position with `Done`, after 30
+    /// days, or when evicted oldest-first at the space or account byte quota.
     Numbered,
     /// Only the newest piece per uploading device is kept (contacts, receipts, name cards).
     /// Protected from quota eviction. Deleted once all keys on the tag's list have said `Done`
@@ -236,14 +253,15 @@ pub use account::{
     CryptoError, RegistrationPolicy, ServerSecret, SpaceLimits, SpaceList, SpaceListError,
     validate_contact, validate_ed25519_public,
 };
+pub use feed::{Feed, NewsItem};
 pub use message::{
     CreateAccountOutcome, CreateAccountRequest, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
-    HelloOutcome, HelloRequest, ListOutcome, ListRequest, Malformed, News, Piece, PutOutcome,
-    PutRequest, RegisterOutcome, Request, Response, StreamRange,
+    HelloOutcome, HelloRequest, ListOutcome, ListRequest, Malformed, News, NewsPiece, Piece,
+    PutOutcome, PutRequest, RegisterOutcome, Request, Response, StreamRange,
 };
 pub use shelf::{
-    AccountSummary, CallResult, DiskOp, NewsNotice, PieceRecord, PutResult, RegisterResult, Shelf,
-    ShelfLoadError, SpaceRecord,
+    AccountSummary, CallResult, DiskOp, DoneRecord, NewsNotice, PieceRecord, PutResult,
+    RegisterResult, Shelf, ShelfLoadError, SpaceRecord,
 };
 
 #[cfg(test)]
@@ -258,5 +276,7 @@ mod tests {
             MAX_RECONNECT_PAUSE_MS / 2
         );
         assert_eq!(reconnect_pause_ms(u32::MAX), MAX_RECONNECT_PAUSE_MS - 1);
+        assert_eq!(first_confirm_ms(0), 0);
+        assert_eq!(first_confirm_ms(u32::MAX), CONFIRM_EVERY_MS - 1);
     }
 }

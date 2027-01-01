@@ -1,9 +1,10 @@
-//! Durable mailbox persistence backed by three tables in `fdb`.
+//! Durable mailbox persistence backed by four tables in `fdb`.
 //!
 //! Tables stored inside `<data_dir>/mailbox/`:
 //! 1. `box_accounts` — registered accounts and their limits.
 //! 2. `box_spaces` — active, superseded, and retired space tags and their connection-key lists.
-//! 3. `box_pieces` — opaque encrypted pieces, timestamps, insert sequence, and `done_by` sets.
+//! 3. `box_pieces` — opaque encrypted pieces, timestamps, insert sequence, and position.
+//! 4. `box_done` — one number per tag and device: up to which position it has confirmed.
 //!
 //! No IP addresses, no connection metadata, and no plaintext user names or keys are ever written
 //! into this database (D9). `sync_on_commit = true` is always enforced so anything acknowledged
@@ -16,17 +17,15 @@ use std::sync::Arc;
 use fdb::index::key::encode_scan_bounds;
 use fdb::{ColumnDef, DataType, Database, DbConfig, ExecBatch, IndexId, RowId, TableId, Value};
 use frt_box::{
-    AccountKey, AccountLimits, AccountOrigin, AccountRecord, ConnectionKey, DiskOp, MAX_GET_BYTES,
-    MAX_GET_PIECES, MAX_RETENTION_MS, Piece, PieceRecord, RegistrationPolicy, Shelf,
+    AccountKey, AccountLimits, AccountOrigin, AccountRecord, ConnectionKey, DiskOp, DoneRecord,
+    MAX_GET_BYTES, MAX_GET_PIECES, MAX_RETENTION_MS, Piece, PieceRecord, RegistrationPolicy, Shelf,
     ShelfLoadError, SpaceRecord, SpaceTag, StreamId, StreamKind, StreamRef,
 };
 
 const TABLE_ACCOUNTS: &str = "box_accounts";
 const TABLE_SPACES: &str = "box_spaces";
 const TABLE_PIECES: &str = "box_pieces";
-
-/// Column index of `done_by` in `box_pieces` (for targeted updates without rewriting `payload`).
-const COL_PIECES_DONE_BY: usize = 7;
+const TABLE_DONE: &str = "box_done";
 
 #[derive(Debug, Clone, Copy)]
 struct TableIds {
@@ -117,7 +116,7 @@ impl MailboxReader {
                 Value::VarBytes(payload),
                 Value::UInt64(stored_at_ms),
                 Value::UInt64(_insert_seq),
-                Value::VarBytes(_done_by),
+                Value::UInt64(_position),
             ] = &row.values[..]
             else {
                 return Ok(true);
@@ -172,22 +171,28 @@ impl MailboxReader {
     }
 }
 
-/// All persisted records loaded from the three mailbox tables in one snapshot.
-pub type LoadedMailboxRecords = (Vec<AccountRecord>, Vec<SpaceRecord>, Vec<PieceRecord>);
+/// All persisted records loaded from the mailbox tables in one snapshot.
+pub type LoadedMailboxRecords = (
+    Vec<AccountRecord>,
+    Vec<SpaceRecord>,
+    Vec<PieceRecord>,
+    Vec<DoneRecord>,
+);
 
-/// Persistent three-table `fdb` storage for [`Shelf`].
+/// Persistent four-table `fdb` storage for [`Shelf`].
 pub struct MailboxDisk {
     db: Arc<Database>,
     accounts: TableIds,
     spaces: TableIds,
     pieces: TableIds,
+    done: TableIds,
     commits_since_checkpoint: u64,
     total_commits: u64,
     total_ops_committed: u64,
 }
 
 impl MailboxDisk {
-    /// Open or create the three-table mailbox database at `dir` with durable `sync_on_commit`.
+    /// Open or create the four-table mailbox database at `dir` with durable `sync_on_commit`.
     pub fn open(dir: &Path) -> Result<Self, DiskError> {
         let mut config = DbConfig {
             sync_on_commit: true,
@@ -243,9 +248,20 @@ impl MailboxDisk {
                 ColumnDef::new("payload", DataType::VarBytes, false),
                 ColumnDef::new("stored_at_ms", DataType::UInt64, false),
                 ColumnDef::new("insert_seq", DataType::UInt64, false),
-                ColumnDef::new("done_by", DataType::VarBytes, false),
+                ColumnDef::new("position", DataType::UInt64, false),
             ],
             vec![0, 1, 2, 3],
+        )?;
+
+        let done = open_table(
+            &db,
+            TABLE_DONE,
+            vec![
+                ColumnDef::new("tag", DataType::VarBytes, false),
+                ColumnDef::new("device", DataType::VarBytes, false),
+                ColumnDef::new("position", DataType::UInt64, false),
+            ],
+            vec![0, 1],
         )?;
 
         Ok(Self {
@@ -253,6 +269,7 @@ impl MailboxDisk {
             accounts,
             spaces,
             pieces,
+            done,
             commits_since_checkpoint: 0,
             total_commits: 0,
             total_ops_committed: 0,
@@ -267,12 +284,13 @@ impl MailboxDisk {
         }
     }
 
-    /// Read all persisted accounts, spaces, and pieces in one consistent MVCC snapshot.
+    /// Read all persisted accounts, spaces, pieces, and confirmations in one consistent MVCC snapshot.
     pub fn load_records(&self) -> Result<LoadedMailboxRecords, DiskError> {
         let txn = self.db.begin_owned_txn();
         let acct_rows = scan_all_rows(&txn, self.accounts.table)?;
         let space_rows = scan_all_rows(&txn, self.spaces.table)?;
         let piece_rows = scan_all_rows(&txn, self.pieces.table)?;
+        let done_rows = scan_all_rows(&txn, self.done.table)?;
         let _ = txn.finish_readonly();
 
         let mut accounts = Vec::with_capacity(acct_rows.len());
@@ -287,7 +305,11 @@ impl MailboxDisk {
         for row in piece_rows {
             pieces.push(decode_piece_row(&row)?);
         }
-        Ok((accounts, spaces, pieces))
+        let mut done = Vec::with_capacity(done_rows.len());
+        for row in done_rows {
+            done.push(decode_done_row(&row)?);
+        }
+        Ok((accounts, spaces, pieces, done))
     }
 
     /// Read all persisted space records in one read-only snapshot (used at startup to populate
@@ -303,10 +325,10 @@ impl MailboxDisk {
         Ok(spaces)
     }
 
-    /// Read all three tables in one consistent MVCC snapshot and reconstruct [`Shelf`].
+    /// Read all four tables in one consistent MVCC snapshot and reconstruct [`Shelf`].
     pub fn load_shelf(&self, policy: RegistrationPolicy) -> Result<Shelf, DiskError> {
-        let (accounts, spaces, pieces) = self.load_records()?;
-        Shelf::from_records(policy, accounts, spaces, pieces).map_err(DiskError::Load)
+        let (accounts, spaces, pieces, done) = self.load_records()?;
+        Shelf::from_records(policy, accounts, spaces, pieces, done).map_err(DiskError::Load)
     }
 
     /// Atomically persist every [`DiskOp`] in `ops` within a single durable `fdb` transaction.
@@ -342,21 +364,14 @@ impl MailboxDisk {
                     let row = encode_piece_row(rec);
                     upsert_row(&mut txn, self.pieces, &key, row)?;
                 }
-                DiskOp::UpdatePieceDone {
-                    tag,
-                    stream,
-                    number,
-                    sender,
-                    done_by,
-                } => {
-                    let key = piece_key_values(*tag, *stream, *number, *sender);
-                    if let Some(row_id) = find_row_id(&txn, self.pieces, &key)? {
-                        txn.update(
-                            self.pieces.table,
-                            row_id,
-                            &[(COL_PIECES_DONE_BY, Value::VarBytes(encode_keys(done_by)))],
-                        )?;
-                    }
+                DiskOp::PutDone(rec) => {
+                    let key = done_key_values(rec.tag, rec.device);
+                    let mut row = key.to_vec();
+                    row.push(Value::UInt64(rec.position));
+                    upsert_row(&mut txn, self.done, &key, row)?;
+                }
+                DiskOp::DeleteDone { tag, device } => {
+                    delete_row(&mut txn, self.done, &done_key_values(*tag, *device))?;
                 }
                 DiskOp::DeletePiece {
                     tag,
@@ -744,8 +759,34 @@ fn encode_piece_row(rec: &PieceRecord) -> Vec<Value> {
         Value::VarBytes(rec.bytes.clone()),
         Value::UInt64(rec.stored_at_ms),
         Value::UInt64(rec.insert_seq),
-        Value::VarBytes(encode_keys(&rec.done_by)),
+        Value::UInt64(rec.position),
     ]
+}
+
+fn done_key_values(tag: SpaceTag, device: ConnectionKey) -> [Value; 2] {
+    [
+        Value::VarBytes(tag.0.to_vec()),
+        Value::VarBytes(device.0.to_vec()),
+    ]
+}
+
+fn decode_done_row(row: &[Value]) -> Result<DoneRecord, DiskError> {
+    let [
+        Value::VarBytes(tag),
+        Value::VarBytes(device),
+        Value::UInt64(position),
+    ] = row
+    else {
+        return Err(DiskError::CorruptRow {
+            table: TABLE_DONE,
+            detail: "unexpected column types".into(),
+        });
+    };
+    Ok(DoneRecord {
+        tag: SpaceTag(bytes32(TABLE_DONE, tag)?),
+        device: ConnectionKey(bytes32(TABLE_DONE, device)?),
+        position: *position,
+    })
 }
 
 fn decode_piece_row(row: &[Value]) -> Result<PieceRecord, DiskError> {
@@ -757,7 +798,7 @@ fn decode_piece_row(row: &[Value]) -> Result<PieceRecord, DiskError> {
         Value::VarBytes(payload),
         Value::UInt64(stored_at_ms),
         Value::UInt64(insert_seq),
-        Value::VarBytes(done_by_b),
+        Value::UInt64(position),
     ] = row
     else {
         return Err(DiskError::CorruptRow {
@@ -773,7 +814,7 @@ fn decode_piece_row(row: &[Value]) -> Result<PieceRecord, DiskError> {
         bytes: payload.clone(),
         stored_at_ms: *stored_at_ms,
         insert_seq: *insert_seq,
-        done_by: decode_keys(TABLE_PIECES, done_by_b)?,
+        position: *position,
     })
 }
 
@@ -781,8 +822,9 @@ fn decode_piece_row(row: &[Value]) -> Result<PieceRecord, DiskError> {
 mod tests {
     use super::*;
     use frt_box::{
-        AccountSecret, ConnectionSecret, DoneRequest, GetOutcome, GetRequest, ListOutcome,
-        ListRequest, MAX_MESSAGE_BYTES, PutOutcome, PutRequest, RegisterOutcome, SpaceList,
+        AccountSecret, ConnectionSecret, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
+        ListOutcome, ListRequest, MAX_MESSAGE_BYTES, PutOutcome, PutRequest, RegisterOutcome,
+        SpaceList,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -798,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_persists_all_three_tables_max_piece_and_reloads_exact_shelf() {
+    fn disk_persists_all_tables_max_piece_and_reloads_exact_shelf() {
         let dir = fresh_dir("roundtrip");
         let acct = AccountSecret::from_seed([1; 32]);
         let ana = ConnectionSecret::from_seed([2; 32]).public();
@@ -826,7 +868,7 @@ mod tests {
             assert_eq!(reg.outcome, RegisterOutcome::Ok);
             disk.commit_ops(&reg.disk_ops).unwrap();
 
-            // Batch three puts + one partial done into a single transaction.
+            // Batch three puts + one confirmation into a single transaction.
             let mut batch_ops = Vec::new();
             let r1 = shelf.put(
                 ana,
@@ -867,18 +909,19 @@ mod tests {
             assert_eq!(r3.outcome, PutOutcome::Ok);
             batch_ops.extend(r3.disk_ops);
 
-            // Bob says Done on stream_num #1 (not all done yet: eva still needs it -> UpdatePieceDone).
-            let d = shelf.done(
-                bob,
-                DoneRequest {
-                    tag: tag1,
-                    stream: stream_num,
-                    number: 1,
-                },
-                1_203,
-            );
-            batch_ops.extend(d.disk_ops);
-
+            // Ana and Bob have everything, and only Eva does not.
+            for device in [ana, bob] {
+                let d = shelf.done(
+                    device,
+                    DoneRequest {
+                        tag: tag1,
+                        position: 3,
+                    },
+                    1_203,
+                );
+                assert_eq!(d.outcome, DoneOutcome::Ok);
+                batch_ops.extend(d.disk_ops);
+            }
             assert!(disk.commit_ops(&batch_ops).unwrap());
             assert_eq!(disk.total_commits(), 3);
 
@@ -930,13 +973,13 @@ mod tests {
         assert_eq!(pieces.len(), 1);
         assert_eq!(pieces[0].bytes, big_payload);
 
-        // Eva confirms Done -> deletes piece because Ana already had it and Bob was removed.
+        // Her position did not get lost either. She confirms only the first piece, which nobody else
+        // waits for: what Ana has confirmed was saved, and Bob is no longer on the list.
         let done_eva = shelf.done(
             eva,
             DoneRequest {
                 tag: tag1,
-                stream: stream_num,
-                number: 1,
+                position: 1,
             },
             2_001,
         );

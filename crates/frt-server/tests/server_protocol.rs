@@ -1,5 +1,5 @@
 //! End-to-end integration tests for `frt-server` (Phase B):
-//! - First-start setup code + QR, `Register`, `Hello`, `Put`, coalesced `News`, `List`, `Get`, `Done`
+//! - First-start setup code + QR, `Register`, `Hello`, `Put`, `News`, `List`, `Get`, `Done`
 //! - Single authorization gate + immediate kick on `disconnected_keys`
 //! - Group-commit batching of concurrent `Put`s into shared `fdb` transactions
 //! - Invite-only default vs. open self-registration with tight limits, per-IP rate limit, and global cap
@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use frt_box::{
     AccountLimits, AccountSecret, ConnectionSecret, CreateAccountOutcome, DoneOutcome, GetOutcome,
-    HelloOutcome, ListOutcome, PutOutcome, RegisterOutcome, RegistrationPolicy, SpaceList,
-    SpaceTag, StreamId, StreamRef,
+    HelloOutcome, ListOutcome, MAX_NEWS_PIECE_BYTES, News, NewsPiece, PutOutcome, RegisterOutcome,
+    RegistrationPolicy, SpaceList, SpaceTag, StreamId, StreamRef,
 };
 use frt_server::RunningServer;
 use frt_server::client::MailboxClient;
@@ -114,7 +114,18 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
         other => panic!("expected Welcome, got {other:?}"),
     }
 
-    // Bob starts waiting for coalesced News push stream while Ana puts piece #1.
+    // Both ask what is there. From then on they get news.
+    for client in [&c_ana, &c_bob] {
+        assert_eq!(
+            client.list(tag1, vec![]).await.unwrap(),
+            ListOutcome::Streams {
+                position: 0,
+                streams: vec![]
+            }
+        );
+    }
+
+    // Bob starts waiting for the News while Ana puts piece #1.
     let news_handle = tokio::spawn({
         let conn = c_bob.connection().clone();
         async move {
@@ -138,15 +149,32 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
         .unwrap();
     assert_eq!(
         news_resp,
-        frt_box::Response::News(frt_box::News {
+        frt_box::Response::News(News::Pieces {
             tag: tag1,
-            stream,
-            last: 1
+            position: 1,
+            pieces: vec![NewsPiece {
+                stream,
+                number: 1,
+                size: 19,
+                bytes: Some(b"opaque-ciphertext-1".to_vec()),
+            }],
         })
     );
+    // Ana gets only the position, because the piece is her own.
+    let mut ana_news = c_ana.accept_news_stream().await.unwrap();
+    let own = News::Pieces {
+        tag: tag1,
+        position: 1,
+        pieces: vec![],
+    };
+    assert_eq!(ana_news.next().await.unwrap(), own);
 
-    // Bob lists, gets, and marks Done -> piece is deleted from shelf and fdb.
-    let ListOutcome::Streams(ranges) = c_bob.list(tag1, vec![]).await.unwrap() else {
+    // Bob lists and gets it, and both confirm -> piece is deleted from shelf and fdb.
+    let ListOutcome::Streams {
+        position: 1,
+        streams: ranges,
+    } = c_bob.list(tag1, vec![]).await.unwrap()
+    else {
         panic!("expected Streams");
     };
     assert_eq!(ranges.len(), 1);
@@ -158,7 +186,14 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
     assert_eq!(pieces.len(), 1);
     assert_eq!(pieces[0].bytes, b"opaque-ciphertext-1");
 
-    assert_eq!(c_bob.done(tag1, stream, 1).await.unwrap(), DoneOutcome::Ok);
+    assert_eq!(
+        c_bob.done(tag1, 2).await.unwrap(),
+        DoneOutcome::Refused,
+        "there is no such position"
+    );
+    assert_eq!(c_bob.done(tag1, 1).await.unwrap(), DoneOutcome::Ok);
+    assert_eq!(server.stats().await.unwrap().total_pieces, 1);
+    assert_eq!(c_ana.done(tag1, 1).await.unwrap(), DoneOutcome::Ok);
     assert_eq!(server.stats().await.unwrap().total_pieces, 0);
 
     // Rotating to tag2 removing Bob disconnects Bob's open connection immediately!
@@ -181,6 +216,79 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
     c_bob.close().await;
     c_bob2.close().await;
     c_out.close().await;
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Large pieces are only announced, and without traffic left the small ones too. A device that was
+/// taken off the list and comes back has to ask again.
+#[tokio::test]
+async fn news_without_contents_and_after_coming_back() {
+    let dir = fresh_dir("news");
+    let mut cfg = local_config(&dir);
+    cfg.fair_use.bytes_per_sec = 1;
+    cfg.fair_use.bytes_burst = 8 * 1024 * 1024;
+    let server = RunningServer::start_in_process(&cfg).await.unwrap();
+    let code = &server.first_start.as_ref().unwrap().setup_code;
+    let acct = code.account_secret().unwrap();
+    let [ana, bob] = [1, 2].map(|n| ConnectionSecret::from_seed([n; 32]));
+    let connect = async |secret| {
+        MailboxClient::connect(secret, server.server_key, server.bound_addr)
+            .await
+            .unwrap()
+    };
+    let (c_ana, c_bob) = (connect(&ana).await, connect(&bob).await);
+    let tag = SpaceTag([0xc1; 32]);
+    let other = SpaceTag([0xc2; 32]);
+    let register = async |tag, number, devices: &[&ConnectionSecret]| {
+        let keys = devices.iter().map(|d| d.public()).collect();
+        let list = SpaceList::sign(&acct, tag, number, keys, None).unwrap();
+        assert_eq!(c_ana.register(list).await.unwrap(), RegisterOutcome::Ok);
+    };
+    register(tag, 1, &[&ana, &bob]).await;
+    register(other, 1, &[&bob]).await;
+    assert!(matches!(
+        c_bob.list(tag, vec![]).await.unwrap(),
+        ListOutcome::Streams { position: 0, .. }
+    ));
+
+    let stream = StreamRef::numbered(StreamId::derive(tag, "env", &[1]));
+    let put = async |number, size| {
+        let put = c_ana
+            .put(tag, stream, number, vec![number as u8; size])
+            .await;
+        assert_eq!(put.unwrap(), PutOutcome::Ok);
+    };
+    put(1, MAX_NEWS_PIECE_BYTES).await;
+    put(2, MAX_NEWS_PIECE_BYTES + 1).await;
+    // This leaves less than a quarter of the traffic.
+    put(3, 4_400_000).await;
+    put(4, 2_000_000).await;
+    put(5, 10).await;
+    let mut news = c_bob.accept_news_stream().await.unwrap();
+    let mut told = Vec::new();
+    while told.len() < 5 {
+        let News::Pieces { pieces, .. } = news.next().await.unwrap() else {
+            panic!("behind");
+        };
+        told.extend(pieces);
+    }
+    let with_bytes: Vec<_> = told.iter().map(|p| (p.number, p.bytes.is_some())).collect();
+    assert_eq!(
+        with_bytes,
+        [(1, true), (2, false), (3, false), (4, false), (5, false)]
+    );
+    assert_eq!(told[1].size as usize, MAX_NEWS_PIECE_BYTES + 1);
+
+    // Bob is still in the other space. He would not notice that he misses a piece.
+    register(tag, 2, &[&ana]).await;
+    tokio::time::timeout(Duration::from_secs(3), c_bob.connection().closed())
+        .await
+        .expect("the connection has to end");
+    register(tag, 3, &[&ana, &bob]).await;
+
+    c_ana.close().await;
+    c_bob.close().await;
     server.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
 }
@@ -617,7 +725,11 @@ async fn mvcc_read_path_matches_for_device_competing_variants_and_superseded_tra
     );
 
     // Eva must NOT see `ForDevice(bob)` in List or Get.
-    let ListOutcome::Streams(eva_ranges) = c_eva.list(tag1, vec![]).await.unwrap() else {
+    let ListOutcome::Streams {
+        streams: eva_ranges,
+        ..
+    } = c_eva.list(tag1, vec![]).await.unwrap()
+    else {
         panic!("expected Streams for Eva");
     };
     assert!(!eva_ranges.iter().any(|r| r.stream == s_wrap_bob));

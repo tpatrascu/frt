@@ -106,6 +106,24 @@ impl RateBucket {
         }
     }
 
+    /// Consume `amount` only if at least `leave` stays.
+    fn try_take_leaving(
+        &mut self,
+        amount: u64,
+        leave: u64,
+        rate_per_sec: u64,
+        burst: u64,
+        now: Instant,
+    ) -> bool {
+        self.refill(rate_per_sec, burst, now);
+        let scale = |n: u64| u128::from(n).saturating_mul(NS_PER_SEC);
+        if self.scaled_tokens < scale(amount).saturating_add(scale(leave)) {
+            return false;
+        }
+        self.scaled_tokens -= scale(amount);
+        true
+    }
+
     /// Consume `amount` post-hoc (e.g. outbound response bytes), clamping at 0 without failing.
     fn debit_saturating(&mut self, amount: u64, rate_per_sec: u64, burst: u64, now: Instant) {
         self.refill(rate_per_sec, burst, now);
@@ -375,6 +393,24 @@ impl FairUse {
         let b = self.account_buckets_mut(&mut inner, account, origin, now);
         b.bytes
             .debit_saturating(outbound_bytes, byte_rate, byte_burst, now);
+    }
+
+    /// Whether an account has traffic left to send `bytes` along with its news, and takes them.
+    ///
+    /// A quarter stays for calls. Otherwise the news would take all of it, and the devices could
+    /// not bring anything new.
+    pub fn try_take_news_bytes(
+        &self,
+        account: AccountKey,
+        origin: AccountOrigin,
+        bytes: u64,
+    ) -> bool {
+        let now = Instant::now();
+        let (_, _, byte_rate, byte_burst) = self.rates_for(origin);
+        let mut inner = self.inner.lock().unwrap();
+        let b = self.account_buckets_mut(&mut inner, account, origin, now);
+        b.bytes
+            .try_take_leaving(bytes, byte_burst / 4, byte_rate, byte_burst, now)
     }
 
     /// Check anonymous/unregistered request rate per IP (protects against tag guessing or

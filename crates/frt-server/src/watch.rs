@@ -82,7 +82,8 @@ impl Refusal {
         match response {
             Response::CreateAccount(CreateAccountOutcome::Refused)
             | Response::Register(RegisterOutcome::Refused)
-            | Response::Put(PutOutcome::Refused) => Some(Self::Refused),
+            | Response::Put(PutOutcome::Refused)
+            | Response::Done(DoneOutcome::Refused) => Some(Self::Refused),
             Response::CreateAccount(CreateAccountOutcome::LimitReached)
             | Response::Register(RegisterOutcome::LimitReached) => Some(Self::LimitReached),
             Response::Hello(HelloOutcome::Unknown)
@@ -96,7 +97,7 @@ impl Refusal {
             Response::CreateAccount(CreateAccountOutcome::Ok)
             | Response::Register(RegisterOutcome::Ok)
             | Response::Hello(HelloOutcome::Welcome { .. })
-            | Response::List(ListOutcome::Streams(_))
+            | Response::List(ListOutcome::Streams { .. })
             | Response::Put(PutOutcome::Ok)
             | Response::Get(GetOutcome::Pieces(_))
             | Response::Done(DoneOutcome::Ok)

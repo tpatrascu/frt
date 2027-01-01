@@ -3,7 +3,7 @@
 //! Guarantees:
 //! - **Single commit per concurrent batch:** `Put`s and other mutations arriving together are
 //!   drained from the channel and committed in ONE durable `fdb` transaction (`sync_on_commit`).
-//! - **Never reply before commit:** `Ok` (and every other response), coalesced `News` delivery,
+//! - **Never reply before commit:** `Ok` (and every other response), `News` delivery,
 //!   and relay/connection evictions are emitted ONLY AFTER `MailboxDisk::commit_ops` succeeds.
 //! - **One authorization gate:** Every device call (`Hello`, `List`, `Put`, `Get`, `Done`) is
 //!   authorized exclusively through `Shelf::authorize` / `Shelf::authorize_tag`.
@@ -18,8 +18,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use frt_box::{
     AccountError, AccountKey, AccountLimits, AccountOrigin, AccountRecord, AccountSummary,
-    ConnectionKey, DiskOp, GetOutcome, HelloOutcome, ListOutcome, MAX_RETENTION_MS, NewsNotice,
-    PieceRecord, PutOutcome, RegistrationPolicy, Request, Response, Shelf, SpaceLimits,
+    ConnectionKey, DiskOp, DoneRecord, GetOutcome, HelloOutcome, ListOutcome, MAX_RETENTION_MS,
+    NewsNotice, PieceRecord, PutOutcome, RegistrationPolicy, Request, Response, Shelf, SpaceLimits,
     SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -63,6 +63,8 @@ pub struct AuthBindings {
     accounts: BTreeMap<AccountKey, (AccountOrigin, SpaceLimits)>,
     /// `tag -> CommittedTag` for non-retired tags only.
     active_tags: BTreeMap<SpaceTag, CommittedTag>,
+    /// The position of the newest piece of each tag.
+    newest: BTreeMap<SpaceTag, u64>,
     /// `space_id -> tags` (ordered oldest-to-newest by `list_number`) for superseded ancestor check.
     space_tags: BTreeMap<u64, Vec<(u64, SpaceTag)>>,
     /// `conn_key -> distinct authorizing accounts`.
@@ -143,7 +145,7 @@ impl AuthBindings {
         caller: ConnectionKey,
         tag: SpaceTag,
         have: &[(StreamRef, u64)],
-    ) -> Option<Vec<StreamRange>> {
+    ) -> Option<(u64, Vec<StreamRange>)> {
         let entry = self.active_tags.get(&tag)?;
         if !entry.keys.contains(&caller) {
             return None;
@@ -169,7 +171,7 @@ impl AuthBindings {
                 });
             }
         }
-        Some(ranges)
+        Some((self.newest.get(&tag).copied().unwrap_or(0), ranges))
     }
 
     fn apply_disk_ops(&mut self, ops: &[DiskOp]) {
@@ -213,9 +215,11 @@ impl AuthBindings {
                 }
                 DiskOp::DeleteSpace(tag) => {
                     self.active_tags.remove(tag);
+                    self.newest.remove(tag);
                     changed_keys = true;
                 }
                 DiskOp::PutPiece(rec) => {
+                    self.raise_newest(rec.tag, rec.position);
                     if let Some(tag_entry) = self.active_tags.get_mut(&rec.tag) {
                         tag_entry
                             .streams
@@ -238,7 +242,8 @@ impl AuthBindings {
                         rec.sender,
                     ));
                 }
-                DiskOp::UpdatePieceDone { .. } => {}
+                // `newest` is at least as high already.
+                DiskOp::PutDone(_) | DiskOp::DeleteDone { .. } => {}
                 DiskOp::DeletePiece {
                     tag,
                     stream,
@@ -276,8 +281,12 @@ impl AuthBindings {
         accounts: &[AccountRecord],
         spaces: &[SpaceRecord],
         pieces: &[PieceRecord],
+        done: &[DoneRecord],
     ) -> Self {
         let mut out = Self::default();
+        for rec in done {
+            out.raise_newest(rec.tag, rec.position);
+        }
         for rec in accounts {
             out.accounts
                 .insert(rec.key, (rec.origin, rec.limits.space_limits()));
@@ -300,6 +309,7 @@ impl AuthBindings {
             }
         }
         for rec in pieces {
+            out.raise_newest(rec.tag, rec.position);
             if let Some(tag_entry) = out.active_tags.get_mut(&rec.tag) {
                 tag_entry
                     .streams
@@ -322,6 +332,11 @@ impl AuthBindings {
         out.rebuild_derived_indexes();
         out.recompute_earliest_expiry();
         out
+    }
+
+    fn raise_newest(&mut self, tag: SpaceTag, position: u64) {
+        let newest = self.newest.entry(tag).or_default();
+        *newest = position.max(*newest);
     }
 
     fn rebuild_derived_indexes(&mut self) {
@@ -370,10 +385,13 @@ impl AuthBindings {
     }
 }
 
-/// Callback sink for post-commit side effects (coalesced `News` delivery and key eviction).
+/// Callback sink for post-commit side effects (`News` delivery and key eviction).
 pub trait SideEffectSink: Send + Sync + 'static {
     fn on_news(&self, notice: NewsNotice);
     fn on_disconnect_keys(&self, keys: &[ConnectionKey]);
+    /// The shelf was read from disk again, so positions that devices know may be used twice. All
+    /// have to connect again and begin with a `List`.
+    fn on_disconnect_all(&self);
 }
 
 /// No-op sink for unit tests or offline CLI usage.
@@ -382,6 +400,7 @@ pub struct NoopSink;
 impl SideEffectSink for NoopSink {
     fn on_news(&self, _notice: NewsNotice) {}
     fn on_disconnect_keys(&self, _keys: &[ConnectionKey]) {}
+    fn on_disconnect_all(&self) {}
 }
 
 /// Snapshot of runtime engine and storage metrics.
@@ -482,10 +501,10 @@ impl ShelfEngineHandle {
         checkpoint_every_commits: u64,
         sink: Arc<dyn SideEffectSink>,
     ) -> Result<Self, DiskError> {
-        let (accounts, spaces, pieces) = disk.load_records()?;
-        let initial_bindings = AuthBindings::from_records(&accounts, &spaces, &pieces);
+        let (accounts, spaces, pieces, done) = disk.load_records()?;
+        let initial_bindings = AuthBindings::from_records(&accounts, &spaces, &pieces, &done);
         let shelf =
-            Shelf::from_records(policy, accounts, spaces, pieces).map_err(DiskError::Load)?;
+            Shelf::from_records(policy, accounts, spaces, pieces, done).map_err(DiskError::Load)?;
         // Prune any already-expired connection-log entries immediately on startup (D9).
         let _ = connlog.prune(now_ms());
         let reader = disk.reader();
@@ -648,7 +667,8 @@ impl ShelfEngine {
                         outbound_bytes: 0,
                     }));
                 };
-                let Some(ranges) = guard.list_ranges(caller, req.tag, &req.have) else {
+                let Some((position, streams)) = guard.list_ranges(caller, req.tag, &req.have)
+                else {
                     return Ok(Some(CallOutput {
                         response: Response::List(ListOutcome::Unknown),
                         account: None,
@@ -665,7 +685,7 @@ impl ShelfEngine {
                     },
                 });
                 Ok(Some(CallOutput {
-                    response: Response::List(ListOutcome::Streams(ranges)),
+                    response: Response::List(ListOutcome::Streams { position, streams }),
                     account: Some((acct, origin)),
                     outbound_bytes: 0,
                 }))
@@ -833,8 +853,10 @@ impl ShelfEngine {
 }
 
 fn reload_bindings_from_disk(disk: &MailboxDisk) -> Result<AuthBindings, DiskError> {
-    let (accounts, spaces, pieces) = disk.load_records()?;
-    Ok(AuthBindings::from_records(&accounts, &spaces, &pieces))
+    let (accounts, spaces, pieces, done) = disk.load_records()?;
+    Ok(AuthBindings::from_records(
+        &accounts, &spaces, &pieces, &done,
+    ))
 }
 
 struct PendingBatchReply {
@@ -1128,7 +1150,7 @@ fn run_writer_loop(
                     (r.send)();
                 }
 
-                // Emit coalesced News and disconnect removed keys AFTER durable commit.
+                // Emit News and disconnect removed keys AFTER durable commit.
                 for notice in batch_news {
                     sink.on_news(notice);
                 }
@@ -1151,6 +1173,7 @@ fn run_writer_loop(
                     {
                         *guard = rebuilt;
                     }
+                    sink.on_disconnect_all();
                 }
                 for send_err in error_senders {
                     send_err(msg.clone());

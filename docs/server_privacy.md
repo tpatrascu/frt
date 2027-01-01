@@ -14,6 +14,7 @@ A mailbox server keeps the changes of your space until all devices have them. It
 | --- | --- |
 | **The encrypted changes,** how large they are, when they arrived, and from which device | Until all devices of the space have collected them, at most 30 days |
 | **The list of devices of each space.** A device is a key here, a long number. So the server knows **which devices share a space,** and how many there are | As long as the space uses the server |
+| **How far each device has collected the changes.** From this the server knows when it may delete them | As long as the device is on the list |
 | **Connections:** the IP address and port, the key of the device, the account, the beginning and the end. An IP address often tells the town or the company | **30 days.** Whoever runs the server can choose another time |
 | **New accounts and lists of devices:** when they were registered, and from which address | As long as connections |
 | **Amounts per account and day:** requests, pieces and bytes | 30 days |

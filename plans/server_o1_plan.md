@@ -145,8 +145,6 @@ sequenceDiagram
 
 A connection of its own (`ALPN frt/box/1`) from the device to the server. iroh proves both keys.
 
-These are the calls after [B2](#61-b2--a-space-with-1000-devices). Until then, the code has `Done(tag, stream, number)`, and `News` and `List` without a position.
-
 ```text
 CreateAccount(account_key, contact?) -> Ok | Refused | LimitReached
   // Only when open registration is enabled; per-IP rate limit and global cap apply
@@ -160,6 +158,7 @@ Put(tag, stream, number, bytes)      -> Ok | Full | TooLarge
 Get(tag, stream, from, max bytes)    -> [(number, bytes)]
 Done(tag, position)                  -> Ok | Refused | Unknown
 event News(tag, position, [(stream, number, size, bytes?)])
+event Behind(tag)                    // no more news of this tag until the next List
 ```
 
 - **A position** counts the pieces that arrived under one tag. It says nothing about other teams. `Done` with it means: I have everything up to here, in all streams ([D10](#4-decisions)).
@@ -341,7 +340,7 @@ On a small rented computer (2 processors, 4 GB) and two networks at different pl
 | Connected devices on the small computer, idle | Fewer than 10,000 |
 | Pieces per second, saved | Fewer than 2,000 |
 | Memory per connected device | More than 100 KB |
-| A second account while the first uses everything it may | More than 10% slower |
+| A second account while the first uses everything it may, and while 1,000 devices get 10 changes per second | More than 10% slower |
 | Storage of a space with 1,000 devices, 10 changes per second, 30 days | More than its limit of 1 GB |
 | Wakeups of an idle laptop per minute with a server, on battery | More than twice as many as without |
 
@@ -368,6 +367,7 @@ cargo run --locked --release -p frt-sim -- --test mailbox --runs 2000     # from
 | --- | --- | --- |
 | People expect that Bob sees everything, and the home is a closed laptop | After O1 | Say so in the interface, suggest a computer that is usually on (Y4 has `suggested_home`), and do O2 soon |
 | Direct connections fail with the address from our server | D | iroh's way with a certificate. Otherwise the relay, which costs traffic |
+| The last absent device of a busy team comes back, and its one `Done` deletes everything that waited only for it. Nobody else is served meanwhile: 1 s for 50,000 pieces, so about 20 s for a full space of small ones ([measured](server_o1_results.md#for-the-next-phases-b2)) | B2, before teams share a server | Delete in portions of 1,000, with the calls of others in between |
 | Devices get a change twice, directly and with the news | B2, C | At most 10 MB per second for a team of 1,000. If that is too much in G, a device can ask for news without bytes |
 | A new version of iroh changes the relay | Later | Fixed to one version, all of it in `relay.rs` and `node.rs` |
 | 386 packages on a computer that is reachable from everywhere | B | Sandbox, no secrets on the server except its own key, `cargo audit` before each release |

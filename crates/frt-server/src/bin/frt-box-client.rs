@@ -4,18 +4,21 @@
 //! Encrypts payloads with BLAKE3 keyed stream encryption before calling `Put` so the server only
 //! ever receives opaque ciphertext; logs every piece number for which the server returned
 //! `PutOutcome::Ok` to `--confirmed-log`, automatically reconnecting across server `SIGKILL`s.
+//!
+//! `--mode collect` is the other side: it saves every piece of a stream to `--saved-log`, and only
+//! then confirms.
 
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{Duration, Instant};
 
 use frt_box::{
-    ALPN, ConnectionSecret, GetOutcome, PutOutcome, PutRequest, Request, Response, ServerKey,
-    SpaceTag, StreamId, StreamRef,
+    ALPN, ConnectionSecret, DoneOutcome, GetOutcome, ListOutcome, News, PutOutcome, PutRequest,
+    Request, Response, ServerKey, SpaceTag, StreamId, StreamRef,
 };
 use frt_server::client::MailboxClient;
 use frt_server::setup::hex_decode_32;
@@ -60,7 +63,13 @@ struct Args {
     stream_disc: u8,
     stop_file: Option<PathBuf>,
     confirmed_log: Option<PathBuf>,
+    saved_log: Option<PathBuf>,
     verify_numbers: Vec<u64>,
+}
+
+fn read_numbers(path: &Path) -> Result<Vec<u64>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(text.lines().filter_map(|l| l.trim().parse().ok()).collect())
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -76,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
     let mut stream_disc = 1u8;
     let mut stop_file = None;
     let mut confirmed_log = None;
+    let mut saved_log = None;
     let mut verify_numbers = Vec::new();
 
     let mut i = 0;
@@ -124,15 +134,9 @@ fn parse_args() -> Result<Args, String> {
             "--confirmed-log" => {
                 confirmed_log = Some(PathBuf::from(next(&mut i, "--confirmed-log")?))
             }
+            "--saved-log" => saved_log = Some(PathBuf::from(next(&mut i, "--saved-log")?)),
             "--verify-file" => {
-                let path = PathBuf::from(next(&mut i, "--verify-file")?);
-                let text = fs::read_to_string(&path)
-                    .map_err(|e| format!("read {}: {e}", path.display()))?;
-                for line in text.lines() {
-                    if let Ok(n) = line.trim().parse::<u64>() {
-                        verify_numbers.push(n);
-                    }
-                }
+                verify_numbers = read_numbers(&PathBuf::from(next(&mut i, "--verify-file")?))?;
             }
             other => return Err(format!("unknown arg `{other}`")),
         }
@@ -151,6 +155,7 @@ fn parse_args() -> Result<Args, String> {
         stream_disc,
         stop_file,
         confirmed_log,
+        saved_log,
         verify_numbers,
     })
 }
@@ -256,6 +261,129 @@ async fn run_blast(args: Args) -> Result<(), String> {
     Ok(())
 }
 
+const ANSWER_LIMIT: Duration = Duration::from_millis(200);
+
+/// What one device has saved, in a file that outlives its connections.
+struct Saved {
+    log: fs::File,
+    /// The sender waits for each answer, so the numbers have no gaps.
+    last: u64,
+    args: Args,
+    stream: StreamRef,
+}
+
+impl Saved {
+    fn save(&mut self, number: u64, bytes: &[u8]) -> Result<(), String> {
+        if number <= self.last {
+            return Ok(());
+        }
+        if number != self.last + 1 {
+            return Err(format!("#{number} came after #{}", self.last));
+        }
+        let plain = make_plaintext(&self.args.sender_name, &self.args.person_key_hex, number);
+        if bytes != encrypt_test_payload(&self.args.enc_key, number, &plain) {
+            return Err(format!("CORRUPT PIECE #{number}"));
+        }
+        writeln!(self.log, "{number}").map_err(|e| e.to_string())?;
+        self.last = number;
+        Ok(())
+    }
+}
+
+/// `Ok(Err(_))` if the server is gone, and `Err(_)` if something is wrong.
+async fn collect_once(
+    client: &MailboxClient,
+    saved: &mut Saved,
+    stop: &Path,
+) -> Result<Result<(), String>, String> {
+    let (tag, stream) = (saved.args.tag, saved.stream);
+    macro_rules! call {
+        ($call:expr) => {
+            match tokio::time::timeout(ANSWER_LIMIT, $call).await {
+                Ok(Ok(answer)) => answer,
+                _ => return Ok(Err("no answer".into())),
+            }
+        };
+    }
+    let listed = call!(client.list(tag, vec![(stream, saved.last)]));
+    let ListOutcome::Streams { position, .. } = listed else {
+        return Err("the server has forgotten the device".into());
+    };
+    loop {
+        let got = call!(client.get(tag, stream, saved.last + 1, 1_000_000));
+        let GetOutcome::Pieces(pieces) = got else {
+            return Err("the server has forgotten the device".into());
+        };
+        if pieces.is_empty() {
+            break;
+        }
+        for piece in pieces {
+            saved.save(piece.number, &piece.bytes)?;
+        }
+    }
+    let mut has = position;
+    let mut news = None;
+    loop {
+        if has > 0 {
+            match call!(client.done(tag, has)) {
+                DoneOutcome::Ok => {}
+                other => return Err(format!("position {has} was not accepted: {other:?}")),
+            }
+        }
+        if stop.exists() {
+            return Ok(Ok(()));
+        }
+        if news.is_none() {
+            news = Some(call!(client.accept_news_stream()));
+        }
+        // Nothing for so long means that the server is gone.
+        match call!(news.as_mut().unwrap().next()) {
+            News::Behind { .. } => return Ok(Err("behind".into())),
+            News::Pieces {
+                position, pieces, ..
+            } => {
+                for piece in pieces.into_iter().filter(|p| p.stream == stream) {
+                    let bytes = piece.bytes.ok_or("a small piece came without its bytes")?;
+                    saved.save(piece.number, &bytes)?;
+                }
+                has = position;
+            }
+        }
+    }
+}
+
+async fn run_collect(args: Args) -> Result<(), String> {
+    let stop = args.stop_file.clone().ok_or("collect needs --stop-file")?;
+    let path = args.saved_log.clone().ok_or("collect needs --saved-log")?;
+    let log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    let stream = StreamRef::numbered(StreamId::derive(args.tag, "env", &[args.stream_disc]));
+    let mut saved = Saved {
+        log,
+        last: 0,
+        args,
+        stream,
+    };
+    let secret = ConnectionSecret::from_seed(saved.args.conn_seed);
+    let (key, address) = (saved.args.server_key, saved.args.server_addr);
+    // Without an end, the server would keep a connection that got stuck for a long time.
+    let mut closing = tokio::task::JoinSet::new();
+    while !stop.exists() {
+        let connecting = MailboxClient::connect(&secret, key, address);
+        if let Ok(Ok(client)) = tokio::time::timeout(ANSWER_LIMIT, connecting).await {
+            // The server is being killed all the time.
+            let _ = collect_once(&client, &mut saved, &stop).await?;
+            closing.spawn(client.close());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    while closing.join_next().await.is_some() {}
+    Ok(())
+}
+
 async fn run_verify(args: Args) -> Result<(), String> {
     let secret = ConnectionSecret::from_seed(args.conn_seed);
     let stream = StreamRef::numbered(StreamId::derive(args.tag, "env", &[args.stream_disc]));
@@ -294,7 +422,15 @@ async fn run_verify(args: Args) -> Result<(), String> {
         }
     }
 
+    // What the other device has saved and confirmed may be gone.
+    let saved: std::collections::BTreeSet<u64> = match &args.saved_log {
+        Some(path) => read_numbers(path)?.into_iter().collect(),
+        None => Default::default(),
+    };
     for &num in &args.verify_numbers {
+        if saved.contains(&num) && !fetched.contains_key(&num) {
+            continue;
+        }
         let Some(cipher) = fetched.get(&num) else {
             client.close().await;
             return Err(format!(
@@ -336,8 +472,11 @@ fn main() {
     let res = rt.block_on(async move {
         match args.mode.as_str() {
             "blast" => run_blast(args).await,
+            "collect" => run_collect(args).await,
             "verify" => run_verify(args).await,
-            other => Err(format!("unknown mode `{other}` (expected blast|verify)")),
+            other => Err(format!(
+                "unknown mode `{other}` (expected blast|collect|verify)"
+            )),
         }
     });
     if let Err(e) = res {

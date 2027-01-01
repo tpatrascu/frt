@@ -86,7 +86,7 @@ pub async fn write_response(send: &mut SendStream, resp: &Response) -> Result<()
     Ok(())
 }
 
-/// Write one coalesced `News` event frame onto a long-lived server unidirectional stream
+/// Write one `News` event frame onto a long-lived server unidirectional stream
 /// (does NOT finish the stream).
 pub async fn write_news_frame(send: &mut SendStream, resp: &Response) -> Result<(), FrameError> {
     let encoded = resp.encode();

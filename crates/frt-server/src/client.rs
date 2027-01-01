@@ -161,18 +161,10 @@ impl MailboxClient {
         }
     }
 
-    pub async fn done(
-        &self,
-        tag: SpaceTag,
-        stream: StreamRef,
-        number: u64,
-    ) -> Result<DoneOutcome, String> {
+    /// Confirm that this device has everything up to `position`, from `List` or `News`.
+    pub async fn done(&self, tag: SpaceTag, position: u64) -> Result<DoneOutcome, String> {
         match self
-            .rpc(&Request::Done(DoneRequest {
-                tag,
-                stream,
-                number,
-            }))
+            .rpc(&Request::Done(DoneRequest { tag, position }))
             .await?
         {
             Response::Done(out) => Ok(out),
@@ -180,7 +172,7 @@ impl MailboxClient {
         }
     }
 
-    /// Accept the server's unidirectional `News` push stream.
+    /// Accept the stream with the `News`. They begin after a `List`.
     pub async fn accept_news_stream(&self) -> Result<NewsReceiver, String> {
         let recv = self
             .conn
@@ -197,7 +189,7 @@ impl MailboxClient {
     }
 }
 
-/// Receiver for coalesced `News` frames pushed by `frt-server`.
+/// Receiver for `News` frames pushed by `frt-server`.
 pub struct NewsReceiver {
     recv: RecvStream,
 }

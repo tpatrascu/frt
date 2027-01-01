@@ -1,21 +1,24 @@
 //! Phase A exit checks for `frt-box`:
 //! - 100,000 random runs with up to 20 devices verifying retention, eviction, protected streams,
-//!   isolation, exact byte counts, and `DiskOp` crash-recovery equivalence.
+//!   isolation, exact byte counts, and `DiskOp` crash-recovery equivalence. The devices remember
+//!   what they have really saved, and nothing may go before everybody who needs it has it.
 //! - Dedicated checks for 1,000-device lists, 1 GB quota eviction, multi-epoch `replaces` chains,
 //!   account isolation, and Phase A planted mistakes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 
 use frt_box::account::{
     AccountLimits, AccountOrigin, AccountRecord, AccountSecret, ConnectionSecret,
     DEFAULT_MAX_KEYS_PER_SPACE, DEFAULT_SPACE_BYTES, RegistrationPolicy, SpaceList,
 };
+use frt_box::feed::{Batch, Feed, NewsItem, Told};
 use frt_box::message::{
     DoneOutcome, DoneRequest, GetOutcome, GetRequest, HelloOutcome, HelloRequest, ListOutcome,
     ListRequest, PutOutcome, PutRequest, RegisterOutcome, StreamRange,
 };
-use frt_box::shelf::{DiskOp, PieceRecord, Shelf, SpaceRecord};
+use frt_box::shelf::{DiskOp, DoneRecord, NewsNotice, PieceRecord, Shelf, SpaceRecord};
 use frt_box::{
     AccountKey, ConnectionKey, HOUR_MS, MAX_MESSAGE_BYTES, MAX_RETENTION_MS,
     MAX_VARIANTS_PER_NUMBER, SpaceTag, StreamId, StreamKind, StreamRef,
@@ -47,12 +50,13 @@ impl Rng {
 
 type DiskPieceKey = (SpaceTag, StreamRef, u64, ConnectionKey);
 
-/// Simple three-table disk mirror rebuilt purely from `DiskOp`s emitted by `Shelf`.
+/// Simple disk mirror rebuilt purely from `DiskOp`s emitted by `Shelf`.
 #[derive(Default, Clone)]
 struct DiskMirror {
     accounts: BTreeMap<AccountKey, AccountRecord>,
     spaces: BTreeMap<SpaceTag, SpaceRecord>,
     pieces: BTreeMap<DiskPieceKey, PieceRecord>,
+    done: BTreeMap<(SpaceTag, ConnectionKey), u64>,
 }
 
 impl DiskMirror {
@@ -78,19 +82,11 @@ impl DiskMirror {
                         "duplicate PutPiece for {key:?}"
                     );
                 }
-                DiskOp::UpdatePieceDone {
-                    tag,
-                    stream,
-                    number,
-                    sender,
-                    done_by,
-                } => {
-                    let key = (*tag, *stream, *number, *sender);
-                    let rec = self
-                        .pieces
-                        .get_mut(&key)
-                        .expect("UpdatePieceDone for missing piece");
-                    rec.done_by = done_by.clone();
+                DiskOp::PutDone(rec) => {
+                    self.done.insert((rec.tag, rec.device), rec.position);
+                }
+                DiskOp::DeleteDone { tag, device } => {
+                    assert!(self.done.remove(&(*tag, *device)).is_some(), "missing done");
                 }
                 DiskOp::DeletePiece {
                     tag,
@@ -108,6 +104,31 @@ impl DiskMirror {
         }
     }
 
+    /// Whether all devices that need this piece have confirmed it, without asking `except`.
+    fn confirmed_without(&self, piece: &PieceRecord, except: ConnectionKey) -> bool {
+        let done = |device: ConnectionKey| {
+            let confirmed = self.done.get(&(piece.tag, device)).copied().unwrap_or(0);
+            device == except || confirmed >= piece.position
+        };
+        match piece.stream.kind {
+            StreamKind::ForDevice(target) => done(target),
+            StreamKind::Numbered | StreamKind::Latest => {
+                self.spaces[&piece.tag].keys.iter().all(|&k| done(k))
+            }
+        }
+    }
+
+    /// The newest position that is still known from the disk.
+    fn newest(&self, tag: SpaceTag) -> u64 {
+        let pieces = self.pieces.values().filter(|p| p.tag == tag);
+        let done = self.done.iter().filter(|((t, _), _)| *t == tag);
+        pieces
+            .map(|p| p.position)
+            .chain(done.map(|(_, &position)| position))
+            .max()
+            .unwrap_or(0)
+    }
+
     fn total_bytes(&self) -> u64 {
         self.pieces.values().map(|p| p.bytes.len() as u64).sum()
     }
@@ -118,8 +139,86 @@ impl DiskMirror {
             self.accounts.values().cloned().collect(),
             self.spaces.values().cloned().collect(),
             self.pieces.values().cloned().collect(),
+            self.done
+                .iter()
+                .map(|(&(tag, device), &position)| DoneRecord {
+                    tag,
+                    device,
+                    position,
+                })
+                .collect(),
         )
         .expect("Shelf::from_records must succeed for DiskOp mirror")
+    }
+}
+
+/// The devices of a run. What one of them has saved outlives its connection.
+#[derive(Default)]
+struct Devices {
+    connections: BTreeMap<ConnectionKey, Conn>,
+    saved: BTreeSet<(ConnectionKey, DiskPieceKey, Vec<u8>)>,
+    /// Confirms what it does not have.
+    careless: Option<ConnectionKey>,
+}
+
+struct Conn {
+    feed: Feed,
+    /// An answer to `List` that is still on the way.
+    answer: Option<(SpaceTag, u64, u64, Vec<StreamRange>)>,
+    /// Up to where the device has saved everything, by tag.
+    has: BTreeMap<SpaceTag, u64>,
+}
+
+impl Devices {
+    fn save(
+        &mut self,
+        device: ConnectionKey,
+        tag: SpaceTag,
+        stream: StreamRef,
+        number: u64,
+        bytes: Vec<u8>,
+    ) {
+        // Who sent it does not matter, and the device does not learn it.
+        let key = (tag, stream, number, ConnectionKey([0; 32]));
+        self.saved.insert((device, key, bytes));
+    }
+
+    fn tell(&mut self, notice: &NewsNotice) {
+        for device in &notice.recipients {
+            if let Some(conn) = self.connections.get_mut(device) {
+                conn.feed.push(&notice.item);
+            }
+        }
+    }
+
+    fn disconnect(&mut self, devices: &[ConnectionKey]) {
+        for device in devices {
+            self.connections.remove(device);
+        }
+    }
+
+    /// No piece may go because of confirmations before everybody who needs it has saved it.
+    fn check_everybody_has(&self, seed: u64, after: &DiskMirror, piece: &PieceRecord) {
+        let Some(space) = after.spaces.get(&piece.tag) else {
+            return;
+        };
+        for &device in &space.keys {
+            if piece.stream.kind.recipient().is_some_and(|t| t != device)
+                || self.careless == Some(device)
+            {
+                continue;
+            }
+            let key = (
+                piece.tag,
+                piece.stream,
+                piece.number,
+                ConnectionKey([0; 32]),
+            );
+            assert!(
+                self.saved.contains(&(device, key, piece.bytes.clone())),
+                "seed {seed}: {piece:?} is gone, and {device:?} does not have it"
+            );
+        }
     }
 }
 
@@ -158,10 +257,12 @@ fn make_tag(seed: u64, counter: u64) -> SpaceTag {
 }
 
 /// Check that every piece deleted during a `Put` had a strictly legal cause:
-/// expiry, ancestor transition, dedup-completion, same-sender Latest replacement, or oldest-first
+/// expiry, ancestor transition, same-sender Latest replacement, or oldest-first
 /// Numbered eviction within the same account (NEVER protected eviction, NEVER cross-account!).
+#[allow(clippy::too_many_arguments)]
 fn verify_put_deletions(
     seed: u64,
+    devices: &Devices,
     before: &DiskMirror,
     after: &DiskMirror,
     caller: ConnectionKey,
@@ -221,37 +322,13 @@ fn verify_put_deletions(
             if old_piece.stream.kind == StreamKind::ForDevice(caller) {
                 continue;
             }
-            let remaining_keys: Vec<_> = old_space
-                .keys
-                .iter()
-                .copied()
-                .filter(|&k| k != caller)
-                .collect();
-            if remaining_keys.iter().all(|k| old_piece.done_by.contains(k)) {
+            if before.confirmed_without(old_piece, caller) {
+                devices.check_everybody_has(seed, after, old_piece);
                 continue;
             }
         }
 
-        // 3. Deduplication completion: identical (tag, stream, number, bytes) completed by `caller`.
-        if old_piece.tag == req.tag
-            && old_piece.stream == req.stream
-            && old_piece.number == req.number
-            && old_piece.bytes == req.bytes
-        {
-            let mut done: BTreeSet<_> = old_piece.done_by.iter().copied().collect();
-            done.insert(caller);
-            let complete = match old_piece.stream.kind {
-                StreamKind::ForDevice(target) => done.contains(&target),
-                StreamKind::Numbered | StreamKind::Latest => {
-                    old_space.keys.iter().all(|k| done.contains(k))
-                }
-            };
-            if complete {
-                continue;
-            }
-        }
-
-        // 4. Same-sender `Latest` replacement with a strictly higher number.
+        // 3. Same-sender `Latest` replacement with a strictly higher number.
         if old_piece.tag == req.tag
             && old_piece.stream == req.stream
             && old_piece.stream.kind == StreamKind::Latest
@@ -261,7 +338,7 @@ fn verify_put_deletions(
             continue;
         }
 
-        // 5. Quota eviction: MUST be Numbered, MUST be in the same account, and MUST be older
+        // 4. Quota eviction: MUST be Numbered, MUST be in the same account, and MUST be older
         //    than surviving numbered pieces in its scope!
         assert_eq!(
             old_piece.stream.kind,
@@ -292,6 +369,7 @@ fn verify_put_deletions(
 /// Check that every piece deleted during `Done` had a strictly legal cause.
 fn verify_done_deletions(
     seed: u64,
+    devices: &Devices,
     before: &DiskMirror,
     after: &DiskMirror,
     caller: ConnectionKey,
@@ -318,12 +396,8 @@ fn verify_done_deletions(
             if old_piece.stream.kind == StreamKind::ForDevice(caller) {
                 continue;
             }
-            if old_space
-                .keys
-                .iter()
-                .filter(|&&k| k != caller)
-                .all(|k| old_piece.done_by.contains(k))
-            {
+            if before.confirmed_without(old_piece, caller) {
+                devices.check_everybody_has(seed, after, old_piece);
                 continue;
             }
         }
@@ -331,32 +405,20 @@ fn verify_done_deletions(
             old_piece.tag, req.tag,
             "seed {seed}: Done deleted wrong tag"
         );
-        assert_eq!(
-            old_piece.stream, req.stream,
-            "seed {seed}: Done deleted wrong stream"
-        );
         assert!(
-            old_piece.number <= req.number,
-            "seed {seed}: Done deleted piece {} > {}",
-            old_piece.number,
-            req.number
+            old_piece.position <= req.position,
+            "seed {seed}: Done deleted position {} > {}",
+            old_piece.position,
+            req.position
         );
-        match old_piece.stream.kind {
-            StreamKind::ForDevice(target) => {
-                assert_eq!(
-                    caller, target,
-                    "seed {seed}: non-target deleted ForDevice piece!"
-                );
-            }
-            StreamKind::Numbered | StreamKind::Latest => {
-                let mut done: BTreeSet<_> = old_piece.done_by.iter().copied().collect();
-                done.insert(caller);
-                assert!(
-                    old_space.keys.iter().all(|k| done.contains(k)),
-                    "seed {seed}: Done deleted piece before all keys had it!"
-                );
-            }
+        if let Some(target) = old_piece.stream.kind.recipient() {
+            assert_eq!(caller, target, "seed {seed}: deleted for another device");
         }
+        assert!(
+            before.confirmed_without(old_piece, caller),
+            "seed {seed}: Done deleted a piece before everybody confirmed it"
+        );
+        devices.check_everybody_has(seed, after, old_piece);
     }
 }
 
@@ -364,6 +426,7 @@ fn verify_done_deletions(
 /// ancestor transition only.
 fn verify_read_deletions(
     seed: u64,
+    devices: &Devices,
     before: &DiskMirror,
     after: &DiskMirror,
     caller: ConnectionKey,
@@ -387,16 +450,13 @@ fn verify_read_deletions(
                 && old_space.keys.contains(&caller)
                 && old_piece.tag != req_tag
                 && (old_piece.stream.kind == StreamKind::ForDevice(caller)
-                    || old_space
-                        .keys
-                        .iter()
-                        .filter(|&&k| k != caller)
-                        .all(|k| old_piece.done_by.contains(k)))
+                    || before.confirmed_without(old_piece, caller))
         });
         assert!(
             legal_transition,
             "seed {seed}: read call deleted piece {key:?} without expiry or transition"
         );
+        devices.check_everybody_has(seed, after, old_piece);
     }
 }
 
@@ -434,11 +494,15 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
     let mut mirror = DiskMirror::default();
     let mut now_ms = rng.range(0, 10_000);
 
+    // Half of the runs are calm: a few devices that mostly get to confirm what they have, before it
+    // expires or has to make room.
+    let calm = rng.chance(1, 2);
+
     // 2 accounts so cross-account isolation is exercised in every run.
     let acct_count = 2usize;
     let mut acct_limits = Vec::with_capacity(acct_count);
     for account in pool.accounts.iter().take(acct_count) {
-        let space_bytes = rng.range(80, 360);
+        let space_bytes = rng.range(80, 360) * if calm { 20 } else { 1 };
         let acct_bytes = rng.range(space_bytes, space_bytes * 2 + 120);
         let limits = AccountLimits {
             max_bytes: acct_bytes,
@@ -457,7 +521,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
     }
 
     // Up to 20 devices used in spaces, plus 4 dedicated outsider devices (`devices[20..24]`).
-    let num_devices = rng.range(2, 20) as usize;
+    let num_devices = rng.range(2, if calm { 4 } else { 20 }) as usize;
     let mut tag_counter = 1u64;
     let mut active_heads: Vec<(usize, SpaceTag, u64, Vec<ConnectionKey>)> = Vec::new();
     let mut all_known_tags: Vec<SpaceTag> = Vec::new();
@@ -484,17 +548,67 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
         old_lists.push(list);
     }
 
-    let steps = rng.range(14, 28);
+    let mut devices = Devices {
+        careless: rng
+            .chance(1, 4)
+            .then(|| pool.devices[rng.below(num_devices)]),
+        ..Devices::default()
+    };
+    // A backup of the server, which may come back later.
+    let mut backup = (mirror.clone(), active_heads.clone(), all_known_tags.clone());
+    let mut backup_lists = (old_lists.clone(), acct_limits.clone());
+
+    let steps = if calm {
+        rng.range(100, 200)
+    } else {
+        rng.range(40, 80)
+    };
     for _ in 0..steps {
         // Advance time: small ticks, hourly ticks, or occasional 15..31 day jumps.
-        now_ms = now_ms.saturating_add(match rng.below(10) {
+        let jump = if calm && !rng.chance(1, 20) {
+            0
+        } else {
+            rng.below(10)
+        };
+        now_ms = now_ms.saturating_add(match jump {
             0..=5 => rng.range(0, 60_000),
             6..=7 => rng.range(HOUR_MS / 2, HOUR_MS * 2),
             8 => rng.range(MAX_RETENTION_MS / 2, MAX_RETENTION_MS - 1),
             _ => rng.range(MAX_RETENTION_MS, MAX_RETENTION_MS + HOUR_MS),
         });
 
-        match rng.below(12) {
+        match rng.below(26) {
+            // A device does one of the things that it does while it is connected.
+            12..=24 => {
+                device_step(
+                    seed,
+                    &mut rng,
+                    &mut shelf,
+                    &mut mirror,
+                    &mut devices,
+                    &pool.devices[..num_devices],
+                    &all_known_tags,
+                    now_ms,
+                );
+            }
+            // The server starts again, makes a backup, or is set back to it.
+            25 => {
+                match rng.below(4) {
+                    0 => {
+                        backup = (mirror.clone(), active_heads.clone(), all_known_tags.clone());
+                        backup_lists = (old_lists.clone(), acct_limits.clone());
+                        continue;
+                    }
+                    1 => {
+                        (mirror, active_heads, all_known_tags) = backup.clone();
+                        (old_lists, acct_limits) = backup_lists.clone();
+                    }
+                    _ => {}
+                }
+                shelf = mirror.rebuild(policy);
+                devices.connections.clear();
+                check_mirror_sync(seed, &shelf, &mirror);
+            }
             // Put a piece (Numbered, Latest, or ForDevice).
             0..=4 if !active_heads.is_empty() => {
                 let idx = rng.below(active_heads.len());
@@ -509,7 +623,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 } else {
                     pool.devices[rng.below(pool.devices.len())]
                 };
-                let stream_slot = rng.below(4) as u8;
+                let stream_slot = rng.below(if calm { 1 } else { 4 }) as u8;
                 let stream = match rng.below(5) {
                     0..=2 => StreamRef::numbered(StreamId::derive(tag, "num", &[stream_slot])),
                     3 => StreamRef::latest(StreamId::derive(tag, "lat", &[stream_slot])),
@@ -522,7 +636,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                         StreamRef::for_device(StreamId::derive(tag, "dev", &[stream_slot]), target)
                     }
                 };
-                let number = rng.range(1, 12);
+                let number = rng.range(1, if calm { 4 } else { 12 });
                 let len = rng.range(4, 140) as usize;
                 let mut bytes = vec![0u8; len];
                 bytes[0] = (seed ^ number) as u8;
@@ -534,9 +648,15 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     bytes,
                 };
                 let before = mirror.clone();
+                // A device uploads only what it has saved.
+                devices.save(caller, tag, stream, number, req.bytes.clone());
                 let res = shelf.put(caller, req.clone(), now_ms);
                 mirror.apply(&res.disk_ops);
                 check_mirror_sync(seed, &shelf, &mirror);
+                devices.disconnect(&res.disconnected_keys);
+                if let Some(notice) = &res.notify {
+                    devices.tell(notice);
+                }
 
                 let was_authorized = before.spaces.get(&tag).is_some_and(|s| {
                     !s.retired
@@ -545,46 +665,33 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 });
                 if !was_authorized {
                     assert_eq!(res.outcome, PutOutcome::Unknown);
-                    verify_read_deletions(seed, &before, &mirror, caller, tag, now_ms);
+                    verify_read_deletions(seed, &devices, &before, &mirror, caller, tag, now_ms);
                 } else {
                     assert_ne!(res.outcome, PutOutcome::Unknown);
                     if res.outcome == PutOutcome::Ok {
-                        verify_put_deletions(seed, &before, &mirror, caller, &req, now_ms);
+                        verify_put_deletions(
+                            seed, &devices, &before, &mirror, caller, &req, now_ms,
+                        );
                     } else {
                         // A refused/full/rate-limited/too-large Put must never evict any piece!
-                        verify_read_deletions(seed, &before, &mirror, caller, tag, now_ms);
+                        verify_read_deletions(
+                            seed, &devices, &before, &mirror, caller, tag, now_ms,
+                        );
                     }
                 }
             }
-            // Done on an existing or random stream.
+            // A confirmation from a device that has not saved anything, or is not on the list.
             5..=6 if !all_known_tags.is_empty() => {
-                let (tag, stream, number, caller) = if !mirror.pieces.is_empty() && rng.chance(3, 4)
-                {
-                    let nth = rng.below(mirror.pieces.len());
-                    let p = mirror.pieces.values().nth(nth).unwrap();
-                    let s_rec = &mirror.spaces[&p.tag];
-                    let caller = if !s_rec.keys.is_empty() && rng.chance(4, 5) {
-                        s_rec.keys[rng.below(s_rec.keys.len())]
-                    } else {
-                        pool.devices[rng.below(pool.devices.len())]
-                    };
-                    (
-                        p.tag,
-                        p.stream,
-                        p.number.saturating_add(rng.range(0, 2)),
-                        caller,
-                    )
-                } else {
-                    let tag = all_known_tags[rng.below(all_known_tags.len())];
-                    let stream = StreamRef::numbered(StreamId::derive(tag, "num", &[0]));
-                    let caller = pool.devices[rng.below(pool.devices.len())];
-                    (tag, stream, rng.range(1, 10), caller)
+                let tag = all_known_tags[rng.below(all_known_tags.len())];
+                let caller = match devices.careless {
+                    Some(device) if rng.chance(3, 4) => device,
+                    _ => pool.devices[20 + rng.below(4)],
                 };
                 let req = DoneRequest {
                     tag,
-                    stream,
-                    number,
+                    position: rng.range(1, 12),
                 };
+                let newest = mirror.newest(tag);
                 let before = mirror.clone();
                 let res = shelf.done(caller, req, now_ms);
                 mirror.apply(&res.disk_ops);
@@ -598,8 +705,10 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 if !was_authorized {
                     assert_eq!(res.outcome, DoneOutcome::Unknown);
                 } else {
-                    assert_eq!(res.outcome, DoneOutcome::Ok);
-                    verify_done_deletions(seed, &before, &mirror, caller, &req, now_ms);
+                    if req.position <= newest {
+                        assert_eq!(res.outcome, DoneOutcome::Ok);
+                    }
+                    verify_done_deletions(seed, &devices, &before, &mirror, caller, &req, now_ms);
                 }
             }
             // List and Get verification against mirror.
@@ -617,7 +726,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 let list_res = shelf.list(caller, ListRequest { tag, have: vec![] }, now_ms);
                 mirror.apply(&list_res.disk_ops);
                 check_mirror_sync(seed, &shelf, &mirror);
-                verify_read_deletions(seed, &before, &mirror, caller, tag, now_ms);
+                verify_read_deletions(seed, &devices, &before, &mirror, caller, tag, now_ms);
 
                 let auth_now = mirror
                     .spaces
@@ -625,8 +734,12 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     .is_some_and(|s| !s.retired && s.keys.contains(&caller));
                 match list_res.outcome {
                     ListOutcome::Unknown => assert!(!auth_now),
-                    ListOutcome::Streams(ranges) => {
+                    ListOutcome::Streams {
+                        position,
+                        streams: ranges,
+                    } => {
                         assert!(auth_now);
+                        assert!(position >= mirror.newest(tag));
                         // Compare returned ranges directly against mirror's pieces on `tag`.
                         let mut expected: BTreeMap<StreamRef, (u64, u64)> = BTreeMap::new();
                         for p in mirror.pieces.values().filter(|p| p.tag == tag) {
@@ -668,7 +781,15 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                             );
                             mirror.apply(&get_res.disk_ops);
                             check_mirror_sync(seed, &shelf, &mirror);
-                            verify_read_deletions(seed, &before_get, &mirror, caller, tag, now_ms);
+                            verify_read_deletions(
+                                seed,
+                                &devices,
+                                &before_get,
+                                &mirror,
+                                caller,
+                                tag,
+                                now_ms,
+                            );
                             let GetOutcome::Pieces(got) = get_res.outcome else {
                                 panic!("seed {seed}: authorized Get returned Unknown");
                             };
@@ -710,9 +831,20 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     let replaces = if do_replace { Some(old_tag) } else { None };
                     let list = SpaceList::sign(&pool.accounts[a], new_tag, new_num, keys, replaces)
                         .unwrap();
+                    let before = mirror.clone();
                     let res = shelf.register(list.clone(), now_ms);
                     mirror.apply(&res.disk_ops);
                     check_mirror_sync(seed, &shelf, &mirror);
+                    devices.disconnect(&res.disconnected_keys);
+                    for (key, piece) in &before.pieces {
+                        let expired = now_ms >= piece.stored_at_ms.saturating_add(MAX_RETENTION_MS)
+                            || before.spaces[&piece.tag]
+                                .expires_at_ms
+                                .is_some_and(|e| now_ms >= e);
+                        if !expired && !mirror.pieces.contains_key(key) {
+                            devices.check_everybody_has(seed, &mirror, piece);
+                        }
+                    }
                     if res.outcome == RegisterOutcome::Ok {
                         active_heads[idx] = (a, new_tag, new_num, list.keys.clone());
                         if do_replace {
@@ -784,15 +916,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     );
                     assert_eq!(g.outcome, GetOutcome::Unknown);
                     mirror.apply(&g.disk_ops);
-                    let d = shelf.done(
-                        outsider,
-                        DoneRequest {
-                            tag,
-                            stream: StreamRef::numbered(StreamId([0; 32])),
-                            number: 1,
-                        },
-                        now_ms,
-                    );
+                    let d = shelf.done(outsider, DoneRequest { tag, position: 1 }, now_ms);
                     assert_eq!(d.outcome, DoneOutcome::Unknown);
                     mirror.apply(&d.disk_ops);
                 }
@@ -811,6 +935,9 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
     assert_eq!(rebuilt.oldest_piece_ms(), shelf.oldest_piece_ms());
     assert_eq!(rebuilt.total_active_spaces(), shelf.total_active_spaces());
 
+    // The last step may have moved the clock without calling the shelf.
+    mirror.apply(&shelf.expire(now_ms).disk_ops);
+
     // 2. Verify another member of the same space can NEVER read or delete a ForDevice(target) piece.
     let for_dev_pieces: Vec<PieceRecord> = mirror
         .pieces
@@ -822,6 +949,13 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
         let StreamKind::ForDevice(target) = p.stream.kind else {
             unreachable!()
         };
+        // An earlier round may have confirmed this one as its target.
+        if !mirror
+            .pieces
+            .contains_key(&(p.tag, p.stream, p.number, p.sender))
+        {
+            continue;
+        }
         let keys = mirror.spaces[&p.tag].keys.clone();
         if let Some(&other) = keys.iter().find(|&&k| k != target) {
             let g = shelf.get(
@@ -840,8 +974,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 other,
                 DoneRequest {
                     tag: p.tag,
-                    stream: p.stream,
-                    number: p.number,
+                    position: p.position,
                 },
                 now_ms,
             );
@@ -864,6 +997,167 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
     check_mirror_sync(seed, &shelf, &mirror);
     assert_eq!(shelf.total_bytes_used(), 0);
     assert_eq!(shelf.total_pieces(), 0);
+}
+
+/// Connects, asks, reads news, confirms or disconnects.
+#[allow(clippy::too_many_arguments)]
+fn device_step(
+    seed: u64,
+    rng: &mut Rng,
+    shelf: &mut Shelf,
+    mirror: &mut DiskMirror,
+    devices: &mut Devices,
+    pool: &[ConnectionKey],
+    tags: &[SpaceTag],
+    now_ms: u64,
+) {
+    let device = pool[rng.below(pool.len())];
+    // Mostly a tag that the device is on, and mostly the newest.
+    let known: Vec<SpaceTag> = tags
+        .iter()
+        .copied()
+        .filter(|t| mirror.spaces[t].keys.contains(&device))
+        .collect();
+    let Some(&newest) = known.last() else {
+        return;
+    };
+    let tag = if rng.chance(4, 5) {
+        newest
+    } else {
+        known[rng.below(known.len())]
+    };
+
+    let Some(mut conn) = devices.connections.remove(&device) else {
+        devices.connections.insert(
+            device,
+            Conn {
+                feed: Feed::new(device),
+                answer: None,
+                has: BTreeMap::new(),
+            },
+        );
+        return;
+    };
+    let before = mirror.clone();
+
+    // The answer arrives. Since the server wrote it, pieces may have come and gone.
+    if let Some((tag, round, position, streams)) = conn.answer.take() {
+        conn.feed.start(tag, round, Some(position));
+        for range in streams {
+            let mut from = range.first;
+            loop {
+                let request = GetRequest {
+                    tag,
+                    stream: range.stream,
+                    from,
+                    max_bytes: 400,
+                };
+                let got = shelf.get(device, request, now_ms);
+                mirror.apply(&got.disk_ops);
+                devices.disconnect(&got.disconnected_keys);
+                let GetOutcome::Pieces(pieces) = got.outcome else {
+                    return;
+                };
+                let Some(last) = pieces.last() else {
+                    break;
+                };
+                from = last.number + 1;
+                for piece in pieces {
+                    devices.save(device, tag, range.stream, piece.number, piece.bytes);
+                }
+            }
+        }
+        let has = conn.has.entry(tag).or_default();
+        *has = position.max(*has);
+        verify_read_deletions(seed, devices, &before, mirror, device, tag, now_ms);
+        devices.connections.insert(device, conn);
+        return;
+    }
+
+    // It asks once per connection. Asking more often would hide what is missing in the news.
+    let action = if conn.has.contains_key(&tag) && !rng.chance(1, 50) {
+        rng.range(1, 15)
+    } else {
+        0
+    };
+    match action {
+        0 => {
+            let round = conn.feed.ask(tag);
+            let listed = shelf.list(device, ListRequest { tag, have: vec![] }, now_ms);
+            mirror.apply(&listed.disk_ops);
+            devices.disconnect(&listed.disconnected_keys);
+            match listed.outcome {
+                ListOutcome::Streams { position, streams } => {
+                    conn.answer = Some((tag, round, position, streams));
+                }
+                ListOutcome::Unknown => conn.feed.start(tag, round, None),
+            }
+            verify_read_deletions(seed, devices, &before, mirror, device, tag, now_ms);
+        }
+        1..=8 => match conn.feed.take() {
+            None => {}
+            Some(Batch::Behind(_)) => unreachable!("so many pieces never wait here"),
+            Some(Batch::Pieces(pieces)) => {
+                let last = pieces.last().unwrap().0.position;
+                let tag = pieces[0].0.tag;
+                let mut positions = pieces.iter().map(|(item, _)| item.position);
+                assert!(positions.by_ref().is_sorted());
+                for (item, told) in pieces {
+                    let item: Arc<NewsItem> = item;
+                    assert_eq!(item.tag, tag);
+                    // The traffic of the account may be used up.
+                    let fetch = match told {
+                        Told::Own => continue,
+                        Told::Announced => true,
+                        Told::WithBytes => rng.chance(1, 10),
+                    };
+                    if !fetch {
+                        let bytes = item.bytes.clone().unwrap();
+                        devices.save(device, tag, item.stream, item.number, bytes);
+                        continue;
+                    }
+                    let request = GetRequest {
+                        tag,
+                        stream: item.stream,
+                        from: item.number,
+                        max_bytes: 65_536,
+                    };
+                    let got = shelf.get(device, request, now_ms);
+                    mirror.apply(&got.disk_ops);
+                    devices.disconnect(&got.disconnected_keys);
+                    let GetOutcome::Pieces(pieces) = got.outcome else {
+                        return;
+                    };
+                    for piece in pieces {
+                        devices.save(device, tag, item.stream, piece.number, piece.bytes);
+                    }
+                }
+                let has = conn.has.entry(tag).or_default();
+                *has = last.max(*has);
+                verify_read_deletions(seed, devices, &before, mirror, device, tag, now_ms);
+            }
+        },
+        9..=14 => {
+            let Some(&position) = conn.has.get(&tag).filter(|&&p| p > 0) else {
+                devices.connections.insert(device, conn);
+                return;
+            };
+            let request = DoneRequest { tag, position };
+            let done = shelf.done(device, request, now_ms);
+            mirror.apply(&done.disk_ops);
+            devices.disconnect(&done.disconnected_keys);
+            assert_ne!(
+                done.outcome,
+                DoneOutcome::Refused,
+                "seed {seed}: it was told"
+            );
+            verify_done_deletions(seed, devices, &before, mirror, device, &request, now_ms);
+        }
+        // The connection ends, perhaps between the news and the confirmation.
+        _ => return,
+    }
+    check_mirror_sync(seed, shelf, mirror);
+    devices.connections.insert(device, conn);
 }
 
 fn run_random_suite(runs: u64) {
@@ -952,20 +1246,10 @@ fn thousand_device_space_limit_and_full_done_lifecycle() {
         PutOutcome::Ok
     );
 
-    // 998 other devices say Done: piece MUST still stay until the 1,000th device says Done.
-    for &k in &keys[1..999] {
+    // The uploader and 998 others say Done: piece MUST still stay until the 1,000th device says Done.
+    for &k in &keys[..999] {
         assert_eq!(
-            shelf
-                .done(
-                    k,
-                    DoneRequest {
-                        tag,
-                        stream,
-                        number: 1,
-                    },
-                    11
-                )
-                .outcome,
+            shelf.done(k, DoneRequest { tag, position: 1 }, 11).outcome,
             DoneOutcome::Ok
         );
     }
@@ -975,15 +1259,7 @@ fn thousand_device_space_limit_and_full_done_lifecycle() {
     // Final (1,000th) device says Done: piece is deleted immediately.
     assert_eq!(
         shelf
-            .done(
-                keys[999],
-                DoneRequest {
-                    tag,
-                    stream,
-                    number: 1,
-                },
-                12
-            )
+            .done(keys[999], DoneRequest { tag, position: 1 }, 12)
             .outcome,
         DoneOutcome::Ok
     );
@@ -1069,7 +1345,9 @@ fn one_gigabyte_space_quota_evicts_oldest_numbered_and_keeps_protected() {
 
     // Protected streams MUST remain completely intact, while oldest numbered pieces were evicted
     // so `first > 1`.
-    let ListOutcome::Streams(ranges) = shelf
+    let ListOutcome::Streams {
+        streams: ranges, ..
+    } = shelf
         .list(bob, ListRequest { tag, have: vec![] }, 500)
         .outcome
     else {
@@ -1409,7 +1687,7 @@ fn competing_variants_cap_at_three_and_deduplicate_identical_bytes() {
             .outcome,
         PutOutcome::Refused
     );
-    // 4th device uploading IDENTICAL bytes to variant 0 succeeds idempotently and adds to done_by
+    // 4th device uploading IDENTICAL bytes to variant 0 succeeds idempotently
     // without taking another slot or doubling byte count.
     let bytes_before = shelf.total_bytes_used();
     assert_eq!(
