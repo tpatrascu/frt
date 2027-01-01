@@ -99,6 +99,20 @@ fn workspace() -> PathBuf {
     here.ancestors().nth(2).unwrap().to_path_buf()
 }
 
+/// The original wakes up the computer every 15 s, see `third_party/netwatch/README.md`. After an update of
+/// iroh, cargo would use it again without an error.
+#[test]
+fn iroh_uses_the_netwatch_that_was_changed() {
+    let lock = std::fs::read_to_string(workspace().join("Cargo.lock")).unwrap();
+    let packages = lock.split("[[package]]");
+    let used: Vec<_> = packages
+        .filter(|p| p.contains("\nname = \"netwatch\"\n"))
+        .collect();
+    assert_eq!(used.len(), 1);
+    // One from the repository has no source.
+    assert!(!used[0].contains("\nsource = "), "{}", used[0]);
+}
+
 fn sources(folder: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(folder).unwrap() {
         let path = entry.unwrap().path();

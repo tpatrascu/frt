@@ -79,3 +79,8 @@ read-fonts = { opt-level = 3 }
 curve25519-dalek = { opt-level = 3 }
 ed25519-dalek = { opt-level = 3 }
 sha2 = { opt-level = 3 }
+
+# iroh uses it, and the original wakes up the computer for nothing. If iroh needs another version, cargo takes
+# the original again. A test in frt-net notices that.
+[patch.crates-io]
+netwatch = { path = "third_party/netwatch" }

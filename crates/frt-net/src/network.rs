@@ -1,6 +1,7 @@
 //! Notices that the networks of this computer have changed.
 //!
-//! `netwatch` can do that too, but its monitor also looks at the clock every 15 s to notice sleep.
+//! `netwatch` can do that too, but its monitor also looks at the clock every 15 s to notice sleep, or
+//! every hour in our copy for iroh.
 //! Each such timer wakes up the computer several times, and [`crate::wake`] notices sleep without one.
 //! Here, only the kernel wakes somebody up.
 
