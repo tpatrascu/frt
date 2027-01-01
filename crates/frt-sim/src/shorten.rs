@@ -179,24 +179,8 @@ fn simpler(schema: &Schema, event: &Event) -> Vec<Event> {
             if trouble.is_some() {
                 add(change.clone(), None);
             }
-            let steps = change.steps();
-            for number in 0..steps.len() {
-                let mut shorter = Vec::new();
-                if steps.len() > 1 {
-                    let mut steps = steps.to_vec();
-                    steps.remove(number);
-                    shorter.push(steps);
-                }
-                for part in simpler_steps(&steps[number]) {
-                    let mut steps = steps.to_vec();
-                    steps[number] = part;
-                    shorter.push(steps);
-                }
-                for steps in shorter {
-                    if let Ok(change) = Change::new(schema, steps) {
-                        add(change, *trouble);
-                    }
-                }
+            for change in simpler_changes(schema, change) {
+                add(change, *trouble);
             }
             events
         }
@@ -222,8 +206,42 @@ fn simpler(schema: &Schema, event: &Event) -> Vec<Event> {
             }
             events
         }
+        Event::Join {
+            donor,
+            joiner,
+            beside: Some(change),
+        } => {
+            let changes = simpler_changes(schema, change).into_iter().map(Some);
+            (std::iter::once(None).chain(changes))
+                .map(|beside| Event::Join {
+                    donor: *donor,
+                    joiner: *joiner,
+                    beside,
+                })
+                .collect()
+        }
         _ => vec![],
     }
+}
+
+fn simpler_changes(schema: &Schema, change: &Change) -> Vec<Change> {
+    let mut changes = Vec::new();
+    let steps = change.steps();
+    for number in 0..steps.len() {
+        let mut shorter = Vec::new();
+        if steps.len() > 1 {
+            let mut steps = steps.to_vec();
+            steps.remove(number);
+            shorter.push(steps);
+        }
+        for part in simpler_steps(&steps[number]) {
+            let mut steps = steps.to_vec();
+            steps[number] = part;
+            shorter.push(steps);
+        }
+        changes.extend((shorter.into_iter()).filter_map(|s| Change::new(schema, s).ok()));
+    }
+    changes
 }
 
 fn simpler_steps(step: &Step) -> Vec<Step> {
@@ -256,6 +274,7 @@ pub fn rust_test(seed: u64, store: StoreKind, script: &Script) -> String {
         latest_first,
         unjoined,
         owner,
+        second,
         events,
     } = script;
     let store_name = store.name();
@@ -264,7 +283,8 @@ pub fn rust_test(seed: u64, store: StoreKind, script: &Script) -> String {
         out,
         "/// From seed {seed}.\n#[test]\nfn seed_{seed}_{store_name}() {{\n    \
          let script = Script {{ devices: {devices}, home: {home}, end: End::{end:?}, \
-         latest_first: {latest_first}, unjoined: {unjoined:?}, owner: {owner:?}, events: vec![\n"
+         latest_first: {latest_first}, unjoined: {unjoined:?}, owner: {owner:?}, \
+         second: {second:?}, events: vec![\n"
     );
     for event in events {
         let _ = match event {
@@ -273,15 +293,22 @@ pub fn rust_test(seed: u64, store: StoreKind, script: &Script) -> String {
                 change,
                 trouble,
             } => {
-                let steps: Vec<_> = change.steps().iter().map(rust_step).collect();
                 writeln!(
                     out,
-                    "        Event::Change {{ device: {device}, change: change(vec![\n            \
-                     {},\n        ]), trouble: {} }},",
-                    steps.join(",\n            "),
+                    "        Event::Change {{ device: {device}, change: {}, trouble: {} }},",
+                    rust_change(change),
                     rust_trouble(trouble)
                 )
             }
+            Event::Join {
+                donor,
+                joiner,
+                beside: Some(change),
+            } => writeln!(
+                out,
+                "        Event::Join {{ donor: {donor}, joiner: {joiner}, beside: Some({}) }},",
+                rust_change(change)
+            ),
             Event::Deliver {
                 letter,
                 again,
@@ -300,6 +327,12 @@ pub fn rust_test(seed: u64, store: StoreKind, script: &Script) -> String {
         "    ] }};\n    replay(StoreKind::{store:?}, &tables::schema(), &script).unwrap();\n}}\n"
     );
     out
+}
+
+fn rust_change(change: &Change) -> String {
+    let steps: Vec<_> = change.steps().iter().map(rust_step).collect();
+    let steps = steps.join(",\n            ");
+    format!("change(vec![\n            {steps},\n        ])")
 }
 
 fn rust_trouble(trouble: &Option<Trouble>) -> String {

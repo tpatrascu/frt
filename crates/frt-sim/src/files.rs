@@ -193,21 +193,26 @@ pub trait Files<'a>: Sized {
     /// See [`Session::proof`].
     fn proof(&self, session: &mut Session) -> Result<Vec<Outgoing>>;
 
-    fn remove_member(
+    /// Remove a person, or only one device of it.
+    fn remove(
         &mut self,
         session: &mut Session,
-        owner: &PersonSecret,
-        target: PersonKey,
+        by: &PersonSecret,
+        person: PersonKey,
+        device: Option<DeviceKey>,
         key: EpochKey,
     ) -> Result<RemovalOutcome>;
 
+    /// Join with a copy of the donor, which makes the change `beside` in the meantime. Returns what
+    /// has become of that.
     fn join_from(
         &mut self,
-        donor: &Self,
+        donor: (&mut Self, &mut Session),
         schema: &'a Schema,
         joiner_secret: &DeviceSecret,
         response: &JoinResponse,
-    ) -> Result<()>;
+        beside: Option<&Change>,
+    ) -> Result<Option<Result<Done>>>;
 
     fn meta(&self) -> Result<Meta>;
     fn members(&self) -> Result<BTreeMap<PersonKey, Role>>;
@@ -403,24 +408,28 @@ impl<'a> Files<'a> for MemFiles<'a> {
         Ok(self.0.new_keys()?.into_keys().collect())
     }
 
-    fn remove_member(
+    fn remove(
         &mut self,
         session: &mut Session,
-        owner: &PersonSecret,
-        target: PersonKey,
+        by: &PersonSecret,
+        person: PersonKey,
+        device: Option<DeviceKey>,
         key: EpochKey,
     ) -> Result<RemovalOutcome> {
-        remove_with_key(session, &mut self.0, owner, target, None, key)
+        remove_with_key(session, &mut self.0, by, person, device, key)
     }
 
+    /// The copy is from before the change, as with fdb.
     fn join_from(
         &mut self,
-        donor: &Self,
+        (donor, session): (&mut Self, &mut Session),
         schema: &'a Schema,
         joiner_secret: &DeviceSecret,
         response: &JoinResponse,
-    ) -> Result<()> {
-        join_in_memory(&donor.0, &mut self.0, schema, joiner_secret, response)
+        beside: Option<&Change>,
+    ) -> Result<Option<Result<Done>>> {
+        join_in_memory(&donor.0, &mut self.0, schema, joiner_secret, response)?;
+        Ok(beside.map(|change| perform(session, &mut donor.0, &Call::Local(change))))
     }
 
     fn meta(&self) -> Result<Meta> {
@@ -702,37 +711,51 @@ impl<'a> Files<'a> for FdbFiles {
         Ok(self.store.space(SPACE).new_keys()?.into_keys().collect())
     }
 
-    fn remove_member(
+    fn remove(
         &mut self,
         session: &mut Session,
-        owner: &PersonSecret,
-        target: PersonKey,
+        by: &PersonSecret,
+        person: PersonKey,
+        device: Option<DeviceKey>,
         key: EpochKey,
     ) -> Result<RemovalOutcome> {
-        remove_with_key(
-            session,
-            &mut self.store.space(SPACE),
-            owner,
-            target,
-            None,
-            key,
-        )
+        let tx = &mut self.store.space(SPACE);
+        remove_with_key(session, tx, by, person, device, key)
     }
 
     fn join_from(
         &mut self,
-        donor: &Self,
+        (donor, session): (&mut Self, &mut Session),
         _schema: &'a Schema,
         joiner_secret: &DeviceSecret,
         response: &JoinResponse,
-    ) -> Result<()> {
+        beside: Option<&Change>,
+    ) -> Result<Option<Result<Done>>> {
+        let mut written = None;
+        let mut write = || {
+            let tx = &mut donor.store.space(SPACE);
+            beside.map(|change| perform(session, tx, &Call::Local(change)))
+        };
         join_from_donor(
             (&donor.store, donor.dir.path()),
             (&self.store, self.dir.path()),
             joiner_secret,
             response,
-            JoinHooks::default(),
+            JoinHooks {
+                // The donor has made the copy when the first part is here, and gives the others.
+                on_part: Some(&mut |part| {
+                    if part == 1 {
+                        written = write();
+                    }
+                    Ok(())
+                }),
+                part_bytes: Some(1_000),
+                ..JoinHooks::default()
+            },
         )?;
+        if beside.is_some() && written.is_none() {
+            return Err(Error::Bug("the copy had only one part".into()));
+        }
         if !donor.store.db().list_cdc_slots().is_empty() {
             return Err(Error::Bug("donor CDC slot leaked after join".into()));
         }
@@ -746,7 +769,7 @@ impl<'a> Files<'a> for FdbFiles {
                 }
             }
         }
-        Ok(())
+        Ok(written)
     }
 
     fn meta(&self) -> Result<Meta> {

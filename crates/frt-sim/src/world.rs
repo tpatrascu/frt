@@ -31,7 +31,7 @@ use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
 use frt_sync::tx_mem::MemTx;
 
 use crate::device::{Content, apply, expect, other_space};
-use crate::files::{Call, FdbFiles, Files, MemFiles, Moment, SPACE, Trouble};
+use crate::files::{Call, Done, FdbFiles, Files, MemFiles, Moment, SPACE, Trouble};
 use crate::reference::Reference;
 use crate::rng::Rng;
 use crate::script::{random_change, swap_titles, take_back};
@@ -149,9 +149,16 @@ pub enum Event {
     Join {
         donor: usize,
         joiner: usize,
+        /// The donor makes this change while the joiner reads its copy.
+        beside: Option<Change>,
     },
-    /// The owner `by` removes `target`, rotating to a fresh epoch key.
+    /// The owner `by` removes the person of `target`, rotating to a fresh epoch key.
     RemoveMember {
+        by: usize,
+        target: usize,
+    },
+    /// The same for a single device. Who is not an owner can only remove another own device.
+    RemoveDevice {
         by: usize,
         target: usize,
     },
@@ -176,8 +183,8 @@ pub enum End {
     All,
     /// Everybody meets only the home.
     Star,
-    /// Everybody meets only the next one, so most changes reach the home through others. An owner
-    /// also meets the home, which needs the keys of its removals.
+    /// Everybody meets only the next one, so most changes reach the home through others. Whoever
+    /// can remove somebody also meets the home, which needs the keys of its removals.
     Line,
 }
 
@@ -192,6 +199,8 @@ pub struct Script {
     pub unjoined: Option<usize>,
     /// Another owner than the home.
     pub owner: Option<usize>,
+    /// A device that belongs to the person of another device, and that device.
+    pub second: Option<(usize, usize)>,
     pub events: Vec<Event>,
 }
 
@@ -234,6 +243,7 @@ struct World<'a, F: Files<'a>> {
     schema: &'a Schema,
     home: usize,
     owner: Option<usize>,
+    second: Option<(usize, usize)>,
     initial_members: BTreeMap<PersonKey, Role>,
     initial_devices: BTreeMap<DeviceKey, DeviceRecord>,
     devices: Vec<Device<'a, F>>,
@@ -288,8 +298,16 @@ impl<'a, F: Files<'a>> World<'a, F> {
             } else {
                 Role::Writer
             };
-            initial_members.insert(r.people[i].public(), role);
-            let rec = DeviceRecord::from_cert(r.certs[i].clone());
+            let cert = match script.second {
+                Some((second, whose)) if second == i => {
+                    DeviceCert::for_device(&r.people[whose], &r.secrets[i])
+                }
+                _ => {
+                    initial_members.insert(r.people[i].public(), role);
+                    r.certs[i].clone()
+                }
+            };
+            let rec = DeviceRecord::from_cert(cert);
             initial_devices.insert(rec.device, rec.clone());
             initial_records.push(rec);
         }
@@ -328,6 +346,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             schema,
             home: script.home,
             owner: script.owner,
+            second: script.second,
             initial_members,
             initial_devices,
             devices,
@@ -345,6 +364,14 @@ impl<'a, F: Files<'a>> World<'a, F> {
             messages: DefaultHasher::new(),
             happened: BTreeMap::new(),
         })
+    }
+
+    /// The number of the person whose device it is.
+    fn person(&self, device: usize) -> usize {
+        match self.second {
+            Some((second, whose)) if second == device => whose,
+            _ => device,
+        }
     }
 
     fn count(&mut self, name: &'static str) {
@@ -434,11 +461,18 @@ impl<'a, F: Files<'a>> World<'a, F> {
             Event::Invite { by, joiner, role } => {
                 self.invite(*by, *joiner, *role)?;
             }
-            Event::Join { donor, joiner } => {
-                self.join_device(*donor, *joiner)?;
+            Event::Join {
+                donor,
+                joiner,
+                beside,
+            } => {
+                self.join_device(*donor, *joiner, beside.as_ref())?;
             }
             Event::RemoveMember { by, target } => {
-                self.remove_member(*by, *target)?;
+                self.remove(*by, *target, true)?;
+            }
+            Event::RemoveDevice { by, target } => {
+                self.remove(*by, *target, false)?;
             }
             Event::Contact(device) => {
                 self.new_contact(*device)?;
@@ -463,14 +497,14 @@ impl<'a, F: Files<'a>> World<'a, F> {
     }
 
     fn set_role(&mut self, target: usize, role: Role) -> Result {
-        if target == self.home || target >= self.devices.len() {
+        if target >= self.devices.len() || self.person(target) == self.home {
             return Ok(());
         }
         let members = self.devices[self.home].files.members().map_err(text)?;
-        if !members.contains_key(&person_key(target)) {
+        let person = person_key(self.person(target));
+        if !members.contains_key(&person) {
             return Ok(());
         }
-        let person = person_key(target);
         self.decide_at_home(GovOp::SetRole { person, role }, "role changes")
     }
 
@@ -505,24 +539,30 @@ impl<'a, F: Files<'a>> World<'a, F> {
         Ok(())
     }
 
-    /// Whether the device is an owner that can decide now. If it is not the home, it knows all that
-    /// the home knows.
+    /// Whether the device is an owner that can decide now.
     fn can_decide(&mut self, by: usize) -> Result<bool> {
+        Ok(self.deciding_role(by)?.is_some_and(|role| role.is_owner()))
+    }
+
+    /// The role of the device if it can decide something now. If it is not the home, it knows all
+    /// that the home knows.
+    fn deciding_role(&mut self, by: usize) -> Result<Option<Role>> {
         self.update_removed()?;
         if by >= self.devices.len() || !self.devices[by].joined || self.removed.contains(&by) {
-            return Ok(false);
+            return Ok(None);
         }
         let files = &self.devices[by].files;
         let meta = files.meta().map_err(text)?;
         let home = self.devices[self.home].files.meta().map_err(text)?;
         let waits = self.devices[by].session.has_lost_entries(&meta);
-        let role = files.members().map_err(text)?.get(&person_key(by)).copied();
-        Ok(meta.stopped.is_none()
+        let person = person_key(self.person(by));
+        let role = files.members().map_err(text)?.get(&person).copied();
+        let can = meta.stopped.is_none()
             && home.stopped.is_none()
             && !waits
             && meta.log_number == home.log_number
-            && files.epochs().map_err(text)?.contains_key(&meta.epoch)
-            && role.is_some_and(|role| role.is_owner()))
+            && files.epochs().map_err(text)?.contains_key(&meta.epoch);
+        Ok(role.filter(|_| can))
     }
 
     fn invite(&mut self, by: usize, joiner: usize, role: Role) -> Result {
@@ -536,11 +576,12 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if !self.can_decide(by)? {
             return Ok(());
         }
+        let owner = person_secret(self.person(by));
         if !self.requests.contains_key(&joiner) {
             let device = &mut self.devices[by];
             let request = device.files.invite(
                 &device.session,
-                person_secret(by),
+                owner,
                 &secret(joiner),
                 person_secret(joiner),
                 role,
@@ -554,9 +595,9 @@ impl<'a, F: Files<'a>> World<'a, F> {
     /// A device that is invited asks again.
     fn ask(&mut self, joiner: usize) -> Result {
         let (by, request) = self.requests[&joiner].clone();
+        let owner = person_secret(self.person(by));
         let device = &mut self.devices[by];
-        let outcome = match (device.files).redeem(&mut device.session, person_secret(by), &request)
-        {
+        let outcome = match (device.files).redeem(&mut device.session, owner, &request) {
             Ok(outcome) => outcome,
             Err(Error::Device(_)) if self.returned => return Ok(()),
             Err(err) => return Err(format!("the request to join failed: {err}")),
@@ -605,6 +646,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if !self.devices[at].joined {
             return Ok(());
         }
+        let person = self.person(at);
         let device = &mut self.devices[at];
         if device.files.meta().map_err(text)?.stopped.is_some() {
             return Ok(());
@@ -613,16 +655,16 @@ impl<'a, F: Files<'a>> World<'a, F> {
         self.clock += 1;
         let number = self.clock;
         let name = Name::new(&format!("Person {number}")).expect("a good name");
-        let card = PersonCard::sign(person_secret(at), name, number);
+        let card = PersonCard::sign(person_secret(person), name, number);
         let messages = device.files.set_card(&mut device.session, &card);
         let messages = messages.map_err(|err| format!("a new name failed: {err}"))?;
-        self.card_numbers.insert(at, number);
+        self.card_numbers.insert(person, number);
         self.count("new names of people");
         self.post(at, messages);
         Ok(())
     }
 
-    fn join_device(&mut self, donor: usize, joiner: usize) -> Result {
+    fn join_device(&mut self, donor: usize, joiner: usize, beside: Option<&Change>) -> Result {
         if donor >= self.devices.len()
             || joiner >= self.devices.len()
             || donor == joiner
@@ -655,49 +697,79 @@ impl<'a, F: Files<'a>> World<'a, F> {
             return Ok(());
         }
 
-        // Borrow donor and joiner distinctly via `split_at_mut`.
         let joiner_secret = secret(joiner);
         let schema = self.schema;
-        let res = if donor < joiner {
-            let (left, right) = self.devices.split_at_mut(joiner);
-            right[0]
-                .files
-                .join_from(&left[donor].files, schema, &joiner_secret, &response)
-        } else {
-            let (left, right) = self.devices.split_at_mut(donor);
-            left[joiner]
-                .files
-                .join_from(&right[0].files, schema, &joiner_secret, &response)
-        };
-        res.map_err(|err| format!("join from donor {donor} to {joiner} failed: {err}"))?;
+        self.now_ms += 1;
+        let [giving, taking] = (self.devices)
+            .get_disjoint_mut([donor, joiner])
+            .expect("two different devices");
+        giving.session.set_now_ms(self.now_ms);
+        let written = taking
+            .files
+            .join_from(
+                (&mut giving.files, &mut giving.session),
+                schema,
+                &joiner_secret,
+                &response,
+                beside,
+            )
+            .map_err(|err| format!("join from donor {donor} to {joiner} failed: {err}"))?;
         let joined_at = self.devices[joiner].files.meta().map_err(text)?.log_number;
         self.devices[joiner].joined = true;
         self.devices[joiner].joined_at = joined_at;
         self.pending_joins.remove(&joiner);
         self.count("mid-run joins");
+        if let (Some(change), Some(written)) = (beside, written) {
+            if matches!(&written, Ok(done) if matches!(done.outcome, Some(Outcome::Applied(_)))) {
+                self.count("changes of the donor during a join");
+            }
+            self.called(
+                donor,
+                &Call::Local(change),
+                &donor_meta,
+                written,
+                None,
+                None,
+            )?;
+        }
         Ok(())
     }
 
-    fn remove_member(&mut self, by: usize, target: usize) -> Result {
+    /// Remove the person of `target`, or only this device.
+    fn remove(&mut self, by: usize, target: usize, whole_person: bool) -> Result {
         if target == self.home
             || target == by
             || target >= self.devices.len()
             || !self.devices[target].joined
             || self.removed.contains(&target)
-            || !self.can_decide(by)?
         {
             return Ok(());
         }
+        let Some(role) = self.deciding_role(by)? else {
+            return Ok(());
+        };
+        let (person, own) = (self.person(target), self.person(by));
+        let is_allowed = match whole_person {
+            true => role.is_owner() && person != own && person != self.person(self.home),
+            false => role.is_owner() || person == own,
+        };
+        if !is_allowed {
+            return Ok(());
+        }
         // Keep at least 2 active joined members so honest peers still exchange in the new epoch.
+        let stays = |at: &usize| match whole_person {
+            true => self.person(*at) != person,
+            false => *at != target,
+        };
         let active_joined = (0..self.devices.len())
-            .filter(|i| self.devices[*i].joined && !self.removed.contains(i))
+            .filter(|at| self.devices[*at].joined && !self.removed.contains(at) && stays(at))
             .count();
-        if active_joined <= 2 {
+        if active_joined < 2 {
             return Ok(());
         }
         let home = self.home;
         let members = self.devices[by].files.members().map_err(text)?;
-        if !members.contains_key(&person_key(target)) {
+        if !members.contains_key(&person_key(person)) {
             return Ok(());
         }
         let number = self.epoch_keys.len() as u64 + 1;
@@ -705,20 +777,27 @@ impl<'a, F: Files<'a>> World<'a, F> {
         key[..8].copy_from_slice(&number.to_le_bytes());
         let key = EpochKey::from_bytes(key);
         let device = &mut self.devices[by];
-        let outcome = match device.files.remove_member(
+        let outcome = match device.files.remove(
             &mut device.session,
-            person_secret(by),
-            person_key(target),
+            person_secret(own),
+            person_key(person),
+            (!whole_person).then(|| dev(target)),
             key.clone(),
         ) {
             Ok(outcome) => outcome,
             Err(Error::Device(_)) => return Ok(()),
-            Err(err) => return Err(format!("remove_member failed: {err}")),
+            Err(err) => return Err(format!("a removal failed: {err}")),
         };
         self.epoch_keys.push((space_tag(&key, SPACE), key));
-        self.count("members removed");
-        if by != home {
+        self.count(match whole_person {
+            true => "members removed",
+            false => "devices removed",
+        });
+        if by != home && role.is_owner() {
             self.count("removals by another owner");
+        }
+        if !role.is_owner() {
+            self.count("own devices removed without an owner");
         }
         for at in (0..self.devices.len()).filter(|&at| at != by) {
             // Its own removal has not reached the home yet.
@@ -995,10 +1074,23 @@ impl<'a, F: Files<'a>> World<'a, F> {
     fn call(&mut self, at: usize, call: &Call, trouble: Option<Trouble>) -> Result<bool> {
         let device = &mut self.devices[at];
         let before = device.files.meta().map_err(text)?;
-        let number = before.next_number;
         self.now_ms += 1;
         device.session.set_now_ms(self.now_ms);
         let (result, crash) = device.files.call(&mut device.session, call, trouble);
+        self.called(at, call, &before, result, crash, trouble)
+    }
+
+    /// Look at what a call has done. Returns whether the device has crashed.
+    fn called(
+        &mut self,
+        at: usize,
+        call: &Call,
+        before: &Meta,
+        result: frt_sync::errors::Result<Done>,
+        crash: Option<(F::Copy, Moment)>,
+        trouble: Option<Trouble>,
+    ) -> Result<bool> {
+        let number = before.next_number;
         if let Err(err) = &result {
             self.allowed(at, err, call, trouble)?;
         }
@@ -1057,7 +1149,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if moment.is_none()
             && let Ok(done) = result
         {
-            self.noticed(at, call, &before, &meta)?;
+            self.noticed(at, call, before, &meta)?;
             self.post(at, done.messages);
         }
         Ok(moment.is_some())
@@ -1115,7 +1207,13 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     _ if self.returned => true,
                     End::All => true,
                     End::Star => with_home,
-                    End::Line => follow(a, b) || follow(b, a) || with_home && other == script.owner,
+                    End::Line => {
+                        let removes = |at| {
+                            let own = |(second, whose)| at == second || at == whose;
+                            script.owner == Some(at) || script.second.is_some_and(own)
+                        };
+                        follow(a, b) || follow(b, a) || with_home && other.is_some_and(removes)
+                    }
                 }
             })
             .collect();
@@ -1225,14 +1323,21 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let mut expected = None;
         for &at in active {
             let mut cards = self.devices[at].files.cards().map_err(text)?;
-            cards.retain(|person, _| active.iter().any(|&at| person_key(at) == *person));
+            let people: BTreeSet<_> = active.iter().map(|&at| self.person(at)).collect();
+            cards.retain(|person, _| people.iter().any(|&at| person_key(at) == *person));
+            // A removed device can have chosen a name that nobody heard of.
+            let is_sure = |person: usize| {
+                let removed = self.removed.iter().any(|&at| self.person(at) == person);
+                !self.returned && !removed
+            };
             let expected = expected.get_or_insert_with(|| {
-                if self.returned {
+                let chosen = |person: usize| match is_sure(person) {
+                    true => self.card_numbers.get(&person).copied(),
                     // As with contacts.
-                    return cards.clone();
-                }
-                (active.iter())
-                    .filter_map(|&at| Some((person_key(at), *self.card_numbers.get(&at)?)))
+                    false => cards.get(&person_key(person)).copied(),
+                };
+                (people.iter())
+                    .filter_map(|&person| Some((person_key(person), chosen(person)?)))
                     .collect()
             });
             expect("names of people", &cards, expected)
@@ -1749,7 +1854,12 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
                 } else {
                     world.home
                 };
-                return Event::Join { donor, joiner: j };
+                let beside = (rng.percent(60)).then(|| random_world_change(rng, world, donor));
+                return Event::Join {
+                    donor,
+                    joiner: j,
+                    beside,
+                };
             }
         }
         // Two owners who do not know of each other's removal are rare otherwise.
@@ -1760,6 +1870,17 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
                 by: world.home,
                 target: device,
             };
+        }
+        // Members can remove their own devices.
+        if let Some((second, whose)) = world.second
+            && rng.percent(3)
+        {
+            let (by, target) = if rng.percent(50) {
+                (whose, second)
+            } else {
+                (second, whose)
+            };
+            return Event::RemoveDevice { by, target };
         }
         match rng.below(100) {
             0..4 if device != world.home => {
@@ -1775,7 +1896,11 @@ fn random_event<'a>(rng: &mut Rng, world: &World<'a, MemFiles<'a>>, old_copies: 
             }
             4..7 if device != world.home => {
                 let by = decider(rng);
-                return Event::RemoveMember { by, target: device };
+                return if rng.percent(25) {
+                    Event::RemoveDevice { by, target: device }
+                } else {
+                    Event::RemoveMember { by, target: device }
+                };
             }
             7..11 if device != world.home && other != device => {
                 return Event::Hostile {
@@ -1988,10 +2113,13 @@ const NAMES: [&str; 9] = [
     "crashes after the commit",
     "crashes before sending",
 ];
-const Y2_NAMES: [&str; 12] = [
+const Y2_NAMES: [&str; 15] = [
     "role changes",
     "mid-run joins",
+    "changes of the donor during a join",
     "members removed",
+    "devices removed",
+    "own devices removed without an owner",
     "removals by another owner",
     "removals by two at the same time",
     "invitations wait for the home",
@@ -2090,10 +2218,21 @@ pub fn run(
     };
     let owner = Some(rng.below(devices));
     let owner = owner.filter(|&owner| owner != home && Some(owner) != unjoined && !old_copies);
+    // Another device of anybody who is there from the beginning.
+    let pair = (rng.below(devices), rng.below(devices));
+    let is_pair = |(second, whose)| {
+        second != whose
+            && second != home
+            && Some(second) != owner
+            && Some(second) != unjoined
+            && Some(whose) != unjoined
+    };
+    let second = Some(pair).filter(|&pair| !old_copies && devices >= 3 && is_pair(pair));
     let mut script = Script {
         devices,
         home,
         owner,
+        second,
         end: *rng.pick(&[End::All, End::Star, End::Line]),
         latest_first: rng.percent(30),
         unjoined,
@@ -2214,6 +2353,7 @@ mod tests {
             latest_first: false,
             unjoined: None,
             owner: None,
+            second: None,
             events,
         };
         let (short, failure) = shorten(&schema, script, |script| {
@@ -2261,6 +2401,7 @@ mod tests {
             latest_first: true,
             unjoined: Some(0),
             owner: None,
+            second: None,
             events: vec![
                 step(Op::Insert),
                 invite(),
@@ -2270,6 +2411,7 @@ mod tests {
                 Event::Join {
                     donor: 1,
                     joiner: 0,
+                    beside: None,
                 },
                 Event::Card(4),
             ],
@@ -2287,6 +2429,7 @@ mod tests {
             latest_first: false,
             unjoined: None,
             owner: None,
+            second: None,
             events: vec![
                 Event::Meet(0, 3),
                 Event::Change {
@@ -2320,6 +2463,7 @@ mod tests {
             latest_first: false,
             unjoined: None,
             owner: None,
+            second: None,
             events: vec![
                 Event::Keep(0),
                 Event::Change {
@@ -2384,6 +2528,7 @@ mod tests {
             latest_first: false,
             unjoined: None,
             owner: None,
+            second: None,
             events: vec![
                 Event::Meet(2, 1),
                 Event::Change {
@@ -2456,6 +2601,7 @@ mod tests {
             latest_first: true,
             unjoined: Some(0),
             owner: None,
+            second: None,
             events: vec![insert(2), Event::Contact(2)],
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
@@ -2474,6 +2620,7 @@ mod tests {
             latest_first: true,
             unjoined: None,
             owner: Some(1),
+            second: None,
             events: vec![
                 Event::Change {
                     device: 2,
@@ -2563,6 +2710,7 @@ mod tests {
             latest_first: true,
             unjoined: None,
             owner: Some(0),
+            second: None,
             events: vec![
                 Event::Contact(2),
                 Event::Meet(0, 2),
@@ -2631,6 +2779,7 @@ mod tests {
             latest_first: false,
             unjoined: None,
             owner: Some(3),
+            second: None,
             events: vec![Event::RemoveMember { by: 3, target: 2 }],
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
@@ -2647,6 +2796,7 @@ mod tests {
             latest_first: true,
             unjoined: None,
             owner: Some(0),
+            second: None,
             events: vec![Event::RemoveMember { by: 0, target: 2 }],
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
@@ -2662,6 +2812,7 @@ mod tests {
             latest_first: false,
             unjoined: Some(2),
             owner: None,
+            second: None,
             events: vec![
                 Event::Invite {
                     by: 1,
@@ -2671,6 +2822,7 @@ mod tests {
                 Event::Join {
                     donor: 1,
                     joiner: 2,
+                    beside: None,
                 },
             ],
         };
@@ -2687,6 +2839,7 @@ mod tests {
             latest_first: true,
             unjoined: None,
             owner: None,
+            second: None,
             events: vec![
                 Event::RemoveMember { by: 0, target: 2 },
                 Event::RemoveMember { by: 0, target: 3 },
@@ -2705,6 +2858,7 @@ mod tests {
             latest_first: true,
             unjoined: Some(2),
             owner: None,
+            second: None,
             events: vec![
                 Event::Invite {
                     by: 4,
@@ -2726,6 +2880,7 @@ mod tests {
                 Event::Join {
                     donor: 4,
                     joiner: 2,
+                    beside: None,
                 },
                 Event::RemoveMember { by: 4, target: 2 },
             ],
@@ -2747,6 +2902,7 @@ mod tests {
             latest_first: true,
             unjoined: None,
             owner: None,
+            second: None,
             events: vec![
                 Event::Contact(0),
                 Event::RemoveMember { by: 0, target: 1 },
@@ -2795,6 +2951,7 @@ mod tests {
             Event::Join {
                 donor: 0,
                 joiner: 5,
+                beside: None,
             },
         ]);
         let script = Script {
@@ -2804,6 +2961,7 @@ mod tests {
             latest_first: false,
             unjoined: Some(5),
             owner: Some(2),
+            second: None,
             events,
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
@@ -2821,6 +2979,7 @@ mod tests {
             latest_first: true,
             unjoined: None,
             owner: None,
+            second: None,
             events: vec![
                 Event::Meet(1, 5),
                 Event::RemoveMember { by: 1, target: 0 },
