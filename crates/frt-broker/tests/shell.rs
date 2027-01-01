@@ -665,6 +665,73 @@ fn the_settings_show_a_way_through_two_apps() {
     assert_eq!(shell.ask("paths"), "[]");
 }
 
+/// The UI service starts with the question, and stores its windows at once. Other apps come and go while
+/// the user reads. Nobody is asked twice about the same page, but again if it is another one.
+#[test]
+fn an_answer_counts_although_something_else_has_changed() {
+    let desk = Desk::new("meanwhile");
+    let broker = desk.open("");
+    // Each package in a file of its own.
+    let pack = |name: &str, version: u64, dbs: &str, sql: &str| {
+        let path = desk.home.pack(name, version, dbs, sql);
+        let own = path.with_file_name(format!("{name}-{version}"));
+        std::fs::rename(path, &own).unwrap();
+        own
+    };
+    // The next page, and how to agree with it.
+    let asked = |shell: &Shell| {
+        let shown = loop {
+            let shown = shell.ask("prompt");
+            if shown.contains("number: ") {
+                break shown;
+            }
+            shell.until("! prompts");
+        };
+        thread::sleep(TOO_EARLY);
+        let number = shown.split_once("number: ").unwrap().1;
+        let number = number.split_once(',').unwrap().0.to_owned();
+        (shown, format!("answer {number} install+0"))
+    };
+    let first = pack("Tasks", 1, DEFINE, QUERY);
+    let shell = thread::scope(|scope| {
+        let installed = scope.spawn(|| broker.install(&first));
+        let shell = desk.shell();
+        let (_, yes) = asked(&shell);
+        assert_eq!(shell.ask("layout windows"), "Ok(())");
+        assert_eq!(shell.ask(&yes), "Ok(Ok)");
+        assert!(installed.join().unwrap().unwrap().is_some());
+        shell
+    });
+    assert_eq!(broker.state().unwrap().layout, b"windows");
+
+    // Another app of a publisher that is known by now.
+    let second = pack("Notes", 1, DEFINE, QUERY);
+    let other = pack("Other", 1, "", "");
+    thread::scope(|scope| {
+        let installed = scope.spawn(|| broker.install(&second));
+        let (_, yes) = asked(&shell);
+        install(&broker, other);
+        assert_eq!(shell.ask(&yes), "Ok(Ok)");
+        assert!(installed.join().unwrap().unwrap().is_some());
+    });
+
+    // Now the page says that there is an older version.
+    let old = pack("Diary", 1, DEFINE, QUERY);
+    let more = DEFINE.replace("title)", "title, archived)");
+    let new = pack("Diary", 2, &more, QUERY);
+    thread::scope(|scope| {
+        let installed = scope.spawn(|| broker.install(&new));
+        let (shown, yes) = asked(&shell);
+        assert!(shown.contains("previous: None"), "{shown}");
+        let diary = install(&broker, old);
+        assert_eq!(shell.ask(&yes), "Ok(Ok)");
+        let (shown, yes) = asked(&shell);
+        assert!(shown.contains("previous: Some(1)"), "{shown}");
+        assert_eq!(shell.ask(&yes), "Ok(Ok)");
+        assert_eq!(installed.join().unwrap().unwrap(), Some(diary));
+    });
+}
+
 /// Both agree and disagree on the page of an app that uses the data of another one.
 #[test]
 fn an_app_is_installed_only_as_the_user_has_chosen() {

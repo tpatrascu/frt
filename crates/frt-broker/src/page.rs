@@ -12,7 +12,7 @@ use crate::flow::{Access, Flows};
 use crate::grants::{AppId, DatabaseId};
 use crate::install::{Choices, Manager};
 use crate::names::{MAX_PATHS, Names, app_name};
-use crate::offer::{Offer, Update};
+use crate::offer::{Offer, Update, stale};
 use crate::proto::GrantChoices;
 use crate::reconcile::store_grant;
 use crate::shell_proto::{Choice, InstallChoice, InstallItem, Prompt, PromptKind, SpaceName};
@@ -21,6 +21,8 @@ use crate::{Broker, flow};
 
 /// For as long as the user takes. The offer keeps its unpacked files until then.
 const LONG: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often an offer is looked at, if something else changes each time.
+const MAX_LOOKS: usize = 8;
 /// Stands for an app that has no number yet. No real one gets there.
 const NEW_APP: AppId = AppId::MAX;
 
@@ -249,24 +251,43 @@ impl Broker {
     ///
     /// This waits for the user, so it needs a thread of its own.
     pub fn install(&self, path: impl AsRef<Path>) -> io::Result<Option<AppId>> {
-        let offer = match self.update(path)? {
+        let mut offer = match self.update(path)? {
             Update::Installed(app) => return Ok(Some(app)),
             Update::Offer(offer) => *offer,
         };
-        let (publisher, name) = (
-            offer.manifest.app.publisher,
-            offer.manifest.app.name.clone(),
-        );
-        let known = self.manage(move |manager| Known::of(manager, &publisher, &name))?;
-        let question = self.ask(prompt(&offer, known)?).ok_or_else(|| {
+        let mut agreed = None;
+        // Something else can change while the user reads. They are asked again only if the page would
+        // be another one.
+        for _ in 0..MAX_LOOKS {
+            let app = &offer.manifest.app;
+            let (publisher, name) = (app.publisher, app.name.clone());
+            let known = self.manage(move |manager| Known::of(manager, &publisher, &name))?;
+            let page = prompt(&offer, known)?;
+            let items = match agreed.take() {
+                Some((shown, items)) if shown == page => items,
+                _ => match self.ask_about(page.clone())? {
+                    Some(items) => items,
+                    None => return offer.decline().map(|()| None),
+                },
+            };
+            let choices = choices(&offer, &items);
+            match self.accept_current(offer, choices)? {
+                Ok(app) => return Ok(Some(app)),
+                Err(old) => offer = self.offer_again(*old)?,
+            }
+            agreed = Some((page, items));
+        }
+        Err(stale())
+    }
+
+    /// `None` if the user does not want it.
+    fn ask_about(&self, page: Prompt) -> io::Result<Option<Vec<InstallChoice>>> {
+        let question = self.ask(page).ok_or_else(|| {
             io::Error::other("nobody can be asked, or there is too much on the page")
         })?;
-        match question.wait(LONG) {
-            Some(Choice::Install { items }) => {
-                let choices = choices(&offer, &items);
-                self.accept(offer, choices).map(Some)
-            }
-            _ => offer.decline().map(|()| None),
-        }
+        Ok(match question.wait(LONG) {
+            Some(Choice::Install { items }) => Some(items),
+            _ => None,
+        })
     }
 }

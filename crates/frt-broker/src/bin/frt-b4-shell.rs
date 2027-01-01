@@ -6,6 +6,7 @@
 //! - `prompt`, `answer NUMBER CHOICE`: with a choice as below
 //! - `visible LAUNCH true|false`, `focus LAUNCH`, `close PANE`
 //! - `apps`, `paths`, `grants APP`, `revoke GRANT`, `start APP`, `stop LAUNCH`
+//! - `layout TEXT`: store the windows
 //! - `exit CODE`, `abort`: end in that way, without an answer
 //!
 //! Each event of the broker is a line that begins with `!`.
@@ -162,6 +163,7 @@ fn command(shell: &Shell, line: &str) -> String {
         ["revoke", grant] => format!("{:?}", shell.revoke(number(grant))),
         ["start", app] => format!("{:?}", shell.start(number(app))),
         ["stop", launch] => format!("{:?}", shell.stop(number(launch))),
+        ["layout", text] => format!("{:?}", shell.set_layout(text.as_bytes().to_vec())),
         ["exit", code] => process::exit(code.parse().unwrap()),
         ["abort"] => process::abort(),
         _ => panic!("unknown command {line:?}"),

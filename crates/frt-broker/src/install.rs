@@ -29,7 +29,7 @@ use crate::{
     flow::{Access, Rights, SpaceKey},
     grants::*,
     names::Names,
-    offer::{Offer, Offers},
+    offer::{Offer, Offers, what_matters},
     pairing::Pairing,
     person::{Person, connection_key},
     pressure::Memory,
@@ -209,7 +209,7 @@ impl Context {
     }
 
     pub fn is_current(&self, offer: &Offer, state: &BrokerState) -> bool {
-        Arc::ptr_eq(&offer.owner, &self.owner) && offer.generation == state.generation
+        Arc::ptr_eq(&offer.owner, &self.owner) && *offer.state == what_matters(state)
     }
 }
 

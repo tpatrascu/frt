@@ -32,7 +32,8 @@ use crate::{
 pub struct Offer {
     pub(crate) stage: StagedPackage,
     pub(crate) owner: Arc<()>,
-    pub(crate) generation: u64,
+    /// What was looked at, see [`what_matters`].
+    pub(crate) state: Box<BrokerState>,
     pub(crate) manifest: Manifest,
     new_publisher: bool,
     pub(crate) previous_version: Option<u64>,
@@ -87,7 +88,7 @@ impl Read for Stoppable<'_> {
     }
 }
 
-fn stale() -> io::Error {
+pub(crate) fn stale() -> io::Error {
     io::Error::other("stale offer")
 }
 
@@ -100,7 +101,16 @@ impl Broker {
         self.examine(offers, offers.unpack(path.as_ref())?)
     }
 
-    pub fn accept(&self, offer: Offer, mut choices: Choices) -> io::Result<AppId> {
+    pub fn accept(&self, offer: Offer, choices: Choices) -> io::Result<AppId> {
+        self.accept_current(offer, choices)?.map_err(|_| stale())
+    }
+
+    /// Gives the offer back if the state has changed since.
+    pub(crate) fn accept_current(
+        &self,
+        offer: Offer,
+        mut choices: Choices,
+    ) -> io::Result<Result<AppId, Box<Offer>>> {
         for (name, default) in &offer.choices.databases {
             choices
                 .databases
@@ -112,11 +122,18 @@ impl Broker {
             let _one = offers.begin()?;
             let state = self.state()?;
             if !offers.context.is_current(&offer, &state) {
-                return Err(stale());
+                return Ok(Err(Box::new(offer)));
             }
             offers.check_choices(&offer, &choices, &state)?;
         }
-        self.finish(offer, choices, false)?.map_err(|_| stale())
+        self.finish(offer, choices, false)
+    }
+
+    /// Look at the same files once more, after the state has changed.
+    pub(crate) fn offer_again(&self, offer: Offer) -> io::Result<Offer> {
+        let offers = self.offers()?;
+        let _one = offers.begin()?;
+        self.examine(offers, offer.stage)
     }
 
     /// Install a non-growing update immediately. New identities and grown needs
@@ -174,6 +191,16 @@ impl Broker {
                 Ok(Err(Box::new(offer)))
             }
         })
+    }
+}
+
+/// The state without what says nothing about apps and their rights. The UI service stores its windows
+/// while the user reads the page of an offer.
+pub(crate) fn what_matters(state: &BrokerState) -> BrokerState {
+    BrokerState {
+        generation: 0,
+        layout: Vec::new(),
+        ..state.clone()
     }
 }
 
@@ -262,7 +289,7 @@ impl Offers {
         }
         let offer = Offer {
             owner: self.context.owner.clone(),
-            generation: state.generation,
+            state: Box::new(what_matters(state)),
             new_publisher: !is_known_publisher(state, key),
             previous_version: installed.map(|i| i.version),
             diff,
