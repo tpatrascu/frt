@@ -147,7 +147,7 @@ pub struct LogEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limit {
     pub count: usize,
-    /// For all encoded payloads together.
+    /// For everything together that is encoded.
     pub bytes: usize,
 }
 
@@ -244,7 +244,8 @@ pub trait Tx {
     /// All own payloads without a place in the log, by number.
     fn outbox(&self) -> Result<Vec<OutboxEntry>>;
 
-    /// Entries of the log, beginning with the number `from`.
+    /// Entries of the log, beginning with the number `from`. Their proofs count for the bytes of the
+    /// limit too, because one can be much larger than what it proves.
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>>;
 
     /// The number of the last change that was taken from each device.

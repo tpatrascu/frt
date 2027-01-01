@@ -401,6 +401,12 @@ fn rows_and_records_are_written_together() {
         assert_eq!(tx.log(2, Limit::count(1)).unwrap(), [entry(2)]);
         assert_eq!(tx.log(4, Limit::count(9)).unwrap(), []);
         assert_eq!(tx.log(1, Limit::count(0)).unwrap(), []);
+        // The first one always comes. The proofs count as well.
+        let one = entry(1).payload.encoded_len() + 64;
+        for (bytes, count) in [(0, 1), (2 * one - 1, 1), (2 * one, 2)] {
+            let limit = Limit { count: 9, bytes };
+            assert_eq!(tx.log(1, limit).unwrap().len(), count, "{bytes}");
+        }
 
         // Whatever is not mentioned stays.
         tx.write(&[], &Records::default()).unwrap();

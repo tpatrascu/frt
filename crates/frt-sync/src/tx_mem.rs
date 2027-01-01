@@ -158,7 +158,8 @@ impl Tx for MemTx<'_> {
         let mut entries = Vec::new();
         let mut bytes = 0;
         for entry in self.log.range(from..).map(|(_, entry)| entry) {
-            let len = entry.payload.encoded_len();
+            let proof = entry.order_sig.as_ref().map_or(0, Vec::len);
+            let len = entry.payload.encoded_len() + proof;
             if !limit.fits(entries.len(), bytes, len) {
                 break;
             }

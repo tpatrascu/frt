@@ -994,6 +994,47 @@ fn changes_to_long_rows_are_all_ordered_at_once() {
     assert_eq!(world.meta(bob).stopped, None);
 }
 
+/// Each envelope of Ana repeats a long change, and brings a tiny one that is new. So each log entry
+/// has a proof of 2 MB.
+#[test]
+fn large_proofs_of_small_changes_are_read_in_parts() {
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let ana_secret = secret_of(ana);
+    let (key, schema) = (epoch1_key(), schema());
+    let mut world = in_memory(&schema);
+    world.connect(home, ana);
+    world.settle().unwrap();
+    let long = LogPayload::Data(change(vec![insert(1, &"x".repeat(2_000_000))])).encode();
+    for id in 1..=12 {
+        // The home has the first one already, and does not look at it again.
+        let tiny = LogPayload::Data(change(vec![insert(id + 1, "y")])).encode();
+        let items = [long.clone(), tiny];
+        let env = Envelope::seal(7, 1, &key, &ana_secret, id, &items).unwrap();
+        let message = Message::Changes(Changes {
+            space_tag: space_tag(&key, 7),
+            envelopes: vec![env],
+        });
+        answers(&mut world, ana, home, message);
+    }
+    assert_eq!(world.meta(home).log_number, 13);
+
+    let limit = Limit {
+        bytes: 2 * MESSAGE_LIMIT.bytes,
+        ..MESSAGE_LIMIT
+    };
+    let read = world.txs[index(home)].log(1, limit).unwrap();
+    let bytes = |entry: &LogEntry| {
+        let proof = entry.order_sig.as_ref().map_or(0, Vec::len);
+        entry.payload.encoded_len() + proof
+    };
+    let all: usize = read.iter().map(bytes).sum();
+    assert!(all <= limit.bytes, "{all}");
+    // Bob gets them all nevertheless.
+    world.connect(home, bob);
+    world.settle().unwrap();
+    assert_eq!(world.meta(bob).log_hash, world.meta(home).log_hash);
+}
+
 /// Whoever gets something with a gap says at once what it has, so that nothing waits for the next
 /// contact.
 #[test]

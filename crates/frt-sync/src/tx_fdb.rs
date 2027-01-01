@@ -109,6 +109,7 @@ struct OwnTables {
 }
 
 const LOG_PAYLOAD: usize = 6;
+const LOG_ORDER_SIG: usize = 9;
 /// `(author, number, last, bytes)`
 const CARRIED_ABOUT: [usize; 4] = [1, 2, 3, 4];
 const OUTBOX_EFFECT: usize = 3;
@@ -1480,10 +1481,11 @@ impl Tx for FdbTx<'_> {
 
         let (mut count, mut bytes) = (0, 0);
         let rows = self.own_rows(self.store.own.log, from, |row| {
-            let len = match &row[LOG_PAYLOAD] {
-                VarBytes(payload) => payload.len(),
+            let len = |column: usize| match &row[column] {
+                VarBytes(bytes) => bytes.len(),
                 _ => 0,
             };
+            let len = len(LOG_PAYLOAD) + len(LOG_ORDER_SIG);
             let fits = limit.fits(count, bytes, len);
             count += 1;
             bytes = bytes.saturating_add(len);

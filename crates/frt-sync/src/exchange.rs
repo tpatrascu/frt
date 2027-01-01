@@ -1681,7 +1681,13 @@ impl Session {
         max_epoch: u64,
     ) -> Result<Option<Message>> {
         let first = after_log_number + 1;
-        let stored = tx.log(first, MESSAGE_LIMIT)?;
+        // A proof has about the size of what it proves, so this is enough for a full message. An
+        // envelope can also bring little that is new. Then its proof is much larger.
+        let limit = Limit {
+            bytes: 2 * MESSAGE_LIMIT.bytes,
+            ..MESSAGE_LIMIT
+        };
+        let stored = tx.log(first, limit)?;
         if stored.is_empty() || stored[0].number > first {
             return Ok(None);
         }
