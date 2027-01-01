@@ -33,9 +33,9 @@ use frt_broker::proto::broker::{
 };
 use frt_broker::proto::store_control::{Call as StoreControlCall, Reply as StoreControlReply};
 use frt_broker::proto::{
-    AppLimits, AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, GrantChoices,
-    GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp, NetworkRecord,
-    PublisherRecord, StoreControlAddAppReply, StoredTableGrant,
+    AppLimits, AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, GivenName,
+    GrantChoices, GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp, NetworkRecord,
+    OwnName, PublisherRecord, StoreControlAddAppReply, StoredTableGrant,
 };
 use frt_broker::serve::{BrokerLoop, InitialBrokerState};
 use frt_broker::state::{
@@ -269,6 +269,14 @@ fn rich_sample_state() -> BrokerState {
             announce: false,
             entered: Some("203.0.113.9:4000".into()),
         },
+        me: Some(OwnName {
+            name: "Ana".into(),
+            number: 7,
+        }),
+        people: vec![GivenName {
+            person: key32(30),
+            name: "Bob".into(),
+        }],
         layout: Vec::new(),
     }
 }
@@ -828,6 +836,22 @@ fn random_state_decoder_inputs_never_panic_or_pass() {
                 assert!(decode_state_bytes(&buf).is_err());
             }
         }
+    }
+}
+
+#[test]
+fn names_in_the_state_are_as_others_may_see_them() {
+    let good = rich_sample_state();
+    assert!(validate_state(&good).is_ok());
+    let mut twice = good.clone();
+    twice.people.extend(good.people.clone());
+    let mut mine = good.clone();
+    mine.me.as_mut().unwrap().name = "a\nb".into();
+    let mut given = good;
+    given.people[0].name = String::new();
+    for state in [twice, mine, given] {
+        let checked = validate_state(&state);
+        assert!(matches!(checked, Err(StateError::InvalidState(_))));
     }
 }
 

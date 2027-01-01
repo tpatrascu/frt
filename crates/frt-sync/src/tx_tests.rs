@@ -12,15 +12,16 @@ use crate::apply::{Outcome, apply_change};
 use crate::change::Change;
 use crate::contact::Contact;
 use crate::crypto::{
-    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonKey, PersonSecret,
-    Signature, SpaceTag, space_tag,
+    ConnectionKey, ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, Nonce, PersonKey,
+    PersonSecret, Signature, SpaceTag, space_tag,
 };
-use crate::envelope::HomeCheckpoint;
+use crate::envelope::{Envelope, HomeCheckpoint};
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
 use crate::message::RemovedNotice;
+use crate::names::{Name, PersonCard};
 use crate::rows::Rows;
 use crate::schema::{
     Column, ColumnNo, ColumnType, IndexNo, MAX_INDEX_ENTRY_BYTES, Schema, Table, TableNo,
@@ -107,6 +108,7 @@ fn meta(next_number: u64) -> Meta {
     Meta {
         home: DeviceKey([255; 32]),
         term: 1,
+        name: (next_number > 3).then(|| Name::new("Kitchen").unwrap()),
         epoch: 1,
         epoch_tag: SpaceTag([6; 32]),
         next_number,
@@ -184,6 +186,10 @@ fn start() -> (Vec<RowChange>, Records) {
         contacts: [2, 3]
             .map(|n| (contact(n, 1).device(), Some(contact(n, 1))))
             .into(),
+        cards: [2, 3].map(|n| (card(n, 1).person, Some(card(n, 1)))).into(),
+        carried: [(1, 2), (3, 1)]
+            .map(|(number, count)| ((dev.public(), number), Some(envelope(number, count))))
+            .into(),
         refused: BTreeMap::new(),
     };
     (rows, records)
@@ -191,6 +197,24 @@ fn start() -> (Vec<RowChange>, Records) {
 
 fn new_key(fill: u8) -> (SpaceTag, EpochKey) {
     (SpaceTag([fill; 32]), EpochKey::from_bytes([fill; 32]))
+}
+
+fn envelope(number: u64, count: u64) -> Envelope {
+    let items: Vec<_> = (0..count).map(|id| payload(id).encode()).collect();
+    let mut envelope = Envelope::seal(
+        SPACE,
+        1,
+        &EpochKey::from_bytes([0x33; 32]),
+        &DeviceSecret::from_seed([2; 32]),
+        number,
+        &items,
+    )
+    .unwrap();
+    // Otherwise it would be another one each time.
+    envelope.nonce = Nonce([number as u8; 24]);
+    envelope.sig = Signature([number as u8; 64]);
+    envelope.body.fill(count as u8);
+    envelope
 }
 
 fn notice(by: u8) -> RemovedNotice {
@@ -207,6 +231,11 @@ fn contact(device: u8, number: u64) -> Contact {
         number,
     )
     .unwrap()
+}
+
+fn card(person: u8, number: u64) -> PersonCard {
+    let person = PersonSecret::from_seed([person; 32]);
+    PersonCard::sign(&person, Name::new("Ana").unwrap(), number)
 }
 
 /// Whatever [`Tx`] can tell about the tasks 1 to 4 and the records.
@@ -230,6 +259,8 @@ type ForOthers = (
     BTreeMap<DeviceKey, RemovedNotice>,
     BTreeMap<DeviceKey, ConnectionKey>,
     BTreeMap<DeviceKey, Contact>,
+    BTreeMap<PersonKey, PersonCard>,
+    BTreeMap<(DeviceKey, u64), Option<Envelope>>,
 );
 
 fn content(tx: &dyn Tx) -> Result<Content> {
@@ -255,6 +286,16 @@ fn content(tx: &dyn Tx) -> Result<Content> {
             tx.removals()?,
             tx.removed_keys()?,
             tx.contacts()?,
+            tx.cards()?,
+            (tx.carried()?.into_iter())
+                .map(|((author, number), about)| {
+                    let envelope = tx.carried_envelope(author, number)?;
+                    let kept = envelope.as_ref().unwrap();
+                    assert_eq!(about.last, kept.last_number());
+                    assert_eq!(about.bytes, kept.encoded_len() as u64);
+                    Ok(((author, number), envelope))
+                })
+                .collect::<Result<_>>()?,
         ),
     ))
 }
@@ -293,6 +334,15 @@ fn rows_and_records_are_written_together() {
             contacts: BTreeMap::from([
                 (contact(2, 1).device(), None),
                 (contact(3, 2).device(), Some(contact(3, 2))),
+            ]),
+            cards: BTreeMap::from([
+                (card(2, 1).person, None),
+                (card(3, 2).person, Some(card(3, 2))),
+            ]),
+            carried: BTreeMap::from([
+                ((dev.public(), 1), None),
+                ((dev.public(), 3), Some(envelope(3, 4))),
+                ((dev_key(9), 7), Some(envelope(7, 1))),
             ]),
             ..Records::default()
         };
@@ -333,6 +383,11 @@ fn rows_and_records_are_written_together() {
                 BTreeMap::from([(dev.public(), notice(4))]),
                 BTreeMap::from([(dev.public(), contact(2, 1).cert.connection)]),
                 BTreeMap::from([(contact(3, 2).device(), contact(3, 2))]),
+                BTreeMap::from([(card(3, 2).person, card(3, 2))]),
+                BTreeMap::from([
+                    ((dev.public(), 3), Some(envelope(3, 4))),
+                    ((dev_key(9), 7), Some(envelope(7, 1))),
+                ]),
             ),
         );
         assert_eq!(content(tx).unwrap(), expected);

@@ -11,6 +11,7 @@ use frt_sync::decide::{Signed, Wish, admitting};
 use frt_sync::governance::{Role, SignedGovOp};
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::RemovedNotice;
+use frt_sync::names::Name;
 
 use crate::person::Person;
 use crate::proto::Wish as Sent;
@@ -39,6 +40,9 @@ impl From<&Wish> for Sent {
             Wish::RemoveDevice { person, device } => Sent::RemoveDevice {
                 person: person.0.to_vec(),
                 device: device.0.to_vec(),
+            },
+            Wish::SetSpaceName { name } => Sent::SetSpaceName {
+                name: name.to_string(),
             },
         }
     }
@@ -84,6 +88,9 @@ impl TryFrom<Sent> for Wish {
             } => Wish::RemoveDevice {
                 person: person(&who)?,
                 device: DeviceKey(key(&device)?),
+            },
+            Sent::SetSpaceName { name } => Wish::SetSpaceName {
+                name: Name::new(&name).map_err(|err| err.to_string())?,
             },
         })
     }

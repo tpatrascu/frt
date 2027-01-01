@@ -398,7 +398,7 @@ impl There {
         let seed = [9; 32];
         let person = PersonSecret::from_seed([1; 32]);
         let cert = DeviceCert::for_device(&person, &DeviceSecret::from_seed(seed)).encode();
-        let opened = control.open(open_file(schema), Secret32(seed), cert);
+        let opened = control.open(open_file(schema), Secret32(seed), cert, None);
         let opened = opened.unwrap();
         assert!(matches!(opened, StoreControlOpenReply::Ok), "{opened:?}");
         Self {

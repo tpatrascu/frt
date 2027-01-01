@@ -28,6 +28,8 @@ record PersonName {
     key: bytes,
     text: text,
     by: NamedBy,
+    // Somebody else in the space is called the same, so only the key shows who it is.
+    same: bool,
 }
 
 // A way for data that did not exist before.

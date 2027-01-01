@@ -1,7 +1,8 @@
 //! Names in the words of the UI service, and how they fit into one message.
 //!
-//! Until [Y4](../../../plans/sync_y4_plan.md) brings names for people and spaces, a short form of their
-//! number stands for them.
+//! A short form of its number stands for a space that its owners have not named. The same holds for a
+//! person without a name. Names are only claims, so two of them can be the same. Then the number of the
+//! space is there too, and the UI service shows a part of the key of a person.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +10,7 @@ use frt_ipc::wire::EncodeError;
 use frt_ipc::{Encoder, MAX_PAYLOAD_BYTES};
 use frt_package::format_hex_32;
 use frt_sync::crypto::PersonKey;
+use frt_sync::names::Name;
 
 use crate::flow::{SpaceKey, Way};
 use crate::grants::{AppId, DatabaseId};
@@ -42,7 +44,7 @@ pub fn app_name(id: u64, name: &str) -> AppName {
     }
 }
 
-/// Of a space in this database.
+/// Of a space in this database that has no name.
 pub fn space_name(database: &str, id: u64) -> SpaceName {
     let number = format!(" {:08x}", id >> 32);
     let mut text = database.to_owned();
@@ -59,31 +61,106 @@ pub fn person_name(key: &PersonKey) -> PersonName {
         key: key.0.to_vec(),
         text: format_hex_32(&key.0)[..8].to_owned(),
         by: NamedBy::Itself,
+        same: false,
     }
 }
 
-/// What the user calls the apps and databases.
+/// What a space and its members are called by themselves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpaceNames {
+    pub name: Option<Name>,
+    pub people: BTreeMap<PersonKey, Option<Name>>,
+}
+
+/// What everything is called.
 #[derive(Debug, Default)]
 pub struct Names {
     pub apps: BTreeMap<AppId, String>,
     pub databases: BTreeMap<DatabaseId, String>,
+    pub spaces: BTreeMap<SpaceKey, SpaceNames>,
+    /// What the user calls others.
+    pub people: BTreeMap<PersonKey, String>,
+}
+
+/// Names that differ only in this look the same to somebody in a hurry.
+fn looks(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 impl Names {
-    fn space(&self, (database, number): SpaceKey) -> SpaceName {
-        let name = self.databases.get(&database);
-        space_name(name.map_or("?", String::as_str), number)
+    /// If another space here has the same name, the number is there too.
+    pub fn space(&self, key: SpaceKey) -> SpaceName {
+        let (database, id) = key;
+        let named = |key| self.spaces.get(key).and_then(|space| space.name.as_ref());
+        let Some(name) = named(&key) else {
+            let name = self.databases.get(&database);
+            return space_name(name.map_or("?", String::as_str), id);
+        };
+        let look = looks(name.as_str());
+        let mut others = self.spaces.keys().filter(|&other| *other != key);
+        let is_same = others.any(|other| named(other).is_some_and(|n| looks(n.as_str()) == look));
+        let text = if is_same {
+            space_name(name.as_str(), id).text
+        } else {
+            name.to_string()
+        };
+        SpaceName {
+            id,
+            text,
+            by: NamedBy::Owner,
+        }
+    }
+
+    /// Without looking at the others in the space.
+    fn person_alone(&self, space: &SpaceKey, key: &PersonKey) -> PersonName {
+        let named = |text: String, by| PersonName {
+            key: key.0.to_vec(),
+            text,
+            by,
+            same: false,
+        };
+        if let Some(given) = self.people.get(key) {
+            return named(given.clone(), NamedBy::User);
+        }
+        let people = self.spaces.get(space).map(|space| &space.people);
+        match people.and_then(|people| people.get(key)?.as_ref()) {
+            Some(name) => named(name.to_string(), NamedBy::Itself),
+            None => person_name(key),
+        }
+    }
+
+    /// The members of a space.
+    pub fn members(&self, space: SpaceKey) -> Vec<PersonName> {
+        let people = self.spaces.get(&space).map(|space| &space.people);
+        let keys = people.into_iter().flat_map(BTreeMap::keys);
+        let mut all: Vec<_> = keys.map(|key| self.person_alone(&space, key)).collect();
+        let mut counts = BTreeMap::new();
+        for person in &all {
+            *counts.entry(looks(&person.text)).or_insert(0) += 1;
+        }
+        for person in &mut all {
+            person.same = counts[&looks(&person.text)] > 1;
+        }
+        all
     }
 
     /// In the words of the UI service.
     pub fn path(&self, way: &Way<'_>) -> Path {
         let app = |id: &AppId| app_name(*id, self.apps.get(id).map_or("?", String::as_str));
+        let members = self.members(way.to);
+        let person = |key: &PersonKey| {
+            let known = members.iter().find(|one| one.key == key.0);
+            known.map_or_else(|| self.person_alone(&way.to, key), PersonName::clone)
+        };
         let shown = way.seen_by.iter().take(MAX_PEOPLE);
         Path {
             from: self.space(way.from),
             to: self.space(way.to),
             through: way.through.iter().map(app).collect(),
-            seen_by: shown.map(person_name).collect(),
+            seen_by: shown.map(person).collect(),
             more: way.seen_by.len().saturating_sub(MAX_PEOPLE) as u32,
         }
     }
@@ -246,6 +323,7 @@ mod tests {
             key: vec![key; 32],
             text: long(),
             by: NamedBy::Itself,
+            same: false,
         };
         Path {
             from: space(1),
@@ -289,6 +367,69 @@ mod tests {
         assert_eq!(name.text.chars().count(), MAX_NAME);
         assert!(name.text.ends_with("x… 12345678"), "{}", name.text);
         assert_eq!(person_name(&PersonKey([0xab; 32])).text, "abababab");
+    }
+
+    #[test]
+    fn names_that_look_the_same_say_so() {
+        fn name(text: &str) -> Option<Name> {
+            Name::new(text).ok()
+        }
+        let key = |n| PersonKey([n; 32]);
+        let space = |text, people: &[(u8, Option<&str>)]| SpaceNames {
+            name: text,
+            people: (people.iter())
+                .map(|&(n, text)| (key(n), text.and_then(name)))
+                .collect(),
+        };
+        let db = [7; 32];
+        let people = [
+            (1, Some("Ana")),
+            (2, Some("Eva")),
+            (3, Some("eva")),
+            (4, None),
+            (5, Some("Bob")),
+        ];
+        let mut names = Names {
+            databases: BTreeMap::from([(db, "tasks".into())]),
+            spaces: BTreeMap::from([
+                ((db, 1 << 32), space(name("Kitchen"), &people)),
+                ((db, 2 << 32), space(None, &[(2, Some("Eva"))])),
+                ((db, 3 << 32), space(name("Garden"), &[])),
+                (([8; 32], 4 << 32), space(name("garden"), &[])),
+            ]),
+            ..Names::default()
+        };
+        let shown = |names: &Names, id: u64| {
+            let space = names.space((db, id << 32));
+            (space.text, space.by)
+        };
+        assert_eq!(shown(&names, 1), ("Kitchen".into(), NamedBy::Owner));
+        assert_eq!(shown(&names, 2), ("tasks 00000002".into(), NamedBy::Itself));
+        let garden = "Garden 00000003".to_string();
+        assert_eq!(shown(&names, 3), (garden, NamedBy::Owner));
+
+        let people = |names: &Names, id: u64| -> Vec<_> {
+            let all = names.members((db, id << 32)).into_iter();
+            all.map(|one| (one.text, one.by == NamedBy::User, one.same))
+                .collect()
+        };
+        let own = |text: &str| (text.to_string(), false, false);
+        let twice = |text: &str| (text.to_string(), false, true);
+        let all = [own("Ana"), twice("Eva"), twice("eva"), own("04040404")];
+        assert_eq!(people(&names, 1)[..4], all);
+        assert_eq!(people(&names, 2), [own("Eva")]);
+        // Bob calls himself like somebody whom the user has named.
+        names.people.insert(key(1), "Bob".into());
+        names.people.insert(key(3), "Eva's sister".into());
+        let given = |text: &str, same| (text.to_string(), true, same);
+        let all = [
+            given("Bob", true),
+            own("Eva"),
+            given("Eva's sister", false),
+            own("04040404"),
+            twice("Bob"),
+        ];
+        assert_eq!(people(&names, 1), all);
     }
 
     #[test]

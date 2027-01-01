@@ -1652,6 +1652,22 @@ impl Tx for ExchangeTx<'_> {
         self.tx.contacts()
     }
 
+    fn cards(&self) -> SyncResult<BTreeMap<PersonKey, frt_sync::names::PersonCard>> {
+        self.tx.cards()
+    }
+
+    fn carried(&self) -> SyncResult<BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
+        self.tx.carried()
+    }
+
+    fn carried_envelope(
+        &self,
+        author: DeviceKey,
+        number: u64,
+    ) -> SyncResult<Option<frt_sync::envelope::Envelope>> {
+        self.tx.carried_envelope(author, number)
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> SyncResult<()> {
         self.own.save(difference, || {
             self.own.attempt(Mutation::Message)?;

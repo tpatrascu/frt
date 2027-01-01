@@ -112,7 +112,7 @@ frt/crates/
 **New tables,** all with `space` in front:
 
 ```sql
-frt_carried (space, device, number, envelope)        -- changes of others that have no place in the log yet
+frt_carried (space, author, number, last, bytes, envelope) -- changes of others that have no place in the log yet
 frt_receipt (space, device, log_number, round, sig)  -- the newest of each device
 frt_terms   (space, term, home, after_number, record) -- which home gave out which numbers
 frt_not_applied (space, device, number)              -- did not apply, until its author has confirmed it

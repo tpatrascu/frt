@@ -410,6 +410,7 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         schema: files.file("schema.sql", SCHEMA),
         device_seed: Secret32([9; 32]),
         cert,
+        card: None,
     };
     let person = PersonSecret::from_seed([1; 32]);
     let cert =

@@ -169,6 +169,12 @@ impl Envelope {
         Hash(hasher.finalize().into())
     }
 
+    /// The device sequence number of the last payload.
+    pub fn last_number(&self) -> u64 {
+        let more = u64::from(self.count).saturating_sub(1);
+        self.number.saturating_add(more)
+    }
+
     pub fn encoded_len(&self) -> usize {
         4 + ENVELOPE_HEADER_LEN + 4 + self.body.len() + 64
     }

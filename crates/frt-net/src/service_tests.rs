@@ -337,6 +337,7 @@ fn have(from: u8, log_number: u64) -> Vec<u8> {
         checkpoint: None,
         seen: BTreeMap::new(),
         contacts: BTreeMap::new(),
+        cards: BTreeMap::new(),
     };
     WireMessage::sign(&device(from), Message::Have(have)).encode()
 }

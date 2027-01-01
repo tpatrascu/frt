@@ -164,6 +164,7 @@ impl Kept {
         let mut meta = self.meta.clone().unwrap_or(Meta {
             home: DeviceKey::from_u64_id(rng.next()),
             term: 1,
+            name: None,
             epoch: 1,
             epoch_tag: SpaceTag([1; 32]),
             next_number: 1,

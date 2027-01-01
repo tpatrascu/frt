@@ -23,7 +23,7 @@
 
 use std::fmt;
 
-use crate::crypto::DeviceKey;
+use crate::crypto::{DeviceKey, PersonKey};
 use crate::schema::{ColumnNo, Schema, Table, TableNo};
 use crate::tx::RowChange;
 use crate::value::{Key, Row, Value};
@@ -128,6 +128,10 @@ pub enum Malformed {
     ForbiddenAddress,
     /// The text of an invitation was changed or is not complete.
     WrongChecksum,
+    /// A text that cannot be a [`Name`](crate::names::Name).
+    WrongName,
+    /// A person appears twice or in the wrong order.
+    PersonOrder(PersonKey),
 }
 
 impl fmt::Display for Malformed {

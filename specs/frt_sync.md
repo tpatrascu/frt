@@ -42,6 +42,11 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 
 **Names (Y4).** People choose their own name. It travels as a card that is signed with the key of the person, and the card with the highest number counts. A name is only a claim, so each user can give another person a different one, which only this user sees and which counts more. An owner names the space, with an entry in the log.
 
+- **The broker signs the card,** because it has the key of the person. It gives the card to each store, and a store cannot make one. The number is the Unix time, or one more than the last number if that is higher.
+- **The card travels like a contact:** any member passes it on, with up to 64 in a message. Somebody who joins sends it with the request, so the others know the name from the first moment.
+- **At most 64 characters,** without control characters, line ends, invisible characters, and characters that change the direction of writing. A device refuses a message with any other name.
+- **Two people can have the same name.** Then the UI service also shows a part of the key. If two spaces on a computer have the same name, it also shows a part of their number.
+
 ## 4. Keys
 
 Contents are encrypted with a key that all devices of a space know. It has a number, the **epoch**. Whenever a member or device is removed, the device that decides creates a new key and gives it to the home. Each remaining device gets it encrypted for that device only (HPKE), from anybody who has it.
@@ -78,7 +83,8 @@ When two devices connect, each says what it has. Each then sends what the other 
 Have  { space, epoch,
         log:  (term, number, hash),         // ordered changes: complete up to here
         seen: [device -> number],           // all other messages: complete up to here, per author
-        contacts: [device -> number] }      // where each device can be reached, as far as known
+        contacts: [device -> number],       // where each device can be reached, as far as known
+        cards: [person -> number] }         // what each person wants to be called, as far as known
 Send  { envelopes, log entries }
 Need  { object hash, range }
 ```
@@ -91,13 +97,20 @@ Need  { object hash, range }
 
 In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
-**Any member's device can pass on messages of others (Y4).** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. Until Y4, the home takes changes only from their author. For contacts, passing on is built, with up to 32 in a message.
+**Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. Contacts are passed on in the same way, with up to 32 in a message.
 
-**Changes of others are kept until they are in the log (Y4),** so that they reach the home even if their author leaves right away. The limits are 64 MB per space and 16 MB per author. Beyond them, a change is passed on to connected partners, but not kept. After a change of the epoch, kept changes with the old key are deleted, and their author encrypts them again.
+**Changes of others are kept until they are in the log,** in `frt_carried`, so that they reach the home even if their author leaves right away.
+
+- **Without a gap:** a device keeps only what continues the log and what it already has of this author. So one number per author in `Have.seen` says everything.
+- **Only what the home can take:** the device checks the signature of the author and opens the envelope, which it keeps as it came. So nobody can use others to send garbage to the home.
+- **Limits:** 64 MB per space and 16 MB per author. Beyond them, a change goes straight to the home if that is connected, and is not kept. New changes count for the rate limit of their author too, whoever brings them.
+- **After a change of the epoch,** kept changes with the old key are deleted, and their author encrypts them again.
+- **A removal waits for its author.** The home needs its key, which only the author gives to it. So others carry neither the removal nor what its author did after it.
+- **While the home is connected,** a device tells only the home of new changes. Once the home is gone, it tells all others.
 
 **A removal in the log names the tag of its new key.** A device takes a key only if it has this tag, so it does not matter who sends it. The one who decides keeps the key in the transaction of the removal, and gives it to the home together with the removal. The home orders the removal only when it has the key. From then on, whoever sees in a `Have` that a partner lacks the key of the next epoch sends it, also after weeks. If two people remove somebody at the same time, there are two epochs, one after the other.
 
-**A device asks only if it has nothing to send.** Whatever it sends makes the other one speak again. Two devices that ask and answer at the same time could go on forever.
+**A device asks only if it has nothing to send.** Whatever it sends makes the other one speak again. Two devices that ask and answer at the same time could go on forever. For changes that others carry, it also asks while it sends, because both can lack something. But it does not repeat the same question to the same partner within a second.
 
 ### 5.2 Who connects to whom
 
@@ -150,7 +163,7 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
+frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
 frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
@@ -164,10 +177,10 @@ frt_removed_keys (space, device, connection)                        -- who comes
 frt_refused (space, number, reason)                                 -- own changes that finally did not apply
 frt_contacts (space, device, contact)                               -- where each device can be reached
 frt_receipt (space, device, log_number, round, sig)                 -- newest signed receipt of each device (Y4)
-frt_carried (space, device, number, envelope)                       -- changes of others that are not in the log yet (Y4)
+frt_carried (space, author, number, last, bytes, envelope)          -- changes of others that are not in the log yet
 frt_terms   (space, term, home, after_number, record)               -- which home gave out which numbers (Y4)
 frt_not_applied (space, device, number)                             -- did not apply, until the author has confirmed the entry (Y4)
-frt_cards   (space, person_key, name, number, sig)                  -- names that people have chosen (Y4)
+frt_cards   (space, person, card)                                   -- names that people have chosen
 ```
 
 ### 6.2 The home

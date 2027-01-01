@@ -98,6 +98,18 @@ record NetworkRecord {
     entered: text?,
 }
 
+// What the user wants to be called. Others believe the card with the highest number.
+record OwnName {
+    name: text,
+    number: u64,
+}
+
+// What the user calls somebody else. Nobody else hears of it.
+record GivenName {
+    person: bytes32,
+    name: text,
+}
+
 record BrokerState {
     generation: u64,
     next_app_id: u64,
@@ -107,6 +119,8 @@ record BrokerState {
     databases: [DatabaseRecord],
     grants: [GrantRecord],
     network: NetworkRecord,
+    me: OwnName?,
+    people: [GivenName],
     layout: bytes,
 }
 
@@ -118,6 +132,8 @@ record BrokerState {
 record MemberRecord {
     person: bytes32,
     role: u8,
+    // What the person wants to be called.
+    name: text?,
     // Those that were not removed.
     devices: [bytes32],
 }
@@ -126,6 +142,8 @@ record MemberRecord {
 record SpaceRecord {
     database: bytes32,
     space: u64,
+    // What its owners call it.
+    name: text?,
     members: [MemberRecord],
     // Until when somebody may still come with an invitation, in Unix seconds. It can be over.
     invited_until: u64?,
@@ -216,6 +234,7 @@ union Wish {
     RemoveMember(person: bytes),
     AddDevice(cert: bytes),
     RemoveDevice(person: bytes, device: bytes),
+    SetSpaceName(name: text),
 }
 
 record DeviceRecord {
@@ -227,6 +246,7 @@ record DeviceRecord {
 
 // See `SpaceState` in frt-store. The lists contain only the last ones if there are very many.
 record SpaceStateRecord {
+    name: text?,
     own_last: u64,
     confirmed_through: u64,
     blocked: [u64],
@@ -260,8 +280,8 @@ interface StoreControl @1 {
     AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
     Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
     // `cert` is the DeviceCert of frt-sync: the person has signed that this device is theirs. The store
-    // never gets the key of the person.
-    Open(schema: handle<file>, device_seed: secret32, cert: bytes) -> Ok | Refused(reason: text)
+    // never gets the key of the person. `card` is the PersonCard, if the user has chosen a name.
+    Open(schema: handle<file>, device_seed: secret32, cert: bytes, card: bytes?) -> Ok | Refused(reason: text)
     CreateSpace(space: u64) -> Ok | Refused(reason: text)
     // The first half of a decision. The store says what is missing for the signature: the number of
     // the change, the tag of the new epoch, and which devices are told that they were removed. The
@@ -303,12 +323,14 @@ interface StoreControl @1 {
     SpaceState(space: u64) -> State(state: SpaceStateRecord) | Refused(reason: text)
     // Whether anybody sees an app of this database. Then others hear of changes at once.
     SetVisible(visible: bool)
+    // The user has chosen another name. This is the new PersonCard.
+    SetCard(card: bytes) -> Ok | Refused(reason: text)
 
     event ChannelClosed(number: u64)
     // The members of a space: when the store opens, and after each change. A long list comes in
     // several events. A person whose devices are in two of them is in both. With `removed`, somebody
     // has removed this computer from the space. The store forgets that when it closes.
-    event Members(space: u64, first: bool, members: [MemberRecord], last: bool, invited_until: u64?, removed: bool)
+    event Members(space: u64, name: text?, first: bool, members: [MemberRecord], last: bool, invited_until: u64?, removed: bool)
     // `SpaceState` is different now. Comes again only after somebody has asked for it.
     event SpaceChanged(space: u64)
     // Somebody else has sent something for this database, so it is in use.

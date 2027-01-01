@@ -104,6 +104,7 @@ pub(crate) fn name(message: &Message) -> String {
         Message::JoinResponse(_) => "answer to a join".into(),
         Message::RemovedNotice(_) => "is removed".into(),
         Message::Contacts(_) => "addresses".into(),
+        Message::Cards(_) => "names".into(),
         Message::SnapshotRequest(_) => "asks for a copy".into(),
         Message::SnapshotPart(_) => "part of a copy".into(),
         Message::Preview(_) => "what the space is".into(),
@@ -123,7 +124,7 @@ fn content(message: &WireMessage) -> [u8; 32] {
             let have = (
                 (have.term, have.epoch, have.log_number),
                 (have.log_hash, have.row_hash),
-                (&have.seen, &have.contacts),
+                (&have.seen, &have.contacts, &have.cards),
             );
             _ = write!(Text(&mut bytes), "{have:?}");
         }

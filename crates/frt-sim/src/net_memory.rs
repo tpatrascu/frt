@@ -276,6 +276,7 @@ impl Memory {
             .map(|(person, role)| Member {
                 person,
                 role,
+                name: None,
                 devices: vec![],
             })
             .collect();
@@ -358,6 +359,7 @@ impl Memory {
         let known = &self.run().known[&space];
         let event = SyncEvent::Members {
             space,
+            name: None,
             members: known.members.clone(),
             invited_until: known.invited_until,
             is_removed: known.is_removed,
@@ -489,8 +491,9 @@ impl Memory {
                     .is_accepted = false;
             }
         }
-        for session in self.run().sessions.values_mut() {
-            session.disconnect(device);
+        for space in self.here() {
+            let messages = self.attempt(space, |session, tx| session.lost(tx, device));
+            self.send(space, messages.unwrap_or_default());
         }
     }
 

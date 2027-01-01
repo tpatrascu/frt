@@ -13,6 +13,7 @@ use frt_sync::crypto::ConnectionSecret;
 use frt_sync::identity::{Invitation, SpaceDatabase};
 use frt_sync::join::NewInvitation;
 use frt_sync::message::{LeaveRequest, Message};
+use frt_sync::names::{Name, PersonCard};
 use frt_sync::outside::CannotLeave;
 use stores::{BEGIN_MS, SPACE, World, insert, key_of, note, person};
 
@@ -609,4 +610,31 @@ fn a_device_that_was_removed_only_deletes_its_copy() {
     world.settle();
     assert_eq!(stages(&mut world, 1), [Stage::Deleting, Stage::Gone]);
     assert_gone(&world, 1);
+}
+
+/// Both sides know at once what the other one is called, and what the space is.
+#[test]
+fn whoever_joins_brings_a_name_and_gets_those_of_the_others() {
+    let mut world = donor_and_stranger();
+    let name = |text: &str| Name::new(text).unwrap();
+    for (at, text) in [(0, "Bob"), (1, "Ana")] {
+        let card = PersonCard::sign(&person(at), name(text), 1);
+        world.store(at).set_card(card).unwrap();
+    }
+    let wish = frt_sync::decide::Wish::SetSpaceName {
+        name: name("Kitchen"),
+    };
+    (world.store(0).govern(SPACE, &wish, &person(0))).unwrap();
+    let invited = invite(&world, 0, Role::Writer);
+    world.link(0, 1);
+    world.store(1).join(invited).unwrap();
+    world.settle();
+    for at in 0..2 {
+        assert_eq!(world.state(at, SPACE).name, Some(name("Kitchen")));
+        for (who, text) in [(0, "Bob"), (1, "Ana")] {
+            let members = world.store(at).members(SPACE).unwrap();
+            let member = members.iter().find(|member| member.person == key_of(who));
+            assert_eq!(member.unwrap().name, Some(name(text)), "device {at}");
+        }
+    }
 }

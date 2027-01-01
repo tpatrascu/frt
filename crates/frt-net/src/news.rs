@@ -20,6 +20,10 @@ pub fn is_news(last: &Have, message: &Message) -> bool {
         Message::Contacts(contacts) => contacts.contacts.iter().any(|contact| {
             contact.number > last.contacts.get(&contact.device()).copied().unwrap_or(0)
         }),
+        Message::Cards(cards) => cards
+            .cards
+            .iter()
+            .any(|card| card.number > last.cards.get(&card.person).copied().unwrap_or(0)),
         Message::KeyWrap(_)
         | Message::JoinRequest(_)
         | Message::JoinResponse(_)
@@ -47,6 +51,7 @@ fn is_different(one: &Have, other: &Have) -> bool {
         checkpoint: _,
         seen,
         contacts,
+        cards,
     } = one;
     (term, epoch, log_number, log_hash)
         != (
@@ -55,5 +60,6 @@ fn is_different(one: &Have, other: &Have) -> bool {
             &other.log_number,
             &other.log_hash,
         )
-        || (row_hash, seen, contacts) != (&other.row_hash, &other.seen, &other.contacts)
+        || (row_hash, seen) != (&other.row_hash, &other.seen)
+        || (contacts, cards) != (&other.contacts, &other.cards)
 }

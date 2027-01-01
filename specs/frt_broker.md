@@ -27,7 +27,7 @@ The broker starts every other process and decides what each app may reach.
 
 The broker has the full rights of the user, so a mistake in it is worse than anywhere else. It therefore stays small: no database engine, no renderer, no parser except those for the package manifest and its own messages.
 
-**Its state is one file** with grants, installed apps, databases and layout, at most 1 MiB. Each change writes a new file, syncs it and renames it over the old one. The file contains its own hash. If it is damaged, the broker does not start and leaves the file as it is.
+**Its state is one file** with grants, installed apps, databases, layout, the name of the user and the names that they have given others, at most 1 MiB. Each change writes a new file, syncs it and renames it over the old one. The file contains its own hash. If it is damaged, the broker does not start and leaves the file as it is.
 
 ```text
 ~/.local/share/frt/

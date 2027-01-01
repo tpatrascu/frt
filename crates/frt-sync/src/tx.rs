@@ -5,11 +5,12 @@ use std::collections::BTreeMap;
 use crate::apply::Refusal;
 use crate::contact::Contact;
 use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
-use crate::envelope::HomeCheckpoint;
+use crate::envelope::{Envelope, HomeCheckpoint};
 use crate::errors::{Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::message::RemovedNotice;
+use crate::names::{Name, PersonCard};
 use crate::schema::{IndexNo, TableNo};
 use crate::value::{Key, Row, Value};
 
@@ -58,6 +59,8 @@ pub struct Meta {
     pub home: DeviceKey,
     /// Home term (starts at 1; moving the home in Y4 increments it).
     pub term: u64,
+    /// What the owners call the space. `None` until one of them has said it.
+    pub name: Option<Name>,
     /// Current encryption epoch (starts at 1; incremented on member/device removal).
     pub epoch: u64,
     /// The tag of its key. This device may not have the key yet, and takes no other one.
@@ -140,6 +143,14 @@ impl Limit {
     }
 }
 
+/// What is known of an envelope in `frt_carried` without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Carried {
+    /// The number of its last change. That of the first one is in the key.
+    pub last: u64,
+    pub bytes: u64,
+}
+
 /// Whose changes a transaction writes. This never decides what is written, only how much time live
 /// views may take for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -178,6 +189,10 @@ pub struct Records {
     pub removed_keys: BTreeMap<DeviceKey, ConnectionKey>,
     /// Contacts of devices (`None` deletes).
     pub contacts: BTreeMap<DeviceKey, Option<Contact>>,
+    /// The names that people have chosen (`None` deletes).
+    pub cards: BTreeMap<PersonKey, Option<PersonCard>>,
+    /// Changes of others that are not in the log yet, by author and first number (`None` deletes).
+    pub carried: BTreeMap<(DeviceKey, u64), Option<Envelope>>,
     /// The own changes that have got their place in the log and did not apply, and why. A decision
     /// about members has no reason.
     pub refused: BTreeMap<u64, Option<Refusal>>,
@@ -239,6 +254,16 @@ pub trait Tx {
 
     /// Where the devices can be reached (`frt_contacts`), also this one.
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>>;
+
+    /// The names that people have chosen (`frt_cards`), also the one of this device's person.
+    fn cards(&self) -> Result<BTreeMap<PersonKey, PersonCard>>;
+
+    /// Changes of others that are not in the log yet (`frt_carried`), by author and first number.
+    /// See [`crate::carry`].
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), Carried>>;
+
+    /// One of them, as its author has signed it.
+    fn carried_envelope(&self, author: DeviceKey, number: u64) -> Result<Option<Envelope>>;
 
     /// Write and commit everything or nothing.
     ///

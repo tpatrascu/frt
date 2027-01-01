@@ -20,6 +20,7 @@ use frt_sync::identity::{DeviceCert, JoinRequest, SpaceDatabase};
 use frt_sync::join::NewInvitation;
 use frt_sync::limits::FloodConfig;
 use frt_sync::message::{JoinStatus, Message, WireMessage};
+use frt_sync::names::{Name, PersonCard};
 use frt_sync::snapshot::SnapshotReceiver;
 use frt_sync::tx_fdb::{FdbStore, Point};
 
@@ -120,14 +121,55 @@ fn entries_come_through_a_third_device() {
     world.commit(1, vec![insert(SPACE, 2, "Ana")]);
     world.settle();
     world.assert_equal();
-    // Its own change has to wait for the home.
+    // Its own change takes the same way back.
     assert_eq!(world.commit(2, vec![insert(SPACE, 3, "Bob")]), 1);
     world.settle();
     let state = world.state(2, SPACE);
-    assert_eq!((state.own_last, state.confirmed_through), (1, 0));
+    assert_eq!((state.own_last, state.confirmed_through), (1, 1));
+    world.assert_equal();
+}
+
+/// Ana never meets the home. Eva meets her, then the home, then her again. The stores of everybody end
+/// in between, and nobody is there at the same time as the two others.
+#[test]
+fn a_change_reaches_the_home_through_somebody_who_meets_both() {
+    const HOME: usize = 0;
+    const ANA: usize = 1;
+    const EVA: usize = 2;
+    let mut world = World::new(&[Role::Writer, Role::Reader]);
+    world.commit(ANA, vec![insert(SPACE, 1, "Ana")]);
+    world.commit(ANA, vec![insert(SPACE, 2, "Ana too")]);
+    world.commit(HOME, vec![insert(SPACE, 3, "Home")]);
+    for (a, b) in [(ANA, EVA), (EVA, HOME), (EVA, ANA)] {
+        assert_eq!(world.state(ANA, SPACE).confirmed_through, 0);
+        world.link(a, b);
+        world.settle();
+        let kept = if (a, b) == (ANA, EVA) { 1 } else { 0 };
+        assert_eq!(world.count(EVA, "frt_carried"), kept);
+        world.cut(a, b);
+        world.settle();
+        world.open_again(a);
+        world.open_again(b);
+    }
+    assert_eq!(world.state(ANA, SPACE).confirmed_through, 2);
+    world.assert_equal();
+}
+
+/// Once the home is gone, others carry what it has not confirmed.
+#[test]
+fn others_take_over_when_the_home_is_gone() {
+    let mut world = World::new(&[Role::Writer, Role::Writer]);
+    world.link(0, 1);
+    world.link(1, 2);
+    world.settle();
+    world.cut(0, 1);
+    world.commit(1, vec![insert(SPACE, 1, "Ana")]);
+    world.settle();
+    assert_eq!(world.count(2, "frt_carried"), 1);
     world.link(0, 2);
     world.settle();
     world.assert_equal();
+    assert_eq!(world.count(2, "frt_carried"), 0);
 }
 
 /// Neither the messages nor the transactions become too large.
@@ -201,21 +243,29 @@ fn others_hear_of_changes_after_the_commit_and_not_too_often() {
 }
 
 /// Undoing and repeating many own changes for each entry would take too long. The home is not
-/// reachable for the device that has them, but somebody else brings its entries.
+/// reachable for the device that has them, but somebody else brings its entries. The changes
+/// themselves are lost on the way, or they would not be open for long.
 #[test]
 fn many_own_changes_wait_for_more_entries() {
     let mut world = World::new(&[Role::Writer, Role::Writer]);
     world.link(0, 1);
     world.link(1, 2);
     world.settle();
+    let play = |world: &mut World| {
+        while let Some(letter) = world.wire.pop_front() {
+            if letter.from != 2 || !matches!(letter.message(), Message::Changes(_)) {
+                world.deliver(&letter);
+            }
+        }
+    };
     let arrives = |world: &mut World, from: u64, count: u64| {
         for id in from..from + count {
             world.commit(0, vec![insert(SPACE, id, "Home")]);
         }
         world.listen();
-        world.play(Order::First, usize::MAX, |_| 0);
+        play(world);
         world.pass(50);
-        world.play(Order::First, usize::MAX, |_| 0);
+        play(world);
         assert_eq!(world.count(1, "frt_log"), from + count);
     };
     for id in 0..100 {
@@ -227,12 +277,15 @@ fn many_own_changes_wait_for_more_entries() {
     for id in 100..150 {
         world.commit(2, vec![insert(SPACE, 1_000 + id, "Bob")]);
     }
+    // The other one hears of them, and has nothing new to say yet.
+    world.pass(50);
+    play(&mut world);
     for from in 1..5 {
         arrives(&mut world, from, 1);
         assert_eq!(world.count(2, "frt_log"), 1);
     }
     world.pass(1_000 - 4 * 50);
-    world.play(Order::First, usize::MAX, |_| 0);
+    play(&mut world);
     assert_eq!(world.count(2, "frt_log"), 5);
     // So many that it is not worth waiting.
     arrives(&mut world, 5, 160);
@@ -652,6 +705,7 @@ fn the_host_learns_what_is_new() {
     let [
         SyncEvent::Members {
             space: SPACE,
+            name: None,
             members,
             invited_until: None,
             is_removed: false,
@@ -1085,5 +1139,90 @@ fn the_store_wakes_up_by_itself() {
             .wait()
             .unwrap();
         next();
+    }
+}
+
+fn name(text: &str) -> Name {
+    Name::new(text).unwrap()
+}
+
+/// What a store calls its members, in the order of the devices.
+fn names(world: &World, at: usize) -> Vec<Option<String>> {
+    let members = world.store(at).members(SPACE).unwrap();
+    let of = |key| members.iter().find(|member| member.person == key).unwrap();
+    let all = (0..members.len()).map(|at| of(key_of(at)).name.as_ref().map(Name::to_string));
+    all.collect()
+}
+
+/// The home is off when Ana renames herself, and hears of it from somebody else.
+#[test]
+fn a_new_name_reaches_everybody_and_survives_a_restart() {
+    let mut world = World::new(&[Role::Writer, Role::Reader]);
+    let card = |at: usize, text: &str, number| PersonCard::sign(&person(at), name(text), number);
+    world.store(1).set_card(card(1, "Ana", 1)).unwrap();
+    world.link(0, 1);
+    world.link(0, 2);
+    world.settle();
+    let ana = |text: &str| vec![None, Some(text.to_string()), None];
+    for at in 0..3 {
+        assert_eq!(names(&world, at), ana("Ana"));
+    }
+    world.cut_all(0);
+    world.news(1);
+    world.store(1).set_card(card(1, "Anna", 2)).unwrap();
+    // An older one, and one of somebody else.
+    world.store(1).set_card(card(1, "Ana", 1)).unwrap();
+    assert!(world.store(1).set_card(card(2, "Fool", 9)).is_err());
+    let fool = PersonCard {
+        name: name("Fool"),
+        ..card(1, "Anna", 9)
+    };
+    assert!(world.store(1).set_card(fool).is_err());
+    world.settle();
+    assert_eq!(names(&world, 1), ana("Anna"));
+    let news = world.news(1);
+    assert!(
+        news.iter()
+            .any(|event| matches!(event, SyncEvent::Members { .. }))
+    );
+
+    world
+        .clock
+        .fetch_add(7 * 24 * 3_600 * 1_000, Ordering::AcqRel);
+    world.link(1, 2);
+    world.settle();
+    world.cut(1, 2);
+    world.link(0, 2);
+    world.settle();
+    for at in 0..3 {
+        world.open_again(at);
+        assert_eq!(names(&world, at), ana("Anna"), "device {at}");
+    }
+
+    // A space that begins later has the name from the start.
+    world.store(1).set_card(card(1, "Anna", 2)).unwrap();
+    world.store(1).create_space(OTHER).unwrap();
+    let members = world.store(1).members(OTHER).unwrap();
+    assert_eq!(members[0].name, Some(name("Anna")));
+}
+
+#[test]
+fn the_owner_names_the_space() {
+    let mut world = World::new(&[Role::Writer]);
+    world.link(0, 1);
+    world.settle();
+    world.news(1);
+    let wish = || Wish::SetSpaceName {
+        name: name("Kitchen"),
+    };
+    assert_eq!(govern(&world, 1, wish()), Decision::Refused);
+    assert!(matches!(govern(&world, 0, wish()), Decision::Saved { .. }));
+    world.settle();
+    let news = world.news(1);
+    assert!(news.iter().any(|event| matches!(event,
+        SyncEvent::Members { name: Some(new), .. } if *new == name("Kitchen"))));
+    for at in 0..2 {
+        world.open_again(at);
+        assert_eq!(world.state(at, SPACE).name, Some(name("Kitchen")));
     }
 }

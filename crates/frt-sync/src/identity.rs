@@ -13,6 +13,7 @@ use crate::crypto::{
     DeviceSecret, InviteSecret, PersonKey, PersonSecret, Signature, X25519Public, ct_eq_32,
     validate_ed25519_public, validate_x25519_public,
 };
+use crate::names::PersonCard;
 use crate::tx::Hash;
 
 /// Maximum UTF-8 byte length of a human-readable space name in an invitation.
@@ -405,6 +406,8 @@ pub struct JoinRequest {
     /// Only to see what the space is. This uses up nothing.
     pub is_look: bool,
     pub cert: DeviceCert,
+    /// What the person wants to be called. Without it, others hear it later.
+    pub card: Option<PersonCard>,
     pub invite_mac: [u8; 32],
     pub sig_by_device: Signature,
 }
@@ -422,14 +425,27 @@ impl JoinRequest {
         space: u64,
         is_look: bool,
         cert: &DeviceCert,
+        card: Option<&PersonCard>,
         invite_mac: &[u8; 32],
     ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 1 + DeviceCert::ENCODED_LEN + 32);
+        let mut out = Vec::with_capacity(Self::MIN_LEN);
         out.extend_from_slice(&space.to_le_bytes());
         out.push(is_look.into());
         out.extend_from_slice(&cert.encode());
         out.extend_from_slice(invite_mac);
+        // Nothing comes behind it.
+        out.extend(card.map(PersonCard::encode).unwrap_or_default());
         out
+    }
+
+    /// The same request, which also says what the person wants to be called.
+    pub fn with_card(mut self, device: &DeviceSecret, card: Option<PersonCard>) -> Self {
+        self.card = card;
+        let card = self.card.as_ref();
+        let signed =
+            Self::signable_bytes(self.space, self.is_look, &self.cert, card, &self.invite_mac);
+        self.sig_by_device = device.sign(DOMAIN_JOIN_REQUEST, &signed);
+        self
     }
 
     /// Build a signed join request for an invitation.
@@ -462,21 +478,30 @@ impl JoinRequest {
         cert.verify()?;
         let secret_hash = invitation.secret_hash();
         let invite_mac = Self::compute_mac(&secret_hash, invitation.space, &cert);
-        let signable = Self::signable_bytes(invitation.space, is_look, &cert, &invite_mac);
+        let signable = Self::signable_bytes(invitation.space, is_look, &cert, None, &invite_mac);
         let sig_by_device = device.sign(DOMAIN_JOIN_REQUEST, &signable);
         Ok(Self {
             space: invitation.space,
             is_look,
             cert,
+            card: None,
             invite_mac,
             sig_by_device,
         })
     }
 
-    /// Verify certificate and device signature (without checking the invitation secret yet).
+    /// Verify certificate, name and device signature (without checking the invitation secret yet).
     pub fn verify_signatures(&self) -> Result<(), CryptoError> {
         self.cert.verify()?;
-        let signable = Self::signable_bytes(self.space, self.is_look, &self.cert, &self.invite_mac);
+        if let Some(card) = &self.card {
+            if card.person != self.cert.person {
+                return Err(CryptoError::InvalidKey);
+            }
+            card.verify()?;
+        }
+        let card = self.card.as_ref();
+        let signable =
+            Self::signable_bytes(self.space, self.is_look, &self.cert, card, &self.invite_mac);
         self.cert
             .device
             .verify(DOMAIN_JOIN_REQUEST, &signable, &self.sig_by_device)
@@ -492,19 +517,25 @@ impl JoinRequest {
         Ok(())
     }
 
-    pub const ENCODED_LEN: usize = 4 + 8 + 1 + DeviceCert::ENCODED_LEN + 32 + 64;
+    /// Without a name.
+    const MIN_LEN: usize = 4 + 8 + 1 + DeviceCert::ENCODED_LEN + 1 + 32 + 64;
 
     pub fn write_to(&self, out: &mut Writer) {
-        out.length(8 + 1 + DeviceCert::ENCODED_LEN + 32 + 64);
-        out.long(self.space);
-        out.byte(self.is_look.into());
-        self.cert.write_to(out);
-        out.bytes(&self.invite_mac);
-        out.bytes(&self.sig_by_device.0);
+        let mut request = Writer(Vec::with_capacity(Self::MIN_LEN));
+        request.long(self.space);
+        request.byte(self.is_look.into());
+        self.cert.write_to(&mut request);
+        request.byte(self.card.is_some().into());
+        if let Some(card) = &self.card {
+            card.write_to(&mut request);
+        }
+        request.bytes(&self.invite_mac);
+        request.bytes(&self.sig_by_device.0);
+        out.blob(&request.0);
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Writer(Vec::with_capacity(Self::ENCODED_LEN));
+        let mut out = Writer(Vec::with_capacity(Self::MIN_LEN));
         self.write_to(&mut out);
         out.0
     }
@@ -518,6 +549,11 @@ impl JoinRequest {
             other => return Err(Malformed::InvalidBool(other)),
         };
         let cert = DeviceCert::read_from(&mut rec)?;
+        let card = match rec.byte()? {
+            0 => None,
+            1 => Some(PersonCard::read_from(&mut rec)?),
+            other => return Err(Malformed::InvalidBool(other)),
+        };
         let invite_mac = rec.array()?;
         let sig_by_device = Signature(rec.array()?);
         rec.end()?;
@@ -525,6 +561,7 @@ impl JoinRequest {
             space,
             is_look,
             cert,
+            card,
             invite_mac,
             sig_by_device,
         })
@@ -596,6 +633,7 @@ pub(crate) fn invitation() -> Invitation {
 mod tests {
     use super::*;
     use crate::crypto::ConnectionSecret;
+    use crate::names::Name;
 
     #[test]
     fn device_and_connection_certs_verify_and_reject_tampering() {
@@ -705,6 +743,7 @@ mod tests {
             space: req.space,
             is_look: false,
             cert: attacker_cert,
+            card: None,
             invite_mac: req.invite_mac,
             sig_by_device: Signature::default(),
         };
@@ -712,6 +751,7 @@ mod tests {
             hijacked.space,
             false,
             &hijacked.cert,
+            None,
             &hijacked.invite_mac,
         );
         hijacked.sig_by_device = attacker_device.sign(DOMAIN_JOIN_REQUEST, &signable);
@@ -720,6 +760,20 @@ mod tests {
             hijacked.verify(&invite.secret_hash()),
             Err(CryptoError::InvalidMac)
         );
+
+        // It can say what the person wants to be called, but not for anybody else.
+        let card = |person| PersonCard::sign(person, Name::new("Ana").unwrap(), 1);
+        let named = (req.clone()).with_card(&joiner_device, Some(card(&joiner_person)));
+        assert_eq!(named.verify(&invite.secret_hash()), Ok(()));
+        assert_strictly_canonical(&named, JoinRequest::encode, JoinRequest::decode);
+        let other = (req.clone()).with_card(&joiner_device, Some(card(&attacker_person)));
+        assert_eq!(other.verify_signatures(), Err(CryptoError::InvalidKey));
+        // Nobody can take the name out on the way.
+        let unnamed = JoinRequest {
+            card: None,
+            ..named
+        };
+        assert!(unnamed.verify_signatures().is_err());
     }
 
     #[test]

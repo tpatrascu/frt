@@ -392,6 +392,7 @@ fn request(space: u64, device: DeviceKey) -> Message {
         space,
         is_look: false,
         cert,
+        card: None,
         invite_mac: [0; 32],
         sig_by_device: GENUINE,
     })
@@ -1223,6 +1224,7 @@ impl World {
             contacts: contacts
                 .map(|(&device, &number)| (device, number))
                 .collect(),
+            cards: BTreeMap::new(),
         }
     }
 

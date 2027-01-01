@@ -20,16 +20,19 @@ use frt_store::sync::{Decision, Member};
 use frt_sync::crypto::{DeviceSecret, PersonKey};
 use frt_sync::decide::Wish;
 use frt_sync::identity::{INVITATION_SECS, Invitation};
+use frt_sync::names::{Name, PersonCard};
 use frt_sync::outside::CannotLeave;
 
 use crate::grants::{DatabaseId, now_unix_secs};
 use crate::install::Manager;
+use crate::life::Phase;
 use crate::proto::store_control::{Call, Reply};
 use crate::proto::{
-    NetworkRecord, SpaceStateRecord, StoreControlInviteReply, StoreControlLeaveReply,
-    StoreControlSpaceStateReply,
+    GivenName, NetworkRecord, OwnName, SpaceStateRecord, StoreControlInviteReply,
+    StoreControlLeaveReply, StoreControlSpaceStateReply,
 };
 use crate::serve::Power;
+use crate::shell_proto::{PersonName, SpaceName};
 use crate::spaces::{Invited, SpaceEvent, SpaceEvents, Why};
 use crate::state::{find_app, find_database};
 use crate::{AppRefusedStats, Broker, StoreStatus};
@@ -98,6 +101,10 @@ impl fmt::Display for Obstacle {
             Self::WasRemoved => f.write_str("this computer was in the space and cannot come back"),
         }
     }
+}
+
+fn readable(name: &str) -> io::Result<Name> {
+    Name::new(name).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
 }
 
 /// An invitation that somebody has sent to the user.
@@ -215,6 +222,51 @@ impl Broker {
         self.govern(id, space, Wish::RemoveMember { person })
     }
 
+    /// What the user wants to be called. Everybody in all their spaces hears it, those who are not
+    /// reachable now later.
+    pub fn set_my_name(&self, name: &str) -> io::Result<()> {
+        let name = readable(name)?;
+        self.manage(move |m| m.set_my_name(&name))
+    }
+
+    pub fn my_name(&self) -> io::Result<Option<String>> {
+        self.manage(|m| Ok(m.state.me.as_ref().map(|me| me.name.clone())))
+    }
+
+    /// What the user calls somebody else, or `None` for what that person calls themselves. Nobody
+    /// else hears of it.
+    pub fn set_name_of(&self, person: PersonKey, name: Option<&str>) -> io::Result<()> {
+        let name = name.map(readable).transpose()?;
+        self.manage(move |m| {
+            let mut state = m.state.clone();
+            state.people.retain(|given| given.person != person.0);
+            state.people.extend(name.map(|name| GivenName {
+                person: person.0,
+                name: name.to_string(),
+            }));
+            if state.people == m.state.people {
+                return Ok(());
+            }
+            m.save(state)
+        })
+    }
+
+    /// Name a space for everybody in it. Only an owner can.
+    pub fn set_space_name(&self, id: DatabaseId, space: u64, name: &str) -> io::Result<Decision> {
+        let name = readable(name)?;
+        self.govern(id, space, Wish::SetSpaceName { name })
+    }
+
+    /// How to show a space.
+    pub fn space_name(&self, id: DatabaseId, space: u64) -> io::Result<SpaceName> {
+        self.manage(move |m| Ok(m.names().space((id, space))))
+    }
+
+    /// How to show the members of a space. This starts no store.
+    pub fn member_names(&self, id: DatabaseId, space: u64) -> io::Result<Vec<PersonName>> {
+        self.manage(move |m| Ok(m.names().members((id, space))))
+    }
+
     /// Who is in a space, as its store has said last. This starts no store. `None` if it has no such
     /// space, or has not opened yet since the list was lost.
     pub fn members(&self, id: DatabaseId, space: u64) -> io::Result<Option<Vec<Member>>> {
@@ -292,6 +344,53 @@ impl Broker {
 }
 
 impl Manager {
+    /// What the user wants to be called, signed.
+    pub(crate) fn card(&self) -> Option<PersonCard> {
+        let me = self.state.me.as_ref()?;
+        // Nothing else was ever saved.
+        let name = Name::new(&me.name).ok()?;
+        Some(self.person.card(name, me.number))
+    }
+
+    fn set_my_name(&mut self, name: &Name) -> io::Result<()> {
+        let before = self.state.me.as_ref();
+        if before.is_some_and(|me| me.name == name.as_str()) {
+            return Ok(());
+        }
+        // With the clock, also a broker that has lost its state finds a higher one.
+        let next = before.map_or(0, |me| me.number.saturating_add(1));
+        let mut state = self.state.clone();
+        state.me = Some(OwnName {
+            name: name.to_string(),
+            number: next.max(now_unix_secs()),
+        });
+        self.save(state)?;
+        let Some(card) = self.card() else {
+            return Ok(());
+        };
+        // All others get it when they open, and nobody else is in their spaces now.
+        let shared = self.directory.lock().shared(now_unix_secs());
+        let databases: Vec<_> = self.state.databases.iter().map(|db| db.id).collect();
+        for id in databases {
+            let is_running = || {
+                let status = self.control.store_status(id);
+                status.is_ok_and(|status| status.phase != Phase::Stopped)
+            };
+            if !shared.contains(&id) && !is_running() {
+                continue;
+            }
+            let card = card.encode();
+            let told = self
+                .need_store(id)
+                .and_then(|run| self.command(run, Call::SetCard { card }));
+            // It gets the name when it opens the next time.
+            if let Err(err) = told {
+                eprintln!("frt-broker: a store has not heard the new name: {err}");
+            }
+        }
+        Ok(())
+    }
+
     fn invite(
         &mut self,
         id: DatabaseId,

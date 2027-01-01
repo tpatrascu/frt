@@ -18,17 +18,18 @@ use crate::apply::Refusal;
 use crate::change::{decode_effect, encode_effect};
 use crate::contact::Contact;
 use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag, X25519Public};
-use crate::envelope::HomeCheckpoint;
+use crate::envelope::{Envelope, HomeCheckpoint};
 use crate::errors::{Error, Result, Stop, committed};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
 use crate::message::RemovedNotice;
+use crate::names::{Name, PersonCard};
 use crate::outside::Outside;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
-    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
-    OutboxWrite, Records, RowChange, Tx,
+    Carried, EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry,
+    OutboxState, OutboxWrite, Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value, row_bytes};
 
@@ -97,6 +98,10 @@ struct OwnTables {
     removed_keys: Ids,
     /// `(space, device, contact)`
     contacts: Ids,
+    /// `(space, person, card)`
+    cards: Ids,
+    /// `(space, author, number, last, bytes, envelope)`
+    carried: Ids,
     /// `(space, record)`, for spaces that are not here, see [`crate::outside`]
     outside: Ids,
     /// `(space, number)`
@@ -104,6 +109,8 @@ struct OwnTables {
 }
 
 const LOG_PAYLOAD: usize = 6;
+/// `(author, number, last, bytes)`
+const CARRIED_ABOUT: [usize; 4] = [1, 2, 3, 4];
 const OUTBOX_EFFECT: usize = 3;
 const OUTBOX_STATE: usize = 4;
 const STATE_APPLIED: i32 = 0;
@@ -171,6 +178,7 @@ impl FdbStore {
                     ("space", DataType::UInt64),
                     ("home", DataType::VarBytes),
                     ("term", DataType::UInt64),
+                    ("space_name", DataType::VarBytes),
                     ("epoch", DataType::UInt64),
                     ("epoch_tag", DataType::VarBytes),
                     ("next_number", DataType::UInt64),
@@ -306,6 +314,29 @@ impl FdbStore {
                     ("contact", DataType::VarBytes),
                 ],
                 2,
+            )?,
+            cards: open_own(
+                &db,
+                "frt_cards",
+                &[
+                    ("space", DataType::UInt64),
+                    ("person", DataType::VarBytes),
+                    ("card", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            carried: open_own(
+                &db,
+                "frt_carried",
+                &[
+                    ("space", DataType::UInt64),
+                    ("author", DataType::VarBytes),
+                    ("number", DataType::UInt64),
+                    ("last", DataType::UInt64),
+                    ("bytes", DataType::UInt64),
+                    ("envelope", DataType::VarBytes),
+                ],
+                3,
             )?,
             outside: open_own(
                 &db,
@@ -536,8 +567,8 @@ impl FdbStore {
             Ok(count)
         };
 
-        // Drain potentially large tables (`frt_log`, `frt_outbox`) in bounded portions.
-        for ids in [self.own.log, self.own.outbox] {
+        // Drain potentially large tables in bounded portions.
+        for ids in [self.own.log, self.own.outbox, self.own.carried] {
             while delete_own_portion(ids, portion_rows)? > 0 {}
         }
 
@@ -553,6 +584,7 @@ impl FdbStore {
             self.own.removals,
             self.own.removed_keys,
             self.own.contacts,
+            self.own.cards,
             self.own.refused,
             self.own.space,
         ] {
@@ -669,7 +701,13 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                 ty,
                 matches!(
                     column,
-                    "effect" | "stopped" | "checkpoint_sig" | "order_sig" | "cert" | "used_by"
+                    "effect"
+                        | "stopped"
+                        | "checkpoint_sig"
+                        | "order_sig"
+                        | "cert"
+                        | "used_by"
+                        | "space_name"
                 ),
             )
         })
@@ -948,6 +986,15 @@ impl<'a> FdbTx<'a> {
 
     /// All visible rows of this space in an own table whose primary key begins with `space: UInt64`.
     fn own_space_rows(&self, ids: Ids) -> Result<Vec<Vec<fdb::Value>>> {
+        self.own_space_columns(ids, None)
+    }
+
+    /// The same with only these columns.
+    fn own_space_columns(
+        &self,
+        ids: Ids,
+        columns: Option<&[usize]>,
+    ) -> Result<Vec<Vec<fdb::Value>>> {
         let mut rows = Vec::new();
         let prefix = [fdb::Value::UInt64(self.space)];
         let (lower, upper) =
@@ -955,7 +1002,7 @@ impl<'a> FdbTx<'a> {
         self.at(Point::Read)?;
         let txn = self.txn();
         txn.index_scan_range(ids.key, &lower, upper.as_deref(), |id| {
-            let Some(row) = txn.get(ids.table, id)? else {
+            let Some(row) = txn.get_projected(ids.table, id, columns)? else {
                 return Ok(true);
             };
             rows.push(row.values);
@@ -1213,6 +1260,7 @@ impl<'a> FdbTx<'a> {
             let others = vec![
                 VarBytes(meta.home.0.into()),
                 UInt64(meta.term),
+                (meta.name.as_ref()).map_or(Null, |name| VarBytes(name.as_str().as_bytes().into())),
                 UInt64(meta.epoch),
                 VarBytes(meta.epoch_tag.0.into()),
                 UInt64(meta.next_number),
@@ -1331,6 +1379,33 @@ impl<'a> FdbTx<'a> {
                     self.put_values(own.contacts, &key, vec![VarBytes(contact.encode())])?;
                 }
                 None => self.delete_values(own.contacts, &key)?,
+            }
+        }
+        for (person, card) in &records.cards {
+            let key = [UInt64(self.space), VarBytes(person.0.into())];
+            match card {
+                Some(card) => {
+                    self.put_values(own.cards, &key, vec![VarBytes(card.encode())])?;
+                }
+                None => self.delete_values(own.cards, &key)?,
+            }
+        }
+        for (&(author, number), envelope) in &records.carried {
+            let key = [
+                UInt64(self.space),
+                VarBytes(author.0.into()),
+                UInt64(number),
+            ];
+            match envelope {
+                Some(envelope) => {
+                    let others = vec![
+                        UInt64(envelope.last_number()),
+                        UInt64(envelope.encoded_len() as u64),
+                        VarBytes(envelope.encode()),
+                    ];
+                    self.put_values(own.carried, &key, others)?;
+                }
+                None => self.delete_values(own.carried, &key)?,
             }
         }
         for (&number, reason) in &records.refused {
@@ -1561,6 +1636,59 @@ impl Tx for FdbTx<'_> {
         })
     }
 
+    fn cards(&self) -> Result<BTreeMap<PersonKey, PersonCard>> {
+        // The keys of people have the same form as those of devices.
+        let cards = self.of_devices(self.store.own.cards, "frt_cards", |bytes| {
+            PersonCard::decode(bytes).ok()
+        })?;
+        let cards = cards.into_iter();
+        Ok(cards.map(|(key, card)| (PersonKey(key.0), card)).collect())
+    }
+
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), Carried>> {
+        use fdb::Value::{UInt64, VarBytes};
+
+        // Without the envelopes, which can be 64 MB together.
+        let rows = self.own_space_columns(self.store.own.carried, Some(&CARRIED_ABOUT))?;
+        let about = |row: Vec<fdb::Value>| {
+            let [
+                VarBytes(author),
+                UInt64(number),
+                UInt64(last),
+                UInt64(bytes),
+            ] = &row[..]
+            else {
+                return None;
+            };
+            let (last, bytes) = (*last, *bytes);
+            Some((
+                (DeviceKey(bytes32(author)?), *number),
+                Carried { last, bytes },
+            ))
+        };
+        (rows.into_iter())
+            .map(|row| about(row).ok_or_else(|| damaged("frt_carried")))
+            .collect()
+    }
+
+    fn carried_envelope(&self, author: DeviceKey, number: u64) -> Result<Option<Envelope>> {
+        use fdb::Value::{UInt64, VarBytes};
+
+        let key = [
+            UInt64(self.space),
+            VarBytes(author.0.into()),
+            UInt64(number),
+        ];
+        let Some((_, row)) = self.find_own_values(self.store.own.carried, &key)? else {
+            return Ok(None);
+        };
+        let Some(VarBytes(envelope)) = row.last() else {
+            return Err(damaged("frt_carried"));
+        };
+        let envelope = Envelope::decode(envelope).map_err(|_| damaged("frt_carried"))?;
+        Ok(Some(envelope))
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.write_with(difference, records, &[]).map(|_| ())
     }
@@ -1587,6 +1715,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         _,
         VarBytes(home),
         UInt64(term),
+        name,
         UInt64(epoch),
         VarBytes(epoch_tag),
         UInt64(next_number),
@@ -1602,6 +1731,16 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
     Ok(Meta {
         home: DeviceKey(bytes32(home).ok_or_else(|| damaged("frt_space"))?),
         term: *term,
+        name: match name {
+            Null => None,
+            VarBytes(name) => {
+                let name = str::from_utf8(name)
+                    .ok()
+                    .and_then(|name| Name::new(name).ok());
+                Some(name.ok_or_else(|| damaged("frt_space"))?)
+            }
+            _ => return Err(damaged("frt_space")),
+        },
         epoch: *epoch,
         epoch_tag: SpaceTag(bytes32(epoch_tag).ok_or_else(|| damaged("frt_space"))?),
         next_number: *next_number,

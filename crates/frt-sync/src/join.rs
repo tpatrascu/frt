@@ -750,6 +750,7 @@ fn validate_donor_snapshot(
     let state = SpaceState {
         epoch: donor_meta.epoch,
         epoch_tag: donor_meta.epoch_tag,
+        name: donor_meta.name.as_ref(),
         members: donor_members,
         devices: donor_devices,
         seen: donor_seen,
@@ -814,6 +815,7 @@ fn build_installed_records(
     let meta = Meta {
         home: donor_meta.home,
         term: donor_meta.term,
+        name: donor_meta.name.clone(),
         epoch: donor_meta.epoch,
         epoch_tag: donor_meta.epoch_tag,
         next_number: 1,

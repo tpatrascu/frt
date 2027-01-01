@@ -29,6 +29,7 @@ use frt_sync::envelope::EpochKeyPackage;
 use frt_sync::governance::{GovOp, SignedGovOp};
 use frt_sync::identity::DeviceCert;
 use frt_sync::message::{LeaveRequest, RemovedNotice};
+use frt_sync::names::{Name, PersonCard};
 
 use crate::state::BROKER_FILE_MODE;
 
@@ -62,6 +63,11 @@ impl Person {
     /// this number of this device.
     pub fn decide(&self, space: u64, device: DeviceKey, number: u64, op: GovOp) -> SignedGovOp {
         SignedGovOp::sign(space, &self.0, device, number, op)
+    }
+
+    /// Say what this person wants to be called.
+    pub fn card(&self, name: Name, number: u64) -> PersonCard {
+        PersonCard::sign(&self.0, name, number)
     }
 
     /// Tell a device that this person has removed it from a space.

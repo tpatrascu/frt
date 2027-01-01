@@ -29,10 +29,12 @@ use frt_store::own::Role;
 use frt_store::sync::Member;
 use frt_sync::crypto::{DeviceKey, PersonKey};
 use frt_sync::identity::{INVITATION_SECS, JoinRequest};
+use frt_sync::names::Name;
 use frt_sync::tx::Hash;
 
 use crate::flow::{Audience, SpaceKey};
 use crate::grants::DatabaseId;
+use crate::names::SpaceNames;
 use crate::proto::{AwayKind, AwayRecord, InvitedRecord, MemberRecord, SpaceList, SpaceRecord};
 use crate::state::BROKER_FILE_MODE;
 
@@ -44,6 +46,8 @@ const MAX_FILE_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Space {
+    /// What its owners call it.
+    pub name: Option<Name>,
     pub members: Vec<Member>,
     pub invited_until: Option<u64>,
     /// Then the members are the ones from before.
@@ -252,6 +256,21 @@ impl Spaces {
         Some(&space.members)
     }
 
+    /// What each space and its members are called by themselves.
+    pub fn names(&self) -> BTreeMap<SpaceKey, SpaceNames> {
+        let spaces = self.databases.iter().flat_map(|(&id, database)| {
+            let spaces = database.spaces.iter();
+            spaces.map(move |(&number, space)| ((id, number), space))
+        });
+        let names = |space: &Space| SpaceNames {
+            name: space.name.clone(),
+            people: (space.members.iter())
+                .map(|member| (member.person, member.name.clone()))
+                .collect(),
+        };
+        spaces.map(|(key, space)| (key, names(space))).collect()
+    }
+
     /// Who sees each space, for the map of data flows. Returns whether that is everything: while a store
     /// has not said yet what it has, nobody knows its spaces.
     pub fn audiences(&self) -> (BTreeMap<SpaceKey, Audience>, bool) {
@@ -311,6 +330,7 @@ impl Spaces {
                 list.spaces.push(SpaceRecord {
                     database,
                     space: number,
+                    name: space.name.as_ref().map(Name::to_string),
                     members: space.members.iter().map(record).collect(),
                     invited_until: space.invited_until,
                     removed: space.removed,
@@ -346,6 +366,7 @@ impl Spaces {
     fn add_list(&mut self, list: SpaceList) {
         for record in list.spaces {
             let space = Space {
+                name: name(record.name.as_deref()),
                 members: record.members.iter().filter_map(member).collect(),
                 invited_until: record.invited_until,
                 removed: record.removed,
@@ -419,8 +440,14 @@ pub(crate) fn record(member: &Member) -> MemberRecord {
     MemberRecord {
         person: member.person.0,
         role: member.role.as_u16() as u8,
+        name: member.name.as_ref().map(Name::to_string),
         devices: member.devices.iter().map(|device| device.0).collect(),
     }
+}
+
+/// A store that was taken over could send something else.
+pub(crate) fn name(text: Option<&str>) -> Option<Name> {
+    Name::new(text?).ok()
 }
 
 /// `None` if there is no such role.
@@ -428,6 +455,7 @@ pub(crate) fn member(record: &MemberRecord) -> Option<Member> {
     Some(Member {
         person: PersonKey(record.person),
         role: Role::from_u16(record.role.into())?,
+        name: name(record.name.as_deref()),
         devices: record.devices.iter().copied().map(DeviceKey).collect(),
     })
 }
@@ -607,9 +635,11 @@ mod tests {
 
     fn space(devices: &[DeviceKey], invited_until: Option<u64>) -> Space {
         Space {
+            name: Name::new("Kitchen").ok(),
             members: vec![Member {
                 person: PersonKey([9; 32]),
                 role: Role::Owner,
+                name: Name::new("Ana").ok(),
                 devices: devices.to_vec(),
             }],
             invited_until,

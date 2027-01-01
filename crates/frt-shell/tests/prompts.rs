@@ -47,6 +47,7 @@ fn eva() -> PersonName {
         key: vec![7; 32],
         text: "Eva".into(),
         by: NamedBy::User,
+        same: false,
     }
 }
 

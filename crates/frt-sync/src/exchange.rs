@@ -28,29 +28,38 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use crate::apply::Outcome;
+use crate::carry::{AllCarried, Room, add_lacking, last_numbers};
 use crate::change::Change;
 use crate::contact::Contact;
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, SpaceTag};
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag};
 use crate::envelope::{Envelope, OrderBatch, WrappedKey};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{LogPayload, SignedGovOp, SpaceMembers};
 use crate::hash::after_entry;
 use crate::limits::{FloodConfig, FloodDecision, FloodGuard};
 use crate::message::{
-    Changes, Contacts, Entries, Have, KeyWrap, MAX_CONTACTS, MAX_NOTICES, MESSAGE_LIMIT, Message,
-    RemovedNotice, WireMessage,
+    Cards, Changes, Contacts, Entries, Have, KeyWrap, MAX_CARDS, MAX_CONTACTS, MAX_NOTICES,
+    MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
+use crate::names::PersonCard;
 use crate::ordered::{
     Entry, MIN_PORTION, Member, OrderSigRecord, Rotation, Taken, decode_order_sig,
 };
 use crate::schema::Schema;
 use crate::tx::{EpochRecord, Hash, Limit, Meta, Records, Tx};
 
+/// So long, a partner is not asked for the same changes again.
+const ASK_AGAIN_MS: u64 = 1_000;
+
 /// What a device says about all others in a [`Have`].
 #[derive(Debug, Clone)]
 struct Known {
+    /// In the log or carried.
     seen: BTreeMap<DeviceKey, u64>,
+    /// The last own change that others can carry, if not all of them.
+    own_end: Option<u64>,
     contacts: BTreeMap<DeviceKey, u64>,
+    cards: BTreeMap<PersonKey, u64>,
 }
 
 /// A signed wire message and the device that it is for.
@@ -88,8 +97,16 @@ enum Rest {
         /// Those that come first, decrypted. They continue the log and each other.
         ready: VecDeque<(OrderBatch, Vec<Entry>)>,
     },
-    Changes(Vec<(Envelope, Vec<LogPayload>)>),
+    /// Only on the home.
+    Changes {
+        authors: VecDeque<Checked>,
+        /// Something before them is missing.
+        has_gap: bool,
+    },
 }
+
+/// Changes of one author that follow each other, decrypted.
+type Checked = Vec<(Envelope, Vec<LogPayload>)>;
 
 /// What [`Session`] makes of the next batch of a message.
 enum Look {
@@ -126,6 +143,8 @@ pub struct Session {
     offered: BTreeMap<DeviceKey, BTreeMap<SpaceTag, EpochKey>>,
     /// Only on the home: whose removal has come without its key.
     without_key: BTreeSet<DeviceKey>,
+    /// Which changes a partner was asked for, and when: the last numbers that this device had.
+    asked: BTreeMap<DeviceKey, (u64, BTreeMap<DeviceKey, u64>)>,
     flood: FloodGuard,
     /// Whose messages were ignored because there were too many.
     ignored: BTreeSet<DeviceKey>,
@@ -154,6 +173,7 @@ impl Session {
             epochs: BTreeMap::new(),
             offered: BTreeMap::new(),
             without_key: BTreeSet::new(),
+            asked: BTreeMap::new(),
             flood: FloodGuard::new(flood_config),
             ignored: BTreeSet::new(),
             received_removal: None,
@@ -219,11 +239,29 @@ impl Session {
             return self.notice(tx, partner);
         }
         self.partners.insert(partner);
+        self.asked.remove(&partner);
         self.tell(tx, partner)
     }
 
     pub fn disconnect(&mut self, partner: DeviceKey) {
         self.partners.remove(&partner);
+        self.asked.remove(&partner);
+    }
+
+    /// The same, and say who else can help now. Without the home, others can carry the changes that
+    /// it does not have yet.
+    pub fn lost<T: Tx>(&mut self, tx: &T, partner: DeviceKey) -> Result<Vec<Outgoing>> {
+        self.disconnect(partner);
+        let meta = match tx.meta()? {
+            Some(meta) if meta.stopped.is_none() && meta.home == partner => meta,
+            _ => return Ok(vec![]),
+        };
+        let confirmed = tx.seen()?.get(&self.device).copied().unwrap_or(0);
+        if self.partners.is_empty() || meta.next_number <= confirmed + 1 && tx.carried()?.is_empty()
+        {
+            return Ok(vec![]);
+        }
+        self.tell_who_cares(&meta, &tx.epochs()?, &self.known(tx, &meta)?)
     }
 
     /// Say where this device can be reached from now on. `contact` is signed by it, with a higher
@@ -243,6 +281,16 @@ impl Session {
         };
         tx.write(&[], &records)?;
         self.tell_all(tx)
+    }
+
+    /// Say what the person of this device wants to be called, as they have signed it.
+    pub fn set_card<T: Tx>(&mut self, tx: &mut T, card: &PersonCard) -> Result<Vec<Outgoing>> {
+        self.member().meta(tx)?;
+        let me = tx.devices()?.remove(&self.device);
+        if me.is_none_or(|me| me.person != card.person) || card.verify().is_err() {
+            return Err(Error::Device("this is not the name of this person".into()));
+        }
+        self.take_cards(tx, std::slice::from_ref(card))
     }
 
     /// The number for the next contact of this device. `now_secs` is the Unix time.
@@ -310,7 +358,8 @@ impl Session {
         Ok(self.have(tx, self.device)?.message)
     }
 
-    /// Only the home can do anything with a change that is not in the log.
+    /// Only the home can do anything with a change that is not in the log. If it is not connected,
+    /// everybody else can carry it.
     fn tell_who_cares(
         &self,
         meta: &Meta,
@@ -318,7 +367,11 @@ impl Session {
         known: &Known,
     ) -> Result<Vec<Outgoing>> {
         (self.partners.iter())
-            .filter(|&&partner| meta.home == self.device || partner == meta.home)
+            .filter(|&&partner| {
+                meta.home == self.device
+                    || partner == meta.home
+                    || !self.partners.contains(&meta.home)
+            })
             .map(|&to| self.have_with(meta, epochs, to, known.clone()))
             .collect()
     }
@@ -434,7 +487,9 @@ impl Session {
             Rest::Entries { batches, ready } => {
                 self.take_entries(tx, &work.before, work.from, batches, ready)
             }
-            Rest::Changes(changes) => self.take_changes(tx, &work.before, work.from, changes),
+            Rest::Changes { authors, has_gap } => {
+                self.take_changes(tx, &work.before, work.from, authors, has_gap)
+            }
         };
         self.stop_after(tx, result)
     }
@@ -503,9 +558,10 @@ impl Session {
         let Some(tag) = wire.message.space_tag() else {
             return nothing();
         };
-        if !epochs.values().any(|rec| rec.space_tag == tag) {
+        let Some(tagged) = epochs.values().rev().find(|rec| rec.space_tag == tag) else {
             return nothing();
-        }
+        };
+        let tagged = tagged.epoch;
 
         // 5. Enforce per-device flood limits (after signature & membership checks).
         // Entries that the home has signed and that are new here cost nothing, or catching up would be
@@ -527,6 +583,9 @@ impl Session {
             self.ignored.insert(from);
             return nothing();
         }
+        // Its first `Have` may have had the tag of a later epoch, which said nothing then. But it
+        // knows this one, and would not recognize the tag of an epoch that it does not have yet.
+        self.epochs.entry(from).or_insert(tagged);
 
         let result = match &wire.message {
             Message::Have(have) => self.on_have(tx, &meta, &space_members, &epochs, from, have),
@@ -545,6 +604,7 @@ impl Session {
             }
             Message::KeyWrap(kw) => self.on_key_wrap(tx, &meta, &space_members, &epochs, from, kw),
             Message::Contacts(contacts) => self.on_contacts(tx, &space_members, &contacts.contacts),
+            Message::Cards(cards) => self.take_cards(tx, &cards.cards),
             Message::JoinRequest(_)
             | Message::JoinResponse(_)
             | Message::Preview(_)
@@ -760,6 +820,28 @@ impl Session {
             ours < number && space_members.is_active_device(device)
         });
 
+        // Neither do names.
+        let cards = self.cards(tx)?;
+        let news = |card: &&PersonCard| {
+            let theirs = have.cards.get(&card.person).copied();
+            theirs.unwrap_or(0) < card.number
+        };
+        let news: Vec<_> = (cards.values().filter(news))
+            .take(MAX_CARDS)
+            .cloned()
+            .collect();
+        if !news.is_empty() {
+            answers.push(Message::Cards(Cards {
+                space_tag: have.space_tag,
+                cards: news,
+            }));
+        }
+        let lacks_cards = have.cards.iter().any(|(person, &number)| {
+            let ours = cards.get(person).map_or(0, |card| card.number);
+            ours < number && space_members.members.contains_key(person)
+        });
+        let lacks_news = lacks_contacts || lacks_cards;
+
         let number = have.log_number;
         let next_key = || {
             self.next_key(
@@ -779,7 +861,7 @@ impl Session {
             } else {
                 answers.extend(next_key()?);
             }
-            if answers.is_empty() && lacks_contacts {
+            if answers.is_empty() && lacks_news {
                 return self.tell(tx, from);
             }
             return Ok(answers
@@ -795,23 +877,64 @@ impl Session {
         answers.extend(key);
         let ours_there = have.seen.get(&me).copied().unwrap_or(0);
         // Send pending Changes to home once we have caught up to home's log & epoch.
-        if from == meta.home && number <= meta.log_number && have.epoch == meta.epoch {
-            let changes = self.changes(tx, meta, epochs, ours_there)?;
-            if changes.is_some() {
-                answers.extend(self.offer(tx, space_members, from, ours_there, have.space_tag)?);
+        // Everybody else can carry them, as well as those of others. If the other log is longer, its
+        // entries come first: they may be about the same changes.
+        let carried = tx.carried()?;
+        if number == meta.log_number && have.epoch == meta.epoch && epochs.contains_key(&meta.epoch)
+        {
+            let mut envelopes = Vec::new();
+            if from == meta.home {
+                envelopes.extend(self.changes(tx, meta, epochs, ours_there, None)?);
+                if !envelopes.is_empty() {
+                    let tag = have.space_tag;
+                    answers.extend(self.offer(tx, space_members, from, ours_there, tag)?);
+                }
+            } else {
+                envelopes.extend(self.changes_to_carry(tx, meta, epochs, ours_there)?);
             }
-            answers.extend(changes);
+            let is_wanted = |author| author != from && author != meta.home;
+            add_lacking(tx, &carried, &have.seen, is_wanted, &mut envelopes)?;
+            if !envelopes.is_empty() {
+                answers.push(Message::Changes(Changes {
+                    space_tag: meta.epoch_tag,
+                    envelopes,
+                }));
+            }
         }
-        let last_change = have.seen.get(&from).copied().unwrap_or(0);
-        let lacks_changes = meta.home == me
-            && has_key
-            && !self.has_lost_entries(meta)
-            && last_change > tx.seen()?.get(&from).copied().unwrap_or(0);
+        let known = last_numbers(tx.seen()?, &carried);
+        let more = (have.seen.iter()).filter(|&(author, &number)| {
+            *author != me
+                && *author != meta.home
+                && number > known.get(author).copied().unwrap_or(0)
+                && space_members.is_active_device(*author)
+        });
+        let lacks_changes = if meta.home == me {
+            has_key && !self.has_lost_entries(meta) && more.count() > 0
+        } else {
+            // Only what it could keep or pass on. Otherwise it would ask forever.
+            let (room, passes) = (Room::new(&carried), self.partners.contains(&meta.home));
+            let lacks = number == meta.log_number
+                && have.epoch == meta.epoch
+                && epochs.contains_key(&meta.epoch)
+                && { more }.any(|(&author, _)| passes || room.has_some_for(author));
+            // Both may lack something of the other one. If their questions overtake the changes, each
+            // of them would answer with the same changes and the same question, forever.
+            let now = self.flood.now_ms();
+            let asked = self.asked.get(&from);
+            let repeats =
+                asked.is_some_and(|(at, before)| now < at + ASK_AGAIN_MS && *before == known);
+            if lacks && !repeats {
+                self.asked.insert(from, (now, known));
+            }
+            lacks && !repeats
+        };
         let peer_ahead = number > meta.log_number;
         // Whatever is sent makes the partner speak again. Asking at the same time as well could go
         // on forever, if each question overtakes the answer to the one before.
-        let asks_for_contacts = lacks_contacts && answers.is_empty();
-        if peer_ahead || lacks_changes || asks_for_contacts {
+        let asks_for_news = lacks_news && answers.is_empty();
+        // The partner did not know that this device lacks the key when it got it itself.
+        let lacks_key = have.epoch >= meta.epoch && !epochs.contains_key(&meta.epoch);
+        if peer_ahead || lacks_changes || lacks_key || asks_for_news {
             let mut out: Vec<Outgoing> = answers
                 .into_iter()
                 .map(|m| self.sign_outgoing(from, m))
@@ -825,9 +948,11 @@ impl Session {
             .collect())
     }
 
+    /// Changes that are not in the log yet. Each envelope has the signature of its author, and it does
+    /// not matter who brings it. The home gives them their place, and everybody else carries them.
     fn on_changes<T: Tx>(
         &mut self,
-        tx: &T,
+        tx: &mut T,
         meta: Meta,
         space_members: &SpaceMembers,
         epochs: &BTreeMap<u64, EpochRecord>,
@@ -835,80 +960,188 @@ impl Session {
         changes: &Changes,
     ) -> Result<Handled> {
         let nothing = || Ok(Handled::Done(vec![]));
-        if meta.home != self.device || self.has_lost_entries(&meta) {
+        let is_home = meta.home == self.device;
+        if is_home && self.has_lost_entries(&meta) {
             return nothing();
         }
-        let mut decrypted = Vec::with_capacity(changes.envelopes.len());
-        let mut stale_epoch = None;
-        for env in &changes.envelopes {
-            if env.from != from {
-                return nothing();
+        let Some(epoch) = epochs.get(&meta.epoch) else {
+            return nothing();
+        };
+        let carried = tx.carried()?;
+        let known = last_numbers(tx.seen()?, &carried);
+        let mut authors = VecDeque::new();
+        for envelopes in changes.envelopes.chunk_by(|a, b| a.from == b.from) {
+            let author = envelopes[0].from;
+            let last = known.get(&author).copied().unwrap_or(0);
+            let is_author = author != self.device && author != meta.home;
+            if !is_author || !space_members.is_active_device(author) {
+                continue;
             }
-            if env.verify_signature().is_err() {
-                return nothing();
-            }
-            if env.epoch < meta.epoch {
-                stale_epoch = Some(env.epoch);
-                break;
-            }
-            if env.epoch != meta.epoch {
-                return nothing();
-            }
-            let Some(epoch_rec) = epochs.get(&env.epoch) else {
-                return nothing();
-            };
-            let Ok(raw_items) = env.open(self.space, &epoch_rec.key) else {
-                return nothing();
-            };
-            let mut payloads = Vec::with_capacity(raw_items.len());
-            for bytes in &raw_items {
-                let Ok(payload) = LogPayload::decode(&self.schema, bytes) else {
-                    return nothing();
-                };
-                payloads.push(payload);
-            }
-            decrypted.push((env.clone(), payloads));
-        }
-
-        // If the sender encrypted under a revoked older epoch, send it the next key and our Have, so
-        // it updates to `meta.epoch` and re-encrypts under the current epoch key.
-        if let Some(epoch) = stale_epoch {
-            let tag = changes.space_tag;
-            let key = self.next_key(&meta, space_members, epochs, from, epoch, tag)?;
-            let mut out: Vec<_> = (key.into_iter())
-                .map(|key| self.sign_outgoing(from, key))
+            // Others may have brought the same.
+            let new = envelopes.iter().filter(|env| env.last_number() > last);
+            // What is wrong, and what follows it, was not made by an honest author, or changed on
+            // the way. That says nothing about the other authors.
+            let new: Vec<_> = new
+                .take_while(|env| env.verify_signature().is_ok())
                 .collect();
-            out.extend(self.tell(tx, from)?);
-            return Ok(Handled::Done(out));
+            // If the sender does not know of the new epoch, it gets the key and our `Have`. Then it
+            // encrypts its own changes again, and forgets those that it carries.
+            if let Some(stale) = new.iter().find(|env| env.epoch < meta.epoch) {
+                let (stale, tag) = (stale.epoch, changes.space_tag);
+                let key = self.next_key(&meta, space_members, epochs, from, stale, tag)?;
+                let mut out: Vec<_> = (key.into_iter())
+                    .map(|key| self.sign_outgoing(from, key))
+                    .collect();
+                out.extend(self.tell(tx, from)?);
+                return Ok(Handled::Done(out));
+            }
+            let checked: Checked = (new.into_iter())
+                .map_while(|env| Some((env.clone(), self.decrypted(epoch, env)?)))
+                .collect();
+            if checked.is_empty() {
+                continue;
+            }
+            // Whoever sends this has paid for it. But an author must not get more by using several.
+            let bytes = checked.iter().map(|(env, _)| env.encoded_len()).sum();
+            if author != from
+                && let FloodDecision::Drop(_) =
+                    self.flood.check_author(author, bytes, checked.len())
+            {
+                self.ignored.insert(from);
+                continue;
+            }
+            authors.push_back(checked);
+        }
+        if authors.is_empty() {
+            return nothing();
+        }
+        if !is_home {
+            let taken = self.carry(tx, &meta, epoch, &carried, known, from, authors);
+            return taken.map(Handled::Done);
         }
         Ok(Handled::More(Box::new(Work {
             from,
             before: meta,
-            rest: Rest::Changes(decrypted),
+            rest: Rest::Changes {
+                authors,
+                has_gap: false,
+            },
         })))
     }
 
+    /// The payloads of an envelope of the current epoch, if they are valid.
+    fn decrypted(&mut self, epoch: &EpochRecord, env: &Envelope) -> Option<Vec<LogPayload>> {
+        if env.epoch != epoch.epoch {
+            return None;
+        }
+        let items = env.open(self.space, &epoch.key).ok()?;
+        (items.iter())
+            .map(|bytes| LogPayload::decode(&self.schema, bytes).ok())
+            .collect()
+    }
+
+    /// Keep changes of others until they are in the log. What does not fit anymore goes straight to
+    /// the home, if that is connected.
+    #[allow(clippy::too_many_arguments)]
+    fn carry<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        meta: &Meta,
+        epoch: &EpochRecord,
+        carried: &AllCarried,
+        mut known: BTreeMap<DeviceKey, u64>,
+        from: DeviceKey,
+        authors: VecDeque<Checked>,
+    ) -> Result<Vec<Outgoing>> {
+        let mut room = Room::new(carried);
+        let mut records = Records::default();
+        let mut passed = Vec::new();
+        let mut has_gap = false;
+        let mut waits = BTreeSet::new();
+        for (env, payloads) in authors.into_iter().flatten() {
+            let author = env.from;
+            if waits.contains(&author) {
+                continue;
+            }
+            let last = known.entry(author).or_default();
+            if env.number > *last + 1 {
+                has_gap = true;
+                continue;
+            }
+            // Without the key that belongs to it, the home could not take it.
+            if payloads.iter().any(begins_epoch) {
+                waits.insert(author);
+                continue;
+            }
+            *last = env.last_number();
+            if !room.has_some_for(author) {
+                passed.push(env);
+                continue;
+            }
+            room.take(author, env.encoded_len() as u64);
+            records.carried.insert((author, env.number), Some(env));
+        }
+        let mut messages = Vec::new();
+        if !passed.is_empty() && self.partners.contains(&meta.home) && from != meta.home {
+            let changes = Message::Changes(Changes {
+                space_tag: epoch.space_tag,
+                envelopes: passed,
+            });
+            messages.push(self.sign_outgoing(meta.home, changes));
+        }
+        if !records.carried.is_empty() {
+            tx.write(&[], &records)?;
+            messages.extend(self.announce(tx)?);
+        }
+        // The sender may have more.
+        if (has_gap || !records.carried.is_empty()) && !messages.iter().any(|m| m.to == from) {
+            messages.push(self.have(tx, from)?);
+        }
+        Ok(messages)
+    }
+
+    /// Give the changes of one author their place in the log.
     fn take_changes<T: Tx>(
         &mut self,
         tx: &mut T,
         before: &Meta,
         from: DeviceKey,
-        changes: &[(Envelope, Vec<LogPayload>)],
+        authors: &mut VecDeque<Checked>,
+        has_gap: &mut bool,
     ) -> Result<Option<Vec<Outgoing>>> {
-        let last = (changes.last()).map_or(0, |(e, _)| e.number + u64::from(e.count) - 1);
+        let changes = authors.front().expect("there is one until all are done");
+        let author = changes[0].0.from;
+        let last = (changes.last()).map_or(0, |(env, _)| env.last_number());
         let nothing = BTreeMap::new();
-        let offered = self.offered.get(&from).unwrap_or(&nothing);
-        let taken = (self.member()).order_envelopes(tx, &self.secret, from, changes, offered)?;
+        let offered = self.offered.get(&author).unwrap_or(&nothing);
+        let taken = (self.member()).order_envelopes(tx, &self.secret, author, changes, offered)?;
         // What comes behind a new epoch was encrypted for the previous one, and must be sent again.
         if matches!(taken, Taken::UpTo(number) if number < last)
             && self.member().meta(tx)?.epoch == before.epoch
         {
             return Ok(None);
         }
-        if taken == Taken::NoKey {
-            self.without_key.insert(from);
+        match taken {
+            Taken::NoKey => {
+                self.without_key.insert(author);
+            }
+            Taken::Gap { .. } => *has_gap = true,
+            Taken::UpTo(_) => {}
         }
-        self.after(tx, before, from, taken).map(Some)
+        if authors.len() > 1 {
+            authors.pop_front();
+            return Ok(None);
+        }
+        let messages = if self.member().meta(tx)?.log_number > before.log_number {
+            self.tell_all(tx)?
+        } else if *has_gap {
+            self.tell(tx, from)?
+        } else {
+            // If a key is missing, it comes with the change, and this device speaks when it has it.
+            // If it is lost, the next `Have` of this device brings both again.
+            vec![]
+        };
+        Ok(Some(messages))
     }
 
     /// Take as many batches together as belong into one transaction. Own changes are undone and
@@ -1191,6 +1424,46 @@ impl Session {
         self.tell_all(tx)
     }
 
+    /// Names that people have chosen. Only those of members count, and of people whom this device
+    /// adds while the home has not confirmed it.
+    pub(crate) fn take_cards<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        cards: &[PersonCard],
+    ) -> Result<Vec<Outgoing>> {
+        let known = tx.cards()?;
+        let is_new = |card: &&PersonCard| card.replaces(known.get(&card.person));
+        if !cards.iter().any(|card| is_new(&card)) {
+            return Ok(vec![]);
+        }
+        let members = self.expected_members(tx)?.members;
+        let mut news: BTreeMap<_, _> = (cards.iter().filter(is_new))
+            .filter(|card| members.contains_key(&card.person) && card.verify().is_ok())
+            .map(|card| (card.person, Some(card.clone())))
+            .collect();
+        if news.is_empty() {
+            return Ok(vec![]);
+        }
+        let gone = known.keys().filter(|person| !members.contains_key(person));
+        news.extend(gone.map(|&person| (person, None)));
+        let records = Records {
+            cards: news,
+            ..Records::default()
+        };
+        tx.write(&[], &records)?;
+        self.tell_all(tx)
+    }
+
+    /// The names of all members who have chosen one.
+    fn cards<T: Tx>(&self, tx: &T) -> Result<BTreeMap<PersonKey, PersonCard>> {
+        let mut cards = tx.cards()?;
+        if !cards.is_empty() {
+            let members = tx.members()?;
+            cards.retain(|person, _| members.contains_key(person));
+        }
+        Ok(cards)
+    }
+
     /// The contacts of all active devices.
     fn contacts<T: Tx>(
         &self,
@@ -1200,25 +1473,6 @@ impl Session {
         let mut contacts = tx.contacts()?;
         contacts.retain(|&device, _| space_members.is_active_device(device));
         Ok(contacts)
-    }
-
-    /// What to say after taking something. `meta` is from before.
-    fn after<T: Tx>(
-        &mut self,
-        tx: &T,
-        meta: &Meta,
-        from: DeviceKey,
-        taken: Taken,
-    ) -> Result<Vec<Outgoing>> {
-        if self.member().meta(tx)?.log_number > meta.log_number {
-            return self.tell_all(tx);
-        }
-        match taken {
-            Taken::Gap { .. } => self.tell(tx, from),
-            // The key comes with the change, and this device speaks when it has it. If the key is
-            // lost, the next `Have` of this device brings both again.
-            Taken::NoKey | Taken::UpTo(_) => Ok(vec![]),
-        }
     }
 
     fn tell<T: Tx>(&self, tx: &T, to: DeviceKey) -> Result<Vec<Outgoing>> {
@@ -1258,9 +1512,12 @@ impl Session {
             contacts.retain(|&device, _| members.is_active_device(device));
         }
         let number = |(device, contact): (DeviceKey, Contact)| (device, contact.number);
+        let cards = self.cards(tx)?.into_iter();
         Ok(Known {
-            seen: tx.seen()?,
+            seen: last_numbers(tx.seen()?, &tx.carried()?),
+            own_end: self.own_end(tx)?,
             contacts: contacts.into_iter().map(number).collect(),
+            cards: cards.map(|(person, card)| (person, card.number)).collect(),
         })
     }
 
@@ -1276,9 +1533,17 @@ impl Session {
         // Only the tag tells the partner which space this is about.
         let theirs = self.epochs.get(&to).copied().unwrap_or(epoch);
         let (_, space_tag) = best_epoch_in_map(epochs, theirs.min(epoch))?;
-        let Known { mut seen, contacts } = known;
-        if meta.next_number > 1 {
-            seen.insert(self.device, meta.next_number - 1);
+        let Known {
+            mut seen,
+            own_end,
+            contacts,
+            cards,
+        } = known;
+        // The message that waits for anybody has to call the home too.
+        let is_carrier = to != meta.home && to != self.device;
+        let last = (meta.next_number - 1).min(own_end.filter(|_| is_carrier).unwrap_or(u64::MAX));
+        if last > 0 {
+            seen.insert(self.device, last);
         }
         let have = Have {
             space_tag,
@@ -1290,6 +1555,7 @@ impl Session {
             checkpoint: meta.checkpoint,
             seen,
             contacts,
+            cards,
         };
         Ok(self.sign_outgoing(to, Message::Have(have)))
     }
@@ -1402,7 +1668,8 @@ impl Session {
         meta: &Meta,
         epochs: &BTreeMap<u64, EpochRecord>,
         last: u64,
-    ) -> Result<Option<Message>> {
+        end: Option<u64>,
+    ) -> Result<Option<Envelope>> {
         let Some(epoch_rec) = epochs.get(&meta.epoch) else {
             // Waiting for the rotated epoch's KeyWrap before encrypting new changes.
             return Ok(None);
@@ -1417,6 +1684,9 @@ impl Session {
         for own in tx.outbox()? {
             if own.number < first {
                 continue;
+            }
+            if end.is_some_and(|end| own.number > end) {
+                break;
             }
             if own.number != first + items.len() as u64 {
                 // Our log has the change, but the home has never seen it.
@@ -1447,11 +1717,44 @@ impl Session {
             &items,
         )
         .map_err(|err| Error::Device(format!("failed to seal changes envelope: {err}")))?;
-        Ok(Some(Message::Changes(Changes {
-            space_tag: epoch_rec.space_tag,
-            envelopes: vec![env],
-        })))
+        Ok(Some(env))
     }
+
+    /// The same for somebody who is not the home and says that it has those up to `theirs`.
+    fn changes_to_carry<T: Tx>(
+        &self,
+        tx: &T,
+        meta: &Meta,
+        epochs: &BTreeMap<u64, EpochRecord>,
+        theirs: u64,
+    ) -> Result<Option<Envelope>> {
+        // This may be a lie. Nothing may follow from it but what is sent.
+        let confirmed = tx.seen()?.get(&self.device).copied().unwrap_or(0);
+        let last = theirs.max(confirmed);
+        let end = self.own_end(tx)?.unwrap_or(meta.next_number - 1);
+        if meta.home == self.device || last >= end {
+            return Ok(None);
+        }
+        self.changes(tx, meta, epochs, last, Some(end))
+    }
+
+    /// The last own change that others can carry, if not all of them. A removal needs its key, which
+    /// only its author gives to the home. So it waits until the two meet, and so does what follows.
+    fn own_end<T: Tx>(&self, tx: &T) -> Result<Option<u64>> {
+        let keys = tx.new_keys()?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let first = tx
+            .outbox()?
+            .into_iter()
+            .find(|own| begins_epoch(&own.payload));
+        Ok(first.map(|own| own.number - 1))
+    }
+}
+
+fn begins_epoch(payload: &LogPayload) -> bool {
+    matches!(payload, LogPayload::Governance(op) if op.op.new_tag().is_some())
 }
 
 /// Whether nothing is missing between two batches of the home.

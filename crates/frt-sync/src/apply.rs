@@ -712,6 +712,22 @@ mod tests {
             unreachable!()
         }
 
+        fn cards(&self) -> Result<BTreeMap<PersonKey, crate::names::PersonCard>> {
+            unreachable!()
+        }
+
+        fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), crate::tx::Carried>> {
+            unreachable!()
+        }
+
+        fn carried_envelope(
+            &self,
+            _: DeviceKey,
+            _: u64,
+        ) -> Result<Option<crate::envelope::Envelope>> {
+            unreachable!()
+        }
+
         fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {
             unreachable!()
         }

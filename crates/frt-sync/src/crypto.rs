@@ -29,6 +29,7 @@ pub const DOMAIN_DEVICE_CERT: &str = "frt v1 device cert";
 pub const DOMAIN_DEVICE_OWNER: &str = "frt v1 device owner";
 pub const DOMAIN_CONNECTION_CERT: &str = "frt v1 connection cert";
 pub const DOMAIN_CONTACT: &str = "frt v1 contact";
+pub const DOMAIN_PERSON_CARD: &str = "frt v1 person card";
 pub const DOMAIN_ANNOUNCEMENT: &str = "frt v1 announcement";
 pub const DOMAIN_ENVELOPE: &str = "frt v1 envelope";
 pub const DOMAIN_ENVELOPE_HASH: &str = "frt v1 envelope hash";

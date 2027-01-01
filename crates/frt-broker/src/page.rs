@@ -11,7 +11,7 @@ use frt_package::{DatabaseDecl, DatabaseNeed, DatabaseSource, Manifest, Right, U
 use crate::flow::{Access, Flows};
 use crate::grants::{AppId, DatabaseId};
 use crate::install::{Choices, Manager};
-use crate::names::{MAX_PATHS, app_name, space_name};
+use crate::names::{MAX_PATHS, Names, app_name};
 use crate::offer::{Offer, Update};
 use crate::proto::GrantChoices;
 use crate::reconcile::store_grant;
@@ -83,7 +83,11 @@ fn reason(manifest: &Manifest, needs: &[String]) -> Option<String> {
 }
 
 /// All lines. `spaces` are those of each database that exists already.
-fn items(offer: &Offer, spaces: &BTreeMap<DatabaseId, Vec<SpaceName>>) -> Vec<InstallItem> {
+fn items(
+    offer: &Offer,
+    spaces: &BTreeMap<DatabaseId, Vec<SpaceName>>,
+    names: &Names,
+) -> Vec<InstallItem> {
     let manifest = &offer.manifest;
     let parts = parts(manifest, offer.unavailable());
     let item = |(number, part): (usize, &Part)| {
@@ -108,7 +112,7 @@ fn items(offer: &Offer, spaces: &BTreeMap<DatabaseId, Vec<SpaceName>>) -> Vec<In
                 // It may have been closed since, but the user can keep it.
                 for &id in item.first.iter().flatten() {
                     if item.spaces.iter().all(|space| space.id != id) {
-                        item.spaces.push(space_name(&db.target.db_name, id));
+                        item.spaces.push(names.space((db.target.id(), id)));
                     }
                 }
             }
@@ -189,7 +193,7 @@ fn whole_access(manifest: &Manifest) -> io::Result<Vec<Access>> {
 struct Known {
     app: Option<AppId>,
     rights: flow::Rights,
-    names: crate::names::Names,
+    names: Names,
     spaces: BTreeMap<DatabaseId, Vec<SpaceName>>,
 }
 
@@ -198,8 +202,7 @@ impl Known {
         let (rights, names) = (manager.rights()?, manager.names());
         let mut spaces: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for &(db, id) in rights.spaces.keys() {
-            let database = names.databases.get(&db).map_or("?", String::as_str);
-            spaces.entry(db).or_default().push(space_name(database, id));
+            spaces.entry(db).or_default().push(names.space((db, id)));
         }
         Ok(Self {
             app: find_app_by_identity(&manager.state, publisher, name).map(|app| app.id),
@@ -230,7 +233,7 @@ fn prompt(offer: &Offer, mut known: Known) -> io::Result<Prompt> {
             version: app.version,
             previous: offer.previous_version(),
             is_new_publisher: offer.new_publisher(),
-            items: items(offer, &known.spaces),
+            items: items(offer, &known.spaces, &known.names),
             unavailable: unavailable.map(ToString::to_string).collect(),
         },
         reason: None,

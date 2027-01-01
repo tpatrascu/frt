@@ -8,6 +8,7 @@ use common::*;
 use frt_app_schema::AppSchema;
 use frt_broker::life::{Phase, Rules};
 use frt_broker::person::Person;
+use frt_broker::shell_proto::NamedBy;
 use frt_broker::state::StateStore;
 use frt_broker::{Broker, BrokerPaths, Looked, Obstacle, Preview, SpaceEvent, Times};
 use frt_sandbox::systemd::StdioMode;
@@ -1103,4 +1104,68 @@ fn a_join_with_many_rows_survives_twenty_breaks_while_the_other_side_writes() {
     }
     let have = same(&sides);
     println!("{have:?}");
+}
+
+/// Bob is off when Ana renames herself. What he calls her himself counts more, and only for him.
+#[test]
+fn a_person_renames_herself_while_the_other_one_is_off() {
+    let sides = two_sides("names");
+    let [bob, ana] = &sides;
+    let db = bob.db;
+    let b = bob.open();
+    assert_eq!(b.my_name().unwrap(), None);
+    b.set_my_name("Bob").unwrap();
+    until(|| b.members(db, SPACE).unwrap().is_some());
+    let decision = b.set_space_name(db, SPACE, "Kitchen").unwrap();
+    assert!(matches!(decision, Decision::Saved { .. }), "{decision:?}");
+    for wrong in ["", " Bob", "a\nb", "Bob\u{202e}", &"x".repeat(65)] {
+        let err = b.set_my_name(wrong).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(b.set_space_name(db, SPACE, wrong).is_err());
+    }
+    b.shutdown();
+
+    let a = ana.open();
+    for name in ["Ana", "Anna"] {
+        a.set_my_name(name).unwrap();
+        assert_eq!(a.my_name().unwrap().as_deref(), Some(name));
+    }
+    a.shutdown();
+
+    let brokers = sides.each_ref().map(Side::open);
+    let names = |b: &Broker| {
+        let all = b.member_names(db, SPACE).unwrap().into_iter();
+        let mut all: Vec<_> = all.map(|one| (one.text, one.by, one.same)).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let itself = |text: &str| (text.to_string(), NamedBy::Itself, false);
+    for b in &brokers {
+        until(|| names(b) == [itself("Anna"), itself("Bob")]);
+        until(|| b.space_name(db, SPACE).unwrap().text == "Kitchen");
+        assert_eq!(b.space_name(db, SPACE).unwrap().by, NamedBy::Owner);
+    }
+    // Only an owner names the space.
+    assert!(brokers[1].set_space_name(db, SPACE, "Mine").is_err());
+
+    let her = brokers[1].person().unwrap();
+    brokers[0].set_name_of(her, Some("Sister")).unwrap();
+    let sister = ("Sister".to_string(), NamedBy::User, false);
+    assert_eq!(names(&brokers[0]), [itself("Bob"), sister.clone()]);
+    // A name of a running computer arrives, too.
+    brokers[1].set_my_name("Bob").unwrap();
+    let bob_twice = ("Bob".to_string(), NamedBy::Itself, true);
+    until(|| names(&brokers[1]) == [bob_twice.clone(), bob_twice.clone()]);
+    brokers[0].set_name_of(her, None).unwrap();
+    until(|| names(&brokers[0]) == [bob_twice.clone(), bob_twice.clone()]);
+    brokers[0].set_name_of(her, Some("Sister")).unwrap();
+    for b in brokers {
+        nothing_refused(&b);
+        b.shutdown();
+    }
+    // All of it is still there, and no store has to start for it.
+    let b = bob.open();
+    assert_eq!(names(&b), [itself("Bob"), sister]);
+    assert_eq!(b.space_name(db, SPACE).unwrap().text, "Kitchen");
+    b.shutdown();
 }

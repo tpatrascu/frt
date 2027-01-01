@@ -1953,6 +1953,7 @@ fn is_content(wire: &WireMessage) -> bool {
             | Message::Entries(_)
             | Message::KeyWrap(_)
             | Message::Contacts(_)
+            | Message::Cards(_)
             | Message::SnapshotPart(_)
     )
 }
@@ -1975,6 +1976,7 @@ fn short(message: &Message) -> String {
         Message::JoinResponse(response) => format!("{:?}", response.status),
         Message::RemovedNotice(_) => "RemovedNotice".into(),
         Message::Contacts(contacts) => format!("{} Contacts", contacts.contacts.len()),
+        Message::Cards(cards) => format!("{} Cards", cards.cards.len()),
         Message::SnapshotRequest(request) => format!("SnapshotRequest {}", request.from),
         Message::SnapshotPart(part) => format!("SnapshotPart {} of {}", part.from, part.total),
         Message::Preview(_) => "Preview".into(),
