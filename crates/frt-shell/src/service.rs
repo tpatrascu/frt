@@ -923,6 +923,13 @@ impl Open {
         }
     }
 
+    /// Of what the app has drawn until now, the desktop gets nothing anymore. So it will not give these
+    /// buffers back either, and an app waits for them before it draws again.
+    pub fn release_all(&mut self) {
+        self.released.extend(self.waits_for.drain());
+        self.changed.clear();
+    }
+
     fn rests_at(&self, after: Duration) -> Option<Instant> {
         let is_empty = self.still.is_some() || self.pane.layers().is_empty();
         let since = self.hidden_since.filter(|_| !is_empty)?;
@@ -1200,6 +1207,10 @@ impl Server for App<'_> {
                 areas.extend(changed);
                 open.waits_for.insert(buffer);
             }
+        }
+        // It was drawn before the app heard that it has to begin again.
+        if open.still.as_ref().is_some_and(|it| frame <= it.asked) {
+            open.release_all();
         }
         open.to_show = Some(frame);
         open.last_frame = open.last_frame.max(frame);

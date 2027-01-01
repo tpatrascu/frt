@@ -1217,6 +1217,7 @@ impl Service {
             asked: open.pane.asked(),
         });
         open.redraw = true;
+        open.release_all();
         open.to_show = None;
         Ok(())
     }

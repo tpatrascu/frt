@@ -520,3 +520,57 @@ fn move_titles() {
     }
     setup.no_mistakes();
 }
+
+/// An app waits for its buffers before it draws the next picture.
+#[test]
+fn what_is_drawn_while_nobody_looks_is_given_back() {
+    let size = (500, 400);
+    let rests = Duration::from_millis(50);
+    let mut setup = Setup::with(Desktop::with_size(size), Known::default(), rests);
+    let pane = setup.pane("Red");
+    pane.size();
+    let content = places(size).panes[0].content;
+    let (width, height) = (content.width as u32, content.height as u32);
+    let place = rect(0.0, 0.0, width.into(), height.into());
+    let layer = |buffer| pixels(1, place.clone(), buffer, [0, 0, width, height]);
+    let first = pane.buffer(width, height, RED);
+    let frame = pane.frame();
+    pane.commit(frame, vec![layer(first)], vec![]);
+    pane.shown(frame);
+
+    let released = |id| {
+        pane.until(|event| match event {
+            Event::Released { buffer } if buffer == id => Some(()),
+            _ => None,
+        });
+    };
+    // One that is drawn before the small picture is made, and one after it.
+    let (second, third) = (
+        pane.buffer(width, height, BLUE),
+        pane.buffer(width, height, GREEN),
+    );
+    let frame = pane.frame();
+    setup.click(1, places(size).new_tab);
+    setup.until_known("it counts as visible", |it| {
+        it.visible.last() == Some(&(1, false))
+    });
+    pane.commit(frame, vec![layer(second)], vec![]);
+    pane.until(|event| matches!(event, Event::Redraw).then_some(()));
+    released(second);
+    pane.commit(frame, vec![layer(third)], vec![]);
+    released(third);
+
+    setup.click(1, places_of(size, 2).tabs[0].1);
+    let last = pane.buffer(width, height, GREEN);
+    let frame = pane.frame();
+    pane.commit(frame, vec![layer(last)], vec![]);
+    setup.until_shown(1, "the new picture is missing", |picture| {
+        has(
+            picture,
+            content,
+            GREEN,
+            [0, 0, content.width, content.height],
+        )
+    });
+    setup.no_mistakes();
+}
