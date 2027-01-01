@@ -460,6 +460,7 @@ They follow the [runtime design](frt_design_v1.md#44-derived-databases). The sto
 - A `ReplicationSource` turns fdb's calls into messages on a channel and carries the frames in shared memory.
 - `restrict_scope` adds the rights of the app to the subscription. After the slot is created, and again after each restart, `slot_rights` compares it with the rights of that moment.
 - `SlotRights::check` is called **for every event, after reading it and before sending it.** It fails with `RightsChanged` once the rights have changed, also to larger ones. The store then removes the copy and creates it again if that is still allowed.
+- **The check also happens without an event:** after each wait, at least once a second, as in the source of fdb itself. And when the store takes a right from an app, it ends all subscriptions of this app. Otherwise an app could read the copy for as long as nobody changes the original.
 - Every batch is copied with `ExecBatch::detached` before it is written to shared memory ([why](frt_ipc.md#61-layout)). `DatabaseSource::with_user` does all of this already, but only within one process. It is the model for our own source.
 - When a derived database is deleted, **its slot in the original must be removed too**. My test showed that `drop_subscription` leaves it behind if the source is no longer attached, and reports that. A forgotten slot keeps old changes on the disk.
 
