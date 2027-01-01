@@ -862,6 +862,7 @@ stateDiagram-v2
     Saved --> Conflict: does not apply at its place in the order
     Blocked --> Conflict: does not apply at its place in the order
     Blocked --> Confirmed: applies there after all
+    Blocked --> [*]: user withdraws, before it was sent
     Confirmed --> Saved: home was replaced without the old one
     Conflict --> Saved: user edits or retries
     Conflict --> [*]: user discards

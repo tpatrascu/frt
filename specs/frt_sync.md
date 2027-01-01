@@ -268,6 +268,8 @@ A change applies if all columns in `expect` have the expected value, the row exi
 
 A blocked change is shown at once, as "will probably not apply", because the home may be offline for days. The user can already react with a new change. The result is final when the log contains the first one.
 
+**Withdrawing (Y4).** Otherwise both could apply in the end, if the old value returns before the home has decided. So the user can withdraw a blocked change that has not been sent to anybody yet. It keeps its number, but its content becomes empty, in one transaction with the replacement. A change that was sent cannot be withdrawn, because a second content with the same number would look like a [returned device](#51-one-rule-for-everything). The user then sees that both may apply.
+
 The user sees a conflict with both values, in the app or, if it is closed, in the list of the UI service.
 
 ### 6.5 Changing the home
