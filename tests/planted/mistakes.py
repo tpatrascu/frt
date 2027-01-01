@@ -102,6 +102,7 @@ CASES = [
     ("42", LIB, ["snapshot_tests::a_device_that_is_gone"], [(SYNC + "snapshot.rs", "|copy| !own(copy) && is_left(copy)", "|copy| false && !own(copy) && is_left(copy)")]),
     ("43", LIB, ["links"], [(NET + "links.rs", "                    link.unheard.extend(missed);\n", "                    drop(missed);\n")]),
     ("44", LIB, ["node::tests::a_connection_ends_at_once"], [(NET + "wire.rs", "own.contains(&ip.to_canonical())", "own.contains(&ip.to_canonical()) || true")]),
+    ("45", LIB, ["announce"], [(NET + "announce.rs", "    program.push(does(end, 0, 0));\n", "    program.push(does(end, 0, u32::MAX));\n")]),
 ]
 
 # What each case does wrong.
@@ -154,6 +155,7 @@ WHAT = {
     "42": "let a device that has stopped joining keep its copy while others wait",
     "43": "do not greet for a store that ended before it heard of a connection",
     "44": "keep a connection whose address is gone",
+    "45": "wake up for announcements of strangers",
 }
 
 # All tests that any case uses.

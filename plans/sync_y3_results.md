@@ -760,7 +760,7 @@ Not corrected, and in the [known issues](known_issues.md):
 - devices that join together wait in steps of 10 s ([corrected later](#corrected-after-phase-i)),
 - changes take long to arrive after a change of address ([corrected later](#corrected-after-phase-i)),
 - once, a store did not start in time during an installation ([corrected later](#corrected-after-phase-i)),
-- the energy has almost no reserve,
+- the energy has almost no reserve ([a little better later](#corrected-after-phase-i)),
 - a device that stops joining can block the others for an hour. This was only read in the code, and never happened ([corrected later](#corrected-after-phase-i)).
 
 ### Problems with the test itself
@@ -816,3 +816,12 @@ That was not enough. If a connection has a second path, for example with IPv6, i
 Measured with 64 moves in `kind`, on a busy computer: 0.1 to 3.8 s. The measurement now begins when the address changes. Before, it also counted the time to start the command, often more than a second. Both devices move in turns every few seconds, so each often knows only the last address of the other one.
 
 **Once, a store did not start in time during an installation.** Most likely, the disk was busy. That is not proven for this one failure, but a busy disk causes the same error. A new store saves its first files safely, and each time the kernel first has to write what others have left. Before the failure, `run.py up` had copied images of several gigabytes. Repeated on purpose next to other writes of a few gigabytes, the first start took 18 to more than 30 s instead of 2.5 s, and the same error came. The limit of 5 s stays, because revoking a right waits for a running installation. An installation that fails like this leaves nothing behind, so it can simply be repeated. The error now says so, and `up` waits until the images are on the disk.
+
+**On battery, the service woke up too often next to strangers (corrected), and has little reserve (still open).** Each announcement in the network woke up everybody, only to be ignored if it came from a stranger. Two strangers that were not on battery cost about 11 wakeups per minute. Now a filter in the kernel lets only announcements of partners through (`the_kernel_drops_announcements_of_strangers`, planted mistake 45). The service also no longer uses the network monitor of `netwatch`, which looks at the clock every 15 s. iroh still has one of its own.
+
+| Wakeups per minute on battery, 10 minutes | Before | Without the monitors | With the filter too |
+| --- | --- | --- | --- |
+| Alone | 28.6 and 29.7 | 26.4 and 25.4 | 25.0 and 23.5 |
+| Next to two strangers | not measured | 38.3 and 36.2 | 30.4 and 29.1 |
+
+Sampled every 10 s, there is no difference between connections anymore: 20.4 and 21.1 next to strangers, 22.0 and 21.0 alone. What is left is in the [known issues](known_issues.md). `tests/kind/run.py rest` now also measures next to strangers. The energy test `an_idle_partner_on_battery_costs_few_wakeups` now runs with announcements, but only within this computer. It passed with 0.44 wakeups per second, before the filter was added.

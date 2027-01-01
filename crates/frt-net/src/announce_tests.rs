@@ -109,6 +109,50 @@ fn an_answer_comes_soon_but_never_more_often_than_once_per_second() {
     assert_eq!(pace.next, asked + delay);
 }
 
+#[tokio::test]
+async fn the_kernel_drops_announcements_of_strangers() {
+    let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = receiver.local_addr().unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    // Everybody sends, and then somebody whom both filters let through.
+    let heard = async |known: &[u8]| {
+        let known: HashSet<_> = known.iter().map(|n| secret(*n).public()).collect();
+        let_through(&receiver, &known);
+        sender.send_to(b"short", to).await.unwrap();
+        for number in [1, 2, 3, 4, 9] {
+            let packet = Announcement::sign(&secret(number), number.into(), true);
+            sender.send_to(&packet, to).await.unwrap();
+        }
+        let mut ports = Vec::new();
+        let mut buffer = [0; PACKET_BYTES + 1];
+        while ports.last() != Some(&9) {
+            let received = timeout(Duration::from_secs(5), receiver.recv_from(&mut buffer));
+            let (length, _) = received.await.unwrap().unwrap();
+            // Whole, so that the signature can be checked.
+            let read = Announcement::read(&buffer[..length]).unwrap();
+            assert!(read.is_signed(&buffer[..length]));
+            ports.push(read.port);
+        }
+        ports
+    };
+    assert_eq!(heard(&[9]).await, [9]);
+    assert_eq!(heard(&[2, 4, 9]).await, [2, 4, 9]);
+    assert_eq!(heard(&[1, 9]).await, [1, 9]);
+}
+
+#[test]
+fn a_filter_for_too_many_devices_is_left_out() {
+    let keys = |count: u32| {
+        (0..count).map(|n| {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&n.to_le_bytes());
+            ConnectionKey(key)
+        })
+    };
+    assert_eq!(filter(&keys(2_047).collect()).unwrap().len(), MAX_FILTER);
+    assert!(filter(&keys(2_048).collect()).is_none());
+}
+
 #[test]
 fn senders_outside_of_the_network_are_not_part_of_it() {
     let v4 = |address: &str, prefix| Network::V4 {

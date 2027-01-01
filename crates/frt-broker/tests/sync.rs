@@ -487,15 +487,20 @@ fn wakeups(b: &Broker) -> u64 {
     count
 }
 
-/// The exit check of phase G: less than once in 2 s over 10 minutes. With the real pauses.
+/// The exit check of phase G: less than once in 2 s over 10 minutes. With the real pauses, and with
+/// announcements, but only within this computer.
 #[test]
 #[ignore = "takes 12 minutes"]
 fn an_idle_partner_on_battery_costs_few_wakeups() {
     let mut sides = two_sides("energy");
     for side in &mut sides {
         side.args.retain(|arg| arg != "--short-pauses");
+        assert!(side.args.iter().any(|arg| arg == "--this-computer"));
     }
     let brokers = sides.each_ref().map(Side::open);
+    for b in &brokers {
+        b.set_network(true, None).unwrap();
+    }
     settle(&sides, &brokers);
     let measure = |name: &str, time: Duration| {
         let before = brokers.each_ref().map(wakeups);

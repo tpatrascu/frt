@@ -5,7 +5,7 @@ cluster runs with `kind` on this computer.
     tests/kind/run.py up         create the cluster and both pods (needs sudo, docker, podman, kind)
     tests/kind/run.py test       everything that has to work, in about two minutes
     tests/kind/run.py measure    the times of phase I (plans/sync_y3_plan.md)
-    tests/kind/run.py rest       wakeups on battery with nothing to do, takes ten minutes
+    tests/kind/run.py rest       wakeups on battery with nothing to do, takes 30 minutes
     tests/kind/run.py down       delete the cluster and what `up` has made
 
 Build first, in release for `measure`:
@@ -662,7 +662,7 @@ def measure_partners():
 
 
 def rest():
-    """Wakeups with nothing to do, on battery. Takes ten minutes, because the limit is close."""
+    """Wakeups with nothing to do, on battery. Ten minutes alone, and ten next to strangers."""
     fresh_pods()
     a, b = pair("rest")
     share(a, b)
@@ -677,7 +677,13 @@ def rest():
     for d in (a, b):
         d("power battery hidden")
     wakeups("on battery", 600, 30)
-    a.end(), b.end()
+    # Two others in the same network that are not on battery. Everybody hears their announcements.
+    c, e = pair("strangers")
+    share(c, e)
+    for d in (c, e):
+        d("rest 180", 190)
+    wakeups("on battery, next to two strangers", 600, 30)
+    together(*[d.end for d in (a, b, c, e)])
 
 
 def measure():

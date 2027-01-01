@@ -18,14 +18,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use frt_sync::crypto::{ConnectionKey, ConnectionSecret, DOMAIN_ANNOUNCEMENT, Signature};
-use n0_watcher::Watcher;
 use netwatch::interfaces::{IpNet, State};
-use netwatch::netmon::Monitor;
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockFilter, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, sleep_until};
+
+use crate::network::Changes;
 
 /// The groups of mDNS, but with a port of our own. Switches always pass on `224.0.0.x`, while they
 /// drop other groups if they believe that nobody listens.
@@ -245,6 +245,48 @@ impl Network {
     }
 }
 
+/// The kernel takes no longer programs.
+const MAX_FILTER: usize = libc::BPF_MAXINSNS as usize;
+
+/// A program for the kernel that lets only announcements of these devices through. Otherwise this
+/// computer would wake up for each announcement of a stranger, and for its own, only to ignore it.
+///
+/// It compares only the first 4 bytes of the key, so everything that gets through still has to be
+/// checked. `None` if there are too many devices.
+fn filter(known: &HashSet<ConnectionKey>) -> Option<Vec<SockFilter>> {
+    /// The kernel counts from the header of UDP.
+    const KEY: u32 = 8 + 9;
+    let does = |code: u32, otherwise: u8, value: u32| {
+        let code = u16::try_from(code).expect("a small number");
+        SockFilter::new(code, 0, otherwise, value)
+    };
+    let (load, compare, end) = (
+        libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+        libc::BPF_RET | libc::BPF_K,
+    );
+    // A packet that is too short for this is dropped.
+    let mut program = vec![does(load, 0, KEY)];
+    for key in known {
+        let first = key.0.first_chunk().expect("32 bytes");
+        // If it is another one, skip the line that lets the packet through.
+        program.push(does(compare, 1, u32::from_be_bytes(*first)));
+        program.push(does(end, 0, u32::MAX));
+    }
+    program.push(does(end, 0, 0));
+    (program.len() <= MAX_FILTER).then_some(program)
+}
+
+/// Packets that are already waiting still arrive.
+fn let_through(socket: &UdpSocket, known: &HashSet<ConnectionKey>) {
+    let socket = SockRef::from(socket);
+    // It only saves energy, so it also works without.
+    let _ = match filter(known) {
+        Some(program) => socket.attach_filter(&program),
+        None => socket.detach_filter(),
+    };
+}
+
 /// Containers, virtual machines and tunnels. There are no devices of other people behind them, or
 /// not in a local network.
 pub(crate) fn is_virtual(interface: &str) -> bool {
@@ -455,8 +497,7 @@ async fn run(
         left: MAX_CHECKS_PER_SECOND,
     };
     // Without it, changes are noticed with the next announcement.
-    let monitor = Monitor::new().await.ok();
-    let mut changes = monitor.as_ref().map(Monitor::interface_state);
+    let mut changes = Changes::new().await.ok();
     // Looks for networks as often as it announces, since addresses can take a while to be usable.
     let mut look = Pace::start(Instant::now());
 
@@ -483,6 +524,9 @@ async fn run(
                 }
                 if let Some(error) = error {
                     report(&events, &network, error, &mut new.failing);
+                }
+                if let Some(socket) = &new.socket {
+                    let_through(socket, &known);
                 }
                 open_networks.insert(network, new);
             }
@@ -516,7 +560,7 @@ async fn run(
             () = sleep_until(wake) => {}
             changed = async {
                 match &mut changes {
-                    Some(changes) => changes.updated().await.is_ok(),
+                    Some(changes) => changes.next().await.is_some(),
                     None => std::future::pending().await,
                 }
             } => {
@@ -527,7 +571,12 @@ async fn run(
                 }
             }
             command = commands.recv() => match command {
-                Some(Command::Know(devices)) => known = devices,
+                Some(Command::Know(devices)) => {
+                    known = devices;
+                    for socket in open_networks.values().filter_map(|open| open.socket.as_ref()) {
+                        let_through(socket, &known);
+                    }
+                }
                 Some(Command::Save(saves)) => {
                     let now = Instant::now();
                     look.save(saves, now);

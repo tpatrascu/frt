@@ -12,6 +12,7 @@ pub mod announce;
 mod channel;
 pub mod endpoint;
 pub mod links;
+mod network;
 pub mod news;
 pub mod node;
 pub mod service;

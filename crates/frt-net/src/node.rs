@@ -17,9 +17,7 @@ use frt_sync::crypto::{ConnectionKey, ConnectionSecret};
 use frt_sync::message::WireMessage;
 use iroh::endpoint::Connection;
 use iroh::{EndpointAddr, PublicKey, TransportAddr};
-use n0_watcher::Watcher;
 use netwatch::interfaces::State;
-use netwatch::netmon::Monitor;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
@@ -28,6 +26,7 @@ use crate::addresses::{self, OwnAddresses, Settling};
 use crate::announce::{self, Announcer, Scope};
 use crate::endpoint::{self, ALPN, Opened, SILENCE, is_link_local};
 use crate::links::{Action, DatabaseId, Ending, LinkId, Links, MessageId, Rules, Space, Voice};
+use crate::network::Changes;
 use crate::wake::Wake;
 use crate::wire::{Heard, Outgoing, Streams, read_all, says_that_it_rests};
 
@@ -372,9 +371,8 @@ impl Worker {
     }
 
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
-        let monitor = Monitor::new().await;
-        let mut changes = match &monitor {
-            Ok(monitor) => Some(monitor.interface_state()),
+        let mut changes = match Changes::new().await {
+            Ok(changes) => Some(changes),
             Err(error) => {
                 self.tell(Event::Failed(format!("cannot watch the network: {error}")));
                 None
@@ -407,7 +405,7 @@ impl Worker {
                 Some(event) = self.found.1.recv() => self.on_found(event),
                 changed = async {
                     match &mut changes {
-                        Some(changes) => changes.updated().await.is_ok(),
+                        Some(changes) => changes.next().await.is_some(),
                         None => std::future::pending().await,
                     }
                 } => {
