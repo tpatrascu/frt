@@ -16,11 +16,13 @@ use crate::join::{
     AdmissionOutcome, NewInvitation, RemovalOutcome, create_invitation, join_in_memory,
     redeem_invitation, remove_device, remove_member,
 };
-use crate::message::{JoinStatus, KeyWrap, MAX_CONTACTS, Message, RemovedNotice, WireMessage};
-use crate::ordered::Member;
+use crate::message::{
+    Entries, JoinStatus, KeyWrap, MAX_CONTACTS, Message, RemovedNotice, WireMessage,
+};
+use crate::ordered::{Member, OrderSigRecord, decode_order_sig};
 use crate::schema::Schema;
 use crate::test_tables::{TASKS, insert, schema, task_key};
-use crate::tx::{Meta, Records, Tx};
+use crate::tx::{Limit, Meta, Records, Tx};
 use crate::tx_mem::MemTx;
 
 const SPACE: u64 = 7;
@@ -370,6 +372,51 @@ fn a_removal_without_its_key_does_not_stop_the_home() {
     net.local(HOME, insert(2, "b"));
     net.settle();
     assert!(net.has_row(HOME, 1) && net.has_row(1, 2));
+}
+
+/// Any member can pass on a removal that the home has signed, long before its key arrives. Whoever gets
+/// it cannot send anything in the new epoch, but still talks to others, and takes the key from the home,
+/// also after a restart of both.
+#[test]
+fn a_removal_that_arrives_long_before_its_key_stops_nobody() {
+    let schema = schema();
+    for restarts in [false, true] {
+        let mut net = Net::new(&schema, &[Owner, Writer, Reader, Writer]);
+        net.local(1, insert(1, "a"));
+        net.meet(HOME, 1);
+        net.meet(HOME, 2);
+        net.remove(HOME, 3).unwrap();
+        // The home has told the reader and the writer of it, but only the reader hears it.
+        net.letters.retain(|&(_, to, _)| to != 1);
+        net.meet(HOME, 2);
+        assert_eq!(net.meta(2).epoch, 2);
+
+        let log = net.txs[2].log(1, Limit::NONE).unwrap();
+        let batches = (log.iter().skip(1))
+            .filter_map(|entry| match decode_order_sig(entry.order_sig.as_ref()?) {
+                Ok(OrderSigRecord::Batch(batch)) => Some(*batch),
+                _ => None,
+            })
+            .collect();
+        let space_tag = net.txs[1].epochs().unwrap()[&1].space_tag;
+        let entries = Message::Entries(Entries { space_tag, batches });
+        let relayed = WireMessage::sign(&secret(2), entries);
+        // No answer reaches the reader, who would have to give the key.
+        (net.sessions[1].handle(&mut net.txs[1], &relayed)).unwrap();
+        assert_eq!((net.meta(1).epoch, net.epochs(1)), (2, vec![1]));
+
+        // Its user can go on. The change waits for the key.
+        net.local(1, insert(3, "c"));
+        net.local(HOME, insert(2, "b"));
+        net.letters.clear();
+        if restarts {
+            net.restart();
+        }
+        net.meet(HOME, 1);
+        assert_eq!(net.epochs(1), [1, 2]);
+        assert!(net.has_row(1, 2) && net.has_row(HOME, 3));
+        assert_eq!(net.waiting(1), 0);
+    }
 }
 
 /// The laptop was stolen, and no owner is needed. The role of the member does not matter.
