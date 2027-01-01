@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use frt_sync::message::{MAX_MESSAGE_BYTES, Message, WireMessage};
+use iroh::TransportAddr;
 use iroh::endpoint::{
     Connection, ConnectionError, LocalTransportAddr, ReadExactError, RecvStream, SendStream, VarInt,
 };
@@ -185,6 +186,16 @@ impl Streams {
             || paths.iter().any(|path| match path.local_addr() {
                 LocalTransportAddr::Ip(Some(ip)) => own.contains(&ip.to_canonical()),
                 _ => true,
+            })
+    }
+
+    /// Whether it stays within this computer.
+    pub(crate) fn is_inside(&self) -> bool {
+        let paths = self.connection.paths();
+        !paths.is_empty()
+            && paths.iter().all(|path| match path.remote_addr() {
+                TransportAddr::Ip(address) => address.ip().to_canonical().is_loopback(),
+                _ => false,
             })
     }
 

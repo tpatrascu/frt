@@ -117,6 +117,14 @@ pub(crate) fn all(state: &State) -> HashSet<IpAddr> {
     nets.map(|net| net.addr().to_canonical()).collect()
 }
 
+/// Those that lead to others. Without containers, whose addresses come and go all the time.
+pub(crate) fn outside(state: &State) -> HashSet<IpAddr> {
+    let interfaces = state.interfaces.values();
+    let outside = interfaces.filter(|i| i.is_up() && !is_virtual(i.name()));
+    let addresses = outside.flat_map(|i| i.addrs().map(|net| net.addr()));
+    addresses.filter(|ip| !ip.is_loopback()).collect()
+}
+
 /// Waits until something stays the same.
 #[derive(Debug)]
 pub(crate) struct Settling<T> {

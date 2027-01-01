@@ -160,17 +160,19 @@ never() {
 # a loss. It is over by the time at which they must have heard each other.
 stays() { never "$1" "$2" lost "$3"; }
 
-# goes_on <case> <part> <from ms>: whether it hears the other one again within 2.5 s after each loss
+# goes_on <case> <part> <from ms>: whether it always hears the other one again within 2.5 s, no matter
+# whether a connection has ended or only says nothing
 goes_on() {
   local gaps
   gaps=$(awk -v from="$3" '
     { time = 0; for (i = 1; i < NF; i++) if ($i == "after") time = $(i + 1) }
     time < from || time >= 43000 { next }
-    /^lost/ && !lost { lost = time }
-    /^heard/ && lost { if (time - lost > 2500) print time - lost; lost = 0 }
+    /^silent/ && $4 > 2500 { print $4 }
+    /^lost/ { lost = 1 }
+    /^heard/ { lost = 0 }
     END { if (lost) print "never again" }' "$out/$1-$2" | xargs)
   [ -z "$gaps" ]
-  check $? "$1: $2 goes on from $3 ms on${gaps:+, but after $gaps ms}"
+  check $? "$1: $2 goes on from $3 ms on${gaps:+, but was silent for $gaps ms}"
 }
 
 both found 0 2500

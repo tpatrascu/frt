@@ -315,6 +315,8 @@ struct Worker {
     near: HashMap<ConnectionKey, BTreeMap<SocketAddr, Instant>>,
 
     own: OwnAddresses,
+    /// See [`addresses::outside`].
+    outside: HashSet<IpAddr>,
     contact: Settling<Vec<Address>>,
     looks_left: u32,
     next_look: Instant,
@@ -353,6 +355,7 @@ impl Worker {
             known: HashSet::new(),
             near: HashMap::new(),
             own,
+            outside: HashSet::new(),
             contact: Settling::new(),
             looks_left: LOOKS,
             next_look: now + LOOK_PAUSE,
@@ -521,7 +524,7 @@ impl Worker {
             }
             #[cfg(test)]
             Command::Have(usable) => {
-                self.give_up_without(&usable);
+                self.give_up_without(&usable, false);
                 vec![]
             }
         };
@@ -829,8 +832,14 @@ impl Worker {
     /// Ends the connections that need another address of this computer. They are over anyway, but it
     /// would take up to 14 s to notice. Later, their end would also count as a failure, and the next
     /// attempt would have to wait.
-    fn give_up_without(&mut self, usable: &HashSet<IpAddr>) {
-        let is_over = |open: &Open| !open.streams.can_use(usable);
+    ///
+    /// If an address that leads to others `has_gone`, all connections to others end. iroh drops only
+    /// the path with that address, and keeps the connection if it has another path, for example with
+    /// IPv6. But then nothing may arrive for up to 18 s, and the dropped path cannot be seen anymore.
+    /// A new connection needs a fraction of a second.
+    fn give_up_without(&mut self, usable: &HashSet<IpAddr>, has_gone: bool) {
+        let is_over =
+            |open: &Open| !open.streams.can_use(usable) || has_gone && !open.streams.is_inside();
         let over = self.open.iter().filter(|(_, open)| is_over(open));
         let over: Vec<LinkId> = over.map(|(&link, _)| link).collect();
         for link in over {
@@ -842,7 +851,10 @@ impl Worker {
         self.looks_left = self.looks_left.saturating_sub(1);
         self.next_look = Instant::now() + LOOK_PAUSE;
         let state = State::new().await;
-        self.give_up_without(&addresses::all(&state));
+        let outside = addresses::outside(&state);
+        let has_gone = !self.outside.is_subset(&outside);
+        self.outside = outside;
+        self.give_up_without(&addresses::all(&state), has_gone);
         let own = OwnAddresses::of(&state);
         let has_changed = own != self.own;
         self.own = own;

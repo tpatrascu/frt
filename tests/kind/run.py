@@ -164,12 +164,14 @@ def address(pod):
 
 
 def move(pod, new):
-    """The computer gets another address, as in another network."""
+    """The computer gets another address, as in another network. Returns when that was: only starting the
+    command can take longer than everything that comes after it."""
     old = address(pod)
     route = in_pod(pod, "ip", "route", "show", "default")
-    in_pod(pod, "sh", "-c", f"ip addr del {old}/24 dev eth0; ip addr add {new}/24 brd + dev eth0")
-    if route:
-        in_pod(pod, "ip", "route", "replace", *route.split())
+    when = in_pod(pod, "sh", "-ec", f"cut -d' ' -f1 /proc/uptime; ip addr del {old}/24 dev eth0; "
+                  f"ip addr add {new}/24 brd + dev eth0" + (f"; ip route replace {route}" if route else ""))
+    asleep = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    return int(float(when) * 1e9) - asleep
 
 
 def ids(d):
@@ -562,8 +564,7 @@ def measure_moving():
         mover = (a, b)[turn % 2]
         watching = b.app("watch tasks 0 7 1")
         time.sleep(1)
-        begin = monotonic()
-        move(mover.pod, f"10.244.0.{220 + turn}")
+        begin = move(mover.pod, f"10.244.0.{220 + turn}")
         a.app(f"save tasks tasks 7 {1_000 + turn} 1")()
         took[mover].append((lines(watching(60), "seen")[0][1] - begin) / 1e6)
         b("connect 1 60")

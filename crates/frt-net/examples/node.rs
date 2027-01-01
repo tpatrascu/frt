@@ -79,6 +79,7 @@ async fn main() {
     });
     let hello = WireMessage::sign(&device(own), hello);
     let mut connected: HashMap<Voice, u64> = HashMap::new();
+    let mut last_heard: HashMap<u8, Instant> = HashMap::new();
     let mut never_reached: BTreeSet<u8> = names.values().copied().collect();
     let mut pulse = tokio::time::interval(Duration::from_millis(100));
     let end = tokio::time::sleep(Duration::from_secs(seconds.parse().expect("seconds")));
@@ -114,6 +115,13 @@ async fn main() {
             } => {
                 let from = WireMessage::decode(&bytes).expect("was checked").from;
                 node.taken(message, database).await;
+                // Also if the connection seems to be there all the time.
+                if let Some(last) = last_heard.insert(names[&from], Instant::now())
+                    && last.elapsed() > Duration::from_secs(1)
+                {
+                    let silent = last.elapsed().as_millis();
+                    println!("silent {} for {silent} ms after {time} ms", names[&from]);
+                }
                 for (voice, number) in &mut connected {
                     if voice.device == from {
                         *number += 1;
