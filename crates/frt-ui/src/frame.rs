@@ -24,6 +24,7 @@ use crate::binding::{
 use crate::host::{HostSignal, MasonryHost};
 use crate::layer::{BufferSource, LayerCommit, LayerCompositor, LayerId};
 use crate::list::{KeyedList, Visit};
+use crate::looks::Looks;
 use crate::pages::ListRows;
 use crate::render::{CpuLayerRenderer, DirtyRectTracker, LayerBuffer, RasterResult};
 
@@ -608,6 +609,8 @@ pub struct FrameDriver<C: 'static> {
     pending_frame_states: Vec<FrameStateId>,
     displayed_version: Option<Version>,
     last_frame_no: Option<u64>,
+    /// How all elements were in the last frame.
+    looks: Looks,
     hit_history: VecDeque<FrameHitSnapshot>,
     /// A screen reader has just appeared, and knows nothing yet.
     is_described_first: bool,
@@ -636,6 +639,7 @@ impl<C: 'static> FrameDriver<C> {
             pending_frame_states: Vec::new(),
             displayed_version: None,
             last_frame_no: None,
+            looks: Looks::default(),
             hit_history: VecDeque::with_capacity(CLICK_FRAME_HISTORY),
             is_described_first: false,
             stats: FrameDriverStats::default(),
@@ -1225,6 +1229,17 @@ impl<C: 'static> FrameDriver<C> {
         // 5. Redraw Masonry and compose incremental `LayerCommit` (chrome + list layers + External3D
         // + overlay subwindows + gated AccessKit).
         let (visual_plan, a11y_raw) = self.host.redraw();
+        // Values have marked their own elements. This is for all others that look different now.
+        let changes = self.looks.update(&self.host);
+        let scale = self.host.scale_factor();
+        for area in changes.outside_of_lists {
+            self.dirty.mark_logical_rect(area, scale, w, h);
+        }
+        for area in changes.in_rows {
+            for table in &mut self.tables {
+                table.touch_list(area, &self.host);
+            }
+        }
         let t_after_redraw = Instant::now();
         let lists: Vec<ListRows> = self.tables.iter().filter_map(|t| t.list_rows()).collect();
         let external_3d = self.bindings.external_3d_widgets();

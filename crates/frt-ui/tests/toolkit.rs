@@ -12,14 +12,15 @@ use fdb_query::exec::batch::ExecBatch;
 use fdb_query::types::DataType;
 use frt_app::{Batch, Bundle, Column, ColumnMask, LiveTable, OrdValue, Row, Version};
 use frt_ui::{
-    Badge, Binding, Checkbox, Column as UiColumn, CommandOutbox, CpuLayerRenderer,
-    DirtyRectTracker, External3D, FrameStateId, FrameStateStore, FrameValue, HostConfig, Label,
-    LayerBuffer, LiveQueryId, MasonryHost, Row as UiRow, TableLookup, When, build_ui,
-    rasterize_root_layer,
+    Badge, Binding, Button, Checkbox, Column as UiColumn, CommandOutbox, CpuLayerRenderer,
+    DirtyRectTracker, Element, External3D, FrameStateId, FrameStateStore, FrameValue, HostConfig,
+    Label, LayerBuffer, LiveQueryId, MasonryHost, Row as UiRow, TableLookup, TextInput, When,
+    build_ui, rasterize_root_layer,
 };
 use masonry::theme::BACKGROUND_COLOR;
 use masonry_core::accesskit::{Role, Toggled};
-use masonry_core::core::PointerEvent;
+use masonry_core::core::keyboard::{Code, Key, KeyboardEvent, NamedKey};
+use masonry_core::core::{PointerEvent, TextEvent};
 use masonry_core::dpi::{PhysicalPosition, PhysicalSize};
 use masonry_core::ui_events::keyboard::Modifiers;
 use masonry_core::ui_events::pointer::{
@@ -2119,4 +2120,177 @@ fn a_click_on_a_menu_never_reaches_the_row_behind_it() {
     driver.host_mut().close_overlay(menu);
     assert_eq!(click(&mut driver, &mut outbox), [true, true]);
     assert_eq!(outbox.take_all().len(), 1);
+}
+
+/// A driver without data, and with one frame drawn.
+fn driver_of<C: 'static>(root: impl Element<C>, width: u32, height: u32) -> frt_ui::FrameDriver<C> {
+    let (tree, bindings) = build_ui(root);
+    let host = MasonryHost::new(tree, HostConfig::new(width, height, load_test_fonts()));
+    let renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut driver = frt_ui::FrameDriver::new(host, bindings, renderer);
+    next_frame(&mut driver, 1);
+    driver
+}
+
+fn next_frame<C: 'static>(driver: &mut frt_ui::FrameDriver<C>, number: u64) {
+    let mut source = frt_ui::CoalescingFrameSource::new();
+    driver.on_frame(number, 0, &mut source).expect("a frame");
+}
+
+/// What the frames have drawn so far is the same as everything drawn at once.
+#[track_caller]
+fn expect_full_picture<C: 'static>(driver: &mut frt_ui::FrameDriver<C>, what: &str) {
+    let so_far = driver.buffer().pixels().to_vec();
+    let (width, height) = (driver.buffer().width(), driver.buffer().height());
+    let (plan, _) = driver.host_mut().redraw();
+    let mut renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut buffer = LayerBuffer::new(width, height);
+    rasterize_root_layer(&mut renderer, &plan, 1.0, &[], &mut buffer).expect("a picture");
+    let differs = |(at, (a, b)): (usize, (&[u8], &[u8]))| (a != b).then_some(at);
+    let pixels = so_far.chunks(4).zip(buffer.pixels().chunks(4));
+    let wrong: Vec<_> = pixels.enumerate().filter_map(differs).collect();
+    let first = wrong
+        .first()
+        .map(|at| (at % width as usize, at / width as usize));
+    assert!(
+        wrong.is_empty(),
+        "{what}: {} wrong, first {first:?}",
+        wrong.len()
+    );
+}
+
+#[test]
+fn elements_that_a_value_pushes_away_are_drawn_again() {
+    let (text, seen) = (FrameStateId(1), FrameStateId(2));
+    let title = Binding::frame_state(text, Arc::<str>::from("ab"), move |state| {
+        Arc::from(state.get_str(text).unwrap_or("ab"))
+    });
+    let is_there = Binding::frame_state(seen, true, move |state| state.get_bool(seen));
+    let row = UiRow::<()>::new()
+        .child(When::new(is_there, || Badge::new("first")))
+        .child(Label::new(title))
+        .child(Badge::new("right"));
+    let root = UiColumn::new().child(row).child(Badge::new("below"));
+    let mut driver = driver_of(root, 400, 100);
+    let mut number = 1;
+    let mut set = |id, value: FrameValue, what: &str| {
+        number += 1;
+        driver.set_frame_state(id, value);
+        next_frame(&mut driver, number);
+        expect_full_picture(&mut driver, what);
+    };
+    set(
+        text,
+        FrameValue::Text("a much longer title".into()),
+        "longer",
+    );
+    set(text, FrameValue::Text("a".into()), "shorter");
+    set(seen, FrameValue::Bool(false), "gone");
+    set(seen, FrameValue::Bool(true), "back");
+}
+
+#[test]
+fn the_old_focus_and_the_old_hover_disappear() {
+    let root = UiColumn::<()>::new()
+        .child(TextInput::new("one"))
+        .child(TextInput::new("two"))
+        .child(Checkbox::new(false).with_label("three"))
+        .child(Checkbox::new(false).with_label("four"))
+        .child(Button::new("five"));
+    let mut driver = driver_of(root, 300, 260);
+    let mut outbox = CommandOutbox::new();
+    let tab = || {
+        let key = Key::Named(NamedKey::Tab);
+        TextEvent::Keyboard(KeyboardEvent {
+            key,
+            code: Code::Tab,
+            ..KeyboardEvent::default()
+        })
+    };
+    for number in 2..12 {
+        driver.on_text_event(tab(), &mut outbox);
+        next_frame(&mut driver, number);
+        expect_full_picture(&mut driver, &format!("tab {number}"));
+    }
+    for (number, y) in (12..).zip((0..260).step_by(13)) {
+        let current = pointer_state(12.0, f64::from(y), false);
+        let to = PointerUpdate {
+            pointer: primary_pointer(),
+            current,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+        };
+        driver.on_pointer_event(number - 1, PointerEvent::Move(to), None, &mut outbox);
+        next_frame(&mut driver, number);
+        expect_full_picture(&mut driver, &format!("pointer at {y}"));
+    }
+}
+
+struct NewBuffers(u64);
+
+impl frt_ui::BufferSource for NewBuffers {
+    fn add(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<(frt_ui::RgbaBufferId, LayerBuffer), frt_ui::RenderError> {
+        self.0 += 1;
+        let buffer = LayerBuffer::new(width, height);
+        Ok((frt_ui::RgbaBufferId(self.0), buffer))
+    }
+
+    fn remove(&mut self, _: frt_ui::RgbaBufferId) {}
+}
+
+#[test]
+fn the_old_focus_in_a_row_disappears() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart};
+
+    // All pictures of the window after the focus went over a few rows.
+    let pictures = |all_at_once: bool| {
+        let (mut driver, _) = build_task_and_count_driver(400, 216);
+        let mut source = CoalescingFrameSource::new();
+        let bundle = Bundle::snapshot(Version(1), make_batch(&make_task_rows(0..5)));
+        let query_id = TASKS_QUERY;
+        source.push_commit(Version(1), vec![GroupBundlePart { query_id, bundle }]);
+        driver.notify_changed();
+        let mut frame = 0;
+        let mut draw = |driver: &mut frt_ui::FrameDriver<TaskCmd>| {
+            loop {
+                frame += 1;
+                driver.on_frame(frame, 0, &mut source).expect("a frame");
+                if !driver.frame_requested() {
+                    break;
+                }
+            }
+        };
+        draw(&mut driver);
+        for _ in 0..3 {
+            let event = TextEvent::Keyboard(KeyboardEvent {
+                key: Key::Named(NamedKey::Tab),
+                code: Code::Tab,
+                ..KeyboardEvent::default()
+            });
+            driver.on_text_event(event, &mut CommandOutbox::new());
+            draw(&mut driver);
+        }
+        if all_at_once {
+            driver.use_buffers(Box::new(NewBuffers(0)));
+            draw(&mut driver);
+        }
+        let buffers = (1..20).map(frt_ui::RgbaBufferId);
+        let pictures = buffers.filter_map(|id| driver.compositor().buffer_by_id(id));
+        pictures.map(|it| it.pixels().to_vec()).collect::<Vec<_>>()
+    };
+    let (step_by_step, all_at_once) = (pictures(false), pictures(true));
+    assert!(step_by_step.len() > 1);
+    assert_eq!(step_by_step.len(), all_at_once.len());
+    // The first one is behind the list, and nobody sees what is there.
+    let both = step_by_step.iter().zip(&all_at_once);
+    for (number, (a, b)) in both.enumerate().skip(1) {
+        assert_eq!(a.len(), b.len(), "picture {number}");
+        let differs = a.chunks(4).zip(b.chunks(4)).position(|(a, b)| a != b);
+        let place = differs.map(|at| (at % 400, at / 400));
+        assert_eq!(place, None, "picture {number}");
+    }
 }
