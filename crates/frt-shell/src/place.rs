@@ -74,7 +74,8 @@ fn cut(whole: Edges, clip: Edges, source: &PixelRect, moves: bool) -> Option<Sho
     let part = |from: f64, to: f64, all: f64, pixels: u32| {
         let pixels = f64::from(pixels);
         let scale = pixels / all;
-        let length = ((to - from) * scale).max(SMALLEST);
+        // The desktop ends the connection if this leaves the buffer, also by a part of a pixel.
+        let length = ((to - from) * scale).max(SMALLEST).min(pixels);
         ((from * scale).min(pixels - length).max(0.0), length)
     };
     let (x, width) = part(
@@ -258,6 +259,42 @@ mod tests {
             };
             assert!(fits(steps[0], steps[2], 10), "{seen:?}");
             assert!(fits(steps[1], steps[3], 20), "{seen:?}");
+        }
+    }
+
+    /// Something that moves is rounded to whole points, also if it is a little smaller than one.
+    #[test]
+    fn a_picture_never_leaves_its_buffer() {
+        for side in [1, 2, 7, 100, 16_383, 16_384] {
+            for points in [1.0, 2.0, 50.0] {
+                for less in [0.0, 1e-9, 9.9e-7, 1e-6, 1.1e-6, 1e-3] {
+                    for (moves, at) in [0.0, 1e-7, 9.9e-7, -9.9e-7, 0.5, -0.5]
+                        .into_iter()
+                        .flat_map(|at| [(true, at), (false, at)])
+                    {
+                        let place = rect(at, at, points - less, points - less);
+                        let mut page = layer(2, moves.then_some(1), place);
+                        let Content::Pixels { source, .. } = &mut page.content else {
+                            unreachable!()
+                        };
+                        (source.width, source.height) = (side, side);
+                        let all = arranged(vec![list(rect(0.0, 0.0, 100.0, 50.0)), page]);
+                        let found = all.iter().find(|(id, _)| *id == 2).unwrap();
+                        let Some((_, seen)) = found.1 else { continue };
+                        let steps = seen.map(|at| (at * 256.0) as i64);
+                        for (from, length, start) in
+                            [(steps[0], steps[2], 10), (steps[1], steps[3], 20)]
+                        {
+                            let end = (start + i64::from(side)) * 256;
+                            let is_inside = from >= start * 256 && from + length <= end;
+                            assert!(
+                                is_inside,
+                                "{side} pixels, {points} - {less} at {at}: {seen:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
