@@ -757,6 +757,49 @@ fn running_versions_keep_their_queries_and_lose_dropped_rights() {
     assert_eq!(b.store_stats(&format_hex_32(&db)).unwrap().total, 0);
 }
 
+/// Query 0 is another one in the new package. The old process opens the database only after the update,
+/// and once more after the store has started again.
+#[test]
+fn a_late_channel_of_an_old_version_gets_the_old_queries() {
+    let home = Home::new("late");
+    home.with_app();
+    let b = home.open();
+    let define = DEFINE.replace(
+        "archived\"]",
+        "archived\", \"insert tasks(space, id, title)\"]",
+    );
+    let app = install(&b, home.pack("Tasks", 1, &define, QUERY));
+    let db = b.state().unwrap().databases[0].id;
+    b.create_space_numbered(db, 7).unwrap();
+    let old = script(
+        &b,
+        app,
+        &[
+            "delay-connect 1500",
+            "open tasks",
+            "rows 0 1 7",
+            "sleep 1500",
+            "open tasks",
+            "rows 0 1 7",
+        ],
+    );
+    let before = b.launched_package(old).unwrap();
+    let titles = "-- frt queries 1\n-- query 0: uint64\nSELECT title FROM tasks WHERE space = $1;";
+    let package = home.pack("Tasks", 2, &define, titles);
+    assert!(matches!(b.update(package), Ok(Update::Installed(a)) if a == app));
+    let new = ["open tasks", "insert tasks 7 1 title=First", "rows 0 1 7"];
+    assert!(success(&b, script(&b, app, &new)).contains("First"));
+    assert_eq!(b.launched_package(old).unwrap(), before);
+    until(|| b.open_channel_count() == 1);
+    thread::sleep(Duration::from_millis(500));
+    let pid = b.store_pid(&format_hex_32(&db)).unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+    let out = success(&b, old);
+    assert_eq!(out.matches("UInt64(1)").count(), 2, "{out}");
+    assert!(!out.contains("First"), "{out}");
+    assert!(success(&b, script(&b, app, &["open tasks", "rows 0 1 7"])).contains("First"));
+}
+
 #[test]
 fn revoking_ends_everything_derived_and_nothing_else() {
     let home = Home::new("revoke");

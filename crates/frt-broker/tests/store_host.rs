@@ -179,12 +179,17 @@ impl Control {
 }
 
 fn add(app_id: u64, number: u64) -> (Call, [Socket; 2]) {
+    add_version(app_id, number, [1; 32])
+}
+
+fn add_version(app_id: u64, number: u64, package: [u8; 32]) -> (Call, [Socket; 2]) {
     let (host, peer) = ChannelPair::service_to_app().unwrap();
     let (live_host, live_peer) = ChannelPair::service_to_app().unwrap();
     let handle = |socket: Socket| ChannelFd::from_received(socket.into_owned_fd()).unwrap();
     let call = Call::AddApp {
         app_id,
         run: 1,
+        package,
         grant_id: app_id + 10,
         number,
         channel: handle(host),
@@ -445,6 +450,7 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         for app_id in [1, 2] {
             let reply = ctrl.call(Call::Install {
                 app_id,
+                package: [1; 32],
                 grant: grant.clone(),
                 queries: Some(files.file("queries.sql", SQL)),
                 db_name: "tasks".into(),
@@ -524,14 +530,37 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         assert!(matches!(
             ctrl.call(Call::OpenApp {
                 app_id: 1,
+                package: [2; 32],
+                old: false,
                 queries: Some(files.file("v2.sql", v2)),
                 db_name: "tasks".into(),
                 db_names: names()
             }),
             Reply::OpenApp(StoreControlOpenAppReply::Ok)
         ));
-        let (new, _) = ctrl.attach(&driver, 1, 11);
+        let (call, peer) = add_version(1, 11, [2; 32]);
+        assert!(matches!(
+            ctrl.call(call),
+            Reply::AddApp(StoreControlAddAppReply::Ok)
+        ));
+        let (new, _) = connect(&driver, peer);
         assert_eq!(rows(&new, 0, vec![]), [vec![title.clone()]]);
+        // A process of the first version opens the database only now. Its numbers mean what they did.
+        let (late, _) = ctrl.attach(&driver, 1, 9);
+        assert_eq!(
+            rows(&late, 0, vec![U(7)]),
+            [vec![U(1), title.clone(), Bool(true)]]
+        );
+        late.close();
+        while !ctrl.closed.contains(&9) {
+            ctrl.call(Call::Apps);
+        }
+        ctrl.closed.clear();
+        // Nobody knows what this one means.
+        assert!(matches!(
+            ctrl.call(add_version(1, 8, [3; 32]).0),
+            Reply::AddApp(StoreControlAddAppReply::Denied)
+        ));
         assert_eq!(
             rows(&old, 0, vec![U(7)]),
             [vec![U(1), title.clone(), Bool(true)]]

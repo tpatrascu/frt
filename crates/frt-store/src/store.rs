@@ -280,6 +280,15 @@ impl Store {
     /// If it is opened with another package, the indexes of the last one count. They are created
     /// later, while everything else goes on.
     pub fn open_app<'a>(&self, app: AppId, package: impl Into<Package<'a>>) -> Result<App> {
+        let package = package.into();
+        let opened = self.open_old_app(app, package)?;
+        self.own.request_indexes(app, package.indexes)?;
+        self.housekeeping.update_indexes()?;
+        Ok(opened)
+    }
+
+    /// A package that was replaced, but still runs. The indexes stay as the new one wants them.
+    pub fn open_old_app(&self, app: AppId, package: Package<'_>) -> Result<App> {
         let shared = {
             // Locked first, so that no change of the grant is missed.
             let mut apps = self.apps();
@@ -293,11 +302,7 @@ impl Store {
             Arc::clone(&self.writer),
             Arc::clone(&self.follower),
         );
-        let package = package.into();
-        let opened = App::open(own, app, shared, package, threads, self.lists_as_views, log)?;
-        self.own.request_indexes(app, package.indexes)?;
-        self.housekeeping.update_indexes()?;
-        Ok(opened)
+        App::open(own, app, shared, package, threads, self.lists_as_views, log)
     }
 
     /// Replace all rights and limits of an app in one step. It goes on running, and calls that are

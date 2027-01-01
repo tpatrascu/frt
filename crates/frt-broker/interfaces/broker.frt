@@ -305,9 +305,11 @@ interface StoreControl @1 {
     // the other one, and only that one has a number.
     // `run` changes when all processes of the app have ended. Until then, the store counts what they
     // may still have of its memory. An app with too many channels is denied.
+    // `package` is the one that the process was started from. After an update, older ones may still run,
+    // and the numbers of their queries mean something else. An unknown one is denied.
     // A store that must be opened again does not answer AddApp. When its channel closes, the broker
     // asks the next store.
-    AddApp(app_id: u64, run: u64, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
+    AddApp(app_id: u64, run: u64, package: bytes32, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
     Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
     // `cert` is the DeviceCert of frt-sync: the person has signed that this device is theirs. The store
     // never gets the key of the person. `card` is the PersonCard, if the user has chosen a name.
@@ -322,9 +324,10 @@ interface StoreControl @1 {
     // begins again.
     Decide(ops: [bytes], notices: [bytes]) -> Saved(number: u64) | Again | Refused(reason: text)
     Apps() -> Installed(apps: [AppGrant]) | Refused(reason: text)
-    Install(app_id: u64, grant: StoreGrant, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
+    Install(app_id: u64, package: bytes32, grant: StoreGrant, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
     ChangeGrant(app_id: u64, grant: StoreGrant) -> Ok | Refused(reason: text)
-    OpenApp(app_id: u64, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
+    // An old one still runs, but is not installed anymore. Its indexes do not count.
+    OpenApp(app_id: u64, package: bytes32, old: bool, queries: handle<file>?, db_name: text, db_names: [text]) -> Ok | Refused(reason: text)
     Remove(app_id: u64) -> Removed(channels: u32) | Refused(reason: text)
     // The sync service is at the other end of `channel`, and the store answers `SpaceSync` there. It
     // takes the place of the last one.

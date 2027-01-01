@@ -465,11 +465,34 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
     }
 }
 
+/// The packages of an app that may still run, by their hashes. The newest one is the last. An update does
+/// not end the processes of the old one, and the same number is another query there.
+#[derive(Default)]
+struct Versions(Vec<([u8; 32], Arc<App>)>);
+
+impl Versions {
+    /// Nobody updates an app more often without starting it again.
+    const MAX: usize = 4;
+
+    fn add(&mut self, package: [u8; 32], app: Arc<App>) {
+        self.0.retain(|(other, _)| *other != package);
+        self.0.push((package, app));
+        if self.0.len() > Self::MAX {
+            self.0.remove(0);
+        }
+    }
+
+    fn get(&self, package: [u8; 32]) -> Option<&Arc<App>> {
+        let mut all = self.0.iter();
+        all.find(|(it, _)| *it == package).map(|(_, app)| app)
+    }
+}
+
 struct StoreService {
     dir: PathBuf,
     db: Option<OpenStore>,
     ctrl: Option<ChannelId>,
-    current: HashMap<AppId, Arc<App>>,
+    versions: HashMap<AppId, Versions>,
     channels: Channels,
     /// The numbers that the broker knows the channels by. Those for live queries have none.
     numbers: HashMap<ChannelId, u64>,
@@ -640,7 +663,9 @@ impl StoreService {
     fn open_app(
         &mut self,
         app: AppId,
+        package: [u8; 32],
         grant: Option<StoreGrant>,
+        old: bool,
         sql: Option<FileFd>,
         db_name: &str,
         db_names: &[String],
@@ -649,11 +674,13 @@ impl StoreService {
         let items = queries(sql, db_name, db_names)?;
         let handle = match grant {
             Some(grant) => store.install(app, &grant.into(), items.package()),
+            None if old => store.open_old_app(app, items.package()),
             None => store.open_app(app, items.package()),
         }
         .map_err(|e| e.to_string())?;
         // Existing channels keep their old query numbers and share live rights through Store.
-        self.current.insert(app, Arc::new(handle));
+        let versions = self.versions.entry(app).or_default();
+        versions.add(package, Arc::new(handle));
         Ok(())
     }
 
@@ -776,7 +803,7 @@ impl StoreService {
         // Dispatch is serialized on this thread. Close even on a storage error, and drop
         // every version before replying, without waiting for deferred on_closed callbacks.
         let result = self.db()?.store.remove(app);
-        self.current.remove(&app);
+        self.versions.remove(&app);
         let ids = self.channels.of_app(app);
         for &id in &ids {
             ctx.close_channel(id);
@@ -883,13 +910,22 @@ impl StoreService {
             }),
             Call::Install {
                 app_id,
+                package,
                 grant,
                 queries,
                 db_name,
                 db_names,
             } => Reply::Install(status!(
                 StoreControlInstallReply,
-                self.open_app(AppId(app_id), Some(grant), queries, &db_name, &db_names)
+                self.open_app(
+                    AppId(app_id),
+                    package,
+                    Some(grant),
+                    false,
+                    queries,
+                    &db_name,
+                    &db_names
+                )
             )),
             Call::ChangeGrant { app_id, grant } => Reply::ChangeGrant(status!(
                 StoreControlChangeGrantReply,
@@ -900,23 +936,36 @@ impl StoreService {
             )),
             Call::OpenApp {
                 app_id,
+                package,
+                old,
                 queries,
                 db_name,
                 db_names,
             } => Reply::OpenApp(status!(
                 StoreControlOpenAppReply,
-                self.open_app(AppId(app_id), None, queries, &db_name, &db_names)
+                self.open_app(
+                    AppId(app_id),
+                    package,
+                    None,
+                    old,
+                    queries,
+                    &db_name,
+                    &db_names
+                )
             )),
             Call::AddApp {
                 app_id,
                 run,
+                package,
                 number,
                 channel,
                 live,
                 ..
             } => {
                 // In B2 there is exactly one grant per app in this database.
-                let app = (self.current.get(&AppId(app_id)))
+                let versions = self.versions.get(&AppId(app_id));
+                let app = versions
+                    .and_then(|versions| versions.get(package))
                     .filter(|app| self.channels.has_room(app.id()));
                 let Some(app) = app else {
                     return Reply::AddApp(StoreControlAddAppReply::Denied);
@@ -1144,7 +1193,7 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
         dir: db_dir.to_owned(),
         db: None,
         ctrl: None,
-        current: HashMap::new(),
+        versions: HashMap::new(),
         channels: Channels::default(),
         numbers: HashMap::new(),
         link: None,
@@ -1159,7 +1208,8 @@ pub fn run_serve(db_dir: &Path, demo: Option<bool>) -> Result<ServeEnd, String> 
             store: Arc::new(store),
             asked: None,
         });
-        handler.current.insert(DEMO_APP_ID, Arc::new(app));
+        let versions = handler.versions.entry(DEMO_APP_ID).or_default();
+        versions.add([0; 32], Arc::new(app));
     }
     let service = ServiceLoop::spawn(ServiceConfig::new(1), handler)
         .map_err(|e| format!("ServiceLoop::spawn failed: {e}"))?;
@@ -1497,7 +1547,7 @@ mod tests {
                 asked: None,
             }),
             ctrl: None,
-            current: HashMap::from([(DEMO_APP_ID, Arc::clone(&app))]),
+            versions: HashMap::from([(DEMO_APP_ID, Versions(vec![([0; 32], Arc::clone(&app))]))]),
             channels: Channels::default(),
             numbers: HashMap::new(),
             link: None,
@@ -1517,7 +1567,7 @@ mod tests {
                 let (host, _app) = ChannelPair::service_to_app().unwrap();
                 ChannelFd::from_received(host.into_owned_fd()).unwrap()
             });
-            control.add_app(DEMO_APP_ID.0, 11, number, channel, live)
+            control.add_app(DEMO_APP_ID.0, 11, [0; 32], 1, number, channel, live)
         };
         let first = add(1);
         assert!(

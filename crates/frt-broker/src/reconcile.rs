@@ -178,6 +178,14 @@ pub(crate) fn status(reply: Reply) -> io::Result<()> {
     }
 }
 
+fn manifest_in(dir: &Path) -> io::Result<Manifest> {
+    let mut bytes = Vec::new();
+    file(dir, pkg::MANIFEST_PATH)?
+        .take(pkg::MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    pkg::parse_manifest_bytes(&bytes).map_err(io::Error::other)
+}
+
 impl Context {
     pub fn package(&self, app: &InstalledApp) -> PathBuf {
         self.apps.join(format_hex_32(&app.package_hash))
@@ -190,12 +198,7 @@ impl Context {
             .installed
             .as_ref()
             .ok_or_else(|| io::Error::other("app not installed"))?;
-        let dir = self.package(installed);
-        let mut bytes = Vec::new();
-        file(&dir, pkg::MANIFEST_PATH)?
-            .take(pkg::MAX_MANIFEST_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        let m = pkg::parse_manifest_bytes(&bytes).map_err(io::Error::other)?;
+        let m = manifest_in(&self.package(installed))?;
         if m.app.name != app.name
             || m.app.publisher != app.publisher
             || m.app.version != installed.version
@@ -648,7 +651,8 @@ impl Manager {
             let app =
                 find_app(state, app_id).ok_or_else(|| io::Error::other("unknown grant holder"))?;
             let m = self.manifest(app)?;
-            let path = self.package(app.installed.as_ref().unwrap());
+            let installed = app.installed.as_ref().unwrap();
+            let (path, package) = (self.package(installed), installed.package_hash);
             let declared = m.databases.iter().find(|db| db.target.id() == id);
             let passed = matches!(grant.from, GrantSource::PassedOnBy(_));
             let (db_name, db_names) = match declared {
@@ -677,6 +681,7 @@ impl Manager {
                     run,
                     Call::Install {
                         app_id,
+                        package,
                         grant: expected,
                         db_name: db_name.clone(),
                         db_names: db_names.clone(),
@@ -693,16 +698,63 @@ impl Manager {
                 _ => {}
             }
             self.step("rights written");
+            // A store that was running has the old ones already.
+            if only.is_none() {
+                self.open_old(run, id, app_id, package, passed.then_some(&db_name))?;
+            }
             self.command(
                 run,
                 Call::OpenApp {
                     app_id,
+                    package,
+                    old: false,
                     db_name,
                     db_names,
                     queries: sql()?,
                 },
             )?;
             self.step("queries opened");
+        }
+        Ok(())
+    }
+
+    /// An update does not end the processes of the old package. Their queries are opened too, if that is
+    /// still possible with the new rights. If not, they get no channel until they start again.
+    fn open_old(
+        &self,
+        run: u64,
+        id: DatabaseId,
+        app_id: u64,
+        installed: [u8; 32],
+        passed: Option<&String>,
+    ) -> io::Result<()> {
+        for package in self.control.running(app_id)? {
+            let path = self.apps.join(format_hex_32(&package));
+            if package == installed || !path.try_exists()? {
+                continue;
+            }
+            let (db_name, db_names, queries) = match passed {
+                Some(name) => (name.clone(), vec![name.clone()], None),
+                None => {
+                    let m = manifest_in(&path)?;
+                    let mut all = m.databases.iter();
+                    let Some(db) = all.find(|db| db.target.id() == id) else {
+                        continue;
+                    };
+                    (db.name.clone(), names(&m), queries(&path)?)
+                }
+            };
+            let call = Call::OpenApp {
+                app_id,
+                package,
+                old: true,
+                queries,
+                db_name,
+                db_names,
+            };
+            if let Err(e) = self.command(run, call) {
+                eprintln!("frt-broker: the old package of app {app_id}: {e}");
+            }
         }
         Ok(())
     }

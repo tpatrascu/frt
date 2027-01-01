@@ -156,6 +156,10 @@ impl LoopControl {
         })?
     }
 
+    pub fn running(&self, app: u64) -> io::Result<Vec<[u8; 32]>> {
+        self.request(|reply| ControlCmd::Running { app, reply })
+    }
+
     pub fn package_hash(&self, id: u64) -> io::Result<Option<[u8; 32]>> {
         self.request(|reply| ControlCmd::PackageHash { id, reply })
     }
@@ -501,6 +505,11 @@ enum ControlCmd {
     },
     StopApps {
         reply: Response<()>,
+    },
+    /// The packages from which the processes of an app were started.
+    Running {
+        app: u64,
+        reply: Response<Vec<[u8; 32]>>,
     },
     PackageHash {
         id: u64,
@@ -1998,6 +2007,14 @@ impl Loop {
             ControlCmd::AppStatuses { reply } => {
                 let _ = reply.send(Ok(self.statuses.clone()));
             }
+            ControlCmd::Running { app, reply } => {
+                let launches = self.apps.values().map(|it| &it.launch);
+                let launches = launches.filter(|it| it.holder == app);
+                let mut packages: Vec<_> = launches.map(|it| it.package_hash).collect();
+                packages.sort_unstable();
+                packages.dedup();
+                let _ = reply.send(Ok(packages));
+            }
             ControlCmd::PackageHash { id, reply } => {
                 let entry = self.run_of(id).and_then(|run| self.apps.get(&run));
                 let _ = reply.send(Ok(entry.map(|app| app.launch.package_hash)));
@@ -2432,7 +2449,8 @@ impl Loop {
         if !self.grants.is_active(grant_id, now_unix_secs()) {
             return None;
         }
-        let holder = self.apps.get(&app_run)?.launch.holder;
+        let launch = &self.apps.get(&app_run)?.launch;
+        let (holder, package) = (launch.holder, launch.package_hash);
 
         // Direct `service_to_app` channels (`SO_PASSRIGHTS = 0` on the store end!). The sandbox of the
         // store does not let it make the second one itself.
@@ -2446,6 +2464,7 @@ impl Loop {
             number: channel_number,
             app_id: holder,
             run: app_run,
+            package,
             channel,
             live,
         };
