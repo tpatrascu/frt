@@ -133,7 +133,7 @@ Region 1                                              Region 2
 ```
 
 - **Sealed before it is handed over:** the size is fixed, and nobody can create a new writable mapping (`F_SEAL_FUTURE_WRITE`). The app can therefore never write, and never crash because the memory became smaller.
-- **One region belongs to one app and one set of rights.** After a change of rights, new regions are used. Memory never moves from one app to another.
+- **One region belongs to one app and one set of rights.** After a change of rights, new regions are used, unless the app [was given too much already](#64-limits). Memory never moves from one app to another.
 - **A finished batch never changes.**
 - **It contains only the values of its rows.** Memory that fdb returns to the store can also hold rows that a filter has removed, or a value behind a `NULL`. An app would see it in the region. What fdb returns to a session with an app is already a copy without them, also the changes of a view if the store follows it [as that app](frt_store.md#3-sessions-and-rights). Everything that the store reads without a user must be copied with `ExecBatch::detached` first, unless it builds the batch row by row.
 - **A snapshot larger than 1 MiB gets regions of its own,** so its memory can be returned completely. It is written there while it is read. Smaller ones and changes share regions.
@@ -155,7 +155,7 @@ When all batches of a region are released, the store writes to it again from the
 
 **Small changes are copied by the app.** Copying 64 KiB takes about 6 µs. So the [app library](frt_app.md#4-livetable) copies batches below that size at once and releases them. Only large ones are read in place. This keeps long-lived rows from blocking nearly empty regions.
 
-A wrong report harms only the app itself: it would see its own data being overwritten. Numbers that it does not have are ignored. So each batch has a number of its own, also if two equal queries share the rows.
+A wrong report harms only the app itself: it would see its own data being overwritten. It does not get more memory that way either, see [limits](#64-limits). Numbers that it does not have are ignored. So each batch has a number of its own, also if two equal queries share the rows.
 
 **The app learns of a region before the first batch in it** (`Region`), and when the store no longer uses it (`RegionGone`). Both come on the same channel as the bundles, so they are never too late.
 
@@ -179,7 +179,9 @@ An app may keep 64 MiB of regions per database for its live queries. This is a s
 
 If there is no room for a change, the query of which the app holds most gets a new snapshot instead. It replaces all changes before, so it needs less, and the app can return the old batches with the next `Take`. If a snapshot does not fit either, that query ends with `TooLarge`. **The store never waits for memory that an app does not return.**
 
-One-off queries have 16 MiB of their own. There, [the query waits](frt_store.md#53-channels-and-one-off-queries), because nobody else does.
+**A released region can still be in the app.** The kernel keeps its memory as long as the app has a handle or a mapping, and the store cannot see whether it does. So the store counts the regions that it gives up, for each run of an app. Above 128 MiB it gives up no more, and writes the next batches into regions that the app already knows, also after a change of rights. That reveals nothing: only this app knows the region, and it was allowed to see everything in it. If closed channels exceed the limit as well, this run gets no new regions. A new run starts from zero, because the memory is free once all processes of the old one have ended.
+
+One-off queries have 16 MiB of their own for each channel, and an app can have 4 channels to a database. There, [the query waits](frt_store.md#53-channels-and-one-off-queries), because nobody else does.
 
 ## 7. Buffers: from the app to a service or another app
 

@@ -3,7 +3,7 @@
 //!
 //! The app sees everything that is written into a region at once, also before a message tells it
 //! where. So rows are only written while the app has the rights with which they were read, and after
-//! each change of them into new regions.
+//! each change of them into new regions. Only an app that was given very much gets old ones again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,8 +13,8 @@ use arrow_array::cast::AsArray;
 use arrow_schema::DataType;
 use fdb::ExecBatch;
 use frt_ipc::{
-    ArrowIpcError, BatchDesc, BatchId, ColumnDesc, DEDICATED_THRESHOLD_BYTES, Lane, NewRegion,
-    REGION_ALIGN, RegionError, RegionId, RegionPool, align_up, pack_record_batch_in,
+    ArrowIpcError, BatchDesc, BatchId, ColumnDesc, DEDICATED_THRESHOLD_BYTES, GivenUp, Lane,
+    NewRegion, REGION_ALIGN, RegionError, RegionId, RegionPool, align_up, pack_record_batch_in,
 };
 
 use crate::app::Inner;
@@ -84,8 +84,9 @@ pub(crate) enum News {
 }
 
 impl Regions {
-    pub(crate) fn new(most: usize) -> Arc<Self> {
-        let mut pool = RegionPool::new();
+    /// `given_up` is for everything that this run of the app gets.
+    pub(crate) fn new(most: usize, given_up: &Arc<GivenUp>) -> Arc<Self> {
+        let mut pool = RegionPool::new().sharing(Arc::clone(given_up));
         pool.set_max_total_bytes(most);
         Arc::new(Self {
             state: Mutex::new(State {

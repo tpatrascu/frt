@@ -2445,6 +2445,7 @@ impl Loop {
             grant_id,
             number: channel_number,
             app_id: holder,
+            run: app_run,
             channel,
             live,
         };

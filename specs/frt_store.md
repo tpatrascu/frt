@@ -370,7 +370,7 @@ Of section 7, only the indexes of apps are tested ([results](../plans/store_s1_r
 | Queries at the same time | 4 | 28 further ones wait, and the next one gets `Busy` |
 | Live queries | 100 | Store |
 | Rows of one live query | 16 MiB in a snapshot | Store. A query with more ends with `TooLarge` |
-| Regions that an app holds | 64 MiB for its live queries, of which changes can use 48, and 16 MiB for one-off queries | Store, see [regions](frt_ipc.md#64-limits) |
+| Regions that an app holds | 64 MiB for its live queries, of which changes can use 48, and 16 MiB for the one-off queries of each of its at most 4 channels. What it has released counts [up to 128 MiB](frt_ipc.md#64-limits) until the app ends | Store, see [regions](frt_ipc.md#64-limits) |
 | Changes that wait for the app | 4 MiB for each live query, 16 MiB together | Store, see [5.1](#51-what-waits) |
 | Unread changes | 30 s. The user can choose between 1 s and a day for each app | Store. Then the app [loses its views](#55-apps-that-take-nothing) until it takes a bundle |
 | Memory of live views | 64 MiB, 25 times what [20 usual live queries](../plans/store_s2_results.md#memory) need | fdb, one pool for each app (`in_memory_view_user_budget_bytes`) |

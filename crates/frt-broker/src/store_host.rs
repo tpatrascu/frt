@@ -909,13 +909,16 @@ impl StoreService {
             )),
             Call::AddApp {
                 app_id,
+                run,
                 number,
                 channel,
                 live,
                 ..
             } => {
                 // In B2 there is exactly one grant per app in this database.
-                let Some(app) = self.current.get(&AppId(app_id)) else {
+                let app = (self.current.get(&AppId(app_id)))
+                    .filter(|app| self.channels.has_room(app.id()));
+                let Some(app) = app else {
                     return Reply::AddApp(StoreControlAddAppReply::Denied);
                 };
                 let [Ok(channel), Ok(live)] =
@@ -925,7 +928,7 @@ impl StoreService {
                 };
                 let [channel, live] = [channel, live]
                     .map(|socket| ctx.add_channel(socket, ChannelMode::ServiceToApp));
-                self.channels.add(app, channel, live);
+                self.channels.add(app, run, channel, live);
                 self.numbers.insert(channel, number);
                 Reply::AddApp(StoreControlAddAppReply::Ok)
             }

@@ -287,6 +287,29 @@ fn large_results_come_in_regions_of_their_own_and_wait_for_room() {
 }
 
 #[test]
+fn a_new_channel_does_not_forget_what_the_app_was_given() {
+    let asked = ["SELECT title FROM tasks ORDER BY id"];
+    let test = begin(&patient(), &asked, &[]);
+    // 12 MB, which the app could keep although it has released them.
+    test.insert_long(100, 120, 100_000);
+    let mut before = 0;
+    for round in 1..=3 {
+        let (database, _group) = test.another_channel();
+        for _ in 0..3 {
+            ask_there(&database, TITLES, &[]).unwrap();
+        }
+        // As long as the channel is open, its regions are used again.
+        assert_eq!(test.host.given_up(APP), before);
+        database.close();
+        wait("the channel stays open", || {
+            test.host.given_up(APP) > before
+        });
+        before = test.host.given_up(APP);
+        assert!(before <= round * (16 << 20), "{before} after {round}");
+    }
+}
+
+#[test]
 fn a_query_whose_rows_are_never_released_ends() {
     let mut grant = reports();
     grant.limits.query_ms = 20_000;

@@ -184,6 +184,7 @@ fn add(app_id: u64, number: u64) -> (Call, [Socket; 2]) {
     let handle = |socket: Socket| ChannelFd::from_received(socket.into_owned_fd()).unwrap();
     let call = Call::AddApp {
         app_id,
+        run: 1,
         grant_id: app_id + 10,
         number,
         channel: handle(host),
@@ -553,19 +554,25 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
         let answer = old.submit(1, 3, ChangeBatch { steps });
         assert_eq!(answer, Err(Answer::Revoked));
         let (third, peers) = add(1, 12);
-        let replies = ctrl.batch(vec![third, Call::Remove { app_id: 1 }]);
+        // An app can have four, and another one is not affected.
+        let (fourth, _fourth) = add(1, 13);
+        let (fifth, _fifth) = add(1, 14);
+        let remove = Call::Remove { app_id: 1 };
+        let replies = ctrl.batch(vec![third, fourth, fifth, remove]);
         assert!(
             matches!(
                 replies.as_slice(),
                 [
                     Reply::AddApp(StoreControlAddAppReply::Ok),
-                    Reply::Remove(StoreControlRemoveReply::Removed { channels: 3 })
+                    Reply::AddApp(StoreControlAddAppReply::Ok),
+                    Reply::AddApp(StoreControlAddAppReply::Denied),
+                    Reply::Remove(StoreControlRemoveReply::Removed { channels: 4 })
                 ]
             ),
             "{replies:?}"
         );
         ctrl.closed.sort_unstable();
-        assert_eq!(ctrl.closed, [10, 11, 12]);
+        assert_eq!(ctrl.closed, [10, 11, 12, 13]);
         assert_eq!(old.all(0, &[U(7)]), Err(Answer::Closed));
         assert_eq!(new.all(0, &[]), Err(Answer::Closed));
         assert_eq!(group.add(0, &[U(0)]), Err(Answer::Closed));
@@ -576,7 +583,7 @@ fn live_versions_revoke_together_and_remove_closes_even_a_batched_channel() {
             assert!(matches!(peer.recv_frame().unwrap(), RecvOutcome::Closed));
         }
         assert!(matches!(
-            ctrl.call(add(1, 13).0),
+            ctrl.call(add(1, 15).0),
             Reply::AddApp(StoreControlAddAppReply::Denied)
         ));
         assert_eq!(rows(&other, 0, vec![U(7)]), [vec![U(1), title, Bool(true)]]);

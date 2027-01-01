@@ -303,9 +303,11 @@ union AwayStage {
 interface StoreControl @1 {
     // The store may not make channels, so the broker makes both. The one for live queries closes with
     // the other one, and only that one has a number.
+    // `run` changes when all processes of the app have ended. Until then, the store counts what they
+    // may still have of its memory. An app with too many channels is denied.
     // A store that must be opened again does not answer AddApp. When its channel closes, the broker
     // asks the next store.
-    AddApp(app_id: u64, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
+    AddApp(app_id: u64, run: u64, grant_id: u64, number: u64, channel: handle<channel>, live: handle<channel>) -> Ok | Denied
     Check(schema: handle<file>, queries: handle<file>?, db_name: text, db_names: [text], grant: StoreGrant) -> Ok | Refused(reason: text)
     // `cert` is the DeviceCert of frt-sync: the person has signed that this device is theirs. The store
     // never gets the key of the person. `card` is the PersonCard, if the user has chosen a name.

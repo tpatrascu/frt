@@ -212,8 +212,13 @@ impl Host {
         let mut channels = self.channels.lock().unwrap_or_else(|err| err.into_inner());
         let [database, group] = [database, group]
             .map(|socket| (self.service).add_channel(socket, ChannelMode::ServiceToApp));
-        channels.add(app, database, group);
+        channels.add(app, 1, database, group);
         Ok([for_queries, for_group])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn given_up(&self, app: crate::grant::AppId) -> usize {
+        self.channels.lock().unwrap().given_up(app)
     }
 
     /// How many channels are open.

@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use frt_ipc::{
-    BatchId, ChannelId, EncodeError, Encoder, HandleSet, IncomingCall, MAX_PAYLOAD_BYTES,
+    BatchId, ChannelId, EncodeError, Encoder, GivenUp, HandleSet, IncomingCall, MAX_PAYLOAD_BYTES,
     ServiceContext, ServiceHandle,
 };
 
@@ -31,6 +31,10 @@ const BUNDLE_BYTES: usize = 64;
 /// The calls that a channel can have open.
 const MAX_CALLS: usize = frt_ipc::MAX_OPEN_CALLS;
 
+/// The databases that an app can have open. Each has room for the rows of queries, and a store that
+/// runs out of memory ends for all apps.
+const MAX_CHANNELS: usize = 4;
+
 /// The rest of a bundle that did not fit into one message.
 type Rest = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
@@ -43,6 +47,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Channels {
     databases: HashMap<ChannelId, DatabaseChannel>,
     groups: HashMap<ChannelId, GroupChannel>,
+    /// The newest run of each app, and the regions that it may still have.
+    runs: HashMap<AppId, (u64, Arc<GivenUp>)>,
 }
 
 struct DatabaseChannel {
@@ -56,6 +62,7 @@ struct DatabaseChannel {
 
 struct GroupChannel {
     app: Arc<App>,
+    given_up: Arc<GivenUp>,
     /// Not there before the first call.
     open: Option<OpenGroup>,
 }
@@ -97,24 +104,49 @@ impl Caller {
 }
 
 impl Channels {
-    /// Serve an app on two channels of the loop. The second one is closed with the first.
-    pub fn add(&mut self, app: &Arc<App>, database: ChannelId, group: ChannelId) {
+    /// Whether the app can have one more.
+    pub fn has_room(&self, app: AppId) -> bool {
+        self.of_app(app).len() < MAX_CHANNELS
+    }
+
+    /// Serve an app on two channels of the loop. The second one is closed with the first. `run` is
+    /// another number after all processes of the app have ended, and with them everything that they
+    /// could still have from the store.
+    pub fn add(&mut self, app: &Arc<App>, run: u64, database: ChannelId, group: ChannelId) {
+        let newest = (self.runs.entry(app.id())).or_insert_with(|| (run, Arc::default()));
+        if newest.0 != run {
+            *newest = (run, Arc::default());
+        }
+        let given_up = Arc::clone(&newest.1);
         self.databases.insert(
             database,
             DatabaseChannel {
                 app: Arc::clone(app),
                 group,
-                regions: Regions::new(MAX_QUERY_BYTES),
+                regions: Regions::new(MAX_QUERY_BYTES, &given_up),
                 streams: HashMap::new(),
             },
         );
         let app = Arc::clone(app);
-        self.groups.insert(group, GroupChannel { app, open: None });
+        let channel = GroupChannel {
+            app,
+            given_up,
+            open: None,
+        };
+        self.groups.insert(group, channel);
     }
 
     /// Whether this is a channel of an app.
     pub fn has(&self, channel: ChannelId) -> bool {
         self.databases.contains_key(&channel) || self.groups.contains_key(&channel)
+    }
+
+    /// The bytes that the newest run of the app may still have, although it has released them.
+    #[cfg(test)]
+    pub(crate) fn given_up(&self, app: AppId) -> usize {
+        self.runs
+            .get(&app)
+            .map_or(0, |(_, given_up)| given_up.bytes())
     }
 
     /// The channels for the database of an app.
@@ -453,7 +485,7 @@ impl GroupChannel {
                     handle.send_event(channel, event, payload, handles, false);
                 }
             };
-            let regions = Regions::new(MAX_LIVE_BYTES);
+            let regions = Regions::new(MAX_LIVE_BYTES, &self.given_up);
             let place = Place::Regions(Arc::clone(&regions));
             let group = self.app.open_group_in(place, Box::new(changed))?;
             self.open = Some(OpenGroup {

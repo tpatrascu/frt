@@ -43,9 +43,9 @@ pub use handle::{
     BufferFd, ChannelFd, FileFd, Handle, HandleError, HandleKind, HandleSet, RegionFd, StagingFd,
 };
 pub use region::{
-    BatchId, BatchWriter, BufferSlice, DEDICATED_THRESHOLD_BYTES, DEFAULT_REGION_BYTES, Lane,
-    MAX_POOL_BYTES, MappedRegion, NewRegion, REGION_ALIGN, RegionError, RegionId, RegionMap,
-    RegionPool, RegionSlice, align_up,
+    BatchId, BatchWriter, BufferSlice, DEDICATED_THRESHOLD_BYTES, DEFAULT_REGION_BYTES, GivenUp,
+    Lane, MAX_GIVEN_UP_BYTES, MAX_POOL_BYTES, MappedRegion, NewRegion, REGION_ALIGN, RegionError,
+    RegionId, RegionMap, RegionPool, RegionSlice, align_up,
 };
 pub use socket::{
     ChannelPair, ReceivedFrame, RecvBorrow, RecvError, RecvOutcome, SendError, Socket,
