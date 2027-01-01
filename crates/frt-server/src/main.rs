@@ -301,7 +301,10 @@ fn parse_options(args: &[String]) -> Result<ParsedCommon, String> {
     })
 }
 
-fn run_server(cfg: ServerConfig, no_setup_code: bool) -> Result<(), String> {
+fn run_server(mut cfg: ServerConfig, no_setup_code: bool) -> Result<(), String> {
+    // The sandbox does not allow to ask for the current folder, which fdb does for a relative path.
+    cfg.data_dir = std::path::absolute(&cfg.data_dir)
+        .map_err(|e| format!("data_dir {}: {e}", cfg.data_dir.display()))?;
     // Prepare folder, server.key, and admin.sock BEFORE self-sandboxing, while single-threaded!
     fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| format!("create data_dir {}: {e}", cfg.data_dir.display()))?;

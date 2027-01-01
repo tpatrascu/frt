@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -73,6 +75,33 @@ fn a_new_server_works_as_the_documentation_says() {
 
     assert!(http(monitoring, "GET / HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404 "));
     server.stop();
+}
+
+/// "Only the program" on the page, to try it out. The folder is relative, also the one without options.
+#[test]
+fn the_program_alone_works_in_the_current_folder() {
+    let folder = Folder::new("alone");
+    for (args, data) in [
+        (&["--data-dir", "./data"][..], "data"),
+        (&[], "frt-server-data"),
+    ] {
+        // The page uses the standard port, which can be in use here.
+        let mut child = Command::new(BUILT)
+            .current_dir(folder.join("."))
+            .arg("run")
+            .args(args)
+            .args(["--port", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let is_ready = lines.any(|line| line.unwrap().starts_with("LISTENING "));
+        assert!(is_ready, "{args:?}: {:?}", child.wait());
+        assert!(folder.join(data).join("server.key").exists());
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        assert!(child.wait().unwrap().success());
+    }
 }
 
 /// The commands on the page follow each other directly, and `systemctl` does not wait.
