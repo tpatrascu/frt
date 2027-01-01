@@ -3,7 +3,8 @@
 //! model across bursts, off-screen/on-screen edits, inserts above anchor, scrolls, focus pinning,
 //! stale-frame clicks, resizes, >2 ms slow bundles, screen-reader toggles, and IME sequences.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -17,16 +18,17 @@ use fdb_query::types::DataType;
 use frt_app::{Batch, Bundle, Column, ColumnMask, OrdValue, Row, Version};
 use frt_ui::{
     Binding, BufferSource, CoalescingFrameSource, Column as UiColumn, CommandOutbox,
-    CpuLayerRenderer, External3D, FrameDriver, GroupBundlePart, HostConfig, KeyedList,
-    KeyedListConfig, Label, LayerBuffer, LayerContent, LayerId, LiveQueryId, MasonryHost,
-    RawWidget, RenderError, RgbaBufferId, Row as UiRow, RowKeyId, TextInput, build_ui,
+    CpuLayerRenderer, External3D, FrameDriver, FrameError, FrameOutput, GroupBundlePart,
+    HostConfig, KeyedList, KeyedListConfig, Label, Layer, LayerBuffer, LayerContent, LayerId,
+    LiveQueryId, MasonryHost, RawWidget, RenderError, RgbaBufferId, Row as UiRow, RowKeyId,
+    TextInput, WhenSlot, build_ui, rasterize_root_layer,
 };
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::theme::BACKGROUND_COLOR;
 use masonry::widgets::{Label as MasonryLabel, TextArea};
 use masonry_core::core::{Ime, PointerEvent, TextEvent, WindowEvent};
 use masonry_core::dpi::{PhysicalPosition, PhysicalSize};
-use masonry_core::kurbo::Rect;
+use masonry_core::kurbo::{Point, Rect};
 use masonry_core::ui_events::keyboard::Modifiers;
 use masonry_core::ui_events::pointer::{
     PointerButton, PointerButtonEvent, PointerButtons, PointerId, PointerInfo, PointerState,
@@ -331,7 +333,7 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
 }
 
 fn check_invariants(
-    driver: &FrameDriver<SimCmd>,
+    driver: &mut Window,
     model: &BTreeMap<i64, OwnedTask>,
     count_label_id: masonry_core::core::WidgetId,
     expected_version: Version,
@@ -407,34 +409,168 @@ fn check_invariants(
                 model.len()
             ));
         }
-        let visible = list.visible_rows_in_viewport();
-        for (key, _y) in visible {
-            let expected = model
-                .get(&key)
-                .ok_or_else(|| format!("visible key {key} missing from model"))?;
-            let actual = live
-                .get(&key)
-                .ok_or_else(|| format!("visible key {key} missing from live table"))?;
-            if actual.id != expected.id
-                || actual.done != expected.done
-                || actual.title != expected.title
-                || actual.due != expected.due
-                || actual.note != expected.note
-            {
-                return Err(format!(
-                    "row {key} mismatch: actual=({}, {}, {}) vs model=({}, {}, {})",
-                    actual.done,
-                    actual.title,
-                    actual.due,
-                    expected.done,
-                    expected.title,
-                    expected.due
-                ));
+        check_rows(driver, model)?;
+    }
+    check_picture(driver)
+}
+
+/// The elements of the list show exactly the rows of the model that belong there.
+fn check_rows(
+    driver: &FrameDriver<SimCmd>,
+    model: &BTreeMap<i64, OwnedTask>,
+) -> Result<(), String> {
+    let list = (driver.list::<SimTask>(TASKS_QUERY)).ok_or("missing tasks list")?;
+    let (height, view) = (list.row_height(), list.viewport_height());
+    // Masonry puts everything at whole points.
+    let offset = list.scroll_y().round();
+    let end = (model.len() as f64 * height - view).max(0.0);
+    if !(0.0..=end.round()).contains(&offset) {
+        return Err(format!("the list is at {offset}, and its end at {end}"));
+    }
+    let places = (0..model.len()).map(|at| at as f64 * height - offset);
+    let wanted = model.keys().copied().zip(places);
+    let wanted: Vec<_> = wanted
+        .filter(|(_, y)| y + height > 0.0 && *y < view)
+        .collect();
+    let visible = list.visible_rows_in_viewport();
+    if visible != wanted {
+        return Err(format!("visible rows {visible:?} instead of {wanted:?}"));
+    }
+    for (key, _) in visible {
+        let row = list.row_widget_id(&key).ok_or("a row without an element")?;
+        let row = driver.host().get_widget(row).ok_or("an unknown element")?;
+        let [checkbox, label, badge] = &row.children()[..] else {
+            return Err("a row with other elements".into());
+        };
+        let title = label.downcast::<MasonryLabel>().ok_or("no title")?;
+        let badge = badge.downcast::<WhenSlot>().ok_or("no badge")?;
+        let is_done = checkbox.get_debug_text().as_deref() == Some("[X]");
+        let shown = (is_done, title.text().to_string(), badge.is_visible());
+        let task = &model[&key];
+        let live = driver.table::<SimTask>(TASKS_QUERY);
+        let live = live.and_then(|it| it.get(&key)).ok_or("no such row")?;
+        if (live.id, live.note) != (task.id, task.note.as_str()) {
+            return Err(format!("row {key} has other columns in the table"));
+        }
+        let wanted = (task.done, task.title.clone(), task.due < OVERDUE_CUTOFF);
+        if shown != wanted {
+            return Err(format!("row {key} shows {shown:?} instead of {wanted:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// All layers together look as if everything had just been drawn at once.
+fn check_picture(driver: &mut Window) -> Result<(), String> {
+    // Drawing everything would take away what a frame has still to say.
+    if driver.host().access_tree_active() || driver.host().needs_redraw() {
+        return Ok(());
+    }
+    let size = driver.host().size();
+    let (plan, _) = driver.host_mut().redraw();
+    let mut renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut whole = LayerBuffer::new(size.width, size.height);
+    rasterize_root_layer(&mut renderer, &plan, 1.0, &[], &mut whole)
+        .map_err(|e| format!("drawing everything: {e}"))?;
+
+    let list = (driver.list::<SimTask>(TASKS_QUERY)).ok_or("missing tasks list")?;
+    let offset = list.scroll_y().round();
+    let layers = driver.layers.values();
+    let others = layers.clone().filter(|it| it.id != LayerId::CHROME);
+    let above: Vec<Rect> = (others.filter(|it| it.parent.is_none()))
+        .map(|it| it.position)
+        .collect();
+    let at_pixel = |x: usize, y: usize| y * size.width as usize + x;
+    let mut compared = vec![false; at_pixel(0, size.height as usize)];
+    for layer in layers {
+        let LayerContent::Pixels {
+            rgba_buffer_id,
+            source,
+            ..
+        } = &layer.content
+        else {
+            continue;
+        };
+        let buffer = driver.compositor().buffer_by_id(*rgba_buffer_id);
+        let buffer = buffer.ok_or("a layer without a buffer")?;
+        // The layers of a list have their places in its content.
+        let list = layer.parent.and_then(|id| driver.layers.get(&id));
+        let (left, top) = list.map_or((0.0, 0.0), |list| {
+            (list.position.x0, list.position.y0 - offset)
+        });
+        let left = (left + layer.position.x0).round() as i64;
+        let top = (top + layer.position.y0).round() as i64;
+        let pane = Rect::new(0.0, 0.0, size.width.into(), size.height.into());
+        let clip = list.map_or(pane, |list| list.position.intersect(pane));
+        for y in 0..source.height() {
+            for x in 0..source.width() {
+                let at = (left + i64::from(x), top + i64::from(y));
+                let middle = Point::new(at.0 as f64 + 0.5, at.1 as f64 + 0.5);
+                let is_covered = list.is_none() && above.iter().any(|it| it.contains(middle));
+                if !clip.contains(middle) || is_covered {
+                    continue;
+                }
+                compared[at_pixel(at.0 as usize, at.1 as usize)] = true;
+                let shown = buffer.pixel(source.x0 + x, source.y0 + y);
+                let wanted = whole.pixel(at.0 as u32, at.1 as u32);
+                // The same text rounds differently if it lies elsewhere in a tile of the renderer.
+                if shown.iter().zip(wanted).any(|(a, b)| a.abs_diff(b) > 1) {
+                    return Err(format!("pixel {at:?} is {shown:?} instead of {wanted:?}"));
+                }
             }
         }
     }
-
+    // Somebody else draws the 3D view.
+    let mut views = driver.layers.values();
+    let view = views.find(|it| matches!(it.content, LayerContent::Image { .. }));
+    let view = view.map_or(Rect::ZERO, |it| it.position.inflate(1.0, 1.0));
+    for (at, _) in compared.iter().enumerate().filter(|(_, is)| !**is) {
+        let (x, y) = (at % size.width as usize, at / size.width as usize);
+        if !view.contains(Point::new(x as f64 + 0.5, y as f64 + 0.5)) {
+            return Err(format!("pixel {:?} is in no layer", (x, y)));
+        }
+    }
     Ok(())
+}
+
+/// The driver, and everything that the UI service knows of it.
+struct Window {
+    driver: FrameDriver<SimCmd>,
+    layers: HashMap<LayerId, Layer>,
+}
+
+impl Window {
+    fn on_frame(
+        &mut self,
+        frame_no: u64,
+        time: u64,
+        source: &mut CoalescingFrameSource,
+    ) -> Result<Option<FrameOutput>, FrameError> {
+        let output = self.driver.on_frame(frame_no, time, source)?;
+        if let Some(output) = &output {
+            for layer in &output.commit.changed {
+                self.layers.insert(layer.id, layer.clone());
+            }
+            for id in &output.commit.removed {
+                self.layers.remove(id);
+            }
+        }
+        Ok(output)
+    }
+}
+
+impl Deref for Window {
+    type Target = FrameDriver<SimCmd>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.driver
+    }
+}
+
+impl DerefMut for Window {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.driver
+    }
 }
 
 /// Buffers as the UI service hands them out: colours are multiplied by their opacity, and another size
@@ -452,10 +588,16 @@ impl BufferSource for DeskBuffers {
     fn remove(&mut self, _: RgbaBufferId) {}
 }
 
+/// Whether the frame changes the picture. A screen reader may hear of something that nobody sees.
+fn is_drawn(driver: &Window, out: Option<&FrameOutput>) -> bool {
+    let hears = driver.host().access_tree_active();
+    out.is_some_and(|it| !it.commit.changed.is_empty() || !it.commit.removed.is_empty() || !hears)
+}
+
 /// The rows that a list draws before anybody sees them come in the frames after a change. Only then does
 /// a frame in which nothing has changed commit nothing.
 fn finish_reserve(
-    driver: &mut FrameDriver<SimCmd>,
+    driver: &mut Window,
     source: &mut CoalescingFrameSource,
     frame_no: &mut u64,
 ) -> Result<(), String> {
@@ -544,11 +686,11 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
         (count_label_id, text_area_id)
     };
 
-    let mut driver = FrameDriver::new(
-        host,
-        bindings,
-        CpuLayerRenderer::new(Some(BACKGROUND_COLOR)),
-    );
+    let renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut driver = Window {
+        driver: FrameDriver::new(host, bindings, renderer),
+        layers: HashMap::new(),
+    };
     if seed % 2 == 1 {
         driver.use_buffers(Box::new(DeskBuffers(0)));
     }
@@ -600,7 +742,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
     if init_frame.commit.a11y.is_some() {
         return Err("a11y emitted while screen reader inactive".into());
     }
-    check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+    check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
 
     // Run 12 randomized steps per seed (across 2,000 seeds = 24,000+ steps covering every scenario).
     let steps_in_run = 10 + rng.below(6);
@@ -637,13 +779,14 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 let out = driver
                     .on_frame(frame_no, frame_no * 16_000_000, &mut source)
                     .map_err(|e| format!("offscreen frame error: {e}"))?;
-                if out.is_some() {
+                if is_drawn(&driver, out.as_ref()) {
                     return Err(format!(
                         "off-screen-only edit on key {key} emitted a LayerCommit"
                     ));
                 }
                 let hd = driver.host().stats().delta_since(h0);
-                if hd.layout_passes != 0 || hd.redraw_calls != 0 || hd.rasterized_pixels != 0 {
+                let redraws = u64::from(driver.host().access_tree_active());
+                if hd.layout_passes != 0 || hd.redraw_calls > redraws || hd.rasterized_pixels != 0 {
                     return Err(format!(
                         "off-screen edit caused work: layout={}, redraw={}, pixels={}",
                         hd.layout_passes, hd.redraw_calls, hd.rasterized_pixels
@@ -651,7 +794,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 }
                 counts.offscreen_edits += 1;
                 counts.frames_offscreen_noop += 1;
-                check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+                check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
                 continue;
             }
         } else if action < 26 {
@@ -752,7 +895,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
             }
             counts.bursts += 1;
             counts.commits_coalesced += burst_len as u64;
-            check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+            check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
             continue;
         } else if action < 38 {
             // Visible row edit (toggle done / title / due / unbound note).
@@ -786,14 +929,14 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 let out = driver
                     .on_frame(frame_no, frame_no * 16_000_000, &mut source)
                     .map_err(|e| format!("visible edit error: {e}"))?;
-                if col_kind == 3 && out.is_some() {
+                if col_kind == 3 && is_drawn(&driver, out.as_ref()) {
                     return Err("unbound column edit emitted a LayerCommit".into());
                 }
                 if out.is_some() {
                     counts.frames_committed += 1;
                 }
                 counts.visible_edits += 1;
-                check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+                check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
                 continue;
             }
         } else if action < 48 {
@@ -867,7 +1010,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                     ));
                 }
                 counts.inserts_above_anchor += 1;
-                check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+                check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
                 continue;
             }
         } else if action < 58 {
@@ -883,7 +1026,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 counts.frames_committed += 1;
             }
             counts.scrolls += 1;
-            check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+            check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
             continue;
         } else if action < 68 {
             // Focus pinning round-trip: focus a visible row's checkbox, scroll far away and back!
@@ -950,7 +1093,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                     return Err("focused row lost focus after scrolling back".into());
                 }
                 counts.focus_pin_roundtrips += 1;
-                check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+                check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
                 continue;
             }
         } else if action < 76 {
@@ -1078,7 +1221,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                     ));
                 }
                 counts.resizes += 1;
-                check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+                check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
                 continue;
             }
         } else if action < 91 {
@@ -1132,7 +1275,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 counts.frames_committed += 1;
             }
             counts.slow_bundle_timeouts += 1;
-            check_invariants(&driver, &model, count_label_id, Version(version), true)?;
+            check_invariants(&mut driver, &model, count_label_id, Version(version), true)?;
             continue;
         } else if action < 96 {
             // IME sequence: preedit (zero Changed emitted!) -> commit or cancel!
@@ -1183,6 +1326,7 @@ pub fn run(seed: u64, counts: &mut Counts) -> Result<(), String> {
                 counts.frames_committed += 1;
             }
             counts.ime_sequences += 1;
+            check_picture(&mut driver)?;
             continue;
         } else {
             // Toggle screen-reader AccessKit mode and verify gating!
