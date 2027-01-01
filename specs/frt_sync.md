@@ -86,7 +86,7 @@ Envelope {
 ```
 
 - **One signature covers a whole envelope,** which can contain up to 500 changes. With pure-Rust `ed25519-dalek` strict verification (`verify_strict`), checking a signature takes 0.081 ms (and signing 0.055 ms); batching 500 changes per envelope still doubles 10,000-entry catch-up speed (6,373 vs 3,119 entries/s) and halves wire bytes compared to 1 change per envelope ([Y2 results](../plans/sync_y2_results.md#3-catch-up-after-10000-entries-batched-500envelope-vs-unbatched-1envelope)).
-- **The number counts per device and space.** Otherwise Bob could not tell a lost message from one for a space that he does not know.
+- **The number counts per device and space.** Otherwise Bob could not tell a lost message from one for a space that he does not know. **Merged changes have a count of their own (Y5),** also in `seen`. They go directly to everybody, and ordered ones go to the home. With one count, a merged change would look like a gap to everybody until the home is there again.
 - **The hidden name** (`space_tag = BLAKE3_derive("frt v1 space tag", epoch_key || space)`) changes with the epoch. Servers cannot connect it with a project name.
 
 | | Shared key per epoch | Messaging Layer Security ([RFC 9420](https://www.rfc-editor.org/rfc/rfc9420.html), library OpenMLS) |

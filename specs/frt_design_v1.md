@@ -758,7 +758,7 @@ Changes under one algorithm in one space arrive at the other devices together. A
 
 ### 11.4 Mailbox
 
-The outbox and inbox are tables, so they survive crashes and commit together with the data. Delivery is at least once and in order per sender. The receiver stores `(device, number)` in the same transaction as the change, so duplicates have no effect. The number counts per device and space, so that a gap always means a missing message.
+The outbox and inbox are tables, so they survive crashes and commit together with the data. Delivery is at least once and in order per sender. The receiver stores `(device, number)` in the same transaction as the change, so duplicates have no effect. The number counts per device and space, and separately for ordered and merged changes, so that a gap always means a missing message.
 
 fdb's subscriptions do not replace the mailbox. They work in one direction only, make the copy read-only, and carry the changed rows but not the intent. Between teammates, both sides write. If a team chooses a [server with the whole database](#119-server-with-the-whole-database), only the server writes, and there they fit.
 
