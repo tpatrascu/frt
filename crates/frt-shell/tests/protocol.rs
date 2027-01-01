@@ -4,10 +4,11 @@ use std::thread;
 use std::time::Duration;
 
 use frt_ipc::WritableStaging;
+use frt_shell::layout::{Direction, Node, TITLE};
 use frt_shell::proto::PaneNewBufferReply;
 use frt_shell::proto::pane::Event;
 use frt_shell::shell_proto::{AppName, NamedBy, shell};
-use frt_shell::stored::Stored;
+use frt_shell::stored::{Slot, Stored, StoredWindow};
 use setup::compositor::user::LEFT;
 use setup::compositor::{Desktop, Picture};
 use setup::*;
@@ -430,5 +431,92 @@ fn a_pane_that_nobody_sees_gives_its_memory_back() {
         let all = [0, 0, content.width, content.height];
         has(picture, content, BLUE, all) && count(picture, RED) == 0
     });
+    setup.no_mistakes();
+}
+
+/// The desktop gives a buffer back while it still shows it, and the next title must not go into that.
+#[test]
+fn a_title_never_gets_the_name_of_another_app() {
+    // Which buffer is taken depends on the order of a map, which is another one each time.
+    for _ in 0..4 {
+        move_titles();
+    }
+}
+
+fn move_titles() {
+    let slots = ["Mail", "Bank"].map(|name| {
+        Node::Pane(Slot {
+            app: 1,
+            kind: String::new(),
+            name: name.into(),
+        })
+    });
+    let split = Node::Split {
+        direction: Direction::Down,
+        share: 0.5,
+        parts: Box::new(slots),
+    };
+    let size = (600, 500);
+    let window = StoredWindow {
+        size,
+        tabs: vec![split],
+        active: 0,
+    };
+    let stored = Stored {
+        open: vec![window],
+        closed: vec![],
+    };
+    let known = Known {
+        layout: stored.encode(),
+        ..Known::default()
+    };
+    let rests = Duration::from_secs(300);
+    let mut setup = Setup::with(Desktop::with_size(size), known, rests);
+    let _panes = (setup.pane("Mail"), setup.pane("Bank"));
+    setup.until_shown(1, "the titles are missing", |picture| {
+        let titles = picture.parts.iter().filter(|it| it.place[3] == TITLE);
+        titles.count() == 2
+    });
+    let titles = || {
+        let desktop = setup.desktop.desktop();
+        let parts = &desktop.last(1).unwrap().parts;
+        let titles = parts.iter().filter(|it| it.place[3] == TITLE);
+        let mut places: Vec<_> = titles.map(|it| it.place).collect();
+        places.sort_by_key(|place| place[1]);
+        places
+    };
+    // Everything but the two buttons.
+    let pixels = |[left, top, width, height]: [i32; 4]| {
+        let shot = setup.desktop.desktop().screenshot(1);
+        let lines = (top..top + height).map(|y| (y * shot.width + left) as usize);
+        let lines = lines.map(|at| shot.pixels[at..at + width as usize - 80].to_vec());
+        lines.collect::<Vec<_>>()
+    };
+    let point = |at| {
+        setup.desktop.desktop().point(1, at);
+        thread::sleep(PAUSE);
+    };
+    let bank = pixels(titles()[1]);
+    assert_ne!(pixels(titles()[0]), bank, "both have the same name");
+    for round in 0..2 {
+        let [mail, lower] = titles()[..] else {
+            panic!("there are not two titles")
+        };
+        // The cross of the upper one lights up, and then it does not.
+        let middle = f64::from(mail[1] + TITLE / 2);
+        point((f64::from(mail[0] + mail[2] - 10), middle));
+        point((f64::from(mail[0] + 60), middle));
+        // The lower title only moves.
+        let border = f64::from(lower[1]) - 3.0;
+        let to = border + if round % 2 == 0 { 40.0 } else { -40.0 };
+        point((300.0, border));
+        setup.desktop.desktop().press(LEFT);
+        point((300.0, to));
+        setup.desktop.desktop().release(LEFT);
+        thread::sleep(PAUSE);
+        let now = titles()[1];
+        assert_ne!(now, lower, "the border does not move");
+        assert!(pixels(now) == bank, "round {round}: it has another name");
+    }
     setup.no_mistakes();
 }

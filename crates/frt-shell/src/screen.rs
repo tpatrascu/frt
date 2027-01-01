@@ -1064,7 +1064,16 @@ impl Service {
             has_changed = true;
             let buffer = match old {
                 Some(old) if is_same_picture => old.buffer,
-                _ => self.paint(&strip, scale, &mut drawn.buffers)?,
+                _ => {
+                    // The desktop gives a buffer back while it still shows it. So another strip may
+                    // show its own again, without painting it.
+                    let others = drawn
+                        .strips
+                        .values()
+                        .filter(|it| it.strip.part != strip.part);
+                    let others = others.map(|it| it.buffer).collect();
+                    self.paint(&strip, scale, &mut drawn.buffers, &others)?
+                }
             };
             let size = drawn.buffers[&buffer].size;
             if !self.desk.has_surface(surface) {
@@ -1116,12 +1125,14 @@ impl Service {
         Ok(has_changed)
     }
 
-    /// Paint a strip into a buffer that nobody reads. Returns its number.
+    /// Paint a strip into a buffer that nobody reads, and that none of the others needs. Returns its
+    /// number.
     pub(crate) fn paint(
         &mut self,
         strip: &Strip,
         scale: f64,
         buffers: &mut HashMap<u64, Own>,
+        others: &HashSet<u64>,
     ) -> io::Result<u64> {
         let pixels = |points: i32| (f64::from(points) * scale).round().max(1.0) as u32;
         let size = Size {
@@ -1130,7 +1141,7 @@ impl Service {
         };
         let free = buffers
             .iter()
-            .find(|(_, own)| !own.is_used && own.size == size);
+            .find(|(number, own)| !own.is_used && own.size == size && !others.contains(number));
         let number = match free {
             Some((&number, _)) => number,
             None => self.new_own_buffer(size)?,

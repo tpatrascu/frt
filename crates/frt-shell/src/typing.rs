@@ -651,7 +651,7 @@ impl Service {
         };
         let strip = chrome::carried(&open.slot.name);
         let size = (strip.place.width, strip.place.height);
-        let Ok(picture) = self.paint(&strip, scale, &mut HashMap::new()) else {
+        let Ok(picture) = self.paint(&strip, scale, &mut HashMap::new(), &HashSet::new()) else {
             return;
         };
         let number = self.typing.number();
