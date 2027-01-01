@@ -634,9 +634,7 @@ impl Service {
         let places = screen.places.clone();
         if let Some(at) = screen.pointer {
             // What is below the pointer may have changed without the pointer.
-            let spot = self.prompt_spot(number, at);
-            screen.hover =
-                spot.unwrap_or_else(|| chrome::spot(&places, |pane| self.named(pane), at));
+            screen.hover = self.spot_in(number, window, screen, at);
         }
 
         let mut order = Vec::new();

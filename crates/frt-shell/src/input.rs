@@ -93,10 +93,21 @@ impl Service {
         else {
             return Spot::Nothing;
         };
+        self.spot_in(window, it, screen, at)
+    }
+
+    /// The same for a window that is being updated.
+    pub(crate) fn spot_in(
+        &self,
+        number: WindowNo,
+        it: &crate::layout::Window,
+        screen: &crate::screen::Screen,
+        at: (f64, f64),
+    ) -> Spot {
         if let Some(edge) = edge(it.size, at) {
             return Spot::Edge(edge);
         }
-        if let Some(spot) = self.prompt_spot(window, at) {
+        if let Some(spot) = self.prompt_spot(number, at) {
             return spot;
         }
         if it.fullscreen.is_some()

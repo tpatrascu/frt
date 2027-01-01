@@ -16,6 +16,9 @@ use wayland_protocols::xdg::shell::server::xdg_toplevel::State;
 
 mod setup;
 
+/// The service has done everything that it heard of.
+const PAUSE: Duration = Duration::from_millis(50);
+
 #[test]
 fn windows_open_change_and_close_without_a_mistake() {
     for keeps_buffers in [false, true] {
@@ -299,7 +302,12 @@ fn a_pane_is_dragged_beside_another_one_and_covers_the_screen() {
     setup.until_shown(1, "the banner stays", |picture| !banner(picture));
     setup.desktop.desktop().point(1, (960.0, 1.0));
     setup.until_shown(1, "the banner does not come back", banner);
-    setup.desktop.desktop().click(1, (960.0, 12.0));
+    // A real click takes longer than the service needs to draw its window again.
+    setup.desktop.desktop().point(1, (960.0, 12.0));
+    thread::sleep(PAUSE);
+    setup.desktop.desktop().press(LEFT);
+    thread::sleep(PAUSE);
+    setup.desktop.desktop().release(LEFT);
     setup.desktop.until("there is no way out", |desktop| {
         desktop.asked.last() == Some(&(1, "leave fullscreen".into()))
     });
