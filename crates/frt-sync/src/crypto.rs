@@ -50,6 +50,7 @@ pub const DOMAIN_DEVICE_X_SEED: &str = "frt v1 device x25519 seed";
 pub const DOMAIN_ROW_LTHASH: &str = "frt v1 row lthash";
 pub const DOMAIN_ROW_DIGEST: &str = "frt v1 row digest";
 pub const DOMAIN_LOG_ENTRY: &str = "frt v1 log entry";
+pub const DOMAIN_SPACE_STATE: &str = "frt v1 space state";
 
 /// Errors from cryptographic operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

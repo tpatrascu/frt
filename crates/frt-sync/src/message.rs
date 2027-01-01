@@ -884,7 +884,7 @@ mod tests {
         let key = EpochKey::from_bytes([0x44; 32]);
         let tag = space_tag(&key, 7);
 
-        let cp = HomeCheckpoint::sign(&home, 7, tag, 1, 3, Hash([1; 32]));
+        let cp = HomeCheckpoint::sign(&home, 7, tag, 1, 3, Hash([1; 32]), Hash::default());
         let env1 = Envelope::seal(7, 1, &key, &ana, 4, &[b"a".to_vec(), b"b".to_vec()]).unwrap();
         let batch1 = OrderBatch::sign(
             &home,
@@ -894,6 +894,7 @@ mod tests {
             1,
             Hash::default(),
             Hash([9; 32]),
+            Hash::default(),
             vec![OrderedItem::full(env1.clone())],
         )
         .unwrap();
@@ -1077,6 +1078,7 @@ mod tests {
             1,
             Hash::default(),
             Hash([1; 32]),
+            Hash::default(),
             vec![OrderedItem::full(env)],
         )
         .unwrap();

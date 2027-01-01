@@ -19,7 +19,7 @@ use frt_sync::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem};
 use frt_sync::errors::{Error, Stop};
 use frt_sync::exchange::{Outgoing, Session};
 use frt_sync::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp, SpaceMembers};
-use frt_sync::hash::{LtHash16, after_entry};
+use frt_sync::hash::{LtHash16, SpaceState, after_entry};
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::{
     Changes, Entries, Have, JoinResponse, JoinStatus, Message, RemovedNotice, WireMessage,
@@ -719,6 +719,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     1,
                     before.log_number.max(1),
                     Hash([0x99; 32]),
+                    Hash::default(),
                 );
                 WireMessage::sign(
                     &atk_secret,
@@ -789,6 +790,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     1,
                     Hash::default(),
                     Hash([0xaa; 32]),
+                    Hash::default(),
                     vec![OrderedItem::full(env)],
                 )
                 .map_err(|e| e.to_string())?;
@@ -1232,6 +1234,19 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 &final_members.devices,
             )
             .map_err(wrong)?;
+            // What the home has signed is what this device has computed by itself.
+            let state = SpaceState {
+                epoch: final_members.epoch,
+                epoch_tag: meta.epoch_tag,
+                members: &final_members.members,
+                devices: &final_members.devices,
+                seen: &content.seen,
+                rows: row_lthash.digest(),
+            };
+            let signed = (meta.checkpoint).filter(|cp| cp.log_number == meta.log_number);
+            if let Some(signed) = signed {
+                expect("signed state", &signed.state, &state.hash()).map_err(wrong)?;
+            }
 
             if going_on.len() == active.len() {
                 expect("number of waiting changes", &content.outbox.len(), &0).map_err(wrong)?;
@@ -1788,8 +1803,9 @@ fn canonical_content(mut content: Content, home: DeviceKey) -> Content {
     {
         cp.verify(home, SPACE)
             .expect("valid HomeCheckpoint in content");
-        // Normalize random-epoch-key-dependent space_tag and home_sig after verifying.
+        // Normalize what depends on the random keys of epochs after verifying.
         cp.space_tag = SpaceTag([0; 32]);
+        cp.state = Hash::default();
         cp.home_sig = Signature([0; 64]);
     }
     content

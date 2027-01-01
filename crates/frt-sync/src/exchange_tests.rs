@@ -277,6 +277,7 @@ fn make_home_batch(
         first_log,
         before_hash,
         after_hash,
+        Hash::default(),
         vec![OrderedItem::full(env)],
     )
     .unwrap()
@@ -1291,7 +1292,8 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
     let real_cp = world.meta(bob).checkpoint.unwrap();
 
     // 1. Spoofed Have with fake log_hash and forged HomeCheckpoint signed by Bob instead of Home.
-    let fake_cp = HomeCheckpoint::sign(&bob_secret, 7, tag, 1, 2, Hash([0x99; 32]));
+    let fake_cp =
+        HomeCheckpoint::sign(&bob_secret, 7, tag, 1, 2, Hash([0x99; 32]), Hash::default());
     let bad_have_1 = WireMessage::sign(
         &bob_secret,
         Message::Have(Have {
@@ -1462,7 +1464,8 @@ fn what_the_home_signed_for_another_space_counts_for_nothing() {
     for space_tag in [tag, other_tag] {
         // At the same number, with another history, and far ahead.
         for (number, hash) in [(1, Hash([0x99; 32])), (500, Hash([0x77; 32]))] {
-            let proof = HomeCheckpoint::sign(&home_secret, 8, space_tag, 1, number, hash);
+            let proof =
+                HomeCheckpoint::sign(&home_secret, 8, space_tag, 1, number, hash, Hash::default());
             proof.verify(home, 8).unwrap();
             messages.push(have(2, real.log_hash, proof));
             messages.push(have(number, hash, proof));
@@ -1485,6 +1488,7 @@ fn what_the_home_signed_for_another_space_counts_for_nothing() {
                 first,
                 Hash([0x44; 32]),
                 Hash([0x45; 32]),
+                Hash::default(),
                 vec![OrderedItem::full(envelope.unwrap())],
             )
             .unwrap();

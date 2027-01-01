@@ -113,6 +113,7 @@ fn meta(next_number: u64) -> Meta {
         log_number: 2,
         log_hash: Hash([1; 32]),
         checkpoint: Some(HomeCheckpoint {
+            state: Hash([0x5a; 32]),
             space_tag: SpaceTag([5; 32]),
             term: 1,
             log_number: 2,

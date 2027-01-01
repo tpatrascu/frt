@@ -39,11 +39,10 @@ use crate::crypto::{
     space_tag,
 };
 use crate::decide::{Admission, Decided, Draft, Wish, admission};
-use crate::envelope::EpochKeyPackage;
 use crate::errors::{Error, Result};
 use crate::exchange::{Outgoing, Session};
 use crate::governance::{DeviceRecord, Role, SpaceMembers};
-use crate::hash::LtHash16;
+use crate::hash::{LtHash16, SpaceState};
 use crate::identity::{Invitation, JoinRequest, SpaceDatabase, invite_secret_hash};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
 use crate::schema::{Schema, Table, TableNo};
@@ -449,8 +448,8 @@ pub fn join_in_memory(
         &donor_meta,
         &donor_members,
         &donor_devices,
+        &donor_seen,
         response,
-        pkg,
         &epoch_key,
         joiner_device,
     )?;
@@ -526,7 +525,6 @@ pub(crate) fn import_snapshot_tables(
     joiner_store: &FdbStore,
     prefix: &str,
     response: &JoinResponse,
-    pkg: &EpochKeyPackage,
     epoch_key: &EpochKey,
     joiner_device: DeviceKey,
     mut on_import_portion: Option<&mut dyn FnMut(TableNo, usize) -> Result<()>>,
@@ -573,8 +571,8 @@ pub(crate) fn import_snapshot_tables(
         &donor_meta,
         &donor_members,
         &donor_devices,
+        &donor_seen,
         response,
-        pkg,
         epoch_key,
         joiner_device,
     )?;
@@ -707,12 +705,13 @@ fn validate_donor_snapshot(
     donor_meta: &Meta,
     donor_members: &BTreeMap<PersonKey, Role>,
     donor_devices: &BTreeMap<DeviceKey, DeviceRecord>,
+    donor_seen: &BTreeMap<DeviceKey, u64>,
     response: &JoinResponse,
-    pkg: &EpochKeyPackage,
     epoch_key: &EpochKey,
     joiner_device: DeviceKey,
 ) -> Result<()> {
     let space = response.space;
+    let pkg = accepted_package(response)?;
     if donor_meta.stopped.is_some() {
         return Err(Error::Device("donor space is stopped".into()));
     }
@@ -731,21 +730,35 @@ fn validate_donor_snapshot(
             "the epoch key does not belong to the log of the donor".into(),
         ));
     }
-    if donor_meta.log_number > 0 {
-        let Some(cp) = donor_meta.checkpoint else {
-            return Err(Error::Device(
-                "donor snapshot missing HomeCheckpoint for non-empty log".into(),
-            ));
-        };
-        if cp.verify(donor_meta.home, space).is_err()
-            || cp.term != donor_meta.term
-            || cp.log_number != donor_meta.log_number
-            || cp.log_hash != donor_meta.log_hash
-        {
-            return Err(Error::Device(
-                "donor snapshot HomeCheckpoint failed verification".into(),
-            ));
-        }
+    // There is always one, because the log says that the joiner was admitted.
+    let Some(cp) = donor_meta.checkpoint else {
+        return Err(Error::Device(
+            "donor snapshot missing HomeCheckpoint".into(),
+        ));
+    };
+    if cp.verify(donor_meta.home, space).is_err()
+        || cp.term != donor_meta.term
+        || cp.log_number != donor_meta.log_number
+        || cp.log_hash != donor_meta.log_hash
+    {
+        return Err(Error::Device(
+            "donor snapshot HomeCheckpoint failed verification".into(),
+        ));
+    }
+    // The donor can be any member, and could give itself more rights, or say that changes have
+    // arrived that it holds back. The sum of the rows is checked once they are here.
+    let state = SpaceState {
+        epoch: donor_meta.epoch,
+        epoch_tag: donor_meta.epoch_tag,
+        members: donor_members,
+        devices: donor_devices,
+        seen: donor_seen,
+        rows: donor_meta.row_hash(),
+    };
+    if state.hash() != cp.state {
+        return Err(Error::Device(
+            "the copy is not what the home has signed".into(),
+        ));
     }
     let space_members = SpaceMembers::new(
         space,

@@ -8,8 +8,7 @@ use crate::change::Change;
 use crate::crypto::{DeviceSecret, EpochKey, PersonSecret};
 use crate::errors::Result;
 use crate::exchange::Session;
-use crate::governance::LogPayload;
-use crate::governance::Role;
+use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::identity::{DeviceCert, INVITATION_SECS, JoinRequest, invitation};
 use crate::join::{NewInvitation, create_invitation, redeem_invitation, remove_device};
 use crate::message::{JoinResponse, Message, RemovedNotice, SnapshotPart, SnapshotRequest};
@@ -18,8 +17,8 @@ use crate::snapshot::{
     Answer, COPY_IDLE_MS, COPY_LEFT_MS, MAX_COPIES_PER_HOUR, SnapshotDonor, SnapshotReceiver,
     unfinished_joins,
 };
-use crate::test_tables::{TASKS, insert, schema, task_key};
-use crate::tx::{OutboxState, OutboxWrite, Records, RowChange, Tx as _};
+use crate::test_tables::{TASKS, insert, schema, task, task_key};
+use crate::tx::{Meta, OutboxState, OutboxWrite, Records, RowChange, Tx as _};
 use crate::tx_fdb::FdbStore;
 use crate::tx_tests::{TempDir, crash_copy::crash_copy, open};
 use crate::value::{Key, Value};
@@ -572,7 +571,7 @@ fn a_damaged_copy_leaves_nothing() {
 fn a_copy_brings_no_rows_of_other_spaces() {
     const OTHER: u64 = 8;
     let home = Home::new();
-    let mut foreign = crate::test_tables::task(500, "evil", 0);
+    let mut foreign = task(500, "evil", 0);
     foreign[0] = Value::UInt64(OTHER);
     let tx = &mut home.store.space(SPACE);
     let mut meta = tx.meta().unwrap().unwrap();
@@ -600,4 +599,56 @@ fn a_copy_brings_no_rows_of_other_spaces() {
     joiner.assert_nothing_arrived();
     let key = Key(vec![Value::UInt64(OTHER), Value::UInt64(500)]);
     assert_eq!(joiner.store.space(OTHER).get(TASKS, &key).unwrap(), None);
+}
+
+/// Any member can give a copy, and everything in it is only a claim. The home has signed what the
+/// log leads to, so nobody can give themselves more rights, change a row, or say that changes have
+/// arrived that they hold back.
+#[test]
+fn a_donor_cannot_change_what_the_home_has_signed() {
+    type Lie = fn(&mut Meta, &mut Records, &mut Vec<RowChange>);
+    let lies: [(&str, Lie); 5] = [
+        ("a role", |_, records, _| {
+            records
+                .members
+                .insert(person(1).public(), Some(Role::Owner));
+        }),
+        ("a new member", |_, records, _| {
+            records
+                .members
+                .insert(person(9).public(), Some(Role::Owner));
+        }),
+        ("a device", |_, records, _| {
+            let cert = DeviceCert::for_device(&person(1), &secret(9));
+            let record = DeviceRecord::from_cert(cert);
+            records.devices.insert(secret(9).public(), record);
+        }),
+        ("a number", |_, records, _| {
+            records.seen.insert(secret(1).public(), 5);
+        }),
+        ("a row", |meta, _, rows| {
+            let (old, new) = (task(1, "t1", 0), task(1, "lie", 0));
+            meta.row_lthash.sub_row(TASKS, &old);
+            meta.row_lthash.add_row(TASKS, &new);
+            rows.push(RowChange {
+                table: TASKS,
+                key: task_key(1),
+                old: Some(old),
+                new: Some(new),
+            });
+        }),
+    ];
+    for (what, lie) in lies {
+        let home = Home::new();
+        let tx = &mut home.store.space(SPACE);
+        let mut meta = tx.meta().unwrap().unwrap();
+        let (mut records, mut rows) = (Records::default(), Vec::new());
+        lie(&mut meta, &mut records, &mut rows);
+        records.meta = Some(meta);
+        tx.write(&rows, &records).unwrap();
+        let joiner = Joiner::new();
+        let result = take_changed(&home, &joiner, |_| {});
+        assert!(result.is_err(), "{what}: {result:?}");
+        joiner.assert_nothing_arrived();
+    }
 }

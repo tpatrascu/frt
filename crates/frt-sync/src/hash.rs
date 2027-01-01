@@ -4,12 +4,17 @@
 //! (1,024 16-bit lanes = 2,048 bytes, expanded from BLAKE3 XOF), with a 32-byte BLAKE3 digest for
 //! compact comparison in `Have` messages.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use blake3::Hasher;
 
 use crate::change::encode_row;
-use crate::crypto::{DOMAIN_LOG_ENTRY, DOMAIN_ROW_DIGEST, DOMAIN_ROW_LTHASH, DeviceKey};
+use crate::crypto::{
+    DOMAIN_LOG_ENTRY, DOMAIN_ROW_DIGEST, DOMAIN_ROW_LTHASH, DOMAIN_SPACE_STATE, DeviceKey,
+    PersonKey, SpaceTag,
+};
+use crate::governance::{DeviceRecord, Role};
 use crate::schema::TableNo;
 use crate::tx::{Hash, RowChange};
 use crate::value::Row;
@@ -39,6 +44,51 @@ pub fn after_entry(
     hasher.update(&device_number.to_le_bytes());
     hasher.update(payload);
     Hash(hasher.finalize().into())
+}
+
+/// What the log of a space has led to: everything that a device gets with a copy, except for the log
+/// hash, which the home signs next to it.
+pub struct SpaceState<'a> {
+    pub epoch: u64,
+    pub epoch_tag: SpaceTag,
+    pub members: &'a BTreeMap<PersonKey, Role>,
+    pub devices: &'a BTreeMap<DeviceKey, DeviceRecord>,
+    pub seen: &'a BTreeMap<DeviceKey, u64>,
+    /// [`LtHash16::digest`] of all rows.
+    pub rows: Hash,
+}
+
+impl SpaceState<'_> {
+    /// The home signs this with each [`HomeCheckpoint`](crate::envelope::HomeCheckpoint). All parts
+    /// have a fixed length or begin with it, so nothing can move from one to the next.
+    pub fn hash(&self) -> Hash {
+        let mut hasher = Hasher::new_derive_key(DOMAIN_SPACE_STATE);
+        let count = |hasher: &mut Hasher, count: usize| {
+            hasher.update(&(count as u64).to_le_bytes());
+        };
+        hasher.update(&self.epoch.to_le_bytes());
+        hasher.update(&self.epoch_tag.0);
+        hasher.update(&self.rows.0);
+        count(&mut hasher, self.members.len());
+        for (person, role) in self.members {
+            hasher.update(&person.0);
+            hasher.update(&role.as_i32().to_le_bytes());
+        }
+        count(&mut hasher, self.devices.len());
+        for (device, record) in self.devices {
+            hasher.update(&device.0);
+            hasher.update(&record.person.0);
+            hasher.update(&record.x25519.0);
+            hasher.update(&record.cert.encode());
+            hasher.update(&[u8::from(record.active)]);
+        }
+        count(&mut hasher, self.seen.len());
+        for (device, number) in self.seen {
+            hasher.update(&device.0);
+            hasher.update(&number.to_le_bytes());
+        }
+        Hash(hasher.finalize().into())
+    }
 }
 
 /// Tamper-resistant incremental multiset hash over all confirmed rows of a space.

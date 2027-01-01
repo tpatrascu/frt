@@ -292,8 +292,7 @@ impl SnapshotDonor {
         let key = tx.epochs()?.remove(&meta.epoch);
         drop(tx);
         // The joiner would refuse the copy at the end, after all the work.
-        let proven = meta.log_number == 0
-            || (meta.checkpoint).is_some_and(|proof| proof.log_number == meta.log_number);
+        let proven = (meta.checkpoint).is_some_and(|proof| proof.log_number == meta.log_number);
         let key = match key {
             Some(key) if key.space_tag == wanted && proven && meta.stopped.is_none() => key,
             _ => return Ok(None),
@@ -587,13 +586,11 @@ impl SnapshotReceiver {
             _ => Err(Error::Bug("loading the copy has panicked".into())),
         };
         let imported = loaded.and_then(|()| {
-            let package = accepted_package(&self.response)?;
             let prefix = join_table_prefix(self.response.space);
             import_snapshot_tables(
                 store,
                 &prefix,
                 &self.response,
-                package,
                 &self.key,
                 self.device,
                 on_portion,

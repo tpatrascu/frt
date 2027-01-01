@@ -242,6 +242,7 @@ impl<'a> Device<'a> {
             meta.log_number + 1,
             meta.log_hash,
             after_hash,
+            frt_sync::tx::Hash::default(),
             vec![OrderedItem::full(env)],
         )?;
         Ok(WireMessage::sign(

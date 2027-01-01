@@ -510,7 +510,7 @@ impl WrappedKey {
     }
 }
 
-/// Home-signed checkpoint committing to `(space, space_tag, term, log_number, log_hash)`.
+/// Home-signed checkpoint committing to `(space, space_tag, term, log_number, log_hash, state)`.
 ///
 /// The space is signed but not sent: whoever checks it says which space it is for. A home can order
 /// several spaces with the same key, and every member of two of them could show a real checkpoint of
@@ -525,6 +525,9 @@ pub struct HomeCheckpoint {
     pub term: u64,
     pub log_number: u64,
     pub log_hash: Hash,
+    /// What the log up to there leads to, see [`SpaceState`](crate::hash::SpaceState). Whoever gets a
+    /// copy can compare it, and does not have to trust the device that it comes from.
+    pub state: Hash,
     pub home_sig: Signature,
 }
 
@@ -535,13 +538,15 @@ impl HomeCheckpoint {
         term: u64,
         log_number: u64,
         log_hash: Hash,
-    ) -> [u8; 88] {
-        let mut out = [0u8; 88];
+        state: Hash,
+    ) -> [u8; 120] {
+        let mut out = [0u8; 120];
         out[0..32].copy_from_slice(&space_tag.0);
         out[32..40].copy_from_slice(&term.to_le_bytes());
         out[40..48].copy_from_slice(&log_number.to_le_bytes());
         out[48..80].copy_from_slice(&log_hash.0);
         out[80..88].copy_from_slice(&space.to_le_bytes());
+        out[88..120].copy_from_slice(&state.0);
         out
     }
 
@@ -552,14 +557,16 @@ impl HomeCheckpoint {
         term: u64,
         log_number: u64,
         log_hash: Hash,
+        state: Hash,
     ) -> Self {
-        let body = Self::signable_bytes(space, space_tag, term, log_number, log_hash);
+        let body = Self::signable_bytes(space, space_tag, term, log_number, log_hash, state);
         let home_sig = home.sign(DOMAIN_HOME_CHECKPOINT, &body);
         Self {
             space_tag,
             term,
             log_number,
             log_hash,
+            state,
             home_sig,
         }
     }
@@ -572,18 +579,20 @@ impl HomeCheckpoint {
             self.term,
             self.log_number,
             self.log_hash,
+            self.state,
         );
         home.verify(DOMAIN_HOME_CHECKPOINT, &body, &self.home_sig)
     }
 
-    pub const ENCODED_LEN: usize = 4 + 32 + 8 + 8 + 32 + 64;
+    pub const ENCODED_LEN: usize = 4 + 32 + 8 + 8 + 32 + 32 + 64;
 
     pub fn write_to(&self, out: &mut Writer) {
-        out.length(32 + 8 + 8 + 32 + 64);
+        out.length(Self::ENCODED_LEN - 4);
         out.bytes(&self.space_tag.0);
         out.long(self.term);
         out.long(self.log_number);
         out.bytes(&self.log_hash.0);
+        out.bytes(&self.state.0);
         out.bytes(&self.home_sig.0);
     }
 
@@ -602,6 +611,7 @@ impl HomeCheckpoint {
             return Err(Malformed::WrongNumber(log_number));
         }
         let log_hash = Hash(rec.array()?);
+        let state = Hash(rec.array()?);
         let home_sig = Signature(rec.array()?);
         rec.end()?;
         Ok(Self {
@@ -609,6 +619,7 @@ impl HomeCheckpoint {
             term,
             log_number,
             log_hash,
+            state,
             home_sig,
         })
     }
@@ -699,6 +710,8 @@ pub struct OrderBatch {
     pub first_number: u64,
     pub before_hash: Hash,
     pub after_hash: Hash,
+    /// That of the checkpoint at the end.
+    pub state: Hash,
     pub entries: Vec<OrderedItem>,
     pub home_sig: Signature,
     pub checkpoint_sig: Signature,
@@ -706,7 +719,7 @@ pub struct OrderBatch {
 
 impl OrderBatch {
     /// Without any entries.
-    pub(crate) const EMPTY_LEN: usize = 4 + 32 + 8 + 8 + 32 + 32 + 4 + 64 + 64;
+    pub(crate) const EMPTY_LEN: usize = 4 + 32 + 8 + 8 + 32 + 32 + 32 + 4 + 64 + 64;
 
     fn signable_bytes(
         space: u64,
@@ -756,6 +769,7 @@ impl OrderBatch {
             term: self.term,
             log_number: self.last_number()?,
             log_hash: self.after_hash,
+            state: self.state,
             home_sig: self.checkpoint_sig,
         })
     }
@@ -770,6 +784,7 @@ impl OrderBatch {
         first_number: u64,
         before_hash: Hash,
         after_hash: Hash,
+        state: Hash,
         entries: Vec<OrderedItem>,
     ) -> Result<Self, CryptoError> {
         for item in &entries {
@@ -808,13 +823,14 @@ impl OrderBatch {
         );
         let home_sig = home.sign(DOMAIN_ORDER_BATCH, &body);
         let last_number = first_number + total - 1;
-        let cp = HomeCheckpoint::sign(home, space, space_tag, term, last_number, after_hash);
+        let cp = HomeCheckpoint::sign(home, space, space_tag, term, last_number, after_hash, state);
         Ok(Self {
             space_tag,
             term,
             first_number,
             before_hash,
             after_hash,
+            state,
             entries,
             home_sig,
             checkpoint_sig: cp.home_sig,
@@ -877,6 +893,7 @@ impl OrderBatch {
         out.long(self.first_number);
         out.bytes(&self.before_hash.0);
         out.bytes(&self.after_hash.0);
+        out.bytes(&self.state.0);
         out.length(self.entries.len());
         for item in &self.entries {
             item.write_to(out);
@@ -898,6 +915,7 @@ impl OrderBatch {
         let first_number = rec.long()?;
         let before_hash = Hash(rec.array()?);
         let after_hash = Hash(rec.array()?);
+        let state = Hash(rec.array()?);
         let count = rec.length()?;
         if count == 0 || count > MESSAGE_LIMIT.count {
             return Err(Malformed::WrongCount(count));
@@ -923,6 +941,7 @@ impl OrderBatch {
             first_number,
             before_hash,
             after_hash,
+            state,
             entries,
             home_sig,
             checkpoint_sig,
@@ -1140,6 +1159,7 @@ mod tests {
             1,
             before,
             after,
+            Hash([0x5a; 32]),
             vec![OrderedItem::full(env.clone())],
         )
         .unwrap();
@@ -1159,6 +1179,7 @@ mod tests {
             5,
             before,
             after,
+            Hash([0x5a; 32]),
             vec![OrderedItem::slice(env, 1, 1).unwrap()],
         )
         .unwrap();
@@ -1168,13 +1189,17 @@ mod tests {
         assert_strictly_canonical(&sliced, OrderBatch::encode, OrderBatch::decode);
         assert_eq!(
             sliced.checkpoint().unwrap(),
-            HomeCheckpoint::sign(&home, 7, tag, 1, 5, after)
+            HomeCheckpoint::sign(&home, 7, tag, 1, 5, after, Hash([0x5a; 32]))
         );
 
         // Altering after_hash, term, first_number, checkpoint_sig, skip/take, or envelope fails.
         let mut bad_after = batch.clone();
         bad_after.after_hash.0[0] ^= 1;
         assert!(bad_after.verify_home(home.public(), 7).is_err());
+
+        let mut bad_state = batch.clone();
+        bad_state.state.0[0] ^= 1;
+        assert!(bad_state.verify_home(home.public(), 7).is_err());
 
         let mut bad_term = batch.clone();
         bad_term.term = 2;
@@ -1192,13 +1217,16 @@ mod tests {
         bad_slice.entries[0].take = 1;
         assert!(bad_slice.verify_home(home.public(), 7).is_err());
 
-        let cp = HomeCheckpoint::sign(&home, 7, tag, 1, 2, after);
+        let cp = HomeCheckpoint::sign(&home, 7, tag, 1, 2, after, Hash([0x5a; 32]));
         assert!(cp.verify(home.public(), 7).is_ok());
         assert!(cp.verify(fake_home.public(), 7).is_err());
         assert_strictly_canonical(&cp, HomeCheckpoint::encode, HomeCheckpoint::decode);
 
         let mut bad_cp = cp;
         bad_cp.log_hash.0[0] ^= 1;
+        assert!(bad_cp.verify(home.public(), 7).is_err());
+        let mut bad_cp = cp;
+        bad_cp.state.0[0] ^= 1;
         assert!(bad_cp.verify(home.public(), 7).is_err());
     }
 }

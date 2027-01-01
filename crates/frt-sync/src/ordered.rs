@@ -14,7 +14,7 @@ use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag, spac
 use crate::envelope::{Envelope, HomeCheckpoint, MAX_ORDER_BATCH_BYTES, OrderBatch, OrderedItem};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role, SignedGovOp, SpaceMembers};
-use crate::hash::{LtHash16, after_entry};
+use crate::hash::{LtHash16, SpaceState, after_entry};
 use crate::identity::DeviceCert;
 use crate::message::RemovedNotice;
 use crate::rows::Rows;
@@ -336,6 +336,7 @@ impl Member<'_> {
             first_number,
             before.log_hash,
             meta.log_hash,
+            state_after(tx, meta, records)?,
             vec![OrderedItem::full(envelope)],
         )
         .map_err(|err| Error::Bug(format!("cannot sign own entries: {err}")))?;
@@ -700,6 +701,7 @@ impl Member<'_> {
             });
         }
 
+        let state = state_after(&*tx, &meta, &records)?;
         let batch = OrderBatch::sign(
             home_secret,
             self.space,
@@ -708,6 +710,7 @@ impl Member<'_> {
             first_log_number,
             before_hash,
             meta.log_hash,
+            state,
             ordered_items,
         )
         .map_err(|err| Error::Bug(format!("failed to sign OrderBatch: {err}")))?;
@@ -1129,6 +1132,30 @@ fn after<T>(last: u64, first: u64, items: &[T]) -> Option<&[T]> {
     let known = (last + 1).checked_sub(first)?;
     let known = usize::try_from(known).unwrap_or(usize::MAX);
     Some(&items[known.min(items.len())..])
+}
+
+/// What the home signs: the state once `meta` and `records` are saved.
+fn state_after<T: Tx>(tx: &T, meta: &Meta, records: &Records) -> Result<Hash> {
+    let mut members = tx.members()?;
+    for (&person, role) in &records.members {
+        match role {
+            Some(role) => members.insert(person, *role),
+            None => members.remove(&person),
+        };
+    }
+    let mut devices = tx.devices()?;
+    devices.extend(records.devices.clone());
+    let mut seen = tx.seen()?;
+    seen.extend(&records.seen);
+    let state = SpaceState {
+        epoch: meta.epoch,
+        epoch_tag: meta.epoch_tag,
+        members: &members,
+        devices: &devices,
+        seen: &seen,
+        rows: meta.row_hash(),
+    };
+    Ok(state.hash())
 }
 
 /// Store `batch` with its first entry, and with the others where to find it.

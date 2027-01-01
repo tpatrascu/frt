@@ -371,6 +371,7 @@ fn entries(space_tag: SpaceTag, after: u64, last: u64) -> Message {
         first_number: after + 1,
         before_hash: Hash::default(),
         after_hash: Hash::default(),
+        state: Hash::default(),
         entries: vec![item],
         home_sig: GENUINE,
         checkpoint_sig: GENUINE,
