@@ -616,6 +616,26 @@ fn a_device_that_was_removed_only_deletes_its_copy() {
     assert_gone(&world, 1);
 }
 
+/// Deleting needs several transactions. The store closes between two of them.
+#[test]
+fn deleting_goes_on_after_the_store_was_closed() {
+    let mut world = World::new(&[Role::Writer]);
+    world.link(0, 1);
+    for first in (0..20_000).step_by(500) {
+        let rows = (first..first + 500).map(|id| insert(SPACE, id, "Hello"));
+        world.commit(0, rows.collect());
+    }
+    world.settle();
+    let wish = frt_sync::decide::Wish::RemoveMember { person: key_of(1) };
+    world.store(0).govern(SPACE, &wish, &person(0)).unwrap();
+    world.settle();
+    assert_eq!(world.rows(1).len(), 20_000);
+    assert_eq!(leave(&world, 1, SPACE), Ok(()));
+    world.open_again(1);
+    world.settle();
+    assert_gone(&world, 1);
+}
+
 /// Both sides know at once what the other one is called, and what the space is.
 #[test]
 fn whoever_joins_brings_a_name_and_gets_those_of_the_others() {

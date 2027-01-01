@@ -146,7 +146,10 @@ enum State {
         /// On the current connection, by the one that has sent the invitation.
         is_accepted: bool,
     },
-    Delete,
+    Delete {
+        /// Nothing is left. Until then, the record in the store stays.
+        is_deleted: bool,
+    },
 }
 
 struct Join {
@@ -456,8 +459,7 @@ fn do_what_is_due(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>) {
             space.ask(sync, number);
         }
     }
-    let is_deleted =
-        |space: &Space| matches!(space.state, State::Delete) && space.again_at.is_none();
+    let is_deleted = |space: &Space| matches!(space.state, State::Delete { is_deleted: true });
     let done: Vec<_> = (spaces.iter().filter(|(_, s)| is_deleted(s)))
         .map(|(&number, _)| number)
         .collect();
@@ -543,7 +545,8 @@ fn has_left(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, number: u64
         return end(sync, spaces, number, Stage::Gone);
     }
     // The rows are still there, because of a problem of this device.
-    space.state = State::Delete;
+    space.state = State::Delete { is_deleted: false };
+    space.again_at.get_or_insert(sync.now_ms());
     if let Err(err) = sync.own().set_outside(number, Some(&Outside::Deleting)) {
         space.has_failed(sync, number, &err);
     }
@@ -655,7 +658,7 @@ impl Space {
                 is_deleted: false,
                 is_accepted: false,
             },
-            What::Kept(Outside::Deleting) => State::Delete,
+            What::Kept(Outside::Deleting) => State::Delete { is_deleted: false },
         };
         let mut space = Self {
             state,
@@ -682,7 +685,7 @@ impl Space {
                 let host = leaving.invitation.as_ref().map(|i| i.owner_device);
                 host == Some(device) || helpers.any(|helper| helper == device)
             }
-            State::Delete => false,
+            State::Delete { .. } => false,
         }
     }
 
@@ -724,7 +727,7 @@ impl Space {
                     is_deleted: *is_deleted,
                 }
             }
-            State::Delete => Stage::Deleting,
+            State::Delete { .. } => Stage::Deleting,
         };
         Seen {
             stage,
@@ -738,7 +741,7 @@ impl Space {
     /// Tell the host of the store about this space. Whom to connect comes before any message.
     fn show(&self, sync: &Arc<Exchange>, number: u64) {
         let stage = self.note(sync, number);
-        if matches!(self.state, State::Delete) {
+        if matches!(self.state, State::Delete { .. }) {
             sync.event(SyncEvent::SpaceGone { space: number });
         } else {
             sync.tell_partners(number);
@@ -753,7 +756,7 @@ impl Space {
         match &mut self.state {
             State::Join(join) => join.is_accepted = false,
             State::Leave { is_accepted, .. } => *is_accepted = false,
-            State::Look(_) | State::Delete => {}
+            State::Look(_) | State::Delete { .. } => {}
         }
     }
 
@@ -815,7 +818,7 @@ impl Space {
                 self.ask_at = Some(sync.now_ms() + LEAVE_MS);
                 return;
             }
-            State::Delete => return,
+            State::Delete { .. } => return,
         };
         match request {
             Ok(request) => self.send(sync, number, first, Message::JoinRequest(request)),
@@ -894,7 +897,12 @@ impl Space {
                 }
                 deleted
             }
-            State::Delete => sync.own().delete_space(number, &sync.outside().closing),
+            State::Delete { is_deleted } => {
+                // If the store closes before, the record stays, and the next start goes on.
+                let deleted = sync.own().delete_space(number, &sync.outside().closing);
+                *is_deleted = deleted.is_ok();
+                deleted
+            }
             _ => return self.ask(sync, number),
         };
         if let Err(err) = done
