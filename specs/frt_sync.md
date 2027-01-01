@@ -325,7 +325,7 @@ The app does not see these tables. The schema says `labels sync merge set`, and 
 
 ### 7.2 Time and cleaning up
 
-- **The clock** is a hybrid of time and counter: at least the own time, and always higher than everything seen so far. If a device is an hour ahead, it wins for up to an hour. Values more than five minutes in the future are refused until that time has come.
+- **The clock** is a hybrid of time and counter: at least the own time, and always higher than everything seen so far. If a device is a few minutes ahead, it wins for that long. A value more than five minutes in the future is kept, but counts only when its time has come. Then it counts with its clock like any other, on every device, so it can replace a value that was written meanwhile. The copies stay equal, which matters more here than the order that people remember. A device that sees from the messages of its partners that its clock is more than five minutes ahead tells its user.
 - **Cleaning up:** when all devices have received a value and a newer one, the older row can go. For that, receipts also have to cover merged data, which comes with Y5.
 
 ### 7.3 Text

@@ -22,7 +22,7 @@ Both are the same program, `frt-server`, with different settings. It consists of
 
 ## 2. Rules for both
 
-1. **Chosen by an owner,** per space, through an entry that all members see. An app cannot ask for a server or notice whether there is one.
+1. **Chosen by an owner,** per space, through an entry that all members see. An app cannot ask for a server. With a mailbox server, it cannot notice it either. With a server for the whole database it can, because changes return [`Offline`](#6-writing) without a connection, but no app may depend on it.
 2. **No account.** A device proves with its key who it is.
 3. **Leaving is always possible,** also if the server is gone ([section 8](#8-changing-and-leaving)).
 4. **Run by anybody.** One program, one folder, one port. A small computer at the office is enough. If a company offers it as a service, the protocol is the same.
