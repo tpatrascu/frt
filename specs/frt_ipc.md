@@ -113,8 +113,8 @@ If a message is malformed, the channel is closed at once. A correct app never se
 | App calls a service | At most 32 open calls per channel. The next one gets `Busy` |
 | Service replies | The number of open calls limits what can pile up. Above 1 MiB of unread replies or 64 queued handles, the channel is closed and all queued handles are dropped |
 | Service sends events | Only events that need no queue. `Changed` is sent once and repeated only after the app has reacted |
-| Streams | The receiver grants **credit** in bytes. Without credit, the sender pauses the query |
-| App to app | Both are limited by the socket buffer of 256 KiB. A full buffer gives `Busy` to the sender |
+| Streams | The receiver grants **credit** in bytes. Without credit, the sender pauses the query. The receiver counts too, and closes the channel if more comes than it has allowed |
+| App to app | The socket buffer of 256 KiB is the limit for new calls and events. If it is full, the sender gets `Busy`. Whatever belongs to an open call, such as `Cancel`, credit and replies, waits for its turn with the limits of a service. An app that leaves 1 MiB of events or 64 handles unread closes the channel, because the other app could be hostile |
 
 - **Every call has a time limit,** set by the service. `Cancel` ends a call early. The service still sends a last reply, so that both sides agree on which calls are open.
 - **A broken channel is final.** The app asks the broker for a new one. Calls without an answer have an unknown result, so changes carry a number and can be [repeated safely](frt_store.md#6-writing).

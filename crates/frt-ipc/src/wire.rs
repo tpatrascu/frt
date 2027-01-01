@@ -38,18 +38,29 @@ pub enum Malformed {
     InvalidMethodId(u16),
     ZeroCredit,
     UnexpectedCredit(u32),
+    /// More of a stream than the receiver has allowed.
+    NoCredit(u32),
     TooManyHandles(u8),
     UnexpectedHandles,
-    HandleCountMismatch { header: u8, received: usize },
+    HandleCountMismatch {
+        header: u8,
+        received: usize,
+    },
     InvalidHandleIndex(u8),
     DuplicateHandleIndex(u8),
-    HandleOrder { expected: u8, got: u8 },
+    HandleOrder {
+        expected: u8,
+        got: u8,
+    },
     UnusedHandles(usize),
     InvalidHandle(HandleKind),
     InvalidErrorCode(u8),
     MessageTruncated,
     HandlesTruncated,
-    FeatureAboveVersion { required: u16, negotiated: u16 },
+    FeatureAboveVersion {
+        required: u16,
+        negotiated: u16,
+    },
 }
 
 impl fmt::Display for Malformed {

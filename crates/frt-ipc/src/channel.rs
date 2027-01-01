@@ -31,14 +31,16 @@ pub enum ChannelMode {
     ServiceToApp,
     /// App endpoint talking to a service (bounded outbound queue, never sends handles).
     AppToService,
-    /// Peer-to-peer app endpoint (no user-space outbound queue; `EAGAIN` returns `Error::Busy`).
+    /// Peer-to-peer app endpoint. New calls and events return `Error::Busy` if the socket is full, and
+    /// do not wait here. Only what belongs to an open call goes through the outbound queue.
     AppToApp,
     /// Service-to-service endpoint (bounded outbound queue, both sides may send handles).
     ServiceToService,
 }
 
 impl ChannelMode {
-    pub fn has_outbound_queue(self) -> bool {
+    /// Whether new calls and events wait here if the socket is full.
+    pub fn queues_new(self) -> bool {
         !matches!(self, Self::AppToApp)
     }
 }
@@ -54,6 +56,8 @@ pub enum CloseReason {
     Protocol(Malformed),
     /// Outbound queue exceeded 1 MiB or 64 queued handles.
     OutboundOverflow,
+    /// Another app has sent more than is read here.
+    InboxFull,
     /// Underlying socket I/O error.
     IoError,
 }
@@ -81,6 +85,8 @@ pub struct ActiveOutboundCall {
     pub call_id: u32,
     pub method: u16,
     pub is_stream: bool,
+    /// What the other side may still send, counted as it does.
+    pub credit: i64,
 }
 
 /// High-level event produced by feeding a decoded frame into [`ChannelState::on_frame`].
@@ -189,16 +195,8 @@ impl ChannelState {
             outbound: VecDeque::new(),
             outbound_bytes: 0,
             outbound_handles: 0,
-            max_outbound_bytes: if mode.has_outbound_queue() {
-                MAX_OUTBOUND_BYTES
-            } else {
-                0
-            },
-            max_outbound_handles: if mode.has_outbound_queue() {
-                MAX_OUTBOUND_HANDLES
-            } else {
-                0
-            },
+            max_outbound_bytes: MAX_OUTBOUND_BYTES,
+            max_outbound_handles: MAX_OUTBOUND_HANDLES,
         };
         let hello_payload = Hello {
             interface_version: local_version,
@@ -452,7 +450,7 @@ impl ChannelState {
                 }
             }
             FrameKind::Reply => {
-                let Some(call) = self.active_outbound.get(&header.call) else {
+                let Some(call) = self.active_outbound.get_mut(&header.call) else {
                     let reason = CloseReason::Protocol(Malformed::InvalidCallId(header.call));
                     self.close(reason);
                     return Err(reason);
@@ -500,6 +498,12 @@ impl ChannelState {
                         self.close(reason);
                         return Err(reason);
                     }
+                    if call.credit <= 0 {
+                        let reason = CloseReason::Protocol(Malformed::NoCredit(header.call));
+                        self.close(reason);
+                        return Err(reason);
+                    }
+                    call.credit -= (HEADER_LEN + payload.len()) as i64;
                     Ok(ProtocolEvent::ReplyItem {
                         call_id: header.call,
                         payload,
@@ -574,12 +578,13 @@ impl ChannelState {
                 call_id,
                 method,
                 is_stream,
+                credit: i64::from(initial_credit),
             },
         );
         Ok(call_id)
     }
 
-    /// Direct non-blocking send of an outgoing call for [`ChannelMode::AppToApp`] (no user-space queue).
+    /// Direct non-blocking send of an outgoing call for [`ChannelMode::AppToApp`]. It does not wait here.
     pub fn send_call_direct(
         &mut self,
         socket: &Socket,
@@ -625,6 +630,7 @@ impl ChannelState {
                         call_id,
                         method,
                         is_stream,
+                        credit: i64::from(initial_credit),
                     },
                 );
                 Ok(call_id)
@@ -668,6 +674,9 @@ impl ChannelState {
             return Err(Error::Invalid);
         }
         self.queue_frame(FrameHeader::credit(call_id, delta), &[], HandleSet::new())?;
+        if let Some(call) = self.active_outbound.get_mut(&call_id) {
+            call.credit = call.credit.saturating_add(i64::from(delta));
+        }
         Ok(true)
     }
 
@@ -756,6 +765,8 @@ impl ChannelState {
     ///
     /// When `coalesce` is `true`, the event is sent at most once until
     /// [`ChannelState::rearm_coalesced_event`] is called, preventing unbounded event queuing.
+    ///
+    /// Between two apps, it returns `Busy` if something before it is still waiting.
     pub fn send_event(
         &mut self,
         event_id: u16,
@@ -765,6 +776,9 @@ impl ChannelState {
     ) -> Result<bool, Error> {
         if self.is_closed() {
             return Err(Error::Closed);
+        }
+        if !self.mode.queues_new() && self.has_pending_outbound() {
+            return Err(Error::Busy);
         }
         if coalesce {
             if self.coalesced_sent.contains(&event_id) {
@@ -806,13 +820,11 @@ impl ChannelState {
         if self.is_peer_gone {
             return Ok(());
         }
-        if self.mode.has_outbound_queue() {
-            let new_bytes = self.outbound_bytes + packet.len();
-            let new_handles = self.outbound_handles + handles.len();
-            if new_bytes > self.max_outbound_bytes || new_handles > self.max_outbound_handles {
-                self.close(CloseReason::OutboundOverflow);
-                return Err(Error::Closed);
-            }
+        let new_bytes = self.outbound_bytes + packet.len();
+        let new_handles = self.outbound_handles + handles.len();
+        if new_bytes > self.max_outbound_bytes || new_handles > self.max_outbound_handles {
+            self.close(CloseReason::OutboundOverflow);
+            return Err(Error::Closed);
         }
         self.outbound_bytes += packet.len();
         self.outbound_handles += handles.len();
@@ -824,9 +836,6 @@ impl ChannelState {
     ///
     /// If the other side is gone, this is no error. It can have sent something before, which still
     /// has to be read, and then the socket reports the end.
-    ///
-    /// In [`ChannelMode::AppToApp`], any non-Hello frame that hits `EAGAIN` is popped and returns
-    /// `Err(Error::Busy)` rather than accumulating a user-space queue.
     pub fn flush_to_socket(&mut self, socket: &Socket) -> Result<(), Error> {
         while let Some(front) = self.outbound.front() {
             let (raw, count) = front.handles.as_raw_fds();
@@ -836,13 +845,7 @@ impl ChannelState {
                     self.outbound_bytes -= sent.packet.len();
                     self.outbound_handles -= sent.handles.len();
                 }
-                Err(SendError::WouldBlock) => {
-                    if !self.mode.has_outbound_queue() {
-                        // In app-to-app mode, never buffer past the kernel's 256 KiB buffer.
-                        return Err(Error::Busy);
-                    }
-                    return Ok(());
-                }
+                Err(SendError::WouldBlock) => return Ok(()),
                 Err(SendError::Closed) => {
                     self.peer_is_gone();
                     return Ok(());
@@ -1144,5 +1147,30 @@ mod tests {
         assert_eq!(srv.send_event(7, &[], HandleSet::new(), true), Ok(true));
         let ev = deliver_one(&mut srv, &mut app, t0);
         assert!(matches!(ev, ProtocolEvent::Event { event_id: 7, .. }));
+    }
+
+    #[test]
+    fn a_stream_cannot_send_more_than_it_was_allowed() {
+        let (_, mut app) = handshake_pair();
+        let now = Instant::now();
+        let id = app.start_call(2, true, 100, &[], HandleSet::new()).unwrap();
+        let item = |app: &mut ChannelState| {
+            let header = FrameHeader::reply(2, id, 0, 0);
+            app.on_frame(header, vec![0; 200], HandleSet::new(), now)
+        };
+        // One item can be larger than the rest of the credit. The next credit pays for it.
+        assert!(matches!(
+            item(&mut app),
+            Ok(ProtocolEvent::ReplyItem { .. })
+        ));
+        app.send_credit(id, 117).unwrap();
+        assert!(matches!(
+            item(&mut app),
+            Ok(ProtocolEvent::ReplyItem { .. })
+        ));
+        app.send_credit(id, 100).unwrap();
+        let too_much = CloseReason::Protocol(Malformed::NoCredit(id));
+        assert_eq!(item(&mut app).unwrap_err(), too_much);
+        assert!(app.is_closed());
     }
 }

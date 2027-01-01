@@ -20,11 +20,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::channel::{ChannelMode, ChannelState, CloseReason, DEFAULT_CALL_TIMEOUT, ProtocolEvent};
-use crate::frame::{CallError, Error, MAX_MESSAGE_BYTES};
+use crate::channel::{
+    ChannelMode, ChannelState, CloseReason, DEFAULT_CALL_TIMEOUT, MAX_OUTBOUND_BYTES,
+    MAX_OUTBOUND_HANDLES, ProtocolEvent,
+};
+use crate::frame::{CallError, Error, FrameKind, HEADER_LEN, MAX_MESSAGE_BYTES};
 use crate::handle::HandleSet;
 use crate::socket::{RecvBorrow, Socket};
 use crate::transport::{ClientStream, ClientTransport};
+use crate::wire::Malformed;
 
 /// How many frames of one channel are read before the others get their turn.
 pub const MAX_FRAMES_PER_ROUND: usize = 64;
@@ -1156,29 +1160,61 @@ enum StreamMsg {
     Error(CallError),
 }
 
+/// What another app has sent and nobody has read yet. A service is trusted and has no limit.
+#[derive(Default)]
+struct Unread {
+    bytes: usize,
+    handles: usize,
+}
+
+impl Unread {
+    fn add(&mut self, payload: &[u8], handles: &HandleSet) {
+        self.bytes += HEADER_LEN + payload.len();
+        self.handles += handles.len();
+    }
+
+    fn remove(&mut self, payload: &[u8], handles: &HandleSet) {
+        self.bytes -= HEADER_LEN + payload.len();
+        self.handles -= handles.len();
+    }
+
+    fn is_too_much(&self) -> bool {
+        self.bytes > MAX_OUTBOUND_BYTES || self.handles > MAX_OUTBOUND_HANDLES
+    }
+}
+
+/// The credit limits the bytes of a stream, but not its handles.
 struct StreamInbox {
-    queue: Mutex<VecDeque<StreamMsg>>,
+    queue: Mutex<(VecDeque<StreamMsg>, Unread)>,
     cv: Condvar,
 }
 
 impl StreamInbox {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::default(),
             cv: Condvar::new(),
         })
     }
 
-    fn push(&self, msg: StreamMsg) {
+    /// Returns whether too many handles are unread.
+    fn push(&self, msg: StreamMsg) -> bool {
         let mut q = self.queue.lock().unwrap();
-        q.push_back(msg);
+        if let StreamMsg::Item(payload, handles) = &msg {
+            q.1.add(payload, handles);
+        }
+        q.0.push_back(msg);
         self.cv.notify_all();
+        q.1.handles > MAX_OUTBOUND_HANDLES
     }
 
     fn pop_blocking(&self) -> StreamMsg {
         let mut q = self.queue.lock().unwrap();
         loop {
-            if let Some(msg) = q.pop_front() {
+            if let Some(msg) = q.0.pop_front() {
+                if let StreamMsg::Item(payload, handles) = &msg {
+                    q.1.remove(payload, handles);
+                }
                 return msg;
             }
             q = self.cv.wait(q).unwrap();
@@ -1186,42 +1222,60 @@ impl StreamInbox {
     }
 }
 
+#[derive(Default)]
+struct Events {
+    queue: VecDeque<IncomingEvent>,
+    unread: Unread,
+    is_closed: bool,
+}
+
+impl Events {
+    fn pop(&mut self) -> Option<IncomingEvent> {
+        let event = self.queue.pop_front()?;
+        self.unread.remove(&event.payload, &event.handles);
+        Some(event)
+    }
+}
+
 struct EventInbox {
-    queue: Mutex<(VecDeque<IncomingEvent>, bool)>,
+    queue: Mutex<Events>,
     cv: Condvar,
 }
 
 impl EventInbox {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            queue: Mutex::new((VecDeque::new(), false)),
+            queue: Mutex::default(),
             cv: Condvar::new(),
         })
     }
 
-    fn push(&self, ev: IncomingEvent) {
+    /// Returns whether too much is unread.
+    fn push(&self, ev: IncomingEvent) -> bool {
         let mut g = self.queue.lock().unwrap();
-        g.0.push_back(ev);
+        g.unread.add(&ev.payload, &ev.handles);
+        g.queue.push_back(ev);
         self.cv.notify_all();
+        g.unread.is_too_much()
     }
 
     fn mark_closed(&self) {
         let mut g = self.queue.lock().unwrap();
-        g.1 = true;
+        g.is_closed = true;
         self.cv.notify_all();
     }
 
     fn try_pop(&self) -> Option<IncomingEvent> {
-        self.queue.lock().unwrap().0.pop_front()
+        self.queue.lock().unwrap().pop()
     }
 
     fn pop_blocking(&self) -> Option<IncomingEvent> {
         let mut g = self.queue.lock().unwrap();
         loop {
-            if let Some(ev) = g.0.pop_front() {
+            if let Some(ev) = g.pop() {
                 return Some(ev);
             }
-            if g.1 {
+            if g.is_closed {
                 return None;
             }
             g = self.cv.wait(g).unwrap();
@@ -1286,7 +1340,7 @@ impl AppChannelEntry {
             match waiter {
                 PendingCallWaiter::Unary(w) => w.complete(Err(CallError::Service(Error::Closed))),
                 PendingCallWaiter::Stream(inbox) => {
-                    inbox.push(StreamMsg::Error(CallError::Service(Error::Closed)))
+                    inbox.push(StreamMsg::Error(CallError::Service(Error::Closed)));
                 }
             }
         }
@@ -1471,7 +1525,7 @@ impl AppChannel {
             let Some(sock) = socket.as_ref() else {
                 return Err(CallError::Service(Error::Closed));
             };
-            let res = if !state.mode().has_outbound_queue() {
+            let res = if !state.mode().queues_new() {
                 state.send_call_direct(sock, method, false, 0, &payload, handles)
             } else {
                 state.start_call(method, false, 0, &payload, handles)
@@ -1488,7 +1542,7 @@ impl AppChannel {
                 }
             };
             waiters.insert(call_id, PendingCallWaiter::Unary(Arc::clone(&waiter)));
-            if state.mode().has_outbound_queue()
+            if state.mode().queues_new()
                 && (state.flush_to_socket(sock).is_err() || state.is_closed())
             {
                 waiters.remove(&call_id);
@@ -1561,7 +1615,7 @@ impl ClientTransport for AppChannel {
             let Some(sock) = socket.as_ref() else {
                 return Err(CallError::Service(Error::Closed));
             };
-            let res = if !state.mode().has_outbound_queue() {
+            let res = if !state.mode().queues_new() {
                 state.send_call_direct(sock, method, true, initial_credit, &payload, handles)
             } else {
                 state.start_call(method, true, initial_credit, &payload, handles)
@@ -1578,7 +1632,7 @@ impl ClientTransport for AppChannel {
                 }
             };
             waiters.insert(call_id, PendingCallWaiter::Stream(Arc::clone(&inbox)));
-            if state.mode().has_outbound_queue()
+            if state.mode().queues_new()
                 && (state.flush_to_socket(sock).is_err() || state.is_closed())
             {
                 waiters.remove(&call_id);
@@ -1813,7 +1867,7 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                                 w.complete(Ok((payload, handles)))
                                             }
                                             PendingCallWaiter::Stream(inbox) => {
-                                                inbox.push(StreamMsg::End)
+                                                inbox.push(StreamMsg::End);
                                             }
                                         }
                                     }
@@ -1825,8 +1879,11 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                 }) => {
                                     if let Some(PendingCallWaiter::Stream(inbox)) =
                                         waiters.get(&call_id)
+                                        && inbox.push(StreamMsg::Item(payload, handles))
+                                        && !state.mode().queues_new()
                                     {
-                                        inbox.push(StreamMsg::Item(payload, handles));
+                                        close_reason = Some(CloseReason::InboxFull);
+                                        break;
                                     }
                                 }
                                 Ok(ProtocolEvent::ReplyError { call_id, error }) => {
@@ -1835,8 +1892,11 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                             PendingCallWaiter::Unary(w) => {
                                                 w.complete(Err(CallError::Service(error)))
                                             }
-                                            PendingCallWaiter::Stream(inbox) => inbox
-                                                .push(StreamMsg::Error(CallError::Service(error))),
+                                            PendingCallWaiter::Stream(inbox) => {
+                                                inbox.push(StreamMsg::Error(CallError::Service(
+                                                    error,
+                                                )));
+                                            }
                                         }
                                     }
                                 }
@@ -1847,7 +1907,7 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                                 w.complete(Err(CallError::Cancelled))
                                             }
                                             PendingCallWaiter::Stream(inbox) => {
-                                                inbox.push(StreamMsg::Error(CallError::Cancelled))
+                                                inbox.push(StreamMsg::Error(CallError::Cancelled));
                                             }
                                         }
                                     }
@@ -1857,12 +1917,24 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                     payload,
                                     handles,
                                 }) => {
-                                    ev_inbox.push(IncomingEvent {
+                                    let is_full = ev_inbox.push(IncomingEvent {
                                         event_id,
                                         payload,
                                         handles,
                                     });
                                     wake_ui_count += 1;
+                                    if is_full && !state.mode().queues_new() {
+                                        close_reason = Some(CloseReason::InboxFull);
+                                        break;
+                                    }
+                                }
+                                // Nobody answers calls here, and each refusal would need room.
+                                Ok(ProtocolEvent::IncomingCall { .. }) => {
+                                    let kind = FrameKind::Call as u8;
+                                    close_reason = Some(CloseReason::Protocol(
+                                        Malformed::UnknownFrameKind(kind),
+                                    ));
+                                    break;
                                 }
                                 Ok(_) => {}
                                 Err(reason) => {
@@ -2605,5 +2677,105 @@ mod tests {
         let frozen = open(12);
         thread::sleep(MAX_TIME_AFTER_CLOSE + Duration::from_millis(200));
         assert!(read(&frozen) < 12);
+    }
+
+    #[test]
+    fn a_full_socket_between_two_apps_does_not_end_open_calls() {
+        let (left, right) = ChannelPair::app_to_app().unwrap();
+        say_hello(&right);
+        let app = AppLoop::spawn(|| {}).unwrap();
+        let channel = app.add_channel(left, 1, ChannelMode::AppToApp);
+        channel.wait_handshake().unwrap();
+        let call = |payload| channel.call_stream(0, 100, payload, HandleSet::new());
+        let mut first = call(vec![]).unwrap();
+        let mut second = call(vec![]).unwrap();
+        // Nobody reads, so at some point a new call does not fit.
+        let mut more = Vec::new();
+        let refused = loop {
+            match channel.start_unary(1, vec![1; MAX_PAYLOAD_BYTES], HandleSet::new()) {
+                Ok(call) => more.push(call),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(refused, CallError::Service(Error::Busy));
+        while channel.start_unary(1, vec![], HandleSet::new()).is_ok() {}
+        // What belongs to an open call waits, and a new call does not overtake it.
+        first.cancel().unwrap();
+        second.grant_credit(1).unwrap();
+        let busy = channel.start_unary(1, vec![], HandleSet::new()).err();
+        assert_eq!(busy, Some(CallError::Service(Error::Busy)));
+        assert!(!channel.is_closed());
+
+        // Once the other app reads, everything arrives and is answered.
+        let (mut open, mut credit) = (more.len(), 0);
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut is_cancelled = false;
+        while open > 0 || credit == 0 || !is_cancelled {
+            assert!(Instant::now() < until);
+            let crate::RecvOutcome::Frame(it) = right.recv_frame().unwrap() else {
+                thread::yield_now();
+                continue;
+            };
+            let (method, call) = (it.header.method, it.header.call);
+            match it.header.kind {
+                FrameKind::Call if method == 1 && !it.payload.is_empty() => {
+                    let end = FrameHeader::reply(1, call, 0, FLAG_END);
+                    right.send_frame(end, b"ok", &[]).unwrap();
+                    open -= 1;
+                }
+                FrameKind::Cancel => {
+                    let end = FrameHeader::reply_cancelled(0, call);
+                    right.send_frame(end, &[], &[]).unwrap();
+                    is_cancelled = true;
+                }
+                FrameKind::Credit => credit += it.header.credit,
+                _ => {}
+            }
+        }
+        for call in more {
+            assert_eq!(call.wait().unwrap().0, b"ok");
+        }
+        assert_eq!(first.next_raw().unwrap_err(), CallError::Cancelled);
+    }
+
+    #[test]
+    fn another_app_cannot_fill_the_memory() {
+        let event = FrameHeader::event(1, 0);
+        let call = FrameHeader::call(0, 1, 0, 0);
+        let item = FrameHeader::reply(2, 1, 0, 0);
+        // What the buffer of the socket takes counts as sent too.
+        for (mode, header, size, most) in [
+            (ChannelMode::AppToApp, event, 60_000, 40),
+            (
+                ChannelMode::AppToApp,
+                event,
+                0,
+                MAX_OUTBOUND_BYTES / HEADER_LEN + 20_000,
+            ),
+            (ChannelMode::AppToApp, call, 0, 2_000),
+            (ChannelMode::AppToApp, item, 60_000, 20),
+            (ChannelMode::AppToService, item, 60_000, 20),
+        ] {
+            let (left, right) = ChannelPair::app_to_app().unwrap();
+            say_hello(&right);
+            let app = AppLoop::spawn(|| {}).unwrap();
+            let channel = app.add_channel(left, 1, mode);
+            channel.wait_handshake().unwrap();
+            // It allows 100,000 bytes, and nobody reads them.
+            let _stream = channel.call_stream(2, 100_000, vec![], HandleSet::new());
+            let payload = vec![0; size];
+            let until = Instant::now() + Duration::from_secs(20);
+            let mut sent = 0;
+            loop {
+                match right.send_frame(header, &payload, &[]) {
+                    Ok(()) => sent += 1,
+                    Err(crate::socket::SendError::WouldBlock) => thread::yield_now(),
+                    Err(_) => break,
+                }
+                assert!(Instant::now() < until, "{header:?} x {sent} is accepted");
+            }
+            assert!(sent <= most, "{header:?} x {sent} was accepted");
+            assert!(channel.start_unary(1, vec![], HandleSet::new()).is_err());
+        }
     }
 }
