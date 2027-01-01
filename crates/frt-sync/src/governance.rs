@@ -13,11 +13,17 @@ use crate::crypto::{
     X25519Public, validate_ed25519_public,
 };
 use crate::identity::DeviceCert;
+use crate::message::MAX_SEEN_DEVICES;
 use crate::names::Name;
 use crate::schema::Schema;
 
 /// Maximum encoded byte length of a single [`SignedGovOp`].
 pub const MAX_GOV_OP_BYTES: usize = 4096;
+
+/// The most devices that a person can ever have in a space. Those that were removed count too,
+/// because each device keeps the number of their last change. Otherwise, a single member could fill
+/// the space with its devices, for which it needs no owner.
+pub const MAX_DEVICES_PER_PERSON: usize = 64;
 
 /// Role of a person within a space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -451,6 +457,8 @@ pub enum GovRefusal {
     IsHome,
     BadCert,
     DeviceAlreadyKnown,
+    TooManyDevices,
+    TooManyMembers,
     UnknownOrInactiveDevice,
 }
 
@@ -563,6 +571,9 @@ impl SpaceMembers {
                 if self.members.contains_key(person) {
                     return Err(GovRefusal::AlreadyMember);
                 }
+                if self.members.len() >= MAX_SEEN_DEVICES {
+                    return Err(GovRefusal::TooManyMembers);
+                }
                 self.members.insert(*person, *role);
                 delta.members.insert(*person, Some(*role));
             }
@@ -618,6 +629,12 @@ impl SpaceMembers {
                 }
                 if self.devices.contains_key(&cert.device) {
                     return Err(GovRefusal::DeviceAlreadyKnown);
+                }
+                let theirs = self.devices.values().filter(|d| d.person == cert.person);
+                if theirs.count() >= MAX_DEVICES_PER_PERSON
+                    || self.devices.len() >= MAX_SEEN_DEVICES
+                {
+                    return Err(GovRefusal::TooManyDevices);
                 }
                 let record = DeviceRecord::from_cert(cert.clone());
                 self.devices.insert(cert.device, record.clone());
@@ -962,5 +979,75 @@ mod tests {
         state.apply_gov(owner_dev.public(), 4, &remove_bob).unwrap();
         assert_eq!(state.epoch, 3);
         assert!(!state.is_active_device(bob_dev1.public()));
+    }
+
+    /// Everybody has to be able to say what it has of each device.
+    #[test]
+    fn a_space_has_a_limit_for_devices_and_members() {
+        let (owner, bob) = (
+            PersonSecret::from_seed([1; 32]),
+            PersonSecret::from_seed([2; 32]),
+        );
+        let device = |person: &PersonSecret, number: u64| {
+            let mut seed = [0; 32];
+            seed[..8].copy_from_slice(&number.to_le_bytes());
+            let secret = DeviceSecret::from_seed(seed);
+            DeviceRecord::from_cert(DeviceCert::for_device(person, &secret))
+        };
+        let (home, laptop) = (device(&owner, 1), device(&bob, 2));
+        let mut state = SpaceMembers::new(
+            7,
+            home.device,
+            1,
+            BTreeMap::from([(owner.public(), Role::Owner), (bob.public(), Role::Writer)]),
+            [&home, &laptop].map(|d| (d.device, d.clone())).into(),
+        );
+        let mut number = 0;
+        let mut apply = |state: &mut SpaceMembers, op| {
+            number += 1;
+            let signed = SignedGovOp::sign(7, &bob, laptop.device, number, op);
+            state.apply_gov(laptop.device, number, &signed).map(drop)
+        };
+        let add = |device: &DeviceRecord| GovOp::AddDevice {
+            cert: device.cert.clone(),
+        };
+        for n in 0..MAX_DEVICES_PER_PERSON as u64 - 1 {
+            let new = device(&bob, 100 + n);
+            assert_eq!(apply(&mut state, add(&new)), Ok(()));
+            // Removing them does not help.
+            let remove = GovOp::RemoveDevice {
+                person: bob.public(),
+                device: new.device,
+                new_tag: SpaceTag([n as u8; 32]),
+            };
+            assert_eq!(apply(&mut state, remove), Ok(()));
+        }
+        let one_more = device(&bob, 99);
+        let refused = Err(GovRefusal::TooManyDevices);
+        assert_eq!(apply(&mut state, add(&one_more)), refused);
+
+        let sign = |op| SignedGovOp::sign(7, &owner, home.device, 1, op);
+        let own = sign(add(&device(&owner, 98)));
+        let mut full = state.clone();
+        assert!(state.apply_gov(home.device, 1, &own).is_ok());
+        let others = (0..).map(|n| (DeviceKey::from_u64_id(n), device(&bob, 97)));
+        let missing = MAX_SEEN_DEVICES - full.devices.len();
+        full.devices.extend(others.take(missing));
+        assert_eq!(full.devices.len(), MAX_SEEN_DEVICES);
+        assert_eq!(full.apply_gov(home.device, 1, &own).map(drop), refused);
+
+        let carol = sign(GovOp::AddMember {
+            person: PersonSecret::from_seed([3; 32]).public(),
+            role: Role::Reader,
+        });
+        let person = |n: u64| {
+            let mut key = [9; 32];
+            key[..8].copy_from_slice(&n.to_le_bytes());
+            (PersonKey(key), Role::Reader)
+        };
+        let missing = MAX_SEEN_DEVICES as u64 - 2;
+        full.members.extend((0..missing).map(person));
+        let refused = Err(GovRefusal::TooManyMembers);
+        assert_eq!(full.apply_gov(home.device, 1, &carol).map(drop), refused);
     }
 }

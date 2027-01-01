@@ -36,7 +36,8 @@ pub const MESSAGE_LIMIT: Limit = Limit {
 /// The most bytes of an encoded wire message, with room for signatures, batch headers and AEAD.
 pub const MAX_MESSAGE_BYTES: usize = MAX_CHANGE_BYTES + 512 * 1024;
 
-/// Maximum entries in a `Have.seen` map.
+/// Maximum entries in a `Have.seen` map. A space cannot have more devices or members, see
+/// [`SpaceMembers::apply_gov`](crate::governance::SpaceMembers::apply_gov).
 pub const MAX_SEEN_DEVICES: usize = 4_096;
 
 /// The most notices in one `KeyWrap` message.
