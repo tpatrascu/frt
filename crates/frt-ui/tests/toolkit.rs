@@ -2501,3 +2501,49 @@ fn a_row_with_the_focus_hears_of_changes_while_nobody_sees_it() {
         assert_eq!(is_done, rows[1].done, "snapshot: {is_snapshot}");
     }
 }
+
+#[test]
+fn a_hidden_3d_view_goes_away_and_comes_back() {
+    let shown = FrameStateId(1);
+    let is_shown = Binding::frame_state(shown, true, move |state| {
+        state.get(shown).is_none() || state.get_bool(shown)
+    });
+    let view = When::new(is_shown, || External3D::new(7, 200.0, 100.0));
+    let root = UiColumn::<()>::new()
+        .child(Label::new("above"))
+        .child(view)
+        .child(Label::new("below"));
+    let mut driver = driver_of(root, 200, 200);
+    let mut source = frt_ui::CoalescingFrameSource::new();
+    // Drawn again, so that the first commit has everything in it.
+    driver.use_buffers(Box::new(NewBuffers(0)));
+    let mut layer = None;
+    for (number, is_shown) in [(2, true), (3, false), (4, true), (5, false)] {
+        driver.set_frame_state(shown, FrameValue::Bool(is_shown));
+        let frame = driver.on_frame(number, 0, &mut source).expect("a frame");
+        let commit = frame.expect("something has changed").commit;
+        let view = commit
+            .changed
+            .iter()
+            .find(|it| matches!(it.content, frt_ui::LayerContent::Image { external_id: 7 }));
+        assert_eq!(view.is_some(), is_shown, "frame {number}");
+        layer = view.map(|it| it.id).or(layer);
+        let is_removed = commit.removed.contains(&layer.expect("a view"));
+        assert_eq!(is_removed, !is_shown, "frame {number}");
+        expect_full_picture(&mut driver, &format!("frame {number}"));
+    }
+}
+
+/// Nobody has told the driver where something has changed.
+#[test]
+fn a_change_at_an_unknown_place_is_drawn() {
+    let mut driver = driver_of(UiColumn::<()>::new().child(Label::new("abc")), 200, 50);
+    let root = driver.host().get_widget(driver.host().content_root_id());
+    let label = root.expect("the column").children()[0].id();
+    driver.host_mut().edit_widget(label, |mut label| {
+        let mut label = label.downcast::<masonry::widgets::Label>();
+        masonry::widgets::Label::set_text(&mut label, "cba");
+    });
+    next_frame(&mut driver, 2);
+    expect_full_picture(&mut driver, "another text");
+}

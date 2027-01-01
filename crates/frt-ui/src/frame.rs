@@ -1235,6 +1235,7 @@ impl<C: 'static> FrameDriver<C> {
 
         // 5. Redraw Masonry and compose incremental `LayerCommit` (chrome + list layers + External3D
         // + overlay subwindows + gated AccessKit).
+        let wants_redraw = self.host.needs_redraw();
         let (visual_plan, a11y_raw) = self.host.redraw();
         // Values have marked their own elements. This is for all others that look different now.
         let changes = self.looks.update(&self.host);
@@ -1246,6 +1247,11 @@ impl<C: 'static> FrameDriver<C> {
             for table in &mut self.tables {
                 table.touch_list(area, &self.host);
             }
+        }
+        // Masonry has something new, and nobody knows where.
+        if wants_redraw && self.dirty.is_empty() && !self.tables.iter().any(|t| t.list_needs_draw())
+        {
+            self.dirty.mark_full();
         }
         let t_after_redraw = Instant::now();
         let lists: Vec<ListRows> = self.tables.iter().filter_map(|t| t.list_rows()).collect();

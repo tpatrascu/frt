@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use masonry_core::accesskit::TreeUpdate;
 use masonry_core::app::{VisualLayerKind, VisualLayerPlan};
 use masonry_core::core::WidgetId;
-use masonry_core::kurbo::{Affine, Rect, Size};
+use masonry_core::kurbo::{Affine, Point, Rect, Size};
 use masonry_core::peniko::Color;
 
 use crate::host::MasonryHost;
@@ -332,7 +332,7 @@ impl LayerCompositor {
         let mut child_rects: Vec<Rect> = Vec::new();
         let mut resolved_lists: Vec<(&ListRows, Rect)> = Vec::new();
         for rows in lists {
-            if let Some(rect) = host.widget_window_rect(rows.widget_id)
+            if let Some(rect) = place_of(host, rows.widget_id)
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
@@ -342,7 +342,7 @@ impl LayerCompositor {
         }
         let mut resolved_externals: Vec<(u64, WidgetId, Rect)> = Vec::new();
         for &(ext_id, wid) in external_3d {
-            if let Some(rect) = host.widget_window_rect(wid)
+            if let Some(rect) = place_of(host, wid)
                 && rect.width() > 0.0
                 && rect.height() > 0.0
             {
@@ -525,6 +525,13 @@ impl LayerCompositor {
             }
         }
 
+        // When such a layer comes back, it is new.
+        let layers = &self.external_layer_ids;
+        self.external_last_meta.retain(|widget, _| {
+            let layer = layers.get(widget);
+            layer.is_some_and(|layer| next_active.contains(layer))
+        });
+
         // 4. Masonry overlay subwindows (popups, tooltips, menus) in painter order.
         let mut live_overlay_widgets = HashSet::new();
         for (idx, overlay) in plan.overlay_layers().enumerate() {
@@ -649,6 +656,31 @@ fn top_of_buffer(width: u32, height: u32) -> PixelRect {
     }
 }
 
+/// Where an element is, unless it is hidden. A hidden one still knows its last place.
+fn place_of(host: &MasonryHost, widget: WidgetId) -> Option<Rect> {
+    let is_hidden = host.get_widget(widget)?.ctx().is_stashed();
+    host.widget_window_rect(widget).filter(|_| !is_hidden)
+}
+
+/// Whether these cover the whole area, up to small gaps because of rounding.
+fn fill(area: Rect, rects: &[Rect]) -> bool {
+    const GAP: f64 = 1.5;
+    // All edges cut the area into cells, and each cell has to be in one of them.
+    let edges = |from: fn(&Rect) -> [f64; 2], first: f64, last: f64| {
+        let inner = rects.iter().flat_map(from);
+        let mut all: Vec<f64> = inner.filter(|at| (first..last).contains(at)).collect();
+        all.extend([first, last]);
+        all.sort_by(f64::total_cmp);
+        let pairs = all.windows(2).filter(|it| it[1] - it[0] > GAP);
+        pairs.map(|it| (it[0] + it[1]) / 2.0).collect::<Vec<_>>()
+    };
+    let down = edges(|it| [it.y0, it.y1], area.y0, area.y1);
+    let mut cells = edges(|it| [it.x0, it.x1], area.x0, area.x1)
+        .into_iter()
+        .flat_map(|x| down.iter().map(move |y| Point::new(x, *y)));
+    cells.all(|cell| rects.iter().any(|rect| rect.contains(cell)))
+}
+
 /// Compute a tight non-overlapping rectangle for the chrome layer when child layers (lists and
 /// `External3D` viewports) cleanly partition one side of `pane`.
 fn compute_chrome_rect(pane: Rect, child_rects: &[Rect]) -> Rect {
@@ -658,6 +690,10 @@ fn compute_chrome_rect(pane: Rect, child_rects: &[Rect]) -> Rect {
     let mut union = child_rects[0];
     for &r in &child_rects[1..] {
         union = union.union(r);
+    }
+    // Whatever is between them is in no other layer.
+    if !fill(union, child_rects) {
+        return pane;
     }
     let eps = 1.5;
     let covers_x = (union.x0 - pane.x0).abs() <= eps && (pane.x1 - union.x1).abs() <= eps;
@@ -683,4 +719,42 @@ fn compute_chrome_rect(pane: Rect, child_rects: &[Rect]) -> Rect {
         return Rect::new(union.x1, pane.y0, pane.x1, pane.y1);
     }
     pane
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Lists and 3D views at all places of a small grid: whatever is in none of them is in the base layer.
+    #[test]
+    fn everything_is_in_a_layer() {
+        let pane = Rect::new(0.0, 0.0, 300.0, 300.0);
+        // Each child covers some cells of 3 x 3 from one corner to another.
+        let all = (0..3).flat_map(|x0| (x0 + 1..4).map(move |x1| (x0, x1)));
+        let all: Vec<_> = all.collect();
+        let part = |x: (i32, i32), y: (i32, i32)| {
+            let [x0, x1, y0, y1] = [x.0, x.1, y.0, y.1].map(|at| f64::from(at) * 100.0);
+            Rect::new(x0, y0, x1, y1)
+        };
+        let rects = all
+            .iter()
+            .flat_map(|x| all.iter().map(move |y| part(*x, *y)));
+        let rects: Vec<_> = rects.collect();
+        let mut smaller = 0;
+        for a in &rects {
+            for b in &rects {
+                for c in &rects {
+                    let children = [*a, *b, *c];
+                    let base = compute_chrome_rect(pane, &children);
+                    smaller += i32::from(base != pane);
+                    for (x, y) in (0..3).flat_map(|x| (0..3).map(move |y| (x, y))) {
+                        let at = part((x, x + 1), (y, y + 1)).center();
+                        let is_seen = children.iter().chain([&base]).any(|it| it.contains(at));
+                        assert!(is_seen, "{at:?} is in no layer of {children:?}");
+                    }
+                }
+            }
+        }
+        assert!(smaller > 1000, "{smaller}");
+    }
 }
