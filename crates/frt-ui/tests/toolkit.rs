@@ -158,6 +158,40 @@ fn load_test_fonts() -> Vec<Vec<u8>> {
     fonts
 }
 
+/// Everything that the host shows now.
+fn full_picture(host: &mut MasonryHost, width: u32, height: u32) -> Vec<u8> {
+    let mut renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut buffer = LayerBuffer::new(width, height);
+    let (plan, _) = host.redraw_if_needed().expect("something to draw");
+    rasterize_root_layer(&mut renderer, &plan, 1.0, &[], &mut buffer).expect("a picture");
+    buffer.pixels().to_vec()
+}
+
+/// The first font has no Japanese letters, and the second one has them.
+#[test]
+fn letters_that_the_first_font_lacks_come_from_the_others() {
+    let read = |path: &str| std::fs::read(path).expect("a font for this test");
+    let first = || read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+    let second = || read("/usr/share/fonts/opentype/unifont/unifont_jp.otf");
+    let picture = |text: &str, fonts: Vec<Vec<u8>>, later: Option<Vec<u8>>| {
+        let (root, _) = build_ui::<(), _>(Label::new(text));
+        let mut host = MasonryHost::new(root, HostConfig::new(200, 50, fonts));
+        if let Some(font) = later {
+            host.register_font(font.into());
+        }
+        full_picture(&mut host, 200, 50)
+    };
+    for text in ["日本", "a 日本 b"] {
+        let boxes = picture(text, vec![first()], None);
+        let letters = picture(text, vec![first(), second()], None);
+        assert!(boxes != letters, "{text}: the second font is not used");
+        assert!(letters == picture(text, vec![first()], Some(second())));
+    }
+    // What the first one has stays as it was.
+    let latin = picture("abc", vec![first()], None);
+    assert!(latin == picture("abc", vec![first(), second()], None));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TaskCmd {
     Toggle(i64, bool),

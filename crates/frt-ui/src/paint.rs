@@ -10,7 +10,7 @@ use masonry_core::kurbo::{Affine, Line, RoundedRect, Stroke};
 pub use masonry_core::kurbo::{Point, Rect, Vec2};
 use masonry_core::peniko::Brush;
 pub use masonry_core::peniko::Color;
-use parley::fontique::{Collection, CollectionOptions, FallbackKey, Script, SourceCache};
+use parley::fontique::{Collection, CollectionOptions, FallbackKey, FamilyId, Script, SourceCache};
 use parley::{FontContext, FontWeight, GenericFamily, Layout, LayoutContext, StyleProperty};
 
 use crate::host::Font;
@@ -41,12 +41,23 @@ pub enum Mark {
     },
 }
 
-/// Whose letters a font may have. Those that the first font lacks come from the others.
-const SCRIPTS: [[u8; 4]; 16] = [
+/// Whose letters a font may have.
+const SCRIPTS: [[u8; 4]; 33] = [
     *b"Latn", *b"Grek", *b"Cyrl", *b"Arab", *b"Hebr", *b"Hani", *b"Hira", *b"Kana", *b"Hang",
-    *b"Thai", *b"Deva", *b"Beng", *b"Taml", *b"Geor", *b"Armn", *b"Zyyy",
+    *b"Bopo", *b"Thai", *b"Laoo", *b"Khmr", *b"Mymr", *b"Tibt", *b"Mong", *b"Deva", *b"Beng",
+    *b"Guru", *b"Gujr", *b"Orya", *b"Taml", *b"Telu", *b"Knda", *b"Mlym", *b"Sinh", *b"Geor",
+    *b"Armn", *b"Ethi", *b"Syrc", *b"Thaa", *b"Cher", *b"Zyyy",
 ];
 const END: &str = "…";
+
+/// Letters that the fonts before lack come from these ones.
+pub(crate) fn add_fallbacks(collection: &mut Collection, families: &[FamilyId]) {
+    collection.append_generic_families(GenericFamily::Emoji, families.iter().copied());
+    for script in SCRIPTS {
+        let key = FallbackKey::new(Script::from_bytes(script), None);
+        collection.append_fallbacks(key, families.iter().copied());
+    }
+}
 
 pub struct MarkPainter {
     fonts: FontContext,
@@ -68,11 +79,7 @@ impl MarkPainter {
                 collection
                     .append_generic_families(GenericFamily::SystemUi, families.iter().copied());
             }
-            collection.append_generic_families(GenericFamily::Emoji, families.iter().copied());
-            for script in SCRIPTS {
-                let key = FallbackKey::new(Script::from_bytes(script), None);
-                collection.append_fallbacks(key, families.iter().copied());
-            }
+            add_fallbacks(&mut collection, &families);
         }
         Self {
             fonts: FontContext {

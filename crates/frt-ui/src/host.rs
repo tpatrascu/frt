@@ -29,6 +29,7 @@ use masonry_core::layout::{LenReq, Length};
 use masonry_core::properties::Dimensions;
 
 use crate::mapped::Mapped;
+use crate::paint::add_fallbacks;
 
 /// Configuration for creating a headless [`MasonryHost`].
 #[derive(Debug, Clone)]
@@ -325,6 +326,17 @@ pub struct MasonryHost {
     touched: Vec<Rect>,
 }
 
+/// Masonry only registers a font, so that a style can name it. Ordinary text names none.
+fn add_font(root: &mut RenderRoot, any_widget: WidgetId, font: Font) {
+    let found = root.register_fonts(font.0);
+    let families: Vec<_> = found.into_iter().map(|(family, _)| family).collect();
+    // All text was told to measure itself again. That happens after this edit.
+    root.edit_widget(any_widget, |mut widget| {
+        let (fonts, _) = widget.ctx.text_contexts();
+        add_fallbacks(&mut fonts.collection, &families);
+    });
+}
+
 impl MasonryHost {
     /// Construct a new headless [`MasonryHost`] around `root_widget`.
     pub fn new(root_widget: NewWidget<impl Widget + ?Sized>, config: HostConfig) -> Self {
@@ -360,9 +372,8 @@ impl MasonryHost {
             options,
         );
 
-        // Register any additional in-memory fonts (e.g. CJK or emoji fallback fonts).
         for font in fonts {
-            root.register_fonts(font.0);
+            add_font(&mut root, content_root_id, font);
         }
 
         // Masonry 0.5 initializes every new WidgetState with `request_anim = true, needs_anim = true`.
@@ -392,9 +403,10 @@ impl MasonryHost {
         host
     }
 
-    /// Register an additional in-memory font blob at runtime.
+    /// Register an additional in-memory font blob at runtime. Text gets the letters from it that
+    /// the fonts before do not have.
     pub fn register_font(&mut self, font: Font) {
-        self.root.register_fonts(font.0);
+        add_font(&mut self.root, self.content_root_id, font);
         self.drain_raw_signals(false);
     }
 
