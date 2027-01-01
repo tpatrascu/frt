@@ -216,7 +216,7 @@ event News(tag, stream, last)        @coalesce
 
 1. **Begin with the open question** ([section 2](#2-what-was-checked-beforehand)): two devices behind two routers in network namespaces, one server outside. Is the address from `Welcome` enough for a direct connection? If not, iroh's own way with port 7842.
 2. **Who gets in:** connection keys on any registered list. A changed list also ends open connections.
-3. **Limits** per device from `iroh-relay`, plus our own per account, and 20 new connections per second and address.
+3. **Limits** per device from `iroh-relay`, plus our own per account, and 50 new connections per second and address, so that 1,000 devices behind one router are back within 30 s.
 4. **Sandbox of the sync service:** TCP only to ports that the broker has named for the servers of this user. Names are looked up by the broker, which hands over addresses. `frt-escape --sync` gets the new cases.
 5. **iroh's own servers** are never used. The test of Y3 that searches for `presets::N0` stays, and one more counts all addresses that are contacted.
 6. **Without UDP,** everything goes through the relay, also the mailbox, because the server is a device of its own relay.

@@ -104,11 +104,11 @@ sudo frt-server account remove <account> --config /etc/frt-server.conf
 
 **Messages** of the service: `journalctl -u frt-server`.
 
-**If more than 100 devices are behind one router,** or more than 200 use one account, add these two lines to the settings. Otherwise the server takes them for an attack:
+**Large teams:** a space with 1,000 devices, all behind one router, needs no other settings. With all of them connected, the server uses less than 300 MB of memory. If several large teams are behind one router, or one account has more than 1,000 devices, add these lines to the settings, with two connections for each device:
 
 ```text
-fair_use_max_conns_per_ip = 1000
-fair_use_max_open_connections = 1000
+fair_use_max_conns_per_ip = 4000
+fair_use_max_open_connections = 4000
 ```
 
 ### Monitoring

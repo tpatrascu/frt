@@ -8,6 +8,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 
+use frt_box::account::{DEFAULT_MAX_KEYS_PER_SPACE, OPEN_MAX_KEYS_PER_SPACE};
 use frt_box::{AccountLimits, RegistrationPolicy, validate_contact};
 
 /// Default UDP/TCP port for `frt-server`.
@@ -18,6 +19,10 @@ pub const DEFAULT_CONN_LOG_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Default per-account daily counter retention window: 30 days in seconds (D9).
 pub const DEFAULT_DAILY_COUNTER_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Connections for each device of a full space. When a router restarts, all devices behind it come
+/// back before the server notices that their old connections are gone.
+const CONNECTIONS_PER_DEVICE: u32 = 2;
 
 /// Per-account and per-IP fair-use limits (Phase B.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +55,9 @@ pub struct FairUseConfig {
     pub new_conns_per_ip_burst: u32,
     /// Maximum concurrent connections per client IP.
     pub max_conns_per_ip: u32,
+    /// Of these, how many may belong to devices that are on no list, or have not yet shown their key.
+    /// Without this smaller limit, one address could use up `max_unregistered_connections`.
+    pub max_strangers_per_ip: u32,
     /// Maximum total concurrent connections server-wide.
     pub max_total_connections: u32,
     /// Maximum concurrent anonymous/unregistered connections (for `CreateAccount` / `Register`).
@@ -65,16 +73,19 @@ impl Default for FairUseConfig {
             requests_burst: 250,
             bytes_per_sec: 20_000_000,
             bytes_burst: 20_000_000,
-            max_open_connections: 256,
+            max_open_connections: CONNECTIONS_PER_DEVICE * DEFAULT_MAX_KEYS_PER_SPACE,
             open_requests_per_sec: 100,
             open_requests_burst: 60,
             open_bytes_per_sec: 4_000_000,
             open_bytes_burst: 8_000_000,
-            open_max_open_connections: 32,
+            open_max_open_connections: CONNECTIONS_PER_DEVICE * OPEN_MAX_KEYS_PER_SPACE,
             max_in_flight_per_account: 16,
-            new_conns_per_ip_sec: 20,
-            new_conns_per_ip_burst: 40,
-            max_conns_per_ip: 128,
+            // A full space behind one router comes back within `MAX_RECONNECT_PAUSE_MS`, which is
+            // 33 per second on average.
+            new_conns_per_ip_sec: 50,
+            new_conns_per_ip_burst: 100,
+            max_conns_per_ip: CONNECTIONS_PER_DEVICE * DEFAULT_MAX_KEYS_PER_SPACE,
+            max_strangers_per_ip: 128,
             max_total_connections: 16_384,
             max_unregistered_connections: 256,
             max_concurrent_bidi_streams: 32,

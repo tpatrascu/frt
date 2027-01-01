@@ -21,7 +21,7 @@ use tokio::sync::{Notify, watch};
 use crate::config::ServerConfig;
 use crate::connlog::{ConnEvent, ConnEventKind};
 use crate::engine::{ShelfEngine, SideEffectSink, now_ms};
-use crate::fair::{FairUse, IpAcceptError};
+use crate::fair::{FairUse, IpAcceptError, IpConnGuard};
 use crate::watch::{Refusal, Refusals};
 use crate::wire::{self, FrameError};
 
@@ -262,12 +262,12 @@ pub async fn serve_endpoint(
                 let refusals_c = Arc::clone(&refusals);
                 let shutdown_c = shutdown.clone();
                 tokio::spawn(async move {
-                    let _ip_guard = ip_guard;
                     let Ok(conn) = incoming.await else {
                         return;
                     };
                     handle_connection(
-                        conn, peer_addr, engine_c, fair_c, registry_c, refusals_c, shutdown_c,
+                        conn, peer_addr, ip_guard, engine_c, fair_c, registry_c, refusals_c,
+                        shutdown_c,
                     )
                     .await;
                 });
@@ -279,9 +279,11 @@ pub async fn serve_endpoint(
     endpoint.close().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     conn: Connection,
     initial_peer_addr: SocketAddr,
+    mut ip_guard: IpConnGuard,
     engine: ShelfEngine,
     fair: FairUse,
     registry: Arc<ConnectionRegistry>,
@@ -296,6 +298,9 @@ async fn handle_connection(
         let guard = engine.bindings().read().unwrap();
         guard.accounts_for_key(conn_key)
     };
+    if !authorizing_accounts.is_empty() {
+        ip_guard.registered();
+    }
     let Some(_acct_conn_guard) = fair.try_acquire_account_conns(&authorizing_accounts) else {
         refusals.count(Refusal::ConnectionLimit);
         engine.record_conn_event(ConnEvent {

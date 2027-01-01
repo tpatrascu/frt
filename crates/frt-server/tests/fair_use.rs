@@ -7,7 +7,7 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use frt_box::{
@@ -17,6 +17,7 @@ use frt_box::{
 use frt_server::RunningServer;
 use frt_server::client::MailboxClient;
 use frt_server::config::{FairUseConfig, ServerConfig};
+use tokio::sync::watch;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -42,9 +43,6 @@ async fn open_connections_bucket_caps_account_a_without_affecting_account_b() {
     };
     cfg.fair_use = FairUseConfig {
         max_open_connections: 2,
-        new_conns_per_ip_sec: 100,
-        new_conns_per_ip_burst: 100,
-        max_conns_per_ip: 64,
         ..FairUseConfig::default()
     };
 
@@ -135,186 +133,169 @@ async fn open_connections_bucket_caps_account_a_without_affecting_account_b() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A server with the two accounts A and B, each with one space and one connected device.
+struct Shared {
+    dir: PathBuf,
+    server: RunningServer,
+    a: Arc<MailboxClient>,
+    b: MailboxClient,
+}
+
+const TAG_A: SpaceTag = SpaceTag([0x1a; 32]);
+const TAG_B: SpaceTag = SpaceTag([0x1b; 32]);
+
+fn stream(tag: SpaceTag) -> StreamRef {
+    StreamRef::numbered(StreamId::derive(tag, "env", &[1]))
+}
+
+impl Shared {
+    async fn start(name: &str) -> Self {
+        let dir = fresh_dir(name);
+        let mut cfg = ServerConfig {
+            data_dir: dir.clone(),
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            ..ServerConfig::default()
+        };
+        cfg.fair_use = FairUseConfig {
+            requests_per_sec: 120,
+            requests_burst: 20,
+            bytes_per_sec: 512_000,
+            bytes_burst: 64_000,
+            max_in_flight_per_account: 2,
+            ..FairUseConfig::default()
+        };
+        let server = RunningServer::start_in_process(&cfg).await.unwrap();
+        let a = Self::join(&server, 31, TAG_A).await;
+        let b = Self::join(&server, 32, TAG_B).await;
+        let put = b.put(TAG_B, stream(TAG_B), 1, vec![0x55; 1024]).await;
+        assert_eq!(put.unwrap(), PutOutcome::Ok);
+        Self {
+            dir,
+            server,
+            a: Arc::new(a),
+            b,
+        }
+    }
+
+    async fn join(server: &RunningServer, seed: u8, tag: SpaceTag) -> MailboxClient {
+        let account = AccountSecret::from_seed([seed; 32]);
+        server
+            .engine
+            .add_account(account.public(), None, AccountLimits::default())
+            .await
+            .unwrap();
+        let device = ConnectionSecret::from_seed([seed + 10; 32]);
+        let other = ConnectionSecret::from_seed([seed + 20; 32]);
+        let client = MailboxClient::connect(&device, server.server_key, server.bound_addr)
+            .await
+            .unwrap();
+        let keys = vec![device.public(), other.public()];
+        let list = SpaceList::sign(&account, tag, 1, keys, None).unwrap();
+        assert_eq!(client.register(list).await.unwrap(), RegisterOutcome::Ok);
+        client
+    }
+
+    async fn stop(self) {
+        drop((self.a, self.b));
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What account A does during a round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flood {
+    Nothing,
+    /// The same flood against a server of its own.
+    Elsewhere,
+    Here,
+}
+
+const KINDS: [Flood; 3] = [Flood::Nothing, Flood::Elsewhere, Flood::Here];
+/// Rounds of each kind.
+const ROUNDS: usize = 24;
+const CALLS_PER_ROUND: usize = 25;
+
+fn median(mut latencies: Vec<Duration>) -> Duration {
+    latencies.sort_unstable();
+    latencies[latencies.len() / 2]
+}
+
+/// The slowdown that comes from sharing a server. The flood and the test itself also need this
+/// computer, and that slows B down by more than 10% as soon as other programs keep it busy. So B is
+/// compared with itself while the same flood goes to another server.
+///
+/// The rounds are short and take turns, so whatever else runs here meets all kinds alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn account_a_saturating_its_share_does_not_slow_down_account_b_over_10_percent() {
-    let dir = fresh_dir("isolation");
-    let mut cfg = ServerConfig {
-        data_dir: dir.clone(),
-        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port: 0,
-        ..ServerConfig::default()
-    };
-    cfg.fair_use = FairUseConfig {
-        requests_per_sec: 120,
-        requests_burst: 20,
-        bytes_per_sec: 512_000,
-        bytes_burst: 64_000,
-        max_open_connections: 16,
-        max_in_flight_per_account: 2,
-        new_conns_per_ip_sec: 100,
-        new_conns_per_ip_burst: 100,
-        max_conns_per_ip: 64,
-        ..FairUseConfig::default()
-    };
+    let here = Shared::start("here").await;
+    let elsewhere = Shared::start("elsewhere").await;
 
-    let server = RunningServer::start_in_process(&cfg).await.unwrap();
-    let acct_a = AccountSecret::from_seed([31; 32]);
-    let acct_b = AccountSecret::from_seed([32; 32]);
-    server
-        .engine
-        .add_account(acct_a.public(), None, AccountLimits::default())
-        .await
-        .unwrap();
-    server
-        .engine
-        .add_account(acct_b.public(), None, AccountLimits::default())
-        .await
-        .unwrap();
-
-    let a_dev1 = ConnectionSecret::from_seed([41; 32]);
-    let a_dev2 = ConnectionSecret::from_seed([42; 32]);
-    let b_dev1 = ConnectionSecret::from_seed([51; 32]);
-    let b_dev2 = ConnectionSecret::from_seed([52; 32]);
-
-    let tag_a = SpaceTag([0x1a; 32]);
-    let tag_b = SpaceTag([0x1b; 32]);
-    let stream_a = StreamRef::numbered(StreamId::derive(tag_a, "env", &[1]));
-    let stream_b = StreamRef::numbered(StreamId::derive(tag_b, "env", &[1]));
-
-    let ca = Arc::new(
-        MailboxClient::connect(&a_dev1, server.server_key, server.bound_addr)
-            .await
-            .unwrap(),
-    );
-    let cb = Arc::new(
-        MailboxClient::connect(&b_dev1, server.server_key, server.bound_addr)
-            .await
-            .unwrap(),
-    );
-
-    assert_eq!(
-        ca.register(
-            SpaceList::sign(
-                &acct_a,
-                tag_a,
-                1,
-                vec![a_dev1.public(), a_dev2.public()],
-                None
-            )
-            .unwrap()
-        )
-        .await
-        .unwrap(),
-        RegisterOutcome::Ok
-    );
-    assert_eq!(
-        cb.register(
-            SpaceList::sign(
-                &acct_b,
-                tag_b,
-                1,
-                vec![b_dev1.public(), b_dev2.public()],
-                None
-            )
-            .unwrap()
-        )
-        .await
-        .unwrap(),
-        RegisterOutcome::Ok
-    );
-
-    // Seed a piece for Account B to fetch during its steady workload.
-    assert_eq!(
-        cb.put(tag_b, stream_b, 1, vec![0x55; 1024]).await.unwrap(),
-        PutOutcome::Ok
-    );
-
-    // Warm up QUIC + tokio paths.
-    for _ in 0..10 {
-        assert!(matches!(
-            cb.get(tag_b, stream_b, 1, 4096).await.unwrap(),
-            GetOutcome::Pieces(_)
-        ));
-    }
-
-    // Measure Account B's baseline p50 / total elapsed time for 60 steady `Get` calls (within its
-    // 120 req/s share, paced gently every 12 ms so B never hits its own bucket).
-    let measure_b = |client: Arc<MailboxClient>| async move {
-        let mut latencies = Vec::with_capacity(60);
-        for _ in 0..60 {
-            let t0 = Instant::now();
-            let res = client.get(tag_b, stream_b, 1, 4096).await.unwrap();
-            let dt = t0.elapsed();
-            assert!(matches!(res, GetOutcome::Pieces(ref v) if v.len() == 1));
-            latencies.push(dt);
-            tokio::time::sleep(Duration::from_millis(12)).await;
-        }
-        latencies.sort_unstable();
-        latencies[latencies.len() / 2]
-    };
-
-    let baseline_median = measure_b(Arc::clone(&cb)).await;
-
-    // Now unleash Account A flooding at full blast across 4 concurrent tasks trying to exhaust
-    // 100% of its request, traffic, and in-flight shares!
-    let stop_a = Arc::new(AtomicBool::new(false));
-    let a_ok = Arc::new(AtomicU64::new(0));
-    let a_limited = Arc::new(AtomicU64::new(0));
+    // Account A tries to use up its requests, traffic and calls in flight with 4 tasks.
+    let (flood, _) = watch::channel(Flood::Nothing);
     let mut flooders = Vec::new();
-    for worker in 0..4u64 {
-        let client = Arc::clone(&ca);
-        let stop = Arc::clone(&stop_a);
-        let ok_cnt = Arc::clone(&a_ok);
-        let lim_cnt = Arc::clone(&a_limited);
-        flooders.push(tokio::spawn(async move {
-            let mut seq = worker * 10_000 + 1;
-            let payload = vec![0xaa; 8 * 1024];
-            while !stop.load(Ordering::Relaxed) {
-                match client.put(tag_a, stream_a, seq, payload.clone()).await {
-                    Ok(PutOutcome::Ok) => {
-                        ok_cnt.fetch_add(1, Ordering::Relaxed);
-                        seq += 1;
+    for (place, client) in [(Flood::Here, &here.a), (Flood::Elsewhere, &elsewhere.a)] {
+        for worker in 0..4u64 {
+            let client = Arc::clone(client);
+            let mut flood = flood.subscribe();
+            flooders.push(tokio::spawn(async move {
+                let (mut saved, mut limited) = (0u64, 0u64);
+                let payload = vec![0xaa; 8 * 1024];
+                while flood.wait_for(|f| *f == place).await.is_ok() {
+                    let number = worker * 10_000 + saved + 1;
+                    let put = client.put(TAG_A, stream(TAG_A), number, payload.clone());
+                    match put.await.unwrap() {
+                        PutOutcome::Ok => saved += 1,
+                        PutOutcome::RateLimited => limited += 1,
+                        other => panic!("account A: {other:?}"),
                     }
-                    Ok(PutOutcome::RateLimited) => {
-                        lim_cnt.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => break,
                 }
+                (place, saved, limited)
+            }));
+        }
+    }
+
+    // Account B stays within its own share.
+    let mut latencies: [Vec<Duration>; 3] = Default::default();
+    for round in 0..ROUNDS {
+        for turn in 0..KINDS.len() {
+            // Each kind comes first, second and last equally often.
+            let kind = (round + turn) % KINDS.len();
+            flood.send_replace(KINDS[kind]);
+            // Until account A has used up its share, or its last calls are over.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for _ in 0..CALLS_PER_ROUND {
+                let asked = Instant::now();
+                let got = here.b.get(TAG_B, stream(TAG_B), 1, 4096).await.unwrap();
+                latencies[kind].push(asked.elapsed());
+                assert!(matches!(got, GetOutcome::Pieces(ref v) if v.len() == 1));
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }));
+        }
+    }
+    // `wait_for` still returns the last value after the end of the sender.
+    flood.send_replace(Flood::Nothing);
+    drop(flood);
+    for flooder in flooders {
+        let (place, saved, limited) = flooder.await.unwrap();
+        assert!(
+            saved > 0 && limited > 0,
+            "account A did not use up its share: {place:?}, {saved} saved, {limited} refused"
+        );
     }
 
-    // Let Account A saturate its buckets before measuring Account B.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    let under_load_median = measure_b(Arc::clone(&cb)).await;
-
-    stop_a.store(true, Ordering::Relaxed);
-    for h in flooders {
-        let _ = h.await;
-    }
-
-    let ok_a = a_ok.load(Ordering::Relaxed);
-    let lim_a = a_limited.load(Ordering::Relaxed);
-    eprintln!(
-        "fair-use measurement: B baseline_p50={baseline_median:?}, B under_A_load_p50={under_load_median:?}, A ok={ok_a}, A rate_limited={lim_a}"
+    let [nothing, elsewhere_too, shared] = latencies.map(median);
+    let slowdown = |before: Duration| (shared.as_secs_f64() / before.as_secs_f64() - 1.0) * 100.0;
+    let report = format!(
+        "B needs {shared:?} while A floods the same server, {elsewhere_too:?} while it floods \
+         another one ({:+.1}%), and {nothing:?} without a flood ({:+.1}%)",
+        slowdown(elsewhere_too),
+        slowdown(nothing)
     );
-    assert!(ok_a > 0, "Account A should have used its share");
-    assert!(
-        lim_a > 0,
-        "Account A flood should have tripped its fair-use rate limit"
-    );
+    println!("{report}");
+    assert!(slowdown(elsewhere_too) <= 10.0, "{report}");
 
-    // Check <= 10% slowdown (allow tiny 200 µs floor for sub-millisecond loopback timer jitter).
-    let max_allowed = baseline_median
-        .mul_f64(1.10)
-        .max(baseline_median + Duration::from_micros(250));
-    assert!(
-        under_load_median <= max_allowed,
-        "Account B slowed down by more than 10%: baseline={baseline_median:?}, under_load={under_load_median:?}, max_allowed={max_allowed:?}"
-    );
-
-    drop(ca);
-    drop(cb);
-    server.shutdown().await;
-    let _ = fs::remove_dir_all(&dir);
+    here.stop().await;
+    elsewhere.stop().await;
 }

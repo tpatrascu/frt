@@ -129,6 +129,8 @@ struct AccountBuckets {
 struct IpState {
     new_conns: RateBucket,
     open_connections: u32,
+    /// Of these, the ones that have not shown a key that is on a list.
+    strangers: u32,
 }
 
 struct FairUseInner {
@@ -159,6 +161,19 @@ pub enum IpAcceptError {
 pub struct IpConnGuard {
     fair: FairUse,
     ip_key: IpBucketKey,
+    stranger: bool,
+}
+
+impl IpConnGuard {
+    /// The device has proved a key that is on a list, so it no longer counts as a stranger.
+    pub fn registered(&mut self) {
+        if std::mem::take(&mut self.stranger) {
+            let mut inner = self.fair.inner.lock().unwrap();
+            if let Some(st) = inner.ips.get_mut(&self.ip_key) {
+                st.strangers = st.strangers.saturating_sub(1);
+            }
+        }
+    }
 }
 
 impl Drop for IpConnGuard {
@@ -167,6 +182,9 @@ impl Drop for IpConnGuard {
         inner.total_connections = inner.total_connections.saturating_sub(1);
         if let Some(st) = inner.ips.get_mut(&self.ip_key) {
             st.open_connections = st.open_connections.saturating_sub(1);
+            if self.stranger {
+                st.strangers = st.strangers.saturating_sub(1);
+            }
         }
     }
 }
@@ -237,9 +255,12 @@ impl FairUse {
         let state = inner.ips.entry(ip_key).or_insert_with(|| IpState {
             new_conns: RateBucket::new(rate, burst, now),
             open_connections: 0,
+            strangers: 0,
         });
 
-        if state.open_connections >= self.cfg.max_conns_per_ip {
+        if state.open_connections >= self.cfg.max_conns_per_ip
+            || state.strangers >= self.cfg.max_strangers_per_ip
+        {
             return Err(IpAcceptError::IpCapReached);
         }
         if state.new_conns.try_take(1, rate, burst, now).is_err() {
@@ -247,11 +268,13 @@ impl FairUse {
         }
 
         state.open_connections += 1;
+        state.strangers += 1;
         inner.total_connections += 1;
 
         Ok(IpConnGuard {
             fair: self.clone(),
             ip_key,
+            stranger: true,
         })
     }
 
@@ -535,5 +558,35 @@ mod tests {
             fair.try_accept_ip(ip),
             Err(IpAcceptError::RateLimited)
         ));
+    }
+
+    #[test]
+    fn strangers_cannot_take_the_connections_of_a_team_behind_the_same_router() {
+        let cfg = FairUseConfig {
+            max_conns_per_ip: 4,
+            max_strangers_per_ip: 2,
+            ..FairUseConfig::default()
+        };
+        let fair = FairUse::new(cfg);
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let mut team = Vec::new();
+        for _ in 0..2 {
+            let mut device = fair.try_accept_ip(ip).unwrap();
+            device.registered();
+            device.registered();
+            team.push(device);
+        }
+        let stranger = fair.try_accept_ip(ip).unwrap();
+        let _second = fair.try_accept_ip(ip).unwrap();
+        // The limit of the address is reached.
+        assert!(fair.try_accept_ip(ip).is_err());
+        // A device leaves, but its place is not for a third stranger.
+        team.pop();
+        assert!(matches!(
+            fair.try_accept_ip(ip),
+            Err(IpAcceptError::IpCapReached)
+        ));
+        drop(stranger);
+        fair.try_accept_ip(ip).unwrap().registered();
     }
 }

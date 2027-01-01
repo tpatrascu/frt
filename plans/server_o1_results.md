@@ -99,7 +99,7 @@ Belongs to the [plan](server_o1_plan.md). Each phase adds a section.
 | The same with the container file | Pass, 12 s with the image of Debian already there. The firewall of this computer drops packets from containers to its own address, so the check ran on the computer itself, through the published port |
 | Update while 100 devices are writing (`tests/operation.rs`, debug build) | Pass. 7,848 confirmed pieces, and all were there. The server was away for 2.8 s, all devices were back after 30.1 s, and none was refused for coming too early |
 | `frt-server` and `frt-box` tests, with the 200 `SIGKILL`s of B | Pass |
-| Fair use of B, three times alone | Pass. Eight runs directly after a long build passed 7 times and once had 11.4% instead of 10%, with 0% on average. The test takes only 60 samples |
+| Fair use of B | The test sometimes failed on a busy computer. Corrected afterwards, see below |
 | Workspace tests, 3,000 `net` and 2,000 `world` runs with the new fdb | Pass before phase E, which changes nothing that they use. Tests with time limits failed next to eight other programs, and passed alone |
 | `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Clean, and both still without `frt-box` |
 
@@ -107,9 +107,32 @@ Belongs to the [plan](server_o1_plan.md). Each phase adds a section.
 
 **Not checked:** a rented computer and a real router, which belong to phase G, `podman`, and anything from a real device, because that is phase C.
 
+### Corrected after phase E
+
+**Limits of connections.** With the first defaults, the server accepted 128 of 1,000 devices behind one router, although a space may have 1,000.
+
+| Limit | Before | Now | Reason |
+| --- | --- | --- | --- |
+| Connections of one address | 128 | 2,000 | Two for each device of a full space. When a router restarts, its devices come back before the server notices that the old connections are gone |
+| Connections of one account | 256 | 2,000 | The same |
+| Connections of an account with open registration | 32 | 64 | The same, for its 32 devices per space |
+| New connections per second of one address | 20, at once 40 | 50, at once 100 | 1,000 devices that come back within 30 s are 33 per second |
+| Connections of one address from devices that are on no list | 128 | 128 | New as a limit of its own. Otherwise one address could take all 256 places for strangers, and nobody could register |
+
+`tests/large_team.rs` has 1,000 devices behind one address, with the settings of the download. All connect within 30 s, one change reaches all of them in about 2 s, and then all connect a second time while the first connections are still open. Nobody is refused. The server needs 0.1 MB for each connection, and 257 MB for 2,000 (debug build).
+
+**The test of fair use.** Few samples were not the reason. The test also measured how much of this computer the flood itself needs, and with four copies at once, B was up to 99% slower. The server was not the cause: a call that does not touch the database became slower in the same way. Now B is compared with itself while the same flood goes to a second server, in short rounds that take turns.
+
+| Check | Result |
+| --- | --- |
+| 15 runs: alone, four at once, and with all processors busy | Pass, from -7.4% to +5.7%. The limit is still 10%, now without the extra 0.25 ms that the old test allowed |
+| Planted mistake: reads wait for the writer, as in the first version of B | Found in 3 of 3 runs, +21% to +125% |
+
+What a flood costs on a real server, with the clients on other computers, remains for phase G.
+
 ### For the next phases (E)
 
 - **C: whoever removes a space does not always get the answer,** if their own device was on the list. The server ends its connection directly after the commit, and the answer can be lost with it. `check` uses a device that is not on the list. Devices should treat the end of the connection as an answer, and ask again.
-- **C: use `reconnect_pause_ms`** after each end of a connection. Without it, 100 devices behind one router come back at once, and the server accepts 20 per second from one address.
-- **D or G: the limits of connections are too small for a large team.** One address may have 128 connections and one account 256, but a space may have 1,000 devices. Both can be set, and the page says how. Phase G should measure what the defaults can be.
+- **C: use `reconnect_pause_ms`** after each end of a connection. Without it, all devices behind one router come back at once, and the server accepts 50 per second from one address.
+- **D or G: a change in a space with 1,000 devices is more calls than an account may make at once** (250, then 500 per second). In the test below, 999 devices made 1,740 calls for one change, and all had it after 1.7 s. `Done` comes on top. Phase G should measure this with several changes per second.
 - **D: TCP on the same port** for the relay. The service and the container then need it too, and the page has to name it for the firewall.
