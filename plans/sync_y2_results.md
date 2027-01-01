@@ -193,11 +193,14 @@ An own change on the 10M-row database takes **3.90–4.27 ms** (nearly identical
 | 10,000 missed, 0 own | **500 / envelope** | **1.6 s** | 1.5 s | **6,373 / 6,622 entries/s** | 93.6 ms | 44 | 1.91 MB |
 | 10,000 missed, 100 own | **500 / envelope** | **1.9 s** | 1.8 s | **5,346 / 5,614 entries/s** | 118.4 ms | 50 | 1.93 MB |
 | 10,000 missed, 1,000 own | **500 / envelope** | **2.5 s** | 2.3 s | **3,976 / 4,263 entries/s** | 125.3 ms | 56 | 2.09 MB |
-| 10,000 missed, 0 own | 1 / envelope | 3.2 s | 3.1 s | 3,119 / 3,201 entries/s | 169.8 ms | 44 | 4.13 MB |
+| 10,000 missed, 0 own | 500 / envelope (measured again, see below) | 1.0 s | 1.0 s | 9,954 / 10,364 entries/s | 52.3 ms | 44 | 1.91 MB |
+| 10,000 missed, 0 own | **1 / envelope** (measured again, see below) | 3.9–4.5 s | 3.8–4.4 s | **2,212–2,541 / 2,271–2,608 entries/s** | 264–294 ms | 44 | 7.07 MB |
 | 0 missed, 1,000 own | batched | 206.6 ms | 89.9 ms | — | 45.3 ms | 15 | 226 KB |
 | 0 missed, 10,000 own | batched | 4.6 s | 3.5 s | — | 278.6 ms | 123 | 1.86 MB |
 
-Batching 500 changes per `Envelope` **doubles** catch-up throughput (6,373 vs 3,119 entries/s) and **cuts wire bytes by 54 %** (1.91 MB vs 4.13 MB), directly validating [section 4 of the spec](../specs/frt_sync.md#4-keys).
+Batching 500 changes per `Envelope` makes catching up about **four times as fast** (9,954 vs 2,212–2,541 entries/s) and **cuts wire bytes by 73 %** (1.91 MB vs 7.07 MB), which confirms [section 4 of the spec](../specs/frt_sync.md#4-keys).
+
+The last two rows were measured again on 2027-01-01, one after the other, on this VM with a load of 6 to 8. The first measurement of one change per envelope (3,119 entries/s and 4.13 MB) was wrong: the home got all changes in one message and put them into common order batches, so the device never had a batch for each change. The other rows are still the old ones.
 
 **Largest allowed changes & storage overhead (100,000 tasks):**
 

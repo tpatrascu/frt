@@ -744,7 +744,7 @@ Without a limit:
 
 **Four of these need care:**
 
-- **Catching up is close to its limit.** Each change was saved by itself, so each is an envelope of its own. That is the slowest case: Y2 measured 3,119 per second for it without a network, and 6,373 with 500 changes per envelope. While an app writes every 10 ms, it was only 1,462 and 1,752 per second. The limit is meant for catching up alone, because an app that writes has a limit of its own.
+- **Catching up is close to its limit.** Each change was saved by itself, so each is an envelope of its own. That is the slowest case: without a network, Y2 measured [2,212 to 2,541 per second](sync_y2_results.md#3-catch-up-after-10000-entries-batched-500envelope-vs-unbatched-1envelope) for it, and four times as many with 500 changes per envelope. While an app writes every 10 ms, it was only 1,462 and 1,752 per second. The limit is meant for catching up alone, because an app that writes has a limit of its own.
 - **Battery is even closer to its limit,** with one partner that saves energy as well. More devices in the network that announce themselves would exceed it, see the [known issues](known_issues.md).
 - **Sleep is only imitated.** The service recognizes sleep by a clock of the kernel that differs only after real sleep. In a frozen pod it only sees that others are silent. So what it does after real sleep ran in no test with two devices.
 - **The pods have no internet.** "With a way out" means only that they have a default route.

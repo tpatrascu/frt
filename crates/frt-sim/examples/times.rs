@@ -31,7 +31,7 @@ use frt_sync::join::{
 };
 use frt_sync::limits::FloodConfig;
 use frt_sync::message::{Changes, Entries, Have, KeyWrap, Message, WireMessage};
-use frt_sync::ordered::Member;
+use frt_sync::ordered::{Member, OrderSigRecord, decode_order_sig};
 use frt_sync::schema::{ColumnNo, ColumnType, MAX_CHANGE_ROW_BYTES, Schema};
 use frt_sync::tx::{Limit, Records, Tx};
 use frt_sync::tx_fdb::{FdbStore, row_from_fdb};
@@ -504,7 +504,8 @@ fn absent(setup: &Setup) -> Result<()> {
     absent_with_batch_size(setup, 500, &[0, 100, 1_000])
 }
 
-/// A device returns after 10,000 entries sent 1 per envelope (to compare against 500/envelope).
+/// The same with 10,000 changes that were saved one by one while everybody was connected. So each has
+/// an envelope and an `OrderBatch` of its own. This is the slowest case, and the usual one.
 fn absent_single(setup: &Setup) -> Result<()> {
     absent_with_batch_size(setup, 1, &[0])
 }
@@ -514,59 +515,45 @@ fn absent_with_batch_size(setup: &Setup, batch_size: u64, own_counts: &[u64]) ->
     let tag = space_tag(&k.epoch_key, SPACE);
     let batches = 10_000 / batch_size;
     for &own in own_counts {
-        let home = Device::new(setup, k.home, true)?;
+        // With a batch for each entry, the home would wait for the disk 10,000 times. What it has
+        // does not depend on that.
+        let home = Device::new(setup, k.home, batch_size > 1)?;
         let mut home_session = session_for(&home);
-        // Load home's log (unsynced during fixture build would distort nothing, but we keep
-        // sync=true to match Y1; for batch_size=1 pack 500 single-item envelopes per Changes
-        // message so home creates 10,000 separate envelopes and 10,000 OrderBatches cleanly).
-        if batch_size == 1 {
-            let mut n = 0u64;
-            while n < 10_000 {
-                let mut envs = Vec::with_capacity(500);
-                for _ in 0..500 {
-                    let item = LogPayload::Data(setup.rename(2_000 + n)?).encode();
-                    let env =
-                        Envelope::seal(SPACE, 1, &k.epoch_key, &k.other_secret, n + 1, &[item])?;
-                    envs.push(env);
-                    n += 1;
-                }
-                let wire = WireMessage::sign(
-                    &k.other_secret,
-                    Message::Changes(Changes {
-                        space_tag: tag,
-                        envelopes: envs,
-                    }),
-                );
-                home_session.handle(&mut home.store.space(SPACE), &wire)?;
-            }
-        } else {
-            for part in 0..batches {
-                let items: Vec<Vec<u8>> = (part * batch_size..(part + 1) * batch_size)
-                    .map(|n| Ok(LogPayload::Data(setup.rename(2_000 + n)?).encode()))
-                    .collect::<Result<Vec<_>>>()?;
-                let env = Envelope::seal(
-                    SPACE,
-                    1,
-                    &k.epoch_key,
-                    &k.other_secret,
-                    part * batch_size + 1,
-                    &items,
-                )?;
-                let wire = WireMessage::sign(
-                    &k.other_secret,
-                    Message::Changes(Changes {
-                        space_tag: tag,
-                        envelopes: vec![env],
-                    }),
-                );
-                home_session.handle(&mut home.store.space(SPACE), &wire)?;
-            }
+        for part in 0..batches {
+            let items: Vec<Vec<u8>> = (part * batch_size..(part + 1) * batch_size)
+                .map(|n| Ok(LogPayload::Data(setup.rename(2_000 + n)?).encode()))
+                .collect::<Result<Vec<_>>>()?;
+            let env = Envelope::seal(
+                SPACE,
+                1,
+                &k.epoch_key,
+                &k.other_secret,
+                part * batch_size + 1,
+                &items,
+            )?;
+            let wire = WireMessage::sign(
+                &k.other_secret,
+                Message::Changes(Changes {
+                    space_tag: tag,
+                    envelopes: vec![env],
+                }),
+            );
+            home_session.handle(&mut home.store.space(SPACE), &wire)?;
         }
+        let mut heads = 0;
+        for entry in home.store.space(SPACE).log(1, Limit::NONE)? {
+            let proof = entry.order_sig.expect("the home signs all entries");
+            heads += u64::from(matches!(
+                decode_order_sig(&proof)?,
+                OrderSigRecord::Batch(_)
+            ));
+        }
+        assert_eq!(heads, batches, "the log has other batches than intended");
         let device = Device::new(setup, k.device, true)?;
         for n in 0..own {
             device.local(&setup.vote(n)?)?;
         }
-        println!("absent ({batch_size}/envelope): 10,000 entries, {own} own changes");
+        println!("absent ({batch_size}/batch): 10,000 entries, {own} own changes");
         let (wall, dev_time, _) = exchange(&home, &device)?;
         println!(
             "  throughput: {:.0} entries/s wall, {:.0} entries/s device",
