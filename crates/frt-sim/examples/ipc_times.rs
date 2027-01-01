@@ -3,13 +3,17 @@
 //! Run on an idle machine:
 //!   cargo run --locked --release -p frt-sim --example ipc_times
 //!
+//! `--quick` takes less time, and `--hostile` runs only part 4.
+//!
 //! Measures across real OS processes (never in-process shortcuts):
 //! 1. Control round trip (256 B): back-to-back, after 2 ms idle, after 16 ms idle (median & p99).
 //! 2. Region write + zero-copy Arrow read (`BatchDesc` with `Utf8View`, numbers, bools, weights):
 //!    64 KiB and 1 MiB, new vs reused region, with vs without `MAP_POPULATE`.
 //! 3. Sealed buffer round trip: 64 KiB, 1 MiB, 4 MiB (allocate, fill, unmap, seal, read in place).
-//! 4. 20 concurrent apps on one service `epoll` thread: 19 honest apps while 1 hostile app floods
-//!    calls, stalls reading, and holds regions (median, p99, longest latency of honest apps).
+//! 4. 20 concurrent apps on one service `epoll` thread: 19 honest apps while 1 hostile app holds
+//!    regions and floods the service from several threads without any pause, once with calls and
+//!    once with `Cancel` for a call that is over. Others reconnect all the time and never read
+//!    (median, p99, longest latency of honest apps).
 //! 5. Idle wakeups: 60 s with 20 open idle channels (CPU time and voluntary context switches).
 
 use std::collections::{BTreeMap, HashMap};
@@ -17,8 +21,8 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow_array::builder::StringViewBuilder;
@@ -28,8 +32,8 @@ use frt_ipc::handle::{Handle, HandleSet};
 use frt_ipc::{
     AppLoop, BatchDesc, BatchId, BufferFd, BufferId, BufferPool, ChannelId, ChannelMode,
     ChannelPair, ClientTransport, Encoder, Error, FrameHeader, IncomingCall, RecvOutcome,
-    RegionError, RegionFd, RegionId, RegionMap, RegionPool, ServiceConfig, ServiceContext,
-    ServiceHandler, ServiceLoop, Socket, WritableBuffer, decode, pack_record_batch,
+    RegionError, RegionFd, RegionId, RegionMap, RegionPool, SendError, ServiceConfig,
+    ServiceContext, ServiceHandler, ServiceLoop, Socket, WritableBuffer, decode, pack_record_batch,
     unpack_record_batch,
 };
 
@@ -639,8 +643,38 @@ fn child_honest_load() {
     app.shutdown();
 }
 
+/// Wait for the next frame. Panics if the service has closed the channel.
+fn next_frame(sock: &Socket) -> FrameHeader {
+    loop {
+        match sock.recv_frame() {
+            Ok(RecvOutcome::Frame(frame)) => return frame.header,
+            Ok(RecvOutcome::WouldBlock) => std::thread::sleep(Duration::from_micros(50)),
+            other => panic!("the service does not answer: {other:?}"),
+        }
+    }
+}
+
+/// Returns whether the frame is on its way. Panics if the service has closed the channel, because
+/// then the measurement is worth nothing.
+fn flood_frame(sock: &Socket, header: FrameHeader) -> bool {
+    match sock.send_frame(header, &[], &[]) {
+        Ok(()) => true,
+        Err(SendError::WouldBlock) => {
+            std::thread::yield_now();
+            false
+        }
+        Err(err) => panic!("the flood has ended early: {err:?}"),
+    }
+}
+
+/// How many threads of the hostile app send.
+const FLOOD_THREADS: usize = 4;
+
+/// `ENV_ARG` is the kind of the flood and its time in milliseconds.
 fn child_hostile_load() {
-    let mode = std::env::var(ENV_ARG).unwrap();
+    let arg = std::env::var(ENV_ARG).unwrap();
+    let (mode, ms) = arg.split_once(':').unwrap();
+    let time = Duration::from_millis(ms.parse().unwrap());
     let sock = inherited_socket();
     // Raw handshake
     let hello = frt_ipc::Hello {
@@ -649,64 +683,160 @@ fn child_hostile_load() {
     .encode()
     .unwrap();
     sock.send_frame(FrameHeader::hello(), &hello, &[]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if matches!(sock.recv_frame(), Ok(RecvOutcome::Frame(_))) {
-            break;
+    next_frame(&sock);
+
+    if mode == "never_read" {
+        // Until the service closes the channel, because more than 1 MiB of replies wait.
+        for cid in 1.. {
+            let call = FrameHeader::call(M_BIG_REPLY, cid, 0, 0);
+            if let Err(SendError::Closed | SendError::Io(_)) = sock.send_frame(call, &[], &[]) {
+                return;
+            }
         }
-        std::thread::sleep(Duration::from_micros(100));
     }
 
-    match mode.as_str() {
-        "flood_stall" => {
-            // Flood 120 big-reply calls without reading -> hits 33rd-call Busy & >1 MiB overflow!
-            for cid in 1..=120u32 {
-                if sock
-                    .send_frame(FrameHeader::call(M_BIG_REPLY, cid, 0, 0), &[], &[])
-                    .is_err()
-                {
+    // Hold all regions that an app can get.
+    const REGIONS: u32 = 40;
+    let mut held = Vec::new();
+    for cid in 1..=REGIONS {
+        sock.send_frame(FrameHeader::call(M_ALLOC_REGION_HOLD, cid, 0, 0), &[], &[])
+            .unwrap();
+        loop {
+            match sock.recv_frame().unwrap() {
+                RecvOutcome::Frame(frame) => {
+                    held.push(frame.handles);
                     break;
                 }
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        "region_and_busy" => {
-            // Hold regions past 64 MiB AND keep blasting calls!
-            let mut held_fds = Vec::new();
-            for cid in 1..=60u32 {
-                let _ =
-                    sock.send_frame(FrameHeader::call(M_ALLOC_REGION_HOLD, cid, 0, 0), &[], &[]);
-                let dl = Instant::now() + Duration::from_millis(200);
-                while Instant::now() < dl {
-                    match sock.recv_frame() {
-                        Ok(RecvOutcome::Frame(f)) => {
-                            held_fds.push(f.handles);
-                            break;
-                        }
-                        Ok(RecvOutcome::WouldBlock) => {
-                            std::thread::sleep(Duration::from_micros(50))
-                        }
-                        _ => return,
-                    }
-                }
-            }
-            // Hold the 64 MiB of regions for 2.5s while blasting 40-call bursts without reading!
-            for burst in 0..5u32 {
-                for j in 1..=40u32 {
-                    let cid = 100 + burst * 40 + j;
-                    if sock
-                        .send_frame(FrameHeader::call(M_ECHO, cid, 0, 0), b"flood", &[])
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(400));
+                RecvOutcome::WouldBlock => std::thread::sleep(Duration::from_micros(50)),
+                other => panic!("no region: {other:?}"),
             }
         }
-        _ => {}
     }
+
+    let end = Instant::now() + time;
+    let (sent, answered) = (AtomicU64::new(0), AtomicU64::new(0));
+    let last = Mutex::new(REGIONS);
+    let senders = AtomicU32::new(FLOOD_THREADS as u32);
+    std::thread::scope(|scope| {
+        for _ in 0..FLOOD_THREADS {
+            scope.spawn(|| {
+                while Instant::now() < end {
+                    let is_sent = if mode == "late_cancel" {
+                        // These calls are over. Nothing comes back, and the channel stays open.
+                        flood_frame(&sock, FrameHeader::cancel(1))
+                    } else {
+                        // The numbers have to arrive in their order.
+                        let mut last = last.lock().unwrap();
+                        let is_sent =
+                            flood_frame(&sock, FrameHeader::call(M_ECHO, *last + 1, 0, 0));
+                        *last += u32::from(is_sent);
+                        is_sent
+                    };
+                    sent.fetch_add(u64::from(is_sent), Ordering::Relaxed);
+                }
+                senders.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+        // Whoever reads everything is never closed.
+        while senders.load(Ordering::Relaxed) > 0 {
+            match sock.recv_frame() {
+                Ok(RecvOutcome::Frame(_)) => {
+                    answered.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(RecvOutcome::WouldBlock) => std::thread::sleep(Duration::from_micros(20)),
+                other => panic!("the flood has ended early: {other:?}"),
+            }
+        }
+    });
+    assert_eq!(held.len(), REGIONS as usize);
+    println!("{} {}", sent.into_inner(), answered.into_inner());
+}
+
+/// 20 concurrent apps on one service epoll thread, 19 of them honest.
+fn run_hostile_benchmarks(quick: bool) {
+    let run_ms = if quick { 1000 } else { 3000 };
+    println!("\n## 4. 20 concurrent apps on one service epoll thread (19 honest + 1 hostile)");
+    for flood in ["calls", "late_cancel"] {
+        run_hostile_benchmark(flood, run_ms);
+    }
+}
+
+/// 19 honest apps, while another one floods the same service for the whole time, and more of them come
+/// that never read what they asked for.
+fn run_hostile_benchmark(flood: &str, run_ms: u64) {
+    let service = ServiceLoop::spawn(ServiceConfig::new(1), BenchService::new()).unwrap();
+    // It begins before the honest apps, and ends after them.
+    let flood_ms = run_ms + 2_000;
+    let (s_hog, a_hog) = ChannelPair::service_to_app().unwrap();
+    service.add_channel(s_hog, ChannelMode::ServiceToApp);
+    let arg = format!("{flood}:{flood_ms}");
+    let mut hog_child = spawn_child("hostile_load", &arg, &a_hog, true);
+    drop(a_hog);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let mut honest_children = Vec::with_capacity(19);
+    for _ in 0..19 {
+        let (s, a) = ChannelPair::service_to_app().unwrap();
+        service.add_channel(s, ChannelMode::ServiceToApp);
+        honest_children.push(spawn_child("honest_load", &run_ms.to_string(), &a, true));
+        drop(a);
+    }
+
+    let stop_waves = Arc::new(AtomicBool::new(false));
+    let stop_w = Arc::clone(&stop_waves);
+    let srv_handle = service.handle();
+    let wave_thread = std::thread::spawn(move || {
+        let mut waves = 0;
+        while !stop_w.load(Ordering::Relaxed) {
+            let (s, a) = ChannelPair::service_to_app().unwrap();
+            srv_handle.add_channel(s, ChannelMode::ServiceToApp);
+            let mut c = spawn_child("hostile_load", "never_read:0", &a, false);
+            drop(a);
+            assert!(c.wait().unwrap().success(), "a wave has failed");
+            waves += 1;
+        }
+        waves
+    });
+
+    let mut all_samples = Vec::new();
+    for child in honest_children {
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "honest load child failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Ok(ns) = line.trim().parse::<u64>() {
+                all_samples.push(Duration::from_nanos(ns));
+            }
+        }
+    }
+    let early = hog_child.try_wait().unwrap();
+    assert!(early.is_none(), "the flood has ended early: {early:?}");
+    stop_waves.store(true, Ordering::Relaxed);
+    let waves = wave_thread.join().unwrap();
+    let out = hog_child.wait_with_output().unwrap();
+    assert!(out.status.success(), "the hostile app has failed");
+    let counts = String::from_utf8_lossy(&out.stdout);
+    let (sent, answered) = counts.trim().split_once(' ').unwrap();
+    let per_sec = sent.parse::<u64>().unwrap() * 1_000 / flood_ms;
+    // Less would not be a flood. The honest apps together make about 8,000 calls.
+    assert!(per_sec > 20_000, "only {per_sec} frames per second");
+
+    all_samples.sort_unstable();
+    println!(
+        "  flood of {flood}: {per_sec} frames/s, {answered} answers, {waves} apps that never read, \
+         {} honest samples",
+        all_samples.len()
+    );
+    println!(
+        "  19 honest apps       median={:>10}  p99={:>10}  longest={:>10}",
+        fmt_us(percentile(&all_samples, 0.50)),
+        fmt_us(percentile(&all_samples, 0.99)),
+        fmt_us(*all_samples.last().unwrap()),
+    );
+    service.shutdown();
 }
 
 fn thread_usage_for_pid(pid: u32, skip_main: bool) -> BTreeMap<u32, (String, Duration, u64)> {
@@ -818,6 +948,9 @@ fn main() {
     let quick = args.iter().any(|a| a == "--quick");
 
     println!("# frt-ipc cross-process benchmarks (ipc_times)");
+    if args.iter().any(|a| a == "--hostile") {
+        return run_hostile_benchmarks(quick);
+    }
 
     // 1. Control round trip
     {
@@ -904,70 +1037,7 @@ fn main() {
         service.shutdown();
     }
 
-    // 4. 20 concurrent apps on one service epoll thread (19 honest + 1 hostile)
-    {
-        let service = ServiceLoop::spawn(ServiceConfig::new(1), BenchService::new()).unwrap();
-        let run_ms = if quick { 1000 } else { 3000 };
-
-        let mut honest_children = Vec::with_capacity(19);
-        for _ in 0..19 {
-            let (s, a) = ChannelPair::service_to_app().unwrap();
-            service.add_channel(s, ChannelMode::ServiceToApp);
-            honest_children.push(spawn_child("honest_load", &run_ms.to_string(), &a, true));
-            drop(a);
-        }
-
-        // Hostile app #20: holds 64 MiB regions + floods 40-call bursts + repeatedly reconnects to
-        // flood >1 MiB unread replies forcing overflow closes on the SAME service epoll thread!
-        let (s_hog, a_hog) = ChannelPair::service_to_app().unwrap();
-        service.add_channel(s_hog, ChannelMode::ServiceToApp);
-        let mut hog_child = spawn_child("hostile_load", "region_and_busy", &a_hog, false);
-        drop(a_hog);
-
-        let stop_waves = Arc::new(AtomicBool::new(false));
-        let stop_w = Arc::clone(&stop_waves);
-        let srv_handle = service.handle();
-        let wave_thread = std::thread::spawn(move || {
-            while !stop_w.load(Ordering::Relaxed) {
-                let (s, a) = ChannelPair::service_to_app().unwrap();
-                srv_handle.add_channel(s, ChannelMode::ServiceToApp);
-                let mut c = spawn_child("hostile_load", "flood_stall", &a, false);
-                drop(a);
-                let _ = c.wait();
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        });
-
-        let mut all_samples = Vec::new();
-        for child in honest_children {
-            let out = child.wait_with_output().unwrap();
-            assert!(
-                out.status.success(),
-                "honest load child failed: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(ns) = line.trim().parse::<u64>() {
-                    all_samples.push(Duration::from_nanos(ns));
-                }
-            }
-        }
-        stop_waves.store(true, Ordering::Relaxed);
-        let _ = hog_child.wait();
-        wave_thread.join().unwrap();
-        all_samples.sort_unstable();
-        println!(
-            "\n## 4. 20 concurrent apps on one service epoll thread (19 honest + 1 hostile, {} honest samples)",
-            all_samples.len()
-        );
-        println!(
-            "  19 honest apps       median={:>10}  p99={:>10}  longest={:>10}",
-            fmt_us(percentile(&all_samples, 0.50)),
-            fmt_us(percentile(&all_samples, 0.99)),
-            fmt_us(*all_samples.last().unwrap()),
-        );
-        service.shutdown();
-    }
+    run_hostile_benchmarks(quick);
 
     // 5. Idle wakeups (60 s default, 3 s under --quick)
     run_idle_benchmark(if quick { 3 } else { 60 });
