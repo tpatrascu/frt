@@ -939,6 +939,11 @@ fn taken_over(seed: u64) -> Result {
             stores.call(to, Call::Deliver(bytes))?;
         }
     }
+    // Otherwise, the last changes may still wait until others hear of them.
+    stores.pass(120 * SECOND);
+    for n in 0..MEMBERS {
+        stores.call(n, Call::Tick)?;
+    }
     for (n, store) in stores.all.iter_mut().enumerate() {
         let content = store.content(SPACE)?.ok_or("the space is gone")?;
         ensure(content.stopped.is_none(), || {
