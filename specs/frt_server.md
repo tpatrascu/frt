@@ -152,11 +152,12 @@ For an encrypted space, a team can instead make a server an ordinary **member** 
 
 | | |
 | --- | --- |
-| **Installation** | One program or container, a folder, a port for QUIC, and optionally a name with a certificate for the relay |
-| **First start** | Shows a code. An owner scans it, and it is entered in the space |
+| **Installation** | One program, a `systemd` service or a container, with a folder, a port for QUIC, and optionally a name with a certificate for the relay. [One page](../docs/server.md) explains it |
+| **First start** | Shows a code. An owner scans it, and it is entered in the space. A service shows none, because its output is kept in a log: `frt-server account new` creates one. `frt-server check` tests a server from another computer |
 | **Backup** | Mailbox: not needed, devices have everything. Whole database: a second `frt-server` that follows with a subscription and can take over |
 | **Updates** | Servers first, then devices. Both understand the previous version of the protocol ([versions](frt_ipc.md#33-versions)) |
-| **Monitoring** | Number of devices, storage, oldest message that was not collected, lag of each copy. No contents, no names |
+| **Monitoring** | Number of devices, storage, oldest message that was not collected, refused calls, lag of each copy. Only on the computer itself. No contents, no names: an account is only a number |
+| **For users** | [What a server sees and keeps](../docs/server_privacy.md) |
 
 **A long query must not run on a server that others follow.** fdb's documentation says that a long query on a copy delays replication. Reports therefore belong on a derived database.
 

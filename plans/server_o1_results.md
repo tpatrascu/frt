@@ -68,3 +68,48 @@ Belongs to the [plan](server_o1_plan.md). Each phase adds a section.
 | `cargo update fdb`, `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings` | Clean (0 warnings; `fdb` unchanged at `ef91c6e`) |
 | Full workspace tests without a server | Pass: all 12 debug crates (`frt-box`, `frt-server`, `frt-sandbox` 19, `frt-launch`, `frt-escape` 15, `frt-ipc`, `frt-ipc-gen`, `frt-package`, `frt-app-schema`, `frt-app-macros`, `frt-app`, `frt-broker`) and 4 release crates (`frt-sync` 121, `frt-store`, `frt-ui` 18 + sandbox, `frt-sim` 46) |
 | `cargo run --locked --release -p frt-sim -- --test world --runs 2000` | Pass (79,407 steps in 89.0 s, 0 failures, without a server) |
+
+## E — Operation
+
+**Built** on 2027-01-01 with fdb `c7646b8`. Phase E needs only B, so it came before C and D. Devices cannot use a server yet, so all checks used the test client of B and the new `frt-server check`.
+
+- **Installing:** [`server.service`](../crates/frt-server/server.service) with `DynamicUser` and `/var/lib/frt-server`, [`Containerfile`](../crates/frt-server/Containerfile), or only the program. `crates/frt-server/bundle.sh` builds the download. [One page](../docs/server.md) explains all three, for an office and a rented computer.
+- **Settings:** [`frt-server.conf`](../crates/frt-server/frt-server.conf) with the eight settings. A test compares it with the defaults of the program.
+- **`frt-server check`:** takes a code and does what two devices do. So the page can end with a proof, and whoever installs a server sees at once whether the port is open.
+- **Monitoring (`watch.rs`):** `http://127.0.0.1:<port>/metrics`, in the format of Prometheus. Refused connections and calls are counted by reason. An account is a number, which `account list` shows too.
+- **Updating:** stop, replace, start. `reconnect_pause_ms` in `frt-box` is the random pause of up to 30 s that devices need in phase C.
+- **For users:** [what a server sees and keeps](../docs/server_privacy.md).
+
+### Decided while building (E)
+
+| Decision | Reason |
+| --- | --- |
+| **A service shows no code at its first start** (`--no-setup-code`), and `account new` creates the first account | The code contains the secret of the account, and the output of a service stays in the log of the computer for months. The program itself still shows one when somebody starts it in a terminal |
+| **`account new` asks the running server for its addresses** | Before, a server that listened everywhere put `0.0.0.0` into its codes. Without `name`, the code now contains the address of the computer in its network. In a container that is the wrong one, and the page says so |
+| **`account` refuses a folder without a server,** and one of another user while the server is off | Before, a wrong folder got a new key, and the code belonged to a server that did not exist. And `root` would have created files that the user of the service cannot open |
+| **`name` may be an address, and never has a port** | So the eight settings are enough for a rented computer without a name |
+| **At most 100 accounts in the numbers,** those that store most | With open registration there can be thousands, and each is a series in Prometheus |
+| **The check always uses the same space of an account** | The server remembers each removed space, so that an old list cannot bring it back. Otherwise each check would leave one behind |
+
+### Exit check (E)
+
+| Check | Result |
+| --- | --- |
+| The page, followed word for word on an empty Debian 13 with `systemd` (in a container), and checked from a second one | Pass. From the download to the first change through the server in 39 s, most of it for copying the download. Also monitoring, restart, update and removal. No code in the log of the service, and the numbers cannot be read from another computer |
+| The same with the container file | Pass, 12 s with the image of Debian already there. The firewall of this computer drops packets from containers to its own address, so the check ran on the computer itself, through the published port |
+| Update while 100 devices are writing (`tests/operation.rs`, debug build) | Pass. 7,848 confirmed pieces, and all were there. The server was away for 2.8 s, all devices were back after 30.1 s, and none was refused for coming too early |
+| `frt-server` and `frt-box` tests, with the 200 `SIGKILL`s of B | Pass |
+| Fair use of B, three times alone | Pass. Eight runs directly after a long build passed 7 times and once had 11.4% instead of 10%, with 0% on average. The test takes only 60 samples |
+| Workspace tests, 3,000 `net` and 2,000 `world` runs with the new fdb | Pass before phase E, which changes nothing that they use. Tests with time limits failed next to eight other programs, and passed alone |
+| `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Clean, and both still without `frt-box` |
+
+**The exit check found one mistake:** `systemctl enable --now` returns before the server is ready, so the next line of the page failed. `account` now waits up to 5 s for a server that is just starting.
+
+**Not checked:** a rented computer and a real router, which belong to phase G, `podman`, and anything from a real device, because that is phase C.
+
+### For the next phases (E)
+
+- **C: whoever removes a space does not always get the answer,** if their own device was on the list. The server ends its connection directly after the commit, and the answer can be lost with it. `check` uses a device that is not on the list. Devices should treat the end of the connection as an answer, and ask again.
+- **C: use `reconnect_pause_ms`** after each end of a connection. Without it, 100 devices behind one router come back at once, and the server accepts 20 per second from one address.
+- **D or G: the limits of connections are too small for a large team.** One address may have 128 connections and one account 256, but a space may have 1,000 devices. Both can be set, and the page says how. Phase G should measure what the defaults can be.
+- **D: TCP on the same port** for the relay. The service and the container then need it too, and the page has to name it for the firewall.

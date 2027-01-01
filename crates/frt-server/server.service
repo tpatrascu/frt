@@ -1,0 +1,47 @@
+# Install as /etc/systemd/system/frt-server.service, see docs/server.md.
+
+[Unit]
+Description=FRT mailbox server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/frt-server run --config /etc/frt-server.conf --no-setup-code
+Restart=on-failure
+RestartSec=2
+# It needs about a second. The rest is for a slow disk.
+TimeoutStopSec=30
+
+# A user that exists only while the server runs, and /var/lib/frt-server, which belongs to it.
+DynamicUser=yes
+StateDirectory=frt-server
+StateDirectoryMode=0700
+UMask=0077
+
+# The server also locks itself, more tightly than this. These lines hold from its first instruction.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+LimitCORE=0
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

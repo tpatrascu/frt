@@ -31,6 +31,16 @@ pub const MAX_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 /// Retention period in whole seconds (30 days).
 pub const MAX_RETENTION_SECS: u32 = 30 * 24 * 60 * 60;
 
+/// After the server has ended a connection, a device waits up to this long before it connects again.
+/// Otherwise all devices would come back in the same moment after each update of the server, and it
+/// would refuse most of them.
+pub const MAX_RECONNECT_PAUSE_MS: u64 = 30_000;
+
+/// The pause before the next attempt to connect, from a random number. Each attempt needs a new one.
+pub const fn reconnect_pause_ms(random: u32) -> u64 {
+    (MAX_RECONNECT_PAUSE_MS * random as u64) >> 32
+}
+
 /// One hour in milliseconds, used for per-device and per-IP hourly rate limits.
 pub const HOUR_MS: u64 = 60 * 60 * 1_000;
 
@@ -235,3 +245,18 @@ pub use shelf::{
     AccountSummary, CallResult, DiskOp, NewsNotice, PieceRecord, PutResult, RegisterResult, Shelf,
     ShelfLoadError, SpaceRecord,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn devices_come_back_spread_over_the_whole_pause() {
+        assert_eq!(reconnect_pause_ms(0), 0);
+        assert_eq!(
+            reconnect_pause_ms(u32::MAX / 2 + 1),
+            MAX_RECONNECT_PAUSE_MS / 2
+        );
+        assert_eq!(reconnect_pause_ms(u32::MAX), MAX_RECONNECT_PAUSE_MS - 1);
+    }
+}

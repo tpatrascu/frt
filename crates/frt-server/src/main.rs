@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process;
@@ -13,13 +13,15 @@ use std::time::Duration;
 use frt_box::{AccountKey, AccountLimits, AccountOrigin, AccountSecret, validate_contact};
 use frt_server::RunningServer;
 use frt_server::admin::{
-    bind_admin_socket, cli_add_account, cli_get_account, cli_list_accounts, cli_remove_account,
-    cli_set_limits,
+    bind_admin_socket, cli_add_account, cli_get_account, cli_list_accounts, cli_public_code,
+    cli_remove_account, cli_set_limits, wait_for_server,
 };
+use frt_server::check::check;
 use frt_server::config::ServerConfig;
 use frt_server::setup::{
     SetupCode, hex_decode_32, hex_encode, load_or_create_server_key, render_terminal_qr,
 };
+use frt_server::watch::account_number;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -46,13 +48,17 @@ fn print_usage() {
   frt-server account list [options]
   frt-server account limit <account-key-hex> [options]
   frt-server account remove <account-key-hex> [--yes] [options]
+  frt-server check [<code>]        Does a server work from this computer? Asks for the code
 
 Common options:
   --config <path>                  Read settings from config file
   --data-dir <dir>                 Data folder (default: frt-server-data)
   --bind <ip>                      Bind IP address (default: 0.0.0.0)
   --port <u16>                     UDP/TCP port (default: 4433)
-  --name <hostname>                Public hostname
+  --name <name or address>         Under which devices reach this computer, without a port
+  --monitoring-port <u16>          Numbers for Prometheus, only on this computer (default: none)
+  --no-setup-code                  Create no account at the first start, and print no code. For
+                                   services, because their output is kept in a log
   --contact <str>                  Operator contact string
   --open-registration              Enable open self-registration (D5)
   --conn-log-retention-secs <u64>  Connection-log retention in seconds (default: 2592000)
@@ -120,6 +126,7 @@ struct ParsedCommon {
     account_key_arg: Option<String>,
     account_contact_arg: Option<String>,
     yes: bool,
+    no_setup_code: bool,
     positionals: Vec<String>,
 }
 
@@ -143,6 +150,7 @@ fn parse_options(args: &[String]) -> Result<ParsedCommon, String> {
     let mut account_key_arg = None;
     let mut account_contact_arg = None;
     let mut yes = false;
+    let mut no_setup_code = false;
     let mut positionals = Vec::new();
 
     let mut idx = 0;
@@ -175,6 +183,15 @@ fn parse_options(args: &[String]) -> Result<ParsedCommon, String> {
             }
             "--name" => {
                 cfg.name = Some(next_val(&mut idx, "--name")?);
+            }
+            "--monitoring-port" => {
+                let s = next_val(&mut idx, "--monitoring-port")?;
+                cfg.monitoring_port = s
+                    .parse()
+                    .map_err(|_| format!("invalid --monitoring-port `{s}`"))?;
+            }
+            "--no-setup-code" => {
+                no_setup_code = true;
             }
             "--contact" => {
                 let c = next_val(&mut idx, "--contact")?;
@@ -279,21 +296,23 @@ fn parse_options(args: &[String]) -> Result<ParsedCommon, String> {
         account_key_arg,
         account_contact_arg,
         yes,
+        no_setup_code,
         positionals,
     })
 }
 
-fn run_server(cfg: ServerConfig) -> Result<(), String> {
+fn run_server(cfg: ServerConfig, no_setup_code: bool) -> Result<(), String> {
     // Prepare folder, server.key, and admin.sock BEFORE self-sandboxing, while single-threaded!
     fs::create_dir_all(&cfg.data_dir)
         .map_err(|e| format!("create data_dir {}: {e}", cfg.data_dir.display()))?;
     fs::create_dir_all(cfg.mailbox_dir()).map_err(|e| format!("create mailbox dir: {e}"))?;
     fs::create_dir_all(cfg.connlog_dir()).map_err(|e| format!("create connlog dir: {e}"))?;
 
-    let (server_secret, is_first_start) = load_or_create_server_key(&cfg.server_key_path())
-        .map_err(|e| format!("load/create server.key: {e}"))?;
+    // The socket first: whoever finds the key at the first start can also reach the server.
     let admin_listener =
         bind_admin_socket(&cfg.admin_socket_path()).map_err(|e| format!("bind admin.sock: {e}"))?;
+    let (server_secret, is_first_start) = load_or_create_server_key(&cfg.server_key_path())
+        .map_err(|e| format!("load/create server.key: {e}"))?;
 
     // Install async-signal-safe SIGINT/SIGTERM handlers before locking down.
     install_signal_handlers();
@@ -321,7 +340,7 @@ fn run_server(cfg: ServerConfig) -> Result<(), String> {
         let server = RunningServer::start_prepared(
             &cfg,
             server_secret,
-            is_first_start,
+            is_first_start && !no_setup_code,
             Some(admin_listener),
         )
         .await?;
@@ -336,6 +355,11 @@ fn run_server(cfg: ServerConfig) -> Result<(), String> {
             println!("SETUP_CODE {}", info.encoded_code);
             println!();
             print!("{}", info.qr_terminal);
+        } else if server.engine.list_accounts().await?.is_empty() {
+            println!("There is no account yet. `frt-server account new` creates one.");
+        }
+        if let Some(addr) = server.monitoring_addr {
+            println!("MONITORING http://{addr}/metrics");
         }
         println!(
             "LISTENING {} {}",
@@ -355,6 +379,7 @@ fn run_server(cfg: ServerConfig) -> Result<(), String> {
 fn run_account_cli(subcmd: &str, args: &[String]) -> Result<(), String> {
     let parsed = parse_options(args)?;
     let data_dir = &parsed.cfg.data_dir;
+    wait_for_server(data_dir);
 
     match subcmd {
         "new" => {
@@ -382,30 +407,19 @@ fn run_account_cli(subcmd: &str, args: &[String]) -> Result<(), String> {
             println!("ACCOUNT_KEY {}", hex_encode(&acct_key.0));
 
             if let Some(seed) = generated_seed {
-                // If server.key already exists, also emit a ready-to-scan setup code + QR code.
-                if let Ok((srv_secret, _)) =
-                    load_or_create_server_key(&parsed.cfg.server_key_path())
-                {
-                    let mut addrs = parsed.cfg.advertised_addrs.clone();
-                    if addrs.is_empty() {
-                        if let Some(name) = &parsed.cfg.name {
-                            addrs.push(format!("{name}:{}", parsed.cfg.port));
-                        } else {
-                            addrs.push(parsed.cfg.bind_addr().to_string());
-                        }
-                    }
-                    let code = SetupCode {
-                        server_key: srv_secret.public(),
-                        addresses: addrs,
-                        account_seed: Some(seed),
-                    };
-                    if let Ok(encoded) = code.encode() {
-                        println!("SETUP_CODE {encoded}");
-                        if let Ok(qr) = render_terminal_qr(&encoded) {
-                            print!("{qr}");
-                        }
-                    }
+                let code = SetupCode {
+                    account_seed: Some(seed),
+                    ..cli_public_code(data_dir, &parsed.cfg)?
+                };
+                let encoded = code.encode().map_err(|e| e.to_string())?;
+                println!("SETUP_CODE {encoded}");
+                if let Ok(qr) = render_terminal_qr(&encoded) {
+                    print!("{qr}");
                 }
+                println!(
+                    "With this code, devices connect to {}",
+                    code.addresses.join(", ")
+                );
             }
             Ok(())
         }
@@ -422,8 +436,9 @@ fn run_account_cli(subcmd: &str, args: &[String]) -> Result<(), String> {
                 };
                 let contact = a.contact.as_deref().unwrap_or("-");
                 println!(
-                    "{}\torigin={}\tspaces={}/{}\tbytes={}/{} (numbered={}, protected={})\tspace_limit={}\tcontact={}",
+                    "{}\tnumber={}\torigin={}\tspaces={}/{}\tbytes={}/{} (numbered={}, protected={})\tspace_limit={}\tcontact={}",
                     hex_encode(&a.key.0),
+                    account_number(a.key),
                     origin,
                     a.active_spaces,
                     a.limits.max_spaces,
@@ -520,6 +535,32 @@ fn run_account_cli(subcmd: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
+fn run_check(args: &[String]) -> Result<(), String> {
+    let text = match args {
+        [] => {
+            if io::stdin().is_terminal() {
+                print!("Code of the server: ");
+                let _ = io::stdout().flush();
+            }
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| format!("read the code: {e}"))?;
+            line
+        }
+        [code] => code.clone(),
+        _ => return Err("usage: frt-server check [<code>]".into()),
+    };
+    let code = SetupCode::decode(&text).map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start tokio runtime: {e}"))?;
+    rt.block_on(check(&code, |step| println!("ok: {step}")))?;
+    println!("The server works.");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
@@ -527,12 +568,13 @@ fn main() {
             Some(sub) => run_account_cli(sub, &args[2..]),
             None => Err("missing account subcommand (expected new|list|limit|remove)".into()),
         },
-        Some("run") => parse_options(&args[1..]).and_then(|p| run_server(p.cfg)),
+        Some("check") => run_check(&args[1..]),
+        Some("run") => parse_options(&args[1..]).and_then(|p| run_server(p.cfg, p.no_setup_code)),
         Some("--help" | "-h") => {
             print_usage();
             Ok(())
         }
-        _ => parse_options(&args).and_then(|p| run_server(p.cfg)),
+        _ => parse_options(&args).and_then(|p| run_server(p.cfg, p.no_setup_code)),
     };
 
     if let Err(err) = result {

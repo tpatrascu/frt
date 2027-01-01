@@ -101,6 +101,11 @@ impl AuthBindings {
         self.key_accounts.get(&key).cloned().unwrap_or_default()
     }
 
+    /// How many devices are on the list of at least one space.
+    pub fn registered_devices(&self) -> usize {
+        self.key_accounts.len()
+    }
+
     /// Whether any committed piece or superseded tag has reached expiry at `now_ms`.
     fn needs_expiry(&self, now_ms: u64) -> bool {
         self.earliest_expiry_ms.is_some_and(|exp| now_ms >= exp)

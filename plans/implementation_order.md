@@ -37,7 +37,7 @@ Master execution plan across all FRT components, following the milestones in the
 | **A3** | M3 | Drafts, session state, 100 ms `Suspend`/`Stop` persistence, undo, `#[command(retry)]`, conflict surfacing, `done_when` status | A2, B3, Y3 (Y4 for `Received`) | A2, A4 | Not planned; coordinate staging/drafts with U3 |
 | **U3** | M3 | Staged edits, held rows when teammates edit a list, conflict display, first usable shared table app | U2, A3, S2, Y3 | U2 | Not planned |
 | **A4** | M3 | Developer CLI: `frt run` (real sandbox + live reload), `frt inspect`, `frt check` (schema/query/migration checks) | A3, B3, U2 (S3b for full migration checks) | A3 | Not planned |
-| **[O1](server_o1_plan.md)** | M4 (can start after M2/Y3) | `frt-server`: encrypted mailbox and iroh relay (multi-tenant limits, no open relay) | Phases A, B: none. From C: Y3, **Y4 (phase A)** | O2, Y4 (phases C, D) | Phases A and B done (`frt-box`, `frt-server`, `Profile::Server`, `frt-escape --server`); D1–D9 accepted (D5, D8, D9 with changes). Phase E ready to start; Phases C and D wait on Y3 + Y4 phase A; waiting on a rented computer for Phase G |
+| **[O1](server_o1_plan.md)** | M4 (can start after M2/Y3) | `frt-server`: encrypted mailbox and iroh relay (multi-tenant limits, no open relay) | Phases A, B: none. From C: Y3, **Y4 (phase A)** | O2, Y4 (phases C, D) | Phases A, B and E done (`frt-box`, `frt-server`, `Profile::Server`, `frt-escape --server`, [installing and running one](../docs/server.md)); D1–D9 accepted (D5, D8, D9 with changes). Phases C and D can start, but not at the same time as Y4; waiting on a rented computer for Phase G |
 | **[S5](store_s5_plan.md)** | M4 | Large objects: raw + app-divided parts, `objects/` storage, `GetPart`/`GetRange`, ref-count cleanup | S2 (`store.frt` + IPC buffers); Y3 (phase C) for rows of other devices; B4 (phase E) for picked files. Transfer between devices is Y5 | Y4, S3b, S4, Y5, O3 | Plan written; D1–D9 proposed, waiting on you |
 | **U4** | M4 | Per-app locked GPU process (`Profile::Gpu`, `wgpu`/`naga`), Wayland `dmabuf`/`syncobj` layers, pointer capture, streaming large 3D models in parts | U2 (and **S5** for streaming 20 GB models in parts) | U5 | Not planned |
 | **S3b** | M5 (or late M4) | Schema version switching per space, side-by-side table versions, 5,000-row migrations, package attached as large object, broker schema-update support | Y3 (S3a), S5 (for attached package), B2 | S4, S5, Y4 | Not planned |
@@ -115,7 +115,7 @@ flowchart TD
 - **Reached** on 2026-12-28 with [S2](store_s2_results.md).
 - **What can run next to Y3** without touching the same files:
   - [A2](app_a2_plan.md) phases A–C (`frt new`, `frt build`, keys), D and E (tests with two devices, shuffling), F (the channel to the store), G (random runs, planted mistakes) and H (measurements) are done.
-  - [O1](server_o1_plan.md) phases A–B (the mailbox without devices) are done. Its phase E can start.
+  - [O1](server_o1_plan.md) phases A, B and E (the mailbox without devices, and how to run it) are done.
 
 ### Milestone 2 — Make two devices work
 

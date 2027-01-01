@@ -239,26 +239,29 @@ pub fn render_terminal_qr(text: &str) -> Result<String, qrcodegen::DataTooLong> 
     Ok(out)
 }
 
+/// The key of a server that was started before.
+pub fn load_server_key(path: &Path) -> io::Result<ServerSecret> {
+    let seed: [u8; 32] = fs::read(path)?.try_into().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} must contain exactly 32 seed bytes", path.display()),
+        )
+    })?;
+    let secret = ServerSecret::from_seed(seed);
+    if validate_ed25519_public(&secret.public().0).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} produced invalid Ed25519 key", path.display()),
+        ));
+    }
+    Ok(secret)
+}
+
 /// Load an existing `ServerSecret` from `path`, or generate and atomically persist a new one
 /// (mode `0600`) on first start. Returns `(secret, created_new)`.
 pub fn load_or_create_server_key(path: &Path) -> io::Result<(ServerSecret, bool)> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let seed: [u8; 32] = bytes.try_into().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} must contain exactly 32 seed bytes", path.display()),
-                )
-            })?;
-            let secret = ServerSecret::from_seed(seed);
-            if validate_ed25519_public(&secret.public().0).is_err() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} produced invalid Ed25519 key", path.display()),
-                ));
-            }
-            Ok((secret, false))
-        }
+    match load_server_key(path) {
+        Ok(secret) => Ok((secret, false)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let secret = ServerSecret::generate()
                 .map_err(|err| io::Error::other(format!("RNG failed: {err}")))?;
