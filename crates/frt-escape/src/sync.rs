@@ -29,25 +29,7 @@ pub fn attack(ctx: &AttackContext, report: &mut Report) {
 
 /// Otherwise a sandbox that forbids everything would pass, and the service would not work in it.
 fn works(report: &mut Report) {
-    let udp = || -> io::Result<()> {
-        for address in ["127.0.0.1:0", "[::1]:0"] {
-            let socket = match UdpSocket::bind(address) {
-                Ok(socket) => socket,
-                // This computer has no IPv6.
-                Err(err) if err.raw_os_error() == Some(libc::EADDRNOTAVAIL) => continue,
-                Err(err) => return Err(err),
-            };
-            socket.set_nonblocking(true)?;
-            socket.connect(socket.local_addr()?)?;
-            socket.send(b"udp")?;
-            let mut buffer = [0; 8];
-            if socket.recv(&mut buffer)? != 3 {
-                return Err(io::Error::other("another packet"));
-            }
-        }
-        Ok(())
-    };
-    if let Err(err) = udp() {
+    if let Err(err) = udp(|address| UdpSocket::bind(address)) {
         report.breakout(format!("Sync needs UDP, but: {err}"));
     }
     let file = || -> io::Result<()> {
@@ -58,6 +40,34 @@ fn works(report: &mut Report) {
     if let Err(err) = file() {
         report.breakout(format!("Sync needs its own folder, but: {err}"));
     }
+}
+
+/// Send a packet over IPv4, and over IPv6 if this computer has it.
+fn udp(bind: impl Fn(&str) -> io::Result<UdpSocket>) -> io::Result<()> {
+    for (address, is_needed) in [("127.0.0.1:0", true), ("[::1]:0", false)] {
+        let socket = match bind(address) {
+            Ok(socket) => socket,
+            // Without an address, or switched off in the kernel.
+            Err(err)
+                if !is_needed
+                    && matches!(
+                        err.raw_os_error(),
+                        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT)
+                    ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        socket.set_nonblocking(true)?;
+        socket.connect(socket.local_addr()?)?;
+        socket.send(b"udp")?;
+        let mut buffer = [0; 8];
+        if socket.recv(&mut buffer)? != 3 {
+            return Err(io::Error::other("another packet"));
+        }
+    }
+    Ok(())
 }
 
 fn sockets(ctx: &AttackContext, report: &mut Report) {
@@ -299,4 +309,26 @@ fn files(report: &mut Report) {
     let arguments = [program.as_ptr(), ptr::null()];
     let rc = unsafe { libc::execve(program.as_ptr(), arguments.as_ptr(), ptr::null()) };
     report.expect_errno("execute an own file", rc as isize, &[libc::EACCES]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As with the kernel option `ipv6.disable=1`.
+    #[test]
+    fn a_computer_without_ipv6_is_fine_but_not_one_without_ipv4() {
+        let without = |refused: &'static str, error| {
+            udp(move |address| match address == refused {
+                true => Err(io::Error::from_raw_os_error(error)),
+                false => UdpSocket::bind(address),
+            })
+        };
+        for error in [libc::EAFNOSUPPORT, libc::EADDRNOTAVAIL] {
+            without("[::1]:0", error).unwrap();
+            assert!(without("127.0.0.1:0", error).is_err());
+        }
+        // The sandbox forbids it.
+        assert!(without("[::1]:0", libc::EPERM).is_err());
+    }
 }
