@@ -2294,3 +2294,63 @@ fn the_old_focus_in_a_row_disappears() {
         assert_eq!(place, None, "picture {number}");
     }
 }
+
+/// The user clicks on a row that is partly outside of the list when the click arrives.
+#[test]
+fn a_click_on_the_hidden_part_of_a_row_hits_nothing_else() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart, KeyedList, KeyedListConfig, RawWidget};
+
+    let config = KeyedListConfig::new(36.0, 400.0, 144.0).with_overscan_screens(1.0);
+    let mut hits = 0;
+    for scrolled in (-150..=150).step_by(5) {
+        let (list, list_widget) = KeyedList::<Task, TaskCmd>::new(TASKS_QUERY, config, |row| {
+            let toggle = Box::new(|key: &i64, next| TaskCmd::Toggle(*key, next));
+            row.checkbox(ColumnMask::of(COL_DONE), |t| t.done, Some(toggle));
+        });
+        let button = |number: i64| {
+            let command = move || TaskCmd::Toggle(number, true);
+            Button::new("a button that is wide").on_click(command)
+        };
+        let root = UiColumn::new()
+            .gap(0.0)
+            .child(button(-1))
+            .child(RawWidget(list_widget))
+            .child(button(-2));
+        let (tree, bindings) = build_ui(root);
+        let host = MasonryHost::new(tree, HostConfig::new(400, 220, load_test_fonts()));
+        let renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+        let mut driver = frt_ui::FrameDriver::new(host, bindings, renderer);
+        driver.register_list::<Task>(list);
+        let mut source = CoalescingFrameSource::new();
+        let bundle = Bundle::snapshot(Version(1), make_batch(&make_task_rows(0..40)));
+        let query_id = TASKS_QUERY;
+        source.push_commit(Version(1), vec![GroupBundlePart { query_id, bundle }]);
+        driver.notify_changed();
+        driver.on_frame(1, 0, &mut source).expect("a frame");
+        driver.scroll_list_to_row::<Task>(TASKS_QUERY, 10);
+        driver.on_frame(2, 0, &mut source).expect("a frame");
+
+        let list = driver.list::<Task>(TASKS_QUERY).expect("the list");
+        let checkbox = list.row_focusables(&12).expect("its row")[0];
+        let seen = driver.host().widget_window_rect(checkbox).expect("a place");
+        let (x, y) = (seen.center().x, seen.center().y);
+        driver.scroll_list_by::<Task>(TASKS_QUERY, f64::from(scrolled));
+        driver.on_frame(3, 0, &mut source).expect("a frame");
+
+        let mut outbox = CommandOutbox::new();
+        let event = |is_down| PointerButtonEvent {
+            button: Some(PointerButton::Primary),
+            pointer: primary_pointer(),
+            state: pointer_state(x, y, is_down),
+        };
+        driver.on_pointer_event(2, PointerEvent::Down(event(true)), None, &mut outbox);
+        driver.on_pointer_event(2, PointerEvent::Up(event(false)), None, &mut outbox);
+        match outbox.take_all().as_slice() {
+            [] => {}
+            [TaskCmd::Toggle(12, _)] => hits += 1,
+            others => panic!("scrolled by {scrolled}: {others:?}"),
+        }
+    }
+    // For most of them, the checkbox is still visible.
+    assert!((25..61).contains(&hits), "{hits}");
+}

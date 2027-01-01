@@ -354,7 +354,8 @@ trait ManagedTable<C> {
 
     fn leave(&mut self, visit: Visit, frame_state: &FrameStateStore, host: &mut MasonryHost);
 
-    fn current_row_rect(&self, key: &RowKeyId, host: &MasonryHost) -> Option<Rect>;
+    /// Where the row is now, and the list that shows it. None if nobody can see the row.
+    fn current_row_rect(&self, key: &RowKeyId, host: &MasonryHost) -> Option<(Rect, Rect)>;
 
     fn dispatch_list_signals(&self, signals: &[HostSignal], outbox: &mut CommandOutbox<C>);
 }
@@ -577,12 +578,13 @@ where
         }
     }
 
-    fn current_row_rect(&self, target_key: &RowKeyId, host: &MasonryHost) -> Option<Rect> {
+    fn current_row_rect(&self, target_key: &RowKeyId, host: &MasonryHost) -> Option<(Rect, Rect)> {
         let places = self.list.as_ref()?.row_places(host)?;
         let mut rows = places.rows.into_iter();
         let (_, rect) = rows.find(|(key, _)| &key.to_row_key_id() == target_key)?;
         // Outside of the list, nobody can see it.
-        (rect.y0 < places.list.y1 && rect.y1 > places.list.y0).then_some(rect)
+        let is_seen = rect.y0 < places.list.y1 && rect.y1 > places.list.y0;
+        is_seen.then_some((rect, places.list))
     }
 
     fn dispatch_list_signals(&self, signals: &[HostSignal], outbox: &mut CommandOutbox<C>) {
@@ -952,8 +954,12 @@ impl<C: 'static> FrameDriver<C> {
             }
         }
 
-        let now = seen.as_ref().and_then(|(query, row, _)| {
-            self.tables[self.table_indices[query]].current_row_rect(row, &self.host)
+        let now = seen.as_ref().and_then(|(query, row, old)| {
+            let table = &self.tables[self.table_indices[query]];
+            let (now, list) = table.current_row_rect(row, &self.host)?;
+            // A part of the row may be outside of the list, and something else is there.
+            let at = at? + (now.origin() - old.origin());
+            list.contains(at).then_some(now)
         });
         let event = match (&seen, now) {
             (Some((_, _, old)), Some(now)) => {
@@ -971,8 +977,8 @@ impl<C: 'static> FrameDriver<C> {
                     Some(event)
                 }
             }
-            // The row is gone. Whatever is there now is not what the user has clicked. That a button is
-            // up again counts anyway.
+            // The row is gone, or this part of it. Whatever is there now is not what the user has clicked.
+            // That a button is up again counts anyway.
             (Some(_), None) if !matches!(event, PointerEvent::Up(_)) => None,
             // There was no row yet when the user clicked.
             (None, _)
