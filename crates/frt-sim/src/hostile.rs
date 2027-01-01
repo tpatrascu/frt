@@ -651,7 +651,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
     let tag = space_tag(&a.epoch1, SPACE);
 
     // Craft 6 hostile messages from active member Bob.
-    let fake_cp = HomeCheckpoint::sign(&a.bob_d, tag, 1, 1, Hash([0x99; 32]));
+    let fake_cp = HomeCheckpoint::sign(&a.bob_d, SPACE, tag, 1, 1, Hash([0x99; 32]));
     let spoofed_have_log = WireMessage::sign(
         &a.bob_d,
         Message::Have(Have {
@@ -705,6 +705,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
     .unwrap();
     let fake_batch = OrderBatch::sign(
         &a.bob_d, // Signed by Bob, NOT Home!
+        SPACE,
         tag,
         1,
         1,
@@ -908,6 +909,7 @@ pub fn home_omitting_a_number_is_caught_with_number_missing() -> Result<(), Stri
     let after = after_entry(Hash::default(), 1, 1, a.ana_d.public(), 2, &raw2);
     let batch = OrderBatch::sign(
         &a.home_d,
+        SPACE,
         tag,
         1,
         1,

@@ -330,6 +330,7 @@ impl Member<'_> {
         .map_err(|err| Error::Device(format!("cannot seal own entries: {err}")))?;
         let batch = OrderBatch::sign(
             home_secret,
+            self.space,
             epoch.space_tag,
             meta.term,
             first_number,
@@ -695,6 +696,7 @@ impl Member<'_> {
 
         let batch = OrderBatch::sign(
             home_secret,
+            self.space,
             batch_space_tag,
             meta.term,
             first_log_number,

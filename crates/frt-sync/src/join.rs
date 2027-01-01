@@ -733,7 +733,7 @@ fn validate_donor_snapshot(
                 "donor snapshot missing HomeCheckpoint for non-empty log".into(),
             ));
         };
-        if cp.verify(donor_meta.home).is_err()
+        if cp.verify(donor_meta.home, space).is_err()
             || cp.term != donor_meta.term
             || cp.log_number != donor_meta.log_number
             || cp.log_hash != donor_meta.log_hash

@@ -714,6 +714,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 // Spoofed Have with fake log_hash & forged HomeCheckpoint signed by attacker.
                 let fake_cp = HomeCheckpoint::sign(
                     &atk_secret,
+                    SPACE,
                     tag,
                     1,
                     before.log_number.max(1),
@@ -782,6 +783,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 .map_err(|e| e.to_string())?;
                 let batch = OrderBatch::sign(
                     &atk_secret,
+                    SPACE,
                     tag,
                     1,
                     1,
@@ -874,7 +876,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 let verified_end = have
                     .checkpoint
                     .as_ref()
-                    .filter(|cp| cp.verify(dev(self.home)).is_ok())
+                    .filter(|cp| cp.verify(dev(self.home), SPACE).is_ok())
                     .map_or(0, |cp| cp.log_number);
                 device.ends.insert(from, verified_end);
             }
@@ -1367,7 +1369,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             match decode_order_sig(&raw_sig).map_err(text)? {
                 OrderSigRecord::Batch(batch) => {
                     batch
-                        .verify_all(dev(self.home))
+                        .verify_all(dev(self.home), SPACE)
                         .map_err(|err| format!("invalid OrderBatch at {number}: {err}"))?;
                 }
                 OrderSigRecord::Ref(head) => {
@@ -1416,7 +1418,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 out.extend_from_slice(&have.row_hash.0);
                 match &have.checkpoint {
                     Some(cp) => {
-                        cp.verify(dev(self.home)).expect("valid checkpoint");
+                        cp.verify(dev(self.home), SPACE).expect("valid checkpoint");
                         out.push(1);
                         out.extend_from_slice(&self.tag_to_epoch(cp.space_tag).to_le_bytes());
                         out.extend_from_slice(&cp.term.to_le_bytes());
@@ -1784,7 +1786,8 @@ fn canonical_content(mut content: Content, home: DeviceKey) -> Content {
     if let Some(meta) = &mut content.meta
         && let Some(cp) = &mut meta.checkpoint
     {
-        cp.verify(home).expect("valid HomeCheckpoint in content");
+        cp.verify(home, SPACE)
+            .expect("valid HomeCheckpoint in content");
         // Normalize random-epoch-key-dependent space_tag and home_sig after verifying.
         cp.space_tag = SpaceTag([0; 32]);
         cp.home_sig = Signature([0; 64]);

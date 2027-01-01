@@ -236,6 +236,7 @@ impl<'a> Device<'a> {
         let tag = space_tag(&k.epoch_key, SPACE);
         let batch = OrderBatch::sign(
             &k.home_secret,
+            SPACE,
             tag,
             1,
             meta.log_number + 1,

@@ -509,7 +509,12 @@ impl WrappedKey {
     }
 }
 
-/// Home-signed checkpoint committing to `(space_tag, term, log_number, log_hash)`.
+/// Home-signed checkpoint committing to `(space, space_tag, term, log_number, log_hash)`.
+///
+/// The space is signed but not sent: whoever checks it says which space it is for. A home can order
+/// several spaces with the same key, and every member of two of them could show a real checkpoint of
+/// one in the other. The tag alone does not help, because a partner may be at an epoch that is not
+/// known here.
 ///
 /// Stored on every device when `log_number` advances and attached to `Have` messages so a hostile
 /// non-home peer can never trigger `HistoriesDiffer`.
@@ -523,23 +528,31 @@ pub struct HomeCheckpoint {
 }
 
 impl HomeCheckpoint {
-    fn signable_bytes(space_tag: SpaceTag, term: u64, log_number: u64, log_hash: Hash) -> [u8; 80] {
-        let mut out = [0u8; 80];
+    fn signable_bytes(
+        space: u64,
+        space_tag: SpaceTag,
+        term: u64,
+        log_number: u64,
+        log_hash: Hash,
+    ) -> [u8; 88] {
+        let mut out = [0u8; 88];
         out[0..32].copy_from_slice(&space_tag.0);
         out[32..40].copy_from_slice(&term.to_le_bytes());
         out[40..48].copy_from_slice(&log_number.to_le_bytes());
         out[48..80].copy_from_slice(&log_hash.0);
+        out[80..88].copy_from_slice(&space.to_le_bytes());
         out
     }
 
     pub fn sign(
         home: &DeviceSecret,
+        space: u64,
         space_tag: SpaceTag,
         term: u64,
         log_number: u64,
         log_hash: Hash,
     ) -> Self {
-        let body = Self::signable_bytes(space_tag, term, log_number, log_hash);
+        let body = Self::signable_bytes(space, space_tag, term, log_number, log_hash);
         let home_sig = home.sign(DOMAIN_HOME_CHECKPOINT, &body);
         Self {
             space_tag,
@@ -550,9 +563,15 @@ impl HomeCheckpoint {
         }
     }
 
-    /// Strictly verify this checkpoint against the space's home key.
-    pub fn verify(&self, home: DeviceKey) -> Result<(), CryptoError> {
-        let body = Self::signable_bytes(self.space_tag, self.term, self.log_number, self.log_hash);
+    /// Strictly verify this checkpoint of `space` against the space's home key.
+    pub fn verify(&self, home: DeviceKey, space: u64) -> Result<(), CryptoError> {
+        let body = Self::signable_bytes(
+            space,
+            self.space_tag,
+            self.term,
+            self.log_number,
+            self.log_hash,
+        );
         home.verify(DOMAIN_HOME_CHECKPOINT, &body, &self.home_sig)
     }
 
@@ -662,8 +681,8 @@ impl OrderedItem {
 
 /// Home-signed batch of ordered encrypted envelopes.
 ///
-/// The home signs `(space_tag, term, first_number, before_hash, after_hash, [slice+envelope_hash])`
-/// without needing to decrypt the envelopes, enabling both blind mailbox homes (O2) and
+/// The home signs
+/// `(space, space_tag, term, first_number, before_hash, after_hash, [slice+envelope_hash])` without needing to decrypt the envelopes, enabling both blind mailbox homes (O2) and
 /// peer-to-peer relaying of authentic log slices. Each batch also carries the home's
 /// `HomeCheckpoint` signature at `last_number()` so any receiving peer immediately holds a
 /// verifiable checkpoint at the end of the batch.
@@ -681,6 +700,7 @@ pub struct OrderBatch {
 
 impl OrderBatch {
     fn signable_bytes(
+        space: u64,
         space_tag: SpaceTag,
         term: u64,
         first_number: u64,
@@ -688,7 +708,8 @@ impl OrderBatch {
         after_hash: Hash,
         entries: &[OrderedItem],
     ) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32 + 8 + 8 + 32 + 32 + 4 + entries.len() * 40);
+        let mut out = Vec::with_capacity(8 + 32 + 8 + 8 + 32 + 32 + 4 + entries.len() * 40);
+        out.extend_from_slice(&space.to_le_bytes());
         out.extend_from_slice(&space_tag.0);
         out.extend_from_slice(&term.to_le_bytes());
         out.extend_from_slice(&first_number.to_le_bytes());
@@ -731,8 +752,10 @@ impl OrderBatch {
     }
 
     /// Construct and sign an `OrderBatch` (and its trailing `HomeCheckpoint`) with the home key.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign(
         home: &DeviceSecret,
+        space: u64,
         space_tag: SpaceTag,
         term: u64,
         first_number: u64,
@@ -761,6 +784,7 @@ impl OrderBatch {
             return Err(CryptoError::InvalidSignature);
         }
         let body = Self::signable_bytes(
+            space,
             space_tag,
             term,
             first_number,
@@ -770,7 +794,7 @@ impl OrderBatch {
         );
         let home_sig = home.sign(DOMAIN_ORDER_BATCH, &body);
         let last_number = first_number + total - 1;
-        let cp = HomeCheckpoint::sign(home, space_tag, term, last_number, after_hash);
+        let cp = HomeCheckpoint::sign(home, space, space_tag, term, last_number, after_hash);
         Ok(Self {
             space_tag,
             term,
@@ -784,7 +808,7 @@ impl OrderBatch {
     }
 
     /// Strictly verify the home's signatures over this batch and its trailing checkpoint.
-    pub fn verify_home(&self, home: DeviceKey) -> Result<(), CryptoError> {
+    pub fn verify_home(&self, home: DeviceKey, space: u64) -> Result<(), CryptoError> {
         for item in &self.entries {
             if item.take == 0
                 || item
@@ -803,6 +827,7 @@ impl OrderBatch {
             return Err(CryptoError::InvalidSignature);
         }
         let body = Self::signable_bytes(
+            space,
             self.space_tag,
             self.term,
             self.first_number,
@@ -812,12 +837,12 @@ impl OrderBatch {
         );
         home.verify(DOMAIN_ORDER_BATCH, &body, &self.home_sig)?;
         let cp = self.checkpoint().ok_or(CryptoError::InvalidSignature)?;
-        cp.verify(home)
+        cp.verify(home, space)
     }
 
     /// Strictly verify both the home's batch signature and every contained envelope's signature.
-    pub fn verify_all(&self, home: DeviceKey) -> Result<(), CryptoError> {
-        self.verify_home(home)?;
+    pub fn verify_all(&self, home: DeviceKey, space: u64) -> Result<(), CryptoError> {
+        self.verify_home(home, space)?;
         for item in &self.entries {
             item.envelope.verify_signature()?;
         }
@@ -1095,6 +1120,7 @@ mod tests {
 
         let batch = OrderBatch::sign(
             &home,
+            7,
             tag,
             1,
             1,
@@ -1105,14 +1131,15 @@ mod tests {
         .unwrap();
         assert_eq!(batch.total_entries(), Some(2));
         assert_eq!(batch.last_number(), Some(2));
-        assert!(batch.verify_home(home.public()).is_ok());
-        assert!(batch.verify_all(home.public()).is_ok());
-        assert!(batch.verify_home(fake_home.public()).is_err());
+        assert!(batch.verify_home(home.public(), 7).is_ok());
+        assert!(batch.verify_all(home.public(), 7).is_ok());
+        assert!(batch.verify_home(fake_home.public(), 7).is_err());
         assert_strictly_canonical(&batch, OrderBatch::encode, OrderBatch::decode);
 
         // Slicing an envelope preserves author signature and updates total_entries/last_number.
         let sliced = OrderBatch::sign(
             &home,
+            7,
             tag,
             1,
             5,
@@ -1123,41 +1150,41 @@ mod tests {
         .unwrap();
         assert_eq!(sliced.total_entries(), Some(1));
         assert_eq!(sliced.last_number(), Some(5));
-        assert!(sliced.verify_all(home.public()).is_ok());
+        assert!(sliced.verify_all(home.public(), 7).is_ok());
         assert_strictly_canonical(&sliced, OrderBatch::encode, OrderBatch::decode);
         assert_eq!(
             sliced.checkpoint().unwrap(),
-            HomeCheckpoint::sign(&home, tag, 1, 5, after)
+            HomeCheckpoint::sign(&home, 7, tag, 1, 5, after)
         );
 
         // Altering after_hash, term, first_number, checkpoint_sig, skip/take, or envelope fails.
         let mut bad_after = batch.clone();
         bad_after.after_hash.0[0] ^= 1;
-        assert!(bad_after.verify_home(home.public()).is_err());
+        assert!(bad_after.verify_home(home.public(), 7).is_err());
 
         let mut bad_term = batch.clone();
         bad_term.term = 2;
-        assert!(bad_term.verify_home(home.public()).is_err());
+        assert!(bad_term.verify_home(home.public(), 7).is_err());
 
         let mut bad_env = batch.clone();
         bad_env.entries[0].envelope.body[0] ^= 1;
-        assert!(bad_env.verify_home(home.public()).is_err());
+        assert!(bad_env.verify_home(home.public(), 7).is_err());
 
         let mut bad_cp_sig = batch.clone();
         bad_cp_sig.checkpoint_sig.0[0] ^= 1;
-        assert!(bad_cp_sig.verify_home(home.public()).is_err());
+        assert!(bad_cp_sig.verify_home(home.public(), 7).is_err());
 
         let mut bad_slice = batch.clone();
         bad_slice.entries[0].take = 1;
-        assert!(bad_slice.verify_home(home.public()).is_err());
+        assert!(bad_slice.verify_home(home.public(), 7).is_err());
 
-        let cp = HomeCheckpoint::sign(&home, tag, 1, 2, after);
-        assert!(cp.verify(home.public()).is_ok());
-        assert!(cp.verify(fake_home.public()).is_err());
+        let cp = HomeCheckpoint::sign(&home, 7, tag, 1, 2, after);
+        assert!(cp.verify(home.public(), 7).is_ok());
+        assert!(cp.verify(fake_home.public(), 7).is_err());
         assert_strictly_canonical(&cp, HomeCheckpoint::encode, HomeCheckpoint::decode);
 
         let mut bad_cp = cp;
         bad_cp.log_hash.0[0] ^= 1;
-        assert!(bad_cp.verify(home.public()).is_err());
+        assert!(bad_cp.verify(home.public(), 7).is_err());
     }
 }

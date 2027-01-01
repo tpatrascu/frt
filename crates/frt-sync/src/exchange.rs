@@ -695,7 +695,7 @@ impl Session {
 
         // Validate HomeCheckpoint strictly before using it for HistoriesDiffer, RowsDiffer, or ends.
         let verified_cp = if let Some(cp) = &have.checkpoint {
-            if cp.verify(meta.home).is_err()
+            if cp.verify(meta.home, self.space).is_err()
                 || cp.term != meta.term
                 || cp.log_number > have.log_number
                 || (cp.log_number == have.log_number && cp.log_hash != have.log_hash)
@@ -998,7 +998,7 @@ impl Session {
                 return Ok(batch.term == meta.term
                     && batch.last_number() > Some(meta.log_number)
                     && batch.first_number <= meta.log_number + 1
-                    && batch.verify_home(meta.home).is_ok());
+                    && batch.verify_home(meta.home, self.space).is_ok());
             }
         }
         Ok(false)
@@ -1021,7 +1021,7 @@ impl Session {
         if first && is_here(tx, meta, batch)? {
             return Ok(Look::Known);
         }
-        if batch.verify_home(meta.home).is_err() {
+        if batch.verify_home(meta.home, self.space).is_err() {
             return Ok(Look::Invalid);
         }
         if first {

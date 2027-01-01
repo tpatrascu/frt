@@ -269,6 +269,7 @@ fn make_home_batch(
     });
     OrderBatch::sign(
         home,
+        7,
         tag,
         1,
         first_log,
@@ -1246,7 +1247,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
     let real_cp = world.meta(bob).checkpoint.unwrap();
 
     // 1. Spoofed Have with fake log_hash and forged HomeCheckpoint signed by Bob instead of Home.
-    let fake_cp = HomeCheckpoint::sign(&bob_secret, tag, 1, 2, Hash([0x99; 32]));
+    let fake_cp = HomeCheckpoint::sign(&bob_secret, 7, tag, 1, 2, Hash([0x99; 32]));
     let bad_have_1 = WireMessage::sign(
         &bob_secret,
         Message::Have(Have {
@@ -1378,6 +1379,96 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
     assert_eq!(world.meta(ana).log_number, 4);
     assert_eq!(world.row(ana, 3), Some(task(3, "ok3", 0)));
     assert_eq!(world.row(home, 4), Some(task(4, "ok4", 0)));
+}
+
+/// A home that orders two spaces signs both with the same key. Bob is in both of them, and shows in
+/// one what it has signed for the other. Nobody stops, and the home does not wait for entries that
+/// do not exist.
+#[test]
+fn what_the_home_signed_for_another_space_counts_for_nothing() {
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let (home_secret, bob_secret) = (secret_of(home), secret_of(bob));
+    let key = epoch1_key();
+    let tag = space_tag(&key, 7);
+    let other_key = EpochKey::from_bytes([0x66; 32]);
+    let other_tag = space_tag(&other_key, 8);
+    let schema = schema();
+    let mut world = in_memory(&schema);
+    world.local(home, vec![insert(1, "a")]);
+    world.local(ana, vec![insert(2, "b")]);
+    connect_all(&mut world);
+    world.settle().unwrap();
+    world.assert_equal(2);
+    let real = world.meta(home);
+
+    let have = |log_number, log_hash, checkpoint| {
+        Message::Have(Have {
+            space_tag: tag,
+            term: 1,
+            epoch: 1,
+            log_number,
+            log_hash,
+            row_hash: Hash([0x88; 32]),
+            checkpoint: Some(checkpoint),
+            seen: BTreeMap::new(),
+            contacts: BTreeMap::new(),
+        })
+    };
+    let mut messages = Vec::new();
+    for space_tag in [tag, other_tag] {
+        // At the same number, with another history, and far ahead.
+        for (number, hash) in [(1, Hash([0x99; 32])), (500, Hash([0x77; 32]))] {
+            let proof = HomeCheckpoint::sign(&home_secret, 8, space_tag, 1, number, hash);
+            proof.verify(home, 8).unwrap();
+            messages.push(have(2, real.log_hash, proof));
+            messages.push(have(number, hash, proof));
+        }
+        let item = LogPayload::Data(change(vec![insert(50, "other")])).encode();
+        for first in [1, 2, 3] {
+            let envelope = Envelope::seal(
+                8,
+                1,
+                &other_key,
+                &bob_secret,
+                1,
+                std::slice::from_ref(&item),
+            );
+            let batch = OrderBatch::sign(
+                &home_secret,
+                8,
+                space_tag,
+                1,
+                first,
+                Hash([0x44; 32]),
+                Hash([0x45; 32]),
+                vec![OrderedItem::full(envelope.unwrap())],
+            )
+            .unwrap();
+            batch.verify_all(home, 8).unwrap();
+            messages.push(Message::Entries(Entries {
+                space_tag: tag,
+                batches: vec![batch],
+            }));
+        }
+    }
+    for to in [home, ana] {
+        for message in &messages {
+            let bytes = WireMessage::sign(&bob_secret, message.clone()).encode();
+            let letter = Letter {
+                from: bob,
+                to,
+                bytes,
+            };
+            world.deliver(&letter).unwrap();
+            assert_eq!(world.meta(to).stopped, None);
+        }
+    }
+
+    world.letters.clear();
+    world.local(home, vec![insert(3, "c")]);
+    world.local(ana, vec![insert(4, "d")]);
+    world.settle().unwrap();
+    world.assert_equal(4);
 }
 
 /// Under a flooding device, the home drops excess flood traffic while honest devices keep

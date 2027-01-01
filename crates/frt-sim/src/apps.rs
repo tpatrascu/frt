@@ -1196,7 +1196,7 @@ fn take_proofs(space: u64, content: &mut Content) -> Result {
         else {
             return Err("a batch of an app must be signed alone".into());
         };
-        (batch.verify_all(ME.device())).map_err(|err| format!("wrong signature: {err}"))?;
+        (batch.verify_all(ME.device(), space)).map_err(|err| format!("wrong signature: {err}"))?;
         let [item] = &batch.entries[..] else {
             return Err("more than one change was signed".into());
         };
