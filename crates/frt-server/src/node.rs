@@ -1,18 +1,19 @@
-//! `iroh` QUIC server endpoint (`ALPN frt/box/1`), active connection registry, coalesced
-//! `News` push streams, and fair-use enforcement at the network boundary.
+//! `iroh` QUIC server endpoint (`ALPN frt/box/1`), active connection registry, `News`
+//! streams, and fair-use enforcement at the network boundary.
 //!
 //! Uses `iroh::endpoint::presets::Minimal` with `RelayMode::Disabled` and no address lookup so
 //! zero public iroh servers are ever contacted.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use frt_box::feed::{Batch, Feed, Told};
 use frt_box::{
-    ALPN, AccountKey, AccountOrigin, ConnectionKey, News, NewsNotice, PutOutcome, Request,
-    Response, ServerSecret, SpaceTag, StreamRef,
+    ALPN, AccountKey, AccountOrigin, ConnectionKey, ListOutcome, News, NewsNotice, NewsPiece,
+    PutOutcome, Request, Response, ServerSecret,
 };
 use iroh::endpoint::{Connection, IncomingAddr, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
@@ -21,59 +22,25 @@ use tokio::sync::{Notify, watch};
 use crate::config::ServerConfig;
 use crate::connlog::{ConnEvent, ConnEventKind};
 use crate::engine::{ShelfEngine, SideEffectSink, now_ms};
-use crate::fair::{FairUse, IpAcceptError};
-use crate::wire;
+use crate::fair::{FairUse, IpAcceptError, IpConnGuard};
+use crate::watch::{Refusal, Refusals};
+use crate::wire::{self, FrameError};
 
-/// Maximum distinct `(SpaceTag, StreamRef)` coalesced `News` entries buffered per connection.
-const MAX_COALESCED_NEWS_PER_CONN: usize = 4_096;
 /// Maximum time a non-`Put` call will pace on its own async task when an account hits its bucket.
 const MAX_FAIR_PACE_WAIT: Duration = Duration::from_millis(250);
 
-/// Coalesced per-connection `News` queue (`(tag, stream) -> max last`).
+/// What one connection still has to be told.
 struct NewsQueue {
-    pending: Mutex<BTreeMap<(SpaceTag, StreamRef), u64>>,
+    feed: Mutex<Feed>,
     notify: Notify,
 }
 
 impl NewsQueue {
-    fn new() -> Self {
+    fn new(device: ConnectionKey) -> Self {
         Self {
-            pending: Mutex::new(BTreeMap::new()),
+            feed: Mutex::new(Feed::new(device)),
             notify: Notify::new(),
         }
-    }
-
-    fn push(&self, news: News) {
-        let mut guard = self.pending.lock().unwrap();
-        let key = (news.tag, news.stream);
-        if !guard.contains_key(&key) && guard.len() >= MAX_COALESCED_NEWS_PER_CONN {
-            // Bounded memory: drop the oldest key if a client never drains; `List` catches up.
-            if let Some(first_key) = guard.keys().next().copied() {
-                guard.remove(&first_key);
-            }
-        }
-        guard
-            .entry(key)
-            .and_modify(|last| {
-                if news.last > *last {
-                    *last = news.last;
-                }
-            })
-            .or_insert(news.last);
-        drop(guard);
-        self.notify.notify_one();
-    }
-
-    fn take_all(&self) -> Vec<News> {
-        let mut guard = self.pending.lock().unwrap();
-        if guard.is_empty() {
-            return Vec::new();
-        }
-        let drained = std::mem::take(&mut *guard);
-        drained
-            .into_iter()
-            .map(|((tag, stream), last)| News { tag, stream, last })
-            .collect()
     }
 }
 
@@ -97,7 +64,7 @@ impl ConnectionRegistry {
 
     fn insert(&self, key: ConnectionKey, conn: Connection) -> (u64, Arc<NewsQueue>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let news = Arc::new(NewsQueue::new());
+        let news = Arc::new(NewsQueue::new(key));
         let mut guard = self.by_key.lock().unwrap();
         let list = guard.entry(key).or_default();
         // Bound simultaneous connections from the same device key to at most 4 (evict oldest).
@@ -128,6 +95,11 @@ impl ConnectionRegistry {
         self.by_key.lock().unwrap().values().map(Vec::len).sum()
     }
 
+    /// Number of devices with at least one connection.
+    pub fn device_count(&self) -> usize {
+        self.by_key.lock().unwrap().len()
+    }
+
     /// Close all active connections on server shutdown.
     pub fn close_all(&self) {
         let mut guard = self.by_key.lock().unwrap();
@@ -142,12 +114,17 @@ impl ConnectionRegistry {
 impl SideEffectSink for ConnectionRegistry {
     fn on_news(&self, notice: NewsNotice) {
         let guard = self.by_key.lock().unwrap();
-        for recipient in &notice.recipients {
-            if let Some(list) = guard.get(recipient) {
-                for active in list {
-                    active.news.push(notice.event);
-                }
-            }
+        let connected = notice.recipients.iter().filter_map(|key| guard.get(key));
+        for active in connected.flatten() {
+            active.news.feed.lock().unwrap().push(&notice.item);
+            active.news.notify.notify_one();
+        }
+    }
+
+    fn on_disconnect_all(&self) {
+        let all: Vec<_> = self.by_key.lock().unwrap().drain().collect();
+        for active in all.into_iter().flat_map(|(_, list)| list) {
+            active.conn.close(VarInt::from_u32(6), b"restarted");
         }
     }
 
@@ -207,6 +184,7 @@ pub async fn serve_endpoint(
     engine: ShelfEngine,
     fair: FairUse,
     registry: Arc<ConnectionRegistry>,
+    refusals: Arc<Refusals>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -227,12 +205,15 @@ pub async fn serve_endpoint(
                 let ip_guard = match fair.try_accept_ip(peer_addr.ip()) {
                     Ok(g) => g,
                     Err(err) => {
-                        let kind = match err {
-                            IpAcceptError::RateLimited => ConnEventKind::RejectedRateLimit,
+                        let (kind, refusal) = match err {
+                            IpAcceptError::RateLimited => {
+                                (ConnEventKind::RejectedRateLimit, Refusal::ConnectionRate)
+                            }
                             IpAcceptError::IpCapReached | IpAcceptError::GlobalCapReached => {
-                                ConnEventKind::RejectedCap
+                                (ConnEventKind::RejectedCap, Refusal::ConnectionLimit)
                             }
                         };
+                        refusals.count(refusal);
                         engine.record_conn_event(ConnEvent {
                             ts_ms: now_ms(),
                             kind,
@@ -249,13 +230,17 @@ pub async fn serve_endpoint(
                 let engine_c = engine.clone();
                 let fair_c = fair.clone();
                 let registry_c = Arc::clone(&registry);
+                let refusals_c = Arc::clone(&refusals);
                 let shutdown_c = shutdown.clone();
                 tokio::spawn(async move {
-                    let _ip_guard = ip_guard;
                     let Ok(conn) = incoming.await else {
                         return;
                     };
-                    handle_connection(conn, peer_addr, engine_c, fair_c, registry_c, shutdown_c).await;
+                    handle_connection(
+                        conn, peer_addr, ip_guard, engine_c, fair_c, registry_c, refusals_c,
+                        shutdown_c,
+                    )
+                    .await;
                 });
             }
         }
@@ -265,12 +250,15 @@ pub async fn serve_endpoint(
     endpoint.close().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     conn: Connection,
     initial_peer_addr: SocketAddr,
+    mut ip_guard: IpConnGuard,
     engine: ShelfEngine,
     fair: FairUse,
     registry: Arc<ConnectionRegistry>,
+    refusals: Arc<Refusals>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let conn_key = ConnectionKey(*conn.remote_id().as_bytes());
@@ -281,7 +269,11 @@ async fn handle_connection(
         let guard = engine.bindings().read().unwrap();
         guard.accounts_for_key(conn_key)
     };
+    if !authorizing_accounts.is_empty() {
+        ip_guard.registered();
+    }
     let Some(_acct_conn_guard) = fair.try_acquire_account_conns(&authorizing_accounts) else {
+        refusals.count(Refusal::ConnectionLimit);
         engine.record_conn_event(ConnEvent {
             ts_ms: now_ms(),
             kind: ConnEventKind::RejectedCap,
@@ -305,9 +297,13 @@ async fn handle_connection(
 
     let (reg_id, news_queue) = registry.insert(conn_key, conn.clone());
 
-    // Spawn coalesced `News` push task for this connection (opens uni-stream lazily on first News).
-    let news_conn = conn.clone();
-    let news_task = tokio::spawn(run_news_sender(news_conn, news_queue));
+    let news_task = tokio::spawn(run_news_sender(
+        conn.clone(),
+        conn_key,
+        Arc::clone(&news_queue),
+        engine.clone(),
+        fair.clone(),
+    ));
 
     loop {
         tokio::select! {
@@ -324,9 +320,14 @@ async fn handle_connection(
                 let conn_c = conn.clone();
                 let engine_c = engine.clone();
                 let fair_c = fair.clone();
+                let refusals_c = Arc::clone(&refusals);
+                let news_c = Arc::clone(&news_queue);
                 tokio::spawn(async move {
                     let addr = current_peer_addr(&conn_c, peer_addr);
-                    handle_stream(send, recv, conn_key, addr, engine_c, fair_c).await;
+                    handle_stream(
+                        send, recv, conn_key, addr, engine_c, fair_c, refusals_c, news_c,
+                    )
+                    .await;
                 });
             }
         }
@@ -345,14 +346,59 @@ async fn handle_connection(
     });
 }
 
-async fn run_news_sender(conn: Connection, queue: Arc<NewsQueue>) {
+async fn run_news_sender(
+    conn: Connection,
+    device: ConnectionKey,
+    queue: Arc<NewsQueue>,
+    engine: ShelfEngine,
+    fair: FairUse,
+) {
     let mut uni: Option<iroh::endpoint::SendStream> = None;
     loop {
-        let batch = queue.take_all();
-        if batch.is_empty() {
+        let batch = queue.feed.lock().unwrap().take();
+        let Some(batch) = batch else {
             queue.notify.notified().await;
             continue;
-        }
+        };
+        let news = match batch {
+            Batch::Behind(tag) => News::Behind { tag },
+            Batch::Pieces(pieces) => {
+                let Some((last, _)) = pieces.last() else {
+                    continue;
+                };
+                let (tag, position) = (last.tag, last.position);
+                let account = engine
+                    .bindings()
+                    .read()
+                    .unwrap()
+                    .authorized_account(device, tag);
+                // No longer on the list.
+                let Some((account, origin)) = account else {
+                    continue;
+                };
+                let pieces = pieces
+                    .iter()
+                    .filter(|(_, told)| *told != Told::Own)
+                    .map(|(item, told)| {
+                        let bytes = item.bytes.as_ref().filter(|bytes| {
+                            *told == Told::WithBytes
+                                && fair.try_take_news_bytes(account, origin, bytes.len() as u64)
+                        });
+                        NewsPiece {
+                            stream: item.stream,
+                            number: item.number,
+                            size: item.size,
+                            bytes: bytes.cloned(),
+                        }
+                    })
+                    .collect();
+                News::Pieces {
+                    tag,
+                    position,
+                    pieces,
+                }
+            }
+        };
         if uni.is_none() {
             match conn.open_uni().await {
                 Ok(s) => uni = Some(s),
@@ -360,17 +406,16 @@ async fn run_news_sender(conn: Connection, queue: Arc<NewsQueue>) {
             }
         }
         let stream = uni.as_mut().unwrap();
-        for news in batch {
-            if wire::write_news_frame(stream, &Response::News(news))
-                .await
-                .is_err()
-            {
-                return;
-            }
+        if wire::write_news_frame(stream, &Response::News(news))
+            .await
+            .is_err()
+        {
+            return;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_stream(
     mut send: iroh::endpoint::SendStream,
     mut recv: iroh::endpoint::RecvStream,
@@ -378,10 +423,16 @@ async fn handle_stream(
     peer_addr: SocketAddr,
     engine: ShelfEngine,
     fair: FairUse,
+    refusals: Arc<Refusals>,
+    news: Arc<NewsQueue>,
 ) {
     let (request, wire_in_bytes) = match wire::read_request(&mut recv).await {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
+            // A connection that ended in the middle of a message is not refused.
+            if !matches!(e, FrameError::Io(_)) {
+                refusals.count(Refusal::Malformed);
+            }
             let _ = send.reset(VarInt::from_u32(1));
             return;
         }
@@ -412,6 +463,7 @@ async fn handle_stream(
             if let Err(wait) = fair.try_take_account_request(acct, origin, wire_in_bytes) {
                 engine.record_rate_limited(acct);
                 if is_put {
+                    refusals.count(Refusal::RateLimited);
                     // Gently pace abusive Put flooders before replying RateLimited so a tight
                     // retry loop cannot burn QUIC/TLS CPU on other accounts' cores.
                     tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
@@ -426,6 +478,7 @@ async fn handle_stream(
                     .try_take_account_request(acct, origin, wire_in_bytes)
                     .is_err()
                 {
+                    refusals.count(Refusal::RateLimited);
                     let _ = send.reset(VarInt::from_u32(5));
                     return;
                 }
@@ -435,6 +488,7 @@ async fn handle_stream(
             if let Err(wait) = fair.try_take_anon_request(peer_addr.ip()) {
                 tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
                 if fair.try_take_anon_request(peer_addr.ip()).is_err() {
+                    refusals.count(Refusal::RateLimited);
                     let _ = send.reset(VarInt::from_u32(5));
                     return;
                 }
@@ -445,6 +499,12 @@ async fn handle_stream(
     // Acquire per-account in-flight writer permit so no account can flood the writer queue while
     // still allowing legitimate in-quota concurrent Puts to pipeline and share a group commit.
     let _in_flight = fair.acquire_in_flight(fair_acct).await;
+
+    // Pieces that are saved from here on wait, until it is known whether the answer contains them.
+    let asked = match &request {
+        Request::List(r) => Some((r.tag, news.feed.lock().unwrap().ask(r.tag))),
+        _ => None,
+    };
 
     let output = match engine
         .call(
@@ -462,6 +522,19 @@ async fn handle_stream(
             return;
         }
     };
+
+    if let (Some((tag, round)), Response::List(answer)) = (asked, &output.response) {
+        let position = match answer {
+            ListOutcome::Streams { position, .. } => Some(*position),
+            ListOutcome::Unknown => None,
+        };
+        news.feed.lock().unwrap().start(tag, round, position);
+        news.notify.notify_one();
+    }
+
+    if let Some(refusal) = Refusal::of(&output.response) {
+        refusals.count(refusal);
+    }
 
     // Debit outbound traffic bytes (e.g. `Get` pieces) against the owning account's traffic bucket.
     if output.outbound_bytes > 0

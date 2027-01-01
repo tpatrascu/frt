@@ -2,25 +2,30 @@
 //!
 //! Every operation takes explicit inputs (caller identity, request, and `now_ms`) and returns an
 //! answer together with the exact [`DiskOp`] mutations to persist before replying, plus any
-//! disconnected keys (for relay eviction) or coalesced [`News`] notifications.
+//! keys to disconnect or a piece to tell the other devices about.
+//!
+//! Each stored piece has a position in its tag. A device confirms with one number that it has
+//! everything up to there, and a piece goes when everybody who needs it has confirmed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use crate::account::{
     AccountError, AccountLimits, AccountOrigin, AccountRecord, RegistrationPolicy, SpaceList,
     validate_contact, validate_ed25519_public,
 };
+use crate::feed::NewsItem;
 use crate::message::{
     CreateAccountOutcome, CreateAccountRequest, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
-    HelloOutcome, HelloRequest, ListOutcome, ListRequest, News, Piece, PutOutcome, PutRequest,
+    HelloOutcome, HelloRequest, ListOutcome, ListRequest, Piece, PutOutcome, PutRequest,
     RegisterOutcome, StreamRange,
 };
 use crate::{
     AccountKey, ConnectionKey, HOUR_MS, MAX_GET_BYTES, MAX_GET_PIECES, MAX_MESSAGE_BYTES,
-    MAX_RETENTION_MS, MAX_SUPERSEDED_PER_SPACE, MAX_VARIANTS_PER_NUMBER, SpaceTag, StreamKind,
-    StreamRef,
+    MAX_NEWS_PIECE_BYTES, MAX_RETENTION_MS, MAX_SUPERSEDED_PER_SPACE, MAX_VARIANTS_PER_NUMBER,
+    SpaceTag, StreamKind, StreamRef,
 };
 
 /// Maximum per-IP signup buckets tracked simultaneously in memory.
@@ -48,8 +53,18 @@ pub struct PieceRecord {
     pub sender: ConnectionKey,
     pub bytes: Vec<u8>,
     pub stored_at_ms: u64,
+    /// Counts over all accounts, so it never leaves the server.
     pub insert_seq: u64,
-    pub done_by: Vec<ConnectionKey>,
+    /// Counts the pieces of this tag, from 1.
+    pub position: u64,
+}
+
+/// Persistent record of how far one device has confirmed a tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoneRecord {
+    pub tag: SpaceTag,
+    pub device: ConnectionKey,
+    pub position: u64,
 }
 
 /// Persistent mutation emitted by [`Shelf`] to be committed atomically by `disk.rs`.
@@ -60,18 +75,16 @@ pub enum DiskOp {
     PutSpace(SpaceRecord),
     DeleteSpace(SpaceTag),
     PutPiece(PieceRecord),
-    UpdatePieceDone {
-        tag: SpaceTag,
-        stream: StreamRef,
-        number: u64,
-        sender: ConnectionKey,
-        done_by: Vec<ConnectionKey>,
-    },
     DeletePiece {
         tag: SpaceTag,
         stream: StreamRef,
         number: u64,
         sender: ConnectionKey,
+    },
+    PutDone(DoneRecord),
+    DeleteDone {
+        tag: SpaceTag,
+        device: ConnectionKey,
     },
 }
 
@@ -80,7 +93,7 @@ pub enum DiskOp {
 pub struct CallResult<T> {
     pub outcome: T,
     pub disk_ops: Vec<DiskOp>,
-    /// Connection keys that are no longer registered on any space after this call.
+    /// Whose connections have to end, see [`RegisterResult::disconnected_keys`].
     pub disconnected_keys: Vec<ConnectionKey>,
 }
 
@@ -89,14 +102,17 @@ pub struct CallResult<T> {
 pub struct RegisterResult {
     pub outcome: RegisterOutcome,
     pub disk_ops: Vec<DiskOp>,
-    /// Connection keys that are no longer registered on any space after this call.
+    /// Whose connections have to end: devices that are in no space any more, and those that were
+    /// taken off this list. If one of them comes back to the list later, it must begin with a
+    /// `List` again, because nobody told it about the pieces in between.
     pub disconnected_keys: Vec<ConnectionKey>,
 }
 
-/// Notification to forward to connected recipients after a successful [`Shelf::put`].
+/// A new piece, and who has to be told once it is saved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewsNotice {
-    pub event: News,
+    pub item: Arc<NewsItem>,
+    /// With the sender, who has to know the position of the own piece.
     pub recipients: Vec<ConnectionKey>,
 }
 
@@ -131,6 +147,7 @@ pub enum ShelfLoadError {
     UnknownAccount,
     UnknownSpaceTag,
     DuplicatePiece,
+    DuplicatePosition,
     InvalidRecord,
 }
 
@@ -261,7 +278,7 @@ struct Variant {
     bytes: Vec<u8>,
     stored_at_ms: u64,
     insert_seq: u64,
-    done_by: BTreeSet<ConnectionKey>,
+    position: u64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -281,9 +298,37 @@ struct TagEntry {
     expires_at_ms: Option<u64>,
     retired: bool,
     streams: BTreeMap<StreamRef, StreamEntry>,
+    /// The position of the newest piece there ever was. After a start of the server it is only as
+    /// high as the pieces and the confirmations that are left. That is enough: no connection
+    /// survives a start, and nobody has confirmed more.
+    newest: u64,
+    /// How far each device has confirmed. Only devices on the list, and nobody with 0.
+    done: BTreeMap<ConnectionKey, u64>,
+    /// Pieces that wait for all devices, by position.
+    for_all: BTreeMap<u64, PieceId>,
+    /// Pieces that wait for one device.
+    for_one: BTreeMap<(ConnectionKey, u64), PieceId>,
 }
 
 impl TagEntry {
+    /// Up to where every device on the list has confirmed.
+    fn done_by_all(&self) -> u64 {
+        if self.done.len() < self.keys.len() {
+            return 0;
+        }
+        self.done.values().copied().min().unwrap_or(0)
+    }
+
+    fn index(&mut self, position: u64, pid: PieceId) -> bool {
+        self.newest = self.newest.max(position);
+        match pid.stream.kind {
+            StreamKind::ForDevice(target) => self.for_one.insert((target, position), pid).is_none(),
+            StreamKind::Numbered | StreamKind::Latest => {
+                self.for_all.insert(position, pid).is_none()
+            }
+        }
+    }
+
     fn to_record(&self) -> SpaceRecord {
         SpaceRecord {
             space_id: self.space_id,
@@ -374,12 +419,13 @@ impl Shelf {
         self.policy = policy;
     }
 
-    /// Reconstruct a [`Shelf`] from persisted `accounts`, `spaces`, and `pieces` records.
+    /// Reconstruct a [`Shelf`] from persisted `accounts`, `spaces`, `pieces`, and `done` records.
     pub fn from_records(
         policy: RegistrationPolicy,
         accounts: Vec<AccountRecord>,
         spaces: Vec<SpaceRecord>,
         pieces: Vec<PieceRecord>,
+        done: Vec<DoneRecord>,
     ) -> Result<Self, ShelfLoadError> {
         let mut shelf = Self::new(policy);
 
@@ -477,6 +523,10 @@ impl Shelf {
                         expires_at_ms: rec.expires_at_ms,
                         retired: rec.retired,
                         streams: BTreeMap::new(),
+                        newest: 0,
+                        done: BTreeMap::new(),
+                        for_all: BTreeMap::new(),
+                        for_one: BTreeMap::new(),
                     },
                 );
             }
@@ -506,6 +556,8 @@ impl Shelf {
                 || rec.bytes.is_empty()
                 || rec.bytes.len() > MAX_MESSAGE_BYTES
                 || rec.insert_seq == 0
+                || rec.position == 0
+                || rec.position == u64::MAX
             {
                 return Err(ShelfLoadError::InvalidRecord);
             }
@@ -518,10 +570,6 @@ impl Shelf {
             let space_id = tag_entry.space_id;
             let account = tag_entry.account;
             let piece_len = rec.bytes.len() as u64;
-            let mut done_by = BTreeSet::new();
-            for k in rec.done_by {
-                done_by.insert(k);
-            }
             let pid = PieceId {
                 tag: rec.tag,
                 stream: rec.stream,
@@ -543,9 +591,12 @@ impl Shelf {
                 bytes: rec.bytes,
                 stored_at_ms: rec.stored_at_ms,
                 insert_seq: rec.insert_seq,
-                done_by,
+                position: rec.position,
             });
             variants.sort_by_key(|v| v.sender);
+            if !tag_entry.index(rec.position, pid) {
+                return Err(ShelfLoadError::DuplicatePosition);
+            }
 
             shelf.next_insert_seq = shelf.next_insert_seq.max(rec.insert_seq.saturating_add(1));
             shelf
@@ -571,6 +622,20 @@ impl Shelf {
                 acct.evict_index
                     .insert((rec.stored_at_ms, rec.insert_seq, pid));
             }
+        }
+
+        for rec in done {
+            let Some(tag_entry) = shelf.tags.get_mut(&rec.tag) else {
+                return Err(ShelfLoadError::UnknownSpaceTag);
+            };
+            if rec.position == 0
+                || rec.position == u64::MAX
+                || !tag_entry.keys.contains(&rec.device)
+                || tag_entry.done.insert(rec.device, rec.position).is_some()
+            {
+                return Err(ShelfLoadError::InvalidRecord);
+            }
+            tag_entry.newest = tag_entry.newest.max(rec.position);
         }
 
         Ok(shelf)
@@ -692,12 +757,19 @@ impl Shelf {
                 self.remove_variant_inner(pid, false, &mut disk_ops);
             }
             if let Some(tag_entry) = self.tags.remove(&tag) {
+                for &device in tag_entry.done.keys() {
+                    disk_ops.push(DiskOp::DeleteDone { tag, device });
+                }
                 if !tag_entry.retired {
                     if let Some(exp) = tag_entry.expires_at_ms {
                         self.tag_expiry_index.remove(&(exp, tag));
                     }
+                    let is_head = tag_entry.replaced_by.is_none();
                     for k in tag_entry.keys {
                         self.dec_key_ref(k, &mut disconnected_keys);
+                        if is_head {
+                            disconnect(k, &mut disconnected_keys);
+                        }
                     }
                 }
                 disk_ops.push(DiskOp::DeleteSpace(tag));
@@ -1040,7 +1112,10 @@ impl Shelf {
             }
         }
         CallResult {
-            outcome: ListOutcome::Streams(ranges),
+            outcome: ListOutcome::Streams {
+                position: self.tags[&req.tag].newest,
+                streams: ranges,
+            },
             disk_ops,
             disconnected_keys,
         }
@@ -1115,19 +1190,7 @@ impl Shelf {
         }
 
         // Check for identical duplicate (idempotent retry / peer deduplication).
-        if let Some(existing_sender) =
-            self.find_identical_variant(req.tag, req.stream, req.number, &req.bytes)
-        {
-            self.mark_variant_done_by(
-                PieceId {
-                    tag: req.tag,
-                    stream: req.stream,
-                    number: req.number,
-                    sender: existing_sender,
-                },
-                caller,
-                &mut disk_ops,
-            );
+        if self.has_identical_variant(req.tag, req.stream, req.number, &req.bytes) {
             return PutResult {
                 outcome: PutOutcome::Ok,
                 disk_ops,
@@ -1308,10 +1371,16 @@ impl Shelf {
         let _ = stream_exists;
         let insert_seq = self.next_insert_seq;
         self.next_insert_seq = self.next_insert_seq.checked_add(1).expect("insert_seq");
-        let mut done_by = BTreeSet::new();
-        if !matches!(req.stream.kind, StreamKind::ForDevice(_)) {
-            done_by.insert(caller);
-        }
+        let position = self.tags[&req.tag].newest + 1;
+        let item = Arc::new(NewsItem {
+            tag: req.tag,
+            position,
+            stream: req.stream,
+            number: req.number,
+            sender: caller,
+            size: req.bytes.len() as u32,
+            bytes: (req.bytes.len() <= MAX_NEWS_PIECE_BYTES).then(|| req.bytes.clone()),
+        });
         self.insert_variant(
             req.tag,
             req.stream,
@@ -1321,38 +1390,23 @@ impl Shelf {
                 bytes: req.bytes,
                 stored_at_ms: now_ms,
                 insert_seq,
-                done_by,
+                position,
             },
             &mut disk_ops,
         );
 
-        let last = *self.tags[&req.tag].streams[&req.stream]
-            .pieces
-            .keys()
-            .next_back()
-            .unwrap();
         let recipients = match req.stream.kind {
             StreamKind::ForDevice(target) => vec![target],
-            StreamKind::Numbered | StreamKind::Latest => self.tags[&req.tag]
-                .keys
-                .iter()
-                .copied()
-                .filter(|&k| k != caller)
-                .collect(),
+            StreamKind::Numbered | StreamKind::Latest => {
+                self.tags[&req.tag].keys.iter().copied().collect()
+            }
         };
 
         PutResult {
             outcome: PutOutcome::Ok,
             disk_ops,
             disconnected_keys,
-            notify: Some(NewsNotice {
-                event: News {
-                    tag: req.tag,
-                    stream: req.stream,
-                    last,
-                },
-                recipients,
-            }),
+            notify: Some(NewsNotice { item, recipients }),
         }
     }
 
@@ -1421,10 +1475,8 @@ impl Shelf {
         }
     }
 
-    /// Handle `Done(tag, stream, number)` from an authenticated device `caller`.
-    ///
-    /// Marks `caller` as having received every currently stored variant in `stream` with piece
-    /// number `<= number`, deleting any variant once all required recipients have confirmed it.
+    /// Handle `Done(tag, position)` from an authenticated device `caller`: it has everything up to
+    /// `position`. Deletes what nobody waits for any more.
     pub fn done(
         &mut self,
         caller: ConnectionKey,
@@ -1444,44 +1496,31 @@ impl Shelf {
         }
         self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
 
-        if req.number == 0 || req.number == u64::MAX {
+        let tag_entry = self.tags.get_mut(&req.tag).unwrap();
+        if req.position > tag_entry.newest {
             return CallResult {
-                outcome: DoneOutcome::Ok,
+                outcome: DoneOutcome::Refused,
                 disk_ops,
                 disconnected_keys,
             };
         }
-        if let StreamKind::ForDevice(target) = req.stream.kind
-            && target != caller
-        {
-            return CallResult {
-                outcome: DoneOutcome::Ok,
-                disk_ops,
-                disconnected_keys,
-            };
-        }
-
-        let target_ids: Vec<PieceId> = self.tags[&req.tag]
-            .streams
-            .get(&req.stream)
-            .map(|stream_entry| {
-                stream_entry
-                    .pieces
-                    .range(..=req.number)
-                    .flat_map(|(&number, variants)| {
-                        variants.iter().map(move |v| PieceId {
-                            tag: req.tag,
-                            stream: req.stream,
-                            number,
-                            sender: v.sender,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        for pid in target_ids {
-            self.mark_variant_done_by(pid, caller, &mut disk_ops);
+        // An older confirmation may arrive after a newer one.
+        if req.position > tag_entry.done.get(&caller).copied().unwrap_or(0) {
+            tag_entry.done.insert(caller, req.position);
+            disk_ops.push(DiskOp::PutDone(DoneRecord {
+                tag: req.tag,
+                device: caller,
+                position: req.position,
+            }));
+            let own: Vec<PieceId> = tag_entry
+                .for_one
+                .range((caller, 0)..=(caller, req.position))
+                .map(|(_, &pid)| pid)
+                .collect();
+            for pid in own {
+                self.remove_variant(pid, &mut disk_ops);
+            }
+            self.remove_done_by_all(req.tag, &mut disk_ops);
         }
 
         CallResult {
@@ -1629,6 +1668,10 @@ impl Shelf {
                 expires_at_ms: None,
                 retired: false,
                 streams: BTreeMap::new(),
+                newest: 0,
+                done: BTreeMap::new(),
+                for_all: BTreeMap::new(),
+                for_one: BTreeMap::new(),
             };
             let record = tag_entry.to_record();
             self.tags.insert(list.tag, tag_entry);
@@ -1699,6 +1742,10 @@ impl Shelf {
             expires_at_ms: None,
             retired: false,
             streams: BTreeMap::new(),
+            newest: 0,
+            done: BTreeMap::new(),
+            for_all: BTreeMap::new(),
+            for_one: BTreeMap::new(),
         };
         let new_record = new_tag_entry.to_record();
         self.tags.insert(list.tag, new_tag_entry);
@@ -1757,6 +1804,7 @@ impl Shelf {
         };
         for &k in &removed {
             self.dec_key_ref(k, disconnected_keys);
+            disconnect(k, disconnected_keys);
         }
         disk_ops.push(DiskOp::PutSpace(record));
 
@@ -1849,78 +1897,34 @@ impl Shelf {
         }
     }
 
-    /// Delete `ForDevice(k)` pieces for `removed` keys and delete any remaining pieces on `tag`
-    /// that now have `Done` from all remaining keys in `tag.keys`.
+    /// Forget what `removed` devices have confirmed, and delete the pieces that waited only for them.
     fn cleanup_after_removed_keys(
         &mut self,
         tag: SpaceTag,
         removed: &[ConnectionKey],
         disk_ops: &mut Vec<DiskOp>,
     ) {
-        let removed_set: BTreeSet<ConnectionKey> = removed.iter().copied().collect();
+        let tag_entry = self.tags.get_mut(&tag).unwrap();
         let mut to_delete = Vec::new();
-        let mut to_update_done = Vec::new();
-
-        if let Some(tag_entry) = self.tags.get_mut(&tag) {
-            let current_keys = tag_entry.keys.clone();
-            for (&stream_ref, stream_entry) in &mut tag_entry.streams {
-                if let StreamKind::ForDevice(target) = stream_ref.kind {
-                    if removed_set.contains(&target) {
-                        for (&number, variants) in &stream_entry.pieces {
-                            for v in variants {
-                                to_delete.push(PieceId {
-                                    tag,
-                                    stream: stream_ref,
-                                    number,
-                                    sender: v.sender,
-                                });
-                            }
-                        }
-                    }
-                    continue;
-                }
-                for (&number, variants) in &mut stream_entry.pieces {
-                    for v in variants.iter_mut() {
-                        let mut changed = false;
-                        for &rk in &removed_set {
-                            if v.done_by.remove(&rk) {
-                                changed = true;
-                            }
-                        }
-                        if current_keys.iter().all(|k| v.done_by.contains(k)) {
-                            to_delete.push(PieceId {
-                                tag,
-                                stream: stream_ref,
-                                number,
-                                sender: v.sender,
-                            });
-                        } else if changed {
-                            to_update_done.push((
-                                PieceId {
-                                    tag,
-                                    stream: stream_ref,
-                                    number,
-                                    sender: v.sender,
-                                },
-                                v.done_by.iter().copied().collect::<Vec<_>>(),
-                            ));
-                        }
-                    }
-                }
+        for &device in removed {
+            if tag_entry.done.remove(&device).is_some() {
+                disk_ops.push(DiskOp::DeleteDone { tag, device });
             }
+            let own = tag_entry.for_one.range((device, 0)..=(device, u64::MAX));
+            to_delete.extend(own.map(|(_, &pid)| pid));
         }
-
         for pid in to_delete {
             self.remove_variant(pid, disk_ops);
         }
-        for (pid, done_by) in to_update_done {
-            disk_ops.push(DiskOp::UpdatePieceDone {
-                tag: pid.tag,
-                stream: pid.stream,
-                number: pid.number,
-                sender: pid.sender,
-                done_by,
-            });
+        self.remove_done_by_all(tag, disk_ops);
+    }
+
+    fn remove_done_by_all(&mut self, tag: SpaceTag, disk_ops: &mut Vec<DiskOp>) {
+        let tag_entry = &self.tags[&tag];
+        let done = tag_entry.done_by_all();
+        let to_delete: Vec<PieceId> = tag_entry.for_all.range(..=done).map(|(_, &p)| p).collect();
+        for pid in to_delete {
+            self.remove_variant(pid, disk_ops);
         }
     }
 
@@ -1937,6 +1941,9 @@ impl Shelf {
         }
         let (old_keys, old_exp, record) = {
             let entry = self.tags.get_mut(&tag).unwrap();
+            for device in std::mem::take(&mut entry.done).into_keys() {
+                disk_ops.push(DiskOp::DeleteDone { tag, device });
+            }
             let old_keys: Vec<ConnectionKey> = entry.keys.iter().copied().collect();
             let old_exp = entry.expires_at_ms.take();
             entry.keys.clear();
@@ -1951,6 +1958,10 @@ impl Shelf {
         }
         for k in old_keys {
             self.dec_key_ref(k, disconnected_keys);
+            // Only the newest tag of a space can get keys again.
+            if record.replaced_by.is_none() {
+                disconnect(k, disconnected_keys);
+            }
         }
         disk_ops.push(DiskOp::PutSpace(record));
     }
@@ -1990,71 +2001,17 @@ impl Shelf {
         }
     }
 
-    fn find_identical_variant(
+    fn has_identical_variant(
         &self,
         tag: SpaceTag,
         stream: StreamRef,
         number: u64,
         bytes: &[u8],
-    ) -> Option<ConnectionKey> {
-        let stream_entry = self.tags.get(&tag)?.streams.get(&stream)?;
-        let variants = stream_entry.pieces.get(&number)?;
-        variants
-            .iter()
-            .find(|v| v.bytes.as_slice() == bytes)
-            .map(|v| v.sender)
-    }
-
-    fn mark_variant_done_by(
-        &mut self,
-        pid: PieceId,
-        caller: ConnectionKey,
-        disk_ops: &mut Vec<DiskOp>,
-    ) {
-        if let StreamKind::ForDevice(target) = pid.stream.kind
-            && caller != target
-        {
-            return;
-        }
-        let (is_complete, updated_done_by) = {
-            let Some(tag_entry) = self.tags.get_mut(&pid.tag) else {
-                return;
-            };
-            let Some(stream_entry) = tag_entry.streams.get_mut(&pid.stream) else {
-                return;
-            };
-            let Some(variants) = stream_entry.pieces.get_mut(&pid.number) else {
-                return;
-            };
-            let Some(variant) = variants.iter_mut().find(|v| v.sender == pid.sender) else {
-                return;
-            };
-            let inserted = variant.done_by.insert(caller);
-            let complete = match pid.stream.kind {
-                StreamKind::ForDevice(target) => variant.done_by.contains(&target),
-                StreamKind::Numbered | StreamKind::Latest => {
-                    tag_entry.keys.iter().all(|k| variant.done_by.contains(k))
-                }
-            };
-            let updated = if !complete && inserted {
-                Some(variant.done_by.iter().copied().collect::<Vec<_>>())
-            } else {
-                None
-            };
-            (complete, updated)
-        };
-
-        if is_complete {
-            self.remove_variant(pid, disk_ops);
-        } else if let Some(done_by) = updated_done_by {
-            disk_ops.push(DiskOp::UpdatePieceDone {
-                tag: pid.tag,
-                stream: pid.stream,
-                number: pid.number,
-                sender: pid.sender,
-                done_by,
-            });
-        }
+    ) -> bool {
+        self.tags
+            .get(&tag)
+            .and_then(|entry| entry.streams.get(&stream)?.pieces.get(&number))
+            .is_some_and(|variants| variants.iter().any(|v| v.bytes == bytes))
     }
 
     fn insert_variant(
@@ -2082,10 +2039,11 @@ impl Shelf {
             bytes: variant.bytes.clone(),
             stored_at_ms,
             insert_seq,
-            done_by: variant.done_by.iter().copied().collect(),
+            position: variant.position,
         };
 
         let tag_entry = self.tags.get_mut(&tag).unwrap();
+        tag_entry.index(variant.position, pid);
         let space_id = tag_entry.space_id;
         let account = tag_entry.account;
         let is_new_stream = !tag_entry.streams.contains_key(&stream);
@@ -2151,6 +2109,14 @@ impl Shelf {
             } else {
                 false
             };
+            match pid.stream.kind {
+                StreamKind::ForDevice(target) => {
+                    tag_entry.for_one.remove(&(target, removed.position));
+                }
+                StreamKind::Numbered | StreamKind::Latest => {
+                    tag_entry.for_all.remove(&removed.position);
+                }
+            }
             (space_id, account, removed, stream_removed)
         };
 
@@ -2245,8 +2211,17 @@ impl Shelf {
                 assert!(tag_entry.keys.is_empty());
                 assert!(tag_entry.streams.is_empty());
                 assert!(tag_entry.expires_at_ms.is_none());
+                assert!(tag_entry.done.is_empty());
+                assert!(tag_entry.for_all.is_empty() && tag_entry.for_one.is_empty());
                 continue;
             }
+            for (device, &done) in &tag_entry.done {
+                assert!(tag_entry.keys.contains(device));
+                assert!(done > 0 && done <= tag_entry.newest);
+            }
+            let done_by_all = tag_entry.done_by_all();
+            let mut expected_for_all = BTreeMap::new();
+            let mut expected_for_one = BTreeMap::new();
             for &k in &tag_entry.keys {
                 *expected_refcounts.entry(k).or_insert(0) += 1;
             }
@@ -2281,19 +2256,27 @@ impl Shelf {
                             space_entry.1 += len;
                             acct_entry.1 += len;
                         }
-                        expected_expiry.insert((
-                            v.stored_at_ms,
-                            v.insert_seq,
-                            PieceId {
-                                tag,
-                                stream,
-                                number,
-                                sender: v.sender,
-                            },
-                        ));
+                        let pid = PieceId {
+                            tag,
+                            stream,
+                            number,
+                            sender: v.sender,
+                        };
+                        expected_expiry.insert((v.stored_at_ms, v.insert_seq, pid));
+                        assert!(v.position > 0 && v.position <= tag_entry.newest);
+                        if let StreamKind::ForDevice(target) = stream.kind {
+                            let done = tag_entry.done.get(&target).copied().unwrap_or(0);
+                            assert!(v.position > done, "a piece nobody waits for");
+                            expected_for_one.insert((target, v.position), pid);
+                        } else {
+                            assert!(v.position > done_by_all, "a piece nobody waits for");
+                            expected_for_all.insert(v.position, pid);
+                        }
                     }
                 }
             }
+            assert_eq!(tag_entry.for_all, expected_for_all);
+            assert_eq!(tag_entry.for_one, expected_for_one);
         }
 
         for (&space_id, space) in &self.spaces {
@@ -2323,6 +2306,12 @@ impl Shelf {
         assert_eq!(self.key_refcounts, expected_refcounts);
         assert_eq!(self.expiry_index, expected_expiry);
         assert_eq!(self.tag_expiry_index, expected_tag_expiry);
+    }
+}
+
+fn disconnect(key: ConnectionKey, disconnected_keys: &mut Vec<ConnectionKey>) {
+    if !disconnected_keys.contains(&key) {
+        disconnected_keys.push(key);
     }
 }
 
@@ -2376,7 +2365,10 @@ mod tests {
             100,
         );
         assert_eq!(put.outcome, PutOutcome::Ok);
-        assert_eq!(put.notify.unwrap().recipients, vec![bob]);
+        let news = put.notify.unwrap();
+        assert_eq!(news.recipients, vec![ana.min(bob), ana.max(bob)]);
+        assert_eq!((news.item.position, news.item.number), (1, 18));
+        assert_eq!(news.item.bytes.as_deref(), Some(&b"cipher18"[..]));
         assert_eq!(shelf.total_bytes_used(), 8);
 
         // Ana already has it, so List with have=0 still shows it (waiting for Bob), while List
@@ -2385,11 +2377,14 @@ mod tests {
             shelf
                 .list(bob, ListRequest { tag, have: vec![] }, 101)
                 .outcome,
-            ListOutcome::Streams(vec![StreamRange {
-                stream: log,
-                first: 18,
-                last: 18,
-            }])
+            ListOutcome::Streams {
+                position: 1,
+                streams: vec![StreamRange {
+                    stream: log,
+                    first: 18,
+                    last: 18,
+                }]
+            }
         );
         assert_eq!(
             shelf
@@ -2402,7 +2397,10 @@ mod tests {
                     101
                 )
                 .outcome,
-            ListOutcome::Streams(vec![])
+            ListOutcome::Streams {
+                position: 1,
+                streams: vec![]
+            }
         );
 
         let got = shelf.get(
@@ -2423,23 +2421,77 @@ mod tests {
             }])
         );
 
-        let done = shelf.done(
-            bob,
-            DoneRequest {
-                tag,
-                stream: log,
-                number: 18,
-            },
-            103,
-        );
-        assert_eq!(done.outcome, DoneOutcome::Ok);
+        let done = |position| DoneRequest { tag, position };
+        assert_eq!(shelf.done(bob, done(2), 103).outcome, DoneOutcome::Refused);
+        assert_eq!(shelf.done(bob, done(1), 103).outcome, DoneOutcome::Ok);
+        assert_eq!(shelf.total_bytes_used(), 8, "Ana has not confirmed");
+        assert_eq!(shelf.done(ana, done(1), 103).outcome, DoneOutcome::Ok);
         assert_eq!(shelf.total_bytes_used(), 0);
         assert_eq!(
             shelf
                 .list(bob, ListRequest { tag, have: vec![] }, 104)
                 .outcome,
-            ListOutcome::Streams(vec![])
+            ListOutcome::Streams {
+                position: 1,
+                streams: vec![]
+            }
         );
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn a_device_that_comes_back_to_the_list_has_confirmed_nothing() {
+        let (mut shelf, account, ana, bob, tag) = setup_two_devices();
+        let eva = key(30);
+        // Bob is in another space too, so he would stay connected.
+        let other = SpaceTag([8; 32]);
+        let list = SpaceList::sign(&account, other, 1, vec![bob], None).unwrap();
+        assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+
+        let stream = StreamRef::numbered(StreamId::derive(tag, "log", &[1]));
+        let put = |number| PutRequest {
+            tag,
+            stream,
+            number,
+            bytes: vec![number as u8; 10],
+        };
+        assert_eq!(shelf.put(ana, put(1), 1).outcome, PutOutcome::Ok);
+        let done = |position| DoneRequest { tag, position };
+        assert_eq!(shelf.done(bob, done(1), 2).outcome, DoneOutcome::Ok);
+
+        let without_bob = SpaceList::sign(&account, tag, 2, vec![ana, eva], None).unwrap();
+        let removed = shelf.register(without_bob, 3);
+        assert_eq!(removed.disconnected_keys, vec![bob]);
+        assert_eq!(shelf.put(ana, put(2), 4).outcome, PutOutcome::Ok);
+        let with_bob = SpaceList::sign(&account, tag, 3, vec![ana, bob], None).unwrap();
+        assert_eq!(shelf.register(with_bob, 5).outcome, RegisterOutcome::Ok);
+
+        assert_eq!(shelf.done(ana, done(2), 6).outcome, DoneOutcome::Ok);
+        assert_eq!(shelf.total_pieces(), 2, "Bob needs both");
+        assert_eq!(shelf.done(bob, done(2), 7).outcome, DoneOutcome::Ok);
+        assert_eq!(shelf.total_pieces(), 0);
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn a_second_content_has_its_own_position_and_is_told() {
+        let (mut shelf, _, ana, bob, tag) = setup_two_devices();
+        let stream = StreamRef::numbered(StreamId::derive(tag, "log", &[1]));
+        for (position, device) in [(1, ana), (2, bob)] {
+            let put = PutRequest {
+                tag,
+                stream,
+                number: 5,
+                bytes: vec![position as u8; 10],
+            };
+            let item = shelf.put(device, put, 1).notify.unwrap().item;
+            assert_eq!((item.position, item.sender), (position, device));
+        }
+        let done = |position| DoneRequest { tag, position };
+        for device in [ana, bob] {
+            assert_eq!(shelf.done(device, done(1), 2).outcome, DoneOutcome::Ok);
+        }
+        assert_eq!(shelf.total_pieces(), 1, "the second one still waits");
         shelf.assert_invariants();
     }
 
@@ -2538,7 +2590,10 @@ mod tests {
         let listed = shelf
             .list(bob, ListRequest { tag, have: vec![] }, 31)
             .outcome;
-        let ListOutcome::Streams(ranges) = listed else {
+        let ListOutcome::Streams {
+            streams: ranges, ..
+        } = listed
+        else {
             panic!("expected streams");
         };
         assert_eq!(ranges.len(), 3);
@@ -2602,20 +2657,13 @@ mod tests {
                 .outcome,
             PutOutcome::Ok
         );
-        assert_eq!(
-            shelf
-                .done(
-                    eva,
-                    DoneRequest {
-                        tag: tag1,
-                        stream: log,
-                        number: 1,
-                    },
-                    11
-                )
-                .outcome,
-            DoneOutcome::Ok
-        );
+        for device in [ana, eva] {
+            let done = DoneRequest {
+                tag: tag1,
+                position: 1,
+            };
+            assert_eq!(shelf.done(device, done, 11).outcome, DoneOutcome::Ok);
+        }
         // Ana wraps epoch-2 key for Eva under tag1, plus a leftover wrap for Bob.
         assert_eq!(
             shelf
@@ -2697,8 +2745,7 @@ mod tests {
                     eva,
                     DoneRequest {
                         tag: tag1,
-                        stream: wrap_eva,
-                        number: 2,
+                        position: 2,
                     },
                     26
                 )
@@ -3062,11 +3109,14 @@ mod tests {
                     1_000 + MAX_RETENTION_MS - 1
                 )
                 .outcome,
-            ListOutcome::Streams(vec![StreamRange {
-                stream,
-                first: 1,
-                last: 3,
-            }])
+            ListOutcome::Streams {
+                position: 3,
+                streams: vec![StreamRange {
+                    stream,
+                    first: 1,
+                    last: 3,
+                }]
+            }
         );
         // Exactly at 30 days after 1_000: pieces 1 and 2 expire, piece 3 remains.
         assert_eq!(
@@ -3077,11 +3127,14 @@ mod tests {
                     1_000 + MAX_RETENTION_MS
                 )
                 .outcome,
-            ListOutcome::Streams(vec![StreamRange {
-                stream,
-                first: 3,
-                last: 3,
-            }])
+            ListOutcome::Streams {
+                position: 3,
+                streams: vec![StreamRange {
+                    stream,
+                    first: 3,
+                    last: 3,
+                }]
+            }
         );
         assert_eq!(shelf.total_bytes_used(), 30);
         shelf.assert_invariants();

@@ -13,8 +13,8 @@ use frt_box::account::{AccountLimits, AccountSecret, ConnectionSecret, SpaceList
 use frt_box::message::{
     CreateAccountOutcome, CreateAccountRequest, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
     HelloOutcome, HelloRequest, ListOutcome, ListRequest, MAX_WIRE_REQUEST_BYTES,
-    MAX_WIRE_RESPONSE_BYTES, Malformed, News, Piece, PutOutcome, PutRequest, RegisterOutcome,
-    Request, Response, StreamRange,
+    MAX_WIRE_RESPONSE_BYTES, Malformed, News, NewsPiece, Piece, PutOutcome, PutRequest,
+    RegisterOutcome, Request, Response, StreamRange,
 };
 use frt_box::{SpaceTag, StreamId, StreamRef};
 
@@ -131,12 +131,7 @@ fn seed_requests() -> Vec<Vec<u8>> {
             max_bytes: 65_536,
         })
         .encode(),
-        Request::Done(DoneRequest {
-            tag,
-            stream: s2,
-            number: 99,
-        })
-        .encode(),
+        Request::Done(DoneRequest { tag, position: 99 }).encode(),
     ]
 }
 
@@ -186,8 +181,16 @@ fn seed_responses() -> Vec<Vec<u8>> {
         })
         .encode(),
         Response::List(ListOutcome::Unknown).encode(),
-        Response::List(ListOutcome::Streams(vec![])).encode(),
-        Response::List(ListOutcome::Streams(ranges)).encode(),
+        Response::List(ListOutcome::Streams {
+            position: 0,
+            streams: vec![],
+        })
+        .encode(),
+        Response::List(ListOutcome::Streams {
+            position: 99,
+            streams: ranges,
+        })
+        .encode(),
         Response::Put(PutOutcome::Ok).encode(),
         Response::Put(PutOutcome::Full).encode(),
         Response::Put(PutOutcome::TooLarge).encode(),
@@ -212,11 +215,32 @@ fn seed_responses() -> Vec<Vec<u8>> {
         ]))
         .encode(),
         Response::Done(DoneOutcome::Ok).encode(),
+        Response::Done(DoneOutcome::Refused).encode(),
         Response::Done(DoneOutcome::Unknown).encode(),
-        Response::News(News {
+        Response::News(News::Behind { tag }).encode(),
+        Response::News(News::Pieces {
             tag,
-            stream: s1,
-            last: 77,
+            position: 76,
+            pieces: vec![],
+        })
+        .encode(),
+        Response::News(News::Pieces {
+            tag,
+            position: 78,
+            pieces: vec![
+                NewsPiece {
+                    stream: s1,
+                    number: 77,
+                    size: 4,
+                    bytes: Some(vec![1, 2, 3, 4]),
+                },
+                NewsPiece {
+                    stream: s1,
+                    number: 78,
+                    size: 4_000_000,
+                    bytes: None,
+                },
+            ],
         })
         .encode(),
     ]

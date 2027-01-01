@@ -5,9 +5,10 @@
 
 use std::fmt;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 
+use frt_box::account::{DEFAULT_MAX_KEYS_PER_SPACE, OPEN_MAX_KEYS_PER_SPACE};
 use frt_box::{AccountLimits, RegistrationPolicy, validate_contact};
 
 /// Default UDP/TCP port for `frt-server`.
@@ -18,6 +19,10 @@ pub const DEFAULT_CONN_LOG_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Default per-account daily counter retention window: 30 days in seconds (D9).
 pub const DEFAULT_DAILY_COUNTER_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
+
+/// Connections for each device of a full space. When a router restarts, all devices behind it come
+/// back before the server notices that their old connections are gone.
+const CONNECTIONS_PER_DEVICE: u32 = 2;
 
 /// Per-account and per-IP fair-use limits (Phase B.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +55,9 @@ pub struct FairUseConfig {
     pub new_conns_per_ip_burst: u32,
     /// Maximum concurrent connections per client IP.
     pub max_conns_per_ip: u32,
+    /// Of these, how many may belong to devices that are on no list, or have not yet shown their key.
+    /// Without this smaller limit, one address could use up `max_unregistered_connections`.
+    pub max_strangers_per_ip: u32,
     /// Maximum total concurrent connections server-wide.
     pub max_total_connections: u32,
     /// Maximum concurrent anonymous/unregistered connections (for `CreateAccount` / `Register`).
@@ -65,16 +73,19 @@ impl Default for FairUseConfig {
             requests_burst: 250,
             bytes_per_sec: 20_000_000,
             bytes_burst: 20_000_000,
-            max_open_connections: 256,
+            max_open_connections: CONNECTIONS_PER_DEVICE * DEFAULT_MAX_KEYS_PER_SPACE,
             open_requests_per_sec: 100,
             open_requests_burst: 60,
             open_bytes_per_sec: 4_000_000,
             open_bytes_burst: 8_000_000,
-            open_max_open_connections: 32,
+            open_max_open_connections: CONNECTIONS_PER_DEVICE * OPEN_MAX_KEYS_PER_SPACE,
             max_in_flight_per_account: 16,
-            new_conns_per_ip_sec: 20,
-            new_conns_per_ip_burst: 40,
-            max_conns_per_ip: 128,
+            // A full space behind one router comes back within `MAX_RECONNECT_PAUSE_MS`, which is
+            // 33 per second on average.
+            new_conns_per_ip_sec: 50,
+            new_conns_per_ip_burst: 100,
+            max_conns_per_ip: CONNECTIONS_PER_DEVICE * DEFAULT_MAX_KEYS_PER_SPACE,
+            max_strangers_per_ip: 128,
             max_total_connections: 16_384,
             max_unregistered_connections: 256,
             max_concurrent_bidi_streams: 32,
@@ -94,13 +105,13 @@ pub struct ServerConfig {
     pub bind_ip: IpAddr,
     /// UDP port for the mailbox QUIC endpoint (0 picks an ephemeral port in tests).
     pub port: u16,
-    /// Optional public DNS name (e.g. `box.example.com`).
+    /// The name or address under which devices reach this computer, without a port.
     pub name: Option<String>,
     /// Optional explicit advertised addresses included in first-start setup codes.
     pub advertised_addrs: Vec<String>,
     /// Optional operator contact address (e.g. `ops@example.com`).
     pub contact: Option<String>,
-    /// Optional local monitoring port (0 disables monitoring listener; wired in Phase E).
+    /// TCP port for monitoring, only on this computer (0: none).
     pub monitoring_port: u16,
     /// Default limits for admin-created accounts (first start and `account new`).
     pub default_limits: AccountLimits,
@@ -137,6 +148,28 @@ impl ServerConfig {
     /// Local socket address to bind the mailbox QUIC endpoint on.
     pub fn bind_addr(&self) -> SocketAddr {
         SocketAddr::new(self.bind_ip, self.port)
+    }
+
+    /// The addresses that a code contains, for a server that listens at `bound`.
+    ///
+    /// Without a name it is the address of this computer in its network. That is right in an office,
+    /// and wrong behind a router or in a container.
+    pub fn addresses(&self, mut bound: SocketAddr) -> Vec<String> {
+        if !self.advertised_addrs.is_empty() {
+            return self.advertised_addrs.clone();
+        }
+        if let Some(name) = &self.name {
+            return vec![match name.parse::<IpAddr>() {
+                Ok(ip) => SocketAddr::new(ip, bound.port()).to_string(),
+                Err(_) => format!("{name}:{}", bound.port()),
+            }];
+        }
+        if bound.ip().is_unspecified()
+            && let Some(ip) = address_in_network(bound.ip())
+        {
+            bound.set_ip(ip);
+        }
+        vec![bound.to_string()]
     }
 
     /// Directory holding the three `fdb` mailbox tables (never stores IPs or connection logs).
@@ -184,11 +217,16 @@ impl ServerConfig {
             detail: "contact must be non-empty, <= 256 bytes, with no control characters".into(),
         })?;
         if let Some(name) = &self.name
-            && (name.is_empty() || name.len() > 253 || name.chars().any(char::is_control))
+            && name.parse::<IpAddr>().is_err()
+            && (name.is_empty()
+                || name.len() > 253
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
         {
             return Err(ConfigError::InvalidValue {
                 key: "name".into(),
-                detail: "invalid server hostname".into(),
+                detail: "expected a name like box.example.com or an address, without a port".into(),
             });
         }
         if self.fair_use.max_in_flight_per_account == 0
@@ -317,6 +355,19 @@ impl ServerConfig {
     }
 }
 
+/// The address that this computer uses towards others. Nothing is sent for it: a UDP socket that
+/// connects only chooses its address. The ones it connects to are reserved for documentation.
+fn address_in_network(any: IpAddr) -> Option<IpAddr> {
+    let other: IpAddr = match any {
+        IpAddr::V4(_) => Ipv4Addr::new(192, 0, 2, 1).into(),
+        IpAddr::V6(_) => Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+    };
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((other, 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
 fn unquote(raw: &str) -> String {
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
         raw[1..raw.len() - 1].to_owned()
@@ -432,5 +483,44 @@ mod tests {
         assert_eq!(cfg.default_limits.max_space_bytes, 500_000_000);
 
         assert!(ServerConfig::parse_str("bogus_key = 1").is_err());
+    }
+
+    /// The file in the download has the eight settings, each with its default.
+    #[test]
+    fn the_settings_file_has_eight_settings_with_their_defaults() {
+        let text = include_str!("../frt-server.conf");
+        let mut cfg = ServerConfig::parse_str(text).unwrap();
+        assert_eq!(cfg.data_dir, PathBuf::from("/var/lib/frt-server"));
+        cfg.data_dir = ServerConfig::default().data_dir;
+        assert_eq!(cfg, ServerConfig::default());
+        let settings = text
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .count();
+        assert_eq!(settings, 8);
+    }
+
+    #[test]
+    fn a_code_contains_an_address_that_others_can_reach() {
+        let any: SocketAddr = "0.0.0.0:4433".parse().unwrap();
+        let named = |name: &str| ServerConfig {
+            name: Some(name.into()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            named("box.example.com").addresses(any),
+            ["box.example.com:4433"]
+        );
+        assert_eq!(named("203.0.113.5").addresses(any), ["203.0.113.5:4433"]);
+        assert_eq!(named("2001:db8::5").addresses(any), ["[2001:db8::5]:4433"]);
+        for wrong in ["box.example.com:4433", "a b", "http://box"] {
+            assert!(named(wrong).validate().is_err(), "{wrong}");
+        }
+        let local: SocketAddr = "127.0.0.1:4433".parse().unwrap();
+        assert_eq!(ServerConfig::default().addresses(local), ["127.0.0.1:4433"]);
+        // A computer without a network has no better one.
+        if address_in_network(any.ip()).is_some() {
+            assert_ne!(ServerConfig::default().addresses(any), ["0.0.0.0:4433"]);
+        }
     }
 }

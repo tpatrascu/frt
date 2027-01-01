@@ -5,7 +5,7 @@
 - **Overlaps:** phases C and D change `frt-net`, `frt-sync` and the sandbox of the sync service, so not at the same time as Y4
 - **Database:** the latest `main` of `fdb`, on the server too
 - **Results:** record them in `server_o1_results.md` in this directory
-- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes, and D10 on 2027-01-01. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says
 - **Waiting on you:** for phase G a rented computer with a public address. `sudo` for the test network is allowed, as in Y3
 
 ## 1. Goal
@@ -44,7 +44,8 @@ So a team whose home is a laptop still waits for it. The server as home solves t
 | --- | --- | --- |
 | **A** | Mailbox without a network: what is kept, for whom, how long | |
 | **B** | Server program: connections, accounts, limits | A |
-| **C** | Devices use the mailbox | B, Y4 A |
+| **[B2](#61-b2--a-space-with-1000-devices)** | Changes reach 1,000 devices without 2,000 calls each | B |
+| **C** | Devices use the mailbox | B2, Y4 A |
 | **D** | Relay and public addresses | B |
 | **E** | Operation: installing, updating, monitoring | B |
 | **F** | Random runs, hostile servers and clients, planted mistakes | A to E |
@@ -129,11 +130,14 @@ sequenceDiagram
     M-->>A: Ok
     Note over A: switches off
     B->>M: List(tag, what I have)
-    M-->>B: log: up to 18
+    M-->>B: log: up to 18. Position 52
     B->>M: Get(log, from 18)
     M-->>B: bytes
     B->>B: check signatures, decrypt, save
-    B->>M: Done(log, 18)
+    Note over B: stays connected
+    M-->>B: News(position 53, log, 19, bytes)
+    B->>B: check signatures, decrypt, save
+    B->>M: Done(tag, position 53), at most every 30 s
     M->>M: all on the list have it: delete
 ```
 
@@ -149,12 +153,15 @@ Register(list)                       -> Ok | Refused | LimitReached
   // SpaceList { account, tag, number, keys: [connection key], replaces: tag? }, signed
 
 Hello(tag)                           -> Welcome(your address, limits) | Unknown
-List(tag, have: [(stream, number)])  -> [(stream, first, last)]
+List(tag, have: [(stream, number)])  -> position, [(stream, first, last)]
 Put(tag, stream, number, bytes)      -> Ok | Full | TooLarge
 Get(tag, stream, from, max bytes)    -> [(number, bytes)]
-Done(tag, stream, number)
-event News(tag, stream, last)        @coalesce
+Done(tag, position)                  -> Ok | Refused | Unknown
+event News(tag, position, [(stream, number, size, bytes?)])
+event Behind(tag)                    // no more news of this tag until the next List
 ```
+
+- **A position** counts the pieces that arrived under one tag. It says nothing about other teams. `Done` with it means: I have everything up to here, in all streams ([D10](#4-decisions)).
 
 - **A stream is a random-looking name of 32 bytes,** computed from the tag and what it contains: the envelopes of one author, the log of one term, or the contacts and keys. The server cannot tell which it is.
 - **Three kinds of keeping:** numbered pieces (envelopes, log), only the newest (contacts, receipts, name cards), and pieces for one device (its new key after a change of members).
@@ -176,6 +183,8 @@ event News(tag, stream, last)        @coalesce
 | **D7** | **Mailbox first, then directly.** A device puts its messages there at once, and still connects to its partners | A change should not be lost because the lid is closed two seconds later | Only if somebody is offline. Saves traffic, and fails exactly when it matters |
 | **D8** | **Kept for at most 30 days and 1 GB per space. At the 1 GB limit, evict the oldest numbered pieces (envelopes and log) first** while protecting latest-only metadata (contacts, receipts, name cards) and epoch-key wraps; per-device upload rate limits stop a hostile member from flushing the shelf. Devices that fall behind recover via [Y4](sync_y4_plan.md) | New edits keep flowing instead of wedging the mailbox when an offline device falls far behind; critical membership/key metadata stays intact | Return `Full` and refuse new pieces, or strict FIFO across all streams |
 | **D9** | **Connection metadata and IP addresses are logged to disk for abuse handling and debugging,** stored separately from the mailbox database and auto-pruned after **30 days by default (configurable)**. Per-account daily counters are kept for 30 days | Enables abuse investigation and operational debugging while bounding retention and keeping connection logs out of mailbox storage | Keep addresses only in memory, or keep logs indefinitely |
+
+| **D10** | **The server sends small pieces along with the news, and a device confirms all streams at once with a position,** at most every 30 s. Accepted on 2027-01-01 | With `Get` and `Done` for each change and device, 1,000 devices make 2,000 calls for one change. An account may make 500 per second, so that is one change every 4 s | Higher limits. Then the calls of one large team slow down all others |
 
 ## 5. A — Mailbox without a network
 
@@ -200,11 +209,47 @@ event News(tag, stream, last)        @coalesce
 
 **Exit check.** Three processes on one computer: server, Ana, Bob, with a small test client. The server is killed 200 times while pieces arrive. Afterwards, every confirmed piece is there. A text search over its mailbox folder for names, titles and keys of persons finds nothing, and expired entries in the separate connection log are pruned automatically.
 
+### 6.1 B2 — A space with 1,000 devices
+
+Before C, because C builds on these calls. It changes `frt-box` and `frt-server`, and no device uses them yet.
+
+**The problem.** For each change, each device calls `Get` and `Done`. And each piece has its own list of the devices that have it. With 1,000 devices, this list is written again for each `Done`, with 16 KB on average. Collecting the calls alone would not help, because one `Done` would then change the lists of hundreds of pieces.
+
+| 1,000 devices, 10 changes of 1 KB per second | Today | With B2 |
+| --- | --- | --- |
+| Calls per second | 20,010 | About 45: 10 `Put` and 33 `Done` |
+| Written for confirmations, per second | 160 MB, calculated | 33 short rows |
+| Sent to the devices, per second | 10 MB | 10 MB, half of what an account may use |
+
+1. **Measure first.** `tests/large_team.rs` gets 10 changes per second for 30 s, in a release build. Write down what today's code does: calls, refused calls, bytes written, and the time until a change is everywhere. If it already passes the exit check, B2 ends here.
+2. **Positions.** Each piece gets the next position of its tag. Today's `insert_seq` counts over all accounts, and would show one team how busy the others are. So it stays inside the server.
+3. **`News` with contents.** Pieces up to 16 KB are in it, larger ones only with their size, and the device fetches them with `Get`.
+   - Each connection gets the pieces of a tag in the order of their positions, beginning after its `List`. No position is left out silently.
+   - The author gets only the position of their own piece, without the bytes. Otherwise they could confirm a position although an older piece of somebody else is still on the way.
+   - The bytes are read once and shared by all connections, not copied 1,000 times.
+   - The traffic counts for the account. If its share is used up, `News` comes without bytes.
+   - Whoever falls behind by more than 1,000 pieces gets no more news until the next `List`. So the memory per connection stays limited.
+4. **`Done` with a position.** The server remembers one number per tag and device, in a table of its own, and no longer a list per piece. A piece goes when the smallest number of all keys on the list has reached it. Pieces for one device wait only for that one.
+   - A position above the newest one is refused.
+   - A device never saves positions. Each connection begins with `List`, so a server that was set back to an old state does no harm.
+   - A second content for the same number has a position of its own. So a `Done` for the first one never deletes the second one.
+5. **When a device confirms:** every 30 s if there is something new, and before it ends the connection. Each device picks at random when its 30 s begin, so the calls are spread evenly. If a `Done` is lost, the piece stays longer, and nobody gets it twice, because `List` leaves out what the device has.
+6. **The limits stay:** 500 calls and 20 MB per second for an account.
+
+**Exit check.**
+
+- 1,000 devices behind one address and 10 changes of 1 KB per second for 30 s, in a release build: each change is on all devices within 1 s, no call is refused, and at most 60 calls per second.
+- A second account is at most 10% slower, measured as in `tests/fair_use.rs`.
+- After the last `Done`, the server has no pieces left.
+- The 100,000 random runs of A pass with the new rules. New in them: connections end between `News` and `Done`, pieces for one device, second contents, and a server that is set back.
+- The 200 `SIGKILL`s of B pass, and no confirmed piece is missing for a device that has not confirmed it.
+- The damaged messages of A, with the new calls.
+
 ## 7. C — Devices use the mailbox
 
 1. **`SetServer`** in the log, and the calls `SetServer(space, code)`, `RemoveServer(space)` and `ServerState(space)` in the broker for [U2](ui_u2_plan.md). `ServerState`: reachable, used storage, last contact.
 2. **`links.rs`** gets the server as a partner that does not count as one of the six. One connection for all spaces on the same server. It ends after 5 minutes without news if the computer is running on its battery, and then every 15 minutes a short one.
-3. **`mailbox.rs`** puts own envelopes, carried ones, and the log if this device is the home. Everything else only if `List` shows that it is missing, after a random pause. So 1,000 devices do not all bring the same piece.
+3. **`mailbox.rs`** puts own envelopes, carried ones, and the log if this device is the home. Everything else only if `List` shows that it is missing, after a random pause. So 1,000 devices do not all bring the same piece. It keeps to the rules of [B2](#61-b2--a-space-with-1000-devices) for `List`, `News` and `Done`: a position is confirmed only after everything up to it is saved, or was refused for good.
 4. **What comes from the mailbox** goes through the same checks as from a member that passes something on. The server is nobody: it has no role, and a wrong piece counts against no member.
 5. **A new epoch:** the owner's device puts the sealed keys under the old tag, registers the new list, and only then uses the new tag.
 6. **Invitations** contain the server. The new device can reach the inviting one through the relay. Joining still needs a member's device that is online, because the server has no copy of the whole space ([O2](../specs/frt_server.md#10-order-of-work)).
@@ -216,7 +261,7 @@ event News(tag, stream, last)        @coalesce
 
 1. **Begin with the open question** ([section 2](#2-what-was-checked-beforehand)): two devices behind two routers in network namespaces, one server outside. Is the address from `Welcome` enough for a direct connection? If not, iroh's own way with port 7842.
 2. **Who gets in:** connection keys on any registered list. A changed list also ends open connections.
-3. **Limits** per device from `iroh-relay`, plus our own per account, and 20 new connections per second and address.
+3. **Limits** per device from `iroh-relay`, plus our own per account, and 50 new connections per second and address, so that 1,000 devices behind one router are back within 30 s.
 4. **Sandbox of the sync service:** TCP only to ports that the broker has named for the servers of this user. Names are looked up by the broker, which hands over addresses. `frt-escape --sync` gets the new cases.
 5. **iroh's own servers** are never used. The test of Y3 that searches for `presets::N0` stays, and one more counts all addresses that are contacted.
 6. **Without UDP,** everything goes through the relay, also the mailbox, because the server is a device of its own relay.
@@ -247,6 +292,7 @@ event News(tag, stream, last)        @coalesce
    | Was removed and comes back with the old tag | `Unknown` |
    | Puts rubbish under numbers of others | Kept next to the right one, and ignored by all devices |
    | Says `Done` for others | Counts only for its own key |
+   | Says `Done` for a position that does not exist yet | Refused |
    | Fills the storage of its space | Evicts only the oldest numbered pieces of this space; protected metadata and epoch-key wraps remain; per-device upload rate limits stop rapid flushing; other accounts unaffected |
    | Floods open self-registration (`CreateAccount`) | Blocked by per-IP signup rate limit and global cap; returns `Refused` when invite-only |
    | 10,000 connections | Limit per address and account |
@@ -275,8 +321,11 @@ event News(tag, stream, last)        @coalesce
    | 15 | Fail to prune expired IP connection logs, or write IPs into mailbox tables |
    | 16 | All devices bring the same piece |
    | 17 | Evict protected metadata or epoch-key wraps instead of oldest numbered pieces at the 1 GB limit |
+   | 18 | Leave out a position in `News` without saying so |
+   | 19 | Confirm a position before everything up to it is saved |
+   | 20 | Count positions over all teams |
 
-**Exit check.** All runs and tests pass, all 17 mistakes are found, and the unchanged copy has none. The random runs of Y2 to Y4 still pass.
+**Exit check.** All runs and tests pass, all 20 mistakes are found, and the unchanged copy has none. The random runs of Y2 to Y4 still pass.
 
 ## 11. G — Measure and decide
 
@@ -287,10 +336,11 @@ On a small rented computer (2 processors, 4 GB) and two networks at different pl
 | Change on Ana's device until it is visible on Bob's, both on, through the mailbox | More than 0.5 s plus the way |
 | Bob switches on after a day with 1,000 changes, until all are there | More than 5 s |
 | Direct connections between two ordinary home networks | Fewer than 7 of 10 attempts at different places |
+| The test of [B2](#61-b2--a-space-with-1000-devices) with 1,000 devices, against the small computer | A change needs more than 1 s to all devices, or a call is refused |
 | Connected devices on the small computer, idle | Fewer than 10,000 |
 | Pieces per second, saved | Fewer than 2,000 |
 | Memory per connected device | More than 100 KB |
-| A second account while the first uses everything it may | More than 10% slower |
+| A second account while the first uses everything it may, and while 1,000 devices get 10 changes per second | More than 10% slower |
 | Storage of a space with 1,000 devices, 10 changes per second, 30 days | More than its limit of 1 GB |
 | Wakeups of an idle laptop per minute with a server, on battery | More than twice as many as without |
 
@@ -317,6 +367,8 @@ cargo run --locked --release -p frt-sim -- --test mailbox --runs 2000     # from
 | --- | --- | --- |
 | People expect that Bob sees everything, and the home is a closed laptop | After O1 | Say so in the interface, suggest a computer that is usually on (Y4 has `suggested_home`), and do O2 soon |
 | Direct connections fail with the address from our server | D | iroh's way with a certificate. Otherwise the relay, which costs traffic |
+| The last absent device of a busy team comes back, and its one `Done` deletes everything that waited only for it. Nobody else is served meanwhile: 1 s for 50,000 pieces, so about 20 s for a full space of small ones ([measured](server_o1_results.md#for-the-next-phases-b2)) | B2, before teams share a server | Delete in portions of 1,000, with the calls of others in between |
+| Devices get a change twice, directly and with the news | B2, C | At most 10 MB per second for a team of 1,000. If that is too much in G, a device can ask for news without bytes |
 | A new version of iroh changes the relay | Later | Fixed to one version, all of it in `relay.rs` and `node.rs` |
 | 386 packages on a computer that is reachable from everywhere | B | Sandbox, no secrets on the server except its own key, `cargo audit` before each release |
 | Whoever runs the server for many teams has legal duties (connection data, abuse) | Before offering it | [D9](#4-decisions) bounds disk connection-log retention (30 days default, configurable) and keeps it separate from mailbox data. The rest is not a technical question, so ask somebody who knows |

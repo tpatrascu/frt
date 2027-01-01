@@ -1,0 +1,15 @@
+# The same program as without a container. Build it in the folder of the download, see docs/server.md:
+#   docker build -t frt-server -f Containerfile .
+FROM debian:13-slim
+
+COPY frt-server /usr/local/bin/frt-server
+COPY frt-server.conf /etc/frt-server.conf
+RUN install -d -m 0700 -o 65532 -g 65532 /var/lib/frt-server
+
+USER 65532:65532
+VOLUME /var/lib/frt-server
+EXPOSE 4433/udp
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/usr/local/bin/frt-server"]
+CMD ["run", "--config", "/etc/frt-server.conf", "--no-setup-code"]

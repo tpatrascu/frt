@@ -1,6 +1,6 @@
-//! `frt-server`: optional encrypted mailbox and relay server.
+//! `frt-server`: optional encrypted mailbox and relay server. `docs/server.md` says how to run one.
 //!
-//! Phase B implements the standalone server program:
+//! The parts:
 //! - Three-table `fdb` mailbox persistence (`disk.rs`) with durable group-commit batching
 //!   (`engine.rs`) that sends `Ok` only after `fdatasync` commit.
 //! - Separate on-disk connection/IP log + 30-day per-account daily counters (`connlog.rs`) with
@@ -12,8 +12,11 @@
 //! - `iroh 1.7.0` (`presets::Minimal`, `RelayMode::Disabled`, `ALPN frt/box/1`) networking and
 //!   coalesced `News` push streams (`node.rs`, `wire.rs`).
 //! - Self-locking into `frt_sandbox::Profile::Server` after startup (`main.rs`).
+//! - Numbers for monitoring on a port of this computer (`watch.rs`).
+//! - `frt-server check`, which does what two devices do (`check.rs`).
 
 pub mod admin;
+pub mod check;
 pub mod client;
 pub mod config;
 pub mod connlog;
@@ -22,6 +25,7 @@ pub mod engine;
 pub mod fair;
 pub mod node;
 pub mod setup;
+pub mod watch;
 pub mod wire;
 
 use std::fs;
@@ -31,16 +35,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use frt_box::{AccountSecret, ServerKey, ServerSecret};
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::ServerConfig;
 use crate::connlog::ConnLog;
 use crate::disk::MailboxDisk;
-use crate::engine::{EngineStats, ShelfEngine, ShelfEngineHandle};
+use crate::engine::{EngineStats, ShelfEngine, ShelfEngineHandle, now_ms};
 use crate::fair::FairUse;
 use crate::node::ConnectionRegistry;
 use crate::setup::{SetupCode, load_or_create_server_key};
+use crate::watch::{Monitor, Refusals};
 
 /// Information produced on first start when a brand-new server key and first account are created.
 #[derive(Debug, Clone)]
@@ -55,14 +59,17 @@ pub struct FirstStartInfo {
 pub struct RunningServer {
     pub server_key: ServerKey,
     pub bound_addr: SocketAddr,
+    /// Where the numbers for monitoring are, if there is a port for them.
+    pub monitoring_addr: Option<SocketAddr>,
     pub first_start: Option<FirstStartInfo>,
     pub engine: ShelfEngine,
     pub fair: FairUse,
     pub registry: Arc<ConnectionRegistry>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     net_task: Option<JoinHandle<()>>,
     admin_task: Option<JoinHandle<()>>,
     maint_task: Option<JoinHandle<()>>,
+    monitor_task: Option<JoinHandle<()>>,
     engine_handle: Option<ShelfEngineHandle>,
     admin_sock_path: Option<std::path::PathBuf>,
 }
@@ -103,6 +110,16 @@ impl RunningServer {
         let fair = FairUse::new(cfg.fair_use);
 
         let (endpoint, bound_addr) = node::bind_endpoint(&server_secret, cfg).await?;
+        let monitoring = match cfg.monitoring_port {
+            0 => None,
+            port => Some(crate::watch::bind(port).await?),
+        };
+        // What `account new` needs for a code, in addition to the secret of the account.
+        let public_code = SetupCode {
+            server_key,
+            addresses: cfg.addresses(bound_addr),
+            account_seed: None,
+        };
 
         // On first start (brand-new server.key and no accounts yet), create the first admin
         // account and build the one-time setup code + terminal QR code.
@@ -115,18 +132,9 @@ impl RunningServer {
                 .await
                 .map_err(|e| format!("add first account: {e}"))?;
 
-            let mut addresses = cfg.advertised_addrs.clone();
-            if addresses.is_empty() {
-                if let Some(name) = &cfg.name {
-                    addresses.push(format!("{name}:{}", bound_addr.port()));
-                } else {
-                    addresses.push(bound_addr.to_string());
-                }
-            }
             let setup_code = SetupCode {
-                server_key,
-                addresses,
                 account_seed: Some(first_acct.to_seed()),
+                ..public_code.clone()
             };
             let encoded_code = setup_code
                 .encode()
@@ -143,13 +151,26 @@ impl RunningServer {
             None
         };
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let refusals = Arc::new(Refusals::default());
+        let monitoring_addr = monitoring.as_ref().map(|(_, addr)| *addr);
+        let monitor_task = monitoring.map(|(listener, _)| {
+            let monitor = Monitor {
+                started_ms: now_ms(),
+                engine: engine.clone(),
+                registry: Arc::clone(&registry),
+                refusals: Arc::clone(&refusals),
+            };
+            tokio::spawn(monitor.serve(listener, shutdown_rx.clone()))
+        });
 
         let net_task = tokio::spawn(node::serve_endpoint(
             endpoint,
             engine.clone(),
             fair.clone(),
             Arc::clone(&registry),
+            refusals,
             shutdown_rx.clone(),
         ));
 
@@ -159,6 +180,7 @@ impl RunningServer {
                 listener,
                 engine.clone(),
                 fair.clone(),
+                public_code,
                 shutdown_rx.clone(),
             ))
         });
@@ -189,6 +211,7 @@ impl RunningServer {
         Ok(Self {
             server_key,
             bound_addr,
+            monitoring_addr,
             first_start,
             engine,
             fair,
@@ -197,6 +220,7 @@ impl RunningServer {
             net_task: Some(net_task),
             admin_task,
             maint_task: Some(maint_task),
+            monitor_task,
             engine_handle: Some(engine_handle),
             admin_sock_path,
         })
@@ -226,6 +250,9 @@ impl RunningServer {
             let _ = t.await;
         }
         if let Some(t) = self.admin_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.monitor_task.take() {
             let _ = t.await;
         }
         if let Some(t) = self.net_task.take() {

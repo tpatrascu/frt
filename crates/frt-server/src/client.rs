@@ -3,7 +3,7 @@
 //! Uses `presets::Minimal` with `RelayMode::Disabled` and direct IP addresses only, never
 //! contacting any public iroh server.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use frt_box::{
     ALPN, AccountKey, ConnectionSecret, CreateAccountOutcome, CreateAccountRequest, DoneOutcome,
@@ -30,8 +30,10 @@ impl MailboxClient {
         server_addr: SocketAddr,
     ) -> Result<Self, String> {
         let bind_ip = match server_addr.ip() {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(ip) if ip.is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         };
         let iroh_secret = SecretKey::from_bytes(&conn_secret.to_seed());
         let endpoint = Endpoint::builder(presets::Minimal)
@@ -159,18 +161,10 @@ impl MailboxClient {
         }
     }
 
-    pub async fn done(
-        &self,
-        tag: SpaceTag,
-        stream: StreamRef,
-        number: u64,
-    ) -> Result<DoneOutcome, String> {
+    /// Confirm that this device has everything up to `position`, from `List` or `News`.
+    pub async fn done(&self, tag: SpaceTag, position: u64) -> Result<DoneOutcome, String> {
         match self
-            .rpc(&Request::Done(DoneRequest {
-                tag,
-                stream,
-                number,
-            }))
+            .rpc(&Request::Done(DoneRequest { tag, position }))
             .await?
         {
             Response::Done(out) => Ok(out),
@@ -178,7 +172,7 @@ impl MailboxClient {
         }
     }
 
-    /// Accept the server's unidirectional `News` push stream.
+    /// Accept the stream with the `News`. They begin after a `List`.
     pub async fn accept_news_stream(&self) -> Result<NewsReceiver, String> {
         let recv = self
             .conn
@@ -195,7 +189,7 @@ impl MailboxClient {
     }
 }
 
-/// Receiver for coalesced `News` frames pushed by `frt-server`.
+/// Receiver for `News` frames pushed by `frt-server`.
 pub struct NewsReceiver {
     recv: RecvStream,
 }

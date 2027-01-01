@@ -8,20 +8,22 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use frt_box::{AccountKey, AccountLimits, AccountOrigin, AccountSummary, RegistrationPolicy};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
+use crate::config::ServerConfig;
 use crate::disk::MailboxDisk;
 use crate::engine::{ShelfEngine, now_ms};
 use crate::fair::FairUse;
-use crate::setup::{hex_decode_32, hex_encode};
+use crate::setup::{SetupCode, hex_decode_32, hex_encode, load_server_key};
 
 const MAX_ADMIN_LINE_BYTES: usize = 8_192;
 
@@ -61,6 +63,7 @@ pub async fn serve_admin_socket(
     std_listener: StdUnixListener,
     engine: ShelfEngine,
     fair: FairUse,
+    public_code: SetupCode,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let Ok(listener) = UnixListener::from_std(std_listener) else {
@@ -79,15 +82,21 @@ pub async fn serve_admin_socket(
                 };
                 let engine_c = engine.clone();
                 let fair_c = fair.clone();
+                let code_c = public_code.clone();
                 tokio::spawn(async move {
-                    handle_admin_conn(stream, engine_c, fair_c).await;
+                    handle_admin_conn(stream, engine_c, fair_c, code_c).await;
                 });
             }
         }
     }
 }
 
-async fn handle_admin_conn(stream: tokio::net::UnixStream, engine: ShelfEngine, fair: FairUse) {
+async fn handle_admin_conn(
+    stream: tokio::net::UnixStream,
+    engine: ShelfEngine,
+    fair: FairUse,
+    public_code: SetupCode,
+) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
     let mut line = String::new();
@@ -97,15 +106,24 @@ async fn handle_admin_conn(stream: tokio::net::UnixStream, engine: ShelfEngine, 
     if n == 0 || n > MAX_ADMIN_LINE_BYTES {
         return;
     }
-    let response = execute_live_line(line.trim(), &engine, &fair).await;
+    let response = execute_live_line(line.trim(), &engine, &fair, &public_code).await;
     let _ = write_half.write_all(response.as_bytes()).await;
     let _ = write_half.write_all(b"\nEND\n").await;
     let _ = write_half.shutdown().await;
 }
 
-async fn execute_live_line(line: &str, engine: &ShelfEngine, fair: &FairUse) -> String {
+async fn execute_live_line(
+    line: &str,
+    engine: &ShelfEngine,
+    fair: &FairUse,
+    public_code: &SetupCode,
+) -> String {
     let parts: Vec<&str> = line.split('\t').collect();
     match parts.as_slice() {
+        ["CODE"] => match public_code.encode() {
+            Ok(code) => format!("OK\n{code}"),
+            Err(e) => format!("ERR\t{e}"),
+        },
         ["LIST"] => match engine.list_accounts().await {
             Ok(list) => {
                 let mut out = String::from("OK");
@@ -292,6 +310,62 @@ fn try_live_rpc(sock_path: &Path, req_line: &str) -> Result<Option<Vec<String>>,
     Ok(Some(lines[1..].to_vec()))
 }
 
+/// How long a command waits for a server that is just starting.
+const START_TIME: Duration = Duration::from_secs(5);
+
+/// `systemctl start` and `docker run` return before the server is ready, and the next command comes
+/// directly afterwards. Whoever can also use the folder without a server does not wait.
+pub fn wait_for_server(data_dir: &Path) {
+    let end = Instant::now() + START_TIME;
+    while StdUnixStream::connect(data_dir.join("admin.sock")).is_err()
+        && usable_offline(data_dir).is_err()
+        && Instant::now() < end
+    {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The mailbox in `data_dir`, while no server runs there.
+///
+/// Files that another user creates in it could stop the server from starting. So this is only for the
+/// user to whom the folder belongs. With `systemd`, that user exists only while the server runs.
+fn open_offline(data_dir: &Path) -> Result<MailboxDisk, String> {
+    usable_offline(data_dir)?;
+    MailboxDisk::open(&data_dir.join("mailbox")).map_err(|e| e.to_string())
+}
+
+fn usable_offline(data_dir: &Path) -> Result<(), String> {
+    let folder = data_dir.display();
+    let key = data_dir.join("server.key");
+    match fs::metadata(&key) {
+        Ok(found) if found.uid() == unsafe { libc::geteuid() } => Ok(()),
+        Ok(_) => Err(format!(
+            "the server is not running, and {folder} belongs to another user. Start it first"
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Err(format!(
+            "there is no server in {folder}. Name its folder with --config or --data-dir, or \
+                 start it once"
+        )),
+        Err(e) => Err(format!("{}: {e}", key.display())),
+    }
+}
+
+/// The key and the addresses of the server, for the code of a new account. A running server knows
+/// best where it listens.
+pub fn cli_public_code(data_dir: &Path, cfg: &ServerConfig) -> Result<SetupCode, String> {
+    if let Some(lines) = try_live_rpc(&data_dir.join("admin.sock"), "CODE")? {
+        let line = lines.first().ok_or("the server sent no code")?;
+        return SetupCode::decode(line).map_err(|e| e.to_string());
+    }
+    let secret =
+        load_server_key(&cfg.server_key_path()).map_err(|e| format!("read server.key: {e}"))?;
+    Ok(SetupCode {
+        server_key: secret.public(),
+        addresses: cfg.addresses(cfg.bind_addr()),
+        account_seed: None,
+    })
+}
+
 /// Add an account either via live `admin.sock` or directly against `<data_dir>/mailbox/`.
 pub fn cli_add_account(
     data_dir: &Path,
@@ -310,9 +384,7 @@ pub fn cli_add_account(
     if try_live_rpc(&sock, &cmd)?.is_some() {
         return Ok(());
     }
-    let mailbox_dir = data_dir.join("mailbox");
-    fs::create_dir_all(&mailbox_dir).map_err(|e| e.to_string())?;
-    let mut disk = MailboxDisk::open(&mailbox_dir).map_err(|e| e.to_string())?;
+    let mut disk = open_offline(data_dir)?;
     let mut shelf = disk
         .load_shelf(RegistrationPolicy::default())
         .map_err(|e| e.to_string())?;
@@ -333,11 +405,7 @@ pub fn cli_list_accounts(data_dir: &Path) -> Result<Vec<AccountSummary>, String>
             .map(|l| decode_summary_line(l).ok_or_else(|| format!("corrupt summary line: {l}")))
             .collect();
     }
-    let mailbox_dir = data_dir.join("mailbox");
-    if !mailbox_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let disk = MailboxDisk::open(&mailbox_dir).map_err(|e| e.to_string())?;
+    let disk = open_offline(data_dir)?;
     let shelf = disk
         .load_shelf(RegistrationPolicy::default())
         .map_err(|e| e.to_string())?;
@@ -361,11 +429,7 @@ pub fn cli_get_account(data_dir: &Path, key: AccountKey) -> Result<Option<Accoun
         Err(e) => return Err(e),
         Ok(None) => {}
     }
-    let mailbox_dir = data_dir.join("mailbox");
-    if !mailbox_dir.exists() {
-        return Ok(None);
-    }
-    let disk = MailboxDisk::open(&mailbox_dir).map_err(|e| e.to_string())?;
+    let disk = open_offline(data_dir)?;
     let shelf = disk
         .load_shelf(RegistrationPolicy::default())
         .map_err(|e| e.to_string())?;
@@ -383,8 +447,7 @@ pub fn cli_set_limits(
     if try_live_rpc(&sock, &cmd)?.is_some() {
         return Ok(());
     }
-    let mailbox_dir = data_dir.join("mailbox");
-    let mut disk = MailboxDisk::open(&mailbox_dir).map_err(|e| e.to_string())?;
+    let mut disk = open_offline(data_dir)?;
     let mut shelf = disk
         .load_shelf(RegistrationPolicy::default())
         .map_err(|e| e.to_string())?;
@@ -403,8 +466,7 @@ pub fn cli_remove_account(data_dir: &Path, key: AccountKey) -> Result<(), String
     if try_live_rpc(&sock, &cmd)?.is_some() {
         return Ok(());
     }
-    let mailbox_dir = data_dir.join("mailbox");
-    let mut disk = MailboxDisk::open(&mailbox_dir).map_err(|e| e.to_string())?;
+    let mut disk = open_offline(data_dir)?;
     let mut shelf = disk
         .load_shelf(RegistrationPolicy::default())
         .map_err(|e| e.to_string())?;

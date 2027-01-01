@@ -1,13 +1,16 @@
 //! Phase B Exit Check (`plans/server_o1_plan.md#6-b--the-server-program`):
 //!
-//! Three OS processes on one computer:
+//! Five OS processes on one computer:
 //! 1. `frt-server` running inside its self-locked `Profile::Server` sandbox
 //! 2. `frt-box-client` for Ana Kowalski
 //! 3. `frt-box-client` for Bob Novak
+//! 4. and 5. the same two devices once more, which save what the other one sends, and then confirm
+//!    it
 //!
 //! The server process is killed with `SIGKILL` **200 times** while pieces arrive from both Ana and
 //! Bob. Afterwards:
-//! 1. Every single piece acknowledged with `PutOutcome::Ok` is present and byte-exact.
+//! 1. Every single piece acknowledged with `PutOutcome::Ok` is present and byte-exact, or the other
+//!    device has saved it. Pieces that both have confirmed are gone.
 //! 2. A recursive byte/text search over the entire `<data_dir>/mailbox/` folder finds ZERO names,
 //!    titles, person keys (raw or hex), or IP addresses (`127.0.0.1`).
 //! 3. Connection metadata and IP addresses exist in the separate `<data_dir>/connlog/` folder, and
@@ -116,7 +119,7 @@ fn collect_all_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn three_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_prunes_connlog() {
+fn five_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_prunes_connlog() {
     let base = PathBuf::from(format!("/var/tmp/frt-srv-200kills-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let data_dir = base.join("server_data");
@@ -229,6 +232,35 @@ fn three_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_pru
         .spawn()
         .expect("spawn Bob client process");
 
+    // Each device also collects what the other one sends.
+    let (ana_saved, bob_saved) = (base.join("ana_saved.log"), base.join("bob_saved.log"));
+    let collectors: Vec<Child> = [
+        (ana_conn_seed, "Bob Novak", &bob_person_hex, "2", &ana_saved),
+        (
+            bob_conn_seed,
+            "Ana Kowalski",
+            &ana_person_hex,
+            "1",
+            &bob_saved,
+        ),
+    ]
+    .into_iter()
+    .map(|(seed, sender, person, disc, saved)| {
+        Command::new(FRT_CLIENT_BIN)
+            .args(["--mode", "collect", "--server-key", &server_key_hex])
+            .args(["--server-addr", &srv.addr.to_string()])
+            .args(["--conn-seed", &hex_encode(&seed)])
+            .args(["--tag", &hex_encode(&tag.0)])
+            .args(["--enc-key", &hex_encode(&enc_key)])
+            .args(["--sender-name", sender, "--person-key-hex", person])
+            .args(["--stream-disc", disc])
+            .args(["--stop-file", stop_file.to_str().unwrap()])
+            .args(["--saved-log", saved.to_str().unwrap()])
+            .spawn()
+            .expect("spawn collecting client")
+    })
+    .collect();
+
     // 4. SIGKILL and restart `frt-server` 200 times while Ana and Bob are actively writing!
     const KILLS: usize = 200;
     for round in 0..KILLS {
@@ -259,6 +291,9 @@ fn three_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_pru
     let bob_status = bob_proc.wait().unwrap();
     assert!(ana_status.success(), "Ana client failed: {ana_status}");
     assert!(bob_status.success(), "Bob client failed: {bob_status}");
+    for mut collector in collectors {
+        assert!(collector.wait().unwrap().success(), "a collector failed");
+    }
 
     let ana_confirmed = count_lines(&ana_log);
     let bob_confirmed = count_lines(&bob_log);
@@ -271,15 +306,24 @@ fn three_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_pru
     );
 
     // 5. Verify EVERY confirmed piece from both Ana and Bob is intact on the server!
-    for (name, conn_seed, person_hex, disc, log_path) in [
+    let mut still_there = 0;
+    for (name, conn_seed, person_hex, disc, log_path, saved) in [
         (
             "Ana Kowalski",
             ana_conn_seed,
             &ana_person_hex,
             "1",
             &ana_log,
+            &bob_saved,
         ),
-        ("Bob Novak", bob_conn_seed, &bob_person_hex, "2", &bob_log),
+        (
+            "Bob Novak",
+            bob_conn_seed,
+            &bob_person_hex,
+            "2",
+            &bob_log,
+            &ana_saved,
+        ),
     ] {
         let out = Command::new(FRT_CLIENT_BIN)
             .args([
@@ -303,6 +347,8 @@ fn three_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_pru
                 disc,
                 "--verify-file",
                 log_path.to_str().unwrap(),
+                "--saved-log",
+                saved.to_str().unwrap(),
             ])
             .output()
             .expect("run verify client");
@@ -313,7 +359,16 @@ fn three_processes_200_sigkills_preserves_every_ok_piece_hides_plaintext_and_pru
             "verify failed for {name}: status={} stdout={stdout:?} stderr={stderr:?}",
             out.status
         );
+        let fetched = stdout.trim().rsplit_once("fetched=").unwrap().1;
+        still_there += fetched.parse::<usize>().unwrap();
     }
+    let (ana_has, bob_has) = (count_lines(&ana_saved), count_lines(&bob_saved));
+    eprintln!("saved by Ana {ana_has}, by Bob {bob_has}, still on the server {still_there}");
+    assert!(ana_has >= 20 && bob_has >= 20, "too little was collected");
+    assert!(
+        still_there < (ana_confirmed + bob_confirmed) / 2,
+        "pieces that both have confirmed are still there"
+    );
 
     // 6. Verify separate `connlog/` recorded IP metadata, and wait > retention_secs for automatic
     //    pruning to clear expired connection-log entries!
