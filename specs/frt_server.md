@@ -49,12 +49,15 @@ To the devices, it is one more partner in the [exchange](frt_sync.md#51-one-rule
 | Task | How |
 | --- | --- |
 | **Keep messages** | Until all devices on the list have confirmed them, at most 30 days |
+| **Pass on news** | Connected devices get each small message at once, without asking for it. They are told about larger ones and fetch them |
 | **Relay** | Runs iroh's relay server, so devices behind routers find each other. It sees only encrypted packets |
 | **Home of a space** | Gives numbers to envelopes and signs the order. It cannot check the role of the author. The devices do that |
 | **Backup** | Keeps encrypted snapshots, made by a device whenever the log has grown by 50 MB or once a week |
 | **Large objects** | Keeps encrypted pieces, so that a model can be loaded while its author is offline |
 
 **Who may do what.** An owner gives the server a signed list of connection keys for each space. It serves only these. The space has a hidden name that changes when a member leaves.
+
+**1,000 devices in one space.** If each device fetched and confirmed each message on its own, one change would cause 2,000 calls. So the server sends messages of up to 16 KB along with the news. It numbers everything that arrives for a space, and a device confirms with a single number, at most every 30 seconds: I have everything up to here. With 10 changes per second, that is about 45 calls per second instead of 20,000. If a confirmation is lost, the server only keeps the messages a little longer.
 
 **What it can see:** which devices exchange data, when, how much, and from which addresses. What it can do wrong: delay or lose messages. Devices notice missing ones, since they are numbered. As home, it decides the order, and could for example favour one side when two people claim the same task.
 
@@ -167,7 +170,7 @@ O1 is part of step 3 of the [runtime design](frt_design_v1.md#13-order-of-work),
 
 | Step | Content | Done when |
 | --- | --- | --- |
-| **O1** | Mailbox and relay | Ana sends a change and switches off. Bob switches on and gets it. A copy of the server's disk contains no readable text. A device of one team can neither reach nor find a space of another |
+| **O1** | Mailbox and relay | Ana sends a change and switches off. Bob switches on and gets it. A copy of the server's disk contains no readable text. A device of one team can neither reach nor find a space of another. With 1,000 devices in a space and 10 changes per second, each change is everywhere within one second |
 | **O2** | Server as home, backup, large objects | A lost laptop is restored completely with the recovery code |
 | **O3** | Whole database: reading, writing, going offline | 1,000 devices follow, and a change is visible everywhere within one second. No change is made twice when connections break |
 | **O4** | Changing and leaving, second server | A space goes through every line of [section 8](#8-changing-and-leaving) while people edit it. Nothing that was confirmed is lost |
@@ -178,7 +181,7 @@ O3 depends on neither O1 nor O2. If you want a shared app soon and accept a serv
 
 - You offer the mailbox server for many teams. Teams can also run it themselves.
 - The server with the whole database is run only by the team itself.
-- One server supports 1,000 devices per space.
+- One server supports 1,000 devices per space. In the mailbox, news contain small messages, and a device confirms all of them together (2027-01-01).
 
 ## Appendix A: tests
 
