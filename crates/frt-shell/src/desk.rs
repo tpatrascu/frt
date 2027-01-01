@@ -210,11 +210,16 @@ pub enum DragEvent {
 /// Something that is dragged, but not a tab or a pane of ours.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CarryEvent {
-    Over(WindowId, f64, f64),
+    Over(CarryNo, WindowId, f64, f64),
     Out,
-    /// Released over the last window. It stays there until [`Desk::end_drop`].
-    Dropped,
+    /// Released over the last window. It stays there until [`Desk::end_drop`], also if the next one
+    /// comes before that.
+    Dropped(CarryNo),
 }
+
+/// Each time that something comes over a window of ours, it gets another number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CarryNo(u64);
 
 /// Where a program keeps what it has copied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,6 +447,9 @@ struct Heard {
     marked: Option<ZwpPrimarySelectionOfferV1>,
     /// What is dragged over a window of ours now.
     offer: Option<Offered>,
+    /// What was dropped on us, until we have read it.
+    dropped: Vec<Offered>,
+    last_carry: u64,
     over: Option<(WindowId, i32)>,
     drag: Option<Drag>,
     /// What we offer to others, by its number.
@@ -450,6 +458,7 @@ struct Heard {
 }
 
 struct Offered {
+    number: CarryNo,
     offer: WlDataOffer,
     serial: u32,
     is_tab: bool,
@@ -1139,16 +1148,23 @@ impl Desk {
         source.map(|it| it.content)
     }
 
-    /// The kinds of what is over our window.
-    pub fn offered(&self) -> &[String] {
-        let offer = self.heard.offer.as_ref().map(|it| it.offer.id());
+    fn carry_of(&mut self, number: CarryNo) -> Option<&mut Offered> {
+        let heard = &mut self.heard;
+        let mut all = heard.offer.iter_mut().chain(&mut heard.dropped);
+        all.find(|it| it.number == number)
+    }
+
+    /// The kinds of what is over our window, or was dropped there.
+    pub fn offered(&self, number: CarryNo) -> &[String] {
+        let mut all = self.heard.offer.iter().chain(&self.heard.dropped);
+        let offer = all.find(|it| it.number == number).map(|it| it.offer.id());
         let kinds = offer.and_then(|id| self.heard.offers.get(&id));
         kinds.map_or(&[], Vec::as_slice)
     }
 
     /// Whether it could be dropped here, which the pointer shows.
-    pub fn accept(&mut self, kind: Option<&str>) {
-        if let Some(offered) = &mut self.heard.offer
+    pub fn accept(&mut self, number: CarryNo, kind: Option<&str>) {
+        if let Some(offered) = self.carry_of(number)
             && offered.accepted != Some(kind.is_some())
         {
             offered.accepted = Some(kind.is_some());
@@ -1162,15 +1178,17 @@ impl Desk {
         }
     }
 
-    pub fn receive_dropped(&self, kind: &str, to: &OwnedFd) {
-        if let Some(offered) = &self.heard.offer {
+    pub fn receive_dropped(&mut self, number: CarryNo, kind: &str, to: &OwnedFd) {
+        if let Some(offered) = self.carry_of(number) {
             offered.offer.receive(kind.into(), to.as_fd());
         }
     }
 
     /// We have it completely, or do not want it.
-    pub fn end_drop(&mut self) {
-        if let Some(offered) = self.heard.offer.take() {
+    pub fn end_drop(&mut self, number: CarryNo) {
+        let mut dropped = self.heard.dropped.iter();
+        if let Some(at) = dropped.position(|it| it.number == number) {
+            let offered = self.heard.dropped.remove(at);
             // To finish something that was not accepted is a mistake for the desktop.
             if offered.accepted == Some(true) {
                 offered.offer.finish();
@@ -2090,11 +2108,12 @@ impl Dispatch<WlDataDevice, ()> for Heard {
     ) {
         let over = |heard: &mut Self, x: f64, y: f64| {
             if let (Some((window, margin)), Some(offered)) = (heard.over, &heard.offer) {
+                let number = offered.number;
                 let (x, y) = (x - f64::from(margin), y - f64::from(margin));
                 heard.events.push_back(if offered.is_tab {
                     DeskEvent::Drag(DragEvent::Over(window, x, y))
                 } else {
-                    DeskEvent::Carry(CarryEvent::Over(window, x, y))
+                    DeskEvent::Carry(CarryEvent::Over(number, window, x, y))
                 });
             }
         };
@@ -2122,7 +2141,9 @@ impl Dispatch<WlDataDevice, ()> for Heard {
                     old.offer.destroy();
                 }
                 heard.over = heard.whose.get(&surface.id()).copied();
+                heard.last_carry += 1;
                 heard.offer = Some(Offered {
+                    number: CarryNo(heard.last_carry),
                     offer,
                     serial,
                     is_tab,
@@ -2132,7 +2153,7 @@ impl Dispatch<WlDataDevice, ()> for Heard {
             }
             wl_data_device::Event::Motion { x, y, .. } => over(heard, x, y),
             wl_data_device::Event::Leave => {
-                // After a drop, the desktop says so as well, and then it is still ours.
+                // After a drop, the desktop says so as well, but that one is not here anymore.
                 if heard.over.take().is_some()
                     && let Some(old) = heard.offer.take()
                 {
@@ -2152,9 +2173,10 @@ impl Dispatch<WlDataDevice, ()> for Heard {
                     heard.offers.remove(&old.offer.id());
                     old.offer.destroy();
                     heard.events.push_back(DeskEvent::Drag(DragEvent::Dropped));
-                } else if heard.offer.is_some() {
-                    let event = DeskEvent::Carry(CarryEvent::Dropped);
-                    heard.events.push_back(event);
+                } else if let Some(offered) = heard.offer.take() {
+                    let event = CarryEvent::Dropped(offered.number);
+                    heard.events.push_back(DeskEvent::Carry(event));
+                    heard.dropped.push(offered);
                 }
             }
             wl_data_device::Event::Selection { id } => {

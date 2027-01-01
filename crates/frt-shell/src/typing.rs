@@ -10,7 +10,7 @@ use frt_ipc::ServiceHandle;
 
 use crate::carry::{self, Arrived, Carrier, Content};
 use crate::chrome::{self, Spot};
-use crate::desk::{BufferKey, CarryEvent, Kept, TextPlace, WindowId};
+use crate::desk::{BufferKey, CarryEvent, CarryNo, Kept, TextPlace, WindowId};
 use crate::keys::{Key, NONE};
 use crate::layout::{PaneNo, Place, Side, WindowNo};
 use crate::place::Area;
@@ -37,8 +37,8 @@ pub(crate) enum Input {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Why {
     Paste(PaneNo, u64),
-    Drop(PaneNo, u64, (f64, f64)),
-    Files(PaneNo),
+    Drop(CarryNo, PaneNo, u64, (f64, f64)),
+    Files(CarryNo, PaneNo),
     /// The user has copied it in an app.
     Copy(PaneNo),
     /// The user drags it out of an app.
@@ -48,8 +48,12 @@ pub(crate) enum Why {
 }
 
 impl Why {
-    fn is_dropped(self) -> bool {
-        matches!(self, Self::Drop(..) | Self::Files(_))
+    /// Which one was dropped, if it was.
+    fn dropped(self) -> Option<CarryNo> {
+        match self {
+            Self::Drop(number, ..) | Self::Files(number, _) => Some(number),
+            _ => None,
+        }
     }
 }
 
@@ -79,7 +83,7 @@ pub(crate) struct Typing {
     /// Copies that were made at once.
     pub ready: Vec<Arrived<Why>>,
     /// Where something would be dropped, and as which kind.
-    over: Option<(PaneNo, (f64, f64), String)>,
+    over: Option<(CarryNo, PaneNo, (f64, f64), String)>,
 }
 
 impl Typing {
@@ -572,18 +576,18 @@ impl Service {
     }
 
     fn arrived(&mut self, Arrived { why, content }: Arrived<Why>) {
-        if why.is_dropped() {
-            self.desk.end_drop();
+        if let Some(number) = why.dropped() {
+            self.desk.end_drop(number);
         }
         match why {
             Why::Paste(pane, number) => {
                 self.fill_in(pane, number, content.as_ref().and_then(pasted));
             }
-            Why::Drop(pane, number, at) => {
+            Why::Drop(_, pane, number, at) => {
                 let event = content.as_ref().and_then(|it| dropped(it, at));
                 self.fill_in(pane, number, event);
             }
-            Why::Files(pane) => {
+            Why::Files(_, pane) => {
                 let list = content.and_then(|it| carry::bytes(&it, 1024 * 1024).ok());
                 let mut files = carry::files(&list.unwrap_or_default(), MAX_FILES);
                 let mut length = 0;
@@ -671,40 +675,41 @@ impl Service {
 
     pub(crate) fn on_carry(&mut self, event: CarryEvent) {
         match event {
-            CarryEvent::Over(id, x, y) => {
+            CarryEvent::Over(carry, id, x, y) => {
                 let screen = self.screens.iter().find(|(_, screen)| screen.id == id);
                 let window = screen.map(|(&window, _)| window);
                 let spot = window.map(|window| (window, self.spot(window, (x, y))));
                 self.typing.over = match spot {
                     Some((window, Spot::Pane(pane))) if self.panes.contains_key(&pane) => {
-                        let kinds = self.desk.offered();
+                        let kinds = self.desk.offered(carry);
                         let files = kinds.iter().find(|kind| *kind == carry::FILES);
                         let best = || carry::best(kinds).map(|at| &kinds[at]);
                         let place = self.place_in(window, pane, (x, y));
                         place
                             .zip(files.or_else(best))
-                            .map(|(place, kind)| (pane, place, kind.clone()))
+                            .map(|(place, kind)| (carry, pane, place, kind.clone()))
                     }
                     _ => None,
                 };
-                let kind = self.typing.over.as_ref().map(|(_, _, kind)| kind.as_str());
-                self.desk.accept(kind);
+                let over = self.typing.over.as_ref();
+                self.desk
+                    .accept(carry, over.map(|(.., kind)| kind.as_str()));
             }
             CarryEvent::Out => self.typing.over = None,
-            CarryEvent::Dropped => self.on_dropped(),
+            CarryEvent::Dropped(carry) => self.on_dropped(carry),
         }
     }
 
     /// What is dragged now does not go to the pane that it is over, wherever the pointer stays.
     pub(crate) fn stop_carrying(&mut self) {
-        if self.typing.over.take().is_some() {
-            self.desk.accept(None);
+        if let Some((carry, ..)) = self.typing.over.take() {
+            self.desk.accept(carry, None);
         }
     }
 
-    fn on_dropped(&mut self) {
-        let Some((pane, at, kind)) = self.typing.over.take() else {
-            return self.desk.end_drop();
+    fn on_dropped(&mut self, carry: CarryNo) {
+        let Some((_, pane, at, kind)) = self.typing.over.take() else {
+            return self.desk.end_drop(carry);
         };
         self.layout.focus_pane(pane);
         if let Some(own) = self.desk.carried() {
@@ -714,19 +719,19 @@ impl Service {
                 open.acted();
                 open.hears(event);
             }
-            return self.desk.end_drop();
+            return self.desk.end_drop(carry);
         }
         let number = self.typing.number();
         let (Some(open), Ok((read, write))) = (self.panes.get_mut(&pane), carry::pipe()) else {
-            return self.desk.end_drop();
+            return self.desk.end_drop(carry);
         };
         open.acted();
-        self.desk.receive_dropped(&kind, &write);
+        self.desk.receive_dropped(carry, &kind, &write);
         let why = if kind == carry::FILES {
-            Why::Files(pane)
+            Why::Files(carry, pane)
         } else {
             open.input.push_back(Input::Awaits(number));
-            Why::Drop(pane, number, at)
+            Why::Drop(carry, pane, number, at)
         };
         let name = carry::name(&kind).to_owned();
         if !self.typing.carrier.receive(why, name, read) {

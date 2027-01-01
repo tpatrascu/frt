@@ -574,6 +574,38 @@ fn what_is_dropped_arrives_where_it_was_dropped() {
     setup.no_mistakes();
 }
 
+/// The program behind the first one writes slowly. Meanwhile, the user already drags the next one.
+#[test]
+fn a_drop_ends_only_itself() {
+    let mut setup = Setup::new(Desktop::default());
+    let pane = setup.pane("App");
+    paint(&pane, 0xff00_00ff);
+    let content = places((960, 640)).panes[0].content;
+    let at = (f64::from(content.x) + 30.0, f64::from(content.y) + 40.0);
+    let mut slow = Arc::into_inner(Other::new(&[TEXT], vec![b'x'; 1000])).unwrap();
+    slow.hangs = true;
+    let slow = Arc::new(slow);
+    setup.desktop.desktop().drag_elsewhere(&slow);
+    setup.desktop.desktop().point(1, at);
+    setup.desktop.until("it is taken", Desktop::is_accepted);
+    setup.desktop.desktop().release(LEFT);
+    setup.desktop.until("nobody reads it", |_| {
+        slow.wanted.load(Ordering::SeqCst) == 1
+    });
+
+    let text = Other::new(&[TEXT], "a word");
+    setup.desktop.desktop().drag_elsewhere(&text);
+    setup.desktop.desktop().point(1, at);
+    setup.desktop.until("it is taken", Desktop::is_accepted);
+    thread::sleep(frt_shell::carry::PATIENCE + Duration::from_millis(500));
+    setup.no_mistakes();
+    setup.desktop.desktop().release(LEFT);
+    let dropped = pane.until(|event| short(event).filter(|it| it.starts_with("drop")));
+    assert_eq!(dropped, "drop 30 40 a word");
+    setup.desktop.until("it is over", |it| !it.is_dragging());
+    setup.no_mistakes();
+}
+
 #[test]
 fn an_app_drags_only_while_the_button_is_down() {
     let mut setup = Setup::new(Desktop::default());

@@ -47,6 +47,8 @@ pub struct User {
     pub is_hidden: bool,
     kinds: HashMap<ObjectId, Vec<String>>,
     drag: Option<Drag>,
+    /// What was dropped, as long as the client has not finished it.
+    dropped: Vec<Drag>,
     /// Something hangs at the pointer while the client drags.
     pub icon: Option<ObjectId>,
 }
@@ -63,6 +65,12 @@ struct Drag {
     /// Over which window it is, and what the client was offered there.
     over: Option<(usize, WlDataOffer)>,
     is_accepted: bool,
+}
+
+impl Drag {
+    fn is(&self, offer: &WlDataOffer) -> bool {
+        self.over.as_ref().is_some_and(|(_, it)| it == offer)
+    }
 }
 
 pub fn create_globals(display: &DisplayHandle) {
@@ -146,6 +154,7 @@ impl Desktop {
             // Without `finish`, it is not over yet.
             if drag.over.is_some() && drag.is_accepted {
                 self.user.device.as_ref().unwrap().drop();
+                self.user.dropped.extend(self.user.drag.take());
             } else {
                 if let From::Client(source) = &drag.from {
                     source.cancelled();
@@ -212,7 +221,7 @@ impl Desktop {
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.user.drag.is_some()
+        self.user.drag.is_some() || !self.user.dropped.is_empty()
     }
 
     fn drag_over(
@@ -356,18 +365,21 @@ asked!(WlDataOffer, From, |seen, it, request, known, init| {
     match request {
         wl_data_offer::Request::Receive { mime_type, fd } => known.write(mime_type, fd),
         wl_data_offer::Request::Accept { mime_type, .. } => {
-            if let Some(drag) = &mut desktop.user.drag {
+            if let Some(drag) = desktop.user.drag.as_mut().filter(|drag| drag.is(it)) {
                 drag.is_accepted = mime_type.is_some();
             }
         }
-        wl_data_offer::Request::Finish => match desktop.user.drag.take() {
-            Some(drag) => {
-                if let From::Client(source) = &drag.from {
-                    source.dnd_finished();
+        wl_data_offer::Request::Finish => {
+            let dropped = &mut desktop.user.dropped;
+            match dropped.iter().position(|drag| drag.is(it)) {
+                Some(at) => {
+                    if let From::Client(source) = dropped.remove(at).from {
+                        source.dnd_finished();
+                    }
                 }
+                None => desktop.mistake("a drag is finished twice, or before it is dropped"),
             }
-            None => desktop.mistake("a drag is finished twice"),
-        },
+        }
         _ => {}
     }
 });
