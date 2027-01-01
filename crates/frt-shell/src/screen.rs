@@ -966,6 +966,9 @@ impl Service {
                 }
                 continue;
             };
+            // The memory for the lines must not depend on a number of the app. Nobody sees where the
+            // lines of a row belong that is higher than its list.
+            let row = row.min(f64::from(place.height).max(1.0));
             let scale = scroll.scroller.scale();
             let pixels = |points: f64| (points * scale).ceil().max(1.0) as u32;
             let wanted = pixels(f64::from(place.height) + row) + 1;

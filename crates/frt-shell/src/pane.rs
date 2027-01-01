@@ -17,6 +17,8 @@ pub const MAX_SIDE: u32 = 16_384;
 const MAX_POINTS: f64 = 1e9;
 /// Grey lines that are closer to each other would only be a grey area.
 const SMALLEST_ROW: f32 = 4.0;
+/// No window is higher, so nobody could ever see two rows at once.
+const LARGEST_ROW: f32 = MAX_SIDE as f32;
 pub const MAX_COMMITS_PER_SECOND: u32 = 200;
 /// A pane that is refused more often than this in a second is stopped.
 pub const MAX_REFUSED_PER_SECOND: u32 = 100;
@@ -245,7 +247,7 @@ impl Pane {
             let is_fine = (0.0..=MAX_POINTS).contains(&scroll.length)
                 && (0.0..=MAX_POINTS).contains(&scroll.offset)
                 && (-MAX_POINTS..=MAX_POINTS).contains(&scroll.moved)
-                && (SMALLEST_ROW..=MAX_POINTS as f32).contains(&scroll.row);
+                && (SMALLEST_ROW..=LARGEST_ROW).contains(&scroll.row);
             if !is_fine {
                 return Err(Why::WrongSize { layer: id });
             }
@@ -432,6 +434,8 @@ mod tests {
             (100.0, 0.0, f64::INFINITY, 36.0),
             (100.0, 0.0, 0.0, 0.0),
             (100.0, 0.0, 0.0, f32::NAN),
+            (100.0, 0.0, 0.0, LARGEST_ROW + 1.0),
+            (1e9, 0.0, 0.0, 1e9),
         ] {
             let bad = with(Scroll {
                 length,

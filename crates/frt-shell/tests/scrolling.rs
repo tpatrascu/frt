@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use frt_shell::layout::Rect as PlaceIn;
 use frt_shell::proto::pane::Event;
-use frt_shell::proto::{Layer, Scroll};
+use frt_shell::proto::{Layer, PaneCommitReply, Scroll, Why};
 use setup::compositor::user::LEFT;
 use setup::compositor::{Desktop, Picture};
-use setup::{Setup, TestPane, color, pixels, places, rect};
+use setup::{Setup, TestPane, color, paint, pixels, places, rect};
 use tasks::busy;
 
 const ROW: u32 = 20;
@@ -252,6 +252,48 @@ fn a_jump_does_not_wait_for_the_app() {
         !has_lines(picture) && offset(picture, content) == end
     });
     setup.desktop.desktop().release(LEFT);
+    setup.no_mistakes();
+}
+
+/// An app says how high its rows are. It can neither end the service for all others with that, nor
+/// take much memory.
+#[test]
+fn a_huge_row_does_no_harm() {
+    let mut setup = Setup::new(Desktop::with_refresh(None, REFRESH));
+    let other = setup.pane("Other");
+    let pane = setup.pane("App");
+    let with_row = |row: f32| {
+        let place = rect(0.0, 0.0, 400.0, 400.0);
+        Layer {
+            scroll: Some(Scroll {
+                length: 1_000_000.0,
+                offset: 0.0,
+                moved: 0.0,
+                row,
+            }),
+            ..color(LIST, place, 0xff20_2020)
+        }
+    };
+    for row in [1e9, 1e8, 16_385.0] {
+        let frame = pane.frame();
+        let reply = pane.client.commit(frame, vec![with_row(row)], vec![]);
+        let why = Why::WrongSize { layer: LIST };
+        assert_eq!(reply.unwrap(), PaneCommitReply::Refused { why }, "{row}");
+    }
+    // No page is there, so all of it is grey lines.
+    let frame = pane.frame();
+    pane.commit(frame, vec![with_row(16_384.0)], vec![]);
+    // Each of the two has a window.
+    setup.until_shown(2, "grey lines", has_lines);
+    {
+        let desktop = setup.desktop.desktop();
+        let parts = &desktop.last(2).unwrap().parts;
+        let lines = (parts.iter()).find(|part| part.size.0 == 1 && part.size.1 > 1);
+        // The lines move by up to one row.
+        let height = lines.unwrap().size.1;
+        assert!((400..=801).contains(&height), "{height}");
+    }
+    paint(&other, 0xff10_8040);
     setup.no_mistakes();
 }
 
