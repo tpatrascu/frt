@@ -107,7 +107,10 @@ When two devices connect, each says what it has. Each then sends what the other 
 
 ```text
 Have  { space, epoch,
+        said: time,                         // by the clock of the sender, only to compare its own messages
         log:  (term, number, hash),         // ordered changes: complete up to here
+        rows: hash,                         // of all confirmed rows, see section 11
+        checkpoint,                         // what the home has signed for this log
         seen: [device -> number],           // all other messages: complete up to here, per author
         contacts: [device -> number],       // where each device can be reached, as far as known
         cards: [person -> number] }         // what each person wants to be called, as far as known
@@ -120,6 +123,10 @@ Need  { space, object name, range }         // Y5. The name is keyed, see sectio
 **Nothing is sent before it is safely on disk.** Otherwise a power failure could take back a change that others already have, and its number would be given out again.
 
 **Old copies are detected — safely against hostile members.** `hash` is a running hash: each log entry includes that of the entry before it, so two devices with the same hash have the same history. Every `Have` carries the home's signed `HomeCheckpoint` for `log_number`, and `Entries` carries home-signed `OrderBatch`es. `HistoriesDiffer` and `NumberUsedTwice` trigger **only** from a valid home-signed `HomeCheckpoint` or `OrderBatch` that contradicts our own log or outbox; a hostile non-home device can never stop the space on honest devices or freeze the home with a spoofed `log_number`. Both are signed together with the ID of the space, which is not sent. So what a home has signed for one space proves nothing in another one that it orders with the same key. When a valid home-signed proof does contradict our history, synchronization of this space stops with an error and nothing is overwritten. If the home learns from a home-verified checkpoint that somebody has more entries of its term than itself, it first fetches these before it gives out new numbers.
+
+- **The home stores who has shown more,** so it still waits after a restart. The newest message of a partner counts, by `said`. An older one that arrives later changes nothing. If a partner has returned to an older copy too, its next message takes back what it has shown.
+- **It waits for at most 7 days,** counted from the first message that showed it. Then it goes on without these entries. If somebody brings them later, the histories differ, and the space stops as described above.
+- **A device that stops because the histories differ shows the home why,** with the entries that the home has signed there, once for each connection. Otherwise a home with the shorter log would only see that others have more, and wait for entries that do not fit.
 
 In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
@@ -189,7 +196,7 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
+frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped, lost)
 frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author

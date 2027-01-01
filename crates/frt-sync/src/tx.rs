@@ -80,6 +80,26 @@ pub struct Meta {
     pub row_lthash: LtHash16,
     /// Why the space takes no more changes until it is repaired.
     pub stopped: Option<Stop>,
+    /// Only on the home: entries that it gave out and does not have anymore.
+    pub lost: Option<LostEntries>,
+}
+
+/// Who has shown with a checkpoint of the home that its log was longer before. It is stored, so that
+/// a home that is restarted meanwhile does not give out the same numbers again.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LostEntries {
+    /// When the home has first heard of it, by its own clock.
+    pub since_ms: u64,
+    /// What each device has said last, if it is more than the home has.
+    pub claims: BTreeMap<DeviceKey, Claim>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    /// [`Have::said_ms`](crate::message::Have::said_ms) of the message that said it.
+    pub said_ms: u64,
+    /// The last number that the home has signed there.
+    pub end: u64,
 }
 
 impl Meta {

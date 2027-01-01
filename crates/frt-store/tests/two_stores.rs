@@ -15,7 +15,7 @@ use frt_store::own::Role;
 use frt_store::sync::{Decision, Delivered, SyncEvent};
 use frt_sync::crypto::{ConnectionKey, DeviceSecret};
 use frt_sync::decide::Wish;
-use frt_sync::errors::Error;
+use frt_sync::errors::{Error, Stop};
 use frt_sync::identity::{DeviceCert, JoinRequest, SpaceDatabase};
 use frt_sync::join::NewInvitation;
 use frt_sync::limits::FloodConfig;
@@ -402,9 +402,8 @@ fn a_space_that_stops_holds_up_no_other_one() {
     assert!(world.titles(0).contains(&(SPACE, 4, "Bob".into())));
 }
 
-/// A home with old files would give the same numbers twice. It first asks for what it has lost.
-#[test]
-fn a_home_with_old_files_gives_no_numbers_until_it_has_everything() {
+/// The home has the files from before its second entry. It can reach nobody yet.
+fn home_with_old_files() -> World {
     let mut world = World::new(&[Role::Writer]);
     world.commit(0, vec![insert(SPACE, 1, "old")]);
     world.close(0);
@@ -418,6 +417,13 @@ fn a_home_with_old_files_gives_no_numbers_until_it_has_everything() {
     std::fs::remove_dir_all(&world.devices[0].dir.0).unwrap();
     copy_dir(&copy.0, &world.devices[0].dir.0);
     world.open(0);
+    world
+}
+
+/// A home with old files would give the same numbers twice. It first asks for what it has lost.
+#[test]
+fn a_home_with_old_files_gives_no_numbers_until_it_has_everything() {
+    let mut world = home_with_old_files();
     world.link(0, 1);
     // The home knows only that there is more.
     let at = |world: &World| world.wire.iter().position(|letter| letter.to == 0);
@@ -429,10 +435,56 @@ fn a_home_with_old_files_gives_no_numbers_until_it_has_everything() {
     assert_eq!(busy, Err(Answer::Busy));
     let (wish, me) = (Wish::RemoveMember { person: key_of(1) }, person(0));
     assert!(world.store(0).govern(SPACE, &wish, &me).is_err());
+    // It remembers that, although nobody can tell it again.
+    world.cut(0, 1);
+    world.open_again(0);
+    let busy = world.submit(0, vec![insert(SPACE, 3, "x")]);
+    assert_eq!(busy, Err(Answer::Busy));
+    world.link(0, 1);
     world.settle();
     assert_eq!(world.commit(0, vec![insert(SPACE, 3, "x")]), 3);
     world.settle();
     world.assert_equal();
+}
+
+/// The home with old files has gone on, and has fewer entries than the other device. Only that one can
+/// see that the histories differ. The home must hear of it, also if it was not connected at that moment.
+#[test]
+fn a_home_hears_that_the_histories_differ() {
+    for cut in [false, true] {
+        let mut world = World::new(&[Role::Writer]);
+        world.close(0);
+        let copy = TempDir::new();
+        copy_dir(&world.devices[0].dir.0, &copy.0);
+        world.open(0);
+        world.link(0, 1);
+        world.commit(0, vec![insert(SPACE, 1, "first")]);
+        world.commit(0, vec![insert(SPACE, 2, "second")]);
+        world.settle();
+        world.close(0);
+        std::fs::remove_dir_all(&world.devices[0].dir.0).unwrap();
+        copy_dir(&copy.0, &world.devices[0].dir.0);
+        world.open(0);
+        world.commit(0, vec![insert(SPACE, 3, "another first")]);
+        world.link(0, 1);
+        if cut {
+            // Whatever the other device says now gets lost.
+            while world.state(1, SPACE).stopped.is_none() {
+                let to_1 = world.wire.iter().position(|letter| letter.to == 1);
+                let letter = world.wire.remove(to_1.unwrap()).unwrap();
+                world.deliver(&letter);
+            }
+            world.cut(0, 1);
+            assert_eq!(world.state(0, SPACE).stopped, None);
+            world.open_again(1);
+            world.link(0, 1);
+        }
+        world.settle();
+        for at in [0, 1] {
+            let stopped = world.state(at, SPACE).stopped;
+            assert_eq!(stopped, Some(Stop::HistoriesDiffer { number: 1 }), "{at}");
+        }
+    }
 }
 
 /// A full disk is a matter of this device. It stops no space, and what is missing comes later.

@@ -826,6 +826,7 @@ fn build_installed_records(
         checkpoint: donor_meta.checkpoint,
         row_lthash,
         stopped: None,
+        lost: None,
     };
     Records {
         origin: Origin::Others,

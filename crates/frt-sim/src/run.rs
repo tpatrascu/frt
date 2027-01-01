@@ -173,6 +173,7 @@ impl Kept {
             checkpoint: None,
             row_lthash: LtHash16::new(),
             stopped: None,
+            lost: None,
         });
         let (device, number) = (DeviceKey::from_u64_id(rng.next()), rng.next());
         meta.stopped = *rng.pick(&[

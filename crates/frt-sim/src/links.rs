@@ -1216,6 +1216,7 @@ impl World {
             space_tag: tag(space, tag_version),
             term: 1,
             epoch: state.version,
+            said_ms: 0,
             log_number: state.version,
             log_hash: Hash([state.version as u8; 32]),
             row_hash: Hash::default(),

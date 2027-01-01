@@ -594,6 +594,7 @@ fn offline(setup: &Setup) -> Result<()> {
                 space_tag: tag,
                 term: 1,
                 epoch: 1,
+                said_ms: 0,
                 log_number: 0,
                 log_hash: Default::default(),
                 row_hash: frt_sync::hash::LtHash16::new().digest(),

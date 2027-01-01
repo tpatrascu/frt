@@ -140,6 +140,9 @@ pub struct Have {
     pub space_tag: SpaceTag,
     pub term: u64,
     pub epoch: u64,
+    /// When the sender has made this message, by its own clock in Unix milliseconds. Only compared
+    /// with other messages of the same device, because an older one can arrive later.
+    pub said_ms: u64,
     /// The number of the last entry in the log.
     pub log_number: u64,
     pub log_hash: Hash,
@@ -439,6 +442,7 @@ impl Message {
                 out.bytes(&have.space_tag.0);
                 out.long(have.term);
                 out.long(have.epoch);
+                out.long(have.said_ms);
                 out.long(have.log_number);
                 out.bytes(&have.log_hash.0);
                 out.bytes(&have.row_hash.0);
@@ -715,6 +719,7 @@ impl Have {
         if epoch == 0 {
             return Err(Malformed::WrongNumber(epoch));
         }
+        let said_ms = input.long()?;
         let log_number = input.long()?;
         if log_number == u64::MAX {
             return Err(Malformed::WrongNumber(log_number));
@@ -733,6 +738,7 @@ impl Have {
             space_tag,
             term,
             epoch,
+            said_ms,
             log_number,
             log_hash,
             row_hash,
@@ -985,6 +991,7 @@ mod tests {
                 space_tag: tag,
                 term: 1,
                 epoch: 1,
+                said_ms: 0,
                 log_number: 3,
                 log_hash: Hash([1; 32]),
                 row_hash: Hash([2; 32]),
@@ -1091,6 +1098,7 @@ mod tests {
             space_tag: tag,
             term: 1,
             epoch: 1,
+            said_ms: 0,
             log_number: 0,
             log_hash: Hash::default(),
             row_hash: Hash::default(),

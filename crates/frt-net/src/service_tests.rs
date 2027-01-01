@@ -335,6 +335,7 @@ fn have(from: u8, log_number: u64) -> Vec<u8> {
         space_tag: SpaceTag([3; 32]),
         term: 1,
         epoch: 1,
+        said_ms: 0,
         log_number,
         log_hash: Hash([log_number as u8; 32]),
         row_hash: Hash([0; 32]),

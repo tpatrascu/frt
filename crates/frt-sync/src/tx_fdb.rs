@@ -28,8 +28,8 @@ use crate::names::{Name, PersonCard};
 use crate::outside::Outside;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
-    Carried, EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry,
-    OutboxState, OutboxWrite, Records, RowChange, Tx,
+    Carried, Claim, EpochRecord, Hash, InviteRecord, Limit, LogEntry, LostEntries, Meta, Origin,
+    OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value, row_bytes};
 
@@ -74,7 +74,7 @@ struct Ids {
 
 /// The tables of the store itself. Their names begin with `frt_`, and apps cannot see them.
 struct OwnTables {
-    /// `(space, home, term, epoch, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)`
+    /// `(space, home, term, epoch, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped, lost)`
     space: Ids,
     /// `(space, number, payload, effect, state)`
     outbox: Ids,
@@ -187,6 +187,7 @@ impl FdbStore {
                     ("checkpoint_sig", DataType::VarBytes),
                     ("row_lthash", DataType::VarBytes),
                     ("stopped", DataType::VarBytes),
+                    ("lost", DataType::VarBytes),
                 ],
                 1,
             )?,
@@ -703,6 +704,7 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                     column,
                     "effect"
                         | "stopped"
+                        | "lost"
                         | "checkpoint_sig"
                         | "order_sig"
                         | "cert"
@@ -1270,6 +1272,7 @@ impl<'a> FdbTx<'a> {
                 (meta.checkpoint).map_or(Null, |cp| VarBytes(cp.encode())),
                 VarBytes(meta.row_lthash.to_bytes().into()),
                 (meta.stopped).map_or(Null, |stop| VarBytes(encode_stop(stop))),
+                (meta.lost.as_ref()).map_or(Null, |lost| VarBytes(encode_lost(lost))),
             ];
             self.put(own.space, &[self.space], others)?;
         }
@@ -1724,6 +1727,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         checkpoint_sig,
         VarBytes(row_lthash),
         stopped,
+        lost,
     ] = row
     else {
         return Err(damaged("frt_space"));
@@ -1757,6 +1761,11 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         stopped: match stopped {
             Null => None,
             VarBytes(stop) => Some(decode_stop(stop).ok_or_else(|| damaged("frt_space"))?),
+            _ => return Err(damaged("frt_space")),
+        },
+        lost: match lost {
+            Null => None,
+            VarBytes(lost) => Some(decode_lost(lost).ok_or_else(|| damaged("frt_space"))?),
             _ => return Err(damaged("frt_space")),
         },
     })
@@ -1830,6 +1839,36 @@ pub(crate) fn decode_device_row(row: &[fdb::Value]) -> Result<(DeviceKey, Device
             active: *active,
         },
     ))
+}
+
+/// Never leaves the device: `since (8) || (device (32) || said (8) || end (8)) for each claim`.
+fn encode_lost(lost: &LostEntries) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + lost.claims.len() * CLAIM_LEN);
+    out.extend_from_slice(&lost.since_ms.to_le_bytes());
+    for (device, claim) in &lost.claims {
+        out.extend_from_slice(&device.0);
+        out.extend_from_slice(&claim.said_ms.to_le_bytes());
+        out.extend_from_slice(&claim.end.to_le_bytes());
+    }
+    out
+}
+
+const CLAIM_LEN: usize = 48;
+
+fn decode_lost(bytes: &[u8]) -> Option<LostEntries> {
+    let (since, claims) = bytes.split_first_chunk()?;
+    if claims.len() % CLAIM_LEN != 0 {
+        return None;
+    }
+    let claims = claims.chunks_exact(CLAIM_LEN).map(|claim| {
+        let long = |at: usize| Some(u64::from_le_bytes(claim[at..at + 8].try_into().ok()?));
+        let (said_ms, end) = (long(32)?, long(40)?);
+        Some((DeviceKey(bytes32(&claim[..32])?), Claim { said_ms, end }))
+    });
+    Some(LostEntries {
+        since_ms: u64::from_le_bytes(*since),
+        claims: claims.collect::<Option<_>>()?,
+    })
 }
 
 /// Never leaves the device. Fixed 48-byte encoding: `case (8) || device (32) || number (8)`.

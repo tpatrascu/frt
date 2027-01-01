@@ -14,7 +14,7 @@ use crate::envelope::{
     Envelope, HomeCheckpoint, MAX_ORDER_BATCH_BYTES, OrderBatch, OrderedItem, WrappedKey,
 };
 use crate::errors::{Error, Result, Stop};
-use crate::exchange::{Handled, Outgoing, Session};
+use crate::exchange::{Handled, MAX_WAIT_FOR_LOST_MS, Outgoing, Session};
 use crate::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
 use crate::hash::{LtHash16, after_entry};
 use crate::identity::DeviceCert;
@@ -1085,6 +1085,125 @@ fn the_home_fetches_the_entries_that_it_has_lost() {
     world.assert_equal(5);
 }
 
+/// The home has returned to a copy with one entry, and Ana has three. Returns what she said when she
+/// had one, and what she says now.
+fn home_with_an_old_copy(schema: &Schema) -> (World<'_, MemTx<'_>>, Letter, Letter) {
+    let (home, ana) = (dev_home(), dev_ana());
+    let mut world = in_memory(schema);
+    world.local(home, vec![insert(1, "a")]);
+    let old = world.txs[0].clone();
+    world.connect(home, ana);
+    world.settle().unwrap();
+    let say = |world: &mut World<MemTx>, now_ms| {
+        world.sessions[1].set_now_ms(now_ms);
+        let message = world.sessions[1].last_have(&world.txs[1]).unwrap();
+        let bytes = message.encode();
+        Letter {
+            from: ana,
+            to: home,
+            bytes,
+        }
+    };
+    let early = say(&mut world, 1_000);
+    world.local(home, vec![insert(2, "b")]);
+    world.local(home, vec![insert(3, "c")]);
+    world.settle().unwrap();
+    let late = say(&mut world, 2_000);
+    world.letters.clear();
+    world.txs[0] = old;
+    world.sessions[0] = session(schema, home);
+    (world, early, late)
+}
+
+#[track_caller]
+fn assert_waits(world: &mut World<MemTx>) {
+    let refused = world.try_local(dev_home(), vec![insert(5, "e")]);
+    assert!(matches!(refused, Err(Error::Device(_))), "{refused:?}");
+    assert_eq!(world.meta(dev_home()).log_number, 1);
+}
+
+#[test]
+fn an_older_message_does_not_hide_lost_entries() {
+    let schema = schema();
+    let (mut world, early, late) = home_with_an_old_copy(&schema);
+    world.deliver(&late).unwrap();
+    world.deliver(&early).unwrap();
+    assert_waits(&mut world);
+}
+
+#[test]
+fn the_home_still_waits_for_lost_entries_after_a_restart() {
+    let schema = schema();
+    let (mut world, early, late) = home_with_an_old_copy(&schema);
+    world.deliver(&late).unwrap();
+    world.sessions[0] = session(&schema, dev_home());
+    assert_waits(&mut world);
+    world.deliver(&early).unwrap();
+    assert_waits(&mut world);
+
+    world.connect(dev_home(), dev_ana());
+    world.settle().unwrap();
+    world.local(dev_home(), vec![insert(5, "e")]);
+    world.settle().unwrap();
+    assert_eq!(world.meta(dev_home()).log_number, 4);
+    assert_eq!(world.meta(dev_ana()).log_number, 4);
+    assert_eq!(world.meta(dev_home()).lost, None);
+}
+
+/// Ana has returned to an older copy too, so nobody has the entries anymore.
+#[test]
+fn a_newer_message_takes_back_a_claim() {
+    let schema = schema();
+    let (mut world, _, late) = home_with_an_old_copy(&schema);
+    world.deliver(&late).unwrap();
+    assert_waits(&mut world);
+    world.txs[1] = MemTx::new(&schema);
+    let fresh = in_memory(&schema);
+    world.txs[1] = fresh.txs[1].clone();
+    world.sessions[1] = session(&schema, dev_ana());
+    world.sessions[1].set_now_ms(3_000);
+    world.connect(dev_home(), dev_ana());
+    world.settle().unwrap();
+    world.local(dev_home(), vec![insert(5, "e")]);
+}
+
+#[test]
+fn the_home_does_not_wait_forever_for_lost_entries() {
+    let schema = schema();
+    let (mut world, _, late) = home_with_an_old_copy(&schema);
+    world.sessions[0].set_now_ms(5_000);
+    world.deliver(&late).unwrap();
+    world.sessions[0] = session(&schema, dev_home());
+    world.sessions[0].set_now_ms(5_000 + MAX_WAIT_FOR_LOST_MS - 1);
+    assert_waits(&mut world);
+    world.sessions[0].set_now_ms(5_000 + MAX_WAIT_FOR_LOST_MS);
+    world.local(dev_home(), vec![insert(5, "e")]);
+}
+
+/// Only Ana, who has more entries, can see that the histories differ. She tells the home.
+#[test]
+fn a_home_with_the_shorter_log_stops_too() {
+    let (home, ana) = (dev_home(), dev_ana());
+    let schema = schema();
+    let (mut world, _, _) = home_with_an_old_copy(&schema);
+    world.local(home, vec![insert(4, "d")]);
+    world.connect(home, ana);
+    let differ = Stop::HistoriesDiffer { number: 2 };
+    while let Some(letter) = world.letters.pop_front() {
+        if let Err(err) = world.deliver(&letter) {
+            assert_eq!(err, Error::Stop(differ));
+            let at = index(letter.to);
+            let proof = world.sessions[at].proof(&world.txs[at]).unwrap();
+            world.post(letter.to, proof);
+            // Only once for each connection.
+            assert_eq!(world.sessions[at].proof(&world.txs[at]).unwrap(), vec![]);
+        }
+    }
+    for device in [ana, home] {
+        assert_eq!(world.meta(device).stopped, Some(differ), "{device:?}");
+    }
+}
+
 /// A database of which one call fails.
 struct Failing<'a> {
     inner: MemTx<'a>,
@@ -1246,6 +1365,8 @@ fn the_home_does_not_wait_for_entries_that_nobody_has() {
 
     world.txs[index(ana)] = old[index(ana)].clone();
     world.sessions[index(ana)] = session(&schema, ana);
+    // Only what she says later counts.
+    world.sessions[index(ana)].set_now_ms(1);
     connect_all(&mut world);
     world.settle().unwrap();
     world.local(home, vec![insert(2, "b")]);
@@ -1317,6 +1438,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             space_tag: tag,
             term: 1,
             epoch: 1,
+            said_ms: 0,
             log_number: 2,
             log_hash: Hash([0x99; 32]),
             row_hash: Hash([0x88; 32]),
@@ -1334,6 +1456,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             space_tag: tag,
             term: 1,
             epoch: 1,
+            said_ms: 0,
             log_number: 2,
             log_hash: real_cp.log_hash,
             row_hash: Hash([0x77; 32]),
@@ -1351,6 +1474,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             space_tag: tag,
             term: 1,
             epoch: 1,
+            said_ms: 0,
             log_number: 999_999,
             log_hash: Hash([0x55; 32]),
             row_hash: Hash([0x55; 32]),
@@ -1405,6 +1529,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             space_tag: tag,
             term: 1,
             epoch: 1,
+            said_ms: 0,
             log_number: 2,
             log_hash: real_cp.log_hash,
             row_hash: Hash([0x11; 32]),
@@ -1473,6 +1598,7 @@ fn what_the_home_signed_for_another_space_counts_for_nothing() {
             space_tag: tag,
             term: 1,
             epoch: 1,
+            said_ms: 0,
             log_number,
             log_hash,
             row_hash: Hash([0x88; 32]),

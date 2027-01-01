@@ -80,6 +80,7 @@ fn have(log_number: u64) -> Message {
         space_tag: TAG,
         term: 1,
         epoch: 1,
+        said_ms: 0,
         log_number,
         log_hash: Hash([log_number as u8; 32]),
         row_hash: Hash::default(),

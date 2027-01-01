@@ -30,6 +30,7 @@ use crate::schema::{
 use crate::test_tables::{
     NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
+use crate::tx::{Claim, LostEntries};
 use crate::tx::{
     EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
     OutboxWrite, Records, RowChange, Tx,
@@ -124,6 +125,12 @@ fn meta(next_number: u64) -> Meta {
         }),
         row_lthash: LtHash16::of([(TASKS, &task(1, "a", 0))]),
         stopped: None,
+        lost: (next_number > 3).then(|| LostEntries {
+            since_ms: 8,
+            claims: [1, 2]
+                .map(|n| (DeviceKey([n; 32]), Claim { said_ms: 9, end: 3 }))
+                .into(),
+        }),
     }
 }
 

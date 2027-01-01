@@ -225,7 +225,8 @@ struct Device<'a, F: Files<'a>> {
     blocked: BTreeSet<u64>,
     /// What the last own change did.
     effect: Vec<RowChange>,
-    /// The end of the log of each other device, as it said last. Forgotten after a crash.
+    /// The highest end of its log that each other device has shown. Only forgotten when one of the two
+    /// returns to older files, so a crash or an older message must not hide it.
     ends: BTreeMap<usize, u64>,
 }
 
@@ -254,6 +255,8 @@ struct World<'a, F: Files<'a>> {
     card_numbers: BTreeMap<usize, u64>,
     /// Only goes forward, unlike the files of a device.
     clock: u64,
+    /// The time of all devices. It is a millisecond later in each call.
+    now_ms: u64,
     /// All epoch keys of this run, in the order in which they were made, to read the messages.
     epoch_keys: Vec<(SpaceTag, EpochKey)>,
     /// Over all messages that were sent.
@@ -337,6 +340,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             contact_numbers: BTreeMap::new(),
             card_numbers: BTreeMap::new(),
             clock: 0,
+            now_ms: 1,
             epoch_keys: vec![(space_tag(&r.epoch1_key, SPACE), r.epoch1_key.clone())],
             messages: DefaultHasher::new(),
             happened: BTreeMap::new(),
@@ -417,6 +421,10 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     self.returned = true;
                     self.count("devices returned to older files");
                     self.reopen(*at, copy)?;
+                    self.devices[*at].ends.clear();
+                    for device in &mut self.devices {
+                        device.ends.remove(at);
+                    }
                     return Ok(true);
                 }
             }
@@ -472,8 +480,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if meta.stopped.is_some() {
             return Ok(());
         }
-        let end = self.devices[home].ends.values().max().copied().unwrap_or(0);
-        if meta.log_number < end {
+        if self.devices[home].session.has_lost_entries(&meta) {
             return Ok(());
         }
         let op = SignedGovOp::sign(SPACE, person_secret(home), dev(home), meta.next_number, op);
@@ -508,11 +515,11 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let files = &self.devices[by].files;
         let meta = files.meta().map_err(text)?;
         let home = self.devices[self.home].files.meta().map_err(text)?;
-        let end = self.devices[by].ends.values().max().copied().unwrap_or(0);
+        let waits = self.devices[by].session.has_lost_entries(&meta);
         let role = files.members().map_err(text)?.get(&person_key(by)).copied();
         Ok(meta.stopped.is_none()
             && home.stopped.is_none()
-            && (by != self.home || meta.log_number >= end)
+            && !waits
             && meta.log_number == home.log_number
             && files.epochs().map_err(text)?.contains_key(&meta.epoch)
             && role.is_some_and(|role| role.is_owner()))
@@ -774,6 +781,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         space_tag: have_tag,
                         term: 1,
                         epoch: have_epoch,
+                        said_ms: 0,
                         log_number: before.log_number.max(1),
                         log_hash: Hash([0x99; 32]),
                         row_hash: Hash([0x88; 32]),
@@ -792,6 +800,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         space_tag: have_tag,
                         term: 1,
                         epoch: have_epoch,
+                        said_ms: 0,
                         log_number: before.log_number,
                         log_hash: before.log_hash,
                         row_hash: Hash([0x77; 32]),
@@ -810,6 +819,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         space_tag: have_tag,
                         term: 1,
                         epoch: have_epoch,
+                        said_ms: 0,
                         log_number: 999_999,
                         log_hash: Hash([0x55; 32]),
                         row_hash: Hash([0x55; 32]),
@@ -918,6 +928,16 @@ impl<'a, F: Files<'a>> World<'a, F> {
     /// Contradictions that a device must notice at once.
     fn noticed(&mut self, at: usize, call: &Call, before: &Meta, after: &Meta) -> Result {
         let is_home = at == self.home;
+        // What they really have, and not what the library believes. Somebody who has stopped may have
+        // another history.
+        let really: Vec<u64> = (self.devices.iter())
+            .map(|device| {
+                // Without the space, it has no files to read.
+                let meta = (device.joined).then(|| device.files.meta().map_err(text));
+                let meta = meta.transpose()?.filter(|meta| meta.stopped.is_none());
+                Ok(meta.map_or(0, |meta| meta.log_number))
+            })
+            .collect::<Result<_>>()?;
         let device = &mut self.devices[at];
         if let Call::Handle(wire) = call
             && let Message::Have(have) = &wire.message
@@ -930,7 +950,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     .as_ref()
                     .filter(|cp| cp.verify(dev(self.home), SPACE).is_ok())
                     .map_or(0, |cp| cp.log_number);
-                device.ends.insert(from, verified_end);
+                let end = device.ends.entry(from).or_default();
+                *end = verified_end.max(*end);
             }
         }
         let ordered = matches!(
@@ -941,7 +962,11 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     ..
                 })
         ) && after.log_number > before.log_number;
-        let end = device.ends.values().max().copied().unwrap_or(0);
+        let ends = device
+            .ends
+            .iter()
+            .map(|(&from, &end)| end.min(really[from]));
+        let end = ends.max().unwrap_or(0);
         if is_home && ordered && end > before.log_number {
             return Err("the home gave out a number although it lacks entries".into());
         }
@@ -961,7 +986,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let device = &mut self.devices[at];
         device.files = F::open(self.schema, copy).map_err(text)?;
         device.session = new_session(self.schema, at);
-        device.ends.clear();
+        device.session.set_now_ms(self.now_ms);
         self.contacts.retain(|&(a, b)| a != at && b != at);
         Ok(())
     }
@@ -971,9 +996,16 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let device = &mut self.devices[at];
         let before = device.files.meta().map_err(text)?;
         let number = before.next_number;
+        self.now_ms += 1;
+        device.session.set_now_ms(self.now_ms);
         let (result, crash) = device.files.call(&mut device.session, call, trouble);
         if let Err(err) = &result {
             self.allowed(at, err, call, trouble)?;
+        }
+        if matches!(result, Err(Error::Stop(_))) && crash.is_none() {
+            let device = &mut self.devices[at];
+            let proof = device.files.proof(&mut device.session).map_err(text)?;
+            self.post(at, proof);
         }
         let moment = crash.as_ref().map(|(_, moment)| *moment);
         if let Some((copy, moment)) = crash {

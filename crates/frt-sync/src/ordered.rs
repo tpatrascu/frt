@@ -218,6 +218,7 @@ impl Member<'_> {
             checkpoint: None,
             row_lthash: LtHash16::new(),
             stopped: None,
+            lost: None,
         };
         let records = Records {
             meta: Some(meta),

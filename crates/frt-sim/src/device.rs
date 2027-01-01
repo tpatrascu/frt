@@ -184,6 +184,7 @@ impl<'a> Model<'a> {
                 checkpoint: None,
                 row_lthash: LtHash16::of(confirmed),
                 stopped: None,
+                lost: None,
             }),
             outbox,
             log: self.log.clone(),

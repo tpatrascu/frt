@@ -39,12 +39,14 @@ pub fn is_news(last: &Have, message: &Message) -> bool {
 /// store has to notice if only that is different.
 ///
 /// The tag says nothing: a device uses the one that its partner knows, and the epoch is there
-/// anyway. Neither does the checkpoint: it only proves the log, which is compared itself.
+/// anyway. Neither does the checkpoint: it only proves the log, which is compared itself. And the time
+/// is different in each message.
 fn is_different(one: &Have, other: &Have) -> bool {
     let Have {
         space_tag: _,
         term,
         epoch,
+        said_ms: _,
         log_number,
         log_hash,
         row_hash,

@@ -18,7 +18,8 @@
 //! with fake log heights, or starve honest devices by flooding.
 //!
 //! **Survives a restart:** a [`Session`] holds only who is connected, what limits them and what they
-//! have said last. The own epoch keys, notices for removed devices and contacts are in the database.
+//! have said last. The own epoch keys, notices for removed devices, contacts, and which entries a home
+//! has lost are in the database.
 //!
 //! **Epoch keys:** a removal in the log names the tag of its key, so a key needs no signature. The
 //! device that decides gives it to the home together with the removal. From then on, whoever has it
@@ -46,10 +47,14 @@ use crate::ordered::{
     Entry, MIN_PORTION, Member, OrderSigRecord, Rotation, Taken, decode_order_sig,
 };
 use crate::schema::Schema;
-use crate::tx::{EpochRecord, Hash, Limit, Meta, Records, Tx};
+use crate::tx::{Claim, EpochRecord, Hash, Limit, Meta, Records, Tx};
 
 /// So long, a partner is not asked for the same changes, contacts or names again.
 const ASK_AGAIN_MS: u64 = 1_000;
+
+/// So long, the home waits for entries that it has lost. If whoever has them has not brought them by
+/// then, it goes on without them, and a device that comes with them later stops.
+pub const MAX_WAIT_FOR_LOST_MS: u64 = 7 * 24 * 3_600 * 1_000;
 
 /// The numbers of the contacts and names that a device has.
 type News = (BTreeMap<DeviceKey, u64>, BTreeMap<PersonKey, u64>);
@@ -135,10 +140,11 @@ pub struct Session {
     device: DeviceKey,
     secret: DeviceSecret,
     partners: BTreeSet<DeviceKey>,
-    /// Only on the home: the highest home-checkpoint-verified log number reported by each peer.
-    /// Updating only from home-verified checkpoints prevents a hostile peer from freezing the home
-    /// with a spoofed high `log_number`.
-    ends: BTreeMap<DeviceKey, u64>,
+    /// Only on the home: when each partner has made the newest `Have` that arrived here. An older
+    /// one says nothing about what the partner has now.
+    said: BTreeMap<DeviceKey, u64>,
+    /// Whether the home has got the [proof](Session::proof) since the last connection.
+    told_home: bool,
     /// The epoch of each partner, as it has said last. It cannot recognize the tag of a later one.
     epochs: BTreeMap<DeviceKey, u64>,
     /// Only on the home: the last key that each device has sent for a removal of its own. Whether
@@ -174,7 +180,8 @@ impl Session {
             device: secret.public(),
             secret,
             partners: BTreeSet::new(),
-            ends: BTreeMap::new(),
+            said: BTreeMap::new(),
+            told_home: false,
             epochs: BTreeMap::new(),
             offered: BTreeMap::new(),
             without_key: BTreeSet::new(),
@@ -240,6 +247,7 @@ impl Session {
     /// A device can be reached now. Also after the connection was interrupted for a moment, since
     /// messages may be lost.
     pub fn connect<T: Tx>(&mut self, tx: &T, partner: DeviceKey) -> Result<Vec<Outgoing>> {
+        self.told_home = false;
         let meta = self.member().meta(tx)?;
         if self.removed(tx, &meta)?.contains(&partner) {
             return self.notice(tx, partner);
@@ -256,8 +264,34 @@ impl Session {
         self.asked_news.remove(&partner);
     }
 
-    /// The same, and say who else can help now. Without the home, others can carry the changes that
-    /// it does not have yet.
+    /// What a space that has stopped because of [`Stop::HistoriesDiffer`] still says, and only to its
+    /// home: what the home itself has signed there. The home then stops too. Otherwise a home with the
+    /// shorter log would only see that others have more than it, and wait for entries that do not fit.
+    ///
+    /// Once after each [`Session::connect`]. Call it after every [`Error::Stop`], if the home is
+    /// connected.
+    pub fn proof<T: Tx>(&mut self, tx: &T) -> Result<Vec<Outgoing>> {
+        let Some(meta) = tx.meta()? else {
+            return Ok(vec![]);
+        };
+        let Some(Stop::HistoriesDiffer { number }) = meta.stopped else {
+            return Ok(vec![]);
+        };
+        if self.told_home || meta.home == self.device || number == 0 {
+            return Ok(vec![]);
+        }
+        self.told_home = true;
+        let epochs = tx.epochs()?;
+        let theirs = self.epochs.get(&meta.home).copied().unwrap_or(meta.epoch);
+        let (epoch, tag) = best_epoch_in_map(&epochs, theirs.min(meta.epoch))?;
+        let proof = self.entries(tx, tag, number - 1, epoch)?;
+        Ok((proof.into_iter())
+            .map(|proof| self.sign_outgoing(meta.home, proof))
+            .collect())
+    }
+
+    /// The same as [`Session::disconnect`], and say who else can help now. Without the home, others can
+    /// carry the changes that it does not have yet.
     pub fn lost<T: Tx>(&mut self, tx: &T, partner: DeviceKey) -> Result<Vec<Outgoing>> {
         self.disconnect(partner);
         let meta = match tx.meta()? {
@@ -344,7 +378,7 @@ impl Session {
         if self.has_lost_entries(&meta) {
             return Err(Error::Device(format!(
                 "the home first fetches the entries up to {}, which it has lost",
-                self.known_end()
+                lost_end(&meta)
             )));
         }
         Ok(meta)
@@ -627,13 +661,55 @@ impl Session {
     }
 
     /// Whether somebody has shown that the log was longer before. `meta` is the state now. The home
-    /// gives no numbers until it has these entries again, see [`Session::can_change`].
+    /// gives no numbers until it has these entries again, see [`Session::can_change`], or until it has
+    /// waited for [`MAX_WAIT_FOR_LOST_MS`].
     pub fn has_lost_entries(&self, meta: &Meta) -> bool {
-        meta.log_number < self.known_end()
+        let waits = meta.lost.as_ref().is_some_and(|lost| {
+            self.flood.now_ms() < lost.since_ms.saturating_add(MAX_WAIT_FOR_LOST_MS)
+        });
+        waits && meta.log_number < lost_end(meta)
     }
 
-    fn known_end(&self) -> u64 {
-        self.ends.values().copied().max().unwrap_or(0)
+    /// Remember on the home how far the log went, as `from` shows with a checkpoint that the home has
+    /// signed. Nothing else counts, or a hostile partner could stop the home with any number.
+    fn claim<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        meta: &Meta,
+        from: DeviceKey,
+        claim: Claim,
+    ) -> Result<Meta> {
+        let mut lost = meta.lost.clone().unwrap_or_default();
+        let before = (lost.claims.get(&from)).map(|before| before.said_ms);
+        let newest = self.said.get(&from).copied().max(before);
+        if newest <= Some(claim.said_ms) {
+            self.said.insert(from, claim.said_ms);
+            // Both can be from the same millisecond.
+            let same = lost
+                .claims
+                .get(&from)
+                .filter(|_| newest == Some(claim.said_ms));
+            let end = claim.end.max(same.map_or(0, |same| same.end));
+            lost.claims.insert(from, Claim { end, ..claim });
+        }
+        lost.claims.retain(|_, claim| claim.end > meta.log_number);
+        if meta.lost.is_none() {
+            lost.since_ms = self.flood.now_ms();
+        }
+        let lost = Some(lost).filter(|lost| !lost.claims.is_empty());
+        if lost == meta.lost {
+            return Ok(meta.clone());
+        }
+        let meta = Meta {
+            lost,
+            ..meta.clone()
+        };
+        let records = Records {
+            meta: Some(meta.clone()),
+            ..Records::default()
+        };
+        tx.write(&[], &records)?;
+        Ok(meta)
     }
 
     fn sign_outgoing(&self, to: DeviceKey, message: Message) -> Outgoing {
@@ -799,10 +875,17 @@ impl Session {
         }
 
         // Update home's known peer height ONLY from a home-verified checkpoint.
-        if meta.home == me {
-            let verified_end = verified_cp.map_or(0, |cp| cp.log_number);
-            self.ends.insert(from, verified_end);
-        }
+        let claimed;
+        let meta = if meta.home == me {
+            let claim = Claim {
+                said_ms: have.said_ms,
+                end: verified_cp.map_or(0, |cp| cp.log_number),
+            };
+            claimed = self.claim(tx, meta, from, claim)?;
+            &claimed
+        } else {
+            meta
+        };
 
         let tx = &*tx;
         let mut answers = Vec::new();
@@ -1570,6 +1653,7 @@ impl Session {
             space_tag,
             term: meta.term,
             epoch,
+            said_ms: self.flood.now_ms(),
             log_number: meta.log_number,
             log_hash: meta.log_hash,
             row_hash: meta.row_hash(),
@@ -1798,6 +1882,12 @@ fn best_epoch_in_map(
         .or_else(|| epochs.iter().next())
         .map(|(&e, rec)| (e, rec.space_tag))
         .ok_or_else(|| Error::Bug(format!("missing epoch {target_epoch} key")))
+}
+
+/// How far the log of the home went, as others have shown.
+fn lost_end(meta: &Meta) -> u64 {
+    let claims = meta.lost.iter().flat_map(|lost| lost.claims.values());
+    claims.map(|claim| claim.end).max().unwrap_or(0)
 }
 
 /// Whether our log has these entries. This needs no signature, because the hash says it all.

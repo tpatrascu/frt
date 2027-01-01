@@ -190,6 +190,9 @@ pub trait Files<'a>: Sized {
 
     fn set_card(&mut self, session: &mut Session, card: &PersonCard) -> Result<Vec<Outgoing>>;
 
+    /// See [`Session::proof`].
+    fn proof(&self, session: &mut Session) -> Result<Vec<Outgoing>>;
+
     fn remove_member(
         &mut self,
         session: &mut Session,
@@ -378,6 +381,10 @@ impl<'a> Files<'a> for MemFiles<'a> {
 
     fn set_card(&mut self, session: &mut Session, card: &PersonCard) -> Result<Vec<Outgoing>> {
         session.set_card(&mut self.0, card)
+    }
+
+    fn proof(&self, session: &mut Session) -> Result<Vec<Outgoing>> {
+        session.proof(&self.0)
     }
 
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {
@@ -673,6 +680,10 @@ impl<'a> Files<'a> for FdbFiles {
 
     fn set_card(&mut self, session: &mut Session, card: &PersonCard) -> Result<Vec<Outgoing>> {
         session.set_card(&mut self.store.space(SPACE), card)
+    }
+
+    fn proof(&self, session: &mut Session) -> Result<Vec<Outgoing>> {
+        session.proof(&self.store.space(SPACE))
     }
 
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {

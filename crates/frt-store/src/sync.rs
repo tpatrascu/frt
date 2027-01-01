@@ -1158,12 +1158,31 @@ impl Exchange {
             Err(Error::Stop(_)) => {
                 // The session has saved it.
                 self.has_changed(working, space);
+                self.tell_why(working, space);
                 None
             }
             Err(err) => {
                 self.failed(working, space, &err);
                 None
             }
+        }
+    }
+
+    /// Show the home why this space has stopped, if the home is connected.
+    fn tell_why(&self, working: &mut Working, space: u64) {
+        let proof = self.with(working, space, &mut |session, tx| {
+            let home = tx.meta()?.map(|meta| meta.home);
+            if !home.is_some_and(|home| lock(&self.shared).connected.contains(&home)) {
+                return Ok(Vec::new());
+            }
+            session.proof(tx)
+        });
+        match proof {
+            Ok(proof) => self.send(space, proof),
+            Err(err) => self.event(SyncEvent::Failed {
+                space,
+                reason: err.to_string(),
+            }),
         }
     }
 
@@ -1487,10 +1506,14 @@ impl Exchange {
             return;
         }
         let messages = self.attempt(working, space, &mut |session, tx| {
-            if tx.meta()?.is_none_or(|meta| meta.stopped.is_some())
-                || device == session.member().device
-                || !tx.devices()?.contains_key(&device)
-            {
+            let Some(meta) = tx.meta()? else {
+                return Ok(Vec::new());
+            };
+            if device == session.member().device || !tx.devices()?.contains_key(&device) {
+                return Ok(Vec::new());
+            }
+            // It says nothing anymore, except to its home.
+            if meta.stopped.is_some() && device != meta.home {
                 return Ok(Vec::new());
             }
             session.connect(tx, device)
