@@ -281,7 +281,7 @@ FROM tasks WHERE space = $1 AND owner IS NULL LIMIT 2001
 
 1. Run the query as the app. If earlier steps of the batch have changed something, apply them first in a transaction that is always rolled back.
 2. Turn each row into a change by key: `set` for changed columns, `add` for `SET votes = votes + 1`.
-3. Columns of the row that `WHERE` or `SET` used become `expect`, with their old values. So `WHERE owner IS NULL` must still hold when the home puts the change in order.
+3. Columns of the row that `WHERE` or `SET` read become `expect`, with their old values. A column that only an `add` uses does not, because additions of two people never conflict. So `WHERE owner IS NULL` must still hold when the home puts the change in order.
 
 A query can be cancelled at once. A cancelled `UPDATE` would first have to undo its rows, and hold up everybody meanwhile.
 
