@@ -46,7 +46,7 @@ use crate::governance::{DeviceRecord, Role, SpaceMembers};
 use crate::hash::LtHash16;
 use crate::identity::{Invitation, JoinRequest, SpaceDatabase, invite_secret_hash};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
-use crate::schema::{Schema, TableNo};
+use crate::schema::{Schema, Table, TableNo};
 use crate::snapshot::{
     Answer, FrameHook, SnapshotDonor, SnapshotReceiver, accepted_package, open_package,
 };
@@ -472,6 +472,7 @@ pub fn join_in_memory(
                     None => Some(row.clone()),
                 };
                 if let Some(r) = final_row {
+                    check_space(table, &r, space)?;
                     computed_lthash.add_row(no, &r);
                     row_changes.push(crate::tx::RowChange {
                         table: no,
@@ -490,6 +491,7 @@ pub fn join_in_memory(
             .collect();
         for key in extra_keys {
             if let Some(Some(r)) = reversed.remove(&(no, key)) {
+                check_space(table, &r, space)?;
                 computed_lthash.add_row(no, &r);
                 row_changes.push(crate::tx::RowChange {
                     table: no,
@@ -622,6 +624,7 @@ pub(crate) fn import_snapshot_tables(
                     None => Some(row),
                 };
                 if let Some(r) = final_row {
+                    check_space(table, &r, space)?;
                     computed_lthash.add_row(no, &r);
                     portion_buf.push(r);
                     if portion_buf.len() >= JOIN_PORTION_ROWS {
@@ -649,6 +652,7 @@ pub(crate) fn import_snapshot_tables(
             .collect();
         for key in extra_keys {
             if let Some(Some(r)) = reversed.remove(&(no, key)) {
+                check_space(table, &r, space)?;
                 computed_lthash.add_row(no, &r);
                 portion_buf.push(r);
                 if portion_buf.len() >= JOIN_PORTION_ROWS {
@@ -757,6 +761,17 @@ fn validate_donor_snapshot(
         ));
     }
     Ok(())
+}
+
+/// The donor can send any rows, also in the effects of its outbox. Those of another space would
+/// change what the joiner has there, without the log of that space.
+fn check_space(table: &Table, row: &Row, space: u64) -> Result<()> {
+    if table.key_of(row).0.first() == Some(&Value::UInt64(space)) {
+        return Ok(());
+    }
+    Err(Error::Device(
+        "the copy contains a row of another space".into(),
+    ))
 }
 
 /// Build the confirmed-row override map by reversing all applied entries in `donor_outbox` from

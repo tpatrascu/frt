@@ -8,6 +8,7 @@ use crate::change::Change;
 use crate::crypto::{DeviceSecret, EpochKey, PersonSecret};
 use crate::errors::Result;
 use crate::exchange::Session;
+use crate::governance::LogPayload;
 use crate::governance::Role;
 use crate::identity::{DeviceCert, INVITATION_SECS, JoinRequest, invitation};
 use crate::join::{NewInvitation, create_invitation, redeem_invitation, remove_device};
@@ -18,9 +19,10 @@ use crate::snapshot::{
     unfinished_joins,
 };
 use crate::test_tables::{TASKS, insert, schema, task_key};
-use crate::tx::Tx as _;
+use crate::tx::{OutboxState, OutboxWrite, Records, RowChange, Tx as _};
 use crate::tx_fdb::FdbStore;
 use crate::tx_tests::{TempDir, crash_copy::crash_copy, open};
+use crate::value::{Key, Value};
 
 const SPACE: u64 = 7;
 const NOW: u64 = 1_700_000_000;
@@ -562,4 +564,40 @@ fn a_damaged_copy_leaves_nothing() {
     let joiner = Joiner::new();
     assert_eq!(take_changed(&home, &joiner, |_| {}).unwrap().0, ROWS);
     joiner.assert_joined(&home);
+}
+
+/// A donor can write what it wants into its copy. Its outbox says that a change of its own has
+/// replaced a row of another space, which the joiner would then put back.
+#[test]
+fn a_copy_brings_no_rows_of_other_spaces() {
+    const OTHER: u64 = 8;
+    let home = Home::new();
+    let mut foreign = crate::test_tables::task(500, "evil", 0);
+    foreign[0] = Value::UInt64(OTHER);
+    let tx = &mut home.store.space(SPACE);
+    let mut meta = tx.meta().unwrap().unwrap();
+    let number = meta.next_number;
+    meta.next_number += 1;
+    meta.row_lthash.add_row(TASKS, &foreign);
+    let payload = LogPayload::Data(Change::new(&schema(), vec![insert(500, "mine")]).unwrap());
+    let effect = vec![RowChange {
+        table: TASKS,
+        key: task_key(500),
+        old: Some(foreign),
+        new: None,
+    }];
+    let mut records = Records {
+        meta: Some(meta),
+        ..Records::default()
+    };
+    let write = OutboxWrite::Add(payload, OutboxState::Applied(effect));
+    records.outbox.insert(number, write);
+    tx.write(&[], &records).unwrap();
+
+    let joiner = Joiner::new();
+    let result = take_changed(&home, &joiner, |_| {});
+    assert!(result.is_err(), "{result:?}");
+    joiner.assert_nothing_arrived();
+    let key = Key(vec![Value::UInt64(OTHER), Value::UInt64(500)]);
+    assert_eq!(joiner.store.space(OTHER).get(TASKS, &key).unwrap(), None);
 }
