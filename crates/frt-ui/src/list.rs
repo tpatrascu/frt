@@ -1169,6 +1169,13 @@ impl<R: Row, C> KeyedList<R, C> {
                     visual_changes += 1;
                 }
                 self.stats.pinned_focus_saves += 1;
+                // Nobody sees it, but the user may come back to it.
+                if let Some(columns) = changed(&updated_cols, &key)
+                    && let Some(row) = table.get(&key)
+                {
+                    let (row, host) = (&row, &mut *host);
+                    self.apply_slot_bindings(slot_idx, row, columns, frame_state, host);
+                }
             } else {
                 // Recycle slot back into free list (stashed).
                 self.key_to_slot.remove(&key);

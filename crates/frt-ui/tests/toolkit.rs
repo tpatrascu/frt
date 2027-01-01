@@ -2464,3 +2464,40 @@ fn text_that_was_not_saved_does_not_get_into_another_row() {
         }
     }
 }
+
+#[test]
+fn a_row_with_the_focus_hears_of_changes_while_nobody_sees_it() {
+    let mut table = LiveTable::<Task>::new();
+    let mut rows = rows_without_notes();
+    let snapshot = Bundle::snapshot(Version(1), make_batch(&rows));
+    let summary = table.apply_bundle(snapshot).expect("rows");
+    let (mut list, mut host) = list_with_notes(&table, &summary);
+    let state = FrameStateStore::new();
+    let field = list.row_focusables(&1).expect("row 1")[0];
+    assert!(host.focus_on(Some(field)));
+
+    let mut new = make_task_rows(1000..1001);
+    new[0].note = "";
+    for (round, is_snapshot) in [false, true].into_iter().enumerate() {
+        list.scroll_to_row(100, &table, &state, &mut host);
+        let old = rows[1];
+        rows[1].done = !old.done;
+        let version = round as u64 + 2;
+        let bundle = if is_snapshot {
+            Bundle::snapshot(Version(version), make_batch(&rows))
+        } else {
+            // With the other row, the list has to look at everything again.
+            delta_many(version, &[(Some(old), Some(rows[1])), (None, Some(new[0]))])
+        };
+        let summary = table.apply_bundle(bundle).expect("a change");
+        list.sync_with_table(&table, Some(&summary), &state, &mut host);
+        list.scroll_to_row(0, &table, &state, &mut host);
+        assert_eq!(list.row_focusables(&1).expect("row 1"), [field]);
+        let row = list.row_widget_id(&1).expect("row 1");
+        let label = host.get_widget(row).expect("row 1").children()[0].id();
+        let label = host.get_widget(label).expect("its label");
+        let label = label.downcast::<masonry::widgets::Label>();
+        let is_done = label.expect("a label").text().as_ref() == "yes";
+        assert_eq!(is_done, rows[1].done, "snapshot: {is_snapshot}");
+    }
+}
