@@ -52,7 +52,9 @@ pub struct IncomingEvent {
 /// Epoll + eventfd helper shared by service and app threads.
 struct Poller {
     epfd: OwnedFd,
-    wakefd: OwnedFd,
+    /// Shared with the handles of other threads, which can outlive the loop. Its number must not be
+    /// used again for another file while one of them can still write to it.
+    wakefd: Arc<OwnedFd>,
 }
 
 impl Poller {
@@ -67,15 +69,11 @@ impl Poller {
         if ev_raw < 0 {
             return Err(io::Error::last_os_error());
         }
-        let wakefd = unsafe { OwnedFd::from_raw_fd(ev_raw) };
+        let wakefd = Arc::new(unsafe { OwnedFd::from_raw_fd(ev_raw) });
 
         let poller = Self { epfd, wakefd };
         poller.add(poller.wakefd.as_raw_fd(), WAKE_TOKEN, false)?;
         Ok(poller)
-    }
-
-    fn wake_raw_fd(&self) -> RawFd {
-        self.wakefd.as_raw_fd()
     }
 
     fn add(&self, fd: RawFd, token: u64, want_out: bool) -> io::Result<()> {
@@ -164,9 +162,53 @@ fn events_mask(want_out: bool) -> u32 {
     }
 }
 
-fn signal_eventfd(fd: RawFd) {
-    let one: u64 = 1;
-    let _ = unsafe { libc::write(fd, (&one as *const u64).cast(), std::mem::size_of::<u64>()) };
+/// What other threads ask a loop to do. After the end of the loop it takes nothing anymore.
+struct Commands<T> {
+    wakefd: Arc<OwnedFd>,
+    /// `None` after the end.
+    queue: Mutex<Option<VecDeque<T>>>,
+}
+
+impl<T> Commands<T> {
+    fn new(poller: &Poller) -> Self {
+        Self {
+            wakefd: Arc::clone(&poller.wakefd),
+            queue: Mutex::new(Some(VecDeque::new())),
+        }
+    }
+
+    /// Gives the command back if the loop has ended.
+    fn push(&self, cmd: T) -> Result<(), T> {
+        match &mut *self.queue.lock().unwrap() {
+            Some(queue) => queue.push_back(cmd),
+            None => return Err(cmd),
+        }
+        self.wake();
+        Ok(())
+    }
+
+    fn wake(&self) {
+        let one: u64 = 1;
+        let _ = unsafe {
+            libc::write(
+                self.wakefd.as_raw_fd(),
+                (&one as *const u64).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
+
+    /// What has come so far. Others can add more at any time, so a loop does not wait for the end
+    /// of it.
+    fn take(&self) -> VecDeque<T> {
+        let mut queue = self.queue.lock().unwrap();
+        queue.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Take no more commands, and return those that nobody has read.
+    fn end(&self) -> VecDeque<T> {
+        self.queue.lock().unwrap().take().unwrap_or_default()
+    }
 }
 
 fn deadline_to_timeout_ms(deadline: Option<Instant>) -> libc::c_int {
@@ -315,8 +357,7 @@ enum ServiceCmd {
 }
 
 struct ServiceShared {
-    wake_fd: RawFd,
-    cmds: Mutex<VecDeque<ServiceCmd>>,
+    cmds: Commands<ServiceCmd>,
     next_id: AtomicU64,
     open_channels: AtomicUsize,
 }
@@ -324,18 +365,23 @@ struct ServiceShared {
 impl ServiceShared {
     fn new(poller: &Poller) -> Arc<Self> {
         Arc::new(Self {
-            wake_fd: poller.wake_raw_fd(),
-            cmds: Mutex::new(VecDeque::new()),
+            cmds: Commands::new(poller),
             next_id: AtomicU64::new(1),
             open_channels: AtomicUsize::new(0),
         })
     }
 
     fn push(&self, cmd: ServiceCmd) {
-        let mut q = self.cmds.lock().unwrap();
-        q.push_back(cmd);
-        drop(q);
-        signal_eventfd(self.wake_fd);
+        if let Err(cmd) = self.cmds.push(cmd) {
+            self.drop_unread(cmd);
+        }
+    }
+
+    /// Nobody will carry this out. The other side of a channel sees that it is closed.
+    fn drop_unread(&self, cmd: ServiceCmd) {
+        if let ServiceCmd::AddChannel { .. } = cmd {
+            self.open_channels.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -622,7 +668,7 @@ impl ServiceHandle {
 
     /// Let the loop go round once, so that [`ServiceHandler::before_wait`] is called.
     pub fn wake(&self) {
-        signal_eventfd(self.shared.wake_fd);
+        self.shared.cmds.wake();
     }
 
     /// End the loop. Whatever was sent before is still handed to the channels.
@@ -717,6 +763,7 @@ fn run_service_loop<H: ServiceHandler>(
     let mut recv_buf = vec![0u8; MAX_MESSAGE_BYTES];
     let recv_array: &mut [u8; MAX_MESSAGE_BYTES] = recv_buf.as_mut_slice().try_into().unwrap();
     let mut running = true;
+    let mut pending = VecDeque::new();
 
     macro_rules! context {
         () => {
@@ -889,11 +936,8 @@ fn run_service_loop<H: ServiceHandler>(
         // 4. Process local commands (replies, events, new channels, shutdown).
         if wake_triggered {
             poller.drain_wake();
-            let pending: Vec<ServiceCmd> = {
-                let mut q = shared.cmds.lock().unwrap();
-                q.drain(..).collect()
-            };
-            for cmd in pending {
+            pending = shared.cmds.take();
+            while let Some(cmd) = pending.pop_front() {
                 match cmd {
                     ServiceCmd::AddChannel { id, socket, mode } => {
                         context!().register(id, socket, mode);
@@ -982,6 +1026,9 @@ fn run_service_loop<H: ServiceHandler>(
         }
     }
 
+    for cmd in pending.into_iter().chain(shared.cmds.end()) {
+        shared.drop_unread(cmd);
+    }
     // Shutdown: close every remaining channel cleanly and notify handler.
     let remaining: Vec<ChannelId> = channels.keys().copied().collect();
     for cid in remaining {
@@ -1167,6 +1214,24 @@ struct AppChannelEntry {
     waiters: HashMap<u32, PendingCallWaiter>,
 }
 
+impl AppChannelEntry {
+    /// Whoever waits for something from this channel hears that it is closed.
+    fn close(&mut self, reason: CloseReason) {
+        self.socket = None;
+        self.state.close(reason);
+        self.handshake.set(Err(Error::Closed));
+        self.events.mark_closed();
+        for (_, waiter) in self.waiters.drain() {
+            match waiter {
+                PendingCallWaiter::Unary(w) => w.complete(Err(CallError::Service(Error::Closed))),
+                PendingCallWaiter::Stream(inbox) => {
+                    inbox.push(StreamMsg::Error(CallError::Service(Error::Closed)))
+                }
+            }
+        }
+    }
+}
+
 type SharedAppEntry = Arc<Mutex<AppChannelEntry>>;
 
 enum AppCmd {
@@ -1180,17 +1245,22 @@ enum AppCmd {
 }
 
 struct AppShared {
-    wake_fd: RawFd,
-    cmds: Mutex<VecDeque<AppCmd>>,
+    cmds: Commands<AppCmd>,
     next_id: AtomicU64,
 }
 
 impl AppShared {
     fn push(&self, cmd: AppCmd) {
-        let mut q = self.cmds.lock().unwrap();
-        q.push_back(cmd);
-        drop(q);
-        signal_eventfd(self.wake_fd);
+        if let Err(cmd) = self.cmds.push(cmd) {
+            Self::drop_unread(cmd);
+        }
+    }
+
+    /// Nobody will carry this out. Whoever waits for a channel hears that it is closed.
+    fn drop_unread(cmd: AppCmd) {
+        if let AppCmd::AddChannel { entry, .. } = cmd {
+            entry.lock().unwrap().close(CloseReason::LocalClose);
+        }
     }
 }
 
@@ -1206,8 +1276,7 @@ impl AppLoop {
     pub fn spawn(on_wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let poller = Poller::new()?;
         let shared = Arc::new(AppShared {
-            wake_fd: poller.wake_raw_fd(),
-            cmds: Mutex::new(VecDeque::new()),
+            cmds: Commands::new(&poller),
             next_id: AtomicU64::new(1),
         });
         let thread_shared = Arc::clone(&shared);
@@ -1569,21 +1638,10 @@ fn close_app_channel(
 ) {
     if let Some(arc) = channels.remove(&cid) {
         let mut entry = arc.lock().unwrap();
-        if let Some(sock) = entry.socket.take() {
+        if let Some(sock) = &entry.socket {
             poller.remove(sock.as_raw_fd());
-            drop(sock);
         }
-        entry.state.close(reason);
-        entry.handshake.set(Err(Error::Closed));
-        entry.events.mark_closed();
-        for (_, waiter) in entry.waiters.drain() {
-            match waiter {
-                PendingCallWaiter::Unary(w) => w.complete(Err(CallError::Service(Error::Closed))),
-                PendingCallWaiter::Stream(inbox) => {
-                    inbox.push(StreamMsg::Error(CallError::Service(Error::Closed)))
-                }
-            }
-        }
+        entry.close(reason);
     }
 }
 
@@ -1629,6 +1687,7 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
     let mut recv_buf = vec![0u8; MAX_MESSAGE_BYTES];
     let recv_array: &mut [u8; MAX_MESSAGE_BYTES] = recv_buf.as_mut_slice().try_into().unwrap();
     let mut running = true;
+    let mut pending = VecDeque::new();
 
     while running {
         // App thread has no periodic timers: blocks indefinitely (-1) when idle -> 0 wakeups.
@@ -1780,11 +1839,8 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
 
         if wake_triggered {
             poller.drain_wake();
-            let pending: Vec<AppCmd> = {
-                let mut q = shared.cmds.lock().unwrap();
-                q.drain(..).collect()
-            };
-            for cmd in pending {
+            pending = shared.cmds.take();
+            while let Some(cmd) = pending.pop_front() {
                 match cmd {
                     AppCmd::AddChannel { id, entry } => {
                         let ok = {
@@ -1840,6 +1896,9 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
         }
     }
 
+    for cmd in pending.into_iter().chain(shared.cmds.end()) {
+        AppShared::drop_unread(cmd);
+    }
     let remaining: Vec<ChannelId> = channels.keys().copied().collect();
     for cid in remaining {
         close_app_channel(&poller, &mut channels, cid, CloseReason::LocalClose);
@@ -2224,5 +2283,47 @@ mod tests {
         assert!((3..=5).contains(&received), "received={received}");
         assert!(saw_busy, "expected Busy on 256 KiB app-to-app saturation");
         app.shutdown();
+    }
+
+    #[test]
+    fn handles_that_outlive_their_loop_reach_nobody() {
+        let service = ServiceLoop::spawn(
+            ServiceConfig::new(1),
+            EchoAndStreamService {
+                stream_remaining: HashMap::new(),
+                closed_count: Arc::default(),
+            },
+        )
+        .unwrap();
+        let app = AppLoop::spawn(|| {}).unwrap();
+        let (srv, client) = ChannelPair::service_to_app().unwrap();
+        let id = service.add_channel(srv, ChannelMode::ServiceToApp);
+        let channel = app.add_channel(client, 1, ChannelMode::AppToService);
+        channel.wait_handshake().unwrap();
+        let handle = service.handle();
+        let (service_wake, app_wake) = (
+            Arc::downgrade(&handle.shared.cmds.wakefd),
+            Arc::downgrade(&channel.shared.cmds.wakefd),
+        );
+        service.shutdown();
+        app.shutdown();
+
+        // So their numbers cannot belong to another file.
+        assert!(service_wake.upgrade().is_some() && app_wake.upgrade().is_some());
+        handle.reply_final(id, 1, b"late".to_vec(), HandleSet::new());
+        handle.wake();
+        channel.close();
+        assert!(handle.shared.cmds.end().is_empty() && channel.shared.cmds.end().is_empty());
+
+        // A channel that comes too late is closed, and not forgotten.
+        let (srv, late) = ChannelPair::service_to_app().unwrap();
+        handle.add_channel(srv, ChannelMode::ServiceToApp);
+        assert_eq!(handle.open_channel_count(), 0);
+        assert!(matches!(
+            late.recv_frame().unwrap(),
+            crate::RecvOutcome::Closed
+        ));
+        drop((handle, channel));
+        assert!(service_wake.upgrade().is_none() && app_wake.upgrade().is_none());
     }
 }
