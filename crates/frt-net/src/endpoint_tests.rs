@@ -60,6 +60,16 @@ async fn a_port_is_used_again_unless_somebody_has_it() {
     first.endpoint.close().await;
     let port = first.port;
     drop(first);
+    // Its tasks can keep it for a moment, which is what the next test is about.
+    let is_free = || {
+        let v4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+        v4 && UdpSocket::bind((Ipv6Addr::LOCALHOST, port)).is_ok()
+    };
+    let begin = Instant::now();
+    while !is_free() {
+        assert!(begin.elapsed() < BUSY, "nobody gives it back");
+        sleep(Duration::from_millis(10)).await;
+    }
     let again = open(1, Some(port)).await.unwrap();
     assert_eq!(again.port, port);
 }
