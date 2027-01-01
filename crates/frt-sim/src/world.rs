@@ -2201,6 +2201,51 @@ mod tests {
         assert!(test.contains("Event::Meet(0, 2)"), "{test}");
     }
 
+    /// From seed 1945.
+    #[test]
+    fn seed_1945_memory() {
+        let key = || Key(vec![Value::UInt64(1), Value::Text("\0".into())]);
+        let step = |op| Event::Change {
+            device: 1,
+            change: change(vec![Step {
+                table: TableNo(2),
+                key: key(),
+                op,
+                set: vec![],
+                add: vec![],
+                expect: vec![],
+            }]),
+            trouble: None,
+        };
+        let invite = || Event::Invite {
+            by: 1,
+            joiner: 0,
+            role: Role::Writer,
+        };
+        let script = Script {
+            devices: 5,
+            home: 1,
+            end: End::Line,
+            latest_first: true,
+            unjoined: Some(0),
+            owner: None,
+            events: vec![
+                step(Op::Insert),
+                invite(),
+                Event::RemoveMember { by: 1, target: 2 },
+                step(Op::Delete),
+                invite(),
+                Event::Join {
+                    donor: 1,
+                    joiner: 0,
+                },
+                Event::Card(4),
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
+        replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
     #[test]
     fn seed_71_memory() {
         let script = Script {
