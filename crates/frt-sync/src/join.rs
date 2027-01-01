@@ -214,7 +214,7 @@ pub fn redeem_invitation<T: Tx>(
         step = admission(session, tx, owner, request, now_secs)?;
     }
     let response = match step {
-        Admission::Answer(response) => response,
+        Admission::Answer(response) => *response,
         Admission::Key(key) => key.answer(owner_secret)?,
         // The rules did not allow it, or it did not ask to join.
         Admission::Admit(_) | Admission::Look { .. } => JoinResponse {

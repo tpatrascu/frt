@@ -8,9 +8,9 @@ use blake3::Hasher;
 use crate::change::{Malformed, Reader, Writer};
 use crate::contact::{Address, MAX_ADDRESSES, read_addresses, write_addresses};
 use crate::crypto::{
-    ConnectionKey, CryptoError, DOMAIN_CONNECTION_CERT, DOMAIN_DEVICE_CERT, DOMAIN_INVITE_HASH,
-    DOMAIN_INVITE_TEXT, DOMAIN_JOIN_REQUEST, DOMAIN_PAIRING_CODE, DeviceKey, DeviceSecret,
-    InviteSecret, PersonKey, PersonSecret, Signature, X25519Public, ct_eq_32,
+    ConnectionKey, CryptoError, DOMAIN_CONNECTION_CERT, DOMAIN_DEVICE_CERT, DOMAIN_DEVICE_OWNER,
+    DOMAIN_INVITE_HASH, DOMAIN_INVITE_TEXT, DOMAIN_JOIN_REQUEST, DOMAIN_PAIRING_CODE, DeviceKey,
+    DeviceSecret, InviteSecret, PersonKey, PersonSecret, Signature, X25519Public, ct_eq_32,
     validate_ed25519_public, validate_x25519_public,
 };
 use crate::tx::Hash;
@@ -31,32 +31,35 @@ pub const MAX_INVITATION_TEXT_BYTES: usize = 4096;
 
 const CHECKSUM_BYTES: usize = 4;
 
-/// Certificate binding a device's Ed25519 and X25519 keys to a person, signed by the person key.
+/// Certificate binding a device's Ed25519 and X25519 keys to a person, signed by both.
+///
+/// The person says that the device is theirs, and the device says whose it is. Without the second one,
+/// any member could claim the device of somebody else, whose own certificate would then come too late.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceCert {
     pub person: PersonKey,
     pub device: DeviceKey,
     pub x25519: X25519Public,
     pub sig_by_person: Signature,
+    pub sig_by_device: Signature,
 }
 
 impl DeviceCert {
-    /// Sign a new device certificate with the person's secret key.
-    pub fn sign(person: &PersonSecret, device: DeviceKey, x25519: X25519Public) -> Self {
-        let person_pub = person.public();
-        let body = Self::signable_bytes(person_pub, device, x25519);
-        let sig_by_person = person.sign(DOMAIN_DEVICE_CERT, &body);
-        Self {
-            person: person_pub,
-            device,
-            x25519,
-            sig_by_person,
-        }
+    /// Certify that `device` belongs to `person`. This needs both secret keys.
+    pub fn for_device(person: &PersonSecret, device: &DeviceSecret) -> Self {
+        Self::sign(person, device, device.x25519_public())
     }
 
-    /// Convenience helper for certifying a [`DeviceSecret`].
-    pub fn for_device(person: &PersonSecret, device: &DeviceSecret) -> Self {
-        Self::sign(person, device.public(), device.x25519_public())
+    /// The same with any key for encryption. Only tests need another one than that of the device.
+    pub fn sign(person: &PersonSecret, device: &DeviceSecret, x25519: X25519Public) -> Self {
+        let body = Self::signable_bytes(person.public(), device.public(), x25519);
+        Self {
+            person: person.public(),
+            device: device.public(),
+            x25519,
+            sig_by_person: person.sign(DOMAIN_DEVICE_CERT, &body),
+            sig_by_device: device.sign(DOMAIN_DEVICE_OWNER, &body),
+        }
     }
 
     fn signable_bytes(person: PersonKey, device: DeviceKey, x25519: X25519Public) -> [u8; 96] {
@@ -67,23 +70,26 @@ impl DeviceCert {
         out
     }
 
-    /// Strictly verify the person-key signature and validate the certified keys.
+    /// Strictly verify both signatures and validate the certified keys.
     pub fn verify(&self) -> Result<(), CryptoError> {
         validate_ed25519_public(&self.device.0)?;
         validate_x25519_public(self.x25519)?;
         let body = Self::signable_bytes(self.person, self.device, self.x25519);
         self.person
-            .verify(DOMAIN_DEVICE_CERT, &body, &self.sig_by_person)
+            .verify(DOMAIN_DEVICE_CERT, &body, &self.sig_by_person)?;
+        self.device
+            .verify(DOMAIN_DEVICE_OWNER, &body, &self.sig_by_device)
     }
 
-    pub const ENCODED_LEN: usize = 4 + 32 + 32 + 32 + 64;
+    pub const ENCODED_LEN: usize = 4 + 32 + 32 + 32 + 64 + 64;
 
     pub fn write_to(&self, out: &mut Writer) {
-        out.length(32 + 32 + 32 + 64);
+        out.length(Self::ENCODED_LEN - 4);
         out.bytes(&self.person.0);
         out.bytes(&self.device.0);
         out.bytes(&self.x25519.0);
         out.bytes(&self.sig_by_person.0);
+        out.bytes(&self.sig_by_device.0);
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -99,6 +105,7 @@ impl DeviceCert {
             device: DeviceKey(rec.array()?),
             x25519: X25519Public(rec.array()?),
             sig_by_person: Signature(rec.array()?),
+            sig_by_device: Signature(rec.array()?),
         };
         rec.end()?;
         Ok(cert)
@@ -609,13 +616,30 @@ mod tests {
         bad_person.person = PersonSecret::from_seed([99; 32]).public();
         assert_eq!(bad_person.verify(), Err(CryptoError::InvalidSignature));
 
+        // Each of the two has to agree: a person cannot claim a device, and a device no person.
+        let other = PersonSecret::from_seed([98; 32]);
+        let theirs = DeviceCert::for_device(&other, &DeviceSecret::from_seed([97; 32]));
+        let claimed = DeviceCert {
+            sig_by_device: theirs.sig_by_device,
+            ..dcert.clone()
+        };
+        assert_eq!(claimed.verify(), Err(CryptoError::InvalidSignature));
+        let claimed = DeviceCert {
+            sig_by_person: theirs.sig_by_person,
+            ..dcert.clone()
+        };
+        assert_eq!(claimed.verify(), Err(CryptoError::InvalidSignature));
+
         // Weak device Ed25519 key (identity point) or weak X25519 key in cert is rejected even if signed.
         let mut identity_ed = [0u8; 32];
         identity_ed[0] = 1;
-        let weak_cert = DeviceCert::sign(&person, DeviceKey(identity_ed), device.x25519_public());
+        let weak_cert = DeviceCert {
+            device: DeviceKey(identity_ed),
+            ..dcert.clone()
+        };
         assert_eq!(weak_cert.verify(), Err(CryptoError::WeakKey));
 
-        let weak_x_cert = DeviceCert::sign(&person, device.public(), X25519Public([0u8; 32]));
+        let weak_x_cert = DeviceCert::sign(&person, &device, X25519Public([0u8; 32]));
         assert_eq!(weak_x_cert.verify(), Err(CryptoError::WeakKey));
 
         let ccert = ConnectionCert::sign(&device, conn.public());

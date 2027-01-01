@@ -717,6 +717,57 @@ mod tests {
         });
     }
 
+    /// A device has the same key in all spaces of its person, so others learn it. Mallory, who may only
+    /// read here, says that Bob's device is hers. It would stay so for good, and Bob could not come.
+    #[test]
+    fn nobody_can_claim_the_device_of_somebody_else() {
+        let person = |seed| PersonSecret::from_seed([seed; 32]);
+        let device = |seed| DeviceSecret::from_seed([seed; 32]);
+        let (owner, mallory, bob) = (person(1), person(2), person(3));
+        let (home, hers, his) = (device(11), device(12), device(13));
+        let certified = |person, device| {
+            let cert = DeviceCert::for_device(person, device);
+            (device.public(), DeviceRecord::from_cert(cert))
+        };
+        let mut state = SpaceMembers::new(
+            7,
+            home.public(),
+            1,
+            BTreeMap::from([
+                (owner.public(), Role::Owner),
+                (mallory.public(), Role::Reader),
+            ]),
+            BTreeMap::from([certified(&owner, &home), certified(&mallory, &hers)]),
+        );
+        // She has only her own keys, and everything that Bob has ever signed elsewhere.
+        let real = DeviceCert::for_device(&bob, &his);
+        let own = DeviceCert::sign(&mallory, &hers, real.x25519);
+        for sig_by_device in [own.sig_by_device, real.sig_by_device, real.sig_by_person] {
+            let mut cert = own.clone();
+            cert.device = his.public();
+            cert.sig_by_device = sig_by_device;
+            cert.sig_by_person = mallory.sign(
+                crate::crypto::DOMAIN_DEVICE_CERT,
+                &[cert.person.0, cert.device.0, cert.x25519.0].concat(),
+            );
+            let claim = SignedGovOp::sign(7, &mallory, hers.public(), 1, GovOp::AddDevice { cert });
+            let refused = state.apply_gov(hers.public(), 1, &claim);
+            assert_eq!(refused, Err(GovRefusal::BadCert));
+        }
+
+        let person = bob.public();
+        let role = Role::Writer;
+        let ops = [
+            GovOp::AddMember { person, role },
+            GovOp::AddDevice { cert: real },
+        ];
+        for (number, op) in (1..).zip(ops) {
+            let op = SignedGovOp::sign(7, &owner, home.public(), number, op);
+            state.apply_gov(home.public(), number, &op).unwrap();
+        }
+        assert!(state.can_write(his.public()));
+    }
+
     #[test]
     fn governance_rules_enforce_roles_last_owner_and_self_device_management() {
         let owner = PersonSecret::from_seed([1; 32]);

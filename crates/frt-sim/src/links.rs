@@ -386,6 +386,7 @@ fn request(space: u64, device: DeviceKey) -> Message {
         device,
         x25519: X25519Public::default(),
         sig_by_person: GENUINE,
+        sig_by_device: GENUINE,
     };
     Message::JoinRequest(JoinRequest {
         space,

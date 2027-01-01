@@ -26,6 +26,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Domain separation labels. Every signature and KDF starts with `"frt v1 "`.
 pub const DOMAIN_DEVICE_CERT: &str = "frt v1 device cert";
+pub const DOMAIN_DEVICE_OWNER: &str = "frt v1 device owner";
 pub const DOMAIN_CONNECTION_CERT: &str = "frt v1 connection cert";
 pub const DOMAIN_CONTACT: &str = "frt v1 contact";
 pub const DOMAIN_ANNOUNCEMENT: &str = "frt v1 announcement";

@@ -764,7 +764,7 @@ fn an_identity_needs_a_certificate_for_its_own_device() {
     let other = DeviceCert::for_device(&person, &device(3));
     assert_eq!(refused(other), CryptoError::InvalidKey);
     // Others would encrypt keys for somebody else.
-    let mixed = DeviceCert::sign(&person, device(2).public(), device(3).x25519_public());
+    let mixed = DeviceCert::sign(&person, &device(2), device(3).x25519_public());
     assert_eq!(refused(mixed), CryptoError::InvalidKey);
     let mut stolen = good;
     stolen.person = PersonSecret::from_seed([9; 32]).public();

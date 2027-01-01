@@ -155,7 +155,7 @@ frt_outbox  (space, number, payload, effect, state)                 -- own uncon
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
 frt_members (space, person_key, role)                               -- active members & roles
-frt_devices (space, device_key, person_key, x25519_key, cert, active) -- certified devices
+frt_devices (space, device_key, person_key, x25519_key, cert, active) -- certified devices. The person and the device have both signed `cert`
 frt_epochs  (space, epoch, key, space_tag)                          -- retained epoch keys (decryption of older entries)
 frt_invites (space, secret_hash, role, expires, used_by)            -- one-time invitations, usually for 7 days
 frt_new_keys (space, space_tag, key)                                -- keys of own removals that the home has not confirmed

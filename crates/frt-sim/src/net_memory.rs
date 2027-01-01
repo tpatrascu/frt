@@ -580,7 +580,7 @@ impl Memory {
         });
         match step {
             Some(Admission::Answer(response)) => {
-                self.answer(space, device, Message::JoinResponse(response));
+                self.answer(space, device, Message::JoinResponse(*response));
             }
             Some(Admission::Look { members }) => {
                 let rows = self.disk.spaces[&space].rows().values();
@@ -608,11 +608,11 @@ impl Memory {
                 admission(session, tx, owner, request, now_secs)
             })?;
             match step {
-                Admission::Answer(response) => return Ok(Some(response)),
+                Admission::Answer(response) => return Ok(Some(*response)),
                 Admission::Key(key) => return key.answer(&person).map(Some),
                 Admission::Look { .. } => return Ok(None),
                 Admission::Admit(draft) => {
-                    if !self.decide(draft)? {
+                    if !self.decide(*draft)? {
                         return Ok(None);
                     }
                 }

@@ -263,13 +263,13 @@ impl Draft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     /// Nothing more. This is the answer, which never says why a request was refused.
-    Answer(JoinResponse),
+    Answer(Box<JoinResponse>),
     /// It only looks, and may. How many members the space has.
     Look { members: u32 },
     /// It can join. Save this, and look again.
-    Admit(Draft),
+    Admit(Box<Draft>),
     /// It is in the log. Give it the key of the current epoch, see [`KeyFor::answer`].
-    Key(KeyFor),
+    Key(Box<KeyFor>),
 }
 
 /// The key of the current epoch for a device that joins.
@@ -347,7 +347,7 @@ pub fn admission<T: Tx>(
         key_package: None,
         checkpoint: None,
     };
-    let refused = Ok(Admission::Answer(response(JoinStatus::Refused)));
+    let refused = Ok(Admission::Answer(Box::new(response(JoinStatus::Refused))));
     if request.space != space || !tx.members()?.get(&owner).is_some_and(|r| r.is_owner()) {
         return refused;
     }
@@ -374,7 +374,7 @@ pub fn admission<T: Tx>(
         let is_new = !expected.members.contains_key(&request.cert.person);
         let ops = admitting(&request.cert, invite.role, is_new);
         invite.used_by = Some(device);
-        return Ok(Admission::Admit(Draft {
+        return Ok(Admission::Admit(Box::new(Draft {
             space,
             device: session.member().device,
             number: session.can_change(tx)?.next_number,
@@ -382,7 +382,7 @@ pub fn admission<T: Tx>(
             removed: Vec::new(),
             key: None,
             invite: Some(invite),
-        }));
+        })));
     }
     if !expected.is_active_device(device) {
         // Removed since then, or the home has not accepted it.
@@ -392,15 +392,19 @@ pub fn admission<T: Tx>(
         return Ok(look);
     }
     if !tx.devices()?.contains_key(&device) {
-        return Ok(Admission::Answer(response(JoinStatus::WaitingForHome)));
+        return Ok(Admission::Answer(Box::new(response(
+            JoinStatus::WaitingForHome,
+        ))));
     }
     // Always the current key, since the epoch can have changed after an earlier answer.
     let epoch = meta.epoch;
     let Some(record) = tx.epochs()?.remove(&epoch) else {
         // The entry with the new epoch is here, and its key is still on the way.
-        return Ok(Admission::Answer(response(JoinStatus::WaitingForHome)));
+        return Ok(Admission::Answer(Box::new(response(
+            JoinStatus::WaitingForHome,
+        ))));
     };
-    Ok(Admission::Key(KeyFor {
+    Ok(Admission::Key(Box::new(KeyFor {
         epoch,
         key: record.key,
         cert: request.cert.clone(),
@@ -408,5 +412,5 @@ pub fn admission<T: Tx>(
             checkpoint: meta.checkpoint,
             ..response(JoinStatus::Accepted)
         },
-    }))
+    })))
 }

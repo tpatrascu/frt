@@ -686,7 +686,7 @@ impl StoreService {
                     number: draft.number,
                     adds_member: draft.adds_member(),
                 };
-                (Asked::Draft(draft), reply)
+                (Asked::Draft(*draft), reply)
             }
             Some(Admission::Key(key)) => {
                 let (epoch, secret) = key.key();
@@ -694,10 +694,10 @@ impl StoreService {
                     epoch,
                     key: Secret32(*secret.as_bytes()),
                 };
-                (Asked::Key(device, Box::new(key)), reply)
+                (Asked::Key(device, key), reply)
             }
             Some(Admission::Answer(response)) => {
-                db.store.answer(device, response);
+                db.store.answer(device, *response);
                 return Ok(StoreControlAdmitReply::Done);
             }
             // The store has answered this itself, or there is no such space anymore.

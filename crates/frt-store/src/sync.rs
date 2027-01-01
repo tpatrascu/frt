@@ -853,12 +853,12 @@ impl Exchange {
                 Ok(step)
             })?;
             match step {
-                Admission::Answer(response) => return Ok(Some(response)),
+                Admission::Answer(response) => return Ok(Some(*response)),
                 Admission::Key(key) => return key.answer(signer).map(Some),
                 Admission::Look { .. } => return Ok(None),
                 Admission::Admit(draft) => {
                     let signed = draft.sign(signer);
-                    if self.decide(draft, signed)? == Decision::Refused {
+                    if self.decide(*draft, signed)? == Decision::Refused {
                         return Ok(None);
                     }
                 }
@@ -1361,7 +1361,7 @@ impl Exchange {
         });
         match step {
             Some(Admission::Answer(response)) => {
-                self.answer(space, device, Message::JoinResponse(response));
+                self.answer(space, device, Message::JoinResponse(*response));
             }
             Some(Admission::Look { members }) => {
                 let wanted = Wanted::Preview { members };
