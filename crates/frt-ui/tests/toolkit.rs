@@ -2547,3 +2547,42 @@ fn a_change_at_an_unknown_place_is_drawn() {
     next_frame(&mut driver, 2);
     expect_full_picture(&mut driver, "another text");
 }
+
+/// Two thirds of 400 points are not a whole number.
+#[test]
+fn a_list_beside_something_else_shows_its_rows() {
+    use frt_ui::{CoalescingFrameSource, GroupBundlePart, KeyedList, KeyedListConfig, RawWidget};
+
+    let config = KeyedListConfig::new(36.0, 200.0, 144.0);
+    let (list, list_widget) = KeyedList::<Task, TaskCmd>::new(TASKS_QUERY, config, |row| {
+        row.label(ColumnMask::of(COL_TITLE), |t| Arc::from(t.title));
+    });
+    let root = UiRow::new()
+        .gap(0.0)
+        .flex_child(RawWidget(list_widget), 2.0)
+        .flex_child(External3D::new(1, 100.0, 144.0), 1.0);
+    let (tree, bindings) = build_ui(root);
+    let host = MasonryHost::new(tree, HostConfig::new(400, 144, load_test_fonts()));
+    let renderer = CpuLayerRenderer::new(Some(BACKGROUND_COLOR));
+    let mut driver = frt_ui::FrameDriver::new(host, bindings, renderer);
+    driver.register_list::<Task>(list);
+    let mut source = CoalescingFrameSource::new();
+    let bundle = Bundle::snapshot(Version(1), make_batch(&make_task_rows(0..4)));
+    let query_id = TASKS_QUERY;
+    source.push_commit(Version(1), vec![GroupBundlePart { query_id, bundle }]);
+    driver.notify_changed();
+    let frame = driver.on_frame(1, 0, &mut source).expect("a frame");
+    let layers = frame.expect("something to draw").commit.changed;
+    let pages = layers.iter().filter(|it| it.parent.is_some());
+    let mut count = 0;
+    for page in pages {
+        let frt_ui::LayerContent::Pixels { rgba_buffer_id, .. } = page.content else {
+            panic!("a page without pixels");
+        };
+        let buffer = driver.compositor().buffer_by_id(rgba_buffer_id);
+        let pixels = buffer.expect("its buffer").pixels().chunks(4);
+        assert!(pixels.clone().any(|it| it[0] > 200), "an empty page");
+        count += 1;
+    }
+    assert!(count > 0);
+}

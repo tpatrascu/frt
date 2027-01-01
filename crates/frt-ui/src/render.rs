@@ -1300,6 +1300,9 @@ impl<'a, S: PaintSink> ListSink<'a, S> {
             return false;
         };
         let place = transform.transform_rect_bbox(CullingSink::<S>::geometry_bounds(shape));
+        // An element beside others can have a part of a point as its width. Masonry rounds its place to
+        // whole ones, but not its clip.
+        let rounding = transform.as_coeffs()[0].abs();
         let list = self.list;
         [
             place.x0 - list.x0,
@@ -1308,7 +1311,7 @@ impl<'a, S: PaintSink> ListSink<'a, S> {
             place.y1 - list.y1,
         ]
         .iter()
-        .all(|far| far.abs() < 0.05)
+        .all(|far| far.abs() <= rounding)
     }
 }
 

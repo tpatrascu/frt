@@ -1210,6 +1210,8 @@ impl<C: 'static> FrameDriver<C> {
                 Some((&mut self.dirty, w, h)),
             );
         }
+        // What a screen reader has to hear asks for a frame as well, but not for other pixels.
+        let wants_redraw = self.host.needs_redraw();
         if self.host.access_tree_active() {
             let is_new = std::mem::take(&mut self.is_described_first);
             let lists = self.tables.iter().filter(|it| it.list_rows().is_some());
@@ -1235,7 +1237,6 @@ impl<C: 'static> FrameDriver<C> {
 
         // 5. Redraw Masonry and compose incremental `LayerCommit` (chrome + list layers + External3D
         // + overlay subwindows + gated AccessKit).
-        let wants_redraw = self.host.needs_redraw();
         let (visual_plan, a11y_raw) = self.host.redraw();
         // Values have marked their own elements. This is for all others that look different now.
         let changes = self.looks.update(&self.host);
