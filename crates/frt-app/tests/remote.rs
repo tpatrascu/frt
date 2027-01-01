@@ -1039,6 +1039,33 @@ fn a_batch_keeps_its_number_until_somebody_answers() {
     service.reply_final(again.0, again.1, payload, handles);
     assert_eq!(second.join().unwrap().unwrap().version, Some(Version(6)));
 
+    // The next store is busy, or takes the right away, before it looks whether it knows the batch.
+    let refused = |call: &Called, answer| {
+        let reply = database::Reply::Submit(proto::DatabaseSubmitReply::Refused(answer));
+        let (_, payload, handles) = reply.encode(1).unwrap();
+        service.reply_final(call.0, call.1, payload, handles);
+    };
+    let (busy, revoked) = (proto::Answer::Busy, proto::Answer::Revoked);
+    let later = thread::spawn(vote.clone());
+    let call = script.next();
+    service.close_channel(call.0);
+    for answer in [busy.clone(), busy.clone(), revoked] {
+        let call = script.next();
+        assert_eq!(submitted(&call), (77, 3));
+        refused(&call, answer);
+    }
+    assert_eq!(later.join().unwrap(), closed);
+    // Nobody has to ask for ever.
+    let later = thread::spawn(vote.clone());
+    let call = script.next();
+    service.close_channel(call.0);
+    for _ in 0..4 {
+        let call = script.next();
+        assert_eq!(submitted(&call), (77, 4));
+        refused(&call, busy.clone());
+    }
+    assert_eq!(later.join().unwrap(), closed);
+
     // If the right is gone after the store has ended, nobody knows whether it was saved. "Denied"
     // would be a lie.
     let third = thread::spawn(vote);

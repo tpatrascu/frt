@@ -7,6 +7,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use fdb_query::types::Value;
@@ -20,6 +21,7 @@ use crate::marks::Numbers;
 use crate::message::proto::{database, live_group};
 use crate::message::{self, VERSION, call_error};
 use crate::query::QueryInfo;
+use crate::stage::BUSY_PAUSES;
 use crate::staging::TableInfo;
 
 /// How often a call is sent before the app hears that the store has ended. A call that ends every
@@ -347,7 +349,9 @@ impl Backend for Remote {
         let steps = message::steps(&shared.numbers, batch)?;
         let number = shared.batches.fetch_add(1, Ordering::Relaxed) + 1;
         let mut is_sent = false;
-        for _ in 0..TRIES {
+        let mut pauses = BUSY_PAUSES.iter();
+        let mut tries = 0;
+        while tries < TRIES {
             let link = match shared.link() {
                 Ok(link) => link,
                 // If it was sent before, it may be saved. So the app must not hear that it was refused.
@@ -359,16 +363,24 @@ impl Backend for Remote {
                 Ok(reply) => message::submitted(reply),
                 // The time was over before the reply, but the same store may still be saving it.
                 Err(CallError::Service(Error::Timeout)) => {
-                    is_sent = true;
+                    (is_sent, tries) = (true, tries + 1);
                     continue;
                 }
                 Err(error) => Err(call_error(error)),
             };
             match reply {
                 Err(StoreError::Closed) => {
-                    is_sent = true;
+                    (is_sent, tries) = (true, tries + 1);
                     link.give_up();
                 }
+                // The store says this before it looks whether it knows the batch. Whoever gets this
+                // answer asks again with a new number, and would save the same twice.
+                Err(StoreError::Busy) if is_sent => match pauses.next() {
+                    Some(pause) => thread::sleep(*pause),
+                    None => break,
+                },
+                // Another refusal says nothing about the first time either.
+                Err(_) if is_sent => break,
                 result => return result,
             }
         }
