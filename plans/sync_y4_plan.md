@@ -204,15 +204,15 @@ event ConfirmedAgain(space, from number)      // after a move of the home: these
 
 1. **Housekeeping** deletes entries that everybody who is not absent has confirmed, in portions of 500, only while nobody writes, and never the last 1,000. A device that was only away for an hour never needs a copy.
 2. **Absent** ([D4](#4-decisions)) is computed from the receipts with the clock of this computer. If it jumps by more than a day, nobody becomes absent for the next 24 h.
-3. `frt_not_applied` keeps the numbers of changes that did not apply, until their author has confirmed the entry. It is part of a snapshot.
+3. `frt_not_applied` keeps the numbers of changes that did not apply, until their author has confirmed the entry. It is part of a snapshot, and of the state that the home signs: its sum goes into `state` of the `HomeCheckpoint`, next to those of the rows, the members and `seen`.
 
 **Coming back**
 
 4. A partner that no longer has the entries answers **`TooOld { first }`**. The device asks its other partners for 30 s. Perhaps one of them still has the entries, and that is much cheaper.
 5. Otherwise it asks for a snapshot, over the way of Y3, into the tables `join_<space>_…`.
 6. **Replacing:** both copies are read in the order of their keys and compared in portions of 5,000 rows. Only differences are written. Live queries see only what really changed. Meanwhile, the space can be read, and new own changes go into the outbox.
-7. **The state of the space changes with the last portion,** in one transaction: log number, hashes, `seen`, members, epochs. Until then, the space is marked as `rejoining`, and a crash starts at the last portion. The sum of the rows must be the one in the snapshot.
-8. **Own changes:**
+7. **The state of the space changes with the last portion,** in one transaction: log number, hashes, `seen`, members, epochs. Until then, the space is marked as `rejoining`, and a crash starts at the last portion. **Before that, the copy must be the state that the home has signed.** Any member can answer with a snapshot, also a reader, or whoever holds a stolen device, and everything in it is only a claim. So the device computes the state from what it is about to have: the rows after the replacement, members with their roles, devices, `seen` and `frt_not_applied`. It must be `state` of the `HomeCheckpoint` for this log number. Otherwise nothing of the table below happens, the rows are replaced again from another partner, and the user sees from whom the wrong copy came. The checkpoint itself must not be older than the newest one that the device has seen.
+8. **Own changes,** only after this check, because a false `seen` would drop changes that were never sent:
 
    | In the outbox | What happens |
    | --- | --- |
@@ -224,7 +224,7 @@ event ConfirmedAgain(space, from number)      // after a move of the home: these
 9. **If the device was removed in the meantime,** it gets the notice. Before the space is deleted, the user sees how many own changes were never sent, and can save them as a file.
 10. **Too long for the key:** the owner's packed keys are kept for absent devices as long as they are members ([phase B of Y3](sync_y3_plan.md#6-b--rules-that-survive-a-restart-and-joining-in-two-halves)). A device needs only the newest one, because the snapshot has everything older.
 
-**Exit check.** 60 days in simulated time: Bob makes 50 changes, is off, the key changes twice, the log is shortened by all. Bob returns: all copies are equal, and each of his 50 changes has a result. The same with crashes at every step, 10,000 runs. A live query over an unchanged table sees no change.
+**Exit check.** 60 days in simulated time: Bob makes 50 changes, is off, the key changes twice, the log is shortened by all. Bob returns: all copies are equal, and each of his 50 changes has a result. The same with crashes at every step, 10,000 runs. A reader gives a copy with one changed row, with one raised `seen`, with one changed role and without one entry of `frt_not_applied`: all four are refused, and nothing of them stays. A live query over an unchanged table sees no change.
 
 ## 10. F — Moving the home
 
@@ -267,7 +267,7 @@ event ConfirmedAgain(space, from number)      // after a move of the home: these
    | Answers every request for partners with 1,000 addresses | At most five, and only devices of the space |
    | A reader signs a `NewHome` | Refused, as without the role of owner |
    | The old home goes on giving out numbers | Nobody takes them after they know the new term |
-   | Answers `TooOld` although it has the entries | The others are asked for 30 s. A copy at worst |
+   | Answers `TooOld` although it has the entries | The others are asked for 30 s. A copy at worst, and only one that the home has signed |
 
 4. **Planted mistakes,** each in a copy of its own, plus an unchanged one:
 
