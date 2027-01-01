@@ -489,6 +489,27 @@ fn during_a_preparation_changes_wait_and_a_snapshot_overtakes() {
     assert_eq!(ids(&table), [1, 2]);
 }
 
+/// Both have the same rows as their base.
+#[test]
+fn a_prepared_snapshot_overtakes_another_prepared_update() {
+    let worker = Worker::new().unwrap();
+    let (a, b, c) = (task(1, "a", 1), task(2, "b", 2), task(3, "c", 3));
+    let wrong = delta(&[(task(9, "x", 1), -1)]);
+    for first in [delta(&[(b, 1)]), wrong] {
+        let mut table = table(&[a]);
+        let first = table.prepare_update(first, &worker, || {}).unwrap();
+        let second = table.prepare_update(snapshot(&[c]), &worker, || {});
+        let commit = table.commit_prepared(first.finish());
+        assert_eq!(commit, Err(BundleError::Outdated));
+        assert_eq!(ids(&table), [1]);
+        assert!(!table.needs_snapshot());
+        table.commit_prepared(second.unwrap().finish()).unwrap();
+        assert_eq!(ids(&table), [3]);
+        table.apply_bundle(delta(&[(a, 1)])).unwrap();
+        assert_eq!(ids(&table), [1, 3]);
+    }
+}
+
 #[test]
 fn a_failed_preparation_is_reported_by_the_commit() {
     let worker = Worker::new().unwrap();

@@ -44,6 +44,9 @@ pub struct LiveTable<R: Row> {
     /// Shared with the thread that prepares an update, and with nobody else.
     pub(crate) state: Arc<State<R>>,
     pub(crate) status: Status,
+    /// The number of the last update that was prepared. All of them can have the same state as
+    /// their base, and only the last one may be shown.
+    pub(crate) last_prepared: u64,
     schema: SchemaRef,
     releases: Arc<Releases>,
 }
@@ -115,6 +118,7 @@ impl<R: Row> LiveTable<R> {
         Self {
             state: Arc::new(State::empty(None)),
             status: Status::NeedsSnapshot,
+            last_prepared: 0,
             schema: schema_of::<R>(),
             releases: Arc::default(),
         }

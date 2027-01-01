@@ -52,6 +52,7 @@ pub struct Preparation<R: Row> {
     result: Receiver<PreparedUpdate<R>>,
     /// What to return if the worker is gone.
     base: Arc<State<R>>,
+    number: u64,
     jobs: Sender<Job>,
 }
 
@@ -60,6 +61,8 @@ pub struct Preparation<R: Row> {
 pub struct PreparedUpdate<R: Row> {
     /// The rows that the update belongs to.
     base: Arc<State<R>>,
+    /// Which update of its table it is.
+    number: u64,
     next: Result<Next<R>, BundleError>,
     jobs: Sender<Job>,
 }
@@ -88,6 +91,7 @@ impl<R: Row> Preparation<R> {
     fn failed(self) -> PreparedUpdate<R> {
         PreparedUpdate {
             base: self.base,
+            number: self.number,
             next: Err(BundleError::Worker("it has ended".into())),
             jobs: self.jobs,
         }
@@ -97,7 +101,8 @@ impl<R: Row> Preparation<R> {
 impl<R: Row> LiveTable<R> {
     /// Let the worker compute the table after this bundle. Until the result is
     /// [committed](LiveTable::commit_prepared), the table shows its present rows and refuses other
-    /// changes. A snapshot or a reset is still possible, and the prepared update is then outdated.
+    /// changes. A snapshot or a reset is still possible, also as another prepared update, and this one
+    /// is then outdated.
     ///
     /// The worker calls `ready` when the update is finished, so that nobody has to ask for it all the
     /// time.
@@ -112,6 +117,8 @@ impl<R: Row> LiveTable<R> {
         let (sender, result) = channel();
         let (base, schema) = (Arc::clone(&self.state), Arc::clone(self.schema()));
         let jobs = worker.jobs.clone();
+        self.last_prepared += 1;
+        let number = self.last_prepared;
         let job = move || {
             let next = catch_unwind(AssertUnwindSafe(|| {
                 let (state, summary) = base.next(&schema, incoming)?;
@@ -123,12 +130,18 @@ impl<R: Row> LiveTable<R> {
             }));
             let next = next.unwrap_or_else(|_| Err(BundleError::Worker("it panicked".into())));
             // Nobody waits for it anymore if this fails.
-            _ = sender.send(PreparedUpdate { base, next, jobs });
+            _ = sender.send(PreparedUpdate {
+                base,
+                number,
+                next,
+                jobs,
+            });
             ready();
         };
         let preparation = Preparation {
             result,
             base: Arc::clone(&self.state),
+            number,
             jobs: worker.jobs.clone(),
         };
         // If the thread is gone, the job is dropped, and with it the sender of the result.
@@ -140,15 +153,21 @@ impl<R: Row> LiveTable<R> {
     /// Show a prepared update. This only swaps the rows. The worker frees the old ones, so their
     /// batches are released a bit later.
     ///
-    /// It is an error if the bundle could not be applied, or if the table has got other rows since.
-    /// An outdated update changes nothing.
+    /// It is an error if the bundle could not be applied, or if the table has got other rows since,
+    /// or prepares a later update. An outdated update changes nothing.
     pub fn commit_prepared(
         &mut self,
         update: PreparedUpdate<R>,
     ) -> Result<ChangeSummary<R::Key>, BundleError> {
-        let PreparedUpdate { base, next, jobs } = update;
+        let PreparedUpdate {
+            base,
+            number,
+            next,
+            jobs,
+        } = update;
         // The update keeps its base, so another state cannot have the same address.
-        if !Arc::ptr_eq(&base, &self.state) || self.status != Status::Preparing {
+        let is_last = Arc::ptr_eq(&base, &self.state) && number == self.last_prepared;
+        if !is_last || self.status != Status::Preparing {
             _ = jobs.send(Box::new(move || drop((base, next))));
             return Err(BundleError::Outdated);
         }

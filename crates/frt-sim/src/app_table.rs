@@ -20,7 +20,7 @@ use fdb_query::local::LocalTable;
 use fdb_query::types::{ColumnDef, DataType, ScalarType, Value};
 use frt_app::{
     Batch, BatchId, Bundle, BundleError, Change, ChangeSummary, ChangedRow, Column, ColumnMask,
-    LiveTable, OrdValue, Row, Version, Worker,
+    LiveTable, OrdValue, Preparation, Row, Version, Worker,
 };
 
 use crate::app_window;
@@ -495,11 +495,19 @@ impl World {
             }
             self.released
                 .extend(other.batches.iter().filter_map(|batch| batch.id));
-            let summary = table.apply_bundle(bundle).map_err(text)?;
-            return match table.commit_prepared(first.finish()) {
-                Err(BundleError::Outdated) => Ok(summary),
-                other => Err(format!("an old update was not refused: {other:?}")),
+            // The later one can be prepared as well, and both have the same rows as their base then.
+            let (summary, later) = match self.rng.percent(50) {
+                true => (None, Some(table.prepare_update(bundle, worker(), || {}))),
+                false => (Some(table.apply_bundle(bundle)), None),
             };
+            match table.commit_prepared(first.finish()) {
+                Err(BundleError::Outdated) => {}
+                other => return Err(format!("an old update was not refused: {other:?}")),
+            }
+            let commit =
+                |later: Result<Preparation<Item>, _>| table.commit_prepared(later?.finish());
+            let summary = summary.or_else(|| later.map(commit));
+            return summary.expect("one of the two").map_err(text);
         }
         let preparation = table
             .prepare_update(bundle, worker(), || {})
