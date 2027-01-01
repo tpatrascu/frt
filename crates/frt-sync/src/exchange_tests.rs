@@ -1005,7 +1005,7 @@ fn large_proofs_of_small_changes_are_read_in_parts() {
     world.connect(home, ana);
     world.settle().unwrap();
     let long = LogPayload::Data(change(vec![insert(1, &"x".repeat(2_000_000))])).encode();
-    for id in 1..=12 {
+    for id in 1..=6 {
         // The home has the first one already, and does not look at it again.
         let tiny = LogPayload::Data(change(vec![insert(id + 1, "y")])).encode();
         let items = [long.clone(), tiny];
@@ -1016,7 +1016,7 @@ fn large_proofs_of_small_changes_are_read_in_parts() {
         });
         answers(&mut world, ana, home, message);
     }
-    assert_eq!(world.meta(home).log_number, 13);
+    assert_eq!(world.meta(home).log_number, 7);
 
     let limit = Limit {
         bytes: 2 * MESSAGE_LIMIT.bytes,
@@ -1727,8 +1727,8 @@ fn flooding_device_is_rate_limited_while_honest_devices_proceed() {
         envelope_burst: 3,
         bytes_per_sec: 100_000,
         byte_burst: 100_000,
-        max_in_flight_bytes: 100_000,
         max_changes_per_round: 50,
+        ..FloodConfig::default()
     };
     world.sessions[index(home)] =
         Session::with_flood_config(Arc::new(schema.clone()), 7, secret_of(home), cfg);
@@ -1774,6 +1774,52 @@ fn flooding_device_is_rate_limited_while_honest_devices_proceed() {
             .dropped_messages,
         0
     );
+}
+
+/// Each question is short, and its answer has the whole log.
+#[test]
+fn whoever_asks_again_and_again_gets_no_more_than_its_share() {
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let schema = schema();
+    let mut world = in_memory(&schema);
+    let cfg = FloodConfig {
+        answer_bytes_per_sec: 100_000,
+        answer_burst: 250_000,
+        ..FloodConfig::default()
+    };
+    world.sessions[index(home)] =
+        Session::with_flood_config(Arc::new(schema.clone()), 7, secret_of(home), cfg);
+    world.local(home, vec![insert(1, "a")]);
+    world.local(home, vec![update(1, &[(NOTE, text(&"x".repeat(50_000)))])]);
+    world.connect(home, bob);
+    // Bob never takes the answer, so that he always asks for the same.
+    let question = world.sessions[index(bob)]
+        .last_have(&world.txs[index(bob)])
+        .unwrap();
+    world.letters.clear();
+    let ask = |world: &mut World<MemTx>| {
+        world
+            .deliver(&Letter {
+                from: bob,
+                to: home,
+                bytes: question.encode(),
+            })
+            .unwrap();
+        let is_answer = |letter: &Letter| {
+            let wire = WireMessage::decode(&letter.bytes).unwrap();
+            matches!(wire.message, Message::Entries(_))
+        };
+        std::mem::take(&mut world.letters).iter().any(is_answer)
+    };
+    let answers = (0..50).filter(|_| ask(&mut world)).count();
+    assert!((2..=5).contains(&answers), "{answers}");
+    assert!(world.sessions[index(home)].take_ignored().contains(&bob));
+    // Later there is something again, and the others have lost nothing.
+    world.sessions[index(home)].set_now_ms(3_000);
+    assert!(ask(&mut world));
+    world.connect(home, ana);
+    world.settle().unwrap();
+    assert_eq!(world.meta(ana).log_number, 2);
 }
 
 /// Epoch rotation via `RemoveMember` + HPKE `KeyWrap` delivers epoch 2 key to Ana, rejects

@@ -448,7 +448,7 @@ Apps are hostile, members are trusted within their role. But a device can be sto
 | Send different things to Ana and Bob | Ordered changes: only the home decides, and the hashes show a difference. Merged data: the next exchange finds two envelopes with the same number. The author is blocked, and the owner is informed |
 | As home, delay or leave out changes | Possible. The author sees that a change stays unconfirmed. An owner can move the home (Y4) |
 | Invent receipts of others (Y4) | The signature does not match. A device can lie only about itself |
-| Flood the space | Limits per device. Whoever ignores a message because of them says what it has a second later, once, so that an honest partner loses nothing. The owner can remove it |
+| Flood the space | Limits per device, for what it sends and for what it gets from the log: 32 MB/s, after the first 128 MB. Whoever ignores a message because of them says what it has a second later, once, so that an honest partner loses nothing. The owner can remove it |
 | Stop all devices with one short change to many long rows | The change [does not apply](#64-which-changes-conflict) |
 | Read data that they may see, and pass it on | Cannot be prevented |
 | With a stolen device that is unlocked: certify another device, or remove the honest ones | **Possible,** because each device of a person has the key of the person ([why](../plans/ui_u2_plan.md#4-decisions)). Removing only the stolen device does not help, since the thief can make a new one. An owner removes the person, and every device then refuses whatever this key has certified, also later. The person comes back with a new key. If it was the only owner, nobody can do that, and the others need a new space. So a space should have two owners |

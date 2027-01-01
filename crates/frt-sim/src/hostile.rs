@@ -1064,8 +1064,8 @@ pub fn flooding_device_is_rate_limited_and_removed_by_owner() -> Result<(), Stri
         envelope_burst: 4,
         bytes_per_sec: 200_000,
         byte_burst: 200_000,
-        max_in_flight_bytes: 200_000,
         max_changes_per_round: 50,
+        ..FloodConfig::default()
     };
     let home = Node::new(
         &schema,

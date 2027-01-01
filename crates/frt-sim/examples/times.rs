@@ -125,7 +125,8 @@ fn bench_flood_config() -> FloodConfig {
         envelope_burst: u32::MAX / 2,
         bytes_per_sec: u64::MAX / 2,
         byte_burst: u64::MAX / 2,
-        max_in_flight_bytes: usize::MAX / 2,
+        answer_bytes_per_sec: u64::MAX / 2,
+        answer_burst: u64::MAX / 2,
         max_changes_per_round: 500,
     }
 }

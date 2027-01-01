@@ -934,6 +934,11 @@ impl Session {
         let lacks_news = lacks_contacts || lacks_cards;
 
         let number = have.log_number;
+        // A short question can have a very long answer.
+        if number < meta.log_number && !self.flood.can_answer(from) {
+            self.ignored.insert(from);
+            return Ok(vec![]);
+        }
         let next_key = || {
             self.next_key(
                 meta,
@@ -948,6 +953,7 @@ impl Session {
             if let Some(entries_msg) =
                 self.entries(tx, have.space_tag, have.log_number, have.epoch)?
             {
+                self.flood.answered(from, entries_msg.encode().len());
                 answers.push(entries_msg);
             } else {
                 answers.extend(next_key()?);

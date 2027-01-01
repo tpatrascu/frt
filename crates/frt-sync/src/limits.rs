@@ -1,13 +1,15 @@
-//! Per-device flood protection and fair scheduling.
+//! Per-device flood protection.
 //!
 //! A compromised active device can try to flood the home or peers with rapid envelopes, oversized
-//! messages, or huge backlogs. Each active device gets its own independent token buckets (for
-//! messages, envelopes, and bytes) and in-flight byte cap; excess traffic from a flooding device
-//! is dropped cleanly without stopping the space or starving honest devices.
+//! messages, or huge backlogs, or ask for the whole log again and again. Each active device gets its
+//! own independent token buckets (for messages, envelopes, bytes, and the bytes of answers). Excess
+//! traffic from a flooding device is dropped cleanly without stopping the space or starving honest
+//! devices. Nothing waits in a queue here: a message is either taken at once or ignored, and whoever
+//! was ignored hears a second later what we have.
 //!
 //! Time is supplied explicitly in milliseconds (`now_ms`) so simulations are 100% deterministic.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use crate::crypto::DeviceKey;
 use crate::message::MESSAGE_LIMIT;
@@ -27,8 +29,10 @@ pub struct FloodConfig {
     pub bytes_per_sec: u64,
     /// Burst capacity of wire bytes per device.
     pub byte_burst: u64,
-    /// Maximum unconfirmed bytes queued in flight for one device.
-    pub max_in_flight_bytes: usize,
+    /// Sustained bytes of the log that are sent to one device per second.
+    pub answer_bytes_per_sec: u64,
+    /// Burst capacity of bytes of the log for one device.
+    pub answer_burst: u64,
     /// Maximum changes accepted from one device in a single exchange round (`Changes` message).
     pub max_changes_per_round: usize,
 }
@@ -42,7 +46,8 @@ impl Default for FloodConfig {
             envelope_burst: 64,
             bytes_per_sec: 4 * 1024 * 1024,
             byte_burst: 32 * 1024 * 1024,
-            max_in_flight_bytes: 16 * 1024 * 1024,
+            answer_bytes_per_sec: 32 * 1024 * 1024,
+            answer_burst: 128 * 1024 * 1024,
             max_changes_per_round: MESSAGE_LIMIT.count,
         }
     }
@@ -62,7 +67,6 @@ pub enum FloodReason {
     EnvelopeRate,
     ByteRate,
     TooManyChangesInRound,
-    InFlightBytesExceeded,
 }
 
 /// Cumulative counters for one remote device.
@@ -77,29 +81,29 @@ pub struct DeviceFloodStats {
 /// Integer fixed-point token bucket (units scaled by 1,000 for millisecond precision).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Bucket {
-    /// Available tokens * 1,000.
-    milli_tokens: u128,
+    /// Available tokens * 1,000. Less than none after an answer that was longer than the rest.
+    milli_tokens: i128,
     /// Capacity * 1,000.
-    capacity: u128,
+    capacity: i128,
     /// Refill rate in tokens per second (equals milli-tokens per millisecond).
-    rate_per_sec: u128,
+    rate_per_sec: i128,
     last_ms: u64,
 }
 
 impl Bucket {
     fn new(burst: u64, rate_per_sec: u64, now_ms: u64) -> Self {
-        let capacity = u128::from(burst) * 1_000;
+        let capacity = i128::from(burst) * 1_000;
         Self {
             milli_tokens: capacity,
             capacity,
-            rate_per_sec: u128::from(rate_per_sec),
+            rate_per_sec: i128::from(rate_per_sec),
             last_ms: now_ms,
         }
     }
 
     fn refill(&mut self, now_ms: u64) {
         if now_ms > self.last_ms {
-            let elapsed = u128::from(now_ms - self.last_ms);
+            let elapsed = i128::from(now_ms - self.last_ms);
             let added = elapsed.saturating_mul(self.rate_per_sec);
             self.milli_tokens = self.milli_tokens.saturating_add(added).min(self.capacity);
             self.last_ms = now_ms;
@@ -108,14 +112,14 @@ impl Bucket {
 
     fn can_take(&mut self, amount: u64, now_ms: u64) -> bool {
         self.refill(now_ms);
-        let cost = u128::from(amount).saturating_mul(1_000);
+        let cost = i128::from(amount) * 1_000;
         self.milli_tokens >= cost
     }
 
     fn take(&mut self, amount: u64, now_ms: u64) {
         self.refill(now_ms);
-        let cost = u128::from(amount).saturating_mul(1_000);
-        self.milli_tokens = self.milli_tokens.saturating_sub(cost);
+        let cost = i128::from(amount) * 1_000;
+        self.milli_tokens -= cost;
     }
 }
 
@@ -124,7 +128,7 @@ struct DeviceState {
     messages: Bucket,
     envelopes: Bucket,
     bytes: Bucket,
-    in_flight_bytes: usize,
+    answers: Bucket,
     stats: DeviceFloodStats,
 }
 
@@ -142,7 +146,7 @@ impl DeviceState {
                 now_ms,
             ),
             bytes: Bucket::new(cfg.byte_burst, cfg.bytes_per_sec, now_ms),
-            in_flight_bytes: 0,
+            answers: Bucket::new(cfg.answer_burst, cfg.answer_bytes_per_sec, now_ms),
             stats: DeviceFloodStats::default(),
         }
     }
@@ -282,118 +286,24 @@ impl FloodGuard {
         FloodDecision::Drop(reason)
     }
 
-    /// Reserve unconfirmed in-flight bytes for `device`. Returns `Drop(InFlightBytesExceeded)` if
-    /// adding `bytes` would exceed `max_in_flight_bytes` (unless currently at 0 so a single valid
-    /// change always fits).
-    pub fn reserve_in_flight(&mut self, device: DeviceKey, bytes: usize) -> FloodDecision {
-        let now_ms = self.now_ms;
-        let cfg = self.config;
+    /// Whether `device` still gets answers from the log. Ask this before reading them, because that
+    /// is the most expensive part.
+    pub fn can_answer(&mut self, device: DeviceKey) -> bool {
+        let (now_ms, cfg) = (self.now_ms, self.config);
         let state = self
             .devices
             .entry(device)
             .or_insert_with(|| DeviceState::new(cfg, now_ms));
-        if state.in_flight_bytes > 0
-            && state.in_flight_bytes.saturating_add(bytes) > cfg.max_in_flight_bytes
-        {
-            state.stats.dropped_messages += 1;
-            state.stats.dropped_bytes += bytes as u64;
-            return FloodDecision::Drop(FloodReason::InFlightBytesExceeded);
-        }
-        state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
-        FloodDecision::Allow
+        let can = state.answers.can_take(1, now_ms);
+        state.stats.dropped_messages += u64::from(!can);
+        can
     }
 
-    /// Release confirmed or dropped in-flight bytes for `device`.
-    pub fn release_in_flight(&mut self, device: DeviceKey, bytes: usize) {
+    /// The answer had so many bytes. If more than were left, the next one has to wait longer.
+    pub fn answered(&mut self, device: DeviceKey, bytes: usize) {
         if let Some(state) = self.devices.get_mut(&device) {
-            state.in_flight_bytes = state.in_flight_bytes.saturating_sub(bytes);
+            state.answers.take(bytes as u64, self.now_ms);
         }
-    }
-
-    pub fn in_flight_bytes(&self, device: DeviceKey) -> usize {
-        self.devices
-            .get(&device)
-            .map(|d| d.in_flight_bytes)
-            .unwrap_or(0)
-    }
-}
-
-/// Fair round-robin queue across devices with a per-device byte cap.
-///
-/// Guarantees that a flooding device with a deep backlog never starves honest devices waiting to
-/// have their changes ordered or relayed.
-#[derive(Debug, Clone)]
-pub struct FairQueue<T> {
-    max_bytes_per_device: usize,
-    queues: BTreeMap<DeviceKey, VecDeque<(T, usize)>>,
-    bytes: BTreeMap<DeviceKey, usize>,
-    order: VecDeque<DeviceKey>,
-}
-
-impl<T> FairQueue<T> {
-    pub fn new(max_bytes_per_device: usize) -> Self {
-        Self {
-            max_bytes_per_device,
-            queues: BTreeMap::new(),
-            bytes: BTreeMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    /// Enqueue `item` of size `item_bytes` for `device`. Returns `Err(item)` if `device` would
-    /// exceed `max_bytes_per_device` (when it already has queued items).
-    pub fn push(&mut self, device: DeviceKey, item: T, item_bytes: usize) -> Result<(), T> {
-        let used = self.bytes.get(&device).copied().unwrap_or(0);
-        if used > 0 && used.saturating_add(item_bytes) > self.max_bytes_per_device {
-            return Err(item);
-        }
-        let q = self.queues.entry(device).or_default();
-        if q.is_empty() {
-            self.order.push_back(device);
-        }
-        q.push_back((item, item_bytes));
-        self.bytes.insert(device, used.saturating_add(item_bytes));
-        Ok(())
-    }
-
-    /// Pop the next item in strict round-robin order across devices with pending items.
-    pub fn pop_next(&mut self) -> Option<(DeviceKey, T)> {
-        while let Some(device) = self.order.pop_front() {
-            let Some(q) = self.queues.get_mut(&device) else {
-                continue;
-            };
-            if let Some((item, item_bytes)) = q.pop_front() {
-                if let Some(used) = self.bytes.get_mut(&device) {
-                    *used = used.saturating_sub(item_bytes);
-                }
-                if !q.is_empty() {
-                    self.order.push_back(device);
-                } else {
-                    self.queues.remove(&device);
-                    self.bytes.remove(&device);
-                }
-                return Some((device, item));
-            }
-        }
-        None
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.queues.is_empty()
-    }
-
-    pub fn len(&self) -> usize {
-        self.queues.values().map(VecDeque::len).sum()
-    }
-
-    pub fn queued_bytes(&self, device: DeviceKey) -> usize {
-        self.bytes.get(&device).copied().unwrap_or(0)
-    }
-
-    pub fn drop_device(&mut self, device: DeviceKey) {
-        self.queues.remove(&device);
-        self.bytes.remove(&device);
-        self.order.retain(|d| *d != device);
     }
 }
 
@@ -410,8 +320,8 @@ mod tests {
             envelope_burst: 3,
             bytes_per_sec: 1_000,
             byte_burst: 2_000,
-            max_in_flight_bytes: 1_500,
             max_changes_per_round: 10,
+            ..FloodConfig::default()
         };
         let mut guard = FloodGuard::new(cfg);
         let flooder = DeviceKey::from_u64_id(1);
@@ -464,29 +374,27 @@ mod tests {
     }
 
     #[test]
-    fn fair_queue_serves_honest_devices_round_robin_and_caps_backlog() {
-        let mut q = FairQueue::new(300);
-        let flooder = DeviceKey::from_u64_id(1);
-        let ana = DeviceKey::from_u64_id(2);
-        let bob = DeviceKey::from_u64_id(3);
-
-        // Flooder pushes 3 items (300 bytes), 4th is rejected by byte cap.
-        assert!(q.push(flooder, "f1", 100).is_ok());
-        assert!(q.push(flooder, "f2", 100).is_ok());
-        assert!(q.push(flooder, "f3", 100).is_ok());
-        assert_eq!(q.push(flooder, "f4", 100), Err("f4"));
-
-        // Honest devices enqueue cleanly.
-        assert!(q.push(ana, "a1", 50).is_ok());
-        assert!(q.push(bob, "b1", 50).is_ok());
-        assert!(q.push(ana, "a2", 50).is_ok());
-
-        // Strict round-robin interleaving: flooder never monopolizes the queue.
-        let mut drained = Vec::new();
-        while let Some((_, item)) = q.pop_next() {
-            drained.push(item);
+    fn answers_have_a_limit_of_their_own() {
+        let cfg = FloodConfig {
+            answer_bytes_per_sec: 1_000,
+            answer_burst: 5_000,
+            ..FloodConfig::default()
+        };
+        let mut guard = FloodGuard::new(cfg);
+        let [greedy, honest] = [1, 2].map(DeviceKey::from_u64_id);
+        for _ in 0..2 {
+            assert!(guard.can_answer(greedy));
+            guard.answered(greedy, 3_000);
         }
-        assert_eq!(drained, vec!["f1", "a1", "b1", "f2", "a2", "f3"]);
-        assert!(q.is_empty());
+        assert!(!guard.can_answer(greedy));
+        assert!(guard.can_answer(honest));
+        // It can still send its own changes.
+        let sent = guard.check_message(greedy, 1_000, 1, 1);
+        assert_eq!(sent, FloodDecision::Allow);
+        // It got 1,000 bytes too many, and has to wait for these as well.
+        guard.advance_ms(1_000);
+        assert!(!guard.can_answer(greedy));
+        guard.advance_ms(1);
+        assert!(guard.can_answer(greedy));
     }
 }
