@@ -984,6 +984,7 @@ mod tests {
             2_001,
         );
         disk.commit_ops(&done_eva.disk_ops).unwrap();
+        disk.commit_ops(&shelf.tidy(9)).unwrap();
         assert_eq!(shelf.total_pieces(), 2);
 
         // Reopen again and verify deletion persisted.

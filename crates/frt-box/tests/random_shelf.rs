@@ -104,18 +104,30 @@ impl DiskMirror {
         }
     }
 
-    /// Whether all devices that need this piece have confirmed it, without asking `except`.
-    fn confirmed_without(&self, piece: &PieceRecord, except: ConnectionKey) -> bool {
-        let done = |device: ConnectionKey| {
-            let confirmed = self.done.get(&(piece.tag, device)).copied().unwrap_or(0);
-            device == except || confirmed >= piece.position
+    /// Whether nobody waits for this piece any more.
+    fn is_leftover(&self, piece: &PieceRecord) -> bool {
+        let space = &self.spaces[&piece.tag];
+        let done = |device: &ConnectionKey| {
+            let confirmed = self.done.get(&(piece.tag, *device)).copied().unwrap_or(0);
+            !space.keys.contains(device) || confirmed >= piece.position
         };
         match piece.stream.kind {
-            StreamKind::ForDevice(target) => done(target),
-            StreamKind::Numbered | StreamKind::Latest => {
-                self.spaces[&piece.tag].keys.iter().all(|&k| done(k))
-            }
+            StreamKind::ForDevice(target) => done(&target),
+            StreamKind::Numbered | StreamKind::Latest => space.keys.iter().all(done),
         }
+    }
+
+    /// The pieces that are not in `after` any more and have not expired.
+    fn gone<'a>(
+        &'a self,
+        after: &'a DiskMirror,
+        now_ms: u64,
+    ) -> impl Iterator<Item = (&'a DiskPieceKey, &'a PieceRecord)> {
+        self.pieces.iter().filter(move |(key, piece)| {
+            let is_there =
+                (after.pieces.get(key)).is_some_and(|now| now.insert_seq == piece.insert_seq);
+            !is_there && now_ms < piece.stored_at_ms.saturating_add(MAX_RETENTION_MS)
+        })
     }
 
     /// The newest position that is still known from the disk.
@@ -299,33 +311,14 @@ fn verify_put_deletions(
         .map(|p| (p.stored_at_ms, p.insert_seq))
         .min();
 
-    for (key, old_piece) in &before.pieces {
-        if after.pieces.contains_key(key) {
-            continue;
-        }
+    verify_retired(seed, before, after, Some(caller), now_ms);
+    for (key, old_piece) in before.gone(after, now_ms) {
         let old_space = &before.spaces[&old_piece.tag];
 
-        // 1. 30-day piece expiry or superseded tag expiry.
-        if now_ms >= old_piece.stored_at_ms.saturating_add(MAX_RETENTION_MS) {
+        // 2. Nobody waits for it, and it was in the way.
+        if after.is_leftover(old_piece) {
+            devices.check_everybody_has(seed, after, old_piece);
             continue;
-        }
-        if old_space.expires_at_ms.is_some_and(|exp| now_ms >= exp) {
-            continue;
-        }
-
-        // 2. Caller transitioned off an ancestor superseded tag of the same space.
-        if old_space.space_id == req_space.space_id
-            && old_space.replaced_by.is_some()
-            && old_space.keys.contains(&caller)
-            && old_piece.tag != req.tag
-        {
-            if old_piece.stream.kind == StreamKind::ForDevice(caller) {
-                continue;
-            }
-            if before.confirmed_without(old_piece, caller) {
-                devices.check_everybody_has(seed, after, old_piece);
-                continue;
-            }
         }
 
         // 3. Same-sender `Latest` replacement with a strictly higher number.
@@ -349,6 +342,14 @@ fn verify_put_deletions(
             old_space.account, req_account,
             "seed {seed}: cross-account eviction of {key:?}!"
         );
+        let leftover = after
+            .pieces
+            .values()
+            .find(|p| after.spaces[&p.tag].space_id == req_space.space_id && after.is_leftover(p));
+        assert_eq!(
+            leftover, None,
+            "seed {seed}: {key:?} had to go, and this one is still there"
+        );
         let evicted_ord = (old_piece.stored_at_ms, old_piece.insert_seq);
         if old_space.space_id == req_space.space_id {
             if let Some(min_surv) = min_surviving_space_numbered {
@@ -366,97 +367,68 @@ fn verify_put_deletions(
     }
 }
 
-/// Check that every piece deleted during `Done` had a strictly legal cause.
-fn verify_done_deletions(
+/// A tag is only retired when its time is over, or when the last device on it has gone on to the
+/// next one.
+fn verify_retired(
     seed: u64,
-    devices: &Devices,
     before: &DiskMirror,
     after: &DiskMirror,
-    caller: ConnectionKey,
-    req: &DoneRequest,
+    caller: Option<ConnectionKey>,
     now_ms: u64,
 ) {
-    let req_space = before.spaces.get(&req.tag);
-    for (key, old_piece) in &before.pieces {
-        if after.pieces.contains_key(key) {
+    for (tag, old) in &before.spaces {
+        if old.retired || after.spaces.get(tag).is_none_or(|now| !now.retired) {
             continue;
         }
-        let old_space = &before.spaces[&old_piece.tag];
-        if now_ms >= old_piece.stored_at_ms.saturating_add(MAX_RETENTION_MS)
-            || old_space.expires_at_ms.is_some_and(|exp| now_ms >= exp)
-        {
-            continue;
-        }
-        if let Some(rs) = req_space
-            && old_space.space_id == rs.space_id
-            && old_space.replaced_by.is_some()
-            && old_space.keys.contains(&caller)
-            && old_piece.tag != req.tag
-        {
-            if old_piece.stream.kind == StreamKind::ForDevice(caller) {
-                continue;
-            }
-            if before.confirmed_without(old_piece, caller) {
-                devices.check_everybody_has(seed, after, old_piece);
-                continue;
-            }
-        }
-        assert_eq!(
-            old_piece.tag, req.tag,
-            "seed {seed}: Done deleted wrong tag"
-        );
+        let is_over = old.expires_at_ms.is_some_and(|exp| now_ms >= exp);
+        let has_gone_on = old.replaced_by.is_some() && old.keys.iter().all(|&k| Some(k) == caller);
         assert!(
-            old_piece.position <= req.position,
-            "seed {seed}: Done deleted position {} > {}",
-            old_piece.position,
-            req.position
+            is_over || has_gone_on,
+            "seed {seed}: {tag:?} retired too early"
         );
-        if let Some(target) = old_piece.stream.kind.recipient() {
-            assert_eq!(caller, target, "seed {seed}: deleted for another device");
-        }
-        assert!(
-            before.confirmed_without(old_piece, caller),
-            "seed {seed}: Done deleted a piece before everybody confirmed it"
-        );
-        devices.check_everybody_has(seed, after, old_piece);
     }
 }
 
-/// Check that every piece deleted during `Hello`/`List`/`Get`/`Expire` was due to expiry or
-/// ancestor transition only.
-fn verify_read_deletions(
+/// `Hello`, `List`, `Get`, `Done` and a refused `Put` delete nothing but what has expired. A `Put`
+/// may delete what nobody waits for.
+fn verify_no_deletions(
     seed: u64,
-    devices: &Devices,
     before: &DiskMirror,
     after: &DiskMirror,
     caller: ConnectionKey,
-    req_tag: SpaceTag,
     now_ms: u64,
 ) {
-    let req_space = before.spaces.get(&req_tag);
-    for (key, old_piece) in &before.pieces {
-        if after.pieces.contains_key(key) {
-            continue;
-        }
-        let old_space = &before.spaces[&old_piece.tag];
-        if now_ms >= old_piece.stored_at_ms.saturating_add(MAX_RETENTION_MS)
-            || old_space.expires_at_ms.is_some_and(|exp| now_ms >= exp)
-        {
-            continue;
-        }
-        let legal_transition = req_space.is_some_and(|rs| {
-            old_space.space_id == rs.space_id
-                && old_space.replaced_by.is_some()
-                && old_space.keys.contains(&caller)
-                && old_piece.tag != req_tag
-                && (old_piece.stream.kind == StreamKind::ForDevice(caller)
-                    || before.confirmed_without(old_piece, caller))
-        });
+    verify_retired(seed, before, after, Some(caller), now_ms);
+    let gone = before.gone(after, now_ms).next();
+    assert!(gone.is_none(), "seed {seed}: {gone:?} without a reason");
+}
+
+/// Delete at most so many pieces that nobody waits for.
+fn tidy(
+    seed: u64,
+    shelf: &mut Shelf,
+    mirror: &mut DiskMirror,
+    devices: &Devices,
+    most: usize,
+    now_ms: u64,
+) {
+    let before = mirror.clone();
+    let waiting = (before.pieces.values())
+        .filter(|p| before.is_leftover(p))
+        .count();
+    let ops = shelf.tidy(most);
+    assert_eq!(ops.len(), waiting.min(most), "seed {seed}");
+    mirror.apply(&ops);
+    check_mirror_sync(seed, shelf, mirror);
+    for (key, piece) in before.gone(mirror, now_ms) {
         assert!(
-            legal_transition,
-            "seed {seed}: read call deleted piece {key:?} without expiry or transition"
+            before.is_leftover(piece),
+            "seed {seed}: {key:?} is still needed"
         );
-        devices.check_everybody_has(seed, after, old_piece);
+        devices.check_everybody_has(seed, &before, piece);
+    }
+    if waiting < most {
+        assert!(!shelf.has_leftovers(), "seed {seed}");
     }
 }
 
@@ -577,6 +549,16 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
             _ => rng.range(MAX_RETENTION_MS, MAX_RETENTION_MS + HOUR_MS),
         });
 
+        // The server does this between the calls, as much as there is time for.
+        match rng.below(4) {
+            0 => tidy(seed, &mut shelf, &mut mirror, &devices, usize::MAX, now_ms),
+            1 => {
+                let most = rng.range(1, 3) as usize;
+                tidy(seed, &mut shelf, &mut mirror, &devices, most, now_ms);
+            }
+            _ => {}
+        }
+
         match rng.below(26) {
             // A device does one of the things that it does while it is connected.
             12..=24 => {
@@ -665,7 +647,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 });
                 if !was_authorized {
                     assert_eq!(res.outcome, PutOutcome::Unknown);
-                    verify_read_deletions(seed, &devices, &before, &mirror, caller, tag, now_ms);
+                    verify_no_deletions(seed, &before, &mirror, caller, now_ms);
                 } else {
                     assert_ne!(res.outcome, PutOutcome::Unknown);
                     if res.outcome == PutOutcome::Ok {
@@ -674,9 +656,11 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                         );
                     } else {
                         // A refused/full/rate-limited/too-large Put must never evict any piece!
-                        verify_read_deletions(
-                            seed, &devices, &before, &mirror, caller, tag, now_ms,
-                        );
+                        verify_retired(seed, &before, &mirror, Some(caller), now_ms);
+                        for (key, piece) in before.gone(&mirror, now_ms) {
+                            assert!(mirror.is_leftover(piece), "seed {seed}: {key:?} evicted");
+                            devices.check_everybody_has(seed, &mirror, piece);
+                        }
                     }
                 }
             }
@@ -708,7 +692,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     if req.position <= newest {
                         assert_eq!(res.outcome, DoneOutcome::Ok);
                     }
-                    verify_done_deletions(seed, &devices, &before, &mirror, caller, &req, now_ms);
+                    verify_no_deletions(seed, &before, &mirror, caller, now_ms);
                 }
             }
             // List and Get verification against mirror.
@@ -726,7 +710,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 let list_res = shelf.list(caller, ListRequest { tag, have: vec![] }, now_ms);
                 mirror.apply(&list_res.disk_ops);
                 check_mirror_sync(seed, &shelf, &mirror);
-                verify_read_deletions(seed, &devices, &before, &mirror, caller, tag, now_ms);
+                verify_no_deletions(seed, &before, &mirror, caller, now_ms);
 
                 let auth_now = mirror
                     .spaces
@@ -781,15 +765,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                             );
                             mirror.apply(&get_res.disk_ops);
                             check_mirror_sync(seed, &shelf, &mirror);
-                            verify_read_deletions(
-                                seed,
-                                &devices,
-                                &before_get,
-                                &mirror,
-                                caller,
-                                tag,
-                                now_ms,
-                            );
+                            verify_no_deletions(seed, &before_get, &mirror, caller, now_ms);
                             let GetOutcome::Pieces(got) = get_res.outcome else {
                                 panic!("seed {seed}: authorized Get returned Unknown");
                             };
@@ -836,13 +812,22 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     mirror.apply(&res.disk_ops);
                     check_mirror_sync(seed, &shelf, &mirror);
                     devices.disconnect(&res.disconnected_keys);
-                    for (key, piece) in &before.pieces {
-                        let expired = now_ms >= piece.stored_at_ms.saturating_add(MAX_RETENTION_MS)
-                            || before.spaces[&piece.tag]
-                                .expires_at_ms
-                                .is_some_and(|e| now_ms >= e);
-                        if !expired && !mirror.pieces.contains_key(key) {
-                            devices.check_everybody_has(seed, &mirror, piece);
+                    // Before new devices come, what was left over has to go.
+                    for (key, piece) in before.gone(&mirror, now_ms) {
+                        assert!(before.is_leftover(piece), "seed {seed}: {key:?} is needed");
+                        devices.check_everybody_has(seed, &before, piece);
+                    }
+                    let keys_before = &before.spaces[&old_tag].keys;
+                    if res.outcome == RegisterOutcome::Ok
+                        && !do_replace
+                        && list.keys.iter().any(|k| !keys_before.contains(k))
+                    {
+                        for piece in before.pieces.values().filter(|p| p.tag == old_tag) {
+                            let key = (piece.tag, piece.stream, piece.number, piece.sender);
+                            assert!(
+                                !before.is_leftover(piece) || !mirror.pieces.contains_key(&key),
+                                "seed {seed}: {key:?} waits for a new device"
+                            );
                         }
                     }
                     if res.outcome == RegisterOutcome::Ok {
@@ -867,18 +852,12 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 mirror.apply(&res.disk_ops);
                 acct_limits[a] = lim;
                 check_mirror_sync(seed, &shelf, &mirror);
-                for (key, old_piece) in &before.pieces {
-                    if mirror.pieces.contains_key(key) {
-                        continue;
-                    }
+                for (_, old_piece) in before.gone(&mirror, now_ms) {
                     let old_space = &before.spaces[&old_piece.tag];
-                    if now_ms >= old_piece.stored_at_ms.saturating_add(MAX_RETENTION_MS)
-                        || old_space.expires_at_ms.is_some_and(|e| now_ms >= e)
-                    {
-                        continue;
-                    }
-                    assert_eq!(old_piece.stream.kind, StreamKind::Numbered);
                     assert_eq!(old_space.account, pool.accounts[a].public());
+                    if !mirror.is_leftover(old_piece) {
+                        assert_eq!(old_piece.stream.kind, StreamKind::Numbered);
+                    }
                 }
             }
             // Probe isolation: outsiders & removed devices MUST get Unknown on every call,
@@ -937,6 +916,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
 
     // The last step may have moved the clock without calling the shelf.
     mirror.apply(&shelf.expire(now_ms).disk_ops);
+    tidy(seed, &mut shelf, &mut mirror, &devices, usize::MAX, now_ms);
 
     // 2. Verify another member of the same space can NEVER read or delete a ForDevice(target) piece.
     let for_dev_pieces: Vec<PieceRecord> = mirror
@@ -980,6 +960,8 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
             );
             assert_eq!(d.outcome, DoneOutcome::Ok);
             mirror.apply(&d.disk_ops);
+            // `other` may not really have its own pieces, so nobody checks who has them.
+            mirror.apply(&shelf.tidy(usize::MAX));
             // Piece MUST still exist after `other` called Done!
             assert!(
                 mirror
@@ -1069,7 +1051,7 @@ fn device_step(
         }
         let has = conn.has.entry(tag).or_default();
         *has = position.max(*has);
-        verify_read_deletions(seed, devices, &before, mirror, device, tag, now_ms);
+        verify_no_deletions(seed, &before, mirror, device, now_ms);
         devices.connections.insert(device, conn);
         return;
     }
@@ -1092,7 +1074,7 @@ fn device_step(
                 }
                 ListOutcome::Unknown => conn.feed.start(tag, round, None),
             }
-            verify_read_deletions(seed, devices, &before, mirror, device, tag, now_ms);
+            verify_no_deletions(seed, &before, mirror, device, now_ms);
         }
         1..=8 => match conn.feed.take() {
             None => {}
@@ -1134,7 +1116,7 @@ fn device_step(
                 }
                 let has = conn.has.entry(tag).or_default();
                 *has = last.max(*has);
-                verify_read_deletions(seed, devices, &before, mirror, device, tag, now_ms);
+                verify_no_deletions(seed, &before, mirror, device, now_ms);
             }
         },
         9..=14 => {
@@ -1151,7 +1133,7 @@ fn device_step(
                 DoneOutcome::Refused,
                 "seed {seed}: it was told"
             );
-            verify_done_deletions(seed, devices, &before, mirror, device, &request, now_ms);
+            verify_no_deletions(seed, &before, mirror, device, now_ms);
         }
         // The connection ends, perhaps between the news and the confirmation.
         _ => return,
@@ -1256,13 +1238,15 @@ fn thousand_device_space_limit_and_full_done_lifecycle() {
     assert_eq!(shelf.total_bytes_used(), 512);
     assert_eq!(shelf.total_pieces(), 1);
 
-    // Final (1,000th) device says Done: piece is deleted immediately.
+    // Final (1,000th) device says Done: nobody waits for the piece any more.
+    assert!(!shelf.has_leftovers());
     assert_eq!(
         shelf
             .done(keys[999], DoneRequest { tag, position: 1 }, 12)
             .outcome,
         DoneOutcome::Ok
     );
+    assert_eq!(shelf.tidy(1_000).len(), 1);
     assert_eq!(shelf.total_bytes_used(), 0);
     assert_eq!(shelf.total_pieces(), 0);
     shelf.assert_invariants();
@@ -1477,6 +1461,7 @@ fn multi_rotation_chain_and_stream_id_hides_author_key() {
             HelloOutcome::Unknown
         );
     }
+    shelf.tidy(9);
     assert_eq!(
         shelf.total_bytes_used(),
         (b"epoch2-for-eva".len() + b"epoch3-for-eva".len()) as u64
@@ -1540,6 +1525,7 @@ fn multi_rotation_chain_and_stream_id_hides_author_key() {
             .outcome,
         HelloOutcome::Unknown
     );
+    shelf.tidy(9);
     assert_eq!(shelf.total_bytes_used(), 0);
     shelf.assert_invariants();
 }
@@ -1613,6 +1599,8 @@ fn remove_account_and_delete_space_prevent_replay_and_isolate_others() {
 
     let mut rebuilt = mirror.rebuild(RegistrationPolicy::default());
     assert_eq!(rebuilt.register(list1, 6).outcome, RegisterOutcome::Refused);
+    // The server stopped before it had deleted the pieces, and goes on after the start.
+    assert_eq!(rebuilt.tidy(9).len(), 1);
     assert_eq!(rebuilt.total_bytes_used(), b"team2".len() as u64);
     assert_eq!(
         rebuilt

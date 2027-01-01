@@ -32,6 +32,10 @@ const MAX_BATCH_COMMANDS: usize = 64;
 /// Maximum combined piece payload bytes batched into a single `fdb` commit transaction.
 const MAX_BATCH_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 
+/// So many pieces that nobody waits for any more are deleted with each batch. That takes a few
+/// milliseconds, and the calls that have arrived meanwhile come next.
+const MAX_BATCH_LEFTOVERS: usize = 100;
+
 /// Current wall-clock time in milliseconds since UNIX epoch.
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -878,21 +882,27 @@ fn run_writer_loop(
 
     loop {
         let first = match deferred.pop_front() {
-            Some(cmd) => cmd,
+            Some(cmd) => Some(cmd),
+            // Nobody has to wait for anything, so there is time to delete more.
+            None if shelf.has_leftovers() => match rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            },
             None => match rx.blocking_recv() {
-                Some(cmd) => cmd,
+                Some(cmd) => Some(cmd),
                 None => break,
             },
         };
 
         // Drain all currently queued commands so concurrent Puts share a single fdb transaction!
         let mut raw_batch = Vec::with_capacity(MAX_BATCH_COMMANDS);
-        let mut batch_payload_bytes = cmd_payload_bytes(&first);
+        let mut batch_payload_bytes = first.as_ref().map_or(0, cmd_payload_bytes);
         let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
 
-        if let EngineCmd::Shutdown { reply } = first {
+        if let Some(EngineCmd::Shutdown { reply }) = first {
             shutdown_reply = Some(reply);
-        } else {
+        } else if let Some(first) = first {
             raw_batch.push(first);
             while raw_batch.len() < MAX_BATCH_COMMANDS
                 && batch_payload_bytes < MAX_BATCH_PAYLOAD_BYTES
@@ -1126,6 +1136,8 @@ fn run_writer_loop(
                 }
             }
         }
+
+        batch_disk_ops.extend(shelf.tidy(MAX_BATCH_LEFTOVERS));
 
         // COMMIT POINT: commit all DiskOps of the entire batch in ONE durable fdb transaction
         // BEFORE sending a single `Ok`, `News`, or key eviction!

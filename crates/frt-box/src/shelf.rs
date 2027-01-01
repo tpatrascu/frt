@@ -319,6 +319,35 @@ impl TagEntry {
         self.done.values().copied().min().unwrap_or(0)
     }
 
+    /// The first pieces that nobody waits for any more: those for `device`, or those for all.
+    fn leftovers(&self, device: Option<ConnectionKey>, most: usize) -> Vec<PieceId> {
+        match device {
+            None => {
+                let end = if self.retired {
+                    u64::MAX
+                } else {
+                    self.done_by_all()
+                };
+                let pieces = self.for_all.range(..=end);
+                pieces.take(most).map(|(_, &pid)| pid).collect()
+            }
+            Some(device) => {
+                let end = if self.keys.contains(&device) {
+                    self.done.get(&device).copied().unwrap_or(0)
+                } else {
+                    u64::MAX
+                };
+                let pieces = self.for_one.range((device, 0)..=(device, end));
+                pieces.take(most).map(|(_, &pid)| pid).collect()
+            }
+        }
+    }
+
+    /// The devices that single pieces are for.
+    fn targets(&self) -> BTreeSet<ConnectionKey> {
+        self.for_one.keys().map(|&(device, _)| device).collect()
+    }
+
     fn index(&mut self, position: u64, pid: PieceId) -> bool {
         self.newest = self.newest.max(position);
         match pid.stream.kind {
@@ -382,6 +411,9 @@ pub struct Shelf {
     expiry_index: BTreeSet<(u64, u64, PieceId)>,
     /// Global `(expires_at_ms, SpaceTag)` index for superseded tag expiry.
     tag_expiry_index: BTreeSet<(u64, SpaceTag)>,
+    /// Where pieces may be that nobody waits for any more: those of a tag for all devices, or those
+    /// for one. [`Shelf::tidy`] deletes them.
+    leftovers: BTreeSet<(SpaceTag, Option<ConnectionKey>)>,
     /// Reference count of non-retired tags authorizing each connection key.
     key_refcounts: BTreeMap<ConnectionKey, u32>,
     /// Per-IP hourly signup buckets for `CreateAccount`.
@@ -406,6 +438,7 @@ impl Shelf {
             tags: BTreeMap::new(),
             expiry_index: BTreeSet::new(),
             tag_expiry_index: BTreeSet::new(),
+            leftovers: BTreeSet::new(),
             key_refcounts: BTreeMap::new(),
             ip_signup_buckets: BTreeMap::new(),
         }
@@ -564,9 +597,6 @@ impl Shelf {
             let Some(tag_entry) = shelf.tags.get(&rec.tag) else {
                 return Err(ShelfLoadError::UnknownSpaceTag);
             };
-            if tag_entry.retired {
-                return Err(ShelfLoadError::InvalidRecord);
-            }
             let space_id = tag_entry.space_id;
             let account = tag_entry.account;
             let piece_len = rec.bytes.len() as u64;
@@ -638,6 +668,13 @@ impl Shelf {
             tag_entry.newest = tag_entry.newest.max(rec.position);
         }
 
+        // The server may have stopped before it had deleted everything.
+        let tags: Vec<SpaceTag> = shelf.tags.keys().copied().collect();
+        for tag in tags {
+            let targets = shelf.tags[&tag].targets();
+            shelf.note_leftovers(tag, targets);
+        }
+
         Ok(shelf)
     }
 
@@ -706,6 +743,10 @@ impl Shelf {
 
         let space_limit = limits.effective_space_bytes();
         let account_limit = limits.max_bytes;
+        self.remove_leftovers_while(key, &mut disk_ops, |shelf, space_id| {
+            shelf.spaces[&space_id].bytes_used > space_limit
+                || shelf.accounts[&key].bytes_used > account_limit
+        });
         let space_ids: Vec<u64> = self
             .spaces
             .iter()
@@ -1189,6 +1230,16 @@ impl Shelf {
             };
         }
 
+        // What nobody waits for any more must not get in the way of a new piece.
+        self.remove_leftovers_at(req.tag, req.stream, req.number, &mut disk_ops);
+        self.remove_leftovers_while(account, &mut disk_ops, |shelf, of| {
+            let space = &shelf.spaces[&space_id];
+            let is_full = space.bytes_used.saturating_add(piece_len) > space_limit
+                || space.stream_count >= limits.max_streams_per_space;
+            (of == space_id && is_full)
+                || (shelf.accounts[&account].bytes_used).saturating_add(piece_len) > account_limit
+        });
+
         // Check for identical duplicate (idempotent retry / peer deduplication).
         if self.has_identical_variant(req.tag, req.stream, req.number, &req.bytes) {
             return PutResult {
@@ -1476,7 +1527,7 @@ impl Shelf {
     }
 
     /// Handle `Done(tag, position)` from an authenticated device `caller`: it has everything up to
-    /// `position`. Deletes what nobody waits for any more.
+    /// `position`. [`Shelf::tidy`] deletes what nobody waits for any more.
     pub fn done(
         &mut self,
         caller: ConnectionKey,
@@ -1512,15 +1563,7 @@ impl Shelf {
                 device: caller,
                 position: req.position,
             }));
-            let own: Vec<PieceId> = tag_entry
-                .for_one
-                .range((caller, 0)..=(caller, req.position))
-                .map(|(_, &pid)| pid)
-                .collect();
-            for pid in own {
-                self.remove_variant(pid, &mut disk_ops);
-            }
-            self.remove_done_by_all(req.tag, &mut disk_ops);
+            self.note_leftovers(req.tag, [caller]);
         }
 
         CallResult {
@@ -1603,6 +1646,7 @@ impl Shelf {
                 if self.accounts[&list.account].active_spaces >= limits.max_spaces {
                     return RegisterOutcome::LimitReached;
                 }
+                self.tidy_tag(list.tag, disk_ops);
                 let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
                 for &k in &new_keys {
                     self.inc_key_ref(k);
@@ -1793,6 +1837,9 @@ impl Shelf {
         let added: Vec<ConnectionKey> = new_keys.difference(&old_keys).copied().collect();
         let removed: Vec<ConnectionKey> = old_keys.difference(new_keys).copied().collect();
 
+        if !added.is_empty() {
+            self.tidy_tag(tag, disk_ops);
+        }
         for k in added {
             self.inc_key_ref(k);
         }
@@ -1897,7 +1944,8 @@ impl Shelf {
         }
     }
 
-    /// Forget what `removed` devices have confirmed, and delete the pieces that waited only for them.
+    /// Forget what `removed` devices have confirmed. Nobody waits any more for the pieces that waited
+    /// only for them.
     fn cleanup_after_removed_keys(
         &mut self,
         tag: SpaceTag,
@@ -1905,25 +1953,134 @@ impl Shelf {
         disk_ops: &mut Vec<DiskOp>,
     ) {
         let tag_entry = self.tags.get_mut(&tag).unwrap();
-        let mut to_delete = Vec::new();
         for &device in removed {
             if tag_entry.done.remove(&device).is_some() {
                 disk_ops.push(DiskOp::DeleteDone { tag, device });
             }
-            let own = tag_entry.for_one.range((device, 0)..=(device, u64::MAX));
-            to_delete.extend(own.map(|(_, &pid)| pid));
         }
-        for pid in to_delete {
-            self.remove_variant(pid, disk_ops);
-        }
-        self.remove_done_by_all(tag, disk_ops);
+        self.note_leftovers(tag, removed.iter().copied());
     }
 
-    fn remove_done_by_all(&mut self, tag: SpaceTag, disk_ops: &mut Vec<DiskOp>) {
+    // -------------------------------------------------------------------------
+    // Pieces that nobody waits for any more
+    // -------------------------------------------------------------------------
+
+    /// Remember which pieces of a tag can go: those for all, and those for each of `devices`.
+    fn note_leftovers(&mut self, tag: SpaceTag, devices: impl IntoIterator<Item = ConnectionKey>) {
         let tag_entry = &self.tags[&tag];
-        let done = tag_entry.done_by_all();
-        let to_delete: Vec<PieceId> = tag_entry.for_all.range(..=done).map(|(_, &p)| p).collect();
-        for pid in to_delete {
+        for device in devices.into_iter().map(Some).chain([None]) {
+            if !tag_entry.leftovers(device, 1).is_empty() {
+                self.leftovers.insert((tag, device));
+            }
+        }
+    }
+
+    /// Whether [`Shelf::tidy`] has something to do.
+    pub fn has_leftovers(&self) -> bool {
+        !self.leftovers.is_empty()
+    }
+
+    /// Delete at most so many pieces that nobody waits for any more.
+    ///
+    /// One confirmation can be the last one for a million pieces. If they all went at once, nobody
+    /// else would be served meanwhile.
+    pub fn tidy(&mut self, most: usize) -> Vec<DiskOp> {
+        let mut disk_ops = Vec::new();
+        while let Some(&(tag, device)) = self.leftovers.first()
+            && disk_ops.len() < most
+        {
+            self.tidy_one(tag, device, most - disk_ops.len(), &mut disk_ops);
+        }
+        disk_ops
+    }
+
+    fn tidy_one(
+        &mut self,
+        tag: SpaceTag,
+        device: Option<ConnectionKey>,
+        most: usize,
+        disk_ops: &mut Vec<DiskOp>,
+    ) {
+        let of = |shelf: &Self, most| {
+            let tag_entry = shelf.tags.get(&tag);
+            tag_entry.map_or(vec![], |entry| entry.leftovers(device, most))
+        };
+        for pid in of(self, most) {
+            self.remove_variant(pid, disk_ops);
+        }
+        if of(self, 1).is_empty() {
+            self.leftovers.remove(&(tag, device));
+        }
+    }
+
+    /// Before a tag gets new keys. Otherwise the pieces would wait again, for the new devices.
+    fn tidy_tag(&mut self, tag: SpaceTag, disk_ops: &mut Vec<DiskOp>) {
+        let of_tag = (self.leftovers.iter()).filter(|(of, _)| *of == tag);
+        let of_tag: Vec<_> = of_tag.map(|&(_, device)| device).collect();
+        for device in of_tag {
+            self.tidy_one(tag, device, usize::MAX, disk_ops);
+        }
+    }
+
+    /// Delete leftovers of an account while `needed`, which gets the space of the next one.
+    fn remove_leftovers_while(
+        &mut self,
+        account: AccountKey,
+        disk_ops: &mut Vec<DiskOp>,
+        needed: impl Fn(&Self, u64) -> bool,
+    ) {
+        if self.leftovers.is_empty() {
+            return;
+        }
+        let of_account = self.leftovers.iter().filter_map(|&(tag, device)| {
+            let tag_entry = self.tags.get(&tag)?;
+            (tag_entry.account == account).then_some((tag, device, tag_entry.space_id))
+        });
+        let of_account: Vec<_> = of_account.collect();
+        for (tag, device, space_id) in of_account {
+            while self.leftovers.contains(&(tag, device)) && needed(self, space_id) {
+                self.tidy_one(tag, device, 1, disk_ops);
+            }
+        }
+    }
+
+    /// Delete the leftovers that a new piece would meet in its stream.
+    fn remove_leftovers_at(
+        &mut self,
+        tag: SpaceTag,
+        stream: StreamRef,
+        number: u64,
+        disk_ops: &mut Vec<DiskOp>,
+    ) {
+        let device = stream.kind.recipient();
+        if !self.leftovers.contains(&(tag, device)) {
+            return;
+        }
+        let tag_entry = &self.tags[&tag];
+        let end = match device {
+            Some(device) => tag_entry.done.get(&device).copied().unwrap_or(0),
+            None => tag_entry.done_by_all(),
+        };
+        let Some(stream_entry) = tag_entry.streams.get(&stream) else {
+            return;
+        };
+        let numbers = match stream.kind {
+            StreamKind::Latest => 0..=u64::MAX,
+            StreamKind::Numbered | StreamKind::ForDevice(_) => number..=number,
+        };
+        let mut gone = Vec::new();
+        for (&number, variants) in stream_entry.pieces.range(numbers) {
+            for v in variants.iter().filter(|v| v.position <= end) {
+                let sender = v.sender;
+                gone.push(PieceId {
+                    tag,
+                    stream,
+                    number,
+                    sender,
+                });
+            }
+        }
+        for pid in gone {
             self.remove_variant(pid, disk_ops);
         }
     }
@@ -1935,10 +2092,6 @@ impl Shelf {
         disk_ops: &mut Vec<DiskOp>,
         disconnected_keys: &mut Vec<ConnectionKey>,
     ) {
-        let piece_ids = self.collect_tag_piece_ids(tag);
-        for pid in piece_ids {
-            self.remove_variant(pid, disk_ops);
-        }
         let (old_keys, old_exp, record) = {
             let entry = self.tags.get_mut(&tag).unwrap();
             for device in std::mem::take(&mut entry.done).into_keys() {
@@ -1964,6 +2117,8 @@ impl Shelf {
             }
         }
         disk_ops.push(DiskOp::PutSpace(record));
+        let targets = self.tags[&tag].targets();
+        self.note_leftovers(tag, targets);
     }
 
     fn expire_inner(
@@ -2209,23 +2364,26 @@ impl Shelf {
             assert_eq!(tag_entry.tag, tag);
             if tag_entry.retired {
                 assert!(tag_entry.keys.is_empty());
-                assert!(tag_entry.streams.is_empty());
                 assert!(tag_entry.expires_at_ms.is_none());
                 assert!(tag_entry.done.is_empty());
-                assert!(tag_entry.for_all.is_empty() && tag_entry.for_one.is_empty());
-                continue;
             }
             for (device, &done) in &tag_entry.done {
                 assert!(tag_entry.keys.contains(device));
                 assert!(done > 0 && done <= tag_entry.newest);
             }
-            let done_by_all = tag_entry.done_by_all();
+            for device in tag_entry.targets().into_iter().map(Some).chain([None]) {
+                assert!(
+                    tag_entry.leftovers(device, 1).is_empty()
+                        || self.leftovers.contains(&(tag, device)),
+                    "a piece that nobody waits for stays"
+                );
+            }
             let mut expected_for_all = BTreeMap::new();
             let mut expected_for_one = BTreeMap::new();
             for &k in &tag_entry.keys {
                 *expected_refcounts.entry(k).or_insert(0) += 1;
             }
-            if tag_entry.replaced_by.is_some() {
+            if tag_entry.replaced_by.is_some() && !tag_entry.retired {
                 let exp = tag_entry.expires_at_ms.expect("superseded tag has expiry");
                 expected_tag_expiry.insert((exp, tag));
             }
@@ -2265,11 +2423,8 @@ impl Shelf {
                         expected_expiry.insert((v.stored_at_ms, v.insert_seq, pid));
                         assert!(v.position > 0 && v.position <= tag_entry.newest);
                         if let StreamKind::ForDevice(target) = stream.kind {
-                            let done = tag_entry.done.get(&target).copied().unwrap_or(0);
-                            assert!(v.position > done, "a piece nobody waits for");
                             expected_for_one.insert((target, v.position), pid);
                         } else {
-                            assert!(v.position > done_by_all, "a piece nobody waits for");
                             expected_for_all.insert(v.position, pid);
                         }
                     }
@@ -2425,7 +2580,9 @@ mod tests {
         assert_eq!(shelf.done(bob, done(2), 103).outcome, DoneOutcome::Refused);
         assert_eq!(shelf.done(bob, done(1), 103).outcome, DoneOutcome::Ok);
         assert_eq!(shelf.total_bytes_used(), 8, "Ana has not confirmed");
+        assert!(shelf.tidy(9).is_empty());
         assert_eq!(shelf.done(ana, done(1), 103).outcome, DoneOutcome::Ok);
+        assert_eq!(shelf.tidy(9).len(), 1);
         assert_eq!(shelf.total_bytes_used(), 0);
         assert_eq!(
             shelf
@@ -2467,8 +2624,10 @@ mod tests {
         assert_eq!(shelf.register(with_bob, 5).outcome, RegisterOutcome::Ok);
 
         assert_eq!(shelf.done(ana, done(2), 6).outcome, DoneOutcome::Ok);
+        shelf.tidy(9);
         assert_eq!(shelf.total_pieces(), 2, "Bob needs both");
         assert_eq!(shelf.done(bob, done(2), 7).outcome, DoneOutcome::Ok);
+        shelf.tidy(9);
         assert_eq!(shelf.total_pieces(), 0);
         shelf.assert_invariants();
     }
@@ -2491,8 +2650,98 @@ mod tests {
         for device in [ana, bob] {
             assert_eq!(shelf.done(device, done(1), 2).outcome, DoneOutcome::Ok);
         }
+        shelf.tidy(9);
         assert_eq!(shelf.total_pieces(), 1, "the second one still waits");
         shelf.assert_invariants();
+    }
+
+    #[test]
+    fn many_pieces_go_in_portions_and_never_come_back() {
+        let (mut shelf, account, ana, bob, tag) = setup_two_devices();
+        let eva = key(30);
+        let log = StreamRef::numbered(StreamId::derive(tag, "log", &[1]));
+        let wrap = StreamRef::for_device(StreamId::derive(tag, "wrap", &[1]), bob);
+        let put = |stream, number| PutRequest {
+            tag,
+            stream,
+            number,
+            bytes: vec![number as u8; 10],
+        };
+        let fill = |shelf: &mut Shelf| {
+            for number in 1..=10 {
+                let stream = if number <= 7 { log } else { wrap };
+                let outcome = shelf.put(ana, put(stream, number), 1).outcome;
+                assert_eq!(outcome, PutOutcome::Ok);
+            }
+        };
+        fill(&mut shelf);
+        let done = |position| DoneRequest { tag, position };
+        assert_eq!(shelf.done(ana, done(10), 2).outcome, DoneOutcome::Ok);
+        assert!(!shelf.has_leftovers());
+        let last = shelf.done(bob, done(10), 2);
+        assert_eq!(last.outcome, DoneOutcome::Ok);
+        assert_eq!(last.disk_ops.len(), 1, "only the confirmation itself");
+        for left in [6, 2] {
+            assert_eq!(shelf.tidy(4).len(), 4);
+            assert_eq!(shelf.total_pieces(), left);
+            assert!(shelf.has_leftovers());
+            shelf.assert_invariants();
+        }
+
+        // Eva was not there then, so she gets nothing of it.
+        let lists = |number, keys| SpaceList::sign(&account, tag, number, keys, None).unwrap();
+        let with_eva = lists(2, vec![ana, bob, eva]);
+        assert_eq!(shelf.register(with_eva, 3).outcome, RegisterOutcome::Ok);
+        assert_eq!(shelf.total_pieces(), 0);
+
+        // The space is deleted, and then registered again.
+        fill(&mut shelf);
+        assert_eq!(
+            shelf.register(lists(3, vec![]), 4).outcome,
+            RegisterOutcome::Ok
+        );
+        assert_eq!(shelf.total_pieces(), 10);
+        assert_eq!(shelf.tidy(4).len(), 4);
+        shelf.assert_invariants();
+        let again = lists(4, vec![ana, bob]);
+        assert_eq!(shelf.register(again, 5).outcome, RegisterOutcome::Ok);
+        assert_eq!(shelf.total_pieces(), 0);
+        shelf.tidy(4);
+        assert!(!shelf.has_leftovers());
+        shelf.assert_invariants();
+    }
+
+    #[test]
+    fn a_piece_that_nobody_waits_for_does_not_block_its_place() {
+        let (mut shelf, _, ana, bob, tag) = setup_two_devices();
+        let log = StreamRef::numbered(StreamId::derive(tag, "log", &[1]));
+        let latest = StreamRef::latest(StreamId::derive(tag, "contacts", &[1]));
+        for (stream, before, after) in [(log, 5, 5), (latest, 9, 3)] {
+            let put = |number, byte| PutRequest {
+                tag,
+                stream,
+                number,
+                bytes: vec![byte; 10],
+            };
+            let position = shelf
+                .put(ana, put(before, 1), 1)
+                .notify
+                .unwrap()
+                .item
+                .position;
+            for device in [ana, bob] {
+                let done = shelf.done(device, DoneRequest { tag, position }, 2);
+                assert_eq!(done.outcome, DoneOutcome::Ok);
+            }
+            // The server had no time yet to delete it.
+            assert!(shelf.has_leftovers());
+            let again = shelf.put(ana, put(after, 2), 3);
+            assert_eq!(again.outcome, PutOutcome::Ok);
+            assert_eq!(again.notify.unwrap().item.position, position + 1);
+            shelf.tidy(9);
+            assert_eq!(shelf.total_pieces(), 1, "only the new one");
+            shelf.assert_invariants();
+        }
     }
 
     #[test]
@@ -2703,7 +2952,8 @@ mod tests {
         assert_eq!(reg.disconnected_keys, vec![bob]);
         assert!(!shelf.is_key_registered(bob));
 
-        // Piece 1 (only waiting on Bob) and wrap_bob were deleted immediately; wrap_eva remains.
+        // Nobody waits for piece 1 (only waiting on Bob) and wrap_bob; wrap_eva remains.
+        assert_eq!(shelf.tidy(9).len(), 2);
         assert_eq!(shelf.total_bytes_used(), b"sealed-key-for-eva".len() as u64);
 
         // Bob gets Unknown on BOTH tags immediately.
@@ -2752,6 +3002,7 @@ mod tests {
                 .outcome,
             DoneOutcome::Ok
         );
+        shelf.tidy(9);
         assert_eq!(shelf.total_bytes_used(), 0);
 
         // Once Eva contacts tag2, Eva transitions off tag1 and tag1 becomes Unknown for Eva.

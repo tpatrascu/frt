@@ -181,13 +181,13 @@ What a flood costs on a real server, with the clients on other computers, remain
 | 1,000,000 damaged messages, with the new calls | Pass |
 | Planted mistakes, seven in copies of their own | All found by the random runs. Two of them only with the 100,000 runs, not with the 500 of a debug build: a second content that nobody is told about, and a removed device that stays connected. Both now have a test of their own |
 | `frt-box` and `frt-server` tests, `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Pass, and both still without `frt-box` |
-| Workspace tests, 2,000 `world` runs | Workspace: all pass, except 4 tests of `frt-broker` and `frt-store` that only pass alone, see below. **`world` fails with seed 1945,** see below. The other 1,999 pass |
+| Workspace tests, 2,000 `world` runs | Workspace: all pass, except 4 tests of `frt-broker` and `frt-store` that only pass alone, see below. `world` failed with seed 1945, which is [fixed](#exit-check-b2) meanwhile. The other 1,999 passed |
 
 **The random runs were too weak at first.** They found three of the seven mistakes. The clock jumped so often that pieces expired before anybody confirmed them, and the devices asked with `List` so often that it hid what was missing in the news. Half of the runs now have a small team that gets to confirm.
 
 **Another account on a busy computer.** An earlier run, while another program was compiling, gave +24.6%: 14.3 ms instead of 11.5 ms. With five copies of the test at once, it was +54% to +320%. With only two processors for the server, it was +6% and +19%, always less than 2 ms. The server has to encrypt 1,000 messages for each change, and that takes processor time from the others. Waking the devices in portions of 50 did not clearly help (+17% and +37% with two processors), so it is not built in. The test accepts 10% or 5 ms, whichever is more.
 
-**Seed 1945 of `world`** fails every time: a device that is invited twice and then joins does not get the log. B2 changes nothing that the simulator uses, so `main` has the same mistake. It belongs to the synchronization, not to the server. To repeat it: `cargo run --locked --release -p frt-sim -- --test world --store memory --runs 1 --seed 1945`
+**Seed 1945 of `world`** failed every time, with and without B2. It is fixed in `frt-sync`. Two devices asked each other for the same name again and again: the one that had joined with a copy could not give the other one the entry that it lacked, and each question overtook the answer to the one before. After some hundred messages, the limit against floods dropped the others too, so entries were missing. Now a partner is asked for the same names at most once per second.
 
 **Four tests outside the server** failed in the run of the whole workspace. B2 changes nothing that they use. All of them pass alone:
 
@@ -199,8 +199,28 @@ What a flood costs on a real server, with the clients on other computers, remain
 
 ### For the next phases (B2)
 
-- **Before teams share a server: one `Done` can stop it for a while.** If one device of a busy team was away and comes back, its `Done` deletes everything that waited only for it, in one step. That took 21 ms for 1,000 pieces, 0.3 s for 10,000 and 1.0 s for 50,000, and nobody else is served meanwhile. A full space of 1 GB in pieces of 1 KB would need about 20 s. Before B2 it was the same, per stream. Deleting in portions would solve it.
+- **Done: [pieces are deleted in portions](#deleting-in-portions).** Before, one `Done` could stop the server for a while.
+- **Before teams share a server: news without contents bring the flood of calls back.** This is [F-001 of the audit](../reviews/7489f99/AUDIT_REPORT.md), and it also happens without an attack. An account may send 15 MB of news at once, which is 15 changes of 1 KB for 1,000 devices. If the server stands still for longer than about 1.5 s, more than that go out at once. So they come without contents, each device fetches them, and calls are refused. Two of four runs of `tests/large_team.rs` failed like that while other programs kept the disk busy. Stopping the server for 2.5 s on purpose has the same effect, with and without [portions](#deleting-in-portions). The audit proposes that the news wait instead, until there is traffic again.
 - **Open:** the long random runs of `frt-sim`. The user decides when they run.
 - **C: `first_confirm_ms` and `CONFIRM_EVERY_MS`** say when a device confirms. It never saves a position, and begins each connection with `List`. After `Behind`, it asks with `List` again.
 - **C: a device that takes itself off a list,** or removes its space, is disconnected at once, see the notes of E.
 - **G:** everything here was measured over loopback, on a computer with 14 processors. Measure the other account on the small computer, while a team of 1,000 is busy.
+
+### Deleting in portions
+
+**Built** on 2027-01-01, after B2. A `Done` only saves the confirmation. `Shelf::tidy` deletes what nobody waits for any more, 100 pieces with each batch, and more as long as nobody calls. The same holds for a device that is taken off a list, and for a space or an old tag that is deleted.
+
+| 50,000 pieces of 1 KB wait for one `Done` (`tests/many_leftovers.rs`, release build) | In one step | Portions of 250 | Portions of 100 |
+| --- | --- | --- | --- |
+| The `Done` is answered after | 0.86 to 0.94 s | 13 ms | 5 to 9 ms |
+| Until all pieces are gone | 0.86 to 0.95 s | 1.9 s | 1.9 to 3.0 s |
+| Somebody else who writes meanwhile waits | Until all are gone | 18 ms, at most 32 ms | 7 to 11 ms, at most 19 ms (once 179 ms, with other programs running) |
+
+Alone, somebody else waits 3 to 6 ms.
+
+- **If the server stops in between,** it finds the rest again when it starts.
+- **If the storage is full,** these pieces go first. Otherwise a new piece could push out one that somebody still needs.
+- **Before a list gets new devices, or a deleted space is registered again,** the rest goes in one step. Otherwise the new devices would get pieces that were gone already. This is rare, but takes as long as before.
+- **Still in one step:** removing an account, lowering its limits, and pieces that expire after 30 days. Pieces expire one after the other, as they came. The other two are done by whoever runs the server.
+
+100,000 random runs pass. In them, the server now deletes in portions of any size at any moment, and a `Done` or a `List` may delete nothing but what has expired. Of eight planted mistakes, the tests found seven, and now find all.

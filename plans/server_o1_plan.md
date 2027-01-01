@@ -229,7 +229,7 @@ Before C, because C builds on these calls. It changes `frt-box` and `frt-server`
    - The bytes are read once and shared by all connections, not copied 1,000 times.
    - The traffic counts for the account. If its share is used up, `News` comes without bytes.
    - Whoever falls behind by more than 1,000 pieces gets no more news until the next `List`. So the memory per connection stays limited.
-4. **`Done` with a position.** The server remembers one number per tag and device, in a table of its own, and no longer a list per piece. A piece goes when the smallest number of all keys on the list has reached it. Pieces for one device wait only for that one.
+4. **`Done` with a position.** The server remembers one number per tag and device, in a table of its own, and no longer a list per piece. A piece can go when the smallest number of all keys on the list has reached it. One `Done` can be the last one for a million pieces, so the server deletes them in portions of 100, with the calls of others in between. Pieces for one device wait only for that one.
    - A position above the newest one is refused.
    - A device never saves positions. Each connection begins with `List`, so a server that was set back to an old state does no harm.
    - A second content for the same number has a position of its own. So a `Done` for the first one never deletes the second one.
@@ -367,7 +367,6 @@ cargo run --locked --release -p frt-sim -- --test mailbox --runs 2000     # from
 | --- | --- | --- |
 | People expect that Bob sees everything, and the home is a closed laptop | After O1 | Say so in the interface, suggest a computer that is usually on (Y4 has `suggested_home`), and do O2 soon |
 | Direct connections fail with the address from our server | D | iroh's way with a certificate. Otherwise the relay, which costs traffic |
-| The last absent device of a busy team comes back, and its one `Done` deletes everything that waited only for it. Nobody else is served meanwhile: 1 s for 50,000 pieces, so about 20 s for a full space of small ones ([measured](server_o1_results.md#for-the-next-phases-b2)) | B2, before teams share a server | Delete in portions of 1,000, with the calls of others in between |
 | Devices get a change twice, directly and with the news | B2, C | At most 10 MB per second for a team of 1,000. If that is too much in G, a device can ask for news without bytes |
 | A new version of iroh changes the relay | Later | Fixed to one version, all of it in `relay.rs` and `node.rs` |
 | 386 packages on a computer that is reachable from everywhere | B | Sandbox, no secrets on the server except its own key, `cargo audit` before each release |
