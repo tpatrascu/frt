@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 use crate::apply::{Outcome, Reason, Refusal, apply_change};
 use crate::change::Change;
 use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag, space_tag};
-use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem};
+use crate::envelope::{Envelope, HomeCheckpoint, MAX_ORDER_BATCH_BYTES, OrderBatch, OrderedItem};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role, SignedGovOp, SpaceMembers};
 use crate::hash::{LtHash16, after_entry};
@@ -620,6 +620,7 @@ impl Member<'_> {
             ..Records::default()
         };
         let mut ordered_items = Vec::new();
+        let mut batch_bytes = OrderBatch::EMPTY_LEN;
         let mut number = last_seen;
         let mut stop_batch = false;
 
@@ -630,6 +631,11 @@ impl Member<'_> {
             let env_end = env.number + u64::from(env.count) - 1;
             if env_end <= number {
                 continue;
+            }
+            // A batch has a limited size. What does not fit comes into the next one.
+            batch_bytes += OrderedItem::len_with(env);
+            if !ordered_items.is_empty() && batch_bytes > MAX_ORDER_BATCH_BYTES {
+                break;
             }
             let start_idx = usize::try_from(number + 1 - env.number)
                 .map_err(|_| Error::Bug("envelope start index overflow".into()))?;

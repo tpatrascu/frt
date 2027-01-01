@@ -10,7 +10,9 @@ use crate::contact::Contact;
 use crate::crypto::{
     ConnectionKey, DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag, space_tag,
 };
-use crate::envelope::{Envelope, HomeCheckpoint, OrderBatch, OrderedItem, WrappedKey};
+use crate::envelope::{
+    Envelope, HomeCheckpoint, MAX_ORDER_BATCH_BYTES, OrderBatch, OrderedItem, WrappedKey,
+};
 use crate::errors::{Error, Result, Stop};
 use crate::exchange::{Handled, Outgoing, Session};
 use crate::governance::{DeviceRecord, GovOp, LogPayload, Role, SignedGovOp};
@@ -512,6 +514,48 @@ fn a_message_has_a_limited_size() {
     assert_eq!(most, MESSAGE_LIMIT.count);
     assert!(portions > 6);
     world.assert_equal(2 * (count + 4));
+}
+
+/// Two envelopes fit into one message, but not into one batch of the home. What it orders must be
+/// readable for everybody who comes later.
+#[test]
+fn envelopes_that_do_not_fit_into_one_batch_are_ordered_in_two() {
+    let (home, ana, bob) = (dev_home(), dev_ana(), dev_bob());
+    let schema = schema();
+    for lengths in [[400_000, 3_999_000], [3_999_000, 400_000]] {
+        let mut world = in_memory(&schema);
+        let key = epoch1_key();
+        let mut envelopes = Vec::new();
+        for (number, length) in (1..).zip(lengths) {
+            let note = [(NOTE, text(&"x".repeat(length)))];
+            let steps = vec![insert(number, &format!("n{number}")), update(number, &note)];
+            let item = LogPayload::Data(change(steps)).encode();
+            envelopes.push(Envelope::seal(7, 1, &key, &secret_of(ana), number, &[item]).unwrap());
+        }
+        let bytes: usize = envelopes.iter().map(OrderedItem::len_with).sum();
+        assert!(bytes > MAX_ORDER_BATCH_BYTES);
+        let changes = Message::Changes(Changes {
+            space_tag: space_tag(&key, 7),
+            envelopes,
+        });
+        let bytes = WireMessage::sign(&secret_of(ana), changes).encode();
+        let letter = Letter {
+            from: ana,
+            to: home,
+            bytes,
+        };
+        world.deliver(&letter).unwrap();
+        assert_eq!(world.meta(home).log_number, 2);
+
+        world.letters.clear();
+        world.connect(home, bob);
+        world.settle().unwrap();
+        assert_eq!(world.meta(bob).log_hash, world.meta(home).log_hash);
+        for id in [1, 2] {
+            assert!(world.row(bob, id).is_some());
+            assert_eq!(world.row(bob, id), world.row(home, id));
+        }
+    }
 }
 
 #[test]

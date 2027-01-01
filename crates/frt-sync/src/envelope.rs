@@ -32,7 +32,8 @@ pub const MAX_ENVELOPE_PLAINTEXT_BYTES: usize = MAX_CHANGE_BYTES + 65_536;
 pub const MAX_ENVELOPE_BODY_BYTES: usize = MAX_ENVELOPE_PLAINTEXT_BYTES + AEAD_TAG_LEN;
 /// Maximum ciphertext size of an HPKE-wrapped 32-byte epoch key (32 + 16 tag = 48 bytes).
 pub const EPOCH_KEY_CIPHERTEXT_LEN: usize = 32 + AEAD_TAG_LEN;
-/// Maximum total wire bytes for one [`OrderBatch`].
+/// Maximum total wire bytes for one [`OrderBatch`]. A single envelope always fits. Several of them may
+/// not, although they came in one message.
 pub const MAX_ORDER_BATCH_BYTES: usize = MAX_ENVELOPE_BODY_BYTES + 256 * 1024;
 
 /// A batch of 1..=500 encrypted payloads from one device, covered by one Ed25519 signature.
@@ -658,7 +659,12 @@ impl OrderedItem {
     }
 
     pub fn encoded_len(&self) -> usize {
-        4 + self.envelope.encoded_len() + 4 + 4
+        Self::len_with(&self.envelope)
+    }
+
+    /// Also a slice carries the whole envelope, because its author has signed all of it.
+    pub(crate) fn len_with(envelope: &Envelope) -> usize {
+        4 + envelope.encoded_len() + 4 + 4
     }
 
     pub fn write_to(&self, out: &mut Writer) {
@@ -699,6 +705,9 @@ pub struct OrderBatch {
 }
 
 impl OrderBatch {
+    /// Without any entries.
+    pub(crate) const EMPTY_LEN: usize = 4 + 32 + 8 + 8 + 32 + 32 + 4 + 64 + 64;
+
     fn signable_bytes(
         space: u64,
         space_tag: SpaceTag,
@@ -783,6 +792,11 @@ impl OrderBatch {
         if first_number == 0 || first_number.checked_add(total).is_none() {
             return Err(CryptoError::InvalidSignature);
         }
+        // Nobody could read it, and the log cannot be changed anymore.
+        let items: usize = entries.iter().map(OrderedItem::encoded_len).sum();
+        if Self::EMPTY_LEN + items > MAX_ORDER_BATCH_BYTES {
+            return Err(CryptoError::InvalidSignature);
+        }
         let body = Self::signable_bytes(
             space,
             space_tag,
@@ -851,12 +865,12 @@ impl OrderBatch {
 
     pub fn encoded_len(&self) -> usize {
         let items_len: usize = self.entries.iter().map(OrderedItem::encoded_len).sum();
-        4 + 32 + 8 + 8 + 32 + 32 + 4 + items_len + 64 + 64
+        Self::EMPTY_LEN + items_len
     }
 
     pub fn write_to(&self, out: &mut Writer) {
         let items_len: usize = self.entries.iter().map(OrderedItem::encoded_len).sum();
-        let content_len = 32 + 8 + 8 + 32 + 32 + 4 + items_len + 64 + 64;
+        let content_len = Self::EMPTY_LEN - 4 + items_len;
         out.length(content_len);
         out.bytes(&self.space_tag.0);
         out.long(self.term);
