@@ -493,6 +493,7 @@ impl Socket {
         msg.msg_control = cmsg_buf.0.as_mut_ptr().cast();
         msg.msg_controllen = space as _;
 
+        let mut was_reset = false;
         let n = loop {
             let rc =
                 unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
@@ -501,6 +502,12 @@ impl Socket {
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(libc::EAGAIN) => return Ok(RecvBorrow::WouldBlock),
+                    // The other side has closed without reading everything. Linux says so once,
+                    // before the messages that it had sent.
+                    Some(libc::ECONNRESET) if !was_reset => {
+                        was_reset = true;
+                        continue;
+                    }
                     Some(libc::ECONNRESET) => return Ok(RecvBorrow::Closed),
                     _ => return Err(RecvError::Io(err)),
                 }

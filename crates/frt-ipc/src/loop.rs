@@ -28,6 +28,10 @@ use crate::transport::{ClientStream, ClientTransport};
 
 /// How many frames of one channel are read before the others get their turn.
 pub const MAX_FRAMES_PER_ROUND: usize = 64;
+/// How long a service tries to send the last replies after it has closed a channel.
+const MAX_TIME_AFTER_CLOSE: Duration = Duration::from_secs(1);
+/// How many closed channels can wait for that at once.
+const MAX_CLOSING: usize = 64;
 
 const WAKE_TOKEN: u64 = 0;
 /// The handle of [`ServiceHandler::watched`].
@@ -97,10 +101,11 @@ impl Poller {
     }
 
     fn modify(&self, fd: RawFd, token: u64, want_out: bool) -> io::Result<()> {
-        let mut ev = libc::epoll_event {
-            events: events_mask(want_out),
-            u64: token,
-        };
+        self.set(fd, token, events_mask(want_out))
+    }
+
+    fn set(&self, fd: RawFd, token: u64, events: u32) -> io::Result<()> {
+        let mut ev = libc::epoll_event { events, u64: token };
         let rc =
             unsafe { libc::epoll_ctl(self.epfd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev) };
         if rc < 0 {
@@ -108,6 +113,11 @@ impl Poller {
         } else {
             Ok(())
         }
+    }
+
+    /// Wait only until something can be sent.
+    fn only_to_send(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.set(fd, token, libc::EPOLLOUT as u32)
     }
 
     fn remove(&self, fd: RawFd) {
@@ -395,6 +405,8 @@ impl ServiceShared {
 pub struct ServiceContext<'a> {
     poller: &'a Poller,
     channels: &'a mut HashMap<ChannelId, ServiceChannelEntry>,
+    /// Closed here, with replies that the other side has not taken yet, and until when they wait.
+    closing: &'a mut HashMap<ChannelId, (ServiceChannelEntry, Instant)>,
     closed_queue: &'a mut Vec<ChannelId>,
     shared: &'a Arc<ServiceShared>,
     config: ServiceConfig,
@@ -548,12 +560,25 @@ impl<'a> ServiceContext<'a> {
         }
     }
 
+    /// Nothing is read or sent on this channel anymore. Replies from before still go out, if the
+    /// other side takes them soon.
     pub fn close_channel(&mut self, channel: ChannelId) {
-        if let Some(mut entry) = self.channels.remove(&channel) {
-            self.poller.remove(entry.socket.as_raw_fd());
+        let Some(mut entry) = self.channels.remove(&channel) else {
+            return;
+        };
+        self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
+        self.closed_queue.push(channel);
+        let fd = entry.socket.as_raw_fd();
+        let _ = entry.state.flush_to_socket(&entry.socket);
+        if entry.state.has_pending_outbound()
+            && self.closing.len() < MAX_CLOSING
+            && self.poller.only_to_send(fd, channel.0).is_ok()
+        {
+            let until = Instant::now() + MAX_TIME_AFTER_CLOSE;
+            self.closing.insert(channel, (entry, until));
+        } else {
+            self.poller.remove(fd);
             entry.state.close(CloseReason::LocalClose);
-            self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
-            self.closed_queue.push(channel);
         }
     }
 
@@ -764,6 +789,7 @@ fn run_service_loop<H: ServiceHandler>(
     shared: Arc<ServiceShared>,
 ) {
     let mut channels: HashMap<ChannelId, ServiceChannelEntry> = HashMap::new();
+    let mut closing: HashMap<ChannelId, (ServiceChannelEntry, Instant)> = HashMap::new();
     let mut closed_queue: Vec<ChannelId> = Vec::new();
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     let mut recv_buf = vec![0u8; MAX_MESSAGE_BYTES];
@@ -776,6 +802,7 @@ fn run_service_loop<H: ServiceHandler>(
             ServiceContext {
                 poller: &poller,
                 channels: &mut channels,
+                closing: &mut closing,
                 closed_queue: &mut closed_queue,
                 shared: &shared,
                 config,
@@ -795,7 +822,8 @@ fn run_service_loop<H: ServiceHandler>(
             to_write = wait.to_write;
         }
         let deadlines = channels.values().filter_map(|e| e.state.next_deadline());
-        let nearest = deadlines.chain(wait.until).min();
+        let closings = closing.values().map(|(_, until)| *until);
+        let nearest = deadlines.chain(closings).chain(wait.until).min();
         // A channel that the handler has just closed is reported now, and not after the next event.
         let timeout_ms = if closed_queue.is_empty() {
             deadline_to_timeout_ms(nearest)
@@ -820,6 +848,17 @@ fn run_service_loop<H: ServiceHandler>(
             }
             let cid = ChannelId(ev.u64);
             let flags = ev.events as i32;
+
+            if let Some((entry, _)) = closing.get_mut(&cid) {
+                let is_over = entry.state.flush_to_socket(&entry.socket).is_err()
+                    || !entry.state.has_pending_outbound()
+                    || (flags & (libc::EPOLLHUP | libc::EPOLLERR)) != 0;
+                if is_over {
+                    poller.remove(entry.socket.as_raw_fd());
+                    closing.remove(&cid);
+                }
+                continue;
+            }
 
             // 1. Handle writability first if armed.
             if (flags & libc::EPOLLOUT) != 0 {
@@ -1018,6 +1057,13 @@ fn run_service_loop<H: ServiceHandler>(
 
         // 5. Expire any overdue call deadlines.
         let now = Instant::now();
+        closing.retain(|_, (entry, until)| {
+            let waits = *until > now;
+            if !waits {
+                poller.remove(entry.socket.as_raw_fd());
+            }
+            waits
+        });
         let expired_channels: Vec<(ChannelId, Vec<u32>)> = channels
             .iter_mut()
             .filter_map(|(&cid, entry)| {
@@ -1047,6 +1093,7 @@ fn run_service_loop<H: ServiceHandler>(
     let remaining: Vec<ChannelId> = channels.keys().copied().collect();
     for cid in remaining {
         if let Some(mut entry) = channels.remove(&cid) {
+            let _ = entry.state.flush_to_socket(&entry.socket);
             poller.remove(entry.socket.as_raw_fd());
             entry.state.close(CloseReason::LocalClose);
             shared.open_channels.fetch_sub(1, Ordering::Relaxed);
@@ -1398,7 +1445,7 @@ impl AppChannel {
     /// Whether calls can no longer work. It does not wait for the handshake.
     pub fn is_closed(&self) -> bool {
         let g = self.entry.lock().unwrap();
-        g.socket.is_none() || g.state.is_closed()
+        g.socket.is_none() || g.state.is_closed() || g.state.is_peer_gone()
     }
 
     /// Send a call and return at once. The caller asks for the reply when it suits, so that a user
@@ -1903,6 +1950,7 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                         }
                     }
                     AppCmd::CloseChannel(cid) => {
+                        flush_app_channel(&poller, &mut channels, cid);
                         close_app_channel(&poller, &mut channels, cid, CloseReason::LocalClose);
                     }
                     AppCmd::Shutdown => {
@@ -2426,5 +2474,136 @@ mod tests {
         let sent = flood.end();
         in_time.expect("the flood has kept the thread");
         assert!(sent > 1_000, "only {sent} frames were sent");
+    }
+
+    /// Counts calls and replies to them.
+    struct Count(Arc<AtomicUsize>);
+
+    impl ServiceHandler for Count {
+        fn on_call(
+            &mut self,
+            channel: ChannelId,
+            call: IncomingCall,
+            ctx: &mut ServiceContext<'_>,
+        ) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let _ = ctx.reply_final(channel, call.call_id, &call.payload, HandleSet::new());
+        }
+    }
+
+    #[test]
+    fn calls_right_before_the_peer_closes_are_still_heard() {
+        // The handle is added before or after the end, and the peer leaves something unread or not.
+        // With `is_slow`, the service has replies for it that the socket cannot take.
+        for case in 0..8 {
+            let (is_late, reads, is_slow) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+            let count = Arc::new(AtomicUsize::new(0));
+            let service =
+                ServiceLoop::spawn(ServiceConfig::new(1), Count(Arc::clone(&count))).unwrap();
+            let (srv, peer) = ChannelPair::service_to_app().unwrap();
+            let mut srv = Some(srv);
+            if !is_late {
+                service.add_channel(srv.take().unwrap(), ChannelMode::ServiceToApp);
+            }
+            say_hello(&peer);
+            let size = if is_slow && !is_late { 60_000 } else { 10 };
+            for call in 1..=3 {
+                let header = FrameHeader::call(0, call, 0, 0);
+                while peer.send_frame(header, &vec![7; size], &[]).is_err() {
+                    thread::yield_now();
+                }
+            }
+            if reads {
+                while !is_late && count.load(Ordering::Relaxed) < 3 {
+                    thread::yield_now();
+                }
+                while let Ok(crate::RecvOutcome::Frame(_)) = peer.recv_frame() {}
+            }
+            drop(peer);
+            if let Some(srv) = srv {
+                service.add_channel(srv, ChannelMode::ServiceToApp);
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            while service.open_channel_count() > 0 {
+                assert!(
+                    Instant::now() < until,
+                    "case {case}: the channel stays open"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(count.load(Ordering::Relaxed), 3, "case {case}");
+        }
+    }
+
+    #[test]
+    fn an_app_gets_the_last_reply_while_it_has_something_to_send() {
+        let (client, peer) = ChannelPair::service_to_app().unwrap();
+        let app = AppLoop::spawn(|| {}).unwrap();
+        let channel = app.add_channel(client, 1, ChannelMode::AppToService);
+        say_hello(&peer);
+        channel.wait_handshake().unwrap();
+        // The peer reads nothing, so most of the calls wait on this side.
+        let first = channel.start_unary(0, vec![], HandleSet::new()).unwrap();
+        for _ in 0..12 {
+            (channel.start_unary(0, vec![1; 60_000], HandleSet::new())).unwrap();
+        }
+        let last = FrameHeader::reply(0, 1, 0, FLAG_END);
+        peer.send_frame(last, b"last", &[]).unwrap();
+        drop(peer);
+        assert_eq!(first.wait().unwrap().0, b"last");
+    }
+
+    #[test]
+    fn replies_right_before_a_close_reach_a_slow_app() {
+        struct ReplyAndClose;
+        impl ServiceHandler for ReplyAndClose {
+            fn on_call(
+                &mut self,
+                channel: ChannelId,
+                call: IncomingCall,
+                ctx: &mut ServiceContext<'_>,
+            ) {
+                // Much more than the socket takes.
+                let payload = vec![call.call_id as u8; 60_000];
+                let sent = ctx.reply_final(channel, call.call_id, &payload, HandleSet::new());
+                assert_eq!(sent, Ok(true));
+                if call.call_id == 12 {
+                    ctx.close_channel(channel);
+                }
+            }
+        }
+        let service = ServiceLoop::spawn(ServiceConfig::new(1), ReplyAndClose).unwrap();
+        let open = |calls: u32| {
+            let (srv, peer) = ChannelPair::service_to_app().unwrap();
+            service.add_channel(srv, ChannelMode::ServiceToApp);
+            say_hello(&peer);
+            for call in 1..=calls {
+                peer.send_frame(FrameHeader::call(0, call, 0, 0), &[], &[])
+                    .unwrap();
+            }
+            let until = Instant::now() + Duration::from_secs(10);
+            while service.open_channel_count() > 0 {
+                assert!(Instant::now() < until, "the channel stays open");
+                thread::sleep(Duration::from_millis(1));
+            }
+            peer
+        };
+        let read = |peer: &Socket| {
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut replies = 0;
+            loop {
+                match peer.recv_frame().unwrap() {
+                    crate::RecvOutcome::Frame(it) => replies += usize::from(it.header.call > 0),
+                    crate::RecvOutcome::WouldBlock => thread::yield_now(),
+                    crate::RecvOutcome::Closed => return replies,
+                }
+                assert!(Instant::now() < until, "the socket stays open");
+            }
+        };
+        assert_eq!(read(&open(12)), 12);
+        // Who takes nothing does not hold the channel for long.
+        let frozen = open(12);
+        thread::sleep(MAX_TIME_AFTER_CLOSE + Duration::from_millis(200));
+        assert!(read(&frozen) < 12);
     }
 }

@@ -145,6 +145,8 @@ pub struct ChannelState {
     local_version: u16,
     peer_version: Option<u16>,
     closed: Option<CloseReason>,
+    /// The other side takes nothing anymore. What it has sent before can still be read.
+    is_peer_gone: bool,
     call_timeout: Duration,
     enforce_local_call_limit: bool,
 
@@ -176,6 +178,7 @@ impl ChannelState {
             local_version,
             peer_version: None,
             closed: None,
+            is_peer_gone: false,
             call_timeout: DEFAULT_CALL_TIMEOUT,
             enforce_local_call_limit: true,
             highest_seen_call: 0,
@@ -236,6 +239,19 @@ impl ChannelState {
 
     pub fn is_closed(&self) -> bool {
         self.closed.is_some()
+    }
+
+    /// Nothing that is sent arrives anymore, although the channel is open until all is read.
+    pub fn is_peer_gone(&self) -> bool {
+        self.is_peer_gone
+    }
+
+    /// Forget what waits to be sent, and go on reading.
+    fn peer_is_gone(&mut self) {
+        self.is_peer_gone = true;
+        self.outbound.clear();
+        self.outbound_bytes = 0;
+        self.outbound_handles = 0;
     }
 
     pub fn close_reason(&self) -> Option<CloseReason> {
@@ -533,7 +549,7 @@ impl ChannelState {
         payload: &[u8],
         handles: HandleSet,
     ) -> Result<u32, Error> {
-        if self.is_closed() {
+        if self.is_closed() || self.is_peer_gone {
             return Err(Error::Closed);
         }
         if self.enforce_local_call_limit && self.active_outbound.len() >= MAX_OPEN_CALLS {
@@ -578,6 +594,9 @@ impl ChannelState {
         }
         // Flush Hello first if still queued.
         self.flush_to_socket(socket)?;
+        if self.is_peer_gone {
+            return Err(Error::Closed);
+        }
         if !self.outbound.is_empty() {
             return Err(Error::Busy);
         }
@@ -612,7 +631,7 @@ impl ChannelState {
             }
             Err(SendError::WouldBlock) => Err(Error::Busy),
             Err(SendError::Closed) => {
-                self.close(CloseReason::PeerClosed);
+                self.peer_is_gone();
                 Err(Error::Closed)
             }
             Err(_) => {
@@ -784,6 +803,9 @@ impl ChannelState {
             return Err(Error::Closed);
         }
         let packet = encode_packet(header, payload).map_err(|_| Error::TooLarge)?;
+        if self.is_peer_gone {
+            return Ok(());
+        }
         if self.mode.has_outbound_queue() {
             let new_bytes = self.outbound_bytes + packet.len();
             let new_handles = self.outbound_handles + handles.len();
@@ -799,6 +821,9 @@ impl ChannelState {
     }
 
     /// Non-blockingly flush as many queued outbound frames as the kernel socket buffer accepts.
+    ///
+    /// If the other side is gone, this is no error. It can have sent something before, which still
+    /// has to be read, and then the socket reports the end.
     ///
     /// In [`ChannelMode::AppToApp`], any non-Hello frame that hits `EAGAIN` is popped and returns
     /// `Err(Error::Busy)` rather than accumulating a user-space queue.
@@ -819,8 +844,8 @@ impl ChannelState {
                     return Ok(());
                 }
                 Err(SendError::Closed) => {
-                    self.close(CloseReason::PeerClosed);
-                    return Err(Error::Closed);
+                    self.peer_is_gone();
+                    return Ok(());
                 }
                 Err(_) => {
                     self.close(CloseReason::IoError);
