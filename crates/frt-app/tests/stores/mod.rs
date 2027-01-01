@@ -303,6 +303,8 @@ impl Setup {
             for (app, _, package) in &*lock(&self.apps) {
                 let opened = there.control.open_app(
                     *app,
+                    PACKAGE,
+                    false,
                     Some(open_file(&self.queries(*app, package))),
                     NAME.into(),
                     vec![NAME.into()],
@@ -330,6 +332,7 @@ impl Setup {
             Running::There(there) => {
                 let installed = there.control.install(
                     app,
+                    PACKAGE,
                     grant.into(),
                     Some(open_file(&self.queries(app, package))),
                     NAME.into(),
@@ -358,6 +361,8 @@ impl Setup {
 }
 
 const NAME: &str = "tasks";
+/// The hash of the package. The store only compares it.
+const PACKAGE: [u8; 32] = [1; 32];
 
 fn open_file(path: &Path) -> FileFd {
     let mut options = File::options();
@@ -416,7 +421,8 @@ impl There {
         let handle = |socket: Socket| ChannelFd::from_received(socket.into_owned_fd()).unwrap();
         self.numbers += 1;
         let (database, live) = (handle(database), handle(live));
-        let added = (self.control).add_app(app, app + 10, self.numbers, database, live);
+        let number = self.numbers;
+        let added = (self.control).add_app(app, 1, PACKAGE, app + 10, number, database, live);
         match added {
             Ok(StoreControlAddAppReply::Ok) => Ok([for_queries, for_live]),
             Ok(StoreControlAddAppReply::Denied) => Err(NoStore::Denied),
