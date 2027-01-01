@@ -26,6 +26,7 @@ use frt_sync::join::{NewInvitation, create_invitation};
 use frt_sync::message::{
     JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
+use frt_sync::names::{Name, PersonCard};
 use frt_sync::ordered::MIN_PORTION;
 use frt_sync::outside::{CannotLeave, Leaving, Outside};
 use frt_sync::schema::Schema;
@@ -113,6 +114,8 @@ pub enum SyncEvent {
     /// change.
     Members {
         space: u64,
+        /// What its owners call it.
+        name: Option<Name>,
         members: Vec<Member>,
         /// Until when somebody may still come with an invitation, as Unix time in seconds. Also with
         /// one that was used, as long as its device has not told its contact. It can be in the past.
@@ -132,6 +135,8 @@ pub enum SyncEvent {
 pub struct Member {
     pub person: PersonKey,
     pub role: Role,
+    /// What the person wants to be called. Others can have the same name.
+    pub name: Option<Name>,
     /// Those that were not removed.
     pub devices: Vec<DeviceKey>,
 }
@@ -148,6 +153,8 @@ pub struct RemovedDevice {
 /// How far a space has come.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpaceState {
+    /// What its owners call it.
+    pub name: Option<Name>,
     /// The number of the last own change.
     pub own_last: u64,
     /// The own changes up to this number have their final place.
@@ -326,6 +333,8 @@ pub(crate) struct Exchange {
     visible: AtomicBool,
     shared: Mutex<Shared>,
     working: Mutex<Working>,
+    /// What the person of this device wants to be called.
+    card: Mutex<Option<PersonCard>>,
     copies: Copies,
     outside: Outsiders,
     /// Those that can continue, from when the store was opened.
@@ -366,6 +375,7 @@ impl Exchange {
             visible: AtomicBool::new(false),
             shared: Mutex::default(),
             working: Mutex::default(),
+            card: Mutex::default(),
             copies,
             outside: Outsiders::new(),
             joins: own.unfinished_joins()?,
@@ -677,6 +687,33 @@ impl Exchange {
         });
     }
 
+    pub(crate) fn set_card(self: &Arc<Self>, card: PersonCard) -> SyncResult<()> {
+        if card.person != self.own.identity().person() || card.verify().is_err() {
+            return Err(Error::Device("this is not the name of this person".into()));
+        }
+        {
+            let mut known = lock(&self.card);
+            if !card.replaces(known.as_ref()) {
+                return Ok(());
+            }
+            *known = Some(card);
+        }
+        self.job(move |sync| {
+            let working = &mut *lock(&sync.working);
+            let spaces: Vec<_> = working.spaces.keys().copied().collect();
+            for space in spaces {
+                sync.renew_card(working, space);
+            }
+            sync.wake_later(working);
+        });
+        Ok(())
+    }
+
+    /// What the person of this device wants to be called, if they have said it.
+    pub(crate) fn card(&self) -> Option<PersonCard> {
+        lock(&self.card).clone()
+    }
+
     /// Do what was waiting for this time.
     pub(crate) fn sync_now(self: &Arc<Self>) {
         self.job(|sync| sync.tick());
@@ -761,6 +798,7 @@ impl Exchange {
                 sync.tell_members(space);
                 sync.tell_partners(space);
                 sync.renew_contact(working, space);
+                sync.renew_card(working, space);
                 sync.connect_all(working, space);
                 sync.wake_later(working);
             }
@@ -1407,6 +1445,7 @@ impl Exchange {
             sync.tell_members(space);
             sync.tell_partners(space);
             sync.renew_contact(working, space);
+            sync.renew_card(working, space);
             sync.connect_all(working, space);
             sync.wake_later(working);
             Ok(())
@@ -1496,6 +1535,22 @@ impl Exchange {
         self.has_changed(working, space);
     }
 
+    /// Tell the others what the person wants to be called, if they have not heard it from here yet.
+    fn renew_card(&self, working: &mut Working, space: u64) {
+        let Some(card) = self.card() else {
+            return;
+        };
+        let messages = self.attempt(working, space, &mut |session, tx| {
+            let is_open = tx.meta()?.is_some_and(|meta| meta.stopped.is_none());
+            if !is_open || !card.replaces(tx.cards()?.get(&card.person)) {
+                return Ok(Vec::new());
+            }
+            session.set_card(tx, &card)
+        });
+        self.send(space, messages.unwrap_or_default());
+        self.has_changed(working, space);
+    }
+
     /// Something was saved in a space. Tell the host what is different.
     fn has_changed(&self, working: &mut Working, space: u64) {
         let told = {
@@ -1528,7 +1583,7 @@ impl Exchange {
             let is_removed = known.state.removed_by.is_some();
             [
                 known.state != state,
-                known.members != members,
+                known.members != members || known.state.name != state.name,
                 known.tags != tags || known.contacts != contacts || known.removed != removed,
                 known.invited_until != invited,
                 is_removed != state.removed_by.is_some(),
@@ -1569,6 +1624,7 @@ impl Exchange {
         let blocked = tx.outbox()?.into_iter();
         let blocked = blocked.filter(|own| own.state == OutboxState::Blocked);
         let state = SpaceState {
+            name: meta.name,
             own_last: meta.next_number - 1,
             confirmed_through: tx.seen()?.get(&me).copied().unwrap_or(0),
             blocked: blocked.map(|own| own.number).collect(),
@@ -1577,10 +1633,12 @@ impl Exchange {
             removed_by: None,
             devices: Vec::new(),
         };
+        let mut names = tx.cards()?;
         let mut members: Vec<_> = (tx.members()?.into_iter())
             .map(|(person, role)| Member {
                 person,
                 role,
+                name: names.remove(&person).map(|card| card.name),
                 devices: Vec::new(),
             })
             .collect();
@@ -1639,6 +1697,7 @@ impl Exchange {
     fn tell_members(&self, space: u64) {
         let event = (lock(&self.shared).spaces.get(&space)).map(|known| SyncEvent::Members {
             space,
+            name: known.state.name.clone(),
             members: known.members.clone(),
             invited_until: known.invited_until,
             is_removed: known.state.removed_by.is_some(),

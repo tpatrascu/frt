@@ -13,6 +13,7 @@ use frt_sync::decide::{Admission, Draft, Signed, Signer, Wish};
 use frt_sync::identity::{Invitation, JoinRequest};
 use frt_sync::join::NewInvitation;
 use frt_sync::message::{JoinResponse, JoinStatus, LeaveRequest, Message, WireMessage};
+use frt_sync::names::PersonCard;
 use frt_sync::outside::CannotLeave;
 
 use crate::app::{App, Package, Shared};
@@ -435,6 +436,12 @@ impl Store {
     /// continue once it is closed. Everything else that was left of them is deleted.
     pub fn unfinished_joins(&self) -> &[JoinResponse] {
         self.sync.unfinished_joins()
+    }
+
+    /// What the person of this database wants to be called in all its spaces, as they have signed it.
+    /// An older card than the last one changes nothing.
+    pub fn set_card(&self, card: PersonCard) -> Result<()> {
+        Ok(self.sync.set_card(card)?)
     }
 
     /// There is a connection to a device now, which has proved who it is. Also after a short

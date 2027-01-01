@@ -47,3 +47,46 @@ Belongs to the [plan](sync_y4_plan.md). Each phase adds a section.
 | `frt-cli` | Pass: 20 tests in 7 programs |
 | Short random runs: `world` 3 × 1,000, `net` 500 + 1,000 in memory and 60 with fdb, `links` 2,000, `fdb` 220, and both with hostile members | Pass. About 590 changes in 1,000 runs reached the home through others |
 | Clippy for all targets, formatting, planted mistakes | Clean, and 50 of 50 mistakes still fit the code |
+
+## B — Names of people and spaces
+
+**Built** on 2027-01-01 with fdb `f0f6a3f`. People choose their own name, an owner names a space, and each user can call others what they want.
+
+| Exit check | Result |
+| --- | --- |
+| Ana renames herself while Bob is off for a week. Later, all see the new name | Yes, with sessions (`everybody_sees_a_new_name_later`), with stores (`a_new_name_reaches_everybody_and_survives_a_restart`) and with two brokers (`a_person_renames_herself_while_the_other_one_is_off`) |
+| An older card does not replace a newer one | Yes. With the same number, the one that was there first stays |
+| A card signed by another person is dropped | Yes, and so is one with a changed name, or of somebody who is not a member |
+
+### What there is now
+
+- **`names.rs`:** `Name` can only be a good name, and `PersonCard` is signed by its person. `Session::set_card` takes only the card of the own person.
+- **`GovOp::SetSpaceName`:** the name is part of the state that the home signs, so whoever gives a copy cannot change it.
+- **`Store::set_card`** puts the card into all spaces, also into those that begin later. `SyncEvent::Members` brings the names.
+- **For the UI service:** `Broker::set_my_name`, `set_space_name`, `set_name_of`, `member_names` and `space_name`. The prompts and the map of data flows use the names already.
+- **`PersonName.same`** in `shell.frt` says that somebody else in the space has the same name. Names count as the same if they differ only in upper and lower case or in spaces.
+
+### Different from the plan
+
+| Decision | Why |
+| --- | --- |
+| No line ends and no invisible characters either | Two names would look the same, and nobody would see why |
+| The number of a card is the time, not a count | A broker that has lost its state would begin at 1 again, and nobody would believe the new name |
+| If two spaces on the computer have the same name, a part of their number is shown | Anybody can invite the user to a space that is called like one of theirs. In a prompt, they could choose the wrong one |
+| A new name starts the stores that have shared spaces | Otherwise others would hear of it only when the user opens the app the next time |
+
+### Open
+
+- The 200,000 runs in memory and the 10,000 with fdb (`--test net`). Only the user starts them.
+- **Names that only look the same:** a Cyrillic `а` instead of a Latin `a` is another name here. Names that people give themselves are therefore in quotation marks.
+- Entering and showing names is phase G of [U2](ui_u2_plan.md).
+
+### Verification (B)
+
+| Check | Result |
+| --- | --- |
+| All tests of the workspace, in 120 programs | Pass. Three `bulk_tests` of `frt-sync`, which depend on the speed of the computer, failed next to other programs and pass alone |
+| Short random runs: `world` 8 × 1,000, `net` 2 × 500 in memory and 40 with fdb, `links` 2,000, `fdb` 120, and both with hostile members | Pass. In 1,000 runs, people chose about 860 new names, and the space got about 450 |
+| Clippy for all targets, formatting, planted mistakes | Clean, and 50 of 50 mistakes still fit the code |
+
+At first, the renames took the place of other events in `world`. Then "blocked changes applied in the end" happened only about 100 times in 1,000 runs, which is the limit, and some runs failed for that reason. Now the renames come in addition, and it happens about 120 times, as in phase A.

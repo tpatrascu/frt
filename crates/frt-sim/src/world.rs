@@ -24,6 +24,7 @@ use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::{
     Changes, Entries, Have, JoinResponse, JoinStatus, Message, RemovedNotice, WireMessage,
 };
+use frt_sync::names::{Name, PersonCard};
 use frt_sync::ordered::{Member, OrderSigRecord, decode_order_sig};
 use frt_sync::schema::Schema;
 use frt_sync::tx::{Hash, Limit, LogEntry, Meta, OutboxState, RowChange};
@@ -156,6 +157,10 @@ pub enum Event {
     },
     /// The device can be reached in another way from now on.
     Contact(usize),
+    /// The person of the device wants to be called something else.
+    Card(usize),
+    /// The home gives the space this name.
+    NameSpace(u64),
     /// Rogue `attacker` sends a spoofed/malformed packet to `target`, which must never stop it.
     Hostile {
         attacker: usize,
@@ -245,6 +250,8 @@ struct World<'a, F: Files<'a>> {
     requests: BTreeMap<usize, (usize, JoinRequest)>,
     /// The number of the last contact of each device.
     contact_numbers: BTreeMap<usize, u64>,
+    /// The number of the last card of each person.
+    card_numbers: BTreeMap<usize, u64>,
     /// Only goes forward, unlike the files of a device.
     clock: u64,
     /// All epoch keys of this run, in the order in which they were made, to read the messages.
@@ -328,6 +335,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             pending_joins: BTreeMap::new(),
             requests: BTreeMap::new(),
             contact_numbers: BTreeMap::new(),
+            card_numbers: BTreeMap::new(),
             clock: 0,
             epoch_keys: vec![(space_tag(&r.epoch1_key, SPACE), r.epoch1_key.clone())],
             messages: DefaultHasher::new(),
@@ -427,6 +435,14 @@ impl<'a, F: Files<'a>> World<'a, F> {
             Event::Contact(device) => {
                 self.new_contact(*device)?;
             }
+            Event::Card(device) => {
+                self.new_card(*device)?;
+            }
+            Event::NameSpace(number) => {
+                let text = format!("Space {number}");
+                let name = Name::new(&text).expect("a good name");
+                self.decide_at_home(GovOp::SetSpaceName { name }, "new names of the space")?;
+            }
             Event::Hostile {
                 attacker,
                 target,
@@ -442,6 +458,15 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if target == self.home || target >= self.devices.len() {
             return Ok(());
         }
+        let members = self.devices[self.home].files.members().map_err(text)?;
+        if !members.contains_key(&person_key(target)) {
+            return Ok(());
+        }
+        let person = person_key(target);
+        self.decide_at_home(GovOp::SetRole { person, role }, "role changes")
+    }
+
+    fn decide_at_home(&mut self, op: GovOp, what: &'static str) -> Result {
         let home = self.home;
         let meta = self.devices[home].files.meta().map_err(text)?;
         if meta.stopped.is_some() {
@@ -451,29 +476,16 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if meta.log_number < end {
             return Ok(());
         }
-        let members = self.devices[home].files.members().map_err(text)?;
-        if !members.contains_key(&person_key(target)) {
-            return Ok(());
-        }
-        let op = SignedGovOp::sign(
-            SPACE,
-            person_secret(home),
-            dev(home),
-            meta.next_number,
-            GovOp::SetRole {
-                person: person_key(target),
-                role,
-            },
-        );
+        let op = SignedGovOp::sign(SPACE, person_secret(home), dev(home), meta.next_number, op);
         let dev_home = &mut self.devices[home];
         match dev_home.files.local_gov(&mut dev_home.session, &op) {
             Ok((true, msgs)) => {
-                self.count("role changes");
+                self.count(what);
                 self.post(home, msgs);
             }
             Ok((false, _)) => {}
             Err(Error::Device(_)) if self.returned => {}
-            Err(err) => return Err(format!("set_role failed: {err}")),
+            Err(err) => return Err(format!("{what} failed: {err}")),
         }
         Ok(())
     }
@@ -578,6 +590,27 @@ impl<'a, F: Files<'a>> World<'a, F> {
             ));
         }
         self.count("new contacts");
+        self.post(at, messages);
+        Ok(())
+    }
+
+    fn new_card(&mut self, at: usize) -> Result {
+        if !self.devices[at].joined {
+            return Ok(());
+        }
+        let device = &mut self.devices[at];
+        if device.files.meta().map_err(text)?.stopped.is_some() {
+            return Ok(());
+        }
+        // The broker knows its last number also if the files of the store are older ones.
+        self.clock += 1;
+        let number = self.clock;
+        let name = Name::new(&format!("Person {number}")).expect("a good name");
+        let card = PersonCard::sign(person_secret(at), name, number);
+        let messages = device.files.set_card(&mut device.session, &card);
+        let messages = messages.map_err(|err| format!("a new name failed: {err}"))?;
+        self.card_numbers.insert(at, number);
+        self.count("new names of people");
         self.post(at, messages);
         Ok(())
     }
@@ -747,6 +780,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         checkpoint: Some(fake_cp),
                         seen: BTreeMap::from([(dev(target), 999)]),
                         contacts: BTreeMap::from([(dev(target), 999)]),
+                        cards: BTreeMap::new(),
                     }),
                 )
             }
@@ -764,6 +798,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         checkpoint: before.checkpoint,
                         seen: BTreeMap::from([(dev(target), 999)]),
                         contacts: BTreeMap::from([(dev(target), 999)]),
+                        cards: BTreeMap::new(),
                     }),
                 )
             }
@@ -781,6 +816,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         checkpoint: None,
                         seen: BTreeMap::new(),
                         contacts: BTreeMap::new(),
+                        cards: BTreeMap::new(),
                     }),
                 )
             }
@@ -1111,6 +1147,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
         self.check(&active, &contents)?;
         if active_all_go_on {
             self.check_contacts(&active)?;
+            self.check_cards(&active)?;
             if !self.returned {
                 self.check_requests()?;
                 for &at in &active {
@@ -1146,6 +1183,27 @@ impl<'a, F: Files<'a>> World<'a, F> {
             let epochs = files.epochs().map_err(text)?;
             let tag = epochs.get(&meta.epoch).map(|epoch| epoch.space_tag);
             expect("epoch key", &tag, &Some(meta.epoch_tag))
+                .map_err(|err| format!("device {at}: {err}"))?;
+        }
+        Ok(())
+    }
+
+    /// Everybody knows what everybody wants to be called.
+    fn check_cards(&self, active: &[usize]) -> Result {
+        let mut expected = None;
+        for &at in active {
+            let mut cards = self.devices[at].files.cards().map_err(text)?;
+            cards.retain(|person, _| active.iter().any(|&at| person_key(at) == *person));
+            let expected = expected.get_or_insert_with(|| {
+                if self.returned {
+                    // As with contacts.
+                    return cards.clone();
+                }
+                (active.iter())
+                    .filter_map(|&at| Some((person_key(at), *self.card_numbers.get(&at)?)))
+                    .collect()
+            });
+            expect("names of people", &cards, expected)
                 .map_err(|err| format!("device {at}: {err}"))?;
         }
         Ok(())
@@ -1228,7 +1286,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             return Ok(());
         };
         let log = &contents[base].as_ref().expect("joined").log;
-        let (confirmed, final_members) = self.replay(log)?;
+        let (confirmed, final_members, name) = self.replay(log)?;
         let rows = (confirmed.tables().iter())
             .flat_map(|(table, rows)| rows.values().map(|row| (*table, row)));
         let row_lthash = LtHash16::of(rows);
@@ -1276,10 +1334,12 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 &final_members.devices,
             )
             .map_err(wrong)?;
+            expect("name of the space", &meta.name, &name).map_err(wrong)?;
             // What the home has signed is what this device has computed by itself.
             let state = SpaceState {
                 epoch: final_members.epoch,
                 epoch_tag: meta.epoch_tag,
+                name: name.as_ref(),
                 members: &final_members.members,
                 devices: &final_members.devices,
                 seen: &content.seen,
@@ -1350,7 +1410,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
     }
 
     /// Apply the log to the simple reference (rows + deterministic SpaceMembers).
-    fn replay(&mut self, log: &[LogEntry]) -> Result<(Reference<'a>, SpaceMembers)> {
+    fn replay(&mut self, log: &[LogEntry]) -> Result<(Reference<'a>, SpaceMembers, Option<Name>)> {
         let mut rows = Reference::new(self.schema);
         let mut members = SpaceMembers::new(
             SPACE,
@@ -1360,6 +1420,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             self.initial_devices.clone(),
         );
         let mut hash = Hash::default();
+        let mut name = None;
         let mut numbers: BTreeMap<DeviceKey, u64> = BTreeMap::new();
         for (number, entry) in (1..).zip(log) {
             let device_number = numbers.entry(entry.device).or_default();
@@ -1396,7 +1457,11 @@ impl<'a, F: Files<'a>> World<'a, F> {
                     }
                 }
                 LogPayload::Governance(op) => {
-                    members.apply_gov(entry.device, *device_number, op).is_ok()
+                    let applied = members.apply_gov(entry.device, *device_number, op).is_ok();
+                    if let (true, GovOp::SetSpaceName { name: new }) = (applied, &op.op) {
+                        name = Some(new.clone());
+                    }
+                    applied
                 }
             };
             hash = after_entry(
@@ -1437,7 +1502,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
             }
             expect("entry of the log", &stripped, &expected)?;
         }
-        Ok((rows, members))
+        Ok((rows, members, name))
     }
 
     /// Which of the keys of this run it is, from 1.
@@ -1766,9 +1831,19 @@ fn random_world_change<'a>(
 fn make_up(schema: &Schema, rng: &mut Rng, old_copies: bool, script: &mut Script) -> Result<Ended> {
     let mut world = World::<MemFiles>::new(schema, script)?;
     for _ in 0..20 + rng.below(50) {
-        let event = random_event(rng, &world, old_copies);
-        script.events.push(event.clone());
-        world.happen(&event)?;
+        // These come in addition, so that everything else happens as often as without them.
+        let name = match rng.below(100) {
+            0..2 => Some(Event::Card(rng.below(world.devices.len()))),
+            2 if !old_copies => Some(Event::NameSpace(rng.next() % 1_000)),
+            _ => None,
+        };
+        for event in name
+            .into_iter()
+            .chain([random_event(rng, &world, old_copies)])
+        {
+            script.events.push(event.clone());
+            world.happen(&event)?;
+        }
     }
     world.finish(script)?;
     Ok(Ended::new(&world))
@@ -1881,7 +1956,7 @@ const NAMES: [&str; 9] = [
     "crashes after the commit",
     "crashes before sending",
 ];
-const Y2_NAMES: [&str; 10] = [
+const Y2_NAMES: [&str; 12] = [
     "role changes",
     "mid-run joins",
     "members removed",
@@ -1890,6 +1965,8 @@ const Y2_NAMES: [&str; 10] = [
     "invitations wait for the home",
     "invitations by another owner",
     "new contacts",
+    "new names of people",
+    "new names of the space",
     "hostile packets rejected",
     "changes that others brought to the home",
 ];

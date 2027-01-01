@@ -24,6 +24,7 @@ use crate::envelope::{
 };
 use crate::governance::Role;
 use crate::identity::JoinRequest;
+use crate::names::PersonCard;
 use crate::tx::{Hash, Limit};
 
 /// The most changes or entries of one message. One change always fits, however large.
@@ -43,6 +44,9 @@ pub const MAX_NOTICES: usize = 2_048;
 
 /// Maximum contacts in one `Contacts` message. The others follow after the next `Have`.
 pub const MAX_CONTACTS: usize = 32;
+
+/// The most names in one `Cards` message. The others follow after the next `Have`.
+pub const MAX_CARDS: usize = 64;
 
 /// The most bytes of a snapshot in one message.
 pub const MAX_PART_BYTES: usize = 1024 * 1024;
@@ -127,6 +131,7 @@ pub enum Message {
     SnapshotPart(SnapshotPart),
     Preview(Preview),
     LeaveRequest(LeaveRequest),
+    Cards(Cards),
 }
 
 /// What a device has safely on its disk. Whoever gets it answers with what is missing.
@@ -146,6 +151,8 @@ pub struct Have {
     pub seen: BTreeMap<DeviceKey, u64>,
     /// The number of the contact of each active device that the sender knows.
     pub contacts: BTreeMap<DeviceKey, u64>,
+    /// The number of the card of each member that the sender knows.
+    pub cards: BTreeMap<PersonKey, u64>,
 }
 
 /// Signed, encrypted envelopes of one device for the home, without a place in the log yet.
@@ -183,6 +190,15 @@ pub struct Contacts {
     pub space_tag: SpaceTag,
     /// `1..=MAX_CONTACTS`, by device.
     pub contacts: Vec<Contact>,
+}
+
+/// Names that the receiver does not have yet. Each is signed by its own person, so any member can
+/// pass them on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cards {
+    pub space_tag: SpaceTag,
+    /// `1..=MAX_CARDS`, by person.
+    pub cards: Vec<PersonCard>,
 }
 
 /// Which copy of a space it is. Random, so a donor that has begun anew is noticed.
@@ -404,6 +420,7 @@ impl Message {
             Message::Entries(entries) => Some(entries.space_tag),
             Message::KeyWrap(kw) => Some(kw.space_tag),
             Message::Contacts(contacts) => Some(contacts.space_tag),
+            Message::Cards(cards) => Some(cards.space_tag),
             Message::SnapshotRequest(request) => Some(request.space_tag),
             Message::SnapshotPart(part) => Some(part.space_tag),
             Message::JoinRequest(_)
@@ -432,8 +449,9 @@ impl Message {
                     }
                     None => out.bytes(&[0]),
                 }
-                write_numbers(&have.seen, out);
-                write_numbers(&have.contacts, out);
+                write_numbers(have.seen.iter().map(|(device, n)| (&device.0, *n)), out);
+                write_numbers(have.contacts.iter().map(|(device, n)| (&device.0, *n)), out);
+                write_numbers(have.cards.iter().map(|(person, n)| (&person.0, *n)), out);
                 0u16
             }
             Message::Changes(changes) => {
@@ -511,6 +529,14 @@ impl Message {
                 request.write_to(out);
                 11u16
             }
+            Message::Cards(cards) => {
+                out.bytes(&cards.space_tag.0);
+                out.length(cards.cards.len());
+                for card in &cards.cards {
+                    card.write_to(out);
+                }
+                12u16
+            }
         };
         let mut message = Writer(Vec::with_capacity(2 + LENGTH + content.0.len()));
         message.number(case);
@@ -551,6 +577,7 @@ impl Message {
                 })
             }
             11 => Message::LeaveRequest(LeaveRequest::read_from(input)?),
+            12 => Message::Cards(Cards::decode(input)?),
             other => return Err(Malformed::UnknownMessage(other)),
         };
         content.end()?;
@@ -558,37 +585,44 @@ impl Message {
     }
 }
 
-fn write_numbers(numbers: &BTreeMap<DeviceKey, u64>, out: &mut Writer) {
+fn write_numbers<'a>(
+    numbers: impl ExactSizeIterator<Item = (&'a [u8; KEY_LEN], u64)>,
+    out: &mut Writer,
+) {
     out.length(numbers.len());
-    for (device, number) in numbers {
+    for (key, number) in numbers {
         out.length(KEY_LEN + NUMBER);
-        out.bytes(&device.0);
-        out.long(*number);
+        out.bytes(key);
+        out.long(number);
     }
 }
 
-/// One number for each device, by device.
-fn read_numbers(input: &mut Reader<'_>) -> Result<BTreeMap<DeviceKey, u64>, Malformed> {
+/// One number for each device or person, by its key.
+fn read_numbers<K: Ord + Copy>(
+    input: &mut Reader<'_>,
+    key: fn([u8; KEY_LEN]) -> K,
+    wrong_order: fn(K) -> Malformed,
+) -> Result<BTreeMap<K, u64>, Malformed> {
     let count = input.length()?;
     if count > MAX_SEEN_DEVICES {
         return Err(Malformed::WrongCount(count));
     }
     let list = input.list(count, LENGTH + KEY_LEN + NUMBER, |input| {
         let mut input = input.record()?;
-        let device = DeviceKey(input.array()?);
+        let key = key(input.array()?);
         let number = input.long()?;
         input.end()?;
-        Ok((device, number))
+        Ok((key, number))
     })?;
     let mut numbers = BTreeMap::new();
-    for (device, number) in list {
+    for (key, number) in list {
         if number == 0 || number == u64::MAX {
             return Err(Malformed::WrongNumber(number));
         }
-        if (numbers.last_key_value()).is_some_and(|(last, _)| *last >= device) {
-            return Err(Malformed::DeviceOrder(device));
+        if (numbers.last_key_value()).is_some_and(|(last, _)| *last >= key) {
+            return Err(wrong_order(key));
         }
-        numbers.insert(device, number);
+        numbers.insert(key, number);
     }
     Ok(numbers)
 }
@@ -610,6 +644,23 @@ impl Contacts {
             space_tag,
             contacts,
         })
+    }
+}
+
+impl Cards {
+    fn decode(input: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let space_tag = SpaceTag(input.array()?);
+        let count = input.length()?;
+        if count == 0 || count > MAX_CARDS {
+            return Err(Malformed::WrongCount(count));
+        }
+        let cards = input.list(count, PersonCard::MIN_LEN, PersonCard::read_from)?;
+        for pair in cards.windows(2) {
+            if pair[0].person >= pair[1].person {
+                return Err(Malformed::PersonOrder(pair[1].person));
+            }
+        }
+        Ok(Self { space_tag, cards })
     }
 }
 
@@ -675,8 +726,9 @@ impl Have {
             1 => Some(HomeCheckpoint::read_from(input)?),
             other => return Err(Malformed::UnknownMessage(u16::from(other))),
         };
-        let seen = read_numbers(input)?;
-        let contacts = read_numbers(input)?;
+        let seen = read_numbers(input, DeviceKey, Malformed::DeviceOrder)?;
+        let contacts = read_numbers(input, DeviceKey, Malformed::DeviceOrder)?;
+        let cards = read_numbers(input, PersonKey, Malformed::PersonOrder)?;
         Ok(Self {
             space_tag,
             term,
@@ -687,6 +739,7 @@ impl Have {
             checkpoint,
             seen,
             contacts,
+            cards,
         })
     }
 }
@@ -938,6 +991,7 @@ mod tests {
                 checkpoint: Some(cp),
                 seen: BTreeMap::from([(DeviceKey::from_u64_id(1), 2), (DeviceKey([255; 32]), 5)]),
                 contacts: BTreeMap::from([(ana.public(), 3)]),
+                cards: BTreeMap::from([(PersonKey([4; 32]), 3), (PersonKey([5; 32]), 1)]),
             }),
             Message::Changes(Changes {
                 space_tag: tag,
@@ -1030,12 +1084,9 @@ mod tests {
     }
 
     #[test]
-    fn devices_come_once_and_in_order_in_have() {
-        let home = DeviceSecret::from_seed([2; 32]);
-        let key = EpochKey::from_bytes([0x44; 32]);
-        let tag = space_tag(&key, 7);
-        let d1 = DeviceKey([1u8; 32]);
-        let d2 = DeviceKey([2u8; 32]);
+    fn devices_and_people_come_once_and_in_order_in_have() {
+        let tag = space_tag(&EpochKey::from_bytes([0x44; 32]), 7);
+        let [first, second] = [[1u8; 32], [2u8; 32]];
         let have = Message::Have(Have {
             space_tag: tag,
             term: 1,
@@ -1045,17 +1096,26 @@ mod tests {
             row_hash: Hash::default(),
             checkpoint: None,
             seen: BTreeMap::new(),
-            contacts: BTreeMap::from([(d1, 5), (d2, 5)]),
+            contacts: BTreeMap::from([(DeviceKey(first), 5), (DeviceKey(second), 5)]),
+            cards: BTreeMap::from([(PersonKey(first), 5), (PersonKey(second), 5)]),
         });
         let bytes = have.encode();
-        let last_device_start = bytes.len() - (KEY_LEN + NUMBER);
+        let item = LENGTH + KEY_LEN + NUMBER;
+        let person_at = bytes.len() - (KEY_LEN + NUMBER);
+        // Before it are the first person and how many there are.
+        let device_at = person_at - 2 * item - LENGTH;
         for fill in [0u8, 1u8] {
-            let mut altered = bytes.clone();
-            altered[last_device_start..last_device_start + KEY_LEN].fill(fill);
-            let refused = Err(Malformed::DeviceOrder(DeviceKey([fill; 32])));
-            assert_eq!(Message::decode(&altered), refused);
+            let key = [fill; 32];
+            for (at, wrong) in [
+                (device_at, Malformed::DeviceOrder(DeviceKey(key))),
+                (person_at, Malformed::PersonOrder(PersonKey(key))),
+            ] {
+                let mut altered = bytes.clone();
+                assert_eq!(altered[at..at + KEY_LEN], second);
+                altered[at..at + KEY_LEN].fill(fill);
+                assert_eq!(Message::decode(&altered), Err(wrong));
+            }
         }
-        let _ = home;
     }
 
     #[test]

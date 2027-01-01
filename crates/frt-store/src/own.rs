@@ -1652,6 +1652,10 @@ impl Tx for ExchangeTx<'_> {
         self.tx.contacts()
     }
 
+    fn cards(&self) -> SyncResult<BTreeMap<PersonKey, frt_sync::names::PersonCard>> {
+        self.tx.cards()
+    }
+
     fn carried(&self) -> SyncResult<BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
         self.tx.carried()
     }

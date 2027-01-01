@@ -20,6 +20,7 @@
 //! EOF           no trailing bytes allowed
 //! ```
 
+use frt_sync::names::Name;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fmt;
@@ -181,6 +182,8 @@ pub fn empty_broker_state() -> BrokerState {
             announce: true,
             entered: None,
         },
+        me: None,
+        people: Vec::new(),
         layout: Vec::new(),
     }
 }
@@ -225,6 +228,19 @@ pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
         return Err(StateError::InvalidState(format!(
             "{entered:?} is not an IP address with a port"
         )));
+    }
+
+    // Names: as others may see them, and one for each person.
+    let given = state.people.iter().map(|given| &given.name);
+    for name in state.me.iter().map(|me| &me.name).chain(given) {
+        Name::new(name)
+            .map_err(|err| StateError::InvalidState(format!("the name {name:?}: {err}")))?;
+    }
+    let mut people = HashSet::with_capacity(state.people.len());
+    if !state.people.iter().all(|given| people.insert(given.person)) {
+        return Err(StateError::InvalidState(
+            "two names for the same person".into(),
+        ));
     }
 
     // Publishers: unique keys.

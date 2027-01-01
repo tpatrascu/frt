@@ -1177,6 +1177,11 @@ impl Tx for Failing<'_> {
         self.inner.contacts()
     }
 
+    fn cards(&self) -> Result<BTreeMap<crate::crypto::PersonKey, crate::names::PersonCard>> {
+        self.call()?;
+        self.inner.cards()
+    }
+
     fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), crate::tx::Carried>> {
         self.call()?;
         self.inner.carried()
@@ -1318,6 +1323,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             checkpoint: Some(fake_cp),
             seen: BTreeMap::from([(ana, 999), (home, 999)]),
             contacts: BTreeMap::new(),
+            cards: BTreeMap::new(),
         }),
     );
 
@@ -1334,6 +1340,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             checkpoint: Some(real_cp),
             seen: BTreeMap::from([(ana, 999), (home, 999)]),
             contacts: BTreeMap::new(),
+            cards: BTreeMap::new(),
         }),
     );
 
@@ -1350,6 +1357,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             checkpoint: None,
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            cards: BTreeMap::new(),
         }),
     );
 
@@ -1403,6 +1411,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             checkpoint: Some(real_cp),
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            cards: BTreeMap::new(),
         }),
     );
     forged_wire.from = home;
@@ -1470,6 +1479,7 @@ fn what_the_home_signed_for_another_space_counts_for_nothing() {
             checkpoint: Some(checkpoint),
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            cards: BTreeMap::new(),
         })
     };
     let mut messages = Vec::new();

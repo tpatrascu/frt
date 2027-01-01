@@ -600,6 +600,7 @@ fn offline(setup: &Setup) -> Result<()> {
                 checkpoint: None,
                 seen: Default::default(),
                 contacts: Default::default(),
+                cards: BTreeMap::new(),
             }),
         )
         .encode();

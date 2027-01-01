@@ -22,6 +22,7 @@ use frt_sync::join::{
     join_in_memory, redeem_invitation, remove_with_key,
 };
 use frt_sync::message::{JoinResponse, RemovedNotice, WireMessage};
+use frt_sync::names::PersonCard;
 use frt_sync::ordered::Member;
 use frt_sync::schema::{IndexNo, Schema, TableNo};
 use frt_sync::tx::{
@@ -187,6 +188,8 @@ pub trait Files<'a>: Sized {
         now_secs: u64,
     ) -> Result<(u64, Vec<Outgoing>)>;
 
+    fn set_card(&mut self, session: &mut Session, card: &PersonCard) -> Result<Vec<Outgoing>>;
+
     fn remove_member(
         &mut self,
         session: &mut Session,
@@ -209,6 +212,8 @@ pub trait Files<'a>: Sized {
     fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>>;
     /// The number of each contact.
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>>;
+    /// The number of each name that a person has chosen.
+    fn cards(&self) -> Result<BTreeMap<PersonKey, u64>>;
     /// How many envelopes of others are kept.
     fn carried(&self) -> Result<usize>;
     /// For whom epoch keys wait.
@@ -248,6 +253,11 @@ fn new_contact_in<T: Tx>(
 fn contacts_of<T: Tx>(tx: &T) -> Result<BTreeMap<DeviceKey, u64>> {
     let contacts = tx.contacts()?.into_iter();
     Ok(contacts.map(|(device, c)| (device, c.number)).collect())
+}
+
+fn cards_of<T: Tx>(tx: &T) -> Result<BTreeMap<PersonKey, u64>> {
+    let cards = tx.cards()?.into_iter();
+    Ok(cards.map(|(person, card)| (person, card.number)).collect())
 }
 
 fn meta_of<T: Tx>(tx: &T) -> Result<Meta> {
@@ -366,8 +376,16 @@ impl<'a> Files<'a> for MemFiles<'a> {
         new_contact_in(&mut self.0, session, secret, now_secs)
     }
 
+    fn set_card(&mut self, session: &mut Session, card: &PersonCard) -> Result<Vec<Outgoing>> {
+        session.set_card(&mut self.0, card)
+    }
+
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         contacts_of(&self.0)
+    }
+
+    fn cards(&self) -> Result<BTreeMap<PersonKey, u64>> {
+        cards_of(&self.0)
     }
 
     fn carried(&self) -> Result<usize> {
@@ -489,6 +507,13 @@ impl Tx for Hooked<'_, '_> {
 
     fn contacts(&self) -> Result<std::collections::BTreeMap<DeviceKey, Contact>> {
         self.tx.contacts()
+    }
+
+    fn cards(
+        &self,
+    ) -> Result<std::collections::BTreeMap<frt_sync::crypto::PersonKey, frt_sync::names::PersonCard>>
+    {
+        self.tx.cards()
     }
 
     fn carried(
@@ -646,8 +671,16 @@ impl<'a> Files<'a> for FdbFiles {
         new_contact_in(&mut self.store.space(SPACE), session, secret, now_secs)
     }
 
+    fn set_card(&mut self, session: &mut Session, card: &PersonCard) -> Result<Vec<Outgoing>> {
+        session.set_card(&mut self.store.space(SPACE), card)
+    }
+
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         contacts_of(&self.store.space(SPACE))
+    }
+
+    fn cards(&self) -> Result<BTreeMap<PersonKey, u64>> {
+        cards_of(&self.store.space(SPACE))
     }
 
     fn carried(&self) -> Result<usize> {

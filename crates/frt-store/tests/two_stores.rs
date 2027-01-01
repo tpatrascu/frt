@@ -20,6 +20,7 @@ use frt_sync::identity::{DeviceCert, JoinRequest, SpaceDatabase};
 use frt_sync::join::NewInvitation;
 use frt_sync::limits::FloodConfig;
 use frt_sync::message::{JoinStatus, Message, WireMessage};
+use frt_sync::names::{Name, PersonCard};
 use frt_sync::snapshot::SnapshotReceiver;
 use frt_sync::tx_fdb::{FdbStore, Point};
 
@@ -704,6 +705,7 @@ fn the_host_learns_what_is_new() {
     let [
         SyncEvent::Members {
             space: SPACE,
+            name: None,
             members,
             invited_until: None,
             is_removed: false,
@@ -1137,5 +1139,90 @@ fn the_store_wakes_up_by_itself() {
             .wait()
             .unwrap();
         next();
+    }
+}
+
+fn name(text: &str) -> Name {
+    Name::new(text).unwrap()
+}
+
+/// What a store calls its members, in the order of the devices.
+fn names(world: &World, at: usize) -> Vec<Option<String>> {
+    let members = world.store(at).members(SPACE).unwrap();
+    let of = |key| members.iter().find(|member| member.person == key).unwrap();
+    let all = (0..members.len()).map(|at| of(key_of(at)).name.as_ref().map(Name::to_string));
+    all.collect()
+}
+
+/// The home is off when Ana renames herself, and hears of it from somebody else.
+#[test]
+fn a_new_name_reaches_everybody_and_survives_a_restart() {
+    let mut world = World::new(&[Role::Writer, Role::Reader]);
+    let card = |at: usize, text: &str, number| PersonCard::sign(&person(at), name(text), number);
+    world.store(1).set_card(card(1, "Ana", 1)).unwrap();
+    world.link(0, 1);
+    world.link(0, 2);
+    world.settle();
+    let ana = |text: &str| vec![None, Some(text.to_string()), None];
+    for at in 0..3 {
+        assert_eq!(names(&world, at), ana("Ana"));
+    }
+    world.cut_all(0);
+    world.news(1);
+    world.store(1).set_card(card(1, "Anna", 2)).unwrap();
+    // An older one, and one of somebody else.
+    world.store(1).set_card(card(1, "Ana", 1)).unwrap();
+    assert!(world.store(1).set_card(card(2, "Fool", 9)).is_err());
+    let fool = PersonCard {
+        name: name("Fool"),
+        ..card(1, "Anna", 9)
+    };
+    assert!(world.store(1).set_card(fool).is_err());
+    world.settle();
+    assert_eq!(names(&world, 1), ana("Anna"));
+    let news = world.news(1);
+    assert!(
+        news.iter()
+            .any(|event| matches!(event, SyncEvent::Members { .. }))
+    );
+
+    world
+        .clock
+        .fetch_add(7 * 24 * 3_600 * 1_000, Ordering::AcqRel);
+    world.link(1, 2);
+    world.settle();
+    world.cut(1, 2);
+    world.link(0, 2);
+    world.settle();
+    for at in 0..3 {
+        world.open_again(at);
+        assert_eq!(names(&world, at), ana("Anna"), "device {at}");
+    }
+
+    // A space that begins later has the name from the start.
+    world.store(1).set_card(card(1, "Anna", 2)).unwrap();
+    world.store(1).create_space(OTHER).unwrap();
+    let members = world.store(1).members(OTHER).unwrap();
+    assert_eq!(members[0].name, Some(name("Anna")));
+}
+
+#[test]
+fn the_owner_names_the_space() {
+    let mut world = World::new(&[Role::Writer]);
+    world.link(0, 1);
+    world.settle();
+    world.news(1);
+    let wish = || Wish::SetSpaceName {
+        name: name("Kitchen"),
+    };
+    assert_eq!(govern(&world, 1, wish()), Decision::Refused);
+    assert!(matches!(govern(&world, 0, wish()), Decision::Saved { .. }));
+    world.settle();
+    let news = world.news(1);
+    assert!(news.iter().any(|event| matches!(event,
+        SyncEvent::Members { name: Some(new), .. } if *new == name("Kitchen"))));
+    for at in 0..2 {
+        world.open_again(at);
+        assert_eq!(world.state(at, SPACE).name, Some(name("Kitchen")));
     }
 }

@@ -575,6 +575,7 @@ impl Loop {
             StoreEvent::ChannelClosed { .. } => {}
             StoreEvent::Members {
                 space,
+                name,
                 first,
                 members,
                 last,
@@ -599,6 +600,7 @@ impl Loop {
                 }
                 let list = sync.partial.remove(&(db, space)).unwrap_or_default();
                 let known = Space {
+                    name: spaces::name(name.as_deref()),
                     members: list.iter().filter_map(spaces::member).collect(),
                     invited_until,
                     removed,

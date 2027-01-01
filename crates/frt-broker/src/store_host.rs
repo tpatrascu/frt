@@ -32,6 +32,7 @@ use frt_sync::envelope::EpochKeyPackage;
 use frt_sync::identity::{DeviceCert, Invitation, JoinRequest, SpaceDatabase};
 use frt_sync::join::NewInvitation;
 use frt_sync::message::LeaveRequest;
+use frt_sync::names::PersonCard;
 use frt_sync::outside::CannotLeave;
 use frt_sync::schema::{Column, ColumnNo, ColumnType, Schema, Table, TableNo};
 use frt_sync::tx_fdb::Defaults;
@@ -428,7 +429,7 @@ struct OpenStore {
 }
 
 enum Asked {
-    Draft(Draft),
+    Draft(Box<Draft>),
     /// For this device, which may join.
     Key(DeviceKey, Box<KeyFor>),
 }
@@ -451,6 +452,7 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
         last_contact_ms: device.last_contact_ms,
     });
     SpaceStateRecord {
+        name: state.name.map(|name| name.to_string()),
         own_last: state.own_last,
         confirmed_through: state.confirmed_through,
         blocked: last(state.blocked),
@@ -489,6 +491,7 @@ impl StoreService {
         file: FileFd,
         seed: Secret32,
         cert: &[u8],
+        card: Option<&[u8]>,
         ctx: &mut ServiceContext<'_>,
     ) -> Result<(), String> {
         if self.db.is_some() {
@@ -496,6 +499,8 @@ impl StoreService {
         }
         let cert = DeviceCert::decode(cert).map_err(|e| e.to_string())?;
         let identity = Identity::new(seed.0, cert).map_err(|e| e.to_string())?;
+        let card = card.map(PersonCard::decode).transpose();
+        let card = card.map_err(|e| e.to_string())?;
         let schema = store_schema(&schema(file)?).map_err(|e| e.to_string())?;
         let ctrl = self.ctrl.ok_or("no control channel")?;
         let link = Link::new(ctx.handle(), ctrl);
@@ -506,6 +511,9 @@ impl StoreService {
         };
         let store = Store::open(&self.dir, schema, identity, settings);
         let store = Arc::new(store.map_err(|e| e.to_string())?);
+        if let Some(card) = card {
+            store.set_card(card).map_err(|e| e.to_string())?;
+        }
         for event in link.opened() {
             let (id, bytes, handles) = event.encode(1).map_err(|e| format!("{e:?}"))?;
             let sent = ctx.send_event(ctrl, id, &bytes, handles, false);
@@ -654,7 +662,7 @@ impl StoreService {
             new_tag: new_tag.map(|tag| tag.0.to_vec()),
             removed: draft.removed.iter().map(|gone| gone.0.to_vec()).collect(),
         };
-        db.asked = Some(Asked::Draft(draft));
+        db.asked = Some(Asked::Draft(Box::new(draft)));
         Ok(reply)
     }
 
@@ -668,7 +676,7 @@ impl StoreService {
             return Err("Govern or Admit must come first".into());
         };
         let signed = govern::signed(ops, notices)?;
-        match db.store.decide(draft, signed).map_err(|e| e.to_string())? {
+        match db.store.decide(*draft, signed).map_err(|e| e.to_string())? {
             Decision::Saved { number } => Ok(StoreControlDecideReply::Saved { number }),
             Decision::Again => Ok(StoreControlDecideReply::Again),
             Decision::Refused => Err("the rules do not allow it".into()),
@@ -686,7 +694,7 @@ impl StoreService {
                     number: draft.number,
                     adds_member: draft.adds_member(),
                 };
-                (Asked::Draft(*draft), reply)
+                (Asked::Draft(draft), reply)
             }
             Some(Admission::Key(key)) => {
                 let (epoch, secret) = key.key();
@@ -791,9 +799,17 @@ impl StoreService {
                 schema,
                 device_seed,
                 cert,
+                card,
             } => Reply::Open(status!(
                 StoreControlOpenReply,
-                self.open(schema, device_seed, &cert, ctx)
+                self.open(schema, device_seed, &cert, card.as_deref(), ctx)
+            )),
+            Call::SetCard { card } => Reply::SetCard(status!(
+                StoreControlSetCardReply,
+                self.db().and_then(|db| {
+                    let card = PersonCard::decode(&card).map_err(|e| e.to_string())?;
+                    db.store.set_card(card).map_err(|e| e.to_string())
+                })
             )),
             Call::CreateSpace { space } => Reply::CreateSpace(status!(
                 StoreControlCreateSpaceReply,

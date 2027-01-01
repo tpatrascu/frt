@@ -24,6 +24,7 @@ use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
 use crate::message::RemovedNotice;
+use crate::names::{Name, PersonCard};
 use crate::outside::Outside;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
 use crate::tx::{
@@ -97,6 +98,8 @@ struct OwnTables {
     removed_keys: Ids,
     /// `(space, device, contact)`
     contacts: Ids,
+    /// `(space, person, card)`
+    cards: Ids,
     /// `(space, author, number, last, bytes, envelope)`
     carried: Ids,
     /// `(space, record)`, for spaces that are not here, see [`crate::outside`]
@@ -175,6 +178,7 @@ impl FdbStore {
                     ("space", DataType::UInt64),
                     ("home", DataType::VarBytes),
                     ("term", DataType::UInt64),
+                    ("space_name", DataType::VarBytes),
                     ("epoch", DataType::UInt64),
                     ("epoch_tag", DataType::VarBytes),
                     ("next_number", DataType::UInt64),
@@ -308,6 +312,16 @@ impl FdbStore {
                     ("space", DataType::UInt64),
                     ("device", DataType::VarBytes),
                     ("contact", DataType::VarBytes),
+                ],
+                2,
+            )?,
+            cards: open_own(
+                &db,
+                "frt_cards",
+                &[
+                    ("space", DataType::UInt64),
+                    ("person", DataType::VarBytes),
+                    ("card", DataType::VarBytes),
                 ],
                 2,
             )?,
@@ -570,6 +584,7 @@ impl FdbStore {
             self.own.removals,
             self.own.removed_keys,
             self.own.contacts,
+            self.own.cards,
             self.own.refused,
             self.own.space,
         ] {
@@ -686,7 +701,13 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                 ty,
                 matches!(
                     column,
-                    "effect" | "stopped" | "checkpoint_sig" | "order_sig" | "cert" | "used_by"
+                    "effect"
+                        | "stopped"
+                        | "checkpoint_sig"
+                        | "order_sig"
+                        | "cert"
+                        | "used_by"
+                        | "space_name"
                 ),
             )
         })
@@ -1239,6 +1260,7 @@ impl<'a> FdbTx<'a> {
             let others = vec![
                 VarBytes(meta.home.0.into()),
                 UInt64(meta.term),
+                (meta.name.as_ref()).map_or(Null, |name| VarBytes(name.as_str().as_bytes().into())),
                 UInt64(meta.epoch),
                 VarBytes(meta.epoch_tag.0.into()),
                 UInt64(meta.next_number),
@@ -1357,6 +1379,15 @@ impl<'a> FdbTx<'a> {
                     self.put_values(own.contacts, &key, vec![VarBytes(contact.encode())])?;
                 }
                 None => self.delete_values(own.contacts, &key)?,
+            }
+        }
+        for (person, card) in &records.cards {
+            let key = [UInt64(self.space), VarBytes(person.0.into())];
+            match card {
+                Some(card) => {
+                    self.put_values(own.cards, &key, vec![VarBytes(card.encode())])?;
+                }
+                None => self.delete_values(own.cards, &key)?,
             }
         }
         for (&(author, number), envelope) in &records.carried {
@@ -1605,6 +1636,15 @@ impl Tx for FdbTx<'_> {
         })
     }
 
+    fn cards(&self) -> Result<BTreeMap<PersonKey, PersonCard>> {
+        // The keys of people have the same form as those of devices.
+        let cards = self.of_devices(self.store.own.cards, "frt_cards", |bytes| {
+            PersonCard::decode(bytes).ok()
+        })?;
+        let cards = cards.into_iter();
+        Ok(cards.map(|(key, card)| (PersonKey(key.0), card)).collect())
+    }
+
     fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), Carried>> {
         use fdb::Value::{UInt64, VarBytes};
 
@@ -1675,6 +1715,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         _,
         VarBytes(home),
         UInt64(term),
+        name,
         UInt64(epoch),
         VarBytes(epoch_tag),
         UInt64(next_number),
@@ -1690,6 +1731,16 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
     Ok(Meta {
         home: DeviceKey(bytes32(home).ok_or_else(|| damaged("frt_space"))?),
         term: *term,
+        name: match name {
+            Null => None,
+            VarBytes(name) => {
+                let name = str::from_utf8(name)
+                    .ok()
+                    .and_then(|name| Name::new(name).ok());
+                Some(name.ok_or_else(|| damaged("frt_space"))?)
+            }
+            _ => return Err(damaged("frt_space")),
+        },
         epoch: *epoch,
         epoch_tag: SpaceTag(bytes32(epoch_tag).ok_or_else(|| damaged("frt_space"))?),
         next_number: *next_number,

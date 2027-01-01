@@ -10,6 +10,7 @@ use crate::envelope::Envelope;
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, Role};
 use crate::message::RemovedNotice;
+use crate::names::PersonCard;
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::tx::{
     Carried, EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite,
@@ -46,6 +47,7 @@ pub struct MemTx<'a> {
     removals: BTreeMap<DeviceKey, RemovedNotice>,
     removed_keys: BTreeMap<DeviceKey, ConnectionKey>,
     contacts: BTreeMap<DeviceKey, Contact>,
+    cards: BTreeMap<PersonKey, PersonCard>,
     carried: BTreeMap<(DeviceKey, u64), Envelope>,
     refused: BTreeMap<u64, Option<Refusal>>,
 }
@@ -74,6 +76,7 @@ impl<'a> MemTx<'a> {
             removals: BTreeMap::new(),
             removed_keys: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            cards: BTreeMap::new(),
             carried: BTreeMap::new(),
             refused: BTreeMap::new(),
         }
@@ -201,6 +204,10 @@ impl Tx for MemTx<'_> {
         Ok(self.contacts.clone())
     }
 
+    fn cards(&self) -> Result<BTreeMap<PersonKey, PersonCard>> {
+        Ok(self.cards.clone())
+    }
+
     fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), Carried>> {
         let about = |envelope: &Envelope| Carried {
             last: envelope.last_number(),
@@ -287,6 +294,7 @@ impl Tx for MemTx<'_> {
         self.removals.extend(records.removals.clone());
         self.removed_keys.extend(&records.removed_keys);
         put_or_delete(&mut self.contacts, &records.contacts);
+        put_or_delete(&mut self.cards, &records.cards);
         put_or_delete(&mut self.carried, &records.carried);
         self.refused.extend(&records.refused);
         Ok(())

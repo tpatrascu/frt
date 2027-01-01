@@ -21,6 +21,7 @@ use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
 use crate::identity::DeviceCert;
 use crate::message::RemovedNotice;
+use crate::names::{Name, PersonCard};
 use crate::rows::Rows;
 use crate::schema::{
     Column, ColumnNo, ColumnType, IndexNo, MAX_INDEX_ENTRY_BYTES, Schema, Table, TableNo,
@@ -107,6 +108,7 @@ fn meta(next_number: u64) -> Meta {
     Meta {
         home: DeviceKey([255; 32]),
         term: 1,
+        name: (next_number > 3).then(|| Name::new("Kitchen").unwrap()),
         epoch: 1,
         epoch_tag: SpaceTag([6; 32]),
         next_number,
@@ -184,6 +186,7 @@ fn start() -> (Vec<RowChange>, Records) {
         contacts: [2, 3]
             .map(|n| (contact(n, 1).device(), Some(contact(n, 1))))
             .into(),
+        cards: [2, 3].map(|n| (card(n, 1).person, Some(card(n, 1)))).into(),
         carried: [(1, 2), (3, 1)]
             .map(|(number, count)| ((dev.public(), number), Some(envelope(number, count))))
             .into(),
@@ -230,6 +233,11 @@ fn contact(device: u8, number: u64) -> Contact {
     .unwrap()
 }
 
+fn card(person: u8, number: u64) -> PersonCard {
+    let person = PersonSecret::from_seed([person; 32]);
+    PersonCard::sign(&person, Name::new("Ana").unwrap(), number)
+}
+
 /// Whatever [`Tx`] can tell about the tasks 1 to 4 and the records.
 type Content = (
     Vec<Option<Row>>,
@@ -251,6 +259,7 @@ type ForOthers = (
     BTreeMap<DeviceKey, RemovedNotice>,
     BTreeMap<DeviceKey, ConnectionKey>,
     BTreeMap<DeviceKey, Contact>,
+    BTreeMap<PersonKey, PersonCard>,
     BTreeMap<(DeviceKey, u64), Option<Envelope>>,
 );
 
@@ -277,6 +286,7 @@ fn content(tx: &dyn Tx) -> Result<Content> {
             tx.removals()?,
             tx.removed_keys()?,
             tx.contacts()?,
+            tx.cards()?,
             (tx.carried()?.into_iter())
                 .map(|((author, number), about)| {
                     let envelope = tx.carried_envelope(author, number)?;
@@ -325,6 +335,10 @@ fn rows_and_records_are_written_together() {
                 (contact(2, 1).device(), None),
                 (contact(3, 2).device(), Some(contact(3, 2))),
             ]),
+            cards: BTreeMap::from([
+                (card(2, 1).person, None),
+                (card(3, 2).person, Some(card(3, 2))),
+            ]),
             carried: BTreeMap::from([
                 ((dev.public(), 1), None),
                 ((dev.public(), 3), Some(envelope(3, 4))),
@@ -369,6 +383,7 @@ fn rows_and_records_are_written_together() {
                 BTreeMap::from([(dev.public(), notice(4))]),
                 BTreeMap::from([(dev.public(), contact(2, 1).cert.connection)]),
                 BTreeMap::from([(contact(3, 2).device(), contact(3, 2))]),
+                BTreeMap::from([(card(3, 2).person, card(3, 2))]),
                 BTreeMap::from([
                     ((dev.public(), 3), Some(envelope(3, 4))),
                     ((dev_key(9), 7), Some(envelope(7, 1))),

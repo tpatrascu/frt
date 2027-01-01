@@ -19,6 +19,7 @@ pub mod identity;
 pub mod join;
 pub mod limits;
 pub mod message;
+pub mod names;
 pub mod ordered;
 pub mod outside;
 pub mod rows;
@@ -37,6 +38,8 @@ mod carry_tests;
 mod exchange_tests;
 #[cfg(test)]
 mod members_tests;
+#[cfg(test)]
+mod names_tests;
 #[cfg(test)]
 mod ordered_tests;
 #[cfg(test)]

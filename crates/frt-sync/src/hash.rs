@@ -15,6 +15,7 @@ use crate::crypto::{
     PersonKey, SpaceTag,
 };
 use crate::governance::{DeviceRecord, Role};
+use crate::names::Name;
 use crate::schema::TableNo;
 use crate::tx::{Hash, RowChange};
 use crate::value::Row;
@@ -51,6 +52,7 @@ pub fn after_entry(
 pub struct SpaceState<'a> {
     pub epoch: u64,
     pub epoch_tag: SpaceTag,
+    pub name: Option<&'a Name>,
     pub members: &'a BTreeMap<PersonKey, Role>,
     pub devices: &'a BTreeMap<DeviceKey, DeviceRecord>,
     pub seen: &'a BTreeMap<DeviceKey, u64>,
@@ -69,6 +71,10 @@ impl SpaceState<'_> {
         hasher.update(&self.epoch.to_le_bytes());
         hasher.update(&self.epoch_tag.0);
         hasher.update(&self.rows.0);
+        // A name is never empty.
+        let name = self.name.map_or("", Name::as_str);
+        count(&mut hasher, name.len());
+        hasher.update(name.as_bytes());
         count(&mut hasher, self.members.len());
         for (person, role) in self.members {
             hasher.update(&person.0);

@@ -175,6 +175,7 @@ impl<'a> Model<'a> {
             meta: Some(Meta {
                 home: self.home,
                 term: 1,
+                name: None,
                 epoch: 1,
                 epoch_tag: space_tag(&EpochKey::from_bytes([0x42; 32]), SPACE),
                 next_number: self.next_number,

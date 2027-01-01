@@ -28,7 +28,7 @@ use crate::{
     Broker, BrokerPaths,
     flow::{Access, Rights},
     grants::*,
-    names::{Names, space_name},
+    names::Names,
     offer::{Offer, Offers},
     person::{Person, connection_key},
     pressure::Memory,
@@ -493,13 +493,17 @@ impl Manager {
         })
     }
 
-    /// What the user calls the apps and databases.
+    /// What the apps, databases, spaces and people are called.
     pub fn names(&self) -> Names {
         let apps = self.state.apps.iter();
         let databases = self.state.databases.iter();
         Names {
             apps: apps.map(|app| (app.id, app.name.clone())).collect(),
             databases: databases.map(|db| (db.id, db.name.clone())).collect(),
+            spaces: self.directory.lock().names(),
+            people: (self.state.people.iter())
+                .map(|given| (PersonKey(given.person), given.name.clone()))
+                .collect(),
         }
     }
 
@@ -512,6 +516,7 @@ impl Manager {
         }
         let manifest = self.manifest(holder)?;
         let grants = self.state.grants.iter().filter(|grant| grant.holder == app);
+        let names = self.names();
         let info = |grant: &GrantRecord| {
             let GrantObject::Database(id) = grant.object;
             let database = find_database(&self.state, &id);
@@ -519,7 +524,8 @@ impl Manager {
             let rights = grant_rights(&manifest, grant)?;
             let tables = rights.tables.iter().map(table_text);
             let spaces = grant.choices.spaces.as_ref();
-            let spaces = spaces.map(|ids| ids.iter().map(|&id| space_name(name, id)).collect());
+            let spaces =
+                spaces.map(|ids| ids.iter().map(|&space| names.space((id, space))).collect());
             Ok(GrantInfo {
                 id: grant.id,
                 app,

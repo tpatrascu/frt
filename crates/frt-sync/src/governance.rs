@@ -13,6 +13,7 @@ use crate::crypto::{
     X25519Public, validate_ed25519_public,
 };
 use crate::identity::DeviceCert;
+use crate::names::Name;
 use crate::schema::Schema;
 
 /// Maximum encoded byte length of a single [`SignedGovOp`].
@@ -90,6 +91,8 @@ pub enum GovOp {
         device: DeviceKey,
         new_tag: SpaceTag,
     },
+    /// Owner gives the space a name, which everybody sees.
+    SetSpaceName { name: Name },
 }
 
 impl GovOp {
@@ -139,6 +142,12 @@ impl GovOp {
                 out.bytes(&device.0);
                 out.bytes(&new_tag.0);
             }
+            GovOp::SetSpaceName { name } => {
+                let mut inner = Writer(Vec::new());
+                name.write_to(&mut inner);
+                out.number(5);
+                out.blob(&inner.0);
+            }
         }
     }
 
@@ -181,6 +190,9 @@ impl GovOp {
                     new_tag,
                 }
             }
+            5 => GovOp::SetSpaceName {
+                name: Name::read_from(&mut rec)?,
+            },
             other => return Err(Malformed::UnknownCase(other)),
         };
         rec.end()?;
@@ -417,6 +429,8 @@ pub struct GovDelta {
     pub devices: BTreeMap<DeviceKey, DeviceRecord>,
     /// The number of the epoch that begins, and the tag of its key.
     pub new_epoch: Option<(u64, SpaceTag)>,
+    /// What the space is called from now on.
+    pub space_name: Option<Name>,
 }
 
 /// Why a [`SignedGovOp`] did not apply (deterministic across all devices).
@@ -608,6 +622,12 @@ impl SpaceMembers {
                 let record = DeviceRecord::from_cert(cert.clone());
                 self.devices.insert(cert.device, record.clone());
                 delta.devices.insert(cert.device, record);
+            }
+            GovOp::SetSpaceName { name } => {
+                if !author_role.is_owner() {
+                    return Err(GovRefusal::NotOwner);
+                }
+                delta.space_name = Some(name.clone());
             }
             GovOp::RemoveDevice {
                 person,

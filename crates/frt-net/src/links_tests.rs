@@ -86,6 +86,7 @@ fn have(log_number: u64) -> Message {
         checkpoint: None,
         seen: BTreeMap::new(),
         contacts: BTreeMap::new(),
+        cards: BTreeMap::new(),
     })
 }
 
@@ -112,6 +113,7 @@ fn join_request(from: u8, space: u64) -> WireMessage {
         space,
         is_look: false,
         cert,
+        card: None,
         invite_mac: [0; 32],
         sig_by_device: Signature([0; 64]),
     };

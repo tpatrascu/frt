@@ -152,6 +152,11 @@ impl<T: Tx> Tx for Faulty<'_, T> {
         self.inner.contacts()
     }
 
+    fn cards(&self) -> Result<BTreeMap<frt_sync::crypto::PersonKey, frt_sync::names::PersonCard>> {
+        self.call()?;
+        self.inner.cards()
+    }
+
     fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
         self.call()?;
         self.inner.carried()

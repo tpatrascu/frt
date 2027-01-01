@@ -235,6 +235,7 @@ impl Link {
             }
             SyncEvent::Members {
                 space,
+                name,
                 members,
                 invited_until,
                 is_removed: removed,
@@ -244,6 +245,7 @@ impl Link {
                 for (at, members) in parts.into_iter().enumerate() {
                     self.tell_broker(Event::Members {
                         space,
+                        name: name.as_ref().map(ToString::to_string),
                         first: at == 0,
                         members,
                         last: at + 1 == count,
@@ -529,8 +531,11 @@ fn member_parts(members: &[Member]) -> Vec<Vec<MemberRecord>> {
         // Also somebody without a device.
         let mut next = Some(devices.next().unwrap_or(&[]));
         while let Some(devices_now) = next {
-            // The person and the rest of the record take about as much as two devices.
-            let cost = devices_now.len() + 2;
+            // The person and the rest of the record take about as much as two devices, and the name up
+            // to eight.
+            let name = member.name.as_ref().map(ToString::to_string);
+            let cost =
+                devices_now.len() + 2 + name.as_ref().map_or(0, |name| name.len().div_ceil(32));
             if keys + cost > MAX_KEYS {
                 parts.push(vec![]);
                 keys = 0;
@@ -539,6 +544,7 @@ fn member_parts(members: &[Member]) -> Vec<Vec<MemberRecord>> {
             parts.last_mut().expect("never empty").push(MemberRecord {
                 person: member.person.0,
                 role: member.role.as_u16() as u8,
+                name,
                 devices: devices_now.iter().map(|device| device.0).collect(),
             });
             next = devices.next();
@@ -580,6 +586,7 @@ mod tests {
     use super::*;
     use frt_store::own::Role;
     use frt_sync::crypto::PersonKey;
+    use frt_sync::names::Name;
 
     #[test]
     fn long_lists_of_members_come_in_parts_that_fit() {
@@ -592,6 +599,7 @@ mod tests {
             Member {
                 person: PersonKey(key(person.into())),
                 role: Role::Writer,
+                name: Name::new(&"𝔸".repeat(64)).ok(),
                 devices: (0..devices).map(|n| DeviceKey(key(n))).collect(),
             }
         };
@@ -604,6 +612,7 @@ mod tests {
         for part in &parts {
             let event = Event::Members {
                 space: 1,
+                name: Some("𝔸".repeat(64)),
                 first: true,
                 members: part.clone(),
                 last: false,

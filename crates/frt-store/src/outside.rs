@@ -775,10 +775,11 @@ impl Space {
         };
         let identity = sync.own().identity();
         let (secret, cert) = (identity.secret(), identity.cert().clone());
+        let named = |request: JoinRequest| request.with_card(secret, sync.card());
         let request = match &self.state {
-            State::Look(invitation) => JoinRequest::look(invitation, secret, cert),
+            State::Look(invitation) => JoinRequest::look(invitation, secret, cert).map(named),
             State::Join(join) if !join.is_accepted => {
-                JoinRequest::create(&join.invitation, secret, cert)
+                JoinRequest::create(&join.invitation, secret, cert).map(named)
             }
             State::Join(join) => {
                 if let Some(receiver) = &join.receiver {
@@ -796,7 +797,7 @@ impl Space {
                 let leave = Message::LeaveRequest(leaving.request.clone());
                 let invitation = leaving.invitation.as_ref().filter(|_| !is_accepted);
                 let host = invitation.map(|invitation| invitation.owner_device);
-                let join = invitation.map(|i| JoinRequest::create(i, secret, cert));
+                let join = invitation.map(|i| JoinRequest::create(i, secret, cert).map(named));
                 for to in self.connected.clone() {
                     let message = match &join {
                         // It would not listen to anything else.

@@ -132,8 +132,14 @@ pub fn space_name(space: &SpaceName) -> String {
     name(&space.text, &space.by)
 }
 
+/// With a part of the key if somebody else is called the same.
 fn person_name(person: &PersonName) -> String {
-    name(&person.text, &person.by)
+    let name = name(&person.text, &person.by);
+    if person.same {
+        format!("{name} ({})", key_text(&person.key))
+    } else {
+        name
+    }
 }
 
 /// The words of somebody else, which cannot end their quotation themselves.
@@ -937,6 +943,7 @@ mod tests {
             key: vec![1; 32],
             text: text.into(),
             by,
+            same: false,
         }
     }
 

@@ -712,6 +712,10 @@ mod tests {
             unreachable!()
         }
 
+        fn cards(&self) -> Result<BTreeMap<PersonKey, crate::names::PersonCard>> {
+            unreachable!()
+        }
+
         fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), crate::tx::Carried>> {
             unreachable!()
         }

@@ -175,6 +175,10 @@ impl<T: Tx> Tx for Seen<'_, T> {
         self.all.contacts()
     }
 
+    fn cards(&self) -> Result<BTreeMap<PersonKey, frt_sync::names::PersonCard>> {
+        self.all.cards()
+    }
+
     fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
         self.all.carried()
     }

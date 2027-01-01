@@ -18,6 +18,9 @@ use frt_sync::crypto::{DeviceSecret, EpochKey};
 use frt_sync::decide::Wish;
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::LeaveRequest;
+#[cfg(test)]
+use frt_sync::names::Name;
+use frt_sync::names::PersonCard;
 
 use crate::govern::{self, Missing, Signatures};
 use crate::grants::{DatabaseId, now_unix_secs};
@@ -140,12 +143,18 @@ pub(crate) fn table_text(grant: &StoredTableGrant) -> String {
 }
 
 /// What a store learns about its own keys and the person.
-fn open_call(person: &Person, db: &DatabaseRecord, schema: FileFd) -> Call {
+fn open_call(
+    person: &Person,
+    db: &DatabaseRecord,
+    card: Option<&PersonCard>,
+    schema: FileFd,
+) -> Call {
     let device = DeviceSecret::from_seed(db.device_seed.0);
     Call::Open {
         schema,
         device_seed: db.device_seed.clone(),
         cert: person.device_cert(&device).encode(),
+        card: card.map(PersonCard::encode),
     }
 }
 
@@ -161,6 +170,7 @@ pub(crate) fn status(reply: Reply) -> io::Result<()> {
         | Reply::CreateSpace(StoreControlCreateSpaceReply::Ok)
         | Reply::Package(StoreControlPackageReply::Ok)
         | Reply::TurnAway(StoreControlTurnAwayReply::Ok)
+        | Reply::SetCard(StoreControlSetCardReply::Ok)
         | Reply::Look(StoreControlLookReply::Ok)
         | Reply::Join(StoreControlJoinReply::Ok) => Ok(()),
         other => Err(io::Error::other(format!("store refused: {other:?}"))),
@@ -198,6 +208,7 @@ impl Context {
         &self,
         processes: &Mutex<ProcessTable>,
         db: &DatabaseRecord,
+        card: Option<&PersonCard>,
         run: u64,
         cancelled: &AtomicBool,
     ) -> io::Result<Arc<Process>> {
@@ -208,7 +219,7 @@ impl Context {
             old.stop(ExitReason::Closed)?;
         }
         let dir = self.database(&db.id);
-        let call = open_call(&self.person, db, fd(file(&dir, pkg::SCHEMA_PATH)?)?);
+        let call = open_call(&self.person, db, card, fd(file(&dir, pkg::SCHEMA_PATH)?)?);
         self.step("store starting");
         let (child, socket, listener) = spawn_package_store(
             &self.paths,
@@ -315,6 +326,7 @@ impl Manager {
 
     /// Open the store on a thread of its own, because that can take long.
     pub fn start_store(&mut self, db: DatabaseId, run: u64) {
+        let card = self.card();
         let started = find_database(&self.state, &db)
             .cloned()
             .ok_or_else(|| io::Error::other("unknown database"))
@@ -329,7 +341,7 @@ impl Manager {
                         if let Some(before) = before {
                             let _ = before.thread.join();
                         }
-                        match context.open_store(&processes, &record, run, &stop) {
+                        match context.open_store(&processes, &record, card.as_ref(), run, &stop) {
                             Ok(process) => {
                                 let _ = tx.send(Work::StoreOpened { db, run });
                                 // The kernel ends a sandbox together with the thread that started
@@ -698,6 +710,7 @@ fn a_store_learns_nothing_about_the_key_of_the_person() {
     fs::write(dir.join("schema.sql"), "").unwrap();
     let schema = fd(File::open(dir.join("schema.sql")).unwrap()).unwrap();
     fs::remove_dir_all(&dir).unwrap();
+    let card = person.card(Name::new("Ana").unwrap(), 1);
     let db = DatabaseRecord {
         id: [1; 32],
         defining_app: 1,
@@ -705,7 +718,7 @@ fn a_store_learns_nothing_about_the_key_of_the_person() {
         device_seed: frt_ipc::Secret32([0xc7; 32]),
         schema_hash: [2; 32],
     };
-    let call = open_call(&person, &db, schema);
+    let call = open_call(&person, &db, Some(&card), schema);
     for text in [
         format!("{call:?}"),
         format!("{db:?}"),

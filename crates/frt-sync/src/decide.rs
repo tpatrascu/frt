@@ -16,6 +16,7 @@ use crate::exchange::{Outgoing, Session};
 use crate::governance::{GovOp, Role, SignedGovOp};
 use crate::identity::{DeviceCert, JoinRequest};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
+use crate::names::{Name, PersonCard};
 use crate::ordered::Rotation;
 use crate::tx::{InviteRecord, Tx};
 
@@ -89,6 +90,9 @@ pub enum Wish {
         person: PersonKey,
         device: DeviceKey,
     },
+    SetSpaceName {
+        name: Name,
+    },
 }
 
 impl Wish {
@@ -99,6 +103,7 @@ impl Wish {
             (&Wish::AddMember { person, role }, None) => GovOp::AddMember { person, role },
             (&Wish::SetRole { person, role }, None) => GovOp::SetRole { person, role },
             (Wish::AddDevice { cert }, None) => GovOp::AddDevice { cert: cert.clone() },
+            (Wish::SetSpaceName { name }, None) => GovOp::SetSpaceName { name: name.clone() },
             (&Wish::RemoveMember { person }, Some(new_tag)) => {
                 GovOp::RemoveMember { person, new_tag }
             }
@@ -127,6 +132,8 @@ pub struct Draft {
     key: Option<EpochKey>,
     /// The invitation that is used up with it.
     invite: Option<InviteRecord>,
+    /// What whoever joins wants to be called.
+    card: Option<PersonCard>,
 }
 
 /// The signatures for a [`Draft`].
@@ -171,6 +178,7 @@ impl Draft {
             removed: Vec::new(),
             key: None,
             invite: None,
+            card: None,
         };
         let (person, one) = match *wish {
             Wish::RemoveMember { person } => (person, None),
@@ -233,7 +241,7 @@ impl Draft {
         if !same || !devices.eq(&self.removed) || !signed.removed.iter().all(told) {
             return Ok(Decided::Refused);
         }
-        let (applied, outgoing) = match (self.key, &signed.ops[..]) {
+        let (applied, mut outgoing) = match (self.key, &signed.ops[..]) {
             (Some(key), [op]) => {
                 let notices = signed.removed.into_iter();
                 let notices = notices.map(|notice| (notice.device, notice)).collect();
@@ -254,6 +262,10 @@ impl Draft {
         }
         for &device in &self.removed {
             session.flood_guard_mut().forget(device);
+        }
+        if let Some(card) = self.card {
+            // If this device crashes before, the name comes later like all others.
+            outgoing.extend(session.take_cards(tx, &[card])?);
         }
         Ok(Decided::Saved(outgoing))
     }
@@ -382,6 +394,7 @@ pub fn admission<T: Tx>(
             removed: Vec::new(),
             key: None,
             invite: Some(invite),
+            card: request.card.clone(),
         })));
     }
     if !expected.is_active_device(device) {

@@ -209,6 +209,7 @@ impl Member<'_> {
         let meta = Meta {
             home,
             term: 1,
+            name: None,
             epoch: 1,
             epoch_tag: tag,
             next_number: 1,
@@ -1118,6 +1119,9 @@ fn apply_gov_delta(
     for (device, rec) in delta.devices {
         records.devices.insert(device, rec);
     }
+    if delta.space_name.is_some() {
+        meta.name = delta.space_name;
+    }
     if let Some((epoch, space_tag)) = delta.new_epoch {
         meta.epoch = epoch;
         meta.epoch_tag = space_tag;
@@ -1156,6 +1160,7 @@ fn state_after<T: Tx>(tx: &T, meta: &Meta, records: &Records) -> Result<Hash> {
     let state = SpaceState {
         epoch: meta.epoch,
         epoch_tag: meta.epoch_tag,
+        name: meta.name.as_ref(),
         members: &members,
         devices: &devices,
         seen: &seen,

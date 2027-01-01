@@ -42,6 +42,11 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 
 **Names (Y4).** People choose their own name. It travels as a card that is signed with the key of the person, and the card with the highest number counts. A name is only a claim, so each user can give another person a different one, which only this user sees and which counts more. An owner names the space, with an entry in the log.
 
+- **The broker signs the card,** because it has the key of the person. It gives the card to each store, and a store cannot make one. The number is the Unix time, or one more than the last number if that is higher.
+- **The card travels like a contact:** any member passes it on, with up to 64 in a message. Somebody who joins sends it with the request, so the others know the name from the first moment.
+- **At most 64 characters,** without control characters, line ends, invisible characters, and characters that change the direction of writing. A device refuses a message with any other name.
+- **Two people can have the same name.** Then the UI service also shows a part of the key. If two spaces on a computer have the same name, it also shows a part of their number.
+
 ## 4. Keys
 
 Contents are encrypted with a key that all devices of a space know. It has a number, the **epoch**. Whenever a member or device is removed, the device that decides creates a new key and gives it to the home. Each remaining device gets it encrypted for that device only (HPKE), from anybody who has it.
@@ -78,7 +83,8 @@ When two devices connect, each says what it has. Each then sends what the other 
 Have  { space, epoch,
         log:  (term, number, hash),         // ordered changes: complete up to here
         seen: [device -> number],           // all other messages: complete up to here, per author
-        contacts: [device -> number] }      // where each device can be reached, as far as known
+        contacts: [device -> number],       // where each device can be reached, as far as known
+        cards: [person -> number] }         // what each person wants to be called, as far as known
 Send  { envelopes, log entries }
 Need  { object hash, range }
 ```
@@ -157,7 +163,7 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
+frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped)
 frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
@@ -174,7 +180,7 @@ frt_receipt (space, device, log_number, round, sig)                 -- newest si
 frt_carried (space, author, number, last, bytes, envelope)          -- changes of others that are not in the log yet
 frt_terms   (space, term, home, after_number, record)               -- which home gave out which numbers (Y4)
 frt_not_applied (space, device, number)                             -- did not apply, until the author has confirmed the entry (Y4)
-frt_cards   (space, person_key, name, number, sig)                  -- names that people have chosen (Y4)
+frt_cards   (space, person, card)                                   -- names that people have chosen
 ```
 
 ### 6.2 The home

@@ -31,16 +31,17 @@ use crate::apply::Outcome;
 use crate::carry::{AllCarried, Room, add_lacking, last_numbers};
 use crate::change::Change;
 use crate::contact::Contact;
-use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, SpaceTag};
+use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag};
 use crate::envelope::{Envelope, OrderBatch, WrappedKey};
 use crate::errors::{Error, Result, Stop};
 use crate::governance::{LogPayload, SignedGovOp, SpaceMembers};
 use crate::hash::after_entry;
 use crate::limits::{FloodConfig, FloodDecision, FloodGuard};
 use crate::message::{
-    Changes, Contacts, Entries, Have, KeyWrap, MAX_CONTACTS, MAX_NOTICES, MESSAGE_LIMIT, Message,
-    RemovedNotice, WireMessage,
+    Cards, Changes, Contacts, Entries, Have, KeyWrap, MAX_CARDS, MAX_CONTACTS, MAX_NOTICES,
+    MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
+use crate::names::PersonCard;
 use crate::ordered::{
     Entry, MIN_PORTION, Member, OrderSigRecord, Rotation, Taken, decode_order_sig,
 };
@@ -58,6 +59,7 @@ struct Known {
     /// The last own change that others can carry, if not all of them.
     own_end: Option<u64>,
     contacts: BTreeMap<DeviceKey, u64>,
+    cards: BTreeMap<PersonKey, u64>,
 }
 
 /// A signed wire message and the device that it is for.
@@ -279,6 +281,16 @@ impl Session {
         };
         tx.write(&[], &records)?;
         self.tell_all(tx)
+    }
+
+    /// Say what the person of this device wants to be called, as they have signed it.
+    pub fn set_card<T: Tx>(&mut self, tx: &mut T, card: &PersonCard) -> Result<Vec<Outgoing>> {
+        self.member().meta(tx)?;
+        let me = tx.devices()?.remove(&self.device);
+        if me.is_none_or(|me| me.person != card.person) || card.verify().is_err() {
+            return Err(Error::Device("this is not the name of this person".into()));
+        }
+        self.take_cards(tx, std::slice::from_ref(card))
     }
 
     /// The number for the next contact of this device. `now_secs` is the Unix time.
@@ -592,6 +604,7 @@ impl Session {
             }
             Message::KeyWrap(kw) => self.on_key_wrap(tx, &meta, &space_members, &epochs, from, kw),
             Message::Contacts(contacts) => self.on_contacts(tx, &space_members, &contacts.contacts),
+            Message::Cards(cards) => self.take_cards(tx, &cards.cards),
             Message::JoinRequest(_)
             | Message::JoinResponse(_)
             | Message::Preview(_)
@@ -807,6 +820,28 @@ impl Session {
             ours < number && space_members.is_active_device(device)
         });
 
+        // Neither do names.
+        let cards = self.cards(tx)?;
+        let news = |card: &&PersonCard| {
+            let theirs = have.cards.get(&card.person).copied();
+            theirs.unwrap_or(0) < card.number
+        };
+        let news: Vec<_> = (cards.values().filter(news))
+            .take(MAX_CARDS)
+            .cloned()
+            .collect();
+        if !news.is_empty() {
+            answers.push(Message::Cards(Cards {
+                space_tag: have.space_tag,
+                cards: news,
+            }));
+        }
+        let lacks_cards = have.cards.iter().any(|(person, &number)| {
+            let ours = cards.get(person).map_or(0, |card| card.number);
+            ours < number && space_members.members.contains_key(person)
+        });
+        let lacks_news = lacks_contacts || lacks_cards;
+
         let number = have.log_number;
         let next_key = || {
             self.next_key(
@@ -826,7 +861,7 @@ impl Session {
             } else {
                 answers.extend(next_key()?);
             }
-            if answers.is_empty() && lacks_contacts {
+            if answers.is_empty() && lacks_news {
                 return self.tell(tx, from);
             }
             return Ok(answers
@@ -896,10 +931,10 @@ impl Session {
         let peer_ahead = number > meta.log_number;
         // Whatever is sent makes the partner speak again. Asking at the same time as well could go
         // on forever, if each question overtakes the answer to the one before.
-        let asks_for_contacts = lacks_contacts && answers.is_empty();
+        let asks_for_news = lacks_news && answers.is_empty();
         // The partner did not know that this device lacks the key when it got it itself.
         let lacks_key = have.epoch >= meta.epoch && !epochs.contains_key(&meta.epoch);
-        if peer_ahead || lacks_changes || lacks_key || asks_for_contacts {
+        if peer_ahead || lacks_changes || lacks_key || asks_for_news {
             let mut out: Vec<Outgoing> = answers
                 .into_iter()
                 .map(|m| self.sign_outgoing(from, m))
@@ -1389,6 +1424,46 @@ impl Session {
         self.tell_all(tx)
     }
 
+    /// Names that people have chosen. Only those of members count, and of people whom this device
+    /// adds while the home has not confirmed it.
+    pub(crate) fn take_cards<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        cards: &[PersonCard],
+    ) -> Result<Vec<Outgoing>> {
+        let known = tx.cards()?;
+        let is_new = |card: &&PersonCard| card.replaces(known.get(&card.person));
+        if !cards.iter().any(|card| is_new(&card)) {
+            return Ok(vec![]);
+        }
+        let members = self.expected_members(tx)?.members;
+        let mut news: BTreeMap<_, _> = (cards.iter().filter(is_new))
+            .filter(|card| members.contains_key(&card.person) && card.verify().is_ok())
+            .map(|card| (card.person, Some(card.clone())))
+            .collect();
+        if news.is_empty() {
+            return Ok(vec![]);
+        }
+        let gone = known.keys().filter(|person| !members.contains_key(person));
+        news.extend(gone.map(|&person| (person, None)));
+        let records = Records {
+            cards: news,
+            ..Records::default()
+        };
+        tx.write(&[], &records)?;
+        self.tell_all(tx)
+    }
+
+    /// The names of all members who have chosen one.
+    fn cards<T: Tx>(&self, tx: &T) -> Result<BTreeMap<PersonKey, PersonCard>> {
+        let mut cards = tx.cards()?;
+        if !cards.is_empty() {
+            let members = tx.members()?;
+            cards.retain(|person, _| members.contains_key(person));
+        }
+        Ok(cards)
+    }
+
     /// The contacts of all active devices.
     fn contacts<T: Tx>(
         &self,
@@ -1437,10 +1512,12 @@ impl Session {
             contacts.retain(|&device, _| members.is_active_device(device));
         }
         let number = |(device, contact): (DeviceKey, Contact)| (device, contact.number);
+        let cards = self.cards(tx)?.into_iter();
         Ok(Known {
             seen: last_numbers(tx.seen()?, &tx.carried()?),
             own_end: self.own_end(tx)?,
             contacts: contacts.into_iter().map(number).collect(),
+            cards: cards.map(|(person, card)| (person, card.number)).collect(),
         })
     }
 
@@ -1460,6 +1537,7 @@ impl Session {
             mut seen,
             own_end,
             contacts,
+            cards,
         } = known;
         // The message that waits for anybody has to call the home too.
         let is_carrier = to != meta.home && to != self.device;
@@ -1477,6 +1555,7 @@ impl Session {
             checkpoint: meta.checkpoint,
             seen,
             contacts,
+            cards,
         };
         Ok(self.sign_outgoing(to, Message::Have(have)))
     }

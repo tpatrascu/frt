@@ -276,6 +276,7 @@ impl Memory {
             .map(|(person, role)| Member {
                 person,
                 role,
+                name: None,
                 devices: vec![],
             })
             .collect();
@@ -358,6 +359,7 @@ impl Memory {
         let known = &self.run().known[&space];
         let event = SyncEvent::Members {
             space,
+            name: None,
             members: known.members.clone(),
             invited_until: known.invited_until,
             is_removed: known.is_removed,
