@@ -1,17 +1,20 @@
 # Audit of `a47e5a6` · store implement phase F of step S1
 
-Commit of 2026-12-25, range `a47e5a6^..a47e5a6`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-25, range `a47e5a6^..a47e5a6`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Pass with Conditions** · 2 Medium
+**Pass with Conditions** · 2 Medium, 1 Low
 
-The twin test, the hostile app and the random runs exist and find real differences. Both main tests accept too much: the twin test passes several kinds of leaks without a word (F-001), and the test of the hostile app shows that limits are reached, not that they are kept (F-002).
+The commit adds the tests that are meant to prove step S1: the twin test, the hostile app, random runs with queries and previews that can be shortened, and notes about the planted mistakes. It also corrects two real mistakes in `Writer`. A `Preview` now uses up the turn of its app, and the used bytes no longer tell how long a hidden value was. Both corrections are right and have good tests.
+The tests accept more than the results say. The twin test passes some kinds of leaks (F-001). The hostile test shows that limits are reached, but not that they are kept (F-002). The new way of counting bytes leaves an app full after its grant was reduced (F-003).
+The commit honestly reports a leak through failing calculations that only fdb could fix. `0c613bc` has enabled the two ignored tests since then. F-001, F-002 and F-003 are still open.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | Medium | The twin test accepts several kinds of leaks | `crates/frt-sim/src/twins.rs:349` |
-| F-002 | Medium | The test of the hostile app never measures the limits | `crates/frt-store/tests/hostile.rs:534` |
+| F-001 | Medium | The twin test accepts several differences that an app could use | `crates/frt-sim/src/twins.rs:349` |
+| F-002 | Medium | The hostile test shows that limits are reached, not that they are kept | `crates/frt-store/tests/hostile.rs:573` |
+| F-003 | Low | After a reduced grant, deleting rows no longer frees the bytes they used | `crates/frt-store/src/writer.rs:463` |
 
 ## 2. Subsystem slice map
 
@@ -26,53 +29,78 @@ Source: plans/store_s1_plan.md, section 10 "F", at this commit.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | Twin test: stores that differ only in hidden rows/columns/apps/own tables give identical answers; only an insertable taken key may differ | `sub:frt-sim+frt-store` | Partial | F-001 | twins.rs:504-549. The test exists and compares error texts, rows, previews and answers. It accepts too much (F-001). The leak through failing calculations is real, documented, and has an ignored test (write_tests.rs:645-670). |
-| R-02 | Hostile app exceeds every limit alone and all at once; the second app gets no error and waits <= 0.5 s + commit | `sub:frt-sim+frt-store` | Partial | F-002 | hostile.rs:553-594. The write limit of 0.5 s + 0.3 s and "no error" are asserted, but only with separate spaces and a 5 s query time. The version with a common space is ignored until fdb changes (documented). Limits themselves are not measured (F-002). |
-| R-03 | Random runs with three apps against a simple model (rows, rights, roles, bytes), crashes, repeated batches, shortening | `sub:frt-sim+frt-store` | Met | — | apps.rs:1173-1356, shorten.rs:107-161. Rows are compared after every batch and preview; used bytes, outbox and hashes only at the end and after crashes (apps.rs:1108-1140). Everything runs sequentially. |
-| R-04 | The 16 planted mistakes are found; results are truthful | `sub:frt-sim+frt-store` | Partial | F-002 | results.md:245 says all 16 mistakes are found, but line 256 says that nothing finds number 15. The limits claim is finding F-002. |
+| R-01 | Twin test: stores that differ only in hidden rows/columns/apps/own tables give identical answers; only an insertable taken key may differ | `sub:frt-sim+frt-store` | Partial | F-001 | crates/frt-sim/src/twins.rs:504-549 compares rows, previews, answers and errors. A documented leak in fdb remains, with an ignored test at crates/frt-store/src/write_tests.rs:645-670. Some differences are accepted without a word. |
+| R-02 | Hostile app exceeds every limit alone and all at once; the second app gets no error and waits <= 0.5 s + commit | `sub:frt-sim+frt-store` | Partial | F-002 | crates/frt-store/tests/hostile.rs:487-521 asserts no error and at most 0.8 s for each write of the other app. This holds only with separate spaces, and the test with a common space is ignored and documented. |
+| R-03 | Random runs with three apps against a simple model (rows, rights, roles, bytes), crashes, repeated batches, shortening | `sub:frt-sim+frt-store` | Met | — | crates/frt-sim/src/apps.rs:1173-1356 compares queries, previews, batches and rows. Used bytes are compared at the end and after each crash (1108-1140). crates/frt-sim/src/shorten.rs:107-161 shortens failing runs. |
+| R-04 | The 16 planted mistakes are found; results are truthful | `sub:frt-sim+frt-store` | Partial | F-002 | plans/store_s1_results.md says that all 16 mistakes are found, and its note says that nothing finds number 15 as planned, because it does no harm. The sentence that the hostile app exceeded no limit is not backed by the test. |
 
 ## 4. Canonical findings
 
-### F-001 · Medium · The twin test accepts several kinds of leaks
+### F-001 · Medium · The twin test accepts several differences that an app could use
 
 - **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-store` / R-01
 - **Location:** `crates/frt-sim/src/twins.rs:349`
 
-**Issue.** Several kinds of leak pass the twin test silently:
-- **`Taken` is accepted whatever it contains.** If the store named the key of the hidden owner, or a hidden column, the test would only count "taken by something hidden", remove the row, and see equal answers. This is the check `seen.visible(..).is_some()` at writer.rs:818.
-- **`Exists` for an update or delete of a hidden row** is accepted too, because any `Conflict(_)` is fine after the removal (line 535).
-- **For batches with SQL, different keys in a conflict count as equal** (line 344). `statements.rs:1463-1466` also ignores the content of these conflicts, so no random test checks it.
-- **`is_known` (556-569) is wider than its comment.** It accepts any query or preview where only one store answers `Invalid` if the app sees no row in one of the tables, not only calculations without columns.
-- **`ask` sorts all rows** (apps.rs:1161), also for `ORDER BY`. The list "Not compared" does not mention this.
-Mitigation: for batches by key, the random model compares conflicts exactly (apps.rs:548-564, 1489), and write_tests.rs:590 has a fixed test.
+**Issue.** The results say that the answers must be equal, except for a key that is taken. Several other differences pass too:
+- **The content of `Taken` does not matter.** If one store names the key of a hidden owner, or a hidden column, `is_taken` is true. The test removes the row, gets equal answers and goes on.
+- **`Exists` for the update of a hidden row passes,** because any conflict is fine after the removal. The right answer would be `Missing` in both stores.
+- **With SQL in the batch, two conflicts of the same kind are equal if their keys differ.** The comment only justifies this for several rows of one statement. The test does not ask whether the app could insert the row.
+- **`is_known` is wider than its comment.** It accepts every failure with `Invalid` in only one store if the app sees no row in any one of the asked tables. With two statements, the failure can come from the other table.
+- **`ask` sorts all rows and joins all batches.** So an order or a batch size that depends on hidden rows is never found. The list of what is not compared does not say so.
+- **The app itself never asks for an index.** The worst leak of this phase needs one. `random_indexes` was made public, but `twins.rs` does not use it. Only other apps create indexes.
 
-**Evidence.** A = `Conflict{Taken, rows:[hidden key, row: None]}`, b = `Changes` → `is_same` false → `is_taken` true → `remove_hidden` → `Changes` in both → `Ok`.
+For batches by key, the random runs in `apps.rs` compare conflicts exactly, and fixed tests cover `Taken`. For batches with SQL, `statements.rs` ignores the content of these conflicts, so no random run checks it.
 
-All places: crates/frt-sim/src/twins.rs:349-358, 334-346, 531-537
+**Evidence.** `Taken` with a hidden key in one store and `Changes` in the other → crates/frt-sim/src/twins.rs:512 is false → 520 is false → 524 passes → 528 removes the row → 531-533 → 541 is true. The other places are 334-346, 535, 551-569, 583 and 645 in the same file, crates/frt-sim/src/apps.rs:1148-1163 and crates/frt-sim/src/statements.rs:1463-1466.
 
-**Fix.** Before accepting, require that every key in the conflict was named by the batch or is visible, that all columns are readable, and that `Exists` belongs to an insert.
+**Fix.** Before accepting a conflict, require that the batch has named each key or that the app sees the row, that the app reads each named column, and that `Exists` belongs to an insert. Let the app ask for random indexes, and compare rows unsorted for queries with `ORDER BY`.
 
-**Test.** Plant "always name the owner" in `taken`; the twin runs must fail.
+**Test.** Change `taken` so that it always names the owner. The twin runs must fail, by key and by SQL.
 
-**At HEAD.** Still present (twins.rs:422-446, 654; sort in apps.rs:1269). `is_known` is gone.
+**At HEAD.** Still present (crates/frt-sim/src/twins.rs:422-446, 654, 678 and 738, crates/frt-sim/src/apps.rs:1269). `is_known` is gone since `0c613bc`.
 
-### F-002 · Medium · The test of the hostile app never measures the limits
+### F-002 · Medium · The hostile test shows that limits are reached, not that they are kept
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-store` / R-02
-- **Location:** `crates/frt-store/tests/hostile.rs:534`
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-store` / R-02, R-04
+- **Location:** `crates/frt-store/tests/hostile.rs:573`
 
-**Issue.** The results say that the hostile app "exceeded none" of the limits. The test only checks that each expected refusal came at least once. It never checks elapsed time, memory, saved batches per second, used bytes, or how many indexes exist. Example: without the rate limit, "batches without waiting" still gets `Busy` from the queue of 32 (writer.rs:36, 277) and passes. Counting only half of the used bytes would still end in `Full` and pass. The test with all attacks at once accepts any answer, for example only `Busy` (588-593).
-Mitigation: the rate has unit tests (limits.rs:188), and other limits have tests from earlier phases. The claim about this test is still not backed by it.
+**Issue.** The results say that the hostile app exceeded none of the limits. The test only checks that each expected refusal came at least once.
+- It measures no query time, no saved batches per second, no used bytes and no number of indexes. Without the limit of 50 changes per second, the attack `batches without waiting` still gets `Busy` from the queue of 32 batches, and the test passes.
+- With all attacks at once, any answer counts. An attack that only ever got `Busy` passes, so the endless statements may never have had a turn.
+- The longest query of the other app is measured and printed, but never checked. Slow queries also reduce the number of writes, because one thread does both.
+- Both tests are in one program, and `cargo test` runs them at the same time. So twelve attacks of one test disturb the times of the other, although the program exists only to measure time.
+- The store is opened with `open_unsynced`, so the time does not contain the disk sync of a commit.
 
-**Evidence.** `during` → `got` (attack, answer) → `contains_key` (569, 575).
+Other tests cover single limits, for example `a_rate_allows_bursts_but_no_more_on_average`.
 
-All places: crates/frt-store/tests/hostile.rs:534-593; plans/store_s1_results.md:243
+**Evidence.** crates/frt-store/tests/hostile.rs:186-202 and 219-228 only count answers. 567-578 and 588-593 check that they exist. 514 prints the time of queries, and 519 checks only writes. crates/frt-store/src/writer.rs:36, 180-183 and 255-257 show the two reasons for `Busy`. crates/frt-store/tests/hostile.rs:408 opens the store.
 
-**Fix.** Assert bounds: commits <= burst + rate x time, used bytes <= limit, query time <= limit + margin, number of indexes <= 3.
+**Fix.** Check an upper limit for each attack: query time, commits within the burst and the rate, used bytes, and at most three indexes. Require the expected answers also in the test with all attacks. Check the time of queries, and let the two tests wait for each other.
 
-**Test.** The same run with the rate limit removed must fail.
+**Test.** Remove the call of `takes_change` in a copy. The hostile test must fail.
 
-**At HEAD.** Still present (hostile.rs:533-575)
+**At HEAD.** Still present (crates/frt-store/tests/hostile.rs:513-518, 533-579 and 584-593).
+
+### F-003 · Low · After a reduced grant, deleting rows no longer frees the bytes they used
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-sim+frt-store` / R-03
+- **Location:** `crates/frt-store/src/writer.rs:463`
+
+**Issue.** The store now counts only the columns that the app sees at the moment of the change. If the rights change in between, a row counts more when it is written than when it is deleted.
+1. An app fills its limit with long titles. All of them count.
+2. The user takes away the right to read `title`.
+3. The app deletes its rows. Each of them frees only the visible columns, which is about as much as the change itself adds.
+4. The app stays full, although it has no rows anymore. Nothing corrects the number. Only a new installation begins at 0.
+
+Before this commit, deleting a row freed its whole length. The simple version in `apps.rs` counts in the same way, so the random runs agree with it.
+
+**Evidence.** crates/frt-store/src/writer.rs:461-471 uses the current rights for `old` and `new`. crates/frt-store/src/own.rs:881-903 only reads and writes the sum, and `change_grant` does not touch it.
+
+**Fix.** Count the bytes again when a grant changes, or say in the spec that a reduced grant can leave an app full.
+
+**Test.** Fill an app up to `app_bytes`, take away the long column, delete all rows, and expect that an insert works again.
+
+**At HEAD.** Still present (crates/frt-store/src/writer.rs:568-577).
 
 ## 5. Prioritized remediation plan
 
@@ -82,18 +110,19 @@ Nothing.
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `dom:testing`: F-001 (The twin test accepts several kinds of leaks); F-002 (The test of the hostile app never measures the limits)
+- `dom:testing`: F-001 (The twin test accepts several differences that an app could use); F-002 (The hostile test shows that limits are reached, not that they are kept)
+- `sub:frt-store`: F-003 (After a reduced grant, deleting rows no longer frees the bytes they used)
 
 ## 6. High-leverage tests to add
 
-1. Twin runs against a planted store that names the hidden owner or a hidden column in `Taken`, by key and by SQL.
-2. Hostile runs with measured bounds for each limit, also in the run with everything at once.
-3. Twin runs in which the other apps also write and query at the same time, and in which the tested app requests indexes. Now others are only installed, changed and removed (twins.rs:912-942), and the app never asks for an index.
+- Twin runs in which the other apps write and query at the same time, and not only come, change and go.
+- A hostile run in which the other app also uses `Preview`. A `Preview` only has a turn while nobody else waits, so an app that always has a batch waiting could hold it up for ever.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** - The planted mistakes and all run counts and times: I found no script for them in this slice, and nothing was executed.
-- Whether row order or the size of result batches really differs because of hidden rows. The test cannot show it, and I did not trace it through fdb.
-- `hostile.rs` uses `open_unsynced`, so the measured waits do not include a real disk sync. How much that adds is unknown.
+**Not verified:**
+
+- All counts and times in plans/store_s1_results.md, and whether the runs find each planted mistake. There is no script for the planted mistakes, and nothing was run.
+- Whether the order of rows or the size of batches of fdb really depends on hidden rows. fdb joins small batches in its scans, and I did not follow all other kinds of plans.

@@ -1,26 +1,29 @@
 # Audit of `a3cd554` · sync y2 implement phase C: governance log entries, role checks and DeviceKey migration
 
-Commit of 2026-12-26, range `a3cd554^..a3cd554`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-26, range `a3cd554^..a3cd554`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Needs Remediation** · 3 High, 3 Medium, 1 Low
+**Needs Remediation** · 3 High, 3 Medium, 4 Low
 
 Roles and devices are changed through signed entries in the log, and every device evaluates them the same way.
 
-Three rules were too weak. On a device that is not the home, a second change made before the first one is confirmed is lost without a sign (F-001). The home itself could be removed (F-002). And a Reader can claim the device key of somebody else for good (F-003).
+Three rules are too weak. On a device that is not the home, a second change made before the first one is confirmed is lost without a sign (F-001). The home itself could be removed (F-003). And a Reader can claim the device key of somebody else for good (F-002). The keys of new epochs are also stored under a number that another removal can take first (F-004).
 
-F-001 and F-002 were corrected later. **F-003 is still open at HEAD** and needs only a Reader who knows the device key of the other person.
+F-001 and F-003 were corrected later. **F-002 is still open at HEAD** and needs only a Reader who knows the device key of the other person.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
 | F-001 | High | A second pending change of the members is lost without a sign | `crates/frt-sync/src/ordered.rs:268` |
-| F-002 | High | The home can be removed from its own space | `crates/frt-sync/src/governance.rs:548` |
-| F-003 | High | A Reader can claim the device key of another person for good | `crates/frt-sync/src/governance.rs:575` |
-| F-004 | Medium | The last owner is protected as a person, not as somebody who can act | `crates/frt-sync/src/governance.rs:479` |
-| F-005 | Medium | The random runs contain no change of members and no Reader | `crates/frt-sim/src/world.rs:63` |
-| F-006 | Medium | No test changes members on another device than the home | `crates/frt-sync/src/ordered_tests.rs:658` |
-| F-007 | Low | Different member lists are not noticed by the comparison of rows | `crates/frt-sync/src/hash.rs:24` |
+| F-002 | High | A Reader can claim the device key of another person for good | `crates/frt-sync/src/governance.rs:575` |
+| F-003 | High | The home can be removed from its own space | `crates/frt-sync/src/governance.rs:548` |
+| F-004 | Medium | The key of a new epoch is stored before the epoch exists, or not at all | `crates/frt-sync/src/ordered.rs:297` |
+| F-005 | Medium | The last owner is protected as a person, not as somebody who can act | `crates/frt-sync/src/governance.rs:590` |
+| F-006 | Medium | No random run or test covers changes of members away from the home | `crates/frt-sync/src/governance.rs:433` |
+| F-007 | Low | Every local change reads all members and devices of the space | `crates/frt-sync/src/ordered.rs:323` |
+| F-008 | Low | A stored signature can belong to an older state of the log | `crates/frt-sync/src/ordered.rs:709` |
+| F-009 | Low | A space can be created with the certificate of another device | `crates/frt-sync/src/ordered.rs:93` |
+| F-010 | Low | Different member lists are not noticed by the comparison of rows | `crates/frt-sync/src/hash.rs:24` |
 
 ## 2. Subsystem slice map
 
@@ -34,42 +37,58 @@ Source: plans/sync_y2_plan.md, section "7. C — Governance entries, roles and `
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | (step 1) `Role { Reader, Writer, Owner }`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | governance.rs:23-67 |
-| R-02 | (step 1) `GovOp` (signed by a `PersonKey`, with a monotonic per-person governance sequence or log binding): - `AddMember { person: PersonKey, role: Role }` — author must be an active `Owner`. - `SetRole { person: PersonKey, role: Role }` — author must be an active `Owner`; refused if it would leave the space with zero `Owner`s. - `Remove | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | governance.rs:493-616. The plan's rules leave B, C and D open. |
-| R-03 | (step 1) `SpaceMembers` pure state machine (used both in `ordered.rs` and in the `frt-sim` simple reference). | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Partial | F-005 | The pure state machine exists. `frt-sim` never uses it (no `SpaceMembers` or `Governance` in `crates/frt-sim`) |
-| R-04 | Migrate `DeviceId` -> `DeviceKey` across `frt-sync`, `frt-store` (~10 call sites) and `frt-sim`, keeping every existing S1 and Y1 test passing. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | No `DeviceId` left. Store roles moved to `PersonKey::from_u64_id` (own.rs:559-604, 873-880). I found nothing lost. |
-| R-05 | (step 3) `Member::create` initializes the space with the creator as `Owner`, their `DeviceCert`, epoch `1`, and initial `epoch_key`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | ordered.rs:93-164. The success path of `Member::create` has no test. |
-| R-06 | (step 3) Every log entry carries `LogPayload::Data(Change)` or `LogPayload::Governance(SignedGovOp)`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | governance.rs:309, tx.rs:90-104 |
-| R-07 | (step 3) When applying a log entry at index `n`: - Verify `entry.device` is active in `frt_devices` and belongs to an active member in `frt_members` at index `n`. - For `Data(Change)`: require `role ∈ { Writer, Owner }`; otherwise record `applied = false` (entry stays in log, rows unchanged). - For `Governance(op)`: verify `op`'s person- | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | ordered.rs:579-607, 663-689. State is evaluated per index and written in the same transaction, both in `order` and `receive`. |
-| R-08 | (step 3) Local changes check the local author's current role before adding to the outbox (refused immediately if `Reader` or removed). | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | A |
-| R-09 | Update `tx.rs`, `tx_mem.rs` and `tx_fdb.rs` with `frt_members`, `frt_devices`, `frt_epochs`, `frt_invites`, `term`, `epoch`, `checkpoint_sig` and `row_lthash`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | tx_fdb.rs:128-230, 849-949; tx_mem.rs:205-223 |
-| R-10 | Exit check: All Y1 random runs (in memory and with `fdb`) and all `frt-store` S1 tests still pass after the `DeviceKey` migration. A `Reader`'s change is refused identically on every device; demoting a `Writer` to `Reader` at log #50 applies #49 and refuses #51 everywhere; removing the last `Owner` is refused everywhere; a person can add and revoke their own devices without an owner. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Partial | F-001, F-006 | The named unit tests exist (ordered_tests.rs:505, 535, 602). "Add and revoke own devices" bypasses the author's device |
-| R-11 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show a3cd554^:plans/sync_y2_plan.md`) | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | F-005 | Plan and specs unchanged. No results document exists yet (first added in 431d5b9), so nothing is falsely claimed there. The false claim is a code comment, see F-005. |
+| R-01 | (step 1) `Role { Reader, Writer, Owner }`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | crates/frt-sync/src/governance.rs:23-27 |
+| R-02 | (step 1) `GovOp` (signed by a `PersonKey`, with a monotonic per-person governance sequence or log binding): - `AddMember { person: PersonKey, role: Role }` — author must be an active `Owner`. - `SetRole { person: PersonKey, role: Role }` — author must be an active `Owner`; refused if it would leave the space with zero `Owner`s. - `Remove | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Partial | F-001, F-002, F-005 | governance.rs:449-617. Every rule is there as the plan words it, with log binding at :459. Gaps in the rules: A, B, D |
+| R-03 | (step 1) `SpaceMembers` pure state machine (used both in `ordered.rs` and in the `frt-sim` simple reference). | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Partial | F-006 | `SpaceMembers` is used in ordered.rs only. Nothing in `frt-sim` uses it |
+| R-04 | Migrate `DeviceId` -> `DeviceKey` across `frt-sync`, `frt-store` (~10 call sites) and `frt-sim`, keeping every existing S1 and Y1 test passing. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | No `DeviceId` left in `crates/`. No old test was removed |
+| R-05 | (step 3) `Member::create` initializes the space with the creator as `Owner`, their `DeviceCert`, epoch `1`, and initial `epoch_key`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | F-009 | ordered.rs:93-164 |
+| R-06 | (step 3) Every log entry carries `LogPayload::Data(Change)` or `LogPayload::Governance(SignedGovOp)`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | governance.rs:309-312, tx.rs:73-104 |
+| R-07 | (step 3) When applying a log entry at index `n`: - Verify `entry.device` is active in `frt_devices` and belongs to an active member in `frt_members` at index `n`. - For `Data(Change)`: require `role ∈ { Writer, Owner }`; otherwise record `applied = false` (entry stays in log, rows unchanged). - For `Governance(op)`: verify `op`'s person- | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | F-004 | ordered.rs:579-607 (role and device checked per entry, same transaction) |
+| R-08 | (step 3) Local changes check the local author's current role before adding to the outbox (refused immediately if `Reader` or removed). | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | ordered.rs:268-273, 322-326 |
+| R-09 | Update `tx.rs`, `tx_mem.rs` and `tx_fdb.rs` with `frt_members`, `frt_devices`, `frt_epochs`, `frt_invites`, `term`, `epoch`, `checkpoint_sig` and `row_lthash`. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | F-004, F-008 | tx.rs:26-63, 130-146; tx_fdb.rs:129-230 |
+| R-10 | Exit check: All Y1 random runs (in memory and with `fdb`) and all `frt-store` S1 tests still pass after the `DeviceKey` migration. A `Reader`'s change is refused identically on every device; demoting a `Writer` to `Reader` at log #50 applies #49 and refuses #51 everywhere; removing the last `Owner` is refused everywhere; a person can add and revoke their own devices without an owner. | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Partial | F-001, F-006 | The four named cases pass by reading: ordered_tests.rs:505-672. Nothing covers governance submitted off the home, sent through the exchange, or stored in fdb (F-006). Runs not executed |
+| R-11 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show a3cd554^:plans/sync_y2_plan.md`) | `sub:frt-sim+frt-sync+frt-broker+frt-store` | Met | — | No plan or spec change. The results document is due only in phase G (plan §11, step 4) |
 
 ## 4. Canonical findings
 
 ### F-001 · High · A second pending change of the members is lost without a sign
 
-- **Severity / Confidence / Category / Slice / Req:** High / high / `bug` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-08, R-10
+- **Severity / Confidence / Category / Slice / Req:** High / high / `bug` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-02, R-08
 - **Location:** `crates/frt-sync/src/ordered.rs:268`
 
-**Issue.** On a non-home device, `local_gov` checks an operation against confirmed members only and ignores own governance waiting in the outbox.
-- An offline owner revokes stolen devices d1 and d2. Both must be signed with `new_epoch = 2`, and both return `Ok(true)`. The home applies d1 (epoch 2) and refuses d2 with `WrongEpoch`. **d2 stays active, and nobody is told.**
-- Signing d2 with epoch 3 returns `Ok(false)`.
-- Offline `AddMember` then `AddDevice` for the same person: the second returns `Ok(false)`.
-- Two owners who remove at the same time lose one removal in the same way.
+**Issue.** `local_gov` checks an operation against the confirmed members only and ignores own governance operations still in the outbox. On an owner's device that is not the home:
+- It submits `RemoveMember{bob, new_epoch 2}` and then `RemoveMember{carol, new_epoch 2}`. Both return `Ok(true)`. The log applies the first and refuses the second with `WrongEpoch`. Carol stays a full member, and nothing reports it. Giving `new_epoch 3` for the second is refused locally, so two removals can never be queued.
+- It submits `AddMember(x)` and then `AddDevice(x's cert)`. The second gets `Ok(false)` (`UnknownMember`) until the first has made a round trip.
+- Any epoch change that is ordered first also voids a pending removal. A member, even a Reader, can add and revoke own devices repeatedly to defeat the removals of a non-home owner.
 
-**Evidence.** `load_members` uses `meta.epoch` (569-576) → `apply_gov` (270) → outbox, `meta.epoch` unchanged (294-296) → home `order` → governance.rs:598-601 → `applied = false` (ordered.rs:603). Line 534 keeps the doomed entry as `Applied`. Lines 297-306 also store the author's key under `frt_epochs[2]` before the home has accepted the rotation.
+**Evidence.** exchange.rs:110-123 -> ordered.rs:268 `load_members` (:569-576 reads only `tx.members/devices` and `meta.epoch`) -> :295 outbox, `Ok(true)` -> home `order` :419 -> :598-603 `WrongEpoch` => `applied = false` -> author's `receive` :492-514 drops the outbox entry and returns only `Taken::UpTo`.
 
-All places: crates/frt-sync/src/ordered.rs:268-273, 294-307, 534
+All places: crates/frt-sync/src/ordered.rs:268-273 (with governance.rs:557-560, 598-601)
 
-**Fix.** Evaluate against members plus pending own governance. Bind a removal to its key, not to an epoch number. Report refused own entries.
+**Fix.** Evaluate against the members with pending own operations applied. Do not let concurrent removals claim the same epoch number. Report refused own entries.
 
-**Test.** Non-home owner submits two `RemoveDevice` before any contact; after ordering, both are inactive everywhere.
+**Test.** A non-home owner queues two removals offline. After the exchange, both people are gone on all devices.
 
-**At HEAD.** Fixed in f92446a (`expected_members`, `new_tag`, `new_keys`).
+**At HEAD.** Fixed (`expected_members` ordered.rs:984, `new_tag` instead of `new_epoch`, `records.refused`)
 
-### F-002 · High · The home can be removed from its own space
+### F-002 · High · A Reader can claim the device key of another person for good
+
+- **Severity / Confidence / Category / Slice / Req:** High / high / `security` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-02
+- **Location:** `crates/frt-sync/src/governance.rs:575`
+
+**Issue.** `AddDevice` needs no proof that the device agrees, and a device key counts only once per space, for ever. Bob is a Reader in space X and knows Carol's device key K from another shared space. He signs `DeviceCert{person: Bob, device: K, x25519: his own}` and submits `AddDevice` in X, which applies. When Carol is invited to X later, `AddDevice{cert(Carol, K)}` is refused everywhere with `DeviceAlreadyKnown`. An owner's `RemoveDevice` does not free K. Carol can never use that database in X.
+
+**Evidence.** :576 `cert.verify()` -> identity.rs:57-63 checks only the signature of the person -> :580 `author == cert.person` passes for any role -> :583 `contains_key` refuses the real owner of the key.
+
+**Fix.** Require a signature of the device key over (person, device, x25519) in the certificate or in the operation.
+
+**Test.** Bob certifies Carol's device key as his own. It must be refused, and Carol's own certificate must still apply.
+
+**At HEAD.** Still present (governance.rs:605-606; `DeviceCert::verify` in identity.rs is unchanged)
+
+**Checked.** At HEAD the certificate still has only the signature of the person, and `AddDevice` still refuses every key that is already known (`governance.rs:597-610`). The reviewer rated this Medium. It stays High, because the lowest role can use it and no later operation repairs it.
+
+### F-003 · High · The home can be removed from its own space
 
 - **Severity / Confidence / Category / Slice / Req:** High / high / `security` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-02
 - **Location:** `crates/frt-sync/src/governance.rs:548`
@@ -88,77 +107,115 @@ All places: crates/frt-sync/src/governance.rs:548-574, 590-613; ordered.rs:392
 
 **At HEAD.** Fixed (`GovRefusal::IsHome`, governance.rs:583, 620).
 
-### F-003 · High · A Reader can claim the device key of another person for good
+### F-004 · Medium · The key of a new epoch is stored before the epoch exists, or not at all
 
-- **Severity / Confidence / Category / Slice / Req:** High / high / `security` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-02
-- **Location:** `crates/frt-sync/src/governance.rs:575`
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-07, R-09
+- **Location:** `crates/frt-sync/src/ordered.rs:297`
 
-**Issue.** `AddDevice` needs no proof that the certified device agrees. `DeviceCert` carries only the person's signature. **A Reader can claim somebody else's device key for good.**
-- Mallory (Reader in space B) knows Bob's device key from another shared space; a store uses one key for all its spaces (own.rs:50-53). She submits `AddDevice{cert: sign(mallory, bob_device, any valid x25519)}`, which applies everywhere.
-- When an owner later invites Bob, his real certificate gets `DeviceAlreadyKnown` on every device.
-- Removing Mallory does not help: the record stays, inactive, and no operation deletes or reassigns it.
+**Issue.** Epoch keys are saved by number before the epoch exists, and removals work without any key.
+- Off the home, the key goes into `frt_epochs[new_epoch]` at submission. In case F-001, K2 overwrites K1. Then the first removal begins epoch 2 while the author holds only K2, so the right key is lost. If the home rotates first, the author likewise keeps a wrong key for epoch 2.
+- `Session::local_gov` always passes `None`, and the home applies removals of others with `None` (:600). The epoch then advances with no key in `frt_epochs`, and the caller gets `true`.
+Impact here is latent: nothing outside the tests reads `epochs()` in this commit. It breaks as soon as envelopes use it.
 
-**Evidence.** `cert.verify` (576; identity.rs `DeviceCert::verify`, person signature only) → author == `cert.person` (580) → insert (587) → later 583-585.
+**Evidence.** :297 -> tx_fdb.rs:937-943 `put` (upsert); :676-688 sets `meta.epoch` and skips the key if it is `None`.
 
-All places: crates/frt-sync/src/governance.rs:575-589
+All places: crates/frt-sync/src/ordered.rs:297-305, 244-247, 600; exchange.rs:123
 
-**Fix.** Require a signature by the device key over (space, person) in `AddDevice`.
+**Fix.** Bind the key to the operation (for example by its `space_tag`). Move it into `frt_epochs` only when the entry applies. Refuse a removal without a key.
 
-**Test.** A Reader's certificate for a foreign device key is refused, and its real owner can still be added.
+**Test.** Two competing removals with different keys. Afterwards `epochs()[meta.epoch]` has the key of the one that applied.
 
-**At HEAD.** Still present (governance.rs:597-610, identity.rs:36-41). Invitations hit it too: decide.rs:368 refuses the joiner.
+**At HEAD.** Mostly fixed (`new_keys` by tag, `Rotation`). `local_gov` still accepts a removal without a key (exchange.rs:327-332, ordered.rs:395, 1104-1115)
 
-**Checked.** At HEAD the certificate still has only the signature of the person (`identity.rs:36-41`, `:71-77`), and `AddDevice` still refuses every key that is already known (`governance.rs:597-610`).
+**Checked.** At HEAD only tests and `frt-sim` call `local_gov` without a key.
 
-### F-004 · Medium · The last owner is protected as a person, not as somebody who can act
+### F-005 · Medium · The last owner is protected as a person, not as somebody who can act
 
 - **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-02
-- **Location:** `crates/frt-sync/src/governance.rs:479`
+- **Location:** `crates/frt-sync/src/governance.rs:590`
 
-**Issue.** Last-owner protection counts persons, not owners who can still act.
-- The only owner revokes their only device: accepted.
-- Or: `AddMember{Carol, Owner}` without a device, then the first owner demotes themselves: accepted, since the count is 2.
-- Either way no active owner device is left, so members, roles and removals are frozen for good.
+**Issue.** The protection of the last owner counts people, not usable devices, and the home is not protected.
+- A founder with one device, which is also the home, submits `RemoveDevice` for it. It applies. The space still has one Owner, but every `local` returns `NotAllowed` and every governance operation is refused with `InactiveSubmitter`. The founder cannot add a new device either, because the submitter must be active. The space is read-only for ever.
+- The same lockout follows if the only owner with a device demotes itself after adding a second Owner who has no device yet.
+- Removing the home's device or person also applies. The removed device then goes on deciding the order: `order` (ordered.rs:391-396) never checks that it is active.
 
-**Evidence.** `owner_count` reads only `members`; `RemoveDevice` never checks owners.
+**Evidence.** :595 author == person -> :598-608 only epoch and activity are checked -> :609 `active = false` -> `device_role` is `None` -> ordered.rs:324.
 
-All places: crates/frt-sync/src/governance.rs:479-481, 542, 561, 590-613
+All places: crates/frt-sync/src/governance.rs:590-613 (also 542, 548-574)
 
-**Fix.** Refuse whatever leaves no owner with an active device.
+**Fix.** Refuse an operation that leaves no Owner with an active device. Refuse removal of the home until it can move.
 
-**Test.** Both sequences are refused.
+**Test.** After `Member::create`, `RemoveDevice` of the only device returns `false`.
 
-**At HEAD.** Rule still present (governance.rs:564, 580, 612-635). `decide.rs` stops a device from removing itself, but not the second sequence.
+**At HEAD.** Partly fixed (`IsHome`, governance.rs:583, 620). There is still no check for the last active device of the last owner
 
-### F-005 · Medium · The random runs contain no change of members and no Reader
+**Checked.** The removal of the home is a finding of its own, F-003.
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-03
-- **Location:** `crates/frt-sim/src/world.rs:63`
+### F-006 · Medium · No random run or test covers changes of members away from the home
 
-**Issue.** The random runs contain no governance entry and no Reader. The models call `as_change().expect("data payload")` and expect epoch 1. The comment at governance.rs:433 ("Used both in `ordered` and in the `frt-sim` simple reference model") is false. So deciding alike about governance under crashes, portions and loss is untested here.
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-03, R-10
+- **Location:** `crates/frt-sync/src/governance.rs:433`
 
-**Evidence.** All places: crates/frt-sim/src/world.rs:63, 574; device.rs:262, 295; governance.rs:433
+**Issue.** The comment says that `SpaceMembers` is "used both in ordered and in the frt-sim simple reference model". That is false.
+- The random runs contain no governance entry, no Reader and no role change. Every payload goes through `expect("data payload")`, and both references apply data without a role check.
+- `Content` compares neither members nor devices nor epochs, so the comparison of fdb with memory does not see them either.
+- No test covers `local_gov` off the home (which would have shown A), `Session::local_gov`, or a governance payload inside a `Message`.
+- No test covers a governance payload in the fdb outbox or log, or update/delete of `frt_members` and `frt_devices` in fdb. tx_tests.rs only inserts one row of each.
 
-**Fix.** Add governance events, and replay the log through `SpaceMembers`.
+**Evidence.** All places: crates/frt-sync/src/governance.rs:433; crates/frt-sim/src/world.rs:60-64, 567-611; crates/frt-sim/src/device.rs:109-125
 
-**At HEAD.** Fixed (world.rs:1294-1340).
+**Fix.** Replay with `SpaceMembers` in world.rs, generate governance events, and add members, devices and epochs to `Content`.
 
-### F-006 · Medium · No test changes members on another device than the home
+**Test.** See TESTS TO ADD 1 and 2.
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-10
-- **Location:** `crates/frt-sync/src/ordered_tests.rs:658`
+**At HEAD.** Fixed for world.rs (`replay` uses `SpaceMembers`, :1294-1302). The fdb unit tests were not checked
 
-**Issue.** - The self-device exit check calls `home.order` directly. The same add-then-revoke through the member's own `local_gov` fails before confirmation (F-001).
-- No test calls `local_gov` on a non-home device, or `Session::local_gov`.
-- No applied `RemoveMember` goes through `Member` with either database, and `FdbTx::delete_values` is never run by a test. If that delete failed silently, a removed member would be back at the next transaction.
+### F-007 · Low · Every local change reads all members and devices of the space
 
-**Evidence.** All places: crates/frt-sync/src/ordered_tests.rs:658-668; tx_fdb.rs:807-813, 922
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `perf` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-08
+- **Location:** `crates/frt-sync/src/ordered.rs:323`
 
-**Test.** Remove a member through `order` and `receive` on fdb, reopen, then check members, devices and epoch.
+**Issue.** Each local change reads and decodes all rows of `frt_members` and `frt_devices`, including certificates and revoked devices, which are never deleted. It only needs its own device and role. The cost of every edit grows with the history of the space.
 
-**At HEAD.** Partly covered (world.rs `RemoveMember` events).
+**Evidence.** `compute` -> `load_members` -> tx_fdb.rs:1103-1156 -> `own_space_rows` (one `get` per row).
 
-### F-007 · Low · Different member lists are not noticed by the comparison of rows
+All places: crates/frt-sync/src/ordered.rs:323, 569-576
+
+**Fix.** Two point lookups. `member_role` (tx_fdb.rs:574) already does one of them.
+
+**Test.** Count the reads of one `local` with 1,000 devices.
+
+**At HEAD.** Still present (ordered.rs:506)
+
+### F-008 · Low · A stored signature can belong to an older state of the log
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-09
+- **Location:** `crates/frt-sync/src/ordered.rs:709`
+
+**Issue.** `append` advances `log_number` and `log_hash` but keeps the old `checkpoint_sig`. tx.rs:57 promises a signature for exactly that state. After any entry without a proof, or a partly taken portion, a stored signature belongs to an older state. No caller passes a signature yet.
+
+**Evidence.** All places: crates/frt-sync/src/ordered.rs:709-717 (also 436-438, 516-520)
+
+**Fix.** Clear it in `append`, or store the whole checkpoint with its number.
+
+**Test.** `order_with_proof(.., Some(sig))`, then `local`. `checkpoint_sig` must be `None`.
+
+**At HEAD.** Fixed (`meta.checkpoint` is a complete `HomeCheckpoint`)
+
+### F-009 · Low · A space can be created with the certificate of another device
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-05
+- **Location:** `crates/frt-sync/src/ordered.rs:93`
+
+**Issue.** `create` does not check that `owner_cert.device == self.device`. With the certificate of another device of the same person, it succeeds. Then every local change is `NotAllowed`, and a second `create` fails with "exists".
+
+**Fix.** Return `Error::Bug` if they differ.
+
+**Test.** `create` with a certificate for another device fails and writes nothing.
+
+**At HEAD.** Still present (ordered.rs:167-181)
+
+### F-010 · Low · Different member lists are not noticed by the comparison of rows
 
 - **Severity / Confidence / Category / Slice / Req:** Low / high / `architecture` / `sub:frt-sim+frt-sync+frt-broker+frt-store` / R-07
 - **Location:** `crates/frt-sync/src/hash.rs:24`
@@ -177,25 +234,28 @@ All places: crates/frt-sync/src/governance.rs:479-481, 542, 561, 590-613
 
 **Tier 1: must fix (Critical, High, missing requirements)**
 
-- `sub:frt-sim+frt-sync+frt-broker+frt-store`: F-001 (A second pending change of the members is lost without a sign)
-- `dom:security`: F-002 (The home can be removed from its own space); F-003 (A Reader can claim the device key of another person for good)
+- `dom:security`: F-002 (A Reader can claim the device key of another person for good)
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `sub:frt-sim+frt-sync+frt-broker+frt-store`: F-004 (The last owner is protected as a person, not as somebody who can act)
-- `dom:testing`: F-005 (The random runs contain no change of members and no Reader); F-006 (No test changes members on another device than the home)
-- `dom:architecture`: F-007 (Different member lists are not noticed by the comparison of rows)
+- `sub:frt-sync`: F-004 (The key of a new epoch is stored before the epoch exists, or not at all); F-005 (The last owner is protected as a person, not as somebody who can act); F-009 (A space can be created with the certificate of another device); F-010 (Different member lists are not noticed by the comparison of rows)
+- `dom:concurrency-perf`: F-007 (Every local change reads all members and devices of the space)
+
+Nothing to do at HEAD: F-001, F-003, F-006, F-008
 
 ## 6. High-leverage tests to add
 
-1. Differential: random governance and data from several owners, some offline, with crashes. Compare `SpaceMembers`, `applied` and epoch on every device after each portion.
-2. Property: after any accepted sequence, an owner with an active device exists and the home is active.
-3. Hostile Reader: certificate for a foreign device key; data and governance from a revoked device, in the same batch as its removal and in the next one.
+1. Random worlds with all five governance operations, submitted from home and non-home devices, offline and concurrently, in memory and fdb. Compare members, devices, epoch, `applied` and the key of the current epoch with a replay through `SpaceMembers`.
+2. Differential test of `MemTx` and `FdbTx` on random `Records`: members added, changed, deleted and added again; devices deactivated; governance payloads in outbox and log; reopen in between.
+3. Property over random sequences of operations: at least one Owner has an active device, the home is active, and every operation reported as `Ok(true)` either applies or is reported as refused.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** - Y1 random runs and S1 tests: not run (read-only), and the commit records no result.
-- `Changes.device` is not compared with `from` (exchange.rs:228), and messages are unsigned. A partner can send data in an owner's name and so bypass the role check. The plan defers this to phase D, so I do not count it as a finding.
-- Each own change now reads and decodes all members and devices (ordered.rs:323). I did not measure the cost at 1,000 devices.
+**Not verified:**
+
+- Whether the Y1, S1 and random runs pass: nothing was executed.
+- The time cost of F-007 was not measured.
+- `create_for_store` uses an all-zero epoch key and a device without a certificate (ordered.rs:170-213). I found no path that uses this key in this commit, so it is not a finding. It is gone at HEAD.
+- Entries of unknown or removed devices still get a place in the log with `applied = false`, and `Changes.device` is not compared with the sender (exchange.rs:218-241). The plan allows the first and leaves authentication and limits to phase D, so neither is reported here.

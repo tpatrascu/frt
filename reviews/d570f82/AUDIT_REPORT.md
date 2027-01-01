@@ -1,27 +1,22 @@
 # Audit of `d570f82` · ui u1 implement phase G: release benchmarks, glyph-cache optimization, ui_u1_results.md and frt_ui.md updates
 
-Commit of 2026-12-26, range `d570f82^..d570f82`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-26, range `d570f82^..d570f82`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Needs Remediation** · 1 High, 2 Medium, 2 Low
+**Needs Remediation** · 1 High, 2 Medium, 4 Low
 
-The commit measures the frame times of the interface and speeds up text that is already in the atlas.
-
-The target of 2 ms is reported as reached, but only edits with known glyphs were measured. Each new glyph processes a whole atlas page of 64 MiB (F-001). How long that takes was estimated, not measured. Two tests cannot fail as they are written.
-A
-B
-C
-D
-E
+The commit adds the benchmark `ui_times`, switches on the glyph atlas of `vello_cpu`, and records the results of step U1. The structure holds: a visible edit draws only its row, and an edit outside of the view draws nothing. The reported 2 ms only applies to glyphs that are already in the atlas. Each frame with a new glyph reads and writes a whole atlas page of 64 MiB F-001. The new skipping of clips and glyphs has no comparison of pixels (F-002), and every pane gets an atlas of its own (F-003). F-001, F-002 and F-003 are still open today.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | High | Every new glyph re-processes the whole 64 MiB atlas page | `crates/frt-ui/src/render.rs:898` |
-| F-002 | Medium | Off-screen part of list buffer holds stale pixels after resize | `crates/frt-ui/src/layer.rs:392` |
-| F-003 | Medium | New clip skipping and tighter glyph culling have no test | `crates/frt-ui/src/render.rs:1074` |
-| F-004 | Low | Burst check cannot fail, because it calls on_frame once | `crates/frt-sim/examples/ui_times.rs:823` |
-| F-005 | Low | Open popup makes the shared render context reallocate every frame | `crates/frt-ui/src/render.rs:407` |
+| F-001 | High | Each frame with a new glyph processes the whole 64 MiB atlas page | `crates/frt-ui/src/render.rs:898` |
+| F-002 | Medium | No test compares pixels with the new clip skipping and tighter glyph margins | `crates/frt-ui/src/render.rs:1074` |
+| F-003 | Medium | Each pane allocates its own glyph atlas of 64 MiB | `crates/frt-ui/src/layer.rs:145` |
+| F-004 | Low | Two thirds of the list buffer hold old pixels after a resize | `crates/frt-ui/src/layer.rs:392` |
+| F-005 | Low | An open popup makes the shared drawing context start again twice per frame | `crates/frt-ui/src/layer.rs:515` |
+| F-006 | Low | The checks of the burst can never fail | `crates/frt-sim/examples/ui_times.rs:823` |
+| F-007 | Low | Three statements in the results do not match the benchmark | `plans/ui_u1_results.md:156` |
 
 ## 2. Subsystem slice map
 
@@ -36,126 +31,179 @@ Source: plans/ui_u1_plan.md, section "11. G — Measure and decide", as of d570f
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | **One visible row changes** (checkbox toggle / title edit): total time from `on_frame` -> `LiveTable` apply -> bindings -> Masonry layout/paint -> `vello_cpu` dirty-rect rasterize -> `LayerCommit`. Separate binding/layout time from rasterization time. | `sub:frt-sim+frt-ui` | Partial | F-001 | `FrameTimings` separates apply / bindings / redraw / raster (crates/frt-ui/src/frame.rs:1127), and cases 1a-1c are measured. The title edit only covers glyphs that are already cached |
-| R-02 | **One off-screen row changes** (and 1,000 off-screen rows change): verify 0 layout, 0 paint, 0 draw, and measure index-only cost. | `sub:frt-sim+frt-ui` | Met | — | ui_times.rs sections 2a/2b assert 0 layout, compose, redraw, pixels and commits. Clean exit at crates/frt-ui/src/frame.rs:1060-1069 |
-| R-03 | **500-commit burst** between two frames: verify 1 frame update and measure total frame time. | `sub:frt-sim+frt-ui` | Partial | F-004 | Frame time is measured. The "1 frame" asserts cannot fail |
-| R-04 | **Full-pane initial draw** (1920 × 1080 and 3840 × 2160) vs single-row dirty-rect draw, comparing directly with [appendix A of frt_ui.md] (spec measured ~0.07 ms CPU for 1 row at 1080p, ~2.4 ms full screen). | `sub:frt-sim+frt-ui` | Met | — | `measure_isolated_vello` at 1080p and 4K, plus a 4K `on_frame` |
-| R-05 | **Memory:** resident memory of a 10,000-row `KeyedList` with 3-screen scrollable layer buffer (~24 MiB pixels at 1080p) and recycled widget pool. | `sub:frt-sim+frt-ui` | Met | F-002 | Pixel bytes, slot pool and VmRSS are measured. The second and third screens hold no valid pixels |
-| R-06 | Write `ui_u1_results.md`, and update [frt_ui.md] wherever Masonry 0.5 or timings differed. | `sub:frt-sim+frt-ui` | Met | F-001 | plans/ui_u1_results.md and specs/frt_ui.md written |
-| R-07 | (step 7) a single visible row edit (apply + bindings + layout + dirty-rect CPU draw) exceeds **2 ms p99** at 1080p (leaving plenty of margin inside an 8.3 ms 120 Hz frame), | `sub:frt-sim+frt-ui` | Partial | F-001 | The 2 ms gate is reported as PASS, but only for warm-cache edits |
-| R-08 | (step 7) an off-screen row edit causes any layout or drawing, | `sub:frt-sim+frt-ui` | Met | — | As R-02 |
-| R-09 | (step 7) a 500-commit burst triggers more than one frame update, or | `sub:frt-sim+frt-ui` | Partial | F-004 | Code path looks correct (one Take per `on_frame`), but the check proves nothing |
-| R-10 | (step 7) Masonry 0.5 exhibits a blocking layout, focus or IME bug that cannot be cleanly worked around in `frt-ui`. | `sub:frt-sim+frt-ui` | Met | — | No blocking Masonry bug found in this slice |
-| R-11 | Exit check: every phase leaves all checks passing | `sub:frt-sim+frt-ui` | Unverified | — | See UNVERIFIED |
-| R-12 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show d570f82^:plans/ui_u1_plan.md`) | `sub:frt-sim+frt-ui` | Partial | F-001 | "One-time startup cost" (results:166) is wrong, and the PASS verdict (results:5) rests on warm glyphs |
+| R-01 | **One visible row changes** (checkbox toggle / title edit): total time from `on_frame` -> `LiveTable` apply -> bindings -> Masonry layout/paint -> `vello_cpu` dirty-rect rasterize -> `LayerCommit`. Separate binding/layout time from rasterization time. | `sub:frt-sim+frt-ui` | Met | — | crates/frt-sim/examples/ui_times.rs:529-669 measures a checkbox, a title and a badge; the stages come from `FrameTimings` (crates/frt-ui/src/frame.rs:1126-1133) |
+| R-02 | **One off-screen row changes** (and 1,000 off-screen rows change): verify 0 layout, 0 paint, 0 draw, and measure index-only cost. | `sub:frt-sim+frt-ui` | Met | — | crates/frt-sim/examples/ui_times.rs:677-775, with asserts at 707-712 and 760-768 |
+| R-03 | **500-commit burst** between two frames: verify 1 frame update and measure total frame time. | `sub:frt-sim+frt-ui` | Met | F-006 | crates/frt-sim/examples/ui_times.rs:781-841 measures the burst; the asserts at 823-831 prove nothing |
+| R-04 | **Full-pane initial draw** (1920 × 1080 and 3840 × 2160) vs single-row dirty-rect draw, comparing directly with [appendix A of frt_ui.md] (spec measured ~0.07 ms CPU for 1 row at 1080p, ~2.4 ms full screen). | `sub:frt-sim+frt-ui` | Met | — | crates/frt-sim/examples/ui_times.rs:410-483 and 929-984; comparison with appendix A in plans/ui_u1_results.md, part G.3 |
+| R-05 | **Memory:** resident memory of a 10,000-row `KeyedList` with 3-screen scrollable layer buffer (~24 MiB pixels at 1080p) and recycled widget pool. | `sub:frt-sim+frt-ui` | Met | F-003 | crates/frt-sim/examples/ui_times.rs:847-916; the results do not say that each pane needs its own atlas |
+| R-06 | Write `ui_u1_results.md`, and update [frt_ui.md] wherever Masonry 0.5 or timings differed. | `sub:frt-sim+frt-ui` | Met | F-007 | plans/ui_u1_results.md and specs/frt_ui.md are written |
+| R-07 | (step 7) a single visible row edit (apply + bindings + layout + dirty-rect CPU draw) exceeds **2 ms p99** at 1080p (leaving plenty of margin inside an 8.3 ms 120 Hz frame), | `sub:frt-sim+frt-ui` | Partial | F-001 | The gate at crates/frt-sim/examples/ui_times.rs:987-1012 and plans/ui_u1_results.md:139-143 report 1.06 to 1.74 ms, but almost only for glyphs that are already in the atlas |
+| R-08 | (step 7) an off-screen row edit causes any layout or drawing, | `sub:frt-sim+frt-ui` | Met | — | Same evidence as R-02 |
+| R-09 | (step 7) a 500-commit burst triggers more than one frame update, or | `sub:frt-sim+frt-ui` | Met | F-006 | `on_frame` takes one bundle per call (crates/frt-ui/src/frame.rs:911-1146), and the toolkit test of the burst checks the version at the end |
+| R-10 | (step 7) Masonry 0.5 exhibits a blocking layout, focus or IME bug that cannot be cleanly worked around in `frt-ui`. | `sub:frt-sim+frt-ui` | Met | — | plans/ui_u1_results.md:24-36 lists the problems of Masonry and a way around each of them |
+| R-11 | Exit check: every phase leaves all checks passing | `sub:frt-sim+frt-ui` | Unverified | — | Builds and tests were not allowed |
+| R-12 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show d570f82^:plans/ui_u1_plan.md`) | `sub:frt-sim+frt-ui` | Partial | F-001, F-007 | plans/ui_u1_results.md:166 calls the cost of the atlas "one-time", and the PASS rests on known glyphs. The commit does not change the plan |
 
 ## 4. Canonical findings
 
-### F-001 · High · Every new glyph re-processes the whole 64 MiB atlas page
+### F-001 · High · Each frame with a new glyph processes the whole 64 MiB atlas page
 
-- **Severity / Confidence / Category / Slice / Req:** High / high / `perf` / `sub:frt-sim+frt-ui` / R-07, R-01, R-12
+- **Severity / Confidence / Category / Slice / Req:** High / high / `perf` / `sub:frt-sim+frt-ui` / R-07, R-12
 - **Location:** `crates/frt-ui/src/render.rs:898`
 
-**Issue.** `.atlas_cache(true)` makes any frame with at least one uncached outline glyph read and rewrite the full 4096 × 4096 page (16.8M pixels, twice a 4K pane). The key includes glyph, size and one of 4 subpixel positions, so ordinary typing misses often. Entries unused for more than 64 `render_with` calls are also evicted. Example: row 3 changes for about 130 frames, then row 10 changes. Row 10's own glyphs are gone, and the page is processed again. The commit's own numbers give 15 ms for a full 4K draw of half as many pixels, so such an edit likely takes 10 ms or more. That breaks the 2 ms gate and the 8.3 ms frame. Before this commit no atlas existed, and the p99 was 2.1-2.4 ms.
+**Issue.** `.atlas_cache(true)` makes a known glyph cheap and a new one very expensive.
+- If a frame contains at least one outline glyph that is not in the atlas, `vello_cpu` draws it into the atlas page. To do so, it reads and writes all 4096 × 4096 pixels of the page. That is twice the number of pixels of a 4K window.
+- The key of a glyph contains the glyph, the size and one of four horizontal positions inside a pixel. So typing often needs a new entry, also for a letter that was used before.
+- An entry that was not used for more than 64 renders is removed. If one row changes for a while and then another one, the glyphs of the second row can be gone.
 
-**Evidence.** crates/frt-ui/src/render.rs:898 → glifo-0.5.0 glyph.rs:~505-530 (cache miss, insert) → vello_cpu-0.4.0 render.rs `render_with` → `before_render` → text.rs:131-188 `sync_glyph_cache`: `glyph_renderer.render_with(page, SrcOver)` → fine/mod.rs:456-513 `rasterize_region`, for all 1,024 strip rows, unpacks and packs the full width with no early exit. Eviction: glifo atlas/cache.rs, `max_entry_age: 64`.
-Why the benchmark misses it: ui_times.rs:589-593 changes only digits in one fixed sentence, after 20 warm-up frames, and touches every row each 29 frames. The bench prints `max` (ui_times.rs:299), but the results tables leave it out.
+The commit measures 15 ms for drawing a full 4K window. So I expect several milliseconds to more than 10 ms for such a frame, which breaks the limit of 2 ms and also the 8.3 ms of a 120 Hz screen. Before this commit there was no atlas, and the p99 was 2.1 to 2.4 ms.
 
-**Fix.** Avoid whole-page replay: use a small atlas page if the dependency can be patched, or draw uncached glyphs directly and fill the cache outside the frame. Correct the results document.
+The benchmark hides this. The title edit changes only digits in a fixed sentence, and the other rows keep nearly all digits in the atlas. The example prints the maximum, but the results leave it out. They call the cost of the atlas a "one-time startup cost".
 
-**Test.** A title-edit benchmark that brings in unseen characters each frame, and one that edits row A 130 times and then row B, both reporting p99 and max.
+**Evidence.**
 
-**At HEAD.** Still present (crates/frt-ui/src/render.rs:945, :961; plans/ui_u1_results.md:166)
+- crates/frt-ui/src/render.rs:898 switches the atlas on. On a miss, glifo-0.5.0 src/glyph.rs inserts an entry and records the glyph for its page.
+- vello_cpu-0.4.0 src/render.rs:890 calls `before_render`. That calls `sync_glyph_cache` (src/text.rs:130-188), which runs `glyph_renderer.render_with(page, SrcOver)` with a context of page size.
+- vello_cpu-0.4.0 src/region.rs:143-190 creates a region for each of the 1,024 rows of tiles. `rasterize_region` (src/fine/mod.rs:456-513) unpacks the full width of every region and packs it again, also if the row has no command.
+- Eviction: glifo-0.5.0 src/atlas/cache.rs:64-71 and 343-390, with `max_entry_age: 64`.
+- Benchmark: crates/frt-sim/examples/ui_times.rs:589-595 (text of the title), 299-307 (maximum printed), plans/ui_u1_results.md:139-143 and 166.
 
-### F-002 · Medium · Off-screen part of list buffer holds stale pixels after resize
+**Fix.** Do not process the page within a frame. Either use a much smaller page, which needs a patch in `vello_cpu`, or draw unknown glyphs directly and fill the atlas between frames. Correct the results, and report the maximum too.
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-sim+frt-ui` / R-05
-- **Location:** `crates/frt-ui/src/layer.rs:392`
+**Test.** A title edit that brings in an unused character in each frame, and one that edits row 1 for 130 frames and then row 2. Both check p99 and maximum against 2 ms.
 
-**Issue.** `mark_initialized()` skips the full render that used to clear the 3-screen buffer. Resize the pane from 1920 × 1080 to 1280 × 720: `Vec::resize` keeps the old bytes, and only rows 0..684 are redrawn. Rows 684..1566 then show the old list, sheared by the new stride. On the first frame that area is transparent instead of the background. The commit still advertises `scroll_range` as "covered by the currently materialized buffer" (crates/frt-ui/src/layer.rs:41-43), while `changed_areas` names only the visible part. A compositor that scrolls inside the range shows garbage. No consumer exists yet at this commit. Before it the area was blank background, so missing overscan rows are older than this commit.
+**At HEAD.** Still present (crates/frt-ui/src/render.rs:945 and 961, plans/ui_u1_results.md:166).
 
-**Evidence.** crates/frt-ui/src/layer.rs:382 `buffer.resize` → crates/frt-ui/src/render.rs:242-255 (no clearing) → crates/frt-ui/src/layer.rs:387-398 → crates/frt-ui/src/render.rs:456 (full render not taken) → crates/frt-ui/src/layer.rs:437-449.
-
-**Fix.** Clear the rest of the buffer on resize and report it as changed, or limit `scroll_range` to what was drawn.
-
-**Test.** Resize, then assert that every pixel below the viewport is the clear colour or a correct row.
-
-**At HEAD.** Code gone (lists are drawn by pages.rs since 3f85235)
-
-### F-003 · Medium · New clip skipping and tighter glyph culling have no test
+### F-002 · Medium · No test compares pixels with the new clip skipping and tighter glyph margins
 
 - **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-sim+frt-ui` / R-11
 - **Location:** `crates/frt-ui/src/render.rs:1074`
 
-**Issue.** The commit adds skipped clips, disjoint-clip depth, and glyph margins cut from 2.5× to 1.2×/0.55× of the font size, but adds no test. The only dirty-versus-full pixel comparison is tests/ime.rs:318-334: three labels, no list and no clip path. A wrong push/pop pairing or a margin that is too tight in a `KeyedList` (clip set at crates/frt-ui/src/list.rs:260) would leave wrong pixels, and every test would still pass. tests/sandbox.rs:242-302 only hashes buffers, and frt-sim/src/ui.rs compares no pixels.
+**Issue.** The commit adds several shortcuts to `CullingSink` and the renderer: it drops clips that do not touch the dirty area, counts nested dropped clips, cuts the margin around glyphs, and reuses a larger context. A mistake in any of them leaves wrong or missing pixels. The only test that compares a partial with a full drawing uses three labels in a `Flex`, without a clip, a list or an overlay, and not through `LayerCompositor`. Clips come from `KeyedList`, so the new code for clips never runs in that test. The specification and the results still promise equality pixel for pixel, based on this one test.
 
-**Evidence.** crates/frt-ui/src/list.rs:260 → `CullingSink::push_clip` crates/frt-ui/src/render.rs:1074 → no pixel assertion on this path.
+**Evidence.**
 
-All places: crates/frt-ui/src/render.rs:1074-1115, :1182-1192
+- New code: crates/frt-ui/src/render.rs:1074-1115 (`push_clip`, `pop_clip`), 1182-1192 (margins), 557-564 (`ensure_context_at_least`).
+- The clip comes from crates/frt-ui/src/list.rs:260.
+- Only comparison: crates/frt-ui/tests/ime.rs:261-375. crates/frt-ui/tests/sandbox.rs compares hashes of two processes that run the same code, and crates/frt-sim/src/ui.rs checks no pixels.
 
-**Fix.** Compare the list layer with a fresh full render after each random step.
+**Fix.** Draw the visible list and the header again with a new renderer after each random step of the simulation, and compare the pixels.
 
-**Test.** First one under TESTS TO ADD.
+**Test.** Random edits, scrolling, sizes and scale factors through `FrameDriver`. After each frame, the visible part of each layer equals a fresh `render_full`.
 
-**At HEAD.** ime.rs is still the only `render_full` comparison in crates/frt-ui/tests; frt-sim not re-checked
+**At HEAD.** Still present. crates/frt-ui/tests/ime.rs:331 is the only comparison with `render_full` in crates/frt-ui/tests.
 
-### F-004 · Low · Burst check cannot fail, because it calls on_frame once
+### F-003 · Medium · Each pane allocates its own glyph atlas of 64 MiB
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `perf` / `sub:frt-sim+frt-ui` / R-05
+- **Location:** `crates/frt-ui/src/layer.rs:145`
+
+**Issue.** The atlas belongs to a `CpuLayerRenderer`, and each `FrameDriver` creates one through its `LayerCompositor`. A program with five windows therefore needs 320 MiB only for glyphs, mostly the same ones. The first drawing of each pane also pays for creating the page, about 65 ms according to the results. A caller cannot share a renderer: `FrameDriver::new` takes one, reads its background colour and drops it. Before this commit there was no atlas. The results name 64 MiB per `Resources`, but not that each pane has one.
+
+**Evidence.**
+
+- crates/frt-ui/src/frame.rs:518-531 uses only `renderer.clear_color()`. crates/frt-ui/src/layer.rs:145 creates a new renderer, and crates/frt-ui/src/render.rs:367 creates its `Resources`.
+- vello_cpu-0.4.0 src/text.rs:86-96 creates a `Pixmap` of 4096 × 4096 with the first glyph, and all of its pixels are written.
+
+**Fix.** Share one `Resources` between all panes of a thread, or let `FrameDriver` keep the renderer that it gets. A smaller page also solves most of F-001.
+
+**Test.** Open three panes with text and check that the memory grows by one atlas and not by three.
+
+**At HEAD.** Still present (crates/frt-ui/src/layer.rs:206, crates/frt-ui/src/frame.rs:631, crates/frt/src/windows.rs:69).
+
+### F-004 · Low · Two thirds of the list buffer hold old pixels after a resize
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-sim+frt-ui` / R-05
+- **Location:** `crates/frt-ui/src/layer.rs:392`
+
+**Issue.** The buffer of a list is three screens high, but only the first screen is drawn. Before this commit, a full drawing at least cleared the rest. Now `mark_initialized` skips that. If a pane shrinks from 1920 × 1080 to 1280 × 720, the lower two screens keep the bytes of the old list, shifted by the new row length. The layer still reports the full size and a scroll range, and `changed_areas` names only the visible part. A compositor that scrolls within the buffer would show garbage. No such compositor exists in this commit.
+
+**Evidence.** crates/frt-ui/src/layer.rs:382-398 and 437-449, crates/frt-ui/src/render.rs:242-255 (`resize` does not clear), crates/frt-ui/src/layer.rs:38-47 (meaning of the scroll range).
+
+**Fix.** Clear the rest of the buffer after a resize and report it as changed, or report only the range that was drawn.
+
+**Test.** Resize a pane and check that each pixel below the visible part has the background colour.
+
+**At HEAD.** The code is gone. Since `3f85235` (ui u2 phase D: scrolling), crates/frt-ui/src/pages.rs draws lists.
+
+### F-005 · Low · An open popup makes the shared drawing context start again twice per frame
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `perf` / `sub:frt-sim+frt-ui` / -
+- **Location:** `crates/frt-ui/src/layer.rs:515`
+
+**Issue.** All layers now share one `RenderContext`. A popup is drawn with `render_full`, which demands a context of exactly its size. The next change in the list needs a larger one. So each frame with both creates two contexts and loses their buffers. The comment "so we never reallocate the context across frames" is wrong then.
+
+**Evidence.** crates/frt-ui/src/layer.rs:514-517, crates/frt-ui/src/render.rs:407 and 546-555 (exact size), 477-490 and 557-564 (at least this size).
+
+**Fix.** Let `render_full` accept a larger context too.
+
+**Test.** Count the created contexts during 100 frames with an open popup and a changing row.
+
+**At HEAD.** Still present (crates/frt-ui/src/render.rs:418 and 586-604, crates/frt-ui/src/layer.rs:587).
+
+### F-006 · Low · The checks of the burst can never fail
 
 - **Severity / Confidence / Category / Slice / Req:** Low / high / `test-gap` / `sub:frt-sim+frt-ui` / R-03, R-09
 - **Location:** `crates/frt-sim/examples/ui_times.rs:823`
 
-**Issue.** One `on_frame` call raises `take_calls`, `bundles_applied` and `frames_committed` by at most 1 each (crates/frt-ui/src/frame.rs:958, 1002, 1124), so "== 1" holds for any burst that commits. If the driver left work behind and drew a second frame, neither this nor crates/frt-ui/src/toolkit.rs:1068 would notice. Merging is done by the in-memory test source, not the driver.
+**Issue.** The example calls `on_frame` once and then checks that there was one `Take`, one applied bundle and one frame. One call raises each of these counters by at most one. So the checks also pass if the driver leaves commits behind and needs a second frame. Nothing checks that the last version is displayed.
 
-**Evidence.** ui_times.rs:816 (single call) → crates/frt-ui/src/frame.rs:911-1146.
+**Evidence.** crates/frt-sim/examples/ui_times.rs:816-831; the counters are at crates/frt-ui/src/frame.rs:958, 1002 and 1124.
 
-All places: crates/frt-sim/examples/ui_times.rs:823-831
+**Fix.** Check that the displayed version is that of the last commit, and that a second `on_frame` returns `None`.
 
-**Fix.** After the burst, assert `!driver.frame_requested()` and that a second `on_frame` returns `None`.
+**Test.** The same checks in the burst test of crates/frt-ui/tests/toolkit.rs.
 
-**Test.** The same.
+**At HEAD.** Still present (crates/frt-sim/examples/ui_times.rs:823).
 
-**At HEAD.** Still present (ui_times.rs:823; crates/frt-ui/src/toolkit.rs:1120)
+### F-007 · Low · Three statements in the results do not match the benchmark
 
-### F-005 · Low · Open popup makes the shared render context reallocate every frame
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `missing-req` / `sub:docs` / R-06, R-12
+- **Location:** `plans/ui_u1_results.md:156`
 
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `perf` / `sub:frt-sim+frt-ui` / —
-- **Location:** `crates/frt-ui/src/render.rs:407`
+**Issue.**
 
-**Issue.** All layers now share one renderer. With a popup open, the list grows the context to pane size, then `render_full` for the popup replaces it with one of exactly popup size. The next list change allocates again, and all reused scratch memory is lost. This contradicts the comment "so we never reallocate the context across frames" (crates/frt-ui/src/render.rs:479). Before, each layer had its own context.
+- The results say that the burst draws 7 visible rows. It is 6, because one of the seven rows is toggled eight times and ends as it was.
+- The specification gives the dirty area 1920 × 38 for the badge, but the benchmark does not record the pixels of that case.
+- The results say that an earlier run under load "is noted separately". Only its drawing times are noted, not its frame times.
 
-**Evidence.** crates/frt-ui/src/layer.rs:414 → `ensure_context_at_least` → crates/frt-ui/src/layer.rs:517 → `ensure_context` (exact size) → next frame repeats.
+**Evidence.** plans/ui_u1_results.md:135 and 156, crates/frt-sim/examples/ui_times.rs:789-800 (rows of the burst) and 630-669 (badge), the badge row in the table of specs/frt_ui.md.
 
-All places: crates/frt-ui/src/render.rs:407, :546-564; crates/frt-ui/src/layer.rs:514-517
+**Fix.** Correct the number, print the pixels of the badge case, and add the frame times under load or remove the remark.
 
-**Fix.** Let `render_full` also accept a larger context.
+**Test.** None needed.
 
-**Test.** Count context creations over 100 frames with an open popup.
-
-**At HEAD.** Still present (crates/frt-ui/src/render.rs:418, :586-606; crates/frt-ui/src/layer.rs:587)
+**At HEAD.** Still present (plans/ui_u1_results.md:135 and 156, specs/frt_ui.md:551).
 
 ## 5. Prioritized remediation plan
 
 **Tier 1: must fix (Critical, High, missing requirements)**
 
-- `dom:concurrency-perf`: F-001 (Every new glyph re-processes the whole 64 MiB atlas page)
+- `dom:concurrency-perf`: F-001 (Each frame with a new glyph processes the whole 64 MiB atlas page)
+- `sub:docs`: F-007 (Three statements in the results do not match the benchmark)
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `sub:frt-sim+frt-ui`: F-002 (Off-screen part of list buffer holds stale pixels after resize)
-- `dom:testing`: F-003 (New clip skipping and tighter glyph culling have no test); F-004 (Burst check cannot fail, because it calls on_frame once)
-- `dom:concurrency-perf`: F-005 (Open popup makes the shared render context reallocate every frame)
+- `dom:testing`: F-002 (No test compares pixels with the new clip skipping and tighter glyph margins); F-006 (The checks of the burst can never fail)
+- `sub:frt-ui`: F-003 (Each pane allocates its own glyph atlas of 64 MiB); F-005 (An open popup makes the shared drawing context start again twice per frame)
+
+Nothing to do at HEAD: F-004
 
 ## 6. High-leverage tests to add
 
-1. Property test: random edits, scrolls, resizes and scale factors through `FrameDriver`. After each frame, the visible list and chrome buffers must equal a fresh `render_full` with a new renderer.
-2. Cold-glyph latency: edits with unseen characters, and edits after more than 64 renders of another row. Gate on p99 and max.
-3. `CullingSink` differential test: random nested clips and groups (disjoint, containing, rotated), rendered with and without culling, must give equal pixels.
+- Random nested clips and groups, drawn with and without `CullingSink`, must give the same pixels.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. Apart from the following, nothing of the commit was built or run.
 
-**Not verified:** - Real time per cache miss for A. The amount of work is certain from the code; the milliseconds are my estimate.
-- Published timings and R-11 (fmt, clippy, tests): not run, by the rules.
-- F-001 group inside a skipped disjoint clip is still forwarded without that clip (crates/frt-ui/src/render.rs:1117). A flood filter or destructive blend there would paint outside it. In Masonry 0.5 I only found groups in slider and scroll bar, with an opacity composite, so I found no reachable case.
-- Single glyphs with ink above 1.2 em or wider than 1.25 em could now be culled wrongly at the edge of a dirty rect. I did not trace a concrete font and layout.
+F-001 was measured with the code of `d656ee4`, in a temporary test next to `crates/frt-ui/tests/toolkit.rs`. It was optimized (`--release`) and ran three times on an i7-1165G7 that had other work too. A pane of 1920 × 1080 had two labels, and each frame changed the text of one:
+- only letters that are in the atlas: median 0.05 to 0.09 ms, p99 0.12 to 0.30 ms
+- one new letter in each frame, 103 frames: median 9.9 to 10.0 ms, p99 10.9 to 16.3 ms
+- the second label, with its old letters, after 220 frames in which only the first one changed: 8.8 to 11.8 ms, and 0.14 to 0.22 ms in the next frame
+
+**Not verified:**
+
+- All published times and R-11, because nothing was run.
+- `render_mask` (crates/frt-ui/src/render.rs:692-706) creates new `Resources` for each mask. Text in a mask would therefore create a 64 MiB page for each drawing. I found no widget that does this.
+- A filter near the lower edge of a dirty area could be cut off, because the context is only as high as the dirty area (crates/frt-ui/src/render.rs:480-490). I found no widget with such a filter.

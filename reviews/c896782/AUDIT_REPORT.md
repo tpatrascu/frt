@@ -1,17 +1,16 @@
 # Audit of `c896782` · broker: make two tests of phase C reliable
 
-Commit of 2026-12-27, range `c896782^..c896782`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-27, range `c896782^..c896782`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Pass with Conditions** · 2 Low
+**Pass with Conditions** · 1 Low
 
-Two tests become less dependent on time. The first one now waits until the failure is counted, which is right. The second one saves only half as many rows (300 instead of 600), which made it unreliable in another way (F-001, corrected the next day in `865f38a`), and the results document still claims 600 rows (F-002).
+This commit wants to make two tests of `b3.rs` independent of timing. The first one now waits until the broker has counted the failure and the process of the store has ended, which is correct. The second one saves 300 rows instead of 600. On a fast disk or in memory, the app is then done before all twenty stores are dead, and the test fails (F-001). That was corrected later in `865f38a` ("broker: save enough rows to outlast twenty dead stores"), so nothing is open today.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | Low | 300 rows can be saved before the twenty stores are dead | `crates/frt-broker/tests/b3.rs:519` |
-| F-002 | Low | Results still say the kill test saves 600 rows | `crates/frt-broker/tests/b3.rs:519` |
+| F-001 | Low | 300 rows can be saved before all twenty stores are dead | `crates/frt-broker/tests/b3.rs:519` |
 
 ## 2. Subsystem slice map
 
@@ -25,40 +24,25 @@ Source: the commit message. The change belongs to phase C of `plans/broker_b3_pl
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | `a_damaged_database_stays_as_it_is_and_wakes_up_nobody` waits until the failure is counted and the store process has ended | `sub:frt-broker` | Met | — | crates/frt-broker/tests/b3.rs:665-675, :687. It still compares the exact number of failures |
-| R-02 | `an_app_survives_twenty_dead_stores_and_saves_every_row_once` saves 300 rows, overlaps all twenty kills, and ends within the time limit | `sub:frt-broker` | Partial | F-001, F-002 | crates/frt-broker/tests/b3.rs:519-534 and the "saved too fast" assertion |
+| R-01 | `a_damaged_database_stays_as_it_is_and_wakes_up_nobody` waits until the failure is counted and the store process has ended | `sub:frt-broker` | Met | — | crates/frt-broker/tests/b3.rs:666-675 and 687. `failures` rises only in `StoreLife::ended`, which also sets `Stopped` |
+| R-02 | `an_app_survives_twenty_dead_stores_and_saves_every_row_once` saves 300 rows, overlaps all twenty kills, and ends within the time limit | `sub:frt-broker` | Partial | F-001 | crates/frt-broker/tests/b3.rs:519-534. The time limit holds, but 300 rows do not always last for twenty kills |
 
 ## 4. Canonical findings
 
-### F-001 · Low · 300 rows can be saved before the twenty stores are dead
+### F-001 · Low · 300 rows can be saved before all twenty stores are dead
 
 - **Severity / Confidence / Category / Slice / Req:** Low / high / `test-gap` / `sub:frt-broker` / R-02
 - **Location:** `crates/frt-broker/tests/b3.rs:519`
 
-**Issue.** The test kills 20 stores while an app saves rows, and expects 21 openings. With 300 rows the app can be done after about 11 kills. The test then waits for a store that nobody needs, and fails although the broker is right.
+**Issue.** The test kills twenty stores while one app saves rows, and it expects 21 opened channels. The app saves each row as a batch of its own. The time per row depends on the disk, and the home of the test is in the temporary folder, which can be in memory. If the app saves about 30 rows between two kills, it is done after about 11 kills. Then it ends, no channel opens any more, and the test fails although the broker is right.
 
-**Evidence.** The message of `865f38a` reports exactly this. The app saves about 30 rows between two kills.
+**Evidence.** b3.rs:519 (300 rows) → b3.rs:524 waits for one open channel in each of the twenty rounds → without an app it runs into the 8 s of `until` (crates/frt-broker/tests/common/mod.rs:181). The message of `865f38a` reports exactly this.
 
-**Fix.** Save enough rows for all kills.
+**Fix.** Save clearly more rows than all kills need, and give the app more time for the rest.
 
 **Test.** None, this is a test itself.
 
-**At HEAD.** Fixed in `865f38a` with 1,000 rows.
-
-### F-002 · Low · Results still say the kill test saves 600 rows
-
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `integration` / `sub:frt-broker` / R-02
-- **Location:** `crates/frt-broker/tests/b3.rs:519`
-
-**Issue.** The test was changed to 300 rows here (and later 1,000 rows in `865f38a`), while the results document still claims evidence from 600 rows. A reader cannot reproduce the stated check as written.
-
-**Evidence.** crates/frt-broker/tests/b3.rs:519 and :534 use 300; `plans/broker_b3_results.md` was not changed.
-
-**Fix.** Update the number, or state that 600 was the original run.
-
-**Test.** None needed.
-
-**At HEAD.** Still present (`plans/broker_b3_results.md:91`).
+**At HEAD.** Fixed in `865f38a` with 1,000 rows (crates/frt-broker/tests/b3.rs:487). Line 502 now allows 40 s.
 
 ## 5. Prioritized remediation plan
 
@@ -68,17 +52,22 @@ Nothing.
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `sub:frt-broker`: F-002 (Results still say the kill test saves 600 rows)
-- Nothing to do at HEAD: F-001 (fixed in `865f38a`)
+Nothing.
+
+Nothing to do at HEAD: F-001
 
 ## 6. High-leverage tests to add
 
-None beyond the regression tests named in the findings.
+- None.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading. It was neither built nor tested.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
+
+Not taken over from the earlier report:
+
+- Low, "Results still say the kill test saves 600 rows": plans/broker_b3_results.md:71 describes the run of phase C (`3b541c8`), and the test saved 600 rows then. The sentence records a measurement and stays true after the test has changed.
 
 **Not verified:**
 
-- Neither test was run, and the timings in the commit message were not checked.
+- I did not run the tests, so the times in the commit message are not confirmed.

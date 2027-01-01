@@ -1,17 +1,20 @@
 # Audit of `142762f` · store implement phase G of step S1
 
-Commit of 2026-12-25, range `142762f^..142762f`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-25, range `142762f^..142762f`. Line numbers refer to this commit unless noted. "Today" and HEAD mean `d656ee4`, so later corrections are not considered.
 
 ## 1. Executive summary and verdict
 
-**Pass with Conditions** · 2 Low
+**Pass with Conditions** · 1 Medium, 2 Low
 
-The program measures every planned case, and the limit of 2,000 rows applies to apps only, on all three paths. One conclusion compares unlike things (F-001), and a method for measurements is public in the library (F-002).
+The commit adds a program that measures the store with up to ten million rows. It writes the numbers into the results and the spec, and lowers the limit of rows per batch of an app from 10,000 to 2,000. The program has a mode for every item of the plan.
+The new limit has a hole: an app can still change up to 3,999 rows in one batch (F-001). One conclusion about moving tables compares two different parts of the table (F-002). A method for measurements is an ordinary public method of the library (F-003).
+All three are still open today.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | Low | Two speeds are compared over different parts of the table | `crates/frt-sim/examples/store_times.rs:658` |
-| F-002 | Low | A public method hands out the database without protection | `crates/frt-store/src/store.rs:257` |
+| F-001 | Medium | A batch can change 3,999 rows although the limit is 2,000 | `crates/frt-store/src/writer.rs:448` |
+| F-002 | Low | Two speeds for moving a table are compared over different rows | `crates/frt-sim/examples/store_times.rs:659` |
+| F-003 | Low | A public method hands out the database without any protection | `crates/frt-store/src/store.rs:257` |
 
 ## 2. Subsystem slice map
 
@@ -27,43 +30,62 @@ Source: plans/store_s1_plan.md, section 11 "G", at this commit.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | Measured: change comes back at 100,000 and 10M rows, by key and SQL, 0 and 100 outbox entries, with 4 expensive queries; copy/index/move of 10M rows; cost of rights; largest batch | `sub:frt-sim+frt-store` | Partial | F-001 | crates/frt-sim/examples/store_times.rs:386-1018 has a mode for every item. The 5,000-row "move" comparison is not like for like. |
-| R-02 | Results and spec corrections match the code (rows per app batch lowered to 2,000, etc.) | `sub:frt-sim+frt-store` | Met | F-001 | Consistent in batch.rs:21,262, app.rs:726, statement.rs:463,724 and writer.rs:448. The move claim in the spec is not backed. |
-| R-03 | Library changes in this commit keep the limits, fairness and rights of phases A to F | `sub:frt-sim+frt-store` | Met | F-002 | The limit sits only on the app path. Changes from other devices keep `MAX_STEPS`. Rights and fairness code is unchanged. |
+| R-01 | Measured: change comes back at 100,000 and 10M rows, by key and SQL, 0 and 100 outbox entries, with 4 expensive queries; copy/index/move of 10M rows; cost of rights; largest batch | `sub:frt-sim+frt-store` | Partial | F-002 | crates/frt-sim/examples/store_times.rs has a mode for every item. The comparison of the two portions for moving does not cover the same rows |
+| R-02 | Results and spec corrections match the code (rows per app batch lowered to 2,000, etc.) | `sub:frt-sim+frt-store` | Partial | F-001, F-002 | The spec and the results say that a batch has at most 2,000 rows (specs/frt_store.md:293, 406; plans/store_s1_results.md:369). The code allows more. The advice for S3 is not backed by the measurement |
+| R-03 | Library changes in this commit keep the limits, fairness and rights of phases A to F | `sub:frt-sim+frt-store` | Partial | F-001, F-003 | Rights and turns are unchanged, and changes from other devices keep 10,000 steps (crates/frt-sync/src/change.rs:31). The lower limit does not hold for every order of steps |
 
 ## 4. Canonical findings
 
-### F-001 · Low · Two speeds are compared over different parts of the table
+### F-001 · Medium · A batch can change 3,999 rows although the limit is 2,000
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-sim+frt-store` / R-02, R-03
+- **Location:** `crates/frt-store/src/writer.rs:448`
+
+**Issue.** `work_out` counts the rows only directly after an SQL step. Row steps behind the last SQL step are not counted again.
+1. An app sends a batch with one SQL step and then 1,999 row steps. These are 2,000 steps, so `is_too_large` accepts the batch.
+2. The SQL step finds 2,000 rows. The check allows exactly 2,000.
+3. The loop adds the 1,999 row steps without a check.
+4. `Change::new` checks the sum, but its limit is still 10,000.
+
+Before this commit, both limits were the same number, so `Change::new` closed this hole. Now an app can hold the writer for about twice the time that the results allow. In their measurement, 2,000 rows that are far apart already took up to 0.70 s. `preview` uses the same path.
+
+**Evidence.** crates/frt-store/src/batch.rs:21 and 242-262 → crates/frt-store/src/writer.rs:430 (pushes only), 447-450 (the only check), 458 (`apply` without a check) → crates/frt-store/src/batch.rs:314 → crates/frt-sync/src/change.rs:31, 134. `statements_have_limits_for_rows_and_time` tries 2,001 rows of one statement, and a row step only before the statement.
+
+**Fix.** Check `steps.len() > MAX_ROWS` once more after the loop, or after every step.
+
+**Test.** Send a statement that finds 2,000 rows, followed by one row step. `submit` and `preview` must both answer `Rejected(TooLarge)`.
+
+**At HEAD.** Still present (crates/frt-store/src/writer.rs:555 and 565).
+
+### F-002 · Low · Two speeds for moving a table are compared over different rows
 
 - **Severity / Confidence / Category / Slice / Req:** Low / high / `integration` / `sub:frt-sim+frt-store` / R-01, R-02
-- **Location:** `crates/frt-sim/examples/store_times.rs:658`
+- **Location:** `crates/frt-sim/examples/store_times.rs:659`
 
-**Issue.** The 50,000-row run moves all 10M rows into a `tasks_v2` (with unique title index) that grows to 10M. The 5,000-row run moves only the first 1M rows into an empty `tasks_v2`. The results then compare 215 s / 10M with 21 s / 1M and conclude "just as fast". The cheap start of one run is compared with the average of the other. If inserts get slower as table and index grow, 5,000-row portions are slower and this program cannot show it. S3 is told to build on it.
+**Issue.** With portions of 50,000 rows, the program moves all ten million rows. With portions of 5,000, it moves only the first million into an empty table. The results compare 215 s for ten million with 21 s for one million and say "just as fast". They compare the average of a long run with the cheap beginning of another one. The new table also has a unique index on the title, which gets slower to fill as it grows. So the measurement cannot show whether small portions are slower. The results and the spec still tell S3 to use them.
 
-**Evidence.** `until` at :659-663 → loop at :671. Claims: plans/store_s1_results.md:314, 386 and specs/frt_store.md:126 ("takes just as long").
+**Evidence.** crates/frt-sim/examples/store_times.rs:658-663 and 671. Claims: plans/store_s1_results.md:314, 386 and specs/frt_store.md:126.
 
-All places: crates/frt-sim/examples/store_times.rs:658-663
+**Fix.** Print the time for the first million rows of the large run too, or move the same rows in both runs.
 
-**Fix.** Also print the time of the first 1M rows of the 50,000 run, or run both over the same range.
+**Test.** None. Repeat the measurement.
 
-**Test.** None; repeat the measurement.
+**At HEAD.** Still present (crates/frt-sim/examples/store_times.rs:727-731, plans/store_s1_results.md:386, specs/frt_store.md:159). The later measurement in the results has the same two ranges.
 
-**At HEAD.** Still present (store_times.rs:727; plans/store_s1_results.md:386; specs/frt_store.md:159).
+### F-003 · Low · A public method hands out the database without any protection
 
-### F-002 · Low · A public method hands out the database without protection
-
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `architecture` / `sub:frt-sim+frt-store` / —
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `architecture` / `sub:frt-sim+frt-store` / R-03
 - **Location:** `crates/frt-store/src/store.rs:257`
 
-**Issue.** `run_unlimited` is a normal public method of the library. It promises "while nobody else writes", but hands out `&Arc<Database>`, which the job can clone and keep. The measuring program does exactly that and later changes rights and creates a view outside the writer thread. Spec 6.1 says "no other thread writes any. Whatever breaks this rule breaks the rights". Only the word "measurements" in a comment protects it.
+**Issue.** `Store::run_unlimited` is an ordinary public method. It promises that nobody else writes meanwhile, but it gives the job an `&Arc<Database>` that the job can clone and keep. The measuring program does that. It then changes rights and creates a view outside of the writer thread. The spec says that no other thread writes rows, and that whatever breaks this rule breaks the rights. Only a comment says that the method is for measurements. Apps cannot reach it, only the host can.
 
-**Evidence.** store_times.rs:264-266 (`Arc::clone` escapes) → :271-280 (`change_rights`, `CREATE MATERIALIZED VIEW`).
+**Evidence.** crates/frt-store/src/store.rs:255-259. crates/frt-sim/examples/store_times.rs:263-280 (`Arc::clone` leaves the job, then `change_rights` and `CREATE MATERIALIZED VIEW`). specs/frt_store.md:173.
 
-**Fix.** Pass `&Database`, or put it behind a feature or `#[doc(hidden)]`.
+**Fix.** Put the method behind a feature that only `frt-sim` turns on, and pass `&Database` instead of the `Arc`.
 
-**Test.** A compile-fail test that the handle cannot outlive the job.
+**Test.** A test that must not compile, in which the job returns the database.
 
-**At HEAD.** Still present (store.rs:568; its comment now also allows "demo setup").
+**At HEAD.** Still present (crates/frt-store/src/store.rs:568). Its comment now also allows "demo setup".
 
 ## 5. Prioritized remediation plan
 
@@ -73,18 +95,18 @@ Nothing.
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `sub:frt-sim+frt-store`: F-001 (Two speeds are compared over different parts of the table)
-- `dom:architecture`: F-002 (A public method hands out the database without protection)
+- `sub:frt-store`: F-001 (A batch can change 3,999 rows although the limit is 2,000)
+- `sub:frt-sim`: F-002 (Two speeds for moving a table are compared over different rows)
+- `dom:architecture`: F-003 (A public method hands out the database without any protection)
 
 ## 6. High-leverage tests to add
 
-1. Exactly 2,000 and 2,001 rows from a mix of key steps and two SQL statements, through `submit` and `preview`.
-2. `INSERT ... SELECT` that yields 2,001 rows, of which some conflict: must be `TooLarge`, not `Conflict`.
-3. A remote change with 10,000 steps still applies on a store whose apps are limited to 2,000.
+- A change from another device with 10,000 steps still applies on a store whose apps may only change 2,000 rows.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice, then a second check of every finding in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading, twice: once by one reviewer at effort xhigh, who first looked without knowing the earlier report and then checked each of its findings. The orchestrator compared every Critical, High and Medium finding that only one of the two audits has with the code. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested.
 
-**Not verified:** - All numbers in the results; I ran nothing.
-- "With 0 or 100 changes in the outbox": the outbox grows from 100 to about 1,300 during the run (store_times.rs:410-412, 441-446). This is conservative, but not what the text says.
+**Not verified:**
+
+- All measured numbers, because I ran nothing.
