@@ -941,11 +941,14 @@ pub enum TimerRead {
 /// the nearest remaining future `Date` expiry via `set_timer`.
 ///
 /// Guarantees that `0` and past timestamps (`<= now_unix_secs`) are NEVER passed to `set_timer`.
+///
+/// An error of the timer comes next to the outcome and not in its place. The grants are gone from the
+/// table, so nobody reports them a second time.
 pub fn expire_and_sync_timer<F>(
     grants: &mut GrantTable,
     now_unix_secs: u64,
     mut set_timer: F,
-) -> io::Result<RevokeOutcome>
+) -> (RevokeOutcome, io::Result<()>)
 where
     F: FnMut(Option<u64>) -> io::Result<()>,
 {
@@ -957,8 +960,7 @@ where
             "next_expiry_secs ({target}) must be strictly in the future (now={now_unix_secs})"
         );
     }
-    set_timer(next)?;
-    Ok(outcome)
+    (outcome, set_timer(next))
 }
 
 /// Handle one `timerfd` wakeup event (`Expired`, `ClockJumped`, or `WouldBlock`) against
@@ -971,12 +973,12 @@ pub fn handle_timer_read<F>(
     read: TimerRead,
     now_unix_secs: u64,
     set_timer: F,
-) -> io::Result<RevokeOutcome>
+) -> (RevokeOutcome, io::Result<()>)
 where
     F: FnMut(Option<u64>) -> io::Result<()>,
 {
     match read {
-        TimerRead::WouldBlock => Ok(RevokeOutcome::default()),
+        TimerRead::WouldBlock => (RevokeOutcome::default(), Ok(())),
         TimerRead::Expired(_) | TimerRead::ClockJumped => {
             expire_and_sync_timer(grants, now_unix_secs, set_timer)
         }
@@ -1127,7 +1129,7 @@ impl ExpiryTimer {
         grants: &mut GrantTable,
         now_unix_secs: u64,
         force: bool,
-    ) -> io::Result<RevokeOutcome> {
+    ) -> (RevokeOutcome, io::Result<()>) {
         expire_and_sync_timer(grants, now_unix_secs, |target| {
             self.set_target(target, force)
         })
@@ -1138,8 +1140,9 @@ impl ExpiryTimer {
         &mut self,
         grants: &mut GrantTable,
         now_unix_secs: u64,
-    ) -> io::Result<RevokeOutcome> {
-        let ev = self.read()?;
+    ) -> (RevokeOutcome, io::Result<()>) {
+        // After an error, look at the clock all the same.
+        let ev = self.read().unwrap_or(TimerRead::ClockJumped);
         handle_timer_read(grants, ev, now_unix_secs, |target| {
             self.set_target(target, true)
         })

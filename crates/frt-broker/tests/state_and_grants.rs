@@ -1516,25 +1516,25 @@ fn timerfd_never_arms_zero_or_past_and_handles_ecanceled_clock_jumps() {
 
     // 1. Initial sync at `now`: arms `now + 10` (strictly > now and > 0).
     let mut armed_log = Vec::new();
-    let out = expire_and_sync_timer(&mut table, now, |t| {
+    let (out, set) = expire_and_sync_timer(&mut table, now, |t| {
         assert_ne!(t, Some(0), "must never pass 0 to TFD_TIMER_ABSTIME");
         if let Some(secs) = t {
             assert!(secs > now, "must never arm past/present timestamp");
         }
         armed_log.push(t);
         Ok(())
-    })
-    .unwrap();
+    });
+    set.unwrap();
     assert!(out.is_empty());
     assert_eq!(armed_log, vec![Some(now + 10)]);
 
     // 2. ECANCELED (backward wall-clock jump to now - 500): nothing expires, re-arms `now + 10`.
     armed_log.clear();
-    let out = handle_timer_read(&mut table, TimerRead::ClockJumped, now - 500, |t| {
+    let (out, set) = handle_timer_read(&mut table, TimerRead::ClockJumped, now - 500, |t| {
         armed_log.push(t);
         Ok(())
-    })
-    .unwrap();
+    });
+    set.unwrap();
     assert!(out.is_empty());
     assert_eq!(armed_log, vec![Some(now + 10)]);
     assert!(table.is_active(g1, now - 500));
@@ -1543,22 +1543,22 @@ fn timerfd_never_arms_zero_or_past_and_handles_ecanceled_clock_jumps() {
 
     // 3. WouldBlock is a no-op and does not re-arm or revoke.
     armed_log.clear();
-    let out = handle_timer_read(&mut table, TimerRead::WouldBlock, now + 100, |t| {
+    let (out, set) = handle_timer_read(&mut table, TimerRead::WouldBlock, now + 100, |t| {
         armed_log.push(t);
         Ok(())
-    })
-    .unwrap();
+    });
+    set.unwrap();
     assert!(out.is_empty());
     assert!(armed_log.is_empty());
 
     // 4. ECANCELED (forward wall-clock jump to now + 20): expires g1 AND its Revoked child g2,
     //    returns both channels, and re-arms `now + 50` (for g3).
     armed_log.clear();
-    let out = handle_timer_read(&mut table, TimerRead::ClockJumped, now + 20, |t| {
+    let (out, set) = handle_timer_read(&mut table, TimerRead::ClockJumped, now + 20, |t| {
         armed_log.push(t);
         Ok(())
-    })
-    .unwrap();
+    });
+    set.unwrap();
     assert_eq!(
         out.revoked_grants.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![g1, g2]
@@ -1572,13 +1572,14 @@ fn timerfd_never_arms_zero_or_past_and_handles_ecanceled_clock_jumps() {
     );
     assert_eq!(armed_log, vec![Some(now + 50)]);
 
-    // 5. ECANCELED (forward jump past all remaining grants): expires g3 and DISARMS (`None`).
+    // 5. ECANCELED (forward jump past all remaining grants): expires g3 and DISARMS (`None`). Setting
+    //    the timer fails, and the caller learns both.
     armed_log.clear();
-    let out = handle_timer_read(&mut table, TimerRead::ClockJumped, now + 100, |t| {
+    let (out, set) = handle_timer_read(&mut table, TimerRead::ClockJumped, now + 100, |t| {
         armed_log.push(t);
-        Ok(())
-    })
-    .unwrap();
+        Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+    });
+    assert_eq!(set.unwrap_err().raw_os_error(), Some(libc::ECANCELED));
     assert_eq!(
         out.revoked_grants.iter().map(|r| r.id).collect::<Vec<_>>(),
         vec![g3]
@@ -1611,6 +1612,7 @@ fn timerfd_never_arms_zero_or_past_and_handles_ecanceled_clock_jumps() {
     assert!(loaded_tbl.is_empty());
     real_timer
         .sync_with_grants(&mut loaded_tbl, 0, true)
+        .1
         .unwrap();
     assert_eq!(real_timer.armed_unix_secs(), None);
     assert!(real_timer.kernel_remaining().unwrap().is_none());

@@ -868,8 +868,8 @@ impl Manager {
         let outcome = table.revoke_all_for_holder(app);
         table.sync_to_state(&mut state);
         self.save(state)?;
-        self.control.publish(table)?;
-        let mut stopped = Ok(());
+        // The state is saved, so nothing may stop the rest. A second try finds no app.
+        let mut stopped = self.control.publish(table);
         let launches: Vec<_> = self
             .launches
             .iter()
@@ -878,7 +878,9 @@ impl Manager {
             .collect();
         for id in launches {
             self.launches.remove(&id);
-            self.control.stop_app(id, ExitReason::Revoked)?;
+            if let Err(e) = self.control.stop_app(id, ExitReason::Revoked) {
+                stopped = Err(e);
+            }
             let process = self.processes.lock().unwrap().app(id);
             if let Some(process) = process
                 && let Err(e) = process.stop(ExitReason::Revoked)
@@ -992,9 +994,10 @@ impl Manager {
             }
             return Err(e);
         }
-        self.control
-            .publish(GrantTable::load(&after).map_err(io::Error::other)?)?;
-        self.revoke_stores(&dropped)?;
+        let published = GrantTable::load(&after)
+            .map_err(io::Error::other)
+            .and_then(|grants| self.control.publish(grants));
+        self.revoke_stores(&dropped).and(published)?;
         let _ = self.tx.send(Work::JoinOffered);
         Ok(app)
     }

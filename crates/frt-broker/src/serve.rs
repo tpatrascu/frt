@@ -1150,9 +1150,8 @@ fn run_broker_loop(
                     }
                 }
                 _ if token == TIMER_TOKEN => {
-                    if let Ok(due) = state.timer.on_readable(&mut state.grants, now_unix_secs()) {
-                        state.expired(due);
-                    }
+                    let due = state.timer.on_readable(&mut state.grants, now_unix_secs());
+                    state.timer_set(due);
                 }
                 _ => {
                     drain_eventfd(wakefd.as_raw_fd());
@@ -1434,9 +1433,22 @@ impl Loop {
 
     fn sync_timer(&mut self, force: bool) {
         let due = (self.timer).sync_with_grants(&mut self.grants, now_unix_secs(), force);
-        if let Ok(due) = due {
+        self.timer_set(due);
+    }
+
+    /// The grants that are over, and whether the timer is set for the next one.
+    fn timer_set(&mut self, (mut due, mut set): (RevokeOutcome, io::Result<()>)) {
+        // The kernel refuses once if the clock has jumped since the last time. Then more can be due.
+        for _ in 0..3 {
             self.expired(due);
+            let Err(e) = set else { return };
+            if e.raw_os_error() != Some(libc::ECANCELED) {
+                eprintln!("frt-broker: the timer for grants: {e}");
+                return;
+            }
+            (due, set) = (self.timer).sync_with_grants(&mut self.grants, now_unix_secs(), true);
         }
+        self.expired(due);
     }
 
     /// Expire grants whose time is over, even if the timer has not fired yet.
@@ -1889,8 +1901,8 @@ impl Loop {
                 let outcome = self.grants.publish(*next);
                 self.notify_revoked(&outcome);
                 self.recheck_waiting();
-                let due = (self.timer).sync_with_grants(&mut self.grants, now_unix_secs(), true);
-                let _ = reply.send(due.map(|due| self.expired(due)));
+                self.sync_timer(true);
+                let _ = reply.send(Ok(()));
             }
             ControlCmd::Notify(outcome) => self.notify_revoked(&outcome),
             ControlCmd::NeedStore { db, number } => {
