@@ -5,9 +5,12 @@
 //!   when no active call has a deadline (0 wakeups and 0 CPU time while idle).
 //! - **App thread (`AppLoop`)**: multiplexes open app channels using only calls from the 54-call
 //!   app sandbox allowlist (`epoll_*`, `eventfd2`, `read`, `write`, `sendto`, `recvmsg`, `close`).
-//! - **Draining rule**: on every readable event, drains `recv_into` until `WouldBlock` or `Closed`
-//!   *before* handling `EPOLLHUP` / `EPOLLRDHUP`, so a peer's final message sent immediately
-//!   before `close()` is never dropped.
+//! - **Draining rule**: a channel is closed on `EPOLLHUP` / `EPOLLRDHUP` only after `recv_into` has
+//!   returned `WouldBlock` or `Closed`, so a peer's final message sent immediately before `close()`
+//!   is never dropped.
+//! - **Fairness**: each round reads at most [`MAX_FRAMES_PER_ROUND`] frames of a channel. `epoll` is
+//!   level triggered and reports the rest again, so a peer that never stops sending cannot keep the
+//!   thread for itself.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -22,6 +25,9 @@ use crate::frame::{CallError, Error, MAX_MESSAGE_BYTES};
 use crate::handle::HandleSet;
 use crate::socket::{RecvBorrow, Socket};
 use crate::transport::{ClientStream, ClientTransport};
+
+/// How many frames of one channel are read before the others get their turn.
+pub const MAX_FRAMES_PER_ROUND: usize = 64;
 
 const WAKE_TOKEN: u64 = 0;
 /// The handle of [`ServiceHandler::watched`].
@@ -821,10 +827,14 @@ fn run_service_loop<H: ServiceHandler>(
                 ctx.flush_or_mark_closed(cid);
             }
 
-            // 2. Drain ALL readable frames until WouldBlock or EOF BEFORE handling HUP/RDHUP.
+            // 2. Read what has arrived, but not forever. A hangup waits until all of it is read.
             let mut peer_closed = false;
+            let mut is_read = false;
             if (flags & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0 {
-                while let Some(entry) = channels.get(&cid) {
+                for _ in 0..MAX_FRAMES_PER_ROUND {
+                    let Some(entry) = channels.get(&cid) else {
+                        break;
+                    };
                     let recv = entry.socket.recv_into(recv_array);
                     match recv {
                         Ok(RecvBorrow::Frame {
@@ -904,7 +914,10 @@ fn run_service_loop<H: ServiceHandler>(
                                 }
                             }
                         }
-                        Ok(RecvBorrow::WouldBlock) => break,
+                        Ok(RecvBorrow::WouldBlock) => {
+                            is_read = true;
+                            break;
+                        }
                         Ok(RecvBorrow::Closed) => {
                             peer_closed = true;
                             break;
@@ -922,8 +935,9 @@ fn run_service_loop<H: ServiceHandler>(
                 }
             }
 
-            // 3. Only after draining EPOLLIN, close on EOF / HUP / RDHUP / ERR.
-            if (peer_closed || (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0)
+            // 3. Only then close on EOF / HUP / RDHUP / ERR.
+            let hung_up = (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0;
+            if (peer_closed || (is_read && hung_up))
                 && let Some(mut entry) = channels.remove(&cid)
             {
                 poller.remove(entry.socket.as_raw_fd());
@@ -1709,15 +1723,16 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                 on_wake();
             }
 
-            // Drain all readable frames BEFORE acting on EPOLLHUP / EPOLLRDHUP.
+            // Read what has arrived, but not forever. A hangup waits until all of it is read.
             let mut peer_closed = false;
+            let mut is_read = false;
             let mut close_reason = None;
             let mut wake_ui_count = 0usize;
             if (flags & (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0
                 && let Some(arc) = channels.get(&cid).cloned()
             {
                 let mut g = arc.lock().unwrap();
-                loop {
+                for _ in 0..MAX_FRAMES_PER_ROUND {
                     let AppChannelEntry {
                         socket,
                         state,
@@ -1809,7 +1824,10 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                                 }
                             }
                         }
-                        Ok(RecvBorrow::WouldBlock) => break,
+                        Ok(RecvBorrow::WouldBlock) => {
+                            is_read = true;
+                            break;
+                        }
                         Ok(RecvBorrow::Closed) => {
                             peer_closed = true;
                             break;
@@ -1830,7 +1848,7 @@ fn run_app_loop(poller: Poller, shared: Arc<AppShared>, on_wake: Box<dyn Fn() + 
                 close_app_channel(&poller, &mut channels, cid, reason);
                 on_wake();
             } else if peer_closed
-                || (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0
+                || (is_read && (flags & (libc::EPOLLHUP | libc::EPOLLRDHUP | libc::EPOLLERR)) != 0)
             {
                 close_app_channel(&poller, &mut channels, cid, CloseReason::PeerClosed);
                 on_wake();
@@ -2325,5 +2343,88 @@ mod tests {
         ));
         drop((handle, channel));
         assert!(service_wake.upgrade().is_none() && app_wake.upgrade().is_none());
+    }
+
+    /// Sends late `Cancel` frames from some threads without a pause, until it is dropped.
+    struct Flood(Arc<std::sync::atomic::AtomicBool>, Vec<JoinHandle<u64>>);
+
+    impl Flood {
+        /// The socket must have sent its `Hello` and finished call 1.
+        fn start(socket: Socket) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let socket = Arc::new(socket);
+            let threads = (0..2)
+                .map(|_| {
+                    let (stop, socket) = (Arc::clone(&stop), Arc::clone(&socket));
+                    thread::spawn(move || {
+                        let mut sent = 0;
+                        while !stop.load(Ordering::Relaxed) {
+                            sent += u64::from(
+                                socket.send_frame(FrameHeader::cancel(1), &[], &[]).is_ok(),
+                            );
+                        }
+                        sent
+                    })
+                })
+                .collect();
+            Self(stop, threads)
+        }
+
+        fn end(self) -> u64 {
+            self.0.store(true, Ordering::Relaxed);
+            self.1.into_iter().map(|it| it.join().unwrap()).sum()
+        }
+    }
+
+    fn say_hello(socket: &Socket) {
+        let hello = Hello {
+            interface_version: 1,
+        };
+        socket
+            .send_frame(FrameHeader::hello(), &hello.encode().unwrap(), &[])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_flooding_channel_does_not_keep_the_thread_for_itself() {
+        let service = ServiceLoop::spawn(
+            ServiceConfig {
+                interface_version: 1,
+                call_timeout: Duration::from_millis(100),
+            },
+            EchoAndStreamService {
+                stream_remaining: HashMap::new(),
+                closed_count: Arc::default(),
+            },
+        )
+        .unwrap();
+        let (srv, hostile) = ChannelPair::service_to_app().unwrap();
+        service.add_channel(srv, ChannelMode::ServiceToApp);
+        say_hello(&hostile);
+        hostile
+            .send_frame(FrameHeader::call(0, 1, 0, 0), &[], &[])
+            .unwrap();
+        let flood = Flood::start(hostile);
+
+        // Everybody else is still served, calls still run out of time, and the service still ends.
+        let (done, is_done) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let app = AppLoop::spawn(|| {}).unwrap();
+            let (srv, client) = ChannelPair::service_to_app().unwrap();
+            service.add_channel(srv, ChannelMode::ServiceToApp);
+            let channel = app.add_channel(client, 1, ChannelMode::AppToService);
+            for _ in 0..200 {
+                let reply = channel.call_unary(0, b"hello".to_vec(), HandleSet::new());
+                assert_eq!(reply.unwrap().0, b"hello");
+            }
+            let late = channel.call_unary(1, vec![], HandleSet::new());
+            assert_eq!(late.unwrap_err(), CallError::Service(Error::Timeout));
+            service.shutdown();
+            done.send(()).unwrap();
+        });
+        let in_time = is_done.recv_timeout(Duration::from_secs(20));
+        let sent = flood.end();
+        in_time.expect("the flood has kept the thread");
+        assert!(sent > 1_000, "only {sent} frames were sent");
     }
 }
