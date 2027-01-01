@@ -806,6 +806,38 @@ fn top_of(pane: &RemotePane<Wish>) -> f64 {
         .y0
 }
 
+/// The app then has nothing to draw, but the service has to know that it has heard of it.
+#[test]
+fn a_list_goes_on_after_less_than_a_point() {
+    const PAUSE: Duration = Duration::from_millis(400);
+    let mut desktop = Desktop::with_refresh(None, Duration::from_micros(16_667));
+    desktop.scale = Some(240);
+    let mut setup = Setup::new(desktop);
+    let raw = setup.pane("Tasks");
+    let content = places((960, 640)).panes[0].content;
+    let size = (content.width as f32, content.height as f32);
+    let mut pane = RemotePane::new(writing(size), raw.channel.clone());
+    let mut source = CoalescingFrameSource::new();
+    let titles: Vec<_> = (0..2_000).map(|id| (id, format!("Task {id}"))).collect();
+    let all = rows(titles.iter().map(|(id, title)| (*id, title.as_str())));
+    source.push_commit(Version(1), part(Bundle::snapshot(Version(1), all)));
+    pane.driver_mut().notify_changed();
+    turn_for(&mut pane, &mut source, PAUSE);
+    let at = (f64::from(content.x) + 60.0, f64::from(content.y) + 200.0);
+    setup.desktop.desktop().point(1, at);
+
+    let offset = |pane: &RemotePane<Wish>| pane.driver().list::<Task>(QUERY).unwrap().scroll_y();
+    for (step, expected) in [(1.5, 1.5), (0.5, 2.0), (5_000.0, 5_002.0)] {
+        setup.desktop.desktop().fingers(step);
+        // They rest there, so the list does not go on by itself.
+        turn_for(&mut pane, &mut source, PAUSE);
+        setup.desktop.desktop().lift_fingers();
+        turn_for(&mut pane, &mut source, PAUSE);
+        assert_eq!(offset(&pane), expected, "after {step}");
+    }
+    setup.no_mistakes();
+}
+
 /// Between a commit and its picture, the user still sees the one before, and clicks into that.
 #[test]
 fn a_click_names_what_was_visible() {

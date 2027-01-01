@@ -119,6 +119,9 @@ pub struct RemotePane<C: 'static> {
     has_size: bool,
     /// A frame that was asked for and has not come.
     is_asked: bool,
+    /// The UI service has said something of which only the newest counts. It says no more of it until
+    /// the app has called.
+    has_to_answer: bool,
     /// The number of a frame that is to be drawn, and when it will be seen.
     due: Option<(u64, u64)>,
     /// Buffers that the desktop may still read.
@@ -147,6 +150,7 @@ impl<C: 'static> RemotePane<C> {
             unused: Rc::default(),
             has_size: false,
             is_asked: false,
+            has_to_answer: false,
             due: None,
             in_use: HashSet::new(),
             outbox: CommandOutbox::new(),
@@ -173,6 +177,7 @@ impl<C: 'static> RemotePane<C> {
         }));
         self.channel = channel;
         (self.has_size, self.is_asked) = (false, false);
+        self.has_to_answer = false;
         self.due = None;
         self.in_use.clear();
         self.popups.clear();
@@ -240,10 +245,14 @@ impl<C: 'static> RemotePane<C> {
         self.forget_popups()?;
         // Before the frame is asked for, so that both answers are on their way at the same time.
         self.driver.ask(source);
-        if self.has_size && !self.is_asked && self.driver.frame_requested() {
+        // There may be nothing to draw, for example if a list has moved by less than a point. Then this
+        // is only the answer. While a frame is on its way, the next turn answers.
+        let wants_frame = self.has_size && self.driver.frame_requested();
+        if !self.is_asked && (wants_frame || self.has_to_answer) {
             let asked = Client::new(self.channel.clone()).request_frame();
             asked.map_err(|err| self.failed(err))?;
             self.is_asked = true;
+            self.has_to_answer = false;
         }
         Ok(())
     }
@@ -264,6 +273,7 @@ impl<C: 'static> RemotePane<C> {
                 scale,
                 ..
             } => {
+                self.has_to_answer = true;
                 let scale = f64::from(scale);
                 let pixels = |points: f32| (f64::from(points) * scale).round().max(1.0) as u32;
                 let size = PhysicalSize::new(pixels(width), pixels(height));
@@ -290,9 +300,11 @@ impl<C: 'static> RemotePane<C> {
                 layer,
                 offset,
                 ..
-            } => self
-                .driver
-                .follow(frame, layer::LayerId(layer.into()), offset),
+            } => {
+                self.has_to_answer = true;
+                self.driver
+                    .follow(frame, layer::LayerId(layer.into()), offset);
+            }
             Event::Pointer {
                 frame,
                 kind,
@@ -594,7 +606,9 @@ impl<C: 'static> RemotePane<C> {
         self.in_use.extend(shown);
         let client = Client::new(self.channel.clone());
         let done = client.commit(commit.frame, changed, removed);
-        match done.map_err(|err| self.failed(err))? {
+        let done = done.map_err(|err| self.failed(err))?;
+        self.has_to_answer = false;
+        match done {
             PaneCommitReply::Ok => {}
             // It is shown with a later one, because nothing of it was accepted.
             PaneCommitReply::Refused { why: Why::TooOften } => {
