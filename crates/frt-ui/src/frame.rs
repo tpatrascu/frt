@@ -795,15 +795,16 @@ impl<C: 'static> FrameDriver<C> {
 
     /// Update a frame-state value; affected bindings run on the next frame without touching
     /// any `LiveTable`.
+    ///
+    /// A text field shows a text that is set again, for example an empty one after Enter, because the user
+    /// may have written something else into the field.
     pub fn set_frame_state(&mut self, id: FrameStateId, value: FrameValue) -> bool {
-        if self.frame_state.set(id, value) {
-            if !self.pending_frame_states.contains(&id) {
-                self.pending_frame_states.push(id);
-            }
-            true
-        } else {
-            false
+        let is_text = matches!(value, FrameValue::Text(_));
+        let has_changed = self.frame_state.set(id, value);
+        if (has_changed || is_text) && !self.pending_frame_states.contains(&id) {
+            self.pending_frame_states.push(id);
         }
+        has_changed
     }
 
     pub fn host(&self) -> &MasonryHost {

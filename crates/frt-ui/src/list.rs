@@ -1120,6 +1120,12 @@ impl<R: Row, C> KeyedList<R, C> {
             }
         }
 
+        // Which columns of a row have to be read again, where no columns are all of them.
+        let changed = |updated: &HashMap<R::Key, ColumnMask>, key: &R::Key| {
+            let columns = updated.get(key).copied().map(Some);
+            if replaced { Some(None) } else { columns }
+        };
+
         let focused_slot = self.focused_slot_index(host);
         let list_widget_id = self.widget_id;
         let row_height = self.config.row_height;
@@ -1213,12 +1219,7 @@ impl<R: Row, C> KeyedList<R, C> {
                 }
 
                 // Update bindings if this row's columns changed or table was replaced.
-                let mask_opt = if replaced {
-                    Some(None)
-                } else {
-                    updated_cols.get(&key).copied().map(Some)
-                };
-                if let Some(mask) = mask_opt
+                if let Some(mask) = changed(&updated_cols, &key)
                     && let Some(borrowed) = table.get(&key)
                 {
                     let applied =
@@ -1276,6 +1277,13 @@ impl<R: Row, C> KeyedList<R, C> {
                 };
 
                 self.key_to_slot.insert(key.clone(), slot_idx);
+                // Whatever the user has left in a field belongs to another row.
+                for binding in &mut self.slots[slot_idx].bindings {
+                    if let PropertyTarget::TextInputText(field) = binding.target {
+                        host.show_text(field, "", true);
+                        binding.last_value = BoundValue::Text(Arc::from(""));
+                    }
+                }
                 if let Some(borrowed) = table.get(&key) {
                     let _ = self.apply_slot_bindings(slot_idx, &borrowed, None, frame_state, host);
                 }

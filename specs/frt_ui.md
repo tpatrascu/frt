@@ -111,7 +111,7 @@ A binding can read three sources: columns of a live query, **frame state** such 
 
 ### 3.2 Rules for elements
 
-1. **An element does not own data.** It keeps the last value it drew and what it derived from it.
+1. **An element does not own data.** It keeps the last value it drew and what it derived from it. A text field is the exception, because the user writes into it before the app knows. While they write, a text that they have written a moment ago does not replace the newer one. Any other text from the app does, and also the same one again, such as an empty one after Enter. A row that is used for other data starts with an empty field.
 2. **Elements refer to rows by key**, never by position or pointer.
 3. **Elements live in one array** and refer to each other by number. No reference counting, no cycles, and removing a subtree is cheap.
 4. **Handlers send commands.** They never set the property they belong to. A checkbox changes when the row has changed.

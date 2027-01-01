@@ -9,7 +9,6 @@ use std::sync::Arc;
 use frt_app::{ChangeSummary, ChangedRow, ColumnMask, LiveTable, Row};
 use masonry::widgets::{
     Badge, Button, ButtonPress, Checkbox, CheckboxToggled, Label, SelectionChanged, TextAction,
-    TextArea, TextInput,
 };
 use masonry_core::core::WidgetId;
 
@@ -223,12 +222,7 @@ pub fn apply_property_target(
             });
         }
         (PropertyTarget::TextInputText(id), BoundValue::Text(text)) => {
-            let text = Arc::clone(text);
-            host.edit_widget(id, |mut w| {
-                let mut input = w.downcast::<TextInput>();
-                let mut area = TextInput::text_mut(&mut input);
-                TextArea::reset_text(&mut area, &text);
-            });
+            host.show_text(id, text, false);
         }
         (PropertyTarget::WhenVisible(id), BoundValue::Visible(visible)) => {
             let visible = *visible;
@@ -768,7 +762,7 @@ impl<C> BindingTable<C> {
         self.evaluate_candidates(
             &candidate_indices,
             &tables,
-            frame_state,
+            (frame_state, false),
             host,
             dirty.as_mut().map(|(t, w, h)| (&mut **t, *w, *h)),
         )
@@ -801,17 +795,19 @@ impl<C> BindingTable<C> {
         self.evaluate_candidates(
             &candidate_indices,
             tables,
-            frame_state,
+            (frame_state, true),
             host,
             dirty.as_mut().map(|(t, w, h)| (&mut **t, *w, *h)),
         )
     }
 
+    /// `is_set_again` if the app has just set the frame state. Then a field shows the value even if it is
+    /// the same as before, because the user may have written something else into it.
     fn evaluate_candidates(
         &mut self,
         indices: &[usize],
         tables: &TableLookup<'_>,
-        frame_state: &FrameStateStore,
+        (frame_state, is_set_again): (&FrameStateStore, bool),
         host: &mut MasonryHost,
         mut dirty: Option<(&mut DirtyRectTracker, u32, u32)>,
     ) -> usize {
@@ -824,7 +820,13 @@ impl<C> BindingTable<C> {
             };
             // Rule: compare old vs new values before calling any Masonry mutator (e.g.
             // `Checkbox::set_checked` calls `request_render()` unconditionally!).
-            if entry.last_value == new_val {
+            let is_shown = match (entry.target, &new_val) {
+                (PropertyTarget::TextInputText(id), BoundValue::Text(text)) if is_set_again => {
+                    host.field_shows(id, text)
+                }
+                _ => true,
+            };
+            if entry.last_value == new_val && is_shown {
                 self.stats.bindings_skipped_equal += 1;
                 continue;
             }

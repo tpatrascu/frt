@@ -2354,3 +2354,113 @@ fn a_click_on_the_hidden_part_of_a_row_hits_nothing_else() {
     // For most of them, the checkbox is still visible.
     assert!((25..61).contains(&hits), "{hits}");
 }
+
+fn text_of(host: &MasonryHost, area: masonry_core::core::WidgetId) -> String {
+    let area = host.get_widget(area).expect("a field");
+    let area = area.downcast::<masonry::widgets::TextArea<true>>();
+    area.expect("a text").text().to_string()
+}
+
+fn press(key: Key) -> TextEvent {
+    TextEvent::Keyboard(KeyboardEvent {
+        key,
+        ..KeyboardEvent::default()
+    })
+}
+
+/// The text that the app knows comes back later than the user writes.
+#[test]
+fn a_field_keeps_what_the_user_writes_and_shows_what_the_app_wants() {
+    let draft = FrameStateId(1);
+    let text = Binding::frame_state(draft, Arc::<str>::from("hello"), move |state| {
+        Arc::from(state.get_str(draft).unwrap_or("hello"))
+    });
+    let mut driver = driver_of(UiColumn::<()>::new().child(TextInput::new(text)), 300, 60);
+    let root = driver.host().get_widget(driver.host().content_root_id());
+    let input = root.expect("the column").children()[0].id();
+    let input = driver.host().get_widget(input).expect("the field");
+    let area = input.children()[0].id();
+    assert!(driver.host_mut().focus_on(Some(area)));
+
+    let mut frame = 1;
+    let mut step = |keys: &[Key], from_app: Option<&str>| {
+        for key in keys {
+            driver.on_text_event(press(key.clone()), &mut CommandOutbox::new());
+        }
+        if let Some(text) = from_app {
+            driver.set_frame_state(draft, FrameValue::Text(text.into()));
+        }
+        frame += 1;
+        next_frame(&mut driver, frame);
+        expect_full_picture(&mut driver, &format!("frame {frame}"));
+        text_of(driver.host(), area)
+    };
+    let letter = |it: &str| Key::Character(it.into());
+    let named = Key::Named;
+
+    let to_the_middle = [NamedKey::Home, NamedKey::ArrowRight, NamedKey::ArrowRight];
+    step(&to_the_middle.map(named), None);
+    assert_eq!(step(&[letter("X")], None), "heXllo");
+    // An echo changes neither the text nor the place of the caret.
+    assert_eq!(step(&[letter("Y")], Some("heXllo")), "heXYllo");
+    assert_eq!(step(&[letter("Z")], Some("heXYllo")), "heXYZllo");
+    assert_eq!(step(&[letter("!")], Some("heXYZllo")), "heXYZ!llo");
+    assert_eq!(step(&[], Some("heXYZ!llo")), "heXYZ!llo");
+    // Something else is from somebody else, or the app does not want what the user has written.
+    assert_eq!(step(&[], Some("other")), "other");
+    assert_eq!(step(&[letter("1")], None), "other1");
+    assert_eq!(step(&[], Some("other")), "other");
+    // The app empties the field after Enter, although it has never heard of another text.
+    assert_eq!(step(&[], Some("")), "");
+    let back = named(NamedKey::Backspace);
+    assert_eq!(step(&[letter("a"), back, letter("b")], None), "b");
+    assert_eq!(step(&[named(NamedKey::Enter)], Some("")), "");
+}
+
+/// A list of rows that say whether they are done, with a field for a note, which is empty in all of them.
+fn list_with_notes(
+    table: &LiveTable<Task>,
+    summary: &frt_app::ChangeSummary<i64>,
+) -> (frt_ui::KeyedList<Task, TaskCmd>, MasonryHost) {
+    use frt_ui::{KeyedList, KeyedListConfig, RawWidget};
+    let config = KeyedListConfig::new(40.0, 400.0, 200.0).with_overscan_screens(0.0);
+    let (mut list, list_widget) = KeyedList::new(TASKS_QUERY, config, |row| {
+        let done = |t: &TaskRow<'_>| Arc::from(if t.done { "yes" } else { "no" });
+        row.label(ColumnMask::of(COL_DONE), done);
+        let note = |t: &TaskRow<'_>| Arc::from(t.note);
+        row.text_input(ColumnMask::of(COL_NOTE), note, None, None, None);
+    });
+    let (tree, _) = build_ui(UiColumn::<TaskCmd>::new().child(RawWidget(list_widget)));
+    let mut host = MasonryHost::new(tree, HostConfig::new(400, 200, load_test_fonts()));
+    list.sync_with_table(table, Some(summary), &FrameStateStore::new(), &mut host);
+    let _ = host.redraw_if_needed();
+    (list, host)
+}
+
+fn rows_without_notes() -> Vec<TaskRow<'static>> {
+    let mut rows = make_task_rows(0..200);
+    rows.iter_mut().for_each(|row| row.note = "");
+    rows
+}
+
+#[test]
+fn text_that_was_not_saved_does_not_get_into_another_row() {
+    let mut table = LiveTable::<Task>::new();
+    let snapshot = Bundle::snapshot(Version(1), make_batch(&rows_without_notes()));
+    let summary = table.apply_bundle(snapshot).expect("rows");
+    let (mut list, mut host) = list_with_notes(&table, &summary);
+    let state = FrameStateStore::new();
+
+    let field = list.row_focusables(&1).expect("row 1")[0];
+    assert!(host.focus_on(Some(field)));
+    host.handle_text_event(press(Key::Character("call Bob".into())));
+    assert_eq!(text_of(&host, field), "call Bob");
+    host.focus_on(None);
+    for first in [10, 20, 30, 0] {
+        list.scroll_to_row(first, &table, &state, &mut host);
+        for (row, _) in list.visible_rows_in_viewport() {
+            let field = list.row_focusables(&row).expect("a row")[0];
+            assert_eq!(text_of(&host, field), "", "row {row}");
+        }
+    }
+}

@@ -2,6 +2,7 @@
 
 use std::any::TypeId;
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::AsFd;
 use std::rc::Rc;
@@ -10,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fontique::Blob;
 use masonry::theme::default_property_set;
-use masonry::widgets::{TextAction, TextArea};
+use masonry::widgets::{TextAction, TextArea, TextInput};
 use masonry_core::accesskit::{Action, ActionData, ActionRequest, Node, Role, TreeUpdate};
 use masonry_core::app::{
     RenderRoot, RenderRootOptions, RenderRootSignal, VisualLayerPlan, WindowSizePolicy,
@@ -318,6 +319,8 @@ pub struct MasonryHost {
     takes_text: bool,
     /// What the user has copied, until somebody takes it.
     copied: Option<String>,
+    /// What the user has made of the text of each field since the app has set it, oldest first.
+    typed: HashMap<WidgetId, VecDeque<String>>,
     /// Keys that no element wanted.
     unused_keys: Vec<KeyboardEvent>,
     /// The last one is in front.
@@ -325,6 +328,9 @@ pub struct MasonryHost {
     /// Elements that look different because an overlay has opened or closed.
     touched: Vec<Rect>,
 }
+
+/// So many texts of one field can be on their way through the app. It is seconds of fast writing.
+const MAX_TYPED: usize = 64;
 
 /// Masonry only registers a font, so that a style can name it. Ordinary text names none.
 fn add_font(root: &mut RenderRoot, any_widget: WidgetId, font: Font) {
@@ -395,6 +401,7 @@ impl MasonryHost {
             last_ime_area: None,
             takes_text: false,
             copied: None,
+            typed: HashMap::new(),
             unused_keys: Vec::new(),
             overlays: Vec::new(),
             touched: Vec::new(),
@@ -623,6 +630,62 @@ impl MasonryHost {
                 self.drain_raw_signals(false);
                 handled
             }
+        }
+    }
+
+    fn remember_typed(&mut self, area: WidgetId, action: &ErasedAction) {
+        match action.downcast_ref::<TextAction>() {
+            Some(TextAction::Changed(text)) => {
+                let typed = self.typed.entry(area).or_default();
+                if typed.len() == MAX_TYPED {
+                    typed.pop_front();
+                }
+                typed.push_back(text.clone());
+            }
+            // Now it is the turn of the app, which may want the field to be empty again.
+            Some(TextAction::Entered(_)) => {
+                self.typed.remove(&area);
+            }
+            _ => {}
+        }
+    }
+
+    /// The element inside of a field that has the text, and whether this is the text.
+    fn text_of_field(&self, input: WidgetId, text: &str) -> Option<(WidgetId, bool)> {
+        let input = self.root.get_widget(input)?;
+        let area = input.downcast::<TextInput>()?.area_pod().id();
+        let shown = self.root.get_widget(area)?;
+        let is_same = shown.downcast::<TextArea<true>>()?.text() == text;
+        Some((area, is_same))
+    }
+
+    /// Whether a field has this text now, no matter who has written it.
+    pub(crate) fn field_shows(&self, input: WidgetId, text: &str) -> bool {
+        self.text_of_field(input, text)
+            .is_some_and(|(_, is_same)| is_same)
+    }
+
+    /// Show a text from the app in a field.
+    ///
+    /// The user may be faster than the app. While they write, texts come back that they have written a
+    /// moment ago, and these would take away what they have written since then. So they do nothing, unless
+    /// the field belongs to another row now.
+    pub(crate) fn show_text(&mut self, input: WidgetId, text: &str, is_other_row: bool) {
+        let Some((area, is_same)) = self.text_of_field(input, text) else {
+            return;
+        };
+        let is_writing = !is_other_row && self.focused_widget() == Some(area);
+        if let Some(typed) = self.typed.get_mut(&area).filter(|_| is_writing)
+            && let Some(at) = typed.iter().position(|it| it == text)
+        {
+            typed.drain(..=at);
+            return;
+        }
+        self.typed.remove(&area);
+        if !is_same {
+            self.edit_widget(area, |mut area| {
+                TextArea::reset_text(&mut area.downcast::<TextArea<true>>(), text);
+            });
         }
     }
 
@@ -940,6 +1003,7 @@ impl MasonryHost {
                     {
                         continue;
                     }
+                    self.remember_typed(widget_id, &action);
                     self.signals.push(HostSignal::Action { widget_id, action });
                 }
                 RenderRootSignal::RequestRedraw => {
