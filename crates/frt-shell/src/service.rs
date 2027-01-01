@@ -1122,6 +1122,17 @@ const MAX_KIND: usize = 200;
 /// Of an update of the elements for screen readers.
 const MAX_TREE: usize = 16 * 1024 * 1024;
 
+/// So many parts of a layer may change until the desktop gets it. With more, all of it has.
+const MAX_AREAS: usize = 256;
+
+fn add_areas(areas: &mut Vec<PixelRect>, more: Vec<PixelRect>, whole: PixelRect) {
+    if areas.len() + more.len() > MAX_AREAS {
+        *areas = vec![whole];
+    } else {
+        areas.extend(more);
+    }
+}
+
 impl App<'_> {
     /// Copy a content out of a buffer. Returns false if the app may not do that now.
     fn take(&mut self, why: Reason, kinds: Vec<String>, buffer: u32, length: u32) -> bool {
@@ -1201,13 +1212,20 @@ impl Server for App<'_> {
             }
             let areas = open.changed.entry(layer.id).or_default();
             if let Content::Pixels {
-                buffer, changed, ..
+                buffer,
+                source,
+                changed,
+                ..
             } = layer.content
             {
-                areas.extend(changed);
+                add_areas(areas, changed, source);
                 open.waits_for.insert(buffer);
             }
         }
+        // Nobody may ever look, so this must not grow with each commit.
+        let layers = open.pane.layers();
+        open.changed.retain(|id, _| layers.contains_key(id));
+        open.moved.retain(|id, _| layers.contains_key(id));
         // It was drawn before the app heard that it has to begin again.
         if open.still.as_ref().is_some_and(|it| frame <= it.asked) {
             open.release_all();
@@ -1342,6 +1360,37 @@ impl Server for App<'_> {
         match done {
             Ok(()) => Ok(PaneAccessTreeReply::Ok),
             Err(why) => refused(why),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_has_changed_does_not_grow_without_end() {
+        let area = |x| PixelRect {
+            x,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let whole = PixelRect {
+            width: 5_000,
+            ..area(0)
+        };
+        let mut areas = Vec::new();
+        for at in 0..MAX_AREAS as u32 {
+            add_areas(&mut areas, vec![area(at)], whole.clone());
+        }
+        assert_eq!(areas.len(), MAX_AREAS);
+        add_areas(&mut areas, vec![area(4_000)], whole.clone());
+        assert_eq!(areas, std::slice::from_ref(&whole));
+        // A single commit can have more than that.
+        for _ in 0..1_000 {
+            add_areas(&mut areas, (0..2_000).map(area).collect(), whole.clone());
+            assert_eq!(areas, std::slice::from_ref(&whole));
         }
     }
 }
