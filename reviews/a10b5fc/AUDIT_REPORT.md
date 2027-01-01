@@ -1,160 +1,183 @@
 # Audit of `a10b5fc` · broker b2 phase D: state file, grant table, and timerfd expiry (frt-broker)
 
-Commit of 2026-12-26, range `a10b5fc^..a10b5fc`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-26, range `a10b5fc^..a10b5fc`. Line numbers refer to this commit unless noted. Paths without a folder are relative to `crates/frt-broker/`.
 
 ## 1. Executive summary and verdict
 
-**Pass with Conditions** · 1 Medium, 4 Low
+**Pass with Conditions** · 5 Medium, 2 Low
 
-The state file, the table of grants and the timer work as planned, and a damaged file is refused. If the clock jumps while a grant is due, setting the timer fails and the result of the expiry is lost, so nobody is told (F-001). This is still open. The other four findings are small, and two of them are fixed today.
+The state file is framed, checked and replaced as planned, and a decoded state with dangling parents, cycles or reused numbers is refused. Revoking a grant always takes everything passed on from it.
+
+The weak place is expiry. If the clock has jumped, arming the timer reports an error although it worked, and the list of grants that have just expired is thrown away with it (F-001). In this commit the apps only miss a notice. **At HEAD the same path leaves an expired app its access to the database until the broker restarts, which makes it High there.**
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | Medium | Clock jump makes timer re-arm fail and loses the expired grants | `crates/frt-broker/src/grants.rs:903` |
-| F-002 | Low | Expiries found while re-arming the timer are silently discarded | `crates/frt-broker/src/serve.rs:562` |
-| F-003 | Low | Failed folder sync reports an error although new state is live | `crates/frt-broker/src/state.rs:660` |
-| F-004 | Low | A FIFO at broker/state hangs startup instead of being refused | `crates/frt-broker/src/state.rs:964` |
-| F-005 | Low | Capability table grows forever because closed channels are never removed | `crates/frt-broker/src/serve.rs:1078` |
+| F-001 | Medium (High at HEAD) | After a clock jump, the result of an expiry is lost | `crates/frt-broker/src/grants.rs:903` |
+| F-002 | Medium | If the sync of the folder fails after the rename, disk and memory disagree, and the test hook hides it | `crates/frt-broker/src/state.rs:660` |
+| F-003 | Medium | Grants that expire while another one is revoked get no notice | `crates/frt-broker/src/serve.rs:562` |
+| F-004 | Medium | Closed channels never leave the capability table | `crates/frt-broker/src/grants.rs:678` |
+| F-005 | Medium | The 10,000 random runs never meet a grant that is expired but not yet swept | `crates/frt-broker/tests/state_and_grants.rs:1263` |
+| F-006 | Low | A named pipe at `broker/state` hangs the start instead of being refused | `crates/frt-broker/src/state.rs:964` |
+| F-007 | Low | A revocation before the handshake is never reported to the app | `crates/frt-broker/src/serve.rs:367` |
 
 ## 2. Subsystem slice map
 
 | Slice | Changed files (lines) | Requirements |
 | --- | --- | --- |
-| `sub:frt-broker+glue` | `crates/frt-broker/Cargo.toml` (4)<br>`crates/frt-broker/build.rs` (6)<br>`crates/frt-broker/interfaces/b1.frt` (49)<br>`crates/frt-broker/interfaces/broker.frt` (144)<br>`crates/frt-broker/src/grants.rs` (1098)<br>`crates/frt-broker/src/lib.rs` (29)<br>`crates/frt-broker/src/serve.rs` (339)<br>`crates/frt-broker/src/state.rs` (1151)<br>`crates/frt-broker/tests/bench_g.rs` (11)<br>`crates/frt-broker/tests/state_and_grants.rs` (2051)<br>`Cargo.toml` (1) | R-01, R-02, R-03, R-04, R-05, R-06, R-07, R-08, R-09, R-10 |
+| `sub:frt-broker+glue` | `crates/frt-broker/Cargo.toml` (4)<br>`crates/frt-broker/build.rs` (6)<br>`crates/frt-broker/interfaces/b1.frt` (49, deleted)<br>`crates/frt-broker/interfaces/broker.frt` (144)<br>`crates/frt-broker/src/grants.rs` (1098)<br>`crates/frt-broker/src/lib.rs` (29)<br>`crates/frt-broker/src/serve.rs` (339)<br>`crates/frt-broker/src/state.rs` (1151)<br>`crates/frt-broker/tests/bench_g.rs` (11)<br>`crates/frt-broker/tests/state_and_grants.rs` (2051)<br>`Cargo.toml` (1) | R-01 to R-10 |
 | `sub:deps` (low risk) | `Cargo.lock` (2) | claims and pins |
 
 ## 3. Requirement compliance matrix
 
-Source: plans/broker_b2_plan.md, section "8. D — State file and grant table", as of a10b5fc^.
+Source: `plans/broker_b2_plan.md`, section "8. D — State file and grant table", as of `a10b5fc^`, with decisions D5, D6 and D8 to D11.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | Define `BrokerState` in `interfaces/broker.frt` (using `bytes32` for keys, hashes and database IDs; wire nesting depth <= 8): generation, next app number, next grant number, known publishers with the time first seen, apps (number, publisher, name, current hash and version when installed, removed flag — no `waiting` version since | `sub:frt-broker+glue` | Met | — | crates/frt-broker/interfaces/broker.frt:12-91. Nesting depth traced by hand is at most 7; the encoder and decoder both enforce 8. |
-| R-02 | A grant is `{ id, holder, object, from, until, choices }`, as in [4.1]. `object` has only `Database(id)` in B2. `from` is `Install`, `Prompt`, `Picked` or `PassedOnBy(id)`. `until` is `Revoked`, `Date(unix_secs)`, `AppCloses` or `Once`. `choices` holds spaces (all or a list), accepted optional items, and for `PassedOnBy` grants  | `sub:frt-broker+glue` | Met | — | crates/frt-broker/interfaces/broker.frt:39-80; crates/frt-broker/src/state.rs:338-361 |
-| R-03 | Write `state.rs` ([D5]). At `Broker::open`, acquire an exclusive non-blocking `flock(LOCK_EX \| LOCK_NB)` on `broker/lock` (refusing startup if another broker holds it). Loading checks magic, format, length, BLAKE3 over header + payload, and exact EOF via `Decoder::new` + `decode_for` + `finish()`. Only `ENOENT` starts fresh; a 0 | `sub:frt-broker+glue` | Partial | F-003, F-004 | crates/frt-broker/src/state.rs:388-672. Lock, load and save are implemented in `StateStore::open`/`save`. There is no `Broker::open` and nothing in `src/` calls `StateStore` yet (phase F). |
-| R-04 | (step 4) revoking a grant removes it and every grant passed on from it, directly or not. A child's number is always larger than its parent's, so there are no cycles, | `sub:frt-broker+glue` | Met | — | crates/frt-broker/src/grants.rs:770-836 |
-| R-05 | (step 4) at most one database grant per app and database ([D8]), | `sub:frt-broker+glue` | Met | — | crates/frt-broker/src/grants.rs:410, 463; crates/frt-broker/src/state.rs:306 |
-| R-06 | (step 4) a grant whose `Date` has passed counts as revoked at loading and when the timer fires; an `AppCloses` grant is revoked when the holder's broker channel closes and at every broker start; `Once` is not issued in B2 (if present, revoked on first `Granted` reply), | `sub:frt-broker+glue` | Partial | F-001, F-002 | Loading: crates/frt-broker/src/grants.rs:309-319. `AppCloses`: crates/frt-broker/src/serve.rs:685, 847. `Once`: crates/frt-broker/src/grants.rs:668. The outcome of an expiry can be lost. |
-| R-07 | (step 4) the capability table maps a grant to its open channels (store, number). Revoking returns them. | `sub:frt-broker+glue` | Partial | F-001, F-002, F-005 | crates/frt-broker/src/grants.rs:634-697, 816-826. Revoking returns the channels, but serve.rs never removes closed ones. |
-| R-08 | Add one `timerfd` to the broker's `epoll` set, armed only for the nearest future `Date` expiry (`CLOCK_REALTIME`, `TFD_TIMER_ABSTIME`, `TFD_TIMER_CANCEL_ON_SET`) and disarmed when there is none. Never pass `0` to `TFD_TIMER_ABSTIME` (already-due grants expire immediately instead of disarming). When `read(timerfd)` returns `ECANC | `sub:frt-broker+glue` | Partial | F-001 | crates/frt-broker/src/grants.rs:943-1097. Never passes 0, disarms, and handles `ECANCELED` from `read`, but not from `timerfd_settime`. |
-| R-09 | Exit check: Seeded random sequences of grant, pass on, revoke, expire (`Date` and `AppCloses`) and restart (10,000 runs) always agree with a simple reference model. A state write stopped after any number of bytes (test hook) leaves the old state loadable. One changed byte in `state` (header, payload or hash) or a truncated 0-byte `state` refuses the start and leaves the file unchanged. A second `Broker::open` on the same home folder is refused by `broker/lock`. An idle broker with a grant that expires in one hour wakes up 0 times. | `sub:frt-broker+glue` | Met | — | crates/frt-broker/tests/state_and_grants.rs:371, 508, 586, 1155, 1577. The lock test uses `StateStore::open`, not `Broker::open`. The idle test measures 2 s. |
-| R-10 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show a10b5fc^:plans/broker_b2_plan.md`) | `sub:frt-broker+glue` | Partial | — | This commit does not change the plan. No `broker_b2_results.md` exists at this commit; it first appears in e2d56e2, whose first phase heading is phase E. |
+| R-01 | `BrokerState` with all listed fields, `bytes32`, depth <= 8, no `waiting` | `sub:frt-broker+glue` | Met | — | interfaces/broker.frt:11-105. Nesting depth traced by hand is at most 7; encoder and decoder both enforce 8 |
+| R-02 | Grant record with holder, object, from, until, choices, and narrowed tables for `PassedOnBy` | `sub:frt-broker+glue` | Met | — | interfaces/broker.frt:39-91, src/state.rs:338-361, src/grants.rs:839-873 |
+| R-03 | Loading: `flock`, all checks, only `ENOENT` starts fresh, a damaged file is refused and never overwritten, `state.new` is deleted | `sub:frt-broker+glue` | Partial | F-006 | src/state.rs:388-562, :962-1036. Implemented in `StateStore::open` (no `Broker::open` caller yet until phase F) |
+| R-04 | Writing: `state.new` (`0600`), `fdatasync`, `rename`, `fsync`, on the management worker, `generation` goes up each time | `sub:frt-broker+glue` | Partial | F-002 | src/state.rs:609-672 has the right order. There is no worker yet and nothing in `src/` calls `save` (phase F) |
+| R-05 | Revoking is transitive, child number > parent number, one grant per app and database | `sub:frt-broker+glue` | Met | — | src/grants.rs:770-836, :471-472, :276-283, :410-416, :463-469; src/state.rs:306 |
+| R-06 | Expiry at loading and by timer, `AppCloses`, `Once`, capability table | `sub:frt-broker+glue` | Partial | F-001, F-003, F-004, F-007 | src/grants.rs:308-319, :599-607, :634-697, :816-826; src/serve.rs:685, :847. The table itself is right, the loop loses results and never removes closed channels |
+| R-07 | One `timerfd`, armed only for the nearest future date, never with 0, `ECANCELED` looks at all dates again | `sub:frt-broker+glue` | Partial | F-001 | src/grants.rs:943-1097. `ECANCELED` from `read` is handled (:1004), from `timerfd_settime` it is not |
+| R-08 | `FixedConfig` only fills a table in memory, a random `DeviceKey` per database, app numbers never reused | `sub:frt-broker+glue` | Partial | — | src/lib.rs:227-245, src/serve.rs:923-938, src/state.rs:724-750. `device_key` is only a field here; random generation comes with phase F |
+| R-09 | Exit check | `sub:frt-broker+glue` | Partial | F-002, F-005 | Met: stop after every byte (tests/state_and_grants.rs:434-466), flip every byte and 0-byte file (:508-558), lock via `StateStore::open` (:586), 0 wakeups when idle over 2 s (:1577-1651) |
+| R-10 | Results document and plan honesty | `sub:frt-broker+glue` | Partial | — | Plan is unchanged. No `broker_b2_results.md` exists at this commit; it first appears in `e2d56e2` |
 
 ## 4. Canonical findings
 
-### F-001 · Medium · Clock jump makes timer re-arm fail and loses the expired grants
+### F-001 · Medium · After a clock jump, the result of an expiry is lost
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker+glue` / R-06, R-08
-- **Location:** `crates/frt-broker/src/grants.rs:903`
+- **Severity / Confidence / Category / Slice / Req:** Medium, High at HEAD / high for the code path, medium for how often it happens / `security`, `concurrency` / `sub:frt-broker+glue` / R-06, R-07
+- **Location:** `crates/frt-broker/src/grants.rs:903-912` (with `:1062-1068`)
 
-**Issue.** `timerfd_settime` returns -1/`ECANCELED` if the clock jumped and the fd was not read first, although the timer is re-armed (timerfd_create(2), NOTES). `set_target` treats this as a failure.
-- Grant G1 has `Date` T and G2 has a later `Date`. The clock jumps past T.
-- An app's `RequestDatabase` is handled before the timer event.
-- G1, its descendants and their channels are removed from the table. Then `set_timer(next)?` returns `Err` and the `RevokeOutcome` is dropped.
-- No holder gets `Revoked`, and the closed channels are never returned. The timer event cannot repair this, because the grants are already gone.
-- It needs one remaining future `Date` grant; disarming does not hit this error.
+**Issue.** After a discontinuous change of the clock, `timerfd_settime` with `TFD_TIMER_CANCEL_ON_SET` returns `-1`/`ECANCELED` unless somebody has read the timer before. The timer is armed all the same (see NOTES in `timerfd_create(2)`). `expire_and_sync_timer` first removes the due grants from memory, then arms the timer and leaves with `?`. The `RevokeOutcome` is the only record of what was removed, and it is dropped.
 
-**Evidence.** crates/frt-broker/src/serve.rs:916-921 (also 1041-1046) → crates/frt-broker/src/grants.rs:1076-1085 → 903 `expire_due` → 911 `set_timer(next)?` → 1062-1067 `Err` → `let Ok(expired)` fails
+**Scenario.** Grant A ends at T1, grant B at the later T2. The computer sleeps past T1, or the time is corrected forwards. An app's `RequestDatabase` is handled before the event of the timer. A second dated grant has to remain, because disarming does not take this path.
 
-All places: crates/frt-broker/src/grants.rs:903-912 (with 1062-1067)
+**Evidence.** src/serve.rs:916-921 (also :592, :1041-1046) → `sync_with_grants` (src/grants.rs:1076-1085) → :903 `expire_due` removes A → :904 next is T2 → :1062-1068 `ECANCELED` → :911 `set_timer(next)?` returns `Err` → `let Ok(expired)` fails → no `Revoked` event, and the closed channels are forgotten.
 
-**Fix.** Treat `ECANCELED` from `timerfd_settime` as armed (set `armed_unix_secs`, return `Ok`), and return the outcome even when arming fails.
+**Fix.** Treat `ECANCELED` in `set_target` as armed (set `armed_unix_secs`, return `Ok`), and look at the dates once more. Let `expire_and_sync_timer` always return the outcome even when arming fails.
 
-**Test.** `expire_and_sync_timer` with one due and one future grant and a `set_timer` that returns `ECANCELED`; the outcome must still contain the due grant and its channels.
+**Test.** Call `expire_and_sync_timer` with a due grant, a later one, and a `set_timer` that returns `ECANCELED`. The outcome must contain the due grant and its channels.
 
-**At HEAD.** Still present (crates/frt-broker/src/grants.rs:957, 1109; crates/frt-broker/src/serve.rs:1388-1393). There the lost outcome also means `Work::Expired` is not sent, so that event does not trigger the store-side revocation.
+**At HEAD.** Still present, and worse (src/grants.rs:956-957, :1109, src/serve.rs:1388-1393, :1842-1843). `sync_timer` ignores the error, so `expired()` does not run and `finish_revoke` (src/install.rs:775-792) is never asked. The state keeps the grant and the store keeps the app's rights and open channels. The grant in the store has no date (src/reconcile.rs:101-108), so the app keeps its access until the broker starts again. In `Publish`, the same error also makes an `accept` fail that is already saved, before `revoke_stores(&dropped)` (src/install.rs:930-932).
 
-**Checked.** `set_timer(next)?` at grants.rs:911 returns before `Ok(outcome)`, after `expire_due` has already removed the grants. `on_readable` handles `ECANCELED` of `read` only; the manual page `timerfd_create(2)` names the same error for `timerfd_settime`.
+### F-002 · Medium · If the sync of the folder fails after the rename, disk and memory disagree, and the test hook hides it
 
-### F-002 · Low · Expiries found while re-arming the timer are silently discarded
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker+glue` / R-04, R-09
+- **Location:** `crates/frt-broker/src/state.rs:660-671`
 
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-broker+glue` / R-06, R-07
+**Issue.** When `fsync_fd` fails (for example `EIO`), the new state already has its final name (`broker/state`), but the caller gets an error and `state.generation` stays old. The next save then writes other content with the same generation. The simulated fault `FailAfterRenameBeforeDirSync` does the opposite and sets the new generation first (:663), and tests/state_and_grants.rs:498 expects exactly that. So the test passes for a behaviour that a real failure does not have.
+
+**Evidence.** :658-660 `renameat_fd` ok → :669 `fsync_fd(..)?` gives `EIO` → returns before :670.
+
+**Fix.** Advance the generation right after the rename and report "committed, durability unknown" as a distinct result, so that the caller can take over the state or write it again. Let the hook fail inside the real path.
+
+**Test.** Make `fsync_fd` itself fail. The generation that the caller holds must equal the one on disk, and the next save must be higher.
+
+**At HEAD.** Still present (src/state.rs:723-725). There it can keep the broker from starting: `accept` compares generations to decide whether to write the old state back (src/install.rs:904), skips that, and deletes the database folder and `schema.new` (:917-924). If the broker ends before the next save, the start loads the reserved database, finds neither schema (src/reconcile.rs:289-298), and fails.
+
+### F-003 · Medium · Grants that expire while another one is revoked get no notice
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `concurrency` / `sub:frt-broker+glue` / R-06
 - **Location:** `crates/frt-broker/src/serve.rs:562`
 
-**Issue.** `sync_with_grants` also expires due grants, but these callers use `let _ =` even on `Ok`. G1 is revoked by command in the second in which unrelated G2 becomes due, before the timer event is handled. G2 and its channels are removed, its holder never gets `Revoked`, and the timer event later finds nothing.
+**Issue.** Four places call `sync_with_grants` and ignore what it returns (`let _ =` at :562, :688, :850, :1085). That call also expires every grant that is due.
 
-**Evidence.** crates/frt-broker/src/serve.rs:557-564 → crates/frt-broker/src/grants.rs:1076 → 903 `expire_due` removes G2 → outcome dropped at crates/frt-broker/src/serve.rs:562
+**Scenario.** Grant A ends at T. At T, a `RevokeGrant(B)` is handled before the event of the timer. Line 558 revokes B, and line 562 expires A without telling anybody. A's holder and all that A was passed on to get no `Revoked`, and the answer to the caller does not name A. Arming the timer again clears its event, so nothing makes up for it.
 
-**Fix.** Pass every returned outcome to `notify_revoked_apps`, through one helper.
+**Fix.** Pass every returned outcome of `sync_with_grants` to `notify_revoked_apps`, through one helper.
 
-**Test.** Revoke G1 while G2 is due and the timer event is still pending; G2's holder must receive `Revoked`.
+**Test.** Two holders, one grant due now. Revoke the other one in the same round. Both must get `Revoked`.
 
-**At HEAD.** Fixed (crates/frt-broker/src/serve.rs:1388-1393, `sync_timer` calls `expired`), except for the error case in A.
+**At HEAD.** Fixed when arming succeeds (src/serve.rs:1388-1393). The error path is F-001.
 
-### F-003 · Low · Failed folder sync reports an error although new state is live
+### F-004 · Medium · Closed channels never leave the capability table
 
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-broker+glue` / R-03
-- **Location:** `crates/frt-broker/src/state.rs:660`
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `perf` / `sub:frt-broker+glue` / R-06
+- **Location:** `crates/frt-broker/src/grants.rs:678` (with `crates/frt-broker/src/serve.rs:1078-1083`)
 
-**Issue.** `rename` succeeds, then `fsync(broker/)` fails (for example `EIO`). `save` returns `Err` with `state.generation` unchanged, but `broker/state` already holds the new state. The caller keeps the old state, and a restart loads the change that was reported as failed. The next save reuses the same generation number for different content. The test hook `FailAfterRenameBeforeDirSync` does advance the generation (crates/frt-broker/src/state.rs:663), so the test at crates/frt-broker/tests/state_and_grants.rs:498 asserts behaviour that the real error path lacks.
+**Issue.** Each `Granted` adds an entry to two maps (src/serve.rs:1078 → src/grants.rs:662-666), but `remove_channel` has no caller in `src/`. Only revoking removes entries.
 
-**Evidence.** crates/frt-broker/src/state.rs:660 rename → 669 `fsync_fd(..)?` returns → 670 never runs
-
-All places: crates/frt-broker/src/state.rs:660-671
-
-**Fix.** Advance the generation right after the rename, and return a distinct "committed, durability unknown" error.
-
-**Test.** Make the real directory sync fail; the in-memory generation must equal the generation on disk.
-
-**At HEAD.** Still present (crates/frt-broker/src/state.rs:724)
-
-### F-004 · Low · A FIFO at broker/state hangs startup instead of being refused
-
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-broker+glue` / R-03
-- **Location:** `crates/frt-broker/src/state.rs:964`
-
-**Issue.** The file is opened `O_RDONLY` without `O_NONBLOCK`. If `broker/state` is a FIFO without a writer, `openat` blocks forever while `broker/lock` is held. The `S_IFREG` check is never reached, although the comment at crates/frt-broker/src/state.rs:89 names FIFOs as handled. Only the user's own processes can create this.
-
-**Evidence.** crates/frt-broker/src/state.rs:543 lock → 547 → 965 `openat` blocks → 994 never reached
-
-All places: crates/frt-broker/src/state.rs:964-970
-
-**Fix.** Add `O_NONBLOCK`; it has no effect on regular files.
-
-**Test.** `mkfifo broker/state`; `open` must return `NotRegularFile` within a time limit. The existing test covers only a directory and a symlink.
-
-**At HEAD.** Still present (crates/frt-broker/src/state.rs:1025)
-
-### F-005 · Low · Capability table grows forever because closed channels are never removed
-
-- **Severity / Confidence / Category / Slice / Req:** Low / high / `perf` / `sub:frt-broker+glue` / R-07
-- **Location:** `crates/frt-broker/src/serve.rs:1078`
-
-**Issue.** Each `Granted` adds an entry to two maps, but `remove_channel` has no caller in `src/`. An app that repeatedly requests a database and closes the channel grows broker memory without limit. Entries also survive when the app or the store disconnects. The plan delivers `ChannelClosed` in phase E, so this gap is temporary.
-
-**Evidence.** crates/frt-broker/src/serve.rs:1078 → crates/frt-broker/src/grants.rs:662-666; no removal in the app close (682-690) or store close (775-790) paths
-
-All places: crates/frt-broker/src/serve.rs:1078-1083
+**Scenario.** An app in its sandbox asks for the database and closes the channel repeatedly. The memory of the most trusted process grows without a limit, and `open_channel_count` is wrong. Closing the app (:682-690) or losing the store (:775-790) does not remove them either for a grant from installation. The event `ChannelClosed` belongs to phase E, so this gap is temporary between phases.
 
 **Fix.** Remove entries on `ChannelClosed` and when a store disconnects.
 
 **Test.** 1,000 request/close cycles; `open_channel_count` must return to 0.
 
-**At HEAD.** Fixed (crates/frt-broker/src/serve.rs:2089-2090; `forget_store` in src/grants.rs)
+**At HEAD.** Fixed (src/serve.rs:2089-2090, and `forget_store` in src/grants.rs).
+
+### F-005 · Medium · The 10,000 random runs never meet a grant that is expired but not yet swept
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-broker+glue` / R-09
+- **Location:** `crates/frt-broker/tests/state_and_grants.rs:1263`
+
+**Issue.** The clock moves forward only in steps 7 and 9, and both sweep expired grants at once. So at every comparison, all grants in the table are still valid. The checks of the date in `is_active` (src/grants.rs:369-373), when passing on (:448) and in `active_database_grant` (:512) never decide anything. They protect the time between the end of a grant and the timer. The model's own `is_active` (:795-811) is also a copy of the code that it should check.
+
+**Evidence.** tests/state_and_grants.rs:1263-1273 (`now` changes, then `expire_due(now)`), :1293-1303 (`now` changes, then `from_state(.., now)`), :1311 (comparison after each step).
+
+**Fix.** Add a step that only moves the clock, and compute in the model in another way whether a grant is active, for example by following all children down from the expired ones.
+
+**Test.** Remove the check of the date in `is_active` as a planted mistake. The random runs must find it.
+
+**At HEAD.** Still present (tests/state_and_grants.rs:1324-1333, :1354).
+
+### F-006 · Low · A named pipe at `broker/state` hangs the start instead of being refused
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-broker+glue` / R-03
+- **Location:** `crates/frt-broker/src/state.rs:964-970`
+
+**Issue.** The file is opened `O_RDONLY` without `O_NONBLOCK`. If `broker/state` is a FIFO without a writer, `openat` blocks forever while `broker/lock` is held, so the `S_IFREG` check at :994 is never reached, although the comment of `NotRegularFile` (:89) names FIFOs as handled. The folder is `0700`, so only the user's own processes can cause this.
+
+**Fix.** Open with `O_NONBLOCK` (as `src/person.rs` does at HEAD); it has no effect on regular files.
+
+**Test.** `mkfifo broker/state`; `open` must return `NotRegularFile` within a time limit. The existing test covers only a directory and a symlink.
+
+**At HEAD.** Still present (src/state.rs:1025).
+
+### F-007 · Low · A revocation before the handshake is never reported to the app
+
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-broker+glue` / R-06
+- **Location:** `crates/frt-broker/src/serve.rs:367`
+
+**Issue.** If a grant is revoked before the broker has read the app's `Hello`, there is no version yet, and the event is dropped instead of kept. The app learns of it only from a later `Denied`.
+
+**Fix.** Keep the event until the version is known.
+
+**Test.** Revoke before `Hello` is read, then finish the handshake. The app must get `Revoked`.
+
+**At HEAD.** Fixed (src/serve.rs:1542-1553). Phase E (`e2d56e2`) corrected it with a test.
 
 ## 5. Prioritized remediation plan
 
 **Tier 1: must fix (Critical, High, missing requirements)**
 
-Nothing.
+- `dom:concurrency-perf`: F-001, because it is High at HEAD. It also closes what is left of F-003
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `sub:frt-broker+glue`: F-001 (Clock jump makes timer re-arm fail and loses the expired grants); F-002 (Expiries found while re-arming the timer are silently discarded); F-003 (Failed folder sync reports an error although new state is live); F-004 (A FIFO at broker/state hangs startup instead of being refused)
-- `dom:concurrency-perf`: F-005 (Capability table grows forever because closed channels are never removed)
+- `sub:frt-broker+glue`: F-002 together with its test hook and the rollback in `accept`; F-006
+- `dom:testing`: F-005
+- Nothing to do at HEAD: F-003 (when arming succeeds), F-004, F-007
 
 ## 6. High-leverage tests to add
 
-1. A real or injected `ECANCELED` from `timerfd_settime`, with due and future grants together. Current timer tests use closures that always return `Ok`.
-2. A `BrokerLoop` property test that mixes commands, app disconnects and `Date` expiries in the same tick. Every grant that leaves the table must produce exactly one `Revoked` to a connected v2 holder.
-3. `validate_state` cases that isolate one rule and check the error message. "app id >= next_app_id" and "removed app with installed version" (crates/frt-broker/tests/state_and_grants.rs:659, 672) also break other rules, so they pass even if the named check is deleted. Unknown holder, too many spaces, duplicate grant ID and grant ID outside its range are not covered.
+1. Run the loop of the broker with a simulated clock and a `set_timer` that returns `ECANCELED` at random, mixing commands, app disconnects and `Date` expiries in the same tick. Every grant that leaves the table must be in exactly one delivered outcome and produce one `Revoked` to a connected v2 holder.
+2. Let each system call of `save` fail in turn (open, write, `fdatasync`, rename, `fsync` of the folder), then open again. What the caller holds equals what is on disk, and no generation appears twice.
+3. Extend the 10,000 runs with a step that only moves the clock, with `update_choices`, and with finding a passed-on grant by name.
+4. `validate_state` cases that isolate one rule and check the error message. "app id >= next_app_id" and "removed app with installed version" (tests/state_and_grants.rs:659, 672) also break other rules, so they pass even if the named check is deleted. Unknown holder, too many spaces, duplicate grant ID and grant ID outside its range are not covered.
+5. At HEAD: let every step of `accept` fail, including the syncs, then start again. The broker must always start.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice. The orchestrator then compared every Critical, High and Medium finding with the code or text at its location. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading: independent reviewers per slice, then verification of findings in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
 
 **Not verified:**
 
-- `pass_on` and `validate_state` do not check that a child is narrower than its parent. A child with `spaces: None` under a parent with `Some([7])`, or with empty `explicit_tables`, is accepted. Spec 4.3 requires a narrower copy, but `PassOn` belongs to B5 and only tests call `pass_on`, also at HEAD.
-- A newly created home folder's entry in its parent is never synced (crates/frt-broker/src/state.rs:524-529). Whether a power loss could then lose the whole folder depends on the file system.
-- How often A happens in practice. The trace is certain, but it needs an app or store event to be handled between the clock jump and the timer read.
+- `ECANCELED` from `timerfd_settime` was not provoked, because changing the clock needs root. F-001 rests on the manual page and on how the kernel is known to work, also for waking up from sleep and for clearing the event of the timer.
+- Whether the planted mistake of F-005 really survives was concluded from reading the test.
+- `pass_on` and `validate_state` do not check that a child is narrower than its parent (src/grants.rs:437-485). A child with `spaces: None` under a parent with `Some([7])`, or with empty `explicit_tables`, is accepted. Only tests call `pass_on` here and at HEAD, and the plan leaves passing on to B5, so it is not counted.
+- A newly created home folder's entry in its parent is never synced (src/state.rs:524-529). Whether a power loss could then lose the whole folder depends on the file system.
+- The generated code of the interface was not read, only the encoder and decoder that it uses.
+- The behaviour of the rename after a real power failure.

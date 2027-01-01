@@ -1,178 +1,270 @@
 # Audit of `9549a7e` · broker b2 phase F: manage signed app installs, launches and grant reconciliation
 
-Commit of 2026-12-26, range `9549a7e^..9549a7e`. Line numbers refer to this commit unless noted.
+Commit of 2026-12-26, range `9549a7e^..9549a7e`. Line numbers refer to this commit unless noted. Paths without a folder are relative to `crates/frt-broker/src/`.
 
 ## 1. Executive summary and verdict
 
-**Needs Remediation** · 1 High, 4 Medium, 1 Low
+**Needs Remediation** · 4 High, 6 Medium, 2 Low
 
-Installing, updating and removing apps survive a crash at every step of a successful run. An old version that is still running gets the queries of the new version for each channel that it opens after an update (F-001), so it can read wrong rows or run a wrong statement within its rights. Repeating a revocation after a failed save reports success although nothing was saved (F-002). Both are still open, as is F-005.
+Installing, updating, revoking and repairing at the start follow the order of the plan, and the loop never waits for the worker. A revocation is checked again after the store has answered, and an offer that has become old is refused.
+
+**Four paths break a promise of this step,** three of them still at HEAD: an old process can run statements of the new version (F-001), a revocation that is tried again after a failed write is reported as done but comes back (F-003), and an expired grant can keep its access (F-004). The fourth one, offers that hold up revocations (F-002), was mostly fixed in B3.
 
 | ID | Severity | Finding | Location |
 | --- | --- | --- | --- |
-| F-001 | High | A running old version gets the new version's queries | `crates/frt-broker/src/serve.rs:1286` |
-| F-002 | Medium | Repeating a failed revocation reports success but saves nothing | `crates/frt-broker/src/install.rs:394` |
-| F-003 | Medium | Revocation waits without limit behind package unpacking | `crates/frt-broker/src/install.rs:227` |
-| F-004 | Medium | One slow or broken database keeps the whole broker from starting | `crates/frt-broker/src/install.rs:310` |
-| F-005 | Medium | An interrupted rollback blocks installing that app forever | `crates/frt-broker/src/install.rs:643` |
-| F-006 | Low | Every app launch leaves records behind until shutdown | `crates/frt-broker/src/install.rs:359` |
+| F-001 | High | After an update, a running v1 gets the queries and statements of v2 on every new channel | `crates/frt-broker/src/serve.rs:1286` |
+| F-002 | High | An offer holds up every revocation without a limit | `crates/frt-broker/src/install.rs:227` |
+| F-003 | High | Revoking again after a failed write reports success, and the grant returns at the next start | `crates/frt-broker/src/install.rs:394` |
+| F-004 | High | A lost expiry now leaves the app its access until the next start | `crates/frt-broker/src/grants.rs:952` |
+| F-005 | Medium | If undoing an installation is interrupted, this app can never be installed again | `crates/frt-broker/src/install.rs:633` |
+| F-006 | Medium | A failed sync after the rename can leave a state with which the broker does not start | `crates/frt-broker/src/install.rs:632` |
+| F-007 | Medium | An update that makes a needed `read` optional cannot be offered | `crates/frt-broker/src/install.rs:485` |
+| F-008 | Medium | The worker waits for the checker without a limit, and ended launches are never removed | `crates/frt-broker/src/reconcile.rs:198` |
+| F-009 | Medium | One bad or slow database keeps the whole broker from starting | `crates/frt-broker/src/install.rs:310` |
+| F-010 | Medium | The paths on which something fails have no test | `crates/frt-broker/tests/b2.rs:147` |
+| F-011 | Low | Reading the output of a running app can block the worker for ever | `crates/frt-broker/src/lib.rs:304` |
+| F-012 | Low | If one of several processes of an app ends, the others lose an `AppCloses` grant | `crates/frt-broker/src/serve.rs:963` |
 
 ## 2. Subsystem slice map
 
 | Slice | Changed files (lines) | Requirements |
 | --- | --- | --- |
-| `sub:frt-broker` | `crates/frt-broker/Cargo.toml` (1)<br>`crates/frt-broker/src/bin/frt-b1-app.rs` (40)<br>`crates/frt-broker/src/grants.rs` (89)<br>`crates/frt-broker/src/install.rs` (758)<br>`crates/frt-broker/src/lib.rs` (7)<br>`crates/frt-broker/src/process.rs` (36)<br>`crates/frt-broker/src/reconcile.rs` (390)<br>`crates/frt-broker/src/serve.rs` (471)<br>`crates/frt-broker/tests/b2.rs` (424) | R-01, R-02, R-03, R-04, R-05, R-06, R-07, R-08, R-09, R-10, R-11 |
+| `sub:frt-broker` | `crates/frt-broker/Cargo.toml` (1)<br>`crates/frt-broker/src/bin/frt-b1-app.rs` (40)<br>`crates/frt-broker/src/grants.rs` (89)<br>`crates/frt-broker/src/install.rs` (758)<br>`crates/frt-broker/src/lib.rs` (7)<br>`crates/frt-broker/src/process.rs` (36)<br>`crates/frt-broker/src/reconcile.rs` (390)<br>`crates/frt-broker/src/serve.rs` (471)<br>`crates/frt-broker/tests/b2.rs` (424) | R-01 to R-09 |
 | `sub:deps` (low risk) | `Cargo.lock` (1) | claims and pins |
-| `sub:docs` (low risk) | `plans/broker_b2_results.md` (21) | claims and pins |
+| `sub:docs` (low risk) | `plans/broker_b2_results.md` (21) | R-10 |
 
 ## 3. Requirement compliance matrix
 
-Source: plans/broker_b2_plan.md, section "10. F — Broker: offer, accept, update, remove, revoke", as of 9549a7e^.
+Source: `plans/broker_b2_plan.md`, section "10. F — Broker: offer, accept, update, remove, revoke", as of `9549a7e^`, with the diagram in section 3 and decisions D5 to D11.
 
 | Req ID | Requirement | Slice | Status | Findings | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| R-01 | **`Broker::open(home, paths)`:** acquire `broker/lock`, run B1 startup checks, load `BrokerState`, expire overdue `Date` grants and any `AppCloses` grants (persisting state if any expired), clean up `.staging-*` and unreferenced `apps/<hash>` using `remove_readonly_tree` ([C step 5]), start a store for each database, call `Open( | `sub:frt-broker` | Partial | F-004 | crates/frt-broker/src/install.rs:136-195, 298-317. The order is right, but one slow or broken store stops the whole start |
-| R-02 | **`offer(file) -> Offer`,** on a worker thread so the `epoll` thread never waits. Verify and stream-unpack to staging. Check identity and version against the installed app. For each declared database, locate `schema.sql` (staging for `defines`, `databases/<id>/schema.sql` for `uses`; refuse if a `uses` database does not exist),  | `sub:frt-broker` | Met | — | crates/frt-broker/src/install.rs:439-549. It runs on the management worker, which causes C |
-| R-03 | **`accept(offer, choices)`:** on the serialized management worker, in the order of the diagram in [section 3] (for a new defining database, generate a fresh random `DeviceKey` and write `databases/<id>/schema.sql` `0444`; for a grown-needs update, also `Remove` any dropped database, `ChangeGrant` + `OpenApp` on existing database | `sub:frt-broker` | Partial | F-005 | crates/frt-broker/src/install.rs:551-660. An interrupted rollback is not repaired |
-| R-04 | **Updates.** Same key and name and a higher version. For the defining app, `schema.sql` must be byte-identical to `databases/<id>/schema.sql` ([D10]). Both silent and interactive updates run `--check` with the preserved user choices (spaces and still-valid accepted optional items) first. Equal or narrower needs (including unchan | `sub:frt-broker` | Partial | F-001 | crates/frt-broker/src/install.rs:236-251, crates/frt-broker/src/reconcile.rs:306-389. A running v1 does not keep its queries for new channels |
-| R-05 | **`remove_app(app)`:** serialized on the management worker: write state marking the app removed and dropping its grants (and any grants passed on from them), mark revoked in memory on the `epoll` thread, stop the app's scopes off the `epoll` thread, then send `Remove` to each affected store. `databases/<id>/` and `databases/<id> | `sub:frt-broker` | Met | — | crates/frt-broker/src/install.rs:407-437 |
-| R-06 | **`revoke(grant)`:** mark the grant and its descendants as revoked in memory on the `epoll` thread at once, so every new request is denied immediately. On the management worker, write the state, send `Remove` for each affected app and database, and send `event Revoked(grant)` on the holder's broker channel (if negotiated version | `sub:frt-broker` | Partial | F-002, F-003 | crates/frt-broker/src/install.rs:256-266, 389-405; crates/frt-broker/src/reconcile.rs:293-302 |
-| R-07 | **`RequestDatabase(name)`:** resolve `name` through the running process's launched manifest (or passed-on grant metadata), find the active grant, and send `AddApp` with a new channel number. When the store answers `Ok`, check the grant again. If it was revoked in the meantime, drop the app socket end and reply `Denied` (letting  | `sub:frt-broker` | Met | — | crates/frt-broker/src/serve.rs:1222-1330, 1365-1428 |
-| R-08 | **`start_app(app)`:** spawn the app off the `epoll` thread with `MountLayout::AppPackage` on `apps/<current hash>`, `Profile::AppJit` only if the user accepted `jit`, default limits, then register its broker channel, launched package hash and seccomp listener on the `epoll` thread. | `sub:frt-broker` | Met | F-001 | crates/frt-broker/src/install.rs:333-376. The package hash is recorded but never used to pick queries |
-| R-09 | **`FixedConfig`** fills an in-memory grant table and is never written ([D9]). | `sub:frt-broker` | Met | — | crates/frt-broker/src/lib.rs:241-262 (`worker: None`) |
-| R-10 | Exit check: The tests of [phase G] pass, and all B1 tests pass unchanged. | `sub:frt-broker` | Partial | — | The commit changes no B1 test file. Phase G is a later commit; test results not checked |
-| R-11 | The results document describes this phase truthfully, and changes that this commit makes to the plan or specs do not hide an unmet requirement (compare with `git show 9549a7e^:plans/broker_b2_plan.md`) | `sub:frt-broker` | Met | — | The results describe the code correctly. The plan file is unchanged |
+| R-01 | One management worker next to the loop, which never blocks | `sub:frt-broker` | Partial | F-002, F-008, F-011 | install.rs:171-186, serve.rs:94-105. Offers run on the worker too |
+| R-02 | `Broker::open`: lock, expire, clean up, start stores, reconcile, then answer | `sub:frt-broker` | Partial | F-006, F-009 | install.rs:136-195, :298-317, reconcile.rs:306-389. The grants are published last, but one slow or broken store stops the whole start |
+| R-03 | `offer` checks everything and shows everything, and declining deletes staging | `sub:frt-broker` | Partial | F-002, F-007 | install.rs:439-549 |
+| R-04 | `accept` in the order of the diagram, undo after an error, repair after a crash | `sub:frt-broker` | Partial | F-005, F-006 | install.rs:551-660, reconcile.rs:141-177. The key of the device is random, `schema.sql` is `0444`, but an interrupted rollback is not repaired |
+| R-05 | Updates: running v1 keeps its queries, narrower needs apply at once, grown ones wait | `sub:frt-broker` | Broken | F-001, F-007 | install.rs:236-251, :446-486, :662-742, reconcile.rs:306-389. Only channels that are already open keep v1 |
+| R-06 | `remove_app` ends grants, processes and rights, the data stays | `sub:frt-broker` | Partial | F-004 | install.rs:407-437 |
+| R-07 | `revoke`: memory first, then state, `Remove` and the event, and a silent store ends after 5 s | `sub:frt-broker` | Partial | F-002, F-003, F-004 | install.rs:256-266, :389-405, reconcile.rs:293-302 |
+| R-08 | `RequestDatabase` with the names of the running package, second check, `ChannelClosed`, `AppCloses` | `sub:frt-broker` | Met | F-001, F-012 | serve.rs:1222-1330, :1358-1428, :1021-1040. `ChannelClosed` now removes entries, which corrects F-004 of `a10b5fc` |
+| R-09 | `start_app` from the package folder, JIT only if accepted, `FixedConfig` only in memory | `sub:frt-broker` | Met | F-001, F-008, F-011 | install.rs:333-376, lib.rs:241-262 (`worker: None`). The hash of the running package is recorded, but only used for diagnostics |
+| R-10 | The results describe the phase truthfully, and exit check (phase G and B1 tests) | `sub:docs` | Partial | F-001, F-010 | plans/broker_b2_results.md says that phase G does the crash tests; plan file unchanged; no B1 test file changed. It does not say that an offer holds up revocations, and nothing tests the end of a silent store |
 
 ## 4. Canonical findings
 
-### F-001 · High · A running old version gets the new version's queries
+### F-001 · High · After an update, a running v1 gets the queries and statements of v2 on every new channel
 
-- **Severity / Confidence / Category / Slice / Req:** High / high / `bug` / `sub:frt-broker` / R-04
-- **Location:** `crates/frt-broker/src/serve.rs:1286`
+- **Severity / Confidence / Category / Slice / Req:** High / high / `bug` / `sub:frt-broker` / R-05, R-08
+- **Location:** `crates/frt-broker/src/serve.rs:1286` (with `crates/frt-broker/src/store_host.rs:468`, `crates/frt-broker/src/reconcile.rs:378-386`)
 
-**Issue.** V1 is running. v2 has equal needs but reordered `queries.sql`, and `update()` installs it silently. v1 then requests the database again, or for the first time. Its new channel is bound to v2's queries, so v1's "query 0" or "statement 0" runs whatever v2 put at that number. The app gets wrong rows, or runs the wrong write within its rights. The plan says a running v1 keeps "v1 `Arc<App>`". Plan line 247 (`AddApp` attaches the "current" app) is the source of the gap.
+**Issue.** The store keeps one current version for each app. An update replaces it, and `AddApp` does not say which package the asking process runs. The plan says a running v1 keeps "v1 `Arc<App>`", while plan line 247 (`AddApp` attaches the "current" app) is the source of the gap.
 
-**Evidence.** Update → reconcile sends OpenApp (crates/frt-broker/src/reconcile.rs:378) → crates/frt-broker/src/store_host.rs:468 replaces `current[app]` → v1 calls RequestDatabase → crates/frt-broker/src/serve.rs:1286 sends AddApp with only `app_id` → crates/frt-broker/src/store_host.rs:597 takes `current` → crates/frt-broker/src/store_host.rs:631 `app.query(number)`. `Launch.package_hash` (crates/frt-broker/src/serve.rs:81) is read only by `PackageHash`.
+**Scenario.** v1 runs and has not opened its database yet, or opens a second channel. Meanwhile v2 is installed silently, and its queries or statements have other numbers. v1 sends statement 0, by which it means "mark as done". In v2, statement 0 deletes the row. If the parameters have the same types, this is saved within v1's rights. Otherwise the call fails or returns the wrong rows.
 
-All places: crates/frt-broker/src/serve.rs:1286-1291 (with crates/frt-broker/src/reconcile.rs:378-386)
+**Evidence.** `accept` → reconcile.rs:378-386 `OpenApp` → store_host.rs:468 `current.insert(app, v2)`. Later: serve.rs:1286-1291 `AddApp { app_id: launch.holder }` → store_host.rs:597 `current.get(app_id)` gives v2 → store_host.rs:631 `app.query(number)`. `Launch.package_hash` (serve.rs:81) is read only by `PackageHash` / `launched_package`.
 
-**Fix.** Send the launched package hash in AddApp and keep one `Arc<App>` per hash while it has launches, or deny with "restart needed".
+**Fix.** Send the hash of the package with `OpenApp`, `Install` and `AddApp`, and keep one `Arc<App>` per hash while it has launches. Or deny a new channel to a process of an old version with "restart needed".
 
-**Test.** Start v1, update to a v2 with queries 0 and 1 swapped, let v1 open a channel, and expect v1's result for query 0.
+**Test.** Start v1 without a channel (or let it open another after update), update to v2 with queries/statements 0 and 1 swapped, then let v1 open the database and query/submit. It must get v1's result or `Denied`, never v2's.
 
-**At HEAD.** Still present (crates/frt-broker/src/serve.rs:2385-2388, crates/frt-broker/src/store_host.rs:897)
+**At HEAD.** Still present (crates/frt-broker/src/serve.rs:2376-2391, crates/frt-broker/src/store_host.rs:643, :896-898). It should be easier to reach there, because stores stop and start on demand and channels are opened again more often.
 
-**Checked.** `AddApp` carries only `app_id` (serve.rs:1286, today serve.rs:2385), and the store takes `self.current` (store_host.rs:597, today store_host.rs:897), which `OpenApp` has replaced.
+### F-002 · High · An offer holds up every revocation without a limit
 
-### F-002 · Medium · Repeating a failed revocation reports success but saves nothing
+- **Severity / Confidence / Category / Slice / Req:** High / high / `concurrency` / `sub:frt-broker` / R-01, R-03, R-07
+- **Location:** `crates/frt-broker/src/install.rs:227` (with `:439-440`)
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker` / R-06
+**Issue.** `offer` runs on the only worker, the same one that saves revocations and sends `Remove`. While it unpacks and syncs up to 1 GiB, a revocation only denies new requests. Open channels of a revoked or expired grant go on reading and writing until the worker is free. The limit of 5 s only begins then. If the path is on a stalled mount or is a named pipe without a writer, the worker waits for ever, and so do revocations, removals and the end of the broker.
+
+**Evidence.** install.rs:261 `revoke_grant` (memory) → :262 `manage(finish_revoke)` waits behind `Work::Run(offer)` → `Call::Remove` only afterwards; expiry only queues `Work::Expired` (serve.rs:542-543). The results of phase H measured 128 to 143 ms median and 7.6 s once.
+
+**Fix.** Let offers run outside the worker on a thread of their own. Open the file with `O_NONBLOCK` and require a regular file.
+
+**Test.** Revoke while an offer is stopped in the middle of unpacking or reading from a FIFO. The open channel must end within 5 s.
+
+**At HEAD.** Fixed for the worker in `e9370d1` (crates/frt-broker/src/offer.rs:97-101 runs on the caller's thread). A named pipe still blocks the thread of its caller and all later offers (crates/frt-broker/src/offer.rs:203).
+
+### F-003 · High · Revoking again after a failed write reports success, and the grant returns at the next start
+
+- **Severity / Confidence / Category / Slice / Req:** High / high / `security` / `sub:frt-broker` / R-07
 - **Location:** `crates/frt-broker/src/install.rs:394`
 
-**Issue.** `revoke(g)` fails to write the state (disk full), so the caller gets an error. The user frees space and revokes again. The loop's table no longer has `g`, so the outcome is empty and `finish_revoke` returns Ok. `self.state` and the file still contain `g`. At the next start the grant is active and reconcile installs the rights again. Any later save also writes `g` back.
+**Issue.** If the state cannot be written, for example because the disk is full, the grant is gone from memory and from the store, but not from the file (`self.state` is unchanged on failed `save`, :326-331). The caller gets an error, frees space, and tries again. Now the loop's table no longer knows the grant, so the outcome is empty and `finish_revoke` answers `Ok` although nothing was written. At the next start, the grant is loaded and reconcile gives the store the rights again. Any later save or update of the app before that brings them back as well.
 
-**Evidence.** crates/frt-broker/src/install.rs:261 revoke_grant → crates/frt-broker/src/grants.rs:812-834 empty outcome → crates/frt-broker/src/install.rs:394 Ok. The first call left `self.state` unchanged (save, 326-331). Next start: crates/frt-broker/src/install.rs:313 → crates/frt-broker/src/reconcile.rs:359.
+**Evidence.** First call: :400 `save` fails, `self.state` keeps the grant. Second call: install.rs:261 `revoke_grant` → grants.rs:812-834 returns an empty outcome → install.rs:394-396 returns `Ok(())`. Next start: install.rs:313 `from_state` → reconcile.rs:349-359 `Install`.
 
-All places: crates/frt-broker/src/install.rs:394-396
+**Fix.** Compute what to remove from `self.state` for the requested id (plus descendants), not only from what the loop reports. Remember revocations that were not saved, and write them with the next save.
 
-**Fix.** Compute the revoked set from `self.state` for the requested id (plus descendants), not only from the loop's outcome.
+**Test.** Inject a write fault before the rename, revoke (error), revoke again, and open the broker again. The grant and store rights must be gone, or the second call must fail.
 
-**Test.** Inject a write fault, revoke (error), revoke again (Ok), reopen, and expect no grant and no store rights.
+**At HEAD.** Still present (crates/frt-broker/src/install.rs:234-245, :775-791).
 
-**At HEAD.** Still present (crates/frt-broker/src/install.rs:234-245, 775-791)
+### F-004 · High · A lost expiry now leaves the app its access until the next start
 
-**Checked.** `finish_revoke` filters by `self.state` (install.rs:392) but gets its list from the table of the loop, where the first call has already removed the grant. The second list is empty, and line 395 returns `Ok`.
+- **Severity / Confidence / Category / Slice / Req:** High / medium / `security` / `sub:frt-broker` / R-06, R-07
+- **Location:** `crates/frt-broker/src/grants.rs:952`
 
-### F-003 · Medium · Revocation waits without limit behind package unpacking
+**Issue.** This is F-001 of `a10b5fc`: after a clock jump, arming the timer reports `ECANCELED`, and the list of expired grants is dropped. From this commit on, that list is the only thing that makes the worker save the state and take the rights from the store. The grant is gone from memory, so it never expires a second time. Open channels go on.
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `concurrency` / `sub:frt-broker` / R-06
-- **Location:** `crates/frt-broker/src/install.rs:227`
+**Scenario.** The computer wakes up after the end of a grant, while another grant with a later date exists, and a request or command is handled before the event of the timer. There are two more ways, because `Publish` passes the error on to the worker. `remove_app` stops at :419, after the state says "removed", but before the processes end and the rights go, and a second try says "app not installed". `accept` stops at :657, before the rights to dropped databases are taken away.
 
-**Issue.** `offer` runs on the same worker that saves revocations and sends `Remove`. While it unpacks, open channels of a revoked or expired grant stay usable. The 5 s stop rule does not help, because its clock starts only when the worker gets there. A package path on a stalled mount, or a FIFO, blocks the worker for as long as the read blocks.
+**Evidence.** `sync_with_grants` returns the error → serve.rs:966, :1153, :1225 `if let Ok(..)` do nothing → `Work::Expired` is never sent.
 
-**Evidence.** Work::Run(offer) → unpack_file. Revoke only queues finish_revoke (crates/frt-broker/src/install.rs:262); expiry only queues Work::Expired (crates/frt-broker/src/serve.rs:542-543). Phase H measured 128 to 143 ms median and 7.6 s once.
+**Fix.** Always deliver the list, and treat an error of the timer on its own. An error of `publish` must not end `remove_app` or `accept` early.
 
-All places: crates/frt-broker/src/install.rs:227-230, 439-440
+**Test.** Let `set_timer` fail once in `Publish` and once in `RequestDatabase` while a grant is due. The rights in the store must go in both cases.
 
-**Fix.** Unpack and check outside the worker.
+**At HEAD.** Still present (crates/frt-broker/src/grants.rs:956, crates/frt-broker/src/serve.rs:1388-1393, :1842-1843, crates/frt-broker/src/install.rs:806, :931).
 
-**Test.** Offer from a FIFO that is never completed, revoke, and expect the channels to end within a bound.
+### F-005 · Medium · If undoing an installation is interrupted, this app can never be installed again
 
-**At HEAD.** Fixed (crates/frt-broker/src/offer.rs:97-101 runs on the caller's thread)
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker` / R-04
+- **Location:** `crates/frt-broker/src/install.rs:633` (with `:643-649`, `:576-578`)
 
-### F-004 · Medium · One slow or broken database keeps the whole broker from starting
+**Issue.** The undo first writes the old state, then stops the store, then deletes the folder of the new database. If the broker ends in between, or `stop_store` fails (`?` at :644-645), the folder stays and no record names it. Every later `accept` fails with "unregistered database directory exists", and startup only visits `state.databases` (:310), so nothing ever cleans `databases/`.
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker` / R-01
+**Evidence.** :633 `save(before)` → :644-645 `stop_store(..)?` returns, or a crash → :647-648 `remove_readonly_tree` does not run → next `accept` → :576-578.
+
+**Fix.** At startup, remove or quarantine folders under `databases/` that the state does not name, or delete the folder before the old state is written. Do not leave the undo early with `?`.
+
+**Test.** Let `Install` fail, end the broker at every step of the undo (including after `save(before)`), open it again and install again.
+
+**At HEAD.** Still present (crates/frt-broker/src/install.rs:842-844, :904-923). The crash tests of phase G only cover operations that succeed.
+
+### F-006 · Medium · A failed sync after the rename can leave a state with which the broker does not start
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker` / R-02, R-04
+- **Location:** `crates/frt-broker/src/install.rs:632`
+
+**Issue.** This makes F-002 of `a10b5fc` reachable. `save` reports an error although the new state is already in place. The undo compares generations, concludes that nothing was saved, and does not write the old state back. But it deletes `schema.new` or the new `apps/<hash>`, which the state on disk names.
+
+**Evidence.** New database: :599 `save(reserved)` fails after the rename → :632 generations are equal → :650 `discard_schema` → next start: `finish_schema` finds neither file (reconcile.rs:155-162) → `Broker::open` fails each time. Silent update: the same with `apps/<hash>` (:651-653) and `manifest()`.
+
+**Fix.** After any error of `save`, assume that the disk may have either state. Write the old one again, and delete nothing if that fails.
+
+**Test.** Use `FailAfterRenameBeforeDirSync` for the first write and for the write of a silent update, then open again.
+
+**At HEAD.** Still present (crates/frt-broker/src/install.rs:901-928, :655-657). For the silent update, only the app concerned fails there.
+
+### F-007 · Medium · An update that makes a needed `read` optional cannot be offered
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker` / R-03, R-05
+- **Location:** `crates/frt-broker/src/install.rs:485`
+
+**Issue.** Accepted optional items are carried over one by one, without checking whether they still fit together.
+
+**Scenario.** v1 needs `read t(a)` and has the optional `update t(a)`, which the user accepted. In v2 both are optional. Only `update` is carried over, and a write right without `read` is refused. `offer` and `update` fail before the user can choose anything. Only removing and installing again helps.
+
+**Evidence.** :485 `preserve_accepted_optional` → :545 `store_grant` → `table_grants` gives "requires accepting 'read'" (crates/frt-package/src/manifest.rs:604-613).
+
+**Fix.** Leave out preserved items whose `read` is missing, or count a former need as accepted.
+
+**Test.** The two manifests above.
+
+**At HEAD.** Still present (crates/frt-broker/src/offer.rs:252-259, :326).
+
+### F-008 · Medium · The worker waits for the checker without a limit, and ended launches are never removed
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `concurrency` / `sub:frt-broker` / R-01, R-09
+- **Location:** `crates/frt-broker/src/reconcile.rs:198` (with `crates/frt-broker/src/install.rs:359, 374`)
+
+**Issue.** The checker reads SQL that nobody has checked. If it is taken over, it can answer `Ok` and never end. Then `wait()` blocks the worker for ever; the 5 s limit covers only the RPC answer. Also, every `start_app` adds entries to `ProcessTable.apps`, `launches`, and the loop's listener table, and nothing removes them until `remove_app`. Without `wait_app`, each exited child stays a zombie, `remove_app` stops all of them again, and a long-running broker grows without bound.
+
+**Evidence.** reconcile.rs:196 `rpc` with a limit → :198 `child.scoped.wait()?` without one. install.rs:359 `insert_app`, :374 `launches.insert`; on exit serve.rs:960 removes only the channel, and listener cleanup (serve.rs:744) covers stores only.
+
+**Fix.** Wait for the checker with a limit, then stop the scope. Collect ended launches and keep a bounded history.
+
+**Test.** A checker that answers and sleeps. 200 short launches without `wait_app` must leave no zombies.
+
+**At HEAD.** Fixed for the checker (crates/frt-broker/src/offer.rs:370-373). Ends of processes are noticed since `52dd43e` and hold no handles, though entries stay (crates/frt-broker/src/process.rs:392).
+
+### F-009 · Medium · One bad or slow database keeps the whole broker from starting
+
+- **Severity / Confidence / Category / Slice / Req:** Medium / medium / `architecture` / `sub:frt-broker` / R-02
 - **Location:** `crates/frt-broker/src/install.rs:310`
 
-**Issue.** Every database is opened in sequence with `?`, and `Open` has the general 5 s limit (crates/frt-broker/src/serve.rs:97). If one store needs longer, or one schema or package folder is damaged, `Broker::open` fails. Then no app works, and `remove_app` cannot be called for the broken one. Phase G's results (line 97) name the slow-disk case.
+**Issue.** `startup` opens all databases in sequence with `?`, and `Open` uses the general 5 s limit (serve.rs:97), whereas the plan sets 5 s only for `Remove`. If one store needs longer (as phase G's results note for a slow disk), or one schema or package folder is damaged, `Broker::open` fails and drops the broker. Then no app works, and `remove_app` cannot be called for the broken one.
 
-**Evidence.** Open → manage(startup) → start_store (crates/frt-broker/src/reconcile.rs:221) → Err → Broker dropped (crates/frt-broker/src/install.rs:193).
+**Evidence.** `open` → `manage(startup)` → :310-314 `start_store` (reconcile.rs:221) with `?` → `Err` → `Broker` dropped (install.rs:193).
 
-All places: crates/frt-broker/src/install.rs:310-314
-
-**Fix.** Leave a failing database offline and go on; give `Open` a longer limit.
+**Fix.** Leave a failing database offline, report it, and open the others; give `Open` a longer limit.
 
 **Test.** Two databases, damage one `schema.sql`, open, and expect the other app to work.
 
-**At HEAD.** Partly fixed. Stores start on demand with 60 s (crates/frt-broker/src/process.rs:49), but `startup` still checks every schema with `?`
+**At HEAD.** Mostly fixed, because stores start on demand with a 60 s limit (crates/frt-broker/src/process.rs:49). A missing or changed `schema.sql` of one database still stops `startup` with `?` (crates/frt-broker/src/install.rs:655-657).
 
-### F-005 · Medium · An interrupted rollback blocks installing that app forever
+### F-010 · Medium · The paths on which something fails have no test
 
-- **Severity / Confidence / Category / Slice / Req:** Medium / high / `bug` / `sub:frt-broker` / R-03
-- **Location:** `crates/frt-broker/src/install.rs:643`
+- **Severity / Confidence / Category / Slice / Req:** Medium / high / `test-gap` / `sub:frt-broker` / R-10
+- **Location:** `crates/frt-broker/tests/b2.rs:147`
 
-**Issue.** The first installation of a defining app fails after state write 1. The rollback saves the old state, then stops the store and deletes `databases/<id>`. If the broker dies in between, or `stop_store` returns an error (`?` at 644), the folder stays but no state names it. Every later accept returns "unregistered database directory exists". Startup only visits `state.databases` (310), so nothing removes the folder.
+**Issue.** Not tested: the undo of `accept` with one or two databases, a store that does not confirm `Remove`, a new channel of v1 after an update, and a revocation during `accept`. The running v1 in this test opens all its channels before the update, which hides F-001. The results describe the end of a silent store as given.
 
-**Evidence.** 633 save(before) → 644/647 not reached → restart → accept → 576.
+**Fix.** Add these cases. The hook for steps from phase G can also return errors.
 
-All places: crates/frt-broker/src/install.rs:643-649, 576-578
+**Test.** As above.
 
-**Fix.** At startup, remove or quarantine folders under `databases/` that the state does not name.
+**At HEAD.** Phase G added the silent store and crash tests, but not the undo and not the new channel of v1.
 
-**Test.** Make `Install` fail, kill at the step after `save(before)`, reopen, install again.
+### F-011 · Low · Reading the output of a running app can block the worker for ever
 
-**At HEAD.** Still present (crates/frt-broker/src/install.rs:842-843)
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `concurrency` / `sub:frt-broker` / R-01
+- **Location:** `crates/frt-broker/src/lib.rs:304`
 
-### F-006 · Low · Every app launch leaves records behind until shutdown
+**Issue.** `take_app_output` holds the lock of all processes while it reads to the end. If the app still runs, `remove_app` waits for this lock and cannot end the app, so neither goes on. Only callers that start an app with `Piped` can cause this. `start_app` does not.
 
-- **Severity / Confidence / Category / Slice / Req:** Low / medium / `perf` / `sub:frt-broker` / R-08
-- **Location:** `crates/frt-broker/src/install.rs:359`
+**Evidence.** lib.rs:304-313 `read_to_string` under the lock, install.rs:429 `processes.lock()`.
 
-**Issue.** `ProcessTable.apps`, `launches` and the loop's listener entry are removed only by `remove_app`. Without a `wait_app` call, the exited child also stays a zombie. A broker that runs for weeks keeps growing.
+**Fix.** Take the pipes out under the lock and read afterwards.
 
-**Evidence.** start_app → insert_app, launches.insert. On exit, crates/frt-broker/src/serve.rs:960 removes only the channel; listener cleanup (crates/frt-broker/src/serve.rs:744) covers stores only.
+**Test.** Remove a running app while another thread reads its output.
 
-All places: crates/frt-broker/src/install.rs:359, 374
+**At HEAD.** Fixed (crates/frt-broker/src/lib.rs:442-446).
 
-**Fix.** Collect ended launches and keep a bounded history.
+### F-012 · Low · If one of several processes of an app ends, the others lose an `AppCloses` grant
 
-**Test.** 200 short launches without `wait_app`, then no zombies.
+- **Severity / Confidence / Category / Slice / Req:** Low / high / `bug` / `sub:frt-broker` / R-08
+- **Location:** `crates/frt-broker/src/serve.rs:963`
 
-**At HEAD.** Partly fixed (ended processes hold no handles; entries stay, crates/frt-broker/src/process.rs:392)
+**Issue.** An app can run several times. When the first process ends, its grant is revoked for all, and their channels close. The text of the plan can be read either way.
+
+**Fix.** Revoke only when no process of the app is left.
+
+**Test.** Two processes, one ends, the other must keep its channel.
+
+**At HEAD.** Fixed (crates/frt-broker/src/serve.rs:2142-2148).
 
 ## 5. Prioritized remediation plan
 
 **Tier 1: must fix (Critical, High, missing requirements)**
 
-- `sub:frt-broker`: F-001 (A running old version gets the new version's queries)
+- `sub:frt-broker`: F-001. The hash of the package has to reach the store
+- `dom:security`: F-004 together with F-001 of `a10b5fc`, then F-003. Both are about a revocation that must not get lost between memory, file and store
+- Nothing to do at HEAD: F-002, except for the named pipe
 
 **Tier 2: optional and polish (Medium, Low)**
 
-- `sub:frt-broker`: F-002 (Repeating a failed revocation reports success but saves nothing); F-004 (One slow or broken database keeps the whole broker from starting); F-005 (An interrupted rollback blocks installing that app forever)
-- `dom:concurrency-perf`: F-003 (Revocation waits without limit behind package unpacking); F-006 (Every app launch leaves records behind until shutdown)
+- `sub:frt-broker`: F-005 and F-006 together, because both are about the undo of `accept`
+- `sub:frt-broker`: F-007
+- `dom:testing`: F-010
+- `dom:architecture`: what is left of F-009
+- Nearly nothing to do at HEAD: F-008 (ended launch entries), F-011, F-012
 
 ## 6. High-leverage tests to add
 
-1. v1 opens a database after a v2 with renumbered queries was installed.
-2. Revoke with a failed state write, revoke again, reopen.
-3. `accept` failing at each store command after write 1, with a crash inside the rollback.
+1. **Mixed versions:** v1 and v2 with exchanged numbers, and a random order of updates, new channels, queries and changes from both. Each process only ever gets the SQL of its own package.
+2. **A fault at every step, also in the undo:** an error or a kill at each write, rename and command of `accept`, `revoke` and `remove_app`. The broker opens again, the rights in the stores equal the grants, and the same operation then works.
+3. **A model with real threads:** revoke, expire, update, remove, start and end at random. Once `revoke` has returned `Ok`, the grant is never active again, also after a restart.
+4. **Random pairs of manifests with random accepted options:** an offer never fails because of what was carried over, and a silent update never gives more than before.
 
 ## 7. Validation results and unverified areas
 
-This commit was audited by reading: one independent reviewer per slice. The orchestrator then compared every Critical, High and Medium finding with the code or text at its location. Low findings rest mostly on the trace of the reviewer. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
+This commit was audited by reading: independent reviewers per slice, then verification of findings in the code by the orchestrator. The commit itself was neither built nor tested, so a finding described as confirmed is confirmed by its code trace, not by a failing test.
 
 **Not verified:**
 
-- After a crash, fdb retries its lock for only about 0.5 s. A store that is still saving could make the next `Broker::open` fail. Not traced to a concrete duration.
-- `check()` waits for the checker's exit without a limit (crates/frt-broker/src/reconcile.rs:198). It needs a checker that answers and then never ends. HEAD uses a limit.
+- `ECANCELED` of the timer was not provoked, because changing the clock needs root (F-004).
+- Whether a realistic package has two statements with the same parameter types under one number (F-001). Nothing prevents it.
+- How long opening a store takes with a large log (F-009), and after a crash fdb retries its lock for only about 0.5 s, so a store still saving could make the next `Broker::open` fail.
+- Three small points that cannot matter in B2: a name whose own grant is gone falls back to a passed-on grant of the same name (serve.rs:1241-1248), revoking a `Once` grant would also close the channel it has just given, and the undo gives a used app number free again (D11).
+- No result named in the document was repeated.
