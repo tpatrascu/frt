@@ -1859,10 +1859,10 @@ const CLAIM_LEN: usize = 48;
 
 fn decode_lost(bytes: &[u8]) -> Option<LostEntries> {
     let (since, claims) = bytes.split_first_chunk()?;
-    if claims.len() % CLAIM_LEN != 0 {
+    let (claims, []) = claims.as_chunks::<CLAIM_LEN>() else {
         return None;
-    }
-    let claims = claims.chunks_exact(CLAIM_LEN).map(|claim| {
+    };
+    let claims = claims.iter().map(|claim| {
         let long = |at: usize| Some(u64::from_le_bytes(claim[at..at + 8].try_into().ok()?));
         let (said_ms, end) = (long(32)?, long(40)?);
         Some((DeviceKey(bytes32(&claim[..32])?), Claim { said_ms, end }))

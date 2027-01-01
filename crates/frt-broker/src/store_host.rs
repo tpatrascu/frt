@@ -660,6 +660,7 @@ impl StoreService {
         self.link.clone().filter(|link| link.is(channel))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_app(
         &mut self,
         app: AppId,

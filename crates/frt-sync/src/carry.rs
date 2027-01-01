@@ -98,7 +98,7 @@ pub(crate) fn lacking<T: Tx>(
         // follows is useless without it.
         if about.last > *last && number <= *last + 1 && is_wanted(author) {
             *last = about.last;
-            let about = about.clone();
+            let about = *about;
             (all.entry(author).or_default()).push_back(Lacking::Kept { number, about });
         }
     }
