@@ -54,7 +54,7 @@ CASES = [
         (SYNC + "exchange.rs", "            received_removal: None,\n", "            received_removal: None,\n            kept: BTreeMap::new(),\n"),
         (SYNC + "exchange.rs", "        let known = self.known(tx, &meta)?;\n        let mut epochs = tx.epochs()?;\n        let (new_key, notices) = match rotation.clone() {\n            Some(rotation) => (Some(rotation.key), rotation.notices),\n",
          "        let known = self.known(tx, &meta)?;\n        let mut epochs = tx.epochs()?;\n        if let (Some(tag), Some(rotation)) = (op.op.new_tag(), &rotation) {\n            self.kept.insert(tag, rotation.key.clone());\n        }\n        let (new_key, notices) = match rotation.clone() {\n            Some(rotation) => (Some(rotation.key), rotation.notices),\n"),
-        (SYNC + "exchange.rs", "        let keys = tx.new_keys()?;\n", "        let keys = &self.kept;\n")]),
+        (SYNC + "exchange.rs", "        let keys = tx.new_keys()?;\n        if keys.is_empty() {\n            return Ok(None);\n        }\n        let first = (tx.outbox()?", "        let keys = &self.kept;\n        if keys.is_empty() {\n            return Ok(None);\n        }\n        let first = (tx.outbox()?")]),
     ("07", ["--test", "two_stores", "--test", "failed_sync", "--test", "joining"], [], [(STORE + "sync.rs", "        session.set_now_ms(self.now_ms());\n        let mut left = MAX_RACES;", "        let mut left = MAX_RACES;")]),
     ("08", LIB, ["contact", "members_tests"], [(SYNC + "contact.rs", "known.number < self.number", "known.number != self.number")]),
     ("09a", LIB, ["contact", "members_tests", "exchange"], [(SYNC + "exchange.rs", "                && contact.verify().is_ok()\n", "")]),

@@ -5,6 +5,7 @@
 //! database underneath, which they see through the trait [`tx::Tx`].
 
 pub mod apply;
+pub mod carry;
 pub mod change;
 pub mod contact;
 pub mod crypto;
@@ -30,6 +31,8 @@ pub mod value;
 
 #[cfg(test)]
 mod bulk_tests;
+#[cfg(test)]
+mod carry_tests;
 #[cfg(test)]
 mod exchange_tests;
 #[cfg(test)]

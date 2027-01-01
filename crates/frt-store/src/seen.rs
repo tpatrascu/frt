@@ -175,6 +175,18 @@ impl<T: Tx> Tx for Seen<'_, T> {
         self.all.contacts()
     }
 
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
+        self.all.carried()
+    }
+
+    fn carried_envelope(
+        &self,
+        author: DeviceKey,
+        number: u64,
+    ) -> Result<Option<frt_sync::envelope::Envelope>> {
+        self.all.carried_envelope(author, number)
+    }
+
     fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {
         Err(Error::Bug("an app never writes itself".into()))
     }

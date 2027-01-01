@@ -642,11 +642,18 @@ impl Exchange {
             }
             sync.outside.lost(sync, device);
             let working = &mut *lock(&sync.working);
-            for (&number, space) in &mut working.spaces {
-                space.session.disconnect(device);
-                space.held.remove(&device);
+            let spaces: Vec<_> = working.spaces.keys().copied().collect();
+            for number in spaces {
+                // If this was the home, others can carry what it does not have yet.
+                let messages =
+                    sync.attempt(working, number, &mut |session, tx| session.lost(tx, device));
+                sync.send(number, messages.unwrap_or_default());
+                if let Some(space) = working.spaces.get_mut(&number) {
+                    space.held.remove(&device);
+                }
                 sync.tell_contact(number, device);
             }
+            sync.wake_later(working);
         });
     }
 

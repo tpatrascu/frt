@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::apply::Refusal;
 use crate::contact::Contact;
 use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
-use crate::envelope::HomeCheckpoint;
+use crate::envelope::{Envelope, HomeCheckpoint};
 use crate::errors::{Result, Stop};
 use crate::governance::{DeviceRecord, LogPayload, Role};
 use crate::hash::LtHash16;
@@ -140,6 +140,14 @@ impl Limit {
     }
 }
 
+/// What is known of an envelope in `frt_carried` without reading it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Carried {
+    /// The number of its last change. That of the first one is in the key.
+    pub last: u64,
+    pub bytes: u64,
+}
+
 /// Whose changes a transaction writes. This never decides what is written, only how much time live
 /// views may take for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -178,6 +186,8 @@ pub struct Records {
     pub removed_keys: BTreeMap<DeviceKey, ConnectionKey>,
     /// Contacts of devices (`None` deletes).
     pub contacts: BTreeMap<DeviceKey, Option<Contact>>,
+    /// Changes of others that are not in the log yet, by author and first number (`None` deletes).
+    pub carried: BTreeMap<(DeviceKey, u64), Option<Envelope>>,
     /// The own changes that have got their place in the log and did not apply, and why. A decision
     /// about members has no reason.
     pub refused: BTreeMap<u64, Option<Refusal>>,
@@ -239,6 +249,13 @@ pub trait Tx {
 
     /// Where the devices can be reached (`frt_contacts`), also this one.
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>>;
+
+    /// Changes of others that are not in the log yet (`frt_carried`), by author and first number.
+    /// See [`crate::carry`].
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), Carried>>;
+
+    /// One of them, as its author has signed it.
+    fn carried_envelope(&self, author: DeviceKey, number: u64) -> Result<Option<Envelope>>;
 
     /// Write and commit everything or nothing.
     ///

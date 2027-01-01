@@ -25,46 +25,46 @@ use crate::test_tables::{TASKS, insert, schema, task_key};
 use crate::tx::{Limit, Meta, Records, Tx};
 use crate::tx_mem::MemTx;
 
-const SPACE: u64 = 7;
-const NOW: u64 = 1_700_000_000;
-const HOME: usize = 0;
+pub(crate) const SPACE: u64 = 7;
+pub(crate) const NOW: u64 = 1_700_000_000;
+pub(crate) const HOME: usize = 0;
 
-fn person(at: usize) -> PersonSecret {
+pub(crate) fn person(at: usize) -> PersonSecret {
     PersonSecret::from_seed([100 + at as u8; 32])
 }
 
-fn secret(at: usize) -> DeviceSecret {
+pub(crate) fn secret(at: usize) -> DeviceSecret {
     DeviceSecret::from_seed([at as u8; 32])
 }
 
-fn dev(at: usize) -> DeviceKey {
+pub(crate) fn dev(at: usize) -> DeviceKey {
     secret(at).public()
 }
 
-fn contact(at: usize, number: u64) -> Contact {
+pub(crate) fn contact(at: usize, number: u64) -> Contact {
     let connection = ConnectionSecret::from_seed([number as u8; 32]).public();
     Contact::sign(&secret(at), connection, vec![], number).unwrap()
 }
 
-struct Net<'a> {
-    schema: &'a Schema,
+pub(crate) struct Net<'a> {
+    pub(crate) schema: &'a Schema,
     /// The person of each device.
-    people: Vec<usize>,
-    txs: Vec<MemTx<'a>>,
-    sessions: Vec<Session>,
-    letters: VecDeque<(usize, usize, WireMessage)>,
+    pub(crate) people: Vec<usize>,
+    pub(crate) txs: Vec<MemTx<'a>>,
+    pub(crate) sessions: Vec<Session>,
+    pub(crate) letters: VecDeque<(usize, usize, WireMessage)>,
     /// The latest message arrives first.
-    latest_first: bool,
+    pub(crate) latest_first: bool,
 }
 
 impl<'a> Net<'a> {
     /// One person with one device for each role. The first one is the home.
-    fn new(schema: &'a Schema, roles: &[Role]) -> Self {
+    pub(crate) fn new(schema: &'a Schema, roles: &[Role]) -> Self {
         Self::with_people(schema, roles, (0..roles.len()).collect())
     }
 
     /// `people` has a person for each device.
-    fn with_people(schema: &'a Schema, roles: &[Role], people: Vec<usize>) -> Self {
+    pub(crate) fn with_people(schema: &'a Schema, roles: &[Role], people: Vec<usize>) -> Self {
         let members: BTreeMap<_, _> = (roles.iter().enumerate())
             .map(|(at, &role)| (person(at).public(), role))
             .collect();
@@ -93,13 +93,13 @@ impl<'a> Net<'a> {
     }
 
     /// A device without the space.
-    fn add_empty(&mut self, at: usize) {
+    pub(crate) fn add_empty(&mut self, at: usize) {
         assert_eq!(at, self.txs.len());
         self.txs.push(MemTx::new(self.schema));
         self.sessions.push(self.session(at));
     }
 
-    fn member(&self, at: usize) -> Member<'a> {
+    pub(crate) fn member(&self, at: usize) -> Member<'a> {
         Member {
             schema: self.schema,
             space: SPACE,
@@ -107,17 +107,17 @@ impl<'a> Net<'a> {
         }
     }
 
-    fn session(&self, at: usize) -> Session {
+    pub(crate) fn session(&self, at: usize) -> Session {
         Session::new(Arc::new(self.schema.clone()), SPACE, secret(at))
     }
 
     /// Everybody forgets what is not in the database, and all messages are lost.
-    fn restart(&mut self) {
+    pub(crate) fn restart(&mut self) {
         self.letters.clear();
         self.sessions = (0..self.txs.len()).map(|at| self.session(at)).collect();
     }
 
-    fn post(&mut self, from: usize, messages: Vec<Outgoing>) {
+    pub(crate) fn post(&mut self, from: usize, messages: Vec<Outgoing>) {
         for Outgoing { to, message } in messages {
             let to = (0..self.txs.len()).find(|&at| dev(at) == to).unwrap();
             let message = WireMessage::decode(&message.encode()).unwrap();
@@ -127,7 +127,7 @@ impl<'a> Net<'a> {
 
     /// Two devices reach each other until nobody has anything more to say. Returns the number of
     /// messages, with those of everybody else that they are connected to.
-    fn meet(&mut self, a: usize, b: usize) -> usize {
+    pub(crate) fn meet(&mut self, a: usize, b: usize) -> usize {
         for (from, to) in [(a, b), (b, a)] {
             let messages = self.sessions[from]
                 .connect(&self.txs[from], dev(to))
@@ -137,14 +137,14 @@ impl<'a> Net<'a> {
         self.settle()
     }
 
-    fn settle(&mut self) -> usize {
+    pub(crate) fn settle(&mut self) -> usize {
         let count = self.deliver(1_000);
         assert!(count < 1_000, "the exchange does not come to rest");
         count
     }
 
     /// Some of the messages arrive. Returns how many.
-    fn deliver(&mut self, most: usize) -> usize {
+    pub(crate) fn deliver(&mut self, most: usize) -> usize {
         let mut count = 0;
         while count < most
             && let Some((_, to, message)) = if self.latest_first {
@@ -162,18 +162,18 @@ impl<'a> Net<'a> {
         count
     }
 
-    fn local(&mut self, at: usize, step: Step) {
+    pub(crate) fn local(&mut self, at: usize, step: Step) {
         let change = Change::new(self.schema, vec![step]).unwrap();
         let (_, messages) = (self.sessions[at].local(&mut self.txs[at], &change)).unwrap();
         self.post(at, messages);
     }
 
     /// Only for people whose device has the same number.
-    fn remove(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
+    pub(crate) fn remove(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
         self.remove_person(by, target)
     }
 
-    fn remove_person(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
+    pub(crate) fn remove_person(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
         let who = person(self.people[by]);
         let (session, tx) = (&mut self.sessions[by], &mut self.txs[by]);
         let outcome = remove_member(session, tx, &who, person(target).public())?;
@@ -181,7 +181,7 @@ impl<'a> Net<'a> {
         Ok(outcome)
     }
 
-    fn remove_device(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
+    pub(crate) fn remove_device(&mut self, by: usize, target: usize) -> Result<RemovalOutcome> {
         let (who, whose) = (person(self.people[by]), person(self.people[target]));
         let (session, tx) = (&mut self.sessions[by], &mut self.txs[by]);
         let outcome = remove_device(session, tx, &who, whose.public(), dev(target))?;
@@ -189,11 +189,11 @@ impl<'a> Net<'a> {
         Ok(outcome)
     }
 
-    fn is_active(&self, at: usize) -> bool {
+    pub(crate) fn is_active(&self, at: usize) -> bool {
         self.txs[HOME].devices().unwrap()[&dev(at)].active
     }
 
-    fn invite(&mut self, by: usize, joiner: usize) -> JoinRequest {
+    pub(crate) fn invite(&mut self, by: usize, joiner: usize) -> JoinRequest {
         let sample = invitation();
         let new = NewInvitation {
             space_name: "S".into(),
@@ -209,32 +209,32 @@ impl<'a> Net<'a> {
         JoinRequest::create(&invitation, &secret(joiner), cert).unwrap()
     }
 
-    fn redeem(&mut self, by: usize, request: &JoinRequest) -> AdmissionOutcome {
+    pub(crate) fn redeem(&mut self, by: usize, request: &JoinRequest) -> AdmissionOutcome {
         let (session, tx) = (&mut self.sessions[by], &mut self.txs[by]);
         let outcome = redeem_invitation(session, tx, &person(by), request, NOW).unwrap();
         self.post(by, outcome.outgoing.clone());
         outcome
     }
 
-    fn meta(&self, at: usize) -> Meta {
+    pub(crate) fn meta(&self, at: usize) -> Meta {
         self.txs[at].meta().unwrap().unwrap()
     }
 
     /// The epochs of which the device has the key.
-    fn epochs(&self, at: usize) -> Vec<u64> {
+    pub(crate) fn epochs(&self, at: usize) -> Vec<u64> {
         self.txs[at].epochs().unwrap().into_keys().collect()
     }
 
     /// How many own removals a device still has a key for.
-    fn waiting(&self, at: usize) -> usize {
+    pub(crate) fn waiting(&self, at: usize) -> usize {
         self.txs[at].new_keys().unwrap().len()
     }
 
-    fn has_row(&self, at: usize, id: u64) -> bool {
+    pub(crate) fn has_row(&self, at: usize, id: u64) -> bool {
         self.txs[at].get(TASKS, &task_key(id)).unwrap().is_some()
     }
 
-    fn contacts(&self, at: usize) -> BTreeMap<DeviceKey, u64> {
+    pub(crate) fn contacts(&self, at: usize) -> BTreeMap<DeviceKey, u64> {
         let contacts = self.txs[at].contacts().unwrap().into_iter();
         contacts
             .map(|(device, contact)| (device, contact.number))

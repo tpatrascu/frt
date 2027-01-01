@@ -152,6 +152,20 @@ impl<T: Tx> Tx for Faulty<'_, T> {
         self.inner.contacts()
     }
 
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
+        self.call()?;
+        self.inner.carried()
+    }
+
+    fn carried_envelope(
+        &self,
+        author: DeviceKey,
+        number: u64,
+    ) -> Result<Option<frt_sync::envelope::Envelope>> {
+        self.call()?;
+        self.inner.carried_envelope(author, number)
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.call()?;
         self.inner.write(difference, records)

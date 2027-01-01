@@ -475,9 +475,11 @@ fn entries_come_through_a_third_device() {
     world.settle().unwrap();
     world.assert_equal(2);
 
-    // Bob is not the home, so Ana keeps her change until she meets it.
+    // Bob is not the home, so Ana's change gets no place in the log until one of them meets it.
     world.local(ana, vec![insert(3, "c")]);
-    assert_eq!(world.settle(), Ok(0));
+    world.settle().unwrap();
+    assert_eq!(world.meta(bob).log_number, 2);
+    assert_eq!(world.txs[index(bob)].carried().unwrap().len(), 1);
     assert_eq!(world.txs[index(ana)].outbox().unwrap().len(), 1);
     world.connect(ana, home);
     world.settle().unwrap();
@@ -1173,6 +1175,16 @@ impl Tx for Failing<'_> {
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, Contact>> {
         self.call()?;
         self.inner.contacts()
+    }
+
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), crate::tx::Carried>> {
+        self.call()?;
+        self.inner.carried()
+    }
+
+    fn carried_envelope(&self, author: DeviceKey, number: u64) -> Result<Option<Envelope>> {
+        self.call()?;
+        self.inner.carried_envelope(author, number)
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {

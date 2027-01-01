@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::apply::{Outcome, Reason, Refusal, apply_change};
+use crate::carry::outdated;
 use crate::change::Change;
 use crate::crypto::{DeviceKey, DeviceSecret, EpochKey, PersonKey, SpaceTag, space_tag};
 use crate::envelope::{Envelope, HomeCheckpoint, MAX_ORDER_BATCH_BYTES, OrderBatch, OrderedItem};
@@ -841,6 +842,7 @@ impl Member<'_> {
             _ => None,
         };
 
+        let epoch_before = meta.epoch;
         let new_keys = tx.new_keys()?;
         let mut seen = tx.seen()?;
         let mut outbox = VecDeque::from(tx.outbox()?);
@@ -929,6 +931,10 @@ impl Member<'_> {
                 let write = OutboxWrite::SetState(state);
                 records.outbox.insert(own.number, write);
             }
+        }
+        let carried = tx.carried()?;
+        if !carried.is_empty() {
+            records.carried = outdated(&carried, &seen, epoch_before != meta.epoch);
         }
         let difference = rows.difference();
         let number = meta.log_number;

@@ -83,6 +83,7 @@ pub enum Trouble {
 #[derive(Debug, Clone)]
 pub enum Call<'m> {
     Connect(DeviceKey),
+    Lost(DeviceKey),
     Local(&'m Change),
     Handle(&'m WireMessage),
 }
@@ -97,6 +98,7 @@ pub struct Done {
 fn perform<T: Tx>(session: &mut Session, tx: &mut T, call: &Call) -> Result<Done> {
     let (outcome, messages) = match call {
         Call::Connect(partner) => (None, session.connect(tx, *partner)?),
+        Call::Lost(partner) => (None, session.lost(tx, *partner)?),
         Call::Local(change) => {
             let (outcome, messages) = session.local(tx, change)?;
             (Some(outcome), messages)
@@ -207,6 +209,8 @@ pub trait Files<'a>: Sized {
     fn epochs(&self) -> Result<BTreeMap<u64, EpochRecord>>;
     /// The number of each contact.
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>>;
+    /// How many envelopes of others are kept.
+    fn carried(&self) -> Result<usize>;
     /// For whom epoch keys wait.
     fn new_keys(&self) -> Result<Vec<SpaceTag>>;
     fn log(&self, from: u64, limit: Limit) -> Result<Vec<LogEntry>>;
@@ -366,6 +370,10 @@ impl<'a> Files<'a> for MemFiles<'a> {
         contacts_of(&self.0)
     }
 
+    fn carried(&self) -> Result<usize> {
+        Ok(self.0.carried()?.len())
+    }
+
     fn new_keys(&self) -> Result<Vec<SpaceTag>> {
         Ok(self.0.new_keys()?.into_keys().collect())
     }
@@ -481,6 +489,20 @@ impl Tx for Hooked<'_, '_> {
 
     fn contacts(&self) -> Result<std::collections::BTreeMap<DeviceKey, Contact>> {
         self.tx.contacts()
+    }
+
+    fn carried(
+        &self,
+    ) -> Result<std::collections::BTreeMap<(DeviceKey, u64), frt_sync::tx::Carried>> {
+        self.tx.carried()
+    }
+
+    fn carried_envelope(
+        &self,
+        author: DeviceKey,
+        number: u64,
+    ) -> Result<Option<frt_sync::envelope::Envelope>> {
+        self.tx.carried_envelope(author, number)
     }
 
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
@@ -626,6 +648,10 @@ impl<'a> Files<'a> for FdbFiles {
 
     fn contacts(&self) -> Result<BTreeMap<DeviceKey, u64>> {
         contacts_of(&self.store.space(SPACE))
+    }
+
+    fn carried(&self) -> Result<usize> {
+        Ok(self.store.space(SPACE).carried()?.len())
     }
 
     fn new_keys(&self) -> Result<Vec<SpaceTag>> {

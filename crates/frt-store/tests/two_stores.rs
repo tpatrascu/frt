@@ -120,14 +120,55 @@ fn entries_come_through_a_third_device() {
     world.commit(1, vec![insert(SPACE, 2, "Ana")]);
     world.settle();
     world.assert_equal();
-    // Its own change has to wait for the home.
+    // Its own change takes the same way back.
     assert_eq!(world.commit(2, vec![insert(SPACE, 3, "Bob")]), 1);
     world.settle();
     let state = world.state(2, SPACE);
-    assert_eq!((state.own_last, state.confirmed_through), (1, 0));
+    assert_eq!((state.own_last, state.confirmed_through), (1, 1));
+    world.assert_equal();
+}
+
+/// Ana never meets the home. Eva meets her, then the home, then her again. The stores of everybody end
+/// in between, and nobody is there at the same time as the two others.
+#[test]
+fn a_change_reaches_the_home_through_somebody_who_meets_both() {
+    const HOME: usize = 0;
+    const ANA: usize = 1;
+    const EVA: usize = 2;
+    let mut world = World::new(&[Role::Writer, Role::Reader]);
+    world.commit(ANA, vec![insert(SPACE, 1, "Ana")]);
+    world.commit(ANA, vec![insert(SPACE, 2, "Ana too")]);
+    world.commit(HOME, vec![insert(SPACE, 3, "Home")]);
+    for (a, b) in [(ANA, EVA), (EVA, HOME), (EVA, ANA)] {
+        assert_eq!(world.state(ANA, SPACE).confirmed_through, 0);
+        world.link(a, b);
+        world.settle();
+        let kept = if (a, b) == (ANA, EVA) { 1 } else { 0 };
+        assert_eq!(world.count(EVA, "frt_carried"), kept);
+        world.cut(a, b);
+        world.settle();
+        world.open_again(a);
+        world.open_again(b);
+    }
+    assert_eq!(world.state(ANA, SPACE).confirmed_through, 2);
+    world.assert_equal();
+}
+
+/// Once the home is gone, others carry what it has not confirmed.
+#[test]
+fn others_take_over_when_the_home_is_gone() {
+    let mut world = World::new(&[Role::Writer, Role::Writer]);
+    world.link(0, 1);
+    world.link(1, 2);
+    world.settle();
+    world.cut(0, 1);
+    world.commit(1, vec![insert(SPACE, 1, "Ana")]);
+    world.settle();
+    assert_eq!(world.count(2, "frt_carried"), 1);
     world.link(0, 2);
     world.settle();
     world.assert_equal();
+    assert_eq!(world.count(2, "frt_carried"), 0);
 }
 
 /// Neither the messages nor the transactions become too large.
@@ -201,21 +242,29 @@ fn others_hear_of_changes_after_the_commit_and_not_too_often() {
 }
 
 /// Undoing and repeating many own changes for each entry would take too long. The home is not
-/// reachable for the device that has them, but somebody else brings its entries.
+/// reachable for the device that has them, but somebody else brings its entries. The changes
+/// themselves are lost on the way, or they would not be open for long.
 #[test]
 fn many_own_changes_wait_for_more_entries() {
     let mut world = World::new(&[Role::Writer, Role::Writer]);
     world.link(0, 1);
     world.link(1, 2);
     world.settle();
+    let play = |world: &mut World| {
+        while let Some(letter) = world.wire.pop_front() {
+            if letter.from != 2 || !matches!(letter.message(), Message::Changes(_)) {
+                world.deliver(&letter);
+            }
+        }
+    };
     let arrives = |world: &mut World, from: u64, count: u64| {
         for id in from..from + count {
             world.commit(0, vec![insert(SPACE, id, "Home")]);
         }
         world.listen();
-        world.play(Order::First, usize::MAX, |_| 0);
+        play(world);
         world.pass(50);
-        world.play(Order::First, usize::MAX, |_| 0);
+        play(world);
         assert_eq!(world.count(1, "frt_log"), from + count);
     };
     for id in 0..100 {
@@ -227,12 +276,15 @@ fn many_own_changes_wait_for_more_entries() {
     for id in 100..150 {
         world.commit(2, vec![insert(SPACE, 1_000 + id, "Bob")]);
     }
+    // The other one hears of them, and has nothing new to say yet.
+    world.pass(50);
+    play(&mut world);
     for from in 1..5 {
         arrives(&mut world, from, 1);
         assert_eq!(world.count(2, "frt_log"), 1);
     }
     world.pass(1_000 - 4 * 50);
-    world.play(Order::First, usize::MAX, |_| 0);
+    play(&mut world);
     assert_eq!(world.count(2, "frt_log"), 5);
     // So many that it is not worth waiting.
     arrives(&mut world, 5, 160);

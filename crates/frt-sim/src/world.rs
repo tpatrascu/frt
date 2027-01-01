@@ -164,12 +164,23 @@ pub enum Event {
     },
 }
 
+/// Who meets whom in the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// Everybody meets everybody.
+    All,
+    /// Everybody meets only the home.
+    Star,
+    /// Everybody meets only the next one, so most changes reach the home through others. An owner
+    /// also meets the home, which needs the keys of its removals.
+    Line,
+}
+
 #[derive(Debug, Clone)]
 pub struct Script {
     pub devices: usize,
     pub home: usize,
-    /// In the end, everybody only meets the home. Otherwise, everybody meets everybody.
-    pub star: bool,
+    pub end: End,
     /// In the end, the latest message always arrives first.
     pub latest_first: bool,
     /// Optional device index that starts without the space and may join mid-run.
@@ -353,10 +364,13 @@ impl<'a, F: Files<'a>> World<'a, F> {
             }
             Event::Separate(a, b) => {
                 self.contacts.remove(&pair(*a, *b));
-                self.devices[*a].session.disconnect(dev(*b));
-                self.devices[*b].session.disconnect(dev(*a));
                 self.letters
                     .retain(|letter| pair(letter.from, letter.to) != pair(*a, *b));
+                for (at, partner) in [(*a, *b), (*b, *a)] {
+                    if self.devices[at].joined {
+                        self.call(at, &Call::Lost(dev(partner)), None)?;
+                    }
+                }
             }
             Event::Deliver {
                 letter,
@@ -895,6 +909,14 @@ impl<'a, F: Files<'a>> World<'a, F> {
         if is_home && ordered && end > before.log_number {
             return Err("the home gave out a number although it lacks entries".into());
         }
+        if is_home
+            && ordered
+            && let Call::Handle(wire) = call
+            && let Message::Changes(changes) = &wire.message
+            && changes.envelopes.iter().any(|env| env.from != wire.from)
+        {
+            self.count("changes that others brought to the home");
+        }
         Ok(())
     }
 
@@ -1008,11 +1030,26 @@ impl<'a, F: Files<'a>> World<'a, F> {
         let active: Vec<usize> = (0..script.devices)
             .filter(|i| self.devices[*i].joined && !self.removed.contains(i))
             .collect();
+        // Whoever has joined with a copy does not have the entries from before, so nobody can get
+        // them from there.
+        let mut line = active.clone();
+        line.sort_by_key(|&at| script.unjoined == Some(at));
+        let place = |at| line.iter().position(|&one| one == at);
+        let follow = |a, b| place(a).map(|a| a + 1) == place(b);
         let pairs: Vec<_> = active
             .iter()
             .enumerate()
             .flat_map(|(idx, &a)| active[idx + 1..].iter().map(move |&b| (a, b)))
-            .filter(|&(a, b)| !script.star || self.returned || a == self.home || b == self.home)
+            .filter(|&(a, b)| {
+                let other = if a == self.home { Some(b) } else { Some(a) };
+                let with_home = a == self.home || b == self.home;
+                match script.end {
+                    _ if self.returned => true,
+                    End::All => true,
+                    End::Star => with_home,
+                    End::Line => follow(a, b) || follow(b, a) || with_home && other == script.owner,
+                }
+            })
             .collect();
         // Drop any stale in-flight messages to/from removed or unjoined devices before settling.
         self.letters.retain(|l| {
@@ -1076,6 +1113,11 @@ impl<'a, F: Files<'a>> World<'a, F> {
             self.check_contacts(&active)?;
             if !self.returned {
                 self.check_requests()?;
+                for &at in &active {
+                    let carried = self.devices[at].files.carried().map_err(text)?;
+                    expect("carried envelopes", &carried, &0)
+                        .map_err(|err| format!("device {at}: {err}"))?;
+                }
             }
             if self.returned {
                 self.count("equal in spite of older files");
@@ -1839,7 +1881,7 @@ const NAMES: [&str; 9] = [
     "crashes after the commit",
     "crashes before sending",
 ];
-const Y2_NAMES: [&str; 9] = [
+const Y2_NAMES: [&str; 10] = [
     "role changes",
     "mid-run joins",
     "members removed",
@@ -1849,6 +1891,7 @@ const Y2_NAMES: [&str; 9] = [
     "invitations by another owner",
     "new contacts",
     "hostile packets rejected",
+    "changes that others brought to the home",
 ];
 const OLD_COPIES: [&str; 5] = [
     "devices returned to older files",
@@ -1942,7 +1985,7 @@ pub fn run(
         devices,
         home,
         owner,
-        star: rng.percent(30),
+        end: *rng.pick(&[End::All, End::Star, End::Line]),
         latest_first: rng.percent(30),
         unjoined,
         events: Vec::new(),
@@ -2058,7 +2101,7 @@ mod tests {
         let script = Script {
             devices: 3,
             home: 0,
-            star: false,
+            end: End::All,
             latest_first: false,
             unjoined: None,
             owner: None,
@@ -2086,7 +2129,7 @@ mod tests {
         let script = Script {
             devices: 5,
             home: 3,
-            star: true,
+            end: End::Star,
             latest_first: false,
             unjoined: None,
             owner: None,
@@ -2119,7 +2162,7 @@ mod tests {
         let script = Script {
             devices: 2,
             home: 0,
-            star: true,
+            end: End::Star,
             latest_first: false,
             unjoined: None,
             owner: None,
@@ -2183,7 +2226,7 @@ mod tests {
         let script = Script {
             devices: 3,
             home: 2,
-            star: false,
+            end: End::All,
             latest_first: false,
             unjoined: None,
             owner: None,
@@ -2255,7 +2298,7 @@ mod tests {
         let script = Script {
             devices: 3,
             home: 2,
-            star: false,
+            end: End::All,
             latest_first: true,
             unjoined: Some(0),
             owner: None,
@@ -2273,7 +2316,7 @@ mod tests {
         let script = Script {
             devices: 4,
             home: 2,
-            star: false,
+            end: End::All,
             latest_first: true,
             unjoined: None,
             owner: Some(1),
@@ -2362,7 +2405,7 @@ mod tests {
         let script = Script {
             devices: 4,
             home: 2,
-            star: true,
+            end: End::Star,
             latest_first: true,
             unjoined: None,
             owner: Some(0),
@@ -2430,7 +2473,7 @@ mod tests {
         let script = Script {
             devices: 4,
             home: 1,
-            star: true,
+            end: End::Star,
             latest_first: false,
             unjoined: None,
             owner: Some(3),
@@ -2446,7 +2489,7 @@ mod tests {
         let script = Script {
             devices: 5,
             home: 1,
-            star: false,
+            end: End::All,
             latest_first: true,
             unjoined: None,
             owner: Some(0),
@@ -2461,7 +2504,7 @@ mod tests {
         let script = Script {
             devices: 5,
             home: 1,
-            star: false,
+            end: End::All,
             latest_first: false,
             unjoined: Some(2),
             owner: None,
@@ -2486,7 +2529,7 @@ mod tests {
         let script = Script {
             devices: 5,
             home: 0,
-            star: true,
+            end: End::Star,
             latest_first: true,
             unjoined: None,
             owner: None,
@@ -2504,7 +2547,7 @@ mod tests {
         let script = Script {
             devices: 5,
             home: 4,
-            star: false,
+            end: End::All,
             latest_first: true,
             unjoined: Some(2),
             owner: None,
@@ -2546,7 +2589,7 @@ mod tests {
         let script = Script {
             devices: 4,
             home: 0,
-            star: false,
+            end: End::All,
             latest_first: true,
             unjoined: None,
             owner: None,
@@ -2603,7 +2646,7 @@ mod tests {
         let script = Script {
             devices: 6,
             home: 0,
-            star: true,
+            end: End::Star,
             latest_first: false,
             unjoined: Some(5),
             owner: Some(2),
@@ -2611,5 +2654,99 @@ mod tests {
         };
         replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
         replay(StoreKind::Fdb, &tables::schema(), &script).unwrap();
+    }
+
+    /// From seed 880982. A device overtakes the one that it has its entries from. Its partner must
+    /// recognize the tag, and ask for the key that it lacks itself.
+    #[test]
+    fn a_partner_that_was_overtaken_gets_the_key() {
+        let script = Script {
+            devices: 6,
+            home: 1,
+            end: End::Line,
+            latest_first: true,
+            unjoined: None,
+            owner: None,
+            events: vec![
+                Event::Meet(1, 5),
+                Event::RemoveMember { by: 1, target: 0 },
+                Event::SetRole {
+                    target: 5,
+                    role: Role::Owner,
+                },
+                Event::Contact(5),
+                Event::RemoveMember { by: 1, target: 5 },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Meet(4, 1),
+                Event::Lose { letter: 0 },
+                Event::Lose { letter: 4 },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Deliver {
+                    letter: 0,
+                    again: false,
+                    trouble: None,
+                },
+                Event::Separate(1, 4),
+            ],
+        };
+        replay(StoreKind::Memory, &tables::schema(), &script).unwrap();
     }
 }

@@ -489,8 +489,9 @@ impl Memory {
                     .is_accepted = false;
             }
         }
-        for session in self.run().sessions.values_mut() {
-            session.disconnect(device);
+        for space in self.here() {
+            let messages = self.attempt(space, |session, tx| session.lost(tx, device));
+            self.send(space, messages.unwrap_or_default());
         }
     }
 

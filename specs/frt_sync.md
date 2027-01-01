@@ -91,13 +91,20 @@ Need  { object hash, range }
 
 In a model with 10,000 random runs in which the home went back to an older copy, 9,521 ended with different histories without these checks, and nobody noticed. With them, none did ([appendix A](#appendix-a-measurements-and-tests)).
 
-**Any member's device can pass on messages of others (Y4).** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. Until Y4, the home takes changes only from their author. For contacts, passing on is built, with up to 32 in a message.
+**Any member's device can pass on messages of others.** If Eva meets Ana first and Bob later, she brings Ana's changes along. She cannot change them, because they are signed. Contacts are passed on in the same way, with up to 32 in a message.
 
-**Changes of others are kept until they are in the log (Y4),** so that they reach the home even if their author leaves right away. The limits are 64 MB per space and 16 MB per author. Beyond them, a change is passed on to connected partners, but not kept. After a change of the epoch, kept changes with the old key are deleted, and their author encrypts them again.
+**Changes of others are kept until they are in the log,** in `frt_carried`, so that they reach the home even if their author leaves right away.
+
+- **Without a gap:** a device keeps only what continues the log and what it already has of this author. So one number per author in `Have.seen` says everything.
+- **Only what the home can take:** the device checks the signature of the author and opens the envelope, which it keeps as it came. So nobody can use others to send garbage to the home.
+- **Limits:** 64 MB per space and 16 MB per author. Beyond them, a change goes straight to the home if that is connected, and is not kept. New changes count for the rate limit of their author too, whoever brings them.
+- **After a change of the epoch,** kept changes with the old key are deleted, and their author encrypts them again.
+- **A removal waits for its author.** The home needs its key, which only the author gives to it. So others carry neither the removal nor what its author did after it.
+- **While the home is connected,** a device tells only the home of new changes. Once the home is gone, it tells all others.
 
 **A removal in the log names the tag of its new key.** A device takes a key only if it has this tag, so it does not matter who sends it. The one who decides keeps the key in the transaction of the removal, and gives it to the home together with the removal. The home orders the removal only when it has the key. From then on, whoever sees in a `Have` that a partner lacks the key of the next epoch sends it, also after weeks. If two people remove somebody at the same time, there are two epochs, one after the other.
 
-**A device asks only if it has nothing to send.** Whatever it sends makes the other one speak again. Two devices that ask and answer at the same time could go on forever.
+**A device asks only if it has nothing to send.** Whatever it sends makes the other one speak again. Two devices that ask and answer at the same time could go on forever. For changes that others carry, it also asks while it sends, because both can lack something. But it does not repeat the same question to the same partner within a second.
 
 ### 5.2 Who connects to whom
 
@@ -164,7 +171,7 @@ frt_removed_keys (space, device, connection)                        -- who comes
 frt_refused (space, number, reason)                                 -- own changes that finally did not apply
 frt_contacts (space, device, contact)                               -- where each device can be reached
 frt_receipt (space, device, log_number, round, sig)                 -- newest signed receipt of each device (Y4)
-frt_carried (space, device, number, envelope)                       -- changes of others that are not in the log yet (Y4)
+frt_carried (space, author, number, last, bytes, envelope)          -- changes of others that are not in the log yet
 frt_terms   (space, term, home, after_number, record)               -- which home gave out which numbers (Y4)
 frt_not_applied (space, device, number)                             -- did not apply, until the author has confirmed the entry (Y4)
 frt_cards   (space, person_key, name, number, sig)                  -- names that people have chosen (Y4)

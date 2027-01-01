@@ -6,13 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::apply::Refusal;
 use crate::contact::Contact;
 use crate::crypto::{ConnectionKey, DeviceKey, EpochKey, PersonKey, SpaceTag};
+use crate::envelope::Envelope;
 use crate::errors::{Error, Result};
 use crate::governance::{DeviceRecord, Role};
 use crate::message::RemovedNotice;
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::tx::{
-    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite, Records,
-    RowChange, Tx,
+    Carried, EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite,
+    Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value};
 
@@ -45,6 +46,7 @@ pub struct MemTx<'a> {
     removals: BTreeMap<DeviceKey, RemovedNotice>,
     removed_keys: BTreeMap<DeviceKey, ConnectionKey>,
     contacts: BTreeMap<DeviceKey, Contact>,
+    carried: BTreeMap<(DeviceKey, u64), Envelope>,
     refused: BTreeMap<u64, Option<Refusal>>,
 }
 
@@ -72,6 +74,7 @@ impl<'a> MemTx<'a> {
             removals: BTreeMap::new(),
             removed_keys: BTreeMap::new(),
             contacts: BTreeMap::new(),
+            carried: BTreeMap::new(),
             refused: BTreeMap::new(),
         }
     }
@@ -198,6 +201,19 @@ impl Tx for MemTx<'_> {
         Ok(self.contacts.clone())
     }
 
+    fn carried(&self) -> Result<BTreeMap<(DeviceKey, u64), Carried>> {
+        let about = |envelope: &Envelope| Carried {
+            last: envelope.last_number(),
+            bytes: envelope.encoded_len() as u64,
+        };
+        let carried = self.carried.iter();
+        Ok(carried.map(|(&key, e)| (key, about(e))).collect())
+    }
+
+    fn carried_envelope(&self, author: DeviceKey, number: u64) -> Result<Option<Envelope>> {
+        Ok(self.carried.get(&(author, number)).cloned())
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.check(difference, records)?;
         // All old values go first, because another row of the same difference may take them.
@@ -271,6 +287,7 @@ impl Tx for MemTx<'_> {
         self.removals.extend(records.removals.clone());
         self.removed_keys.extend(&records.removed_keys);
         put_or_delete(&mut self.contacts, &records.contacts);
+        put_or_delete(&mut self.carried, &records.carried);
         self.refused.extend(&records.refused);
         Ok(())
     }

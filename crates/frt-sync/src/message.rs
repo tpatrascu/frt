@@ -152,7 +152,9 @@ pub struct Have {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Changes {
     pub space_tag: SpaceTag,
-    /// Contiguous signed envelopes from a single device (total items `1..=MESSAGE_LIMIT.count`).
+    /// Signed envelopes of one author after the other, whoever sends them (total items
+    /// `1..=MESSAGE_LIMIT.count`). Those of an author follow each other. The next one may repeat the
+    /// last changes of the one before.
     pub envelopes: Vec<Envelope>,
 }
 
@@ -699,22 +701,24 @@ impl Changes {
         let min_env = LENGTH + ENVELOPE_HEADER_LEN + LENGTH + 16 + SIG_LEN;
         let envelopes = input.list(count, min_env, Envelope::read_from)?;
         let mut total: u64 = 0;
-        let first_from = envelopes[0].from;
-        let mut expected_next = envelopes[0].number;
+        // The last change of each author so far.
+        let mut last: BTreeMap<DeviceKey, u64> = BTreeMap::new();
+        let mut author = None;
         for env in &envelopes {
             if env.space_tag != space_tag {
                 return Err(Malformed::WrongLength);
             }
-            if env.from != first_from {
+            let end = (env.number)
+                .checked_add(u64::from(env.count) - 1)
+                .ok_or(Malformed::WrongNumber(env.number))?;
+            let before = last.insert(env.from, end);
+            if before.is_some() != (author == Some(env.from)) {
                 return Err(Malformed::DeviceOrder(env.from));
             }
-            if env.number != expected_next {
+            if before.is_some_and(|before| env.number > before.saturating_add(1) || end <= before) {
                 return Err(Malformed::WrongNumber(env.number));
             }
-            expected_next = env
-                .number
-                .checked_add(u64::from(env.count))
-                .ok_or(Malformed::WrongNumber(env.number))?;
+            author = Some(env.from);
             total = total
                 .checked_add(u64::from(env.count))
                 .ok_or(Malformed::WrongCount(usize::MAX))?;
