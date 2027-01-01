@@ -23,7 +23,10 @@ use std::time::{Duration, Instant};
 
 use frt_ipc::handle::{ChannelFd, Handle, HandleSet};
 use frt_ipc::socket::RecvBorrow;
-use frt_ipc::{ChannelMode, ChannelPair, ChannelState, CloseReason, Error, ProtocolEvent, Socket};
+use frt_ipc::{
+    ChannelMode, ChannelPair, ChannelState, CloseReason, Error, MAX_FRAMES_PER_ROUND,
+    ProtocolEvent, Socket,
+};
 use frt_sandbox::Limits;
 use frt_sandbox::listener::{SeccompListener, SyscallTracker};
 use frt_sandbox::profiles::syscall_name;
@@ -53,6 +56,9 @@ pub(crate) use sync::{PairNews, PairOrder, Power, SyncSettings};
 /// Upper bound on notifications drained from one listener FD per `epoll_wait` tick so a flooding
 /// app can never monopolize the broker thread before honest IPC channels are serviced.
 const MAX_NOTIFS_PER_TICK: usize = 4;
+/// What a process has sent before it ended fits into the buffer of its socket. This is more than
+/// that, and ends the reading if another process still holds the socket and goes on.
+const MAX_LAST_FRAMES: usize = 4096;
 
 const WAKE_TOKEN: u64 = 0;
 const TIMER_TOKEN: u64 = 1;
@@ -942,6 +948,28 @@ struct Loop {
     /// Somebody waits until all apps have ended, but not longer than this.
     apps_end: Option<(Instant, Response<()>)>,
     recv_buf: Box<[u8; frt_ipc::MAX_MESSAGE_BYTES]>,
+}
+
+/// What a round of reading has left of a channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// All that had arrived is read.
+    Nothing,
+    /// There may be more. `epoll` reports it again, after the others had their turn.
+    More,
+    /// The channel must be closed.
+    Broken,
+}
+
+impl Left {
+    /// Whether the channel stays open. A hangup counts only when everything before it is read.
+    fn goes_on(self, mask: u32) -> bool {
+        match self {
+            Self::Nothing => mask & HANGUP == 0,
+            Self::More => true,
+            Self::Broken => false,
+        }
+    }
 }
 
 /// A frame from a channel, or whether the channel goes on.
@@ -2028,21 +2056,28 @@ impl Loop {
     }
 
     fn app_event(&mut self, id: u64, mask: u32, now: Instant) {
-        // Drain EPOLLIN before handling EPOLLHUP/EPOLLRDHUP so final messages arrive.
-        let open = (mask & libc::EPOLLIN as u32 == 0 || self.read_app(id, now))
+        // Read before handling EPOLLHUP/EPOLLRDHUP so final messages arrive.
+        let left = match mask & libc::EPOLLIN as u32 {
+            0 => Left::Nothing,
+            _ => self.read_app(id, MAX_FRAMES_PER_ROUND, now),
+        };
+        let open = left.goes_on(mask)
             && (mask & libc::EPOLLOUT as u32 == 0
                 || self
                     .apps
                     .get_mut(&id)
                     .is_none_or(|e| flush_app_channel(self.ep, id, e)));
-        if !open || mask & HANGUP != 0 {
+        if !open {
             self.close(Who::App(id));
         }
     }
 
-    /// Handle all messages that have arrived. `false` if the channel must be closed.
-    fn read_app(&mut self, id: u64, now: Instant) -> bool {
-        while let Some(entry) = self.apps.get_mut(&id) {
+    /// Handle what has arrived, but no more than `limit` messages.
+    fn read_app(&mut self, id: u64, limit: usize, now: Instant) -> Left {
+        for _ in 0..limit {
+            let Some(entry) = self.apps.get_mut(&id) else {
+                return Left::Nothing;
+            };
             match receive(&entry.socket, &mut entry.state, &mut self.recv_buf, now) {
                 Incoming::Event(ProtocolEvent::IncomingCall {
                     call_id,
@@ -2055,34 +2090,44 @@ impl Loop {
                     let actions = entry.life.connected(now);
                     self.act_app(id, actions);
                 }
+                // Apps have nothing to report to the broker.
+                Incoming::Event(ProtocolEvent::Event { .. }) => return Left::Broken,
                 Incoming::Event(_) => {}
-                Incoming::Empty => break,
-                Incoming::Broken => return false,
+                Incoming::Empty => return Left::Nothing,
+                Incoming::Broken => return Left::Broken,
             }
             if let Some(entry) = self.apps.get_mut(&id)
                 && !flush_app_channel(self.ep, id, entry)
             {
-                return false;
+                return Left::Broken;
             }
         }
-        true
+        Left::More
     }
 
     fn store_event(&mut self, id: u64, mask: u32, now: Instant) {
-        let open = (mask & libc::EPOLLIN as u32 == 0 || self.read_store(id, now))
+        let left = match mask & libc::EPOLLIN as u32 {
+            0 => Left::Nothing,
+            _ => self.read_store(id, MAX_FRAMES_PER_ROUND, now),
+        };
+        let open = left.goes_on(mask)
             && (mask & libc::EPOLLOUT as u32 == 0
                 || self
                     .stores
                     .get_mut(&id)
                     .is_none_or(|e| flush_store_channel(self.ep, id, e)));
-        if !open || mask & HANGUP != 0 {
+        if !open {
             self.close(Who::Store(id));
         }
         self.note_use(id, now);
     }
 
-    fn read_store(&mut self, id: u64, now: Instant) -> bool {
-        while let Some(entry) = self.stores.get_mut(&id) {
+    /// See [`Self::read_app`].
+    fn read_store(&mut self, id: u64, limit: usize, now: Instant) -> Left {
+        for _ in 0..limit {
+            let Some(entry) = self.stores.get_mut(&id) else {
+                return Left::Nothing;
+            };
             match receive(&entry.socket, &mut entry.state, &mut self.recv_buf, now) {
                 Incoming::Event(ProtocolEvent::ReplyFinal {
                     call_id,
@@ -2108,16 +2153,16 @@ impl Loop {
                     }
                 }
                 Incoming::Event(_) => {}
-                Incoming::Empty => break,
-                Incoming::Broken => return false,
+                Incoming::Empty => return Left::Nothing,
+                Incoming::Broken => return Left::Broken,
             }
             if let Some(entry) = self.stores.get_mut(&id)
                 && !flush_store_channel(self.ep, id, entry)
             {
-                return false;
+                return Left::Broken;
             }
         }
-        true
+        Left::More
     }
 
     /// Forget a channel, and give its process some time to end by itself.
@@ -2218,9 +2263,9 @@ impl Loop {
         epoll_del(self.ep, watched.pidfd.as_raw_fd());
         // The last messages of a process still count.
         match watched.who {
-            Who::App(id) => self.read_app(id, now),
-            Who::Store(id) => self.read_store(id, now),
-            Who::Sync(id) => self.read_sync(id, now),
+            Who::App(id) => self.read_app(id, MAX_LAST_FRAMES, now),
+            Who::Store(id) => self.read_store(id, MAX_LAST_FRAMES, now),
+            Who::Sync(id) => self.read_sync(id, MAX_LAST_FRAMES, now),
         };
         self.close(watched.who);
         if let Some(listener) = watched.listener {

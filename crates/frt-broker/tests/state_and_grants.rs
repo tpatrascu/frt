@@ -18,6 +18,7 @@ use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,7 +45,10 @@ use frt_broker::state::{
     referenced_package_hashes, validate_state,
 };
 use frt_ipc::socket::RecvBorrow;
-use frt_ipc::{AppLoop, ChannelMode, ChannelPair, ChannelState, ProtocolEvent, Secret32};
+use frt_ipc::{
+    AppLoop, ChannelMode, ChannelPair, ChannelState, FrameHeader, Hello, ProtocolEvent,
+    RecvOutcome, Secret32,
+};
 
 /// Deterministic SplitMix64 PRNG (zero external RNG crates).
 struct Rng(u64);
@@ -1828,6 +1832,72 @@ fn live_broker_loop_one_second_date_expiry_revokes_parent_and_passed_on_child() 
     client2.into_inner().close();
     app_loop.shutdown();
     bloop.shutdown();
+}
+
+#[test]
+fn an_app_that_floods_its_channel_holds_up_nobody() {
+    let hello = Hello {
+        interface_version: BROKER_VERSION,
+    }
+    .encode()
+    .unwrap();
+    let (broker, hostile) = ChannelPair::service_to_app().unwrap();
+    let (broker2, honest) = ChannelPair::service_to_app().unwrap();
+    let (broker3, talker) = ChannelPair::service_to_app().unwrap();
+    let mut bloop = BrokerLoop::spawn(InitialBrokerState {
+        app_channels: vec![(1, broker), (2, broker2), (3, broker3)],
+        store_channels: Vec::new(),
+        listeners: Vec::new(),
+        processes: Arc::new(Mutex::new(ProcessTable::default())),
+        grants: GrantTable::new(),
+        db_name_map: HashMap::new(),
+    })
+    .unwrap();
+
+    // The broker has nothing to hear from apps, so one that reports events is closed.
+    (talker.send_frame(FrameHeader::hello(), &hello, &[])).unwrap();
+    (talker.send_frame(FrameHeader::event(1, 0), &[], &[])).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !matches!(talker.recv_frame().unwrap(), RecvOutcome::Closed) {
+        assert!(Instant::now() < until, "the broker listens to events");
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Cancels of a call that is over cost the sender nothing and get no answer.
+    (hostile.send_frame(FrameHeader::hello(), &hello, &[])).unwrap();
+    (hostile.send_frame(FrameHeader::call(u16::MAX, 1, 0, 0), &[], &[])).unwrap();
+    let (hostile, stop) = (Arc::new(hostile), Arc::new(AtomicBool::new(false)));
+    let floods: Vec<_> = (0..3)
+        .map(|_| {
+            let (hostile, stop) = (Arc::clone(&hostile), Arc::clone(&stop));
+            thread::spawn(move || {
+                let mut sent = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    let cancel = hostile.send_frame(FrameHeader::cancel(1), &[], &[]);
+                    sent += u64::from(cancel.is_ok());
+                }
+                sent
+            })
+        })
+        .collect();
+
+    let (done, is_done) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let app_loop = AppLoop::spawn(|| {}).unwrap();
+        let channel = app_loop.add_channel(honest, BROKER_VERSION, ChannelMode::AppToService);
+        let client = BrokerClient::new(channel);
+        for _ in 0..100 {
+            let reply = client.request_database("tasks".into()).unwrap();
+            assert!(matches!(reply, BrokerRequestDatabaseReply::Denied));
+        }
+        bloop.shutdown();
+        done.send(()).unwrap();
+    });
+    let in_time = is_done.recv_timeout(Duration::from_secs(20));
+    stop.store(true, Ordering::Relaxed);
+    let sent: u64 = floods.into_iter().map(|it| it.join().unwrap()).sum();
+    in_time.expect("the flood has kept the thread of the broker");
+    assert!(sent > 1_000, "only {sent} frames were sent");
 }
 
 #[test]

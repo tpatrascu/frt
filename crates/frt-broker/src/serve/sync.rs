@@ -493,22 +493,29 @@ impl Loop {
     }
 
     pub(super) fn sync_event(&mut self, run: u64, mask: u32, now: Instant) {
-        let open = (mask & libc::EPOLLIN as u32 == 0 || self.read_sync(run, now))
+        let left = match mask & libc::EPOLLIN as u32 {
+            0 => Left::Nothing,
+            _ => self.read_sync(run, MAX_FRAMES_PER_ROUND, now),
+        };
+        let open = left.goes_on(mask)
             && (mask & libc::EPOLLOUT as u32 == 0
                 || (self.sync.as_mut())
                     .and_then(|sync| sync.channel.as_mut())
                     .is_none_or(|channel| flush(self.ep, channel)));
-        if !open || mask & HANGUP != 0 {
+        if !open {
             self.close(Who::Sync(run));
         }
     }
 
-    /// Handle all messages that have arrived. `false` if the channel must be closed.
-    pub(super) fn read_sync(&mut self, run: u64, now: Instant) -> bool {
-        while let Some(channel) = (self.sync.as_mut())
-            .and_then(|sync| sync.channel.as_mut())
-            .filter(|channel| channel.run == run)
-        {
+    /// See `read_app`.
+    pub(super) fn read_sync(&mut self, run: u64, limit: usize, now: Instant) -> Left {
+        for _ in 0..limit {
+            let Some(channel) = (self.sync.as_mut())
+                .and_then(|sync| sync.channel.as_mut())
+                .filter(|channel| channel.run == run)
+            else {
+                return Left::Nothing;
+            };
             match receive(&channel.socket, &mut channel.state, &mut self.recv_buf, now) {
                 Incoming::Event(ProtocolEvent::ReplyFinal {
                     call_id,
@@ -525,7 +532,7 @@ impl Loop {
                             Ok(Reply::Configure(SyncControlConfigureReply::Refused { reason })) => {
                                 self.sync_failed(run, reason);
                             }
-                            _ => return false,
+                            _ => return Left::Broken,
                         }
                     } else {
                         self.sync_pair_begun(call_id);
@@ -537,19 +544,19 @@ impl Loop {
                     handles,
                 }) => match Event::decode(1, event_id, &payload, handles) {
                     Ok(event) => self.sync_says(event, now),
-                    Err(_) => return false,
+                    Err(_) => return Left::Broken,
                 },
                 Incoming::Event(_) => {}
-                Incoming::Empty => break,
-                Incoming::Broken => return false,
+                Incoming::Empty => return Left::Nothing,
+                Incoming::Broken => return Left::Broken,
             }
             if let Some(channel) = (self.sync.as_mut()).and_then(|sync| sync.channel.as_mut())
                 && !flush(self.ep, channel)
             {
-                return false;
+                return Left::Broken;
             }
         }
-        true
+        Left::More
     }
 
     fn sync_ready(&mut self, run: u64, now: Instant) {
