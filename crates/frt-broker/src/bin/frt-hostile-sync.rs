@@ -2,6 +2,9 @@
 //! asks all the time for the store of each database that it has ever seen, without waiting for an
 //! answer. It asks for one that does not exist too, but only again after an answer: the broker closes
 //! the channel of a service that leaves too many of its calls open, and then there is no attack left.
+//!
+//! With `--loses-channels`, it is a service that loses the channel to each store as soon as it has
+//! it, and asks once for another one. It counts them in the file `attached` of its folder.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -30,8 +33,10 @@ fn main() {
     // The stores stay connected.
     let mut channels = Vec::new();
     let mut is_ready = false;
+    let loses = std::env::args().any(|arg| arg == "--loses-channels");
+    let mut attached = 0;
     loop {
-        if is_ready && !state.has_pending_outbound() {
+        if is_ready && !loses && !state.has_pending_outbound() {
             let unknown = std::mem::take(&mut has_answer).then_some(&UNKNOWN);
             for database in unknown
                 .into_iter()
@@ -68,6 +73,17 @@ fn main() {
                     Ok(Call::Configure { .. }) => {
                         is_ready = true;
                         Reply::Configure(SyncControlConfigureReply::Ok)
+                    }
+                    Ok(Call::Attach { database, channel }) if loses => {
+                        drop(channel);
+                        attached += 1;
+                        std::fs::write("/sync/attached", format!("{attached}\n"))
+                            .expect("it is its own folder");
+                        let need = Event::Need { database };
+                        let (id, payload, handles) = need.encode(1).expect("it is short");
+                        (state.send_event(id, &payload, handles, false))
+                            .expect("there is room for it");
+                        Reply::Attach
                     }
                     Ok(Call::Attach { database, channel }) => {
                         known.insert(database);

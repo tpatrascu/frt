@@ -753,6 +753,44 @@ fn ask_all_the_time() {
     b.shutdown();
 }
 
+/// The store closes its channel if too much waits in it, and the service does so after a mistake. The
+/// store runs on for its app, and nobody starts it again. So the service has to get another channel,
+/// but not all the time, because both sides begin again with each one.
+#[test]
+fn a_running_store_gets_another_channel_if_the_service_has_lost_it() {
+    let [side, _other] = two_sides("lost");
+    let paths = BrokerPaths {
+        sync_bin: env!("CARGO_BIN_EXE_frt-hostile-sync").into(),
+        sync_args: vec!["--loses-channels".into()],
+        sync_stdio: StdioMode::Piped,
+        ..Home::paths()
+    };
+    let b = Broker::open_with(&side.home.0, paths, times(), None).unwrap();
+    let app = hold(&b, 1, "tasks", 1);
+    until(|| phase(&b, &side) == Phase::Running);
+    let name = frt_package::format_hex_32(&side.db);
+    let pid = b.store_pid(&name);
+    let attached = || {
+        let count = fs::read_to_string(side.home.0.join("sync/attached")).unwrap_or_default();
+        count.trim().parse().unwrap_or(0)
+    };
+    let begin = Instant::now();
+    until(|| attached() >= 4);
+    // At once, and then after one second each.
+    assert!(
+        begin.elapsed() > Duration::from_millis(1_900),
+        "{:?}",
+        begin.elapsed()
+    );
+    let most = 2 + begin.elapsed().as_secs() as u32;
+    let count: u32 = attached();
+    assert!(count <= most + 1, "{count} channels");
+    // It is still the same one.
+    assert!(pid.is_some() && b.store_pid(&name) == pid);
+    b.close_app(app).unwrap();
+    b.shutdown();
+}
+
 // Joining and leaving over the network.
 
 const REACHED: Duration = Duration::from_secs(20);

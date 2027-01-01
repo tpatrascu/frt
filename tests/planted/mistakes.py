@@ -79,7 +79,7 @@ CASES = [
     # From here on, each case undoes a correction of phase H.
     ("19", ["--test", "joining"], ["the_host_stays"], [(STORE + "outside.rs", "        && !sync.has_contact(number, join.invitation.owner_device)\n", "        && false\n")]),
     ("20", LIB, ["members_tests"], [(SYNC + "exchange.rs", "                if removals.contains_key(&device) {\n", "                if false && removals.contains_key(&device) {\n")]),
-    ("21", ["--test", "sync"], ["a_service_that_was_taken_over"], [(BROKER + "serve/sync.rs", "                if !sync.needed.insert(database) {\n                    return;\n                }\n", "                sync.needed.insert(database);\n")]),
+    ("21", ["--test", "sync"], ["a_service_that_was_taken_over"], [(BROKER + "serve/sync.rs", "        if sync.needed.insert(db) {\n", "        sync.needed.insert(db);\n        {\n")]),
     ("22", LIB, ["endpoint"], [(NET + "endpoint.rs", "    let end = Instant::now() + BUSY;\n", "    let end = Instant::now();\n")]),
     ("23", ["--test", "two_stores"], ["nobody_is_told"], [(STORE + "sync.rs", "        let removals = removals.filter(|(device, _)| !is_member(device));\n", "")]),
     ("24", ["--test", "joining"], ["leaves"], [(STORE + "outside.rs", "            Some(State::Leave { .. }) => leave_without_invitation(sync, spaces, number),\n", "            Some(State::Leave { .. }) => has_left(sync, spaces, number),\n")]),

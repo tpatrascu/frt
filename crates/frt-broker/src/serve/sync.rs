@@ -18,6 +18,8 @@ use crate::sync_proto::sync_control::{Call, Event, METHOD_CONFIGURE, Reply};
 const MAX_GREETINGS: usize = 4;
 /// A store that failed this often in a row says nothing until somebody else needs it.
 const MAX_FAILURES: u32 = 8;
+/// Between two channels to the same store, if the service has lost one while the store runs.
+const CHANNEL_PAUSE: Duration = Duration::from_secs(1);
 /// More members of a space are not kept.
 const MAX_MEMBERS: usize = 65_536;
 /// Longer than anybody waits.
@@ -59,7 +61,9 @@ pub(super) struct Sync {
     channel: Option<Channel>,
     /// The store of each database that the service has a channel to, or had last. It has heard from
     /// these since its start.
-    attached: HashMap<DatabaseId, u64>,
+    attached: HashMap<DatabaseId, (u64, Instant)>,
+    /// The service has lost the channel to these soon after it got it, and gets another one then.
+    lost: HashMap<DatabaseId, Instant>,
     /// Stores that open only so that the service hears from them.
     greeting: HashSet<DatabaseId>,
     /// The service waits for an answer about these.
@@ -85,6 +89,7 @@ impl Sync {
             power: Power::default(),
             channel: None,
             attached: HashMap::new(),
+            lost: HashMap::new(),
             greeting: HashSet::new(),
             needed: HashSet::new(),
             addresses: None,
@@ -112,7 +117,8 @@ impl Sync {
             self.recheck,
             channel.and_then(|channel| channel.until),
         ];
-        asking.chain(own.into_iter().flatten()).min()
+        let lost = self.lost.values().copied();
+        asking.chain(lost).chain(own.into_iter().flatten()).min()
     }
 }
 
@@ -198,7 +204,13 @@ impl Loop {
             // Whoever wants to know them can also come without, in the same local network.
             let _ = reply.send(Ok(sync.addresses.clone().unwrap_or_default()));
         }
-        if sync.recheck.is_some_and(|at| at <= now) {
+        let again: Vec<_> = (sync.lost.extract_if(|_, at| *at <= now))
+            .map(|(db, _)| db)
+            .collect();
+        for db in again {
+            self.service_needs(db, now);
+        }
+        if (self.sync.as_ref()).is_some_and(|sync| sync.recheck.is_some_and(|at| at <= now)) {
             self.sync_changed(now);
         }
         let Some(sync) = &mut self.sync else {
@@ -214,38 +226,49 @@ impl Loop {
         }
     }
 
-    /// A store has a channel to the service from here on. Its last one belonged to an earlier store.
+    /// A store has a channel to the service from here on. Its last one belonged to an earlier store,
+    /// or is lost. If this is not possible and the service waits for it, it hears of that.
     pub(super) fn attach_sync(&mut self, db: DatabaseId, run: u64) {
         let Some(sync) = self.sync.as_mut().filter(|sync| sync.is_ready()) else {
             return;
         };
         sync.greeting.remove(&db);
-        sync.needed.remove(&db);
-        if sync.attached.get(&db) == Some(&run) {
+        let is_needed = sync.needed.remove(&db);
+        sync.lost.remove(&db);
+        if sync.attached.get(&db).is_some_and(|(of, _)| *of == run) {
             return;
         }
+        if !self.connect_store(db, run) && is_needed {
+            // It asks again after a pause. Without an answer, it would wait forever.
+            self.call_sync(Call::Unavailable { database: db });
+        }
+    }
+
+    fn connect_store(&mut self, db: DatabaseId, run: u64) -> bool {
         // As with apps, neither the service nor the store can send handles to the other.
         let Ok((store_end, sync_end)) = ChannelPair::service_to_app() else {
-            return;
+            return false;
         };
         let ends = [store_end, sync_end].map(|end| ChannelFd::from_received(end.into_owned_fd()));
         let [Ok(store_end), Ok(sync_end)] = ends else {
-            return;
+            return false;
         };
-        if self.call_store(run, StoreControlCall::AddSync { channel: store_end }) {
-            let attach = Call::Attach {
-                database: db,
-                channel: sync_end,
-            };
-            if let Some(sync) = &mut self.sync {
-                sync.attached.insert(db, run);
-            }
-            // It must not end before the service has heard everything.
-            if let Some(life) = self.lives.get_mut(&db) {
-                life.touched(run, Instant::now());
-            }
-            self.call_sync(attach);
+        if !self.call_store(run, StoreControlCall::AddSync { channel: store_end }) {
+            return false;
         }
+        let attach = Call::Attach {
+            database: db,
+            channel: sync_end,
+        };
+        if let Some(sync) = &mut self.sync {
+            sync.attached.insert(db, (run, Instant::now()));
+        }
+        // It must not end before the service has heard everything.
+        if let Some(life) = self.lives.get_mut(&db) {
+            life.touched(run, Instant::now());
+        }
+        self.call_sync(attach);
+        true
     }
 
     /// Nobody waits for the answer, and it does not count as use of the store.
@@ -413,12 +436,20 @@ impl Loop {
                 if !sync.directory.lock().has_database(database) {
                     return self.call_sync(Call::Unavailable { database });
                 }
-                // Once is enough until there is an answer. Otherwise, a service that was taken over
-                // could fill the memory of the broker with requests.
-                if !sync.needed.insert(database) {
+                // It asks only if it has no channel to the store. So the last one is lost, also if
+                // the store still runs. A service that was taken over could ask all the time, and
+                // the store begins again with each channel.
+                let running = (self.lives.get(&database))
+                    .filter(|life| life.phase() == Phase::Running)
+                    .map(StoreLife::run);
+                if let Some(&(run, since)) = sync.attached.get(&database)
+                    && Some(run) == running
+                    && now < since + CHANNEL_PAUSE
+                {
+                    sync.lost.insert(database, since + CHANNEL_PAUSE);
                     return;
                 }
-                self.need_store(database, Waiter::Sync, now + self.times.open, now);
+                self.service_needs(database, now);
             }
             Event::Addresses { addresses } => {
                 if let Some(sync) = &mut self.sync {
@@ -430,6 +461,19 @@ impl Loop {
                 }
             }
             Event::Failed { reason } => eprintln!("frt-broker: sync: {reason}"),
+        }
+    }
+
+    /// The service waits for a new channel to this store.
+    fn service_needs(&mut self, db: DatabaseId, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        // Once is enough until there is an answer. Otherwise, a service that was taken over could
+        // fill the memory of the broker with requests.
+        if sync.needed.insert(db) {
+            sync.attached.remove(&db);
+            self.need_store(db, Waiter::Sync, now + self.times.open, now);
         }
     }
 
@@ -503,6 +547,10 @@ impl Loop {
                 sync.attached.remove(&db);
                 sync.recheck = Some(Instant::now());
             }
+            // The service waits for it, and the next store gets a new channel anyway.
+            if sync.lost.remove(&db).is_some() {
+                self.service_needs(db, Instant::now());
+            }
         }
     }
 
@@ -510,6 +558,7 @@ impl Loop {
         if let Some(sync) = &mut self.sync {
             sync.directory.lock().forget_database(db);
             sync.attached.remove(&db);
+            sync.lost.remove(&db);
             sync.greeting.remove(&db);
             sync.needed.remove(&db);
             self.tell(Work::KeepSpaces);
@@ -650,6 +699,7 @@ impl Loop {
             channel.state.close(CloseReason::PeerClosed);
             // The next one knows nothing yet.
             sync.attached.clear();
+            sync.lost.clear();
             sync.greeting.clear();
             sync.needed.clear();
             sync.addresses = None;
