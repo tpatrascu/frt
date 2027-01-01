@@ -444,7 +444,7 @@ These rows are normal data. Queries find the parts to load, rights apply, and an
 | **Add** | The app fills a [buffer](frt_ipc.md#7-buffers-from-the-app-to-a-service-or-another-app) for each part. The store seals it, computes the hash and writes the file. Rows that refer to the parts are committed at the end, all at once |
 | **Import raw** | The app passes on the handle of a file that the user picked. The store cuts it without loading it completely |
 | **Read** | `GetPart(table, key, column, number)` returns a read-only file handle, which the app maps without a copy. `GetRange` does the same for bytes of a raw object |
-| **Rights** | The app names a row, not a hash. fdb checks whether it may read that row. So nobody can test whether a certain content exists |
+| **Rights** | The app names a row, not a hash. fdb checks whether it may read that row. An app also cannot make up a reference: a batch can only contain an object that the app has just added, or one that it can read in some row. And **an object belongs to a space:** a row only finds objects that came in through its own space. The files are shared, but the answer for a hash from elsewhere is the same as for an unknown one. So nobody can test whether a certain content exists |
 | **Share** | Other devices get the rows at once, and the parts [when they need them](frt_sync.md#10-large-objects) |
 | **Delete** | A view counts the references. Without any, a part is deleted after a waiting time of one day. This also cleans up after an interrupted import |
 

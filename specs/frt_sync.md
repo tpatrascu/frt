@@ -112,7 +112,7 @@ Have  { space, epoch,
         contacts: [device -> number],       // where each device can be reached, as far as known
         cards: [person -> number] }         // what each person wants to be called, as far as known
 Send  { envelopes, log entries }
-Need  { object hash, range }
+Need  { space, object name, range }         // Y5. The name is keyed, see section 10
 ```
 
 `Have` is sent at the start and after each batch that was **saved**. It is therefore also the receipt for the partner that gets it. All others learn it from [signed receipts](#52-who-connects-to-whom). If a connection breaks, the next `Have` shows exactly what is missing. Nothing is sent twice for long, and duplicates have no effect, because the numbers are stored in the same transaction as the change.
@@ -411,6 +411,7 @@ A row contains a hash, not the content ([store](frt_store.md#9-large-objects)). 
 | **Up to a size** | Small ones always, others when needed |
 
 - **Without a server, a part can be loaded only while a device that has it is online.** The device that added a model keeps all its parts until another one is known to have them.
+- **A request names the space, and a name for the object that only members can compute:** `BLAKE3_keyed(epoch key, hash)`. Whoever answers gives only objects that have come in through this space. So nobody gets a file of another space because they know its hash, and a server cannot test whether a team has a known file. For the same reason, a server never gets the [sum of the rows](#11-do-the-copies-agree).
 - The content travels in encrypted pieces of 1 MiB with a hash each. An interrupted transfer continues, and several devices can deliver pieces.
 - A device deletes a content only when another device or server is known to have it, or no row mentions it any more.
 - Library: [`iroh-blobs`](https://docs.rs/crate/iroh-blobs/latest) does exactly this, but its current version calls itself not ready for production. The protocol above is small enough to write it ourselves on top of iroh.
