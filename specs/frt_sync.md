@@ -342,6 +342,10 @@ With `sync app`, the store delivers messages into a table that the app can read.
 
 **Joint approval** is the only form in V1. It is a table with one row for each person asked, and the change applies when the last yes is in the log. The command names these people. Without names, all members are asked, which makes sense only in small spaces. A no, or a time limit chosen by the command, ends it.
 
+- **Only the person in a row can write the yes or the no.** Every device compares the person of the author with the row, and refuses the entry otherwise, whatever role the author has. The same holds for the list of people: only the entry that begins the approval can set it.
+- **An app cannot say yes for its user.** The answer needs a right of its own, and the UI service asks the question outside of the area of the app.
+- **The log decides about the time limit, and no clock.** When the time has passed on any device of a member, it adds an entry `expired`. Whichever is first in the log counts: the last yes, a no, or `expired`. What comes after it has no effect.
+
 **Later: changes across two spaces.** fdb has no `PREPARE`, and none is needed. The protocol is written into the logs of both spaces, so every member sees which rows are reserved and why:
 
 1. The coordinator, part of the store that made the change, adds a `prepare` entry with the change to both logs. Applying it either reserves the rows or fails, with the same result on every device. That result is the vote.
