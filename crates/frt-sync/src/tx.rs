@@ -39,7 +39,9 @@ pub struct EpochRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InviteRecord {
     pub secret_hash: Hash,
-    pub role: Role,
+    /// `None` if it is only for another device of whoever has made it. That brings no new member, so
+    /// every member can make one.
+    pub role: Option<Role>,
     /// From this second on (Unix time), nobody can use it anymore.
     pub expires: u64,
     /// The device that has used it. Only this one may ask again, because the answer can get lost.

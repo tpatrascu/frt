@@ -127,7 +127,7 @@ pub(crate) fn builder(secret: &ConnectionSecret) -> Builder {
         .net_report_config(NetReportConfig::minimal())
         .transport_config(transport())
         .secret_key(SecretKey::from_bytes(&secret.to_seed()))
-        .alpns(vec![ALPN.to_vec()])
+        .alpns(vec![ALPN.to_vec(), crate::pairing::ALPN.to_vec()])
         .clear_ip_transports()
 }
 

@@ -22,6 +22,7 @@ pub mod message;
 pub mod names;
 pub mod ordered;
 pub mod outside;
+pub mod pairing;
 pub mod rows;
 pub mod schema;
 pub mod snapshot;

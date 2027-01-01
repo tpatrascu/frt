@@ -197,7 +197,7 @@ impl<'a> Net<'a> {
         let sample = invitation();
         let new = NewInvitation {
             space_name: "S".into(),
-            role: Role::Writer,
+            role: Some(Role::Writer),
             expires: NOW + INVITATION_SECS,
             database: sample.database,
             connection: sample.connection,
@@ -206,6 +206,23 @@ impl<'a> Net<'a> {
         let owner = person(by).public();
         let invitation = create_invitation(&mut self.txs[by], SPACE, owner, dev(by), new).unwrap();
         let cert = DeviceCert::for_device(&person(joiner), &secret(joiner));
+        JoinRequest::create(&invitation, &secret(joiner), cert).unwrap()
+    }
+
+    /// An invitation of the device `by` for another device of its person, which `person_of` uses.
+    fn invite_own(&mut self, by: usize, joiner: usize, person_of: usize) -> JoinRequest {
+        let sample = invitation();
+        let new = NewInvitation {
+            space_name: "S".into(),
+            role: None,
+            expires: NOW + INVITATION_SECS,
+            database: sample.database,
+            connection: sample.connection,
+            addresses: sample.addresses,
+        };
+        let who = person(self.people[by]).public();
+        let invitation = create_invitation(&mut self.txs[by], SPACE, who, dev(by), new).unwrap();
+        let cert = DeviceCert::for_device(&person(person_of), &secret(joiner));
         JoinRequest::create(&invitation, &secret(joiner), cert).unwrap()
     }
 
@@ -929,4 +946,52 @@ fn only_a_contact_of_this_device_is_taken_as_its_own() {
         .set_contact(&mut net.txs[1], contact(1, 3))
         .unwrap();
     assert_eq!(net.contacts(1), BTreeMap::from([(dev(1), 4)]));
+}
+
+#[test]
+fn every_member_can_bring_another_device_of_their_own() {
+    let schema = schema();
+    for role in [Role::Reader, Role::Writer, Role::Owner] {
+        let mut net = Net::new(&schema, &[Role::Owner, role]);
+        net.add_empty(2);
+        net.people.push(1);
+        net.meet(1, HOME);
+        let members = net.txs[HOME].members().unwrap();
+        // Somebody else has got the invitation. It does not work, and it is not used up.
+        let stolen = net.invite_own(1, 2, 2);
+        let answer = net.redeem(1, &stolen).response;
+        assert_eq!(answer.status, JoinStatus::Refused);
+
+        let request = net.invite_own(1, 2, 1);
+        let answer = net.redeem(1, &request).response;
+        assert_eq!(answer.status, JoinStatus::WaitingForHome, "{role:?}");
+        net.settle();
+        let answer = net.redeem(1, &request).response;
+        assert_eq!(answer.status, JoinStatus::Accepted, "{role:?}");
+        assert!(answer.key_package.is_some());
+        assert!(net.is_active(2));
+        // Nobody got another role by it.
+        assert_eq!(net.txs[HOME].members().unwrap(), members);
+    }
+}
+
+#[test]
+fn only_an_owner_invites_somebody_else() {
+    let schema = schema();
+    let mut net = Net::new(&schema, &[Role::Owner, Role::Writer]);
+    let sample = invitation();
+    let new = NewInvitation {
+        space_name: "S".into(),
+        role: Some(Role::Reader),
+        expires: NOW + INVITATION_SECS,
+        database: sample.database,
+        connection: sample.connection,
+        addresses: sample.addresses,
+    };
+    let who = person(1).public();
+    assert!(create_invitation(&mut net.txs[1], SPACE, who, dev(1), new.clone()).is_err());
+    let own = NewInvitation { role: None, ..new };
+    // Nor does somebody who is not a member.
+    let who = person(5).public();
+    assert!(create_invitation(&mut net.txs[1], SPACE, who, dev(1), own).is_err());
 }

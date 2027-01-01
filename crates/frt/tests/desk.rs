@@ -432,7 +432,7 @@ fn the_user_installs_an_app_and_finds_it_in_the_settings() {
         assert!(found.installed.unwrap().allow_background);
     });
 
-    // "Apps", "Hello", "More", "Settings", and then "Back", "What each app may do", "Hello"
+    // "Apps", "Hello", "More", "Spaces", "Settings", and then "Back", "What each app may do", "Hello"
     let click = |line: i32| {
         let (_, [x, y, width, _]) = windows().into_iter().next().unwrap();
         point((x + width / 2, y + 64 + 24 + 34 * line + 17));
@@ -443,7 +443,7 @@ fn the_user_installs_an_app_and_finds_it_in_the_settings() {
         colors(&[(4, 4)]);
     };
     until("the page does not show it", || {
-        click(3);
+        click(4);
         is_open("Settings")
     });
     click(2);

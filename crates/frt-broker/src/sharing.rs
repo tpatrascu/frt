@@ -39,7 +39,7 @@ use crate::{AppRefusedStats, Broker, StoreStatus};
 
 /// How long an invitation waits for the addresses of this computer. Without them, it still works in
 /// the same local network.
-const ADDRESSES: Duration = Duration::from_secs(5);
+pub(crate) const ADDRESSES: Duration = Duration::from_secs(5);
 
 /// An invitation to a space, to be sent as text. Whoever has it can join once within 7 days.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,12 +103,12 @@ impl fmt::Display for Obstacle {
     }
 }
 
-fn readable(name: &str) -> io::Result<Name> {
+pub(crate) fn readable(name: &str) -> io::Result<Name> {
     Name::new(name).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
 }
 
 /// An invitation that somebody has sent to the user.
-fn read(text: &str) -> io::Result<Invitation> {
+pub(crate) fn read(text: &str) -> io::Result<Invitation> {
     let invitation = Invitation::from_text(text.trim());
     invitation.map_err(|err| {
         let text = format!("this is not an invitation: {err}");
@@ -138,7 +138,7 @@ impl Broker {
         // Not on the worker, which has to start the service.
         let addresses = self.event_loop.control().addresses(ADDRESSES)?;
         let name = name.to_owned();
-        self.manage(move |m| m.invite(id, space, name, role, addresses))
+        self.manage(move |m| m.invite(id, space, name, Some(role), addresses))
     }
 
     /// Ask what an invitation is for. This uses up nothing. It waits at most this long for the computer
@@ -237,18 +237,7 @@ impl Broker {
     /// else hears of it.
     pub fn set_name_of(&self, person: PersonKey, name: Option<&str>) -> io::Result<()> {
         let name = name.map(readable).transpose()?;
-        self.manage(move |m| {
-            let mut state = m.state.clone();
-            state.people.retain(|given| given.person != person.0);
-            state.people.extend(name.map(|name| GivenName {
-                person: person.0,
-                name: name.to_string(),
-            }));
-            if state.people == m.state.people {
-                return Ok(());
-            }
-            m.save(state)
-        })
+        self.manage(move |m| m.set_name_of(person, name.as_ref()))
     }
 
     /// Name a space for everybody in it. Only an owner can.
@@ -287,14 +276,7 @@ impl Broker {
 
     /// How far a space has come. This starts the store.
     pub fn space_state(&self, id: DatabaseId, space: u64) -> io::Result<SpaceStateRecord> {
-        self.manage(move |m| {
-            let run = m.need_store(id)?;
-            let call = Call::SpaceState { space };
-            match m.control.rpc(run, call, m.times.command)? {
-                Reply::SpaceState(StoreControlSpaceStateReply::State { state }) => Ok(state),
-                other => Err(refused("state of a space", other)),
-            }
-        })
+        self.manage(move |m| m.space_state(id, space))
     }
 
     /// Changes to members and states of spaces from now on.
@@ -305,19 +287,7 @@ impl Broker {
     /// Whether to announce this computer in local networks, and an address of it that the user knows,
     /// for example the one of the router. Counts at once.
     pub fn set_network(&self, announce: bool, entered: Option<SocketAddr>) -> io::Result<()> {
-        self.manage(move |m| {
-            let network = NetworkRecord {
-                announce,
-                entered: entered.map(|address| address.to_string()),
-            };
-            if m.state.network != network {
-                let mut state = m.state.clone();
-                state.network = network.clone();
-                m.save(state)?;
-                m.control.set_network(network);
-            }
-            Ok(())
-        })
+        self.manage(move |m| m.set_network(announce, entered))
     }
 
     pub fn sync_status(&self) -> io::Result<StoreStatus> {
@@ -344,15 +314,74 @@ impl Broker {
 }
 
 impl Manager {
+    pub(crate) fn space_state(
+        &mut self,
+        id: DatabaseId,
+        space: u64,
+    ) -> io::Result<SpaceStateRecord> {
+        let run = self.need_store(id)?;
+        self.state_from(run, id, space)
+    }
+
+    /// From a store that runs.
+    pub(crate) fn state_from(
+        &mut self,
+        run: u64,
+        id: DatabaseId,
+        space: u64,
+    ) -> io::Result<SpaceStateRecord> {
+        let call = Call::SpaceState { space };
+        match self.control.rpc(run, call, self.times.command)? {
+            Reply::SpaceState(StoreControlSpaceStateReply::State { state }) => {
+                self.states.insert((id, space), state.clone());
+                Ok(state)
+            }
+            other => Err(refused("state of a space", other)),
+        }
+    }
+
+    pub(crate) fn set_network(
+        &mut self,
+        announce: bool,
+        entered: Option<SocketAddr>,
+    ) -> io::Result<()> {
+        let network = NetworkRecord {
+            announce,
+            entered: entered.map(|address| address.to_string()),
+        };
+        if self.state.network != network {
+            let mut state = self.state.clone();
+            state.network = network.clone();
+            self.save(state)?;
+            self.control.set_network(network);
+        }
+        Ok(())
+    }
+
     /// What the user wants to be called, signed.
     pub(crate) fn card(&self) -> Option<PersonCard> {
         let me = self.state.me.as_ref()?;
         // Nothing else was ever saved.
         let name = Name::new(&me.name).ok()?;
-        Some(self.person.card(name, me.number))
+        Some(self.person().card(name, me.number))
     }
 
-    fn set_my_name(&mut self, name: &Name) -> io::Result<()> {
+    pub(crate) fn set_name_of(&mut self, person: PersonKey, name: Option<&Name>) -> io::Result<()> {
+        let mut state = self.state.clone();
+        state.people.retain(|given| given.person != person.0);
+        state.people.extend(name.map(|name| GivenName {
+            person: person.0,
+            name: name.to_string(),
+        }));
+        if state.people == self.state.people {
+            return Ok(());
+        }
+        self.save(state)?;
+        self.directory.log().tell(SpaceEvent::PairingChanged);
+        Ok(())
+    }
+
+    pub(crate) fn set_my_name(&mut self, name: &Name) -> io::Result<()> {
         let before = self.state.me.as_ref();
         if before.is_some_and(|me| me.name == name.as_str()) {
             return Ok(());
@@ -391,12 +420,13 @@ impl Manager {
         Ok(())
     }
 
-    fn invite(
+    /// Without a role, it is for another device of the user.
+    pub(crate) fn invite(
         &mut self,
         id: DatabaseId,
         space: u64,
         name: String,
-        role: Role,
+        role: Option<Role>,
         addresses: Vec<String>,
     ) -> io::Result<InvitationText> {
         let run = self.need_store(id)?;
@@ -411,7 +441,7 @@ impl Manager {
         let call = Call::Invite {
             space,
             name,
-            role: role.as_u16() as u8,
+            role: role.map(|role| role.as_u16() as u8),
             expires,
             publisher: app.publisher,
             app: app.name.clone(),
@@ -446,7 +476,7 @@ impl Manager {
 
     /// The database that a space with this invitation belongs to. Nobody else hears that somebody has
     /// asked.
-    fn place(&self, invitation: &Invitation) -> Result<DatabaseId, Obstacle> {
+    pub(crate) fn place(&self, invitation: &Invitation) -> Result<DatabaseId, Obstacle> {
         let wanted = &invitation.database;
         let (app, version) = (wanted.app.clone(), wanted.version);
         let mut apps = self.state.apps.iter();
@@ -482,7 +512,7 @@ impl Manager {
         }
     }
 
-    fn look(
+    pub(crate) fn look(
         &mut self,
         text: String,
         invitation: &Invitation,
@@ -491,7 +521,7 @@ impl Manager {
         self.begin(invitation, Why::Look, call)
     }
 
-    fn join(
+    pub(crate) fn join(
         &mut self,
         text: String,
         invitation: &Invitation,
@@ -525,7 +555,7 @@ impl Manager {
     }
 
     /// Not if the user has decided to join in the meantime.
-    fn stop_looking(&mut self, id: DatabaseId, space: u64) -> io::Result<()> {
+    pub(crate) fn stop_looking(&mut self, id: DatabaseId, space: u64) -> io::Result<()> {
         let away = self.directory.lock().away(id, space);
         if away.is_some_and(|away| away.why == Why::Look) {
             // Only a space that is here can refuse this.
@@ -534,7 +564,11 @@ impl Manager {
         Ok(())
     }
 
-    fn leave(&mut self, id: DatabaseId, space: u64) -> io::Result<Result<(), CannotLeave>> {
+    pub(crate) fn leave(
+        &mut self,
+        id: DatabaseId,
+        space: u64,
+    ) -> io::Result<Result<(), CannotLeave>> {
         let (is_here, away) = {
             let spaces = self.directory.lock();
             (spaces.members(id, space).is_some(), spaces.away(id, space))
@@ -549,7 +583,7 @@ impl Manager {
         let record = find_database(&self.state, &id);
         let record = record.ok_or_else(|| io::Error::other("unknown database"))?;
         let device = DeviceSecret::from_seed(record.device_seed.0).public();
-        let request = self.person.leave(space, device).encode();
+        let request = self.person().leave(space, device).encode();
         let left = match self
             .control
             .rpc(run, Call::Leave { request }, self.times.command)?

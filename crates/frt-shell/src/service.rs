@@ -37,6 +37,7 @@ use crate::proto::{
 use crate::screen::Screen;
 use crate::scroll::{Scroller, Wanted};
 use crate::settings::{Act, Paths, View};
+use crate::sharing::{Shared, Visit};
 use crate::shell_proto::shell::{Call, Event as BrokerEvent};
 use crate::shell_proto::{AppInfo, GrantInfo};
 use crate::stored::{MAX_CLOSED, Slot, Stored, StoredWindow};
@@ -135,6 +136,8 @@ pub(crate) struct Open {
     pub composes: bool,
     /// What the app says to screen readers, if there is one.
     pub elements: Option<Elements>,
+    /// About its spaces, for the title, and whether the user has to know it.
+    pub status: (String, bool),
 }
 
 /// The content of a layer that the user moves.
@@ -176,6 +179,8 @@ pub(crate) struct Page {
     /// The user has pressed once to take this one away.
     pub revokes: Option<u64>,
     pub paths: Option<Paths>,
+    /// What the pages about sharing know.
+    pub visit: Visit,
     /// The app that the user has started here.
     pub starts: Option<u64>,
     /// Why the app is not running, if there is something to say.
@@ -204,6 +209,9 @@ pub struct Service {
     next_page: u64,
     pub(crate) next_buffer: u64,
     pub(crate) apps: Vec<AppInfo>,
+    pub(crate) shared: Shared,
+    /// How many of our pages the user has gone to.
+    pub(crate) visits: u64,
     /// The question of the broker.
     pub(crate) asked: Option<Asked>,
     /// The last one that the user has answered.
@@ -242,6 +250,7 @@ impl Service {
         broker.ask(Question::Layout);
         // There may be one from before.
         broker.ask(Question::Prompt);
+        broker.ask(Question::Spaces);
         Ok(Self {
             painter: MarkPainter::new(fonts.own()),
             desk,
@@ -259,6 +268,11 @@ impl Service {
             next_page: FIRST_PAGE,
             next_buffer: 0,
             apps: Vec::new(),
+            shared: Shared {
+                asks: true,
+                ..Shared::default()
+            },
+            visits: 0,
             asked: None,
             answered: None,
             looked_at: Instant::now(),
@@ -426,6 +440,27 @@ impl Service {
                 self.on_paths(&paths, is_complete);
                 self.write_pages();
             }
+            Answer::Spaces(spaces) => {
+                self.shared.asks = false;
+                self.shared.spaces = Some(spaces);
+                self.write_pages();
+            }
+            Answer::Places(places) => {
+                self.shared.places = Some(places);
+                self.write_pages();
+            }
+            Answer::Computers(computers) => {
+                self.shared.computers = Some(computers);
+                self.write_pages();
+            }
+            Answer::Members(pane, visit, members) => {
+                self.on_members(pane, visit, members);
+                self.write_pages();
+            }
+            Answer::Reply(pane, visit, reply) => {
+                self.on_reply(pane, visit, reply.map(|reply| *reply));
+                self.write_pages();
+            }
         }
     }
 
@@ -444,6 +479,7 @@ impl Service {
             grants: None,
             revokes: None,
             paths: None,
+            visit: Visit::default(),
             starts: None,
             message: None,
             lines: Vec::new(),
@@ -457,14 +493,15 @@ impl Service {
     }
 
     /// A page on which the user chooses an app.
-    pub(crate) fn open_page(&mut self, place: Place) {
+    pub(crate) fn open_page(&mut self, place: Place) -> Option<PaneNo> {
         let page = self.add_page(None);
         let opened = self.layout.open(page, place, FIRST_SIZE);
         if opened.is_err() {
             self.pages.remove(&page);
-            return;
+            return None;
         }
         self.broker.ask(Question::Apps);
+        Some(page)
     }
 
     pub(crate) fn click_line(&mut self, pane: PaneNo, line: usize) {
@@ -503,6 +540,7 @@ impl Service {
 
     /// The user has closed a pane.
     pub(crate) fn close_pane(&mut self, pane: PaneNo) {
+        self.end_visit(pane);
         self.layout.close(pane);
         self.pages.remove(&pane);
         if let Some(open) = self.panes.get_mut(&pane)
@@ -869,6 +907,7 @@ impl Open {
             text: None,
             composes: false,
             elements: None,
+            status: Default::default(),
         }
     }
 

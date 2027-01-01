@@ -10,7 +10,9 @@ use frt_broker::life::{Phase, Rules};
 use frt_broker::person::Person;
 use frt_broker::shell_proto::NamedBy;
 use frt_broker::state::StateStore;
-use frt_broker::{Broker, BrokerPaths, Looked, Obstacle, Preview, SpaceEvent, Times};
+use frt_broker::{
+    Broker, BrokerPaths, Kept, Looked, Obstacle, PairingState, Preview, SpaceEvent, Times,
+};
 use frt_sandbox::systemd::StdioMode;
 use frt_store::app_schema::store_schema;
 use frt_store::outside::Stage;
@@ -114,18 +116,25 @@ impl Side {
 
 /// Two homes with the same app, which do not know each other.
 fn two_homes(tag: &str) -> [Side; 2] {
-    // Both stay taken until both are chosen.
-    let sockets = [0; 2].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+    homes(tag, [true; 2])
+}
+
+/// So many, and which ones have the app.
+fn homes<const N: usize>(tag: &str, have_app: [bool; N]) -> [Side; N] {
+    // All stay taken until all are chosen.
+    let sockets = [0; N].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
     let ports = sockets.map(|socket| socket.local_addr().unwrap().port());
-    let mut sides = [0, 1].map(|n| {
+    let mut sides = std::array::from_fn(|n| {
         let home = Home::new(&format!("{tag}{n}"));
         home.with_app();
         let b = home.open();
-        assert_eq!(install(&b, home.pack("Tasks", 1, &define(), QUERY)), 1);
+        if have_app[n] {
+            assert_eq!(install(&b, home.pack("Tasks", 1, &define(), QUERY)), 1);
+        }
         // Nobody answers at this address. The option below replaces it.
         let nobody = format!("192.0.2.1:{}", ports[n]).parse().unwrap();
         b.set_network(false, Some(nobody)).unwrap();
-        let db = b.state().unwrap().databases[0].id;
+        let db = (b.state().unwrap().databases.first()).map_or([0; 32], |db| db.id);
         fs::write(home.0.join("sync/port"), ports[n].to_string()).unwrap();
         Side {
             home,
@@ -134,7 +143,7 @@ fn two_homes(tag: &str) -> [Side; 2] {
         }
     });
     let mut args: Vec<OsString> = vec!["--this-computer".into(), "--short-pauses".into()];
-    for n in [0, 1] {
+    for n in 0..N {
         let key = frt_package::format_hex_32(&sides[n].connection().public().0);
         args.push("--instead".into());
         args.push(format!("{key}=127.0.0.1:{}", ports[n]).into());
@@ -1168,4 +1177,221 @@ fn a_person_renames_herself_while_the_other_one_is_off() {
     assert_eq!(names(&b), [itself("Bob"), sister]);
     assert_eq!(b.space_name(db, SPACE).unwrap().text, "Kitchen");
     b.shutdown();
+}
+
+// Another device of the same person.
+
+/// Like `until`, for what takes longer than a few seconds.
+#[track_caller]
+fn until_later(mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(40);
+    while !f() {
+        assert!(Instant::now() < end, "timed out");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The digits on a device, and whether it is the old one.
+#[track_caller]
+fn digits(b: &Broker) -> (String, bool) {
+    until(|| !matches!(b.pairing().unwrap(), Some(PairingState::Connecting)));
+    until(|| !matches!(b.pairing().unwrap(), Some(PairingState::Waiting { .. })));
+    match b.pairing().unwrap() {
+        Some(PairingState::Compare { digits, is_old }) => (digits, is_old),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Until the user has to compare the digits.
+#[track_caller]
+fn begin_pair(old: &Broker, new: &Broker) {
+    let code = new.pairing_code().unwrap();
+    old.pair_with(&format!(" {code}\n")).unwrap();
+    let (shown, is_old) = digits(old);
+    assert!(is_old);
+    assert_eq!(digits(new), (shown, false));
+}
+
+#[track_caller]
+fn pair(old: &Broker, new: &Broker, spaces: u32) {
+    begin_pair(old, new);
+    old.agree_to_pair(true).unwrap();
+    for b in [old, new] {
+        until(|| !matches!(b.pairing().unwrap(), Some(PairingState::Giving)));
+        until(|| !matches!(b.pairing().unwrap(), Some(PairingState::Compare { .. })));
+        assert_eq!(b.pairing().unwrap(), Some(PairingState::Done { spaces }));
+        b.stop_pairing().unwrap();
+        assert_eq!(b.pairing().unwrap(), None);
+    }
+}
+
+#[track_caller]
+fn why_failed(b: &Broker) -> String {
+    let failed = || match b.pairing().unwrap() {
+        Some(PairingState::Failed { reason }) => Some(reason),
+        _ => None,
+    };
+    until(|| failed().is_some());
+    failed().unwrap()
+}
+
+/// Ana owns a space, and Bob has one of his own in which Ana only writes. Her second computer gets both.
+#[test]
+fn another_device_of_a_person_gets_all_their_spaces() {
+    const OTHER: u64 = 8;
+    let sides = homes("pair", [true; 3]);
+    let brokers = sides.each_ref().map(Side::open);
+    let [ana, bob, second] = &brokers;
+    let db = sides[0].db;
+    ana.set_my_name("Ana").unwrap();
+    ana.name_device(ana.connection_key().unwrap(), Some("Desktop"))
+        .unwrap();
+    second.set_my_name("Nobody").unwrap();
+    ana.create_space_numbered(db, SPACE).unwrap();
+    success(ana, save(ana, 0, 10));
+    bob.create_space_numbered(db, OTHER).unwrap();
+    let text = bob.invite(db, OTHER, "Bob's", Role::Writer).unwrap().text;
+    ana.join(&text).unwrap().unwrap();
+    until(|| ana.members(db, OTHER).unwrap().is_some());
+
+    let before = second.person().unwrap();
+    assert_ne!(before, ana.person().unwrap());
+    begin_pair(ana, second);
+    // The new device cannot agree, and until the old one does, it is nobody else's.
+    assert!(second.agree_to_pair(true).is_err());
+    assert_eq!(second.person().unwrap(), before);
+    ana.stop_pairing().unwrap();
+    why_failed(second);
+
+    pair(ana, second, 2);
+    assert_eq!(second.person().unwrap(), ana.person().unwrap());
+    assert_eq!(second.my_name().unwrap().as_deref(), Some("Ana"));
+    for space in [SPACE, OTHER] {
+        // The home of one of them is not the computer that it is paired with, so it asks twice.
+        until_later(|| second.members(db, space).unwrap().is_some());
+    }
+    rows(second, 10);
+    success(second, save(second, 100, 10));
+    until_later(|| {
+        let app = script(ana, 1, &["open tasks", &format!("rows 0 20 {SPACE}")]);
+        let exit = ana.wait_app(app, Duration::from_secs(20)).unwrap();
+        exit.is_some_and(|exit| exit.code() == Some(0))
+    });
+    // For Bob, it is the same person with one more device.
+    until(|| {
+        let members = bob.members(db, OTHER).unwrap().unwrap();
+        let ana = ana.person().unwrap();
+        let her = members.iter().find(|member| member.person == ana).unwrap();
+        members.len() == 2 && her.devices.len() == 2
+    });
+
+    // Each of her computers knows the other one.
+    let key = second.connection_key().unwrap();
+    until(|| {
+        let all = ana.own_devices().unwrap();
+        all.len() == 2 && all[1].spaces == 2 && all[1].last_contact_ms.is_some()
+    });
+    let all = ana.own_devices().unwrap();
+    assert!(all[0].is_here && !all[1].is_here);
+    assert_eq!(
+        (all[0].name.as_deref(), all[1].connection),
+        (Some("Desktop"), key)
+    );
+    ana.name_device(key, Some("Laptop")).unwrap();
+    assert_eq!(
+        ana.own_devices().unwrap()[1].name.as_deref(),
+        Some("Laptop")
+    );
+    assert_eq!(
+        second.own_devices().unwrap()[1].name.as_deref(),
+        Some("Desktop")
+    );
+
+    // A space that has come since goes over with another code, and nothing else changes.
+    ana.create_space_numbered(db, 9).unwrap();
+    until(|| ana.spaces(db).unwrap().len() == 3);
+    pair(ana, second, 3);
+    until(|| second.members(db, 9).unwrap().is_some());
+
+    until(|| second.own_devices().unwrap()[1].spaces == 3);
+    // The home of a space stays, so the desktop can only go from the one of Bob.
+    let removed = second.remove_own_device(ana.connection_key().unwrap());
+    let mut removed = removed.unwrap();
+    removed.kept.sort_by_key(|(space, _)| *space);
+    let homes = [SPACE, 9].map(|space| ((db, space), Kept::IsHome));
+    assert_eq!((removed.spaces, removed.kept), (1, homes.to_vec()));
+    until(|| ana.was_removed(db, OTHER).unwrap());
+    let removed = ana.remove_own_device(key).unwrap();
+    assert_eq!((removed.spaces, removed.kept), (2, vec![]));
+    until(|| second.was_removed(db, SPACE).unwrap() && second.was_removed(db, 9).unwrap());
+    assert_eq!(ana.own_devices().unwrap().len(), 1);
+    assert!(
+        ana.remove_own_device(ana.connection_key().unwrap())
+            .is_err()
+    );
+    for b in brokers {
+        nothing_refused(&b);
+        b.shutdown();
+    }
+}
+
+#[test]
+fn nothing_goes_over_without_the_same_digits() {
+    let sides = homes("digits", [true; 2]);
+    let brokers = sides.each_ref().map(Side::open);
+    let [ana, other] = &brokers;
+    let before = other.person().unwrap();
+    assert!(ana.agree_to_pair(true).is_err());
+    assert!(ana.pair_with("FRT").is_err());
+    let own = ana.pairing_code().unwrap();
+    assert!(ana.pair_with(&own).is_err());
+
+    begin_pair(ana, other);
+    ana.agree_to_pair(false).unwrap();
+    why_failed(ana);
+    why_failed(other);
+    // It is over, also if the user changes their mind.
+    assert!(ana.agree_to_pair(true).is_err());
+
+    begin_pair(ana, other);
+    assert!(kill(ana.sync_pid()));
+    why_failed(ana);
+    // It notices that only after some time.
+    until_later(|| matches!(other.pairing().unwrap(), Some(PairingState::Failed { .. })));
+    assert_eq!(other.person().unwrap(), before);
+
+    // A computer with spaces of its own stays whose it is.
+    other.create_space_numbered(sides[1].db, SPACE).unwrap();
+    until(|| other.members(sides[1].db, SPACE).unwrap().is_some());
+    ana.pair_with(&other.pairing_code().unwrap()).unwrap();
+    assert!(why_failed(other).contains("another person"));
+    why_failed(ana);
+    assert_eq!(other.person().unwrap(), before);
+    for b in brokers {
+        nothing_refused(&b);
+        b.shutdown();
+    }
+}
+
+/// The app of the space is missing on the new device, which also ends before it comes.
+#[test]
+fn a_space_waits_on_another_device_until_its_app_is_there() {
+    let sides = homes("waits", [true, false]);
+    let brokers = sides.each_ref().map(Side::open);
+    let [ana, second] = brokers;
+    let db = sides[0].db;
+    ana.create_space_numbered(db, SPACE).unwrap();
+    success(&ana, save(&ana, 0, 10));
+    pair(&ana, &second, 1);
+    second.shutdown();
+    let second = sides[1].open();
+    assert_eq!(second.person().unwrap(), ana.person().unwrap());
+    let app = sides[1].home.pack("Tasks", 1, &define(), QUERY);
+    assert_eq!(install(&second, app), 1);
+    until(|| second.members(db, SPACE).unwrap().is_some());
+    rows(&second, 10);
+    for b in [ana, second] {
+        nothing_refused(&b);
+        b.shutdown();
+    }
 }

@@ -47,6 +47,9 @@ enum Kind {
     Line,
     Prompt,
     Said,
+    Status,
+    /// What is written in a field.
+    Written,
 }
 
 /// The largest number of an element.
@@ -201,6 +204,15 @@ fn describe<'a>(
         let mut below = Vec::new();
         if window.fullscreen.is_none() {
             let cross = |at| chrome::cross(&it.title, at).map(|area| chrome::exact(&area));
+            if let (status, is_bad) = shown.status
+                && !status.is_empty()
+            {
+                let warning = if is_bad { "Attention: " } else { "" };
+                let text = format!("{warning}{status}");
+                let area = chrome::status_area(&it.title).map(|area| chrome::exact(&area));
+                let spot = Spot::Status(it.pane);
+                below.push(ours.button(id(Kind::Status, it.pane.0), &text, area, spot));
+            }
             let full = format!("Show {} in fullscreen", shown.name);
             let spot = Spot::FullPane(it.pane);
             below.push(ours.button(id(Kind::FullPane, it.pane.0), &full, cross(1), spot));
@@ -210,8 +222,9 @@ fn describe<'a>(
         }
         let mut inner = pane;
         if let Some((lines, first)) = shown.page {
-            inner = describe_page(&mut ours, it.pane, it.content, lines, first);
-            below.push(inner);
+            let (list, focus) = describe_page(&mut ours, it.pane, it.content, lines, first);
+            below.push(list);
+            inner = focus;
         } else if has_elements(it.pane) {
             inner = id(Kind::App, it.pane.0);
             let (x, y) = (it.content.x.into(), it.content.y.into());
@@ -230,14 +243,15 @@ fn describe<'a>(
     ours
 }
 
-/// A page of ours. All of its lines are there, those that are scrolled away as well.
+/// A page of ours. All of its lines are there, those that are scrolled away as well. Returns it, and what
+/// has the keyboard in it.
 fn describe_page(
     ours: &mut Ours,
     pane: PaneNo,
     content: Rect,
     lines: &[chrome::Line],
     first: usize,
-) -> NodeId {
+) -> (NodeId, NodeId) {
     let page = pane.0 - FIRST_PAGE;
     let list = id(Kind::Lines, page);
     ours.put(list, Role::List, "", Some(chrome::exact(&content)))
@@ -249,6 +263,7 @@ fn describe_page(
         *all_texts.entry(&*line.text).or_insert(0) += 1;
     }
     let mut all = Vec::new();
+    let mut focus = list;
     for (at, line) in lines.iter().enumerate().take(MAX_LINES) {
         if line.text.is_empty() && line.note.is_empty() {
             continue;
@@ -262,12 +277,26 @@ fn describe_page(
         );
         let number = ours.id_of_line(page, line, all_texts[&*line.text] > 1);
         let place = Some(chrome::exact(&area));
-        if line.is_button {
+        if matches!(line.look, chrome::Look::Field { .. }) {
+            // Its text goes to the page, which has the keyboard.
+            let node = ours.put(number, Role::TextInput, &line.text, place);
+            node.set_value(&*line.note);
+            node.add_action(Action::Click);
+            node.add_action(Action::SetValue);
+            node.set_children(vec![id(Kind::Written, page)]);
+            let written = ours.put(id(Kind::Written, page), Role::TextRun, "", place);
+            written.set_value(&*line.note);
+            let lengths = line.note.chars().map(|letter| letter.len_utf8() as u8);
+            written.set_character_lengths(lengths.collect::<Vec<_>>());
+            focus = number;
+            ours.spots.insert(number, Spot::Line(pane, at));
+        } else if line.is_button {
             ours.button(number, &line.text, place, Spot::Line(pane, at));
         } else {
             ours.put(number, Role::Heading, &line.text, place);
         }
         if !line.note.is_empty()
+            && !matches!(line.look, chrome::Look::Field { .. })
             && let Some(node) = ours.nodes.get_mut(&number)
         {
             node.set_description(&*line.note);
@@ -275,7 +304,7 @@ fn describe_page(
         all.push(number);
     }
     ours.below(list, all);
-    list
+    (list, focus)
 }
 
 fn describe_prompt(ours: &mut Ours, question: &Question, is_ready: bool) -> NodeId {
@@ -600,11 +629,19 @@ impl Service {
                 // The page may have changed since the user has heard this line.
                 let line_now = self.pages.get(pane).and_then(|page| page.lines.get(*line));
                 let is_same = line_now.is_some_and(|line| {
-                    let note = heard.description().unwrap_or_default();
+                    let note = heard.description().or(heard.value()).unwrap_or_default();
                     heard.label() == Some(&*line.text) && note == line.note
                 });
                 if is_same && !is_asked {
                     self.on_click(window, spot);
+                }
+            }
+            (Spot::Line(pane, _), Action::SetValue) if !is_asked => {
+                if let Some(ActionData::Value(text)) = &request.data
+                    && heard.role() == Role::TextInput
+                {
+                    self.layout.focus_pane(*pane);
+                    self.write_over_page(*pane, text);
                 }
             }
             (Spot::Pane(_), _) => {}
@@ -670,6 +707,7 @@ impl Service {
         match panes.get(&pane) {
             Some(open) => Named {
                 name: &open.slot.name,
+                status: (&open.status.0, open.status.1),
                 page: None,
             },
             None => self.named(pane),

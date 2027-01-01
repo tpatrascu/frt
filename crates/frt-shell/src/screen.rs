@@ -435,12 +435,14 @@ impl Service {
         if let Some(open) = self.panes.get(&pane) {
             return Named {
                 name: &open.slot.name,
+                status: (&open.status.0, open.status.1),
                 page: None,
             };
         }
         let page = self.pages.get(&pane);
         Named {
             name: page.map_or("", |page| &page.name),
+            status: ("", false),
             page: page.map(|page| (&page.lines[..], page.first)),
         }
     }

@@ -448,6 +448,7 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
     }
     let devices = last(state.devices).into_iter().map(|device| DeviceRecord {
         device: device.device.0,
+        connection: device.connection.map(|connection| connection.0),
         connected: device.connected,
         last_contact_ms: device.last_contact_ms,
     });
@@ -458,6 +459,7 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
         blocked: last(state.blocked),
         refused: last(state.refused),
         stopped: state.stopped.map(|stop| format!("{stop:?}")),
+        home: state.home.0,
         removed_by: state.removed_by.map(|person| person.0),
         devices: devices.collect(),
     }
@@ -592,8 +594,11 @@ impl StoreService {
                 store.set_reachable(ConnectionKey(connection), addresses);
                 sync::Reply::SetReachable
             }
-            sync::Call::Reached { device } => {
-                store.reached(DeviceKey(device));
+            sync::Call::Reached { device, turn } => {
+                match turn {
+                    Some(space) => store.has_turn(DeviceKey(device), space),
+                    None => store.reached(DeviceKey(device)),
+                }
                 sync::Reply::Reached
             }
             sync::Call::Lost { device } => {
@@ -952,7 +957,10 @@ impl StoreService {
                 connection,
                 addresses,
             } => {
-                let role = Role::from_u16(role.into()).ok_or("no such role".to_owned());
+                let role = role.map(|role| {
+                    Role::from_u16(role.into()).ok_or_else(|| "no such role".to_owned())
+                });
+                let role = role.transpose();
                 let invitation = role.and_then(|role| {
                     let new = NewInvitation {
                         space_name: name,

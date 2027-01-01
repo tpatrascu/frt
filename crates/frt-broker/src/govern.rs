@@ -150,24 +150,25 @@ pub(crate) fn sign(
 }
 
 /// Sign that a device joins, because the user has invited somebody with this role. The store says
-/// only the number of the first change, and whether the person is new.
+/// only the number of the first change, and whether the person is new. `None` if it says that an own
+/// device brings a new member.
 pub(crate) fn admit(
     person: &Person,
     device: &DeviceSecret,
     request: &JoinRequest,
-    role: Role,
+    role: Option<Role>,
     number: u64,
     adds_member: bool,
-) -> Signatures {
-    let ops = admitting(&request.cert, role, adds_member).into_iter();
+) -> Option<Signatures> {
+    let ops = admitting(&request.cert, role, adds_member)?.into_iter();
     let ops = ops.zip(number..).map(|(op, number)| {
         let op = person.decide(request.space, device.public(), number, op);
         op.encode()
     });
-    Signatures {
+    Some(Signatures {
         ops: ops.collect(),
         notices: vec![],
-    }
+    })
 }
 
 /// The other end of it, in the store.

@@ -184,6 +184,7 @@ pub fn empty_broker_state() -> BrokerState {
         },
         me: None,
         people: Vec::new(),
+        devices: Vec::new(),
         layout: Vec::new(),
     }
 }
@@ -232,7 +233,11 @@ pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
 
     // Names: as others may see them, and one for each person.
     let given = state.people.iter().map(|given| &given.name);
-    for name in state.me.iter().map(|me| &me.name).chain(given) {
+    let devices = state.devices.iter().map(|device| &device.name);
+    for name in (state.me.iter().map(|me| &me.name))
+        .chain(given)
+        .chain(devices)
+    {
         Name::new(name)
             .map_err(|err| StateError::InvalidState(format!("the name {name:?}: {err}")))?;
     }
@@ -240,6 +245,13 @@ pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
     if !state.people.iter().all(|given| people.insert(given.person)) {
         return Err(StateError::InvalidState(
             "two names for the same person".into(),
+        ));
+    }
+
+    let mut devices = HashSet::with_capacity(state.devices.len());
+    if !(state.devices.iter()).all(|device| devices.insert(device.connection)) {
+        return Err(StateError::InvalidState(
+            "two names for the same device".into(),
         ));
     }
 

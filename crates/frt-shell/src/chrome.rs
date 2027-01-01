@@ -5,8 +5,11 @@
 
 use frt_ui::paint::{Color, Mark, Point, Rect as Exact};
 
+use std::sync::Arc;
+
 use crate::desk::Edge;
 use crate::layout::{Arranged, BUTTON, Direction, PaneNo, Rect, Tab, TabNo, Window};
+use crate::qr::Qr;
 
 const BAR_COLOR: Color = Color::from_rgb8(0x18, 0x18, 0x1a);
 pub(crate) const FRONT_COLOR: Color = Color::from_rgb8(0x34, 0x34, 0x3a);
@@ -14,6 +17,7 @@ pub(crate) const HOVER_COLOR: Color = Color::from_rgb8(0x45, 0x45, 0x4c);
 pub(crate) const PAGE_COLOR: Color = Color::from_rgb8(0x20, 0x20, 0x22);
 pub(crate) const TEXT_COLOR: Color = Color::from_rgb8(0xf0, 0xf0, 0xf0);
 pub(crate) const QUIET_COLOR: Color = Color::from_rgb8(0xa8, 0xa8, 0xb0);
+const BAD_COLOR: Color = Color::from_rgb8(0xff, 0xa3, 0x48);
 pub(crate) const ACCENT: Color = Color::from_rgb8(0x62, 0xa0, 0xea);
 /// The frame of a pane. The lowest byte is red.
 pub const FRAME_COLOR: u32 = 0xff3a_3434;
@@ -22,10 +26,15 @@ pub const FOCUS_COLOR: u32 = 0xffea_a062;
 pub const BACKGROUND: u32 = 0xff22_2020;
 
 pub(crate) const TEXT: f32 = 13.0;
+const LARGE_TEXT: f32 = 24.0;
 /// The part of a tab or title with the cross.
 const CROSS: i32 = 26;
-const ROW: i32 = 34;
+pub(crate) const ROW: i32 = 34;
 const PAGE_WIDTH: i32 = 480;
+/// The part of a line that the name of a field needs.
+const LABEL: f64 = 0.35;
+/// Between the edge of a field and its text.
+const FIELD_INSET: f64 = 8.0;
 /// Between the text of a line and the edges of the page.
 const PAGE_INSET: i32 = 14;
 const PAGE_TOP: i32 = 24;
@@ -42,6 +51,8 @@ pub enum Spot {
     /// The rest of the bar, by which the window is moved.
     Bar,
     Title(PaneNo),
+    /// What the title says about the spaces of the app.
+    Status(PaneNo),
     FullPane(PaneNo),
     ClosePane(PaneNo),
     Border(Vec<bool>, Direction),
@@ -57,6 +68,22 @@ pub enum Spot {
     Nothing,
 }
 
+/// What is special about a line.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Look {
+    #[default]
+    Text,
+    /// The user writes here. The note is what they have written, and the cursor is so many points after
+    /// its beginning.
+    Field { cursor: i32 },
+    /// One of the lines that a picture goes over.
+    Picture { qr: Arc<Qr>, line: u32 },
+    /// So many percent are done.
+    Bar(u8),
+    /// The note is what matters, and people read it to each other.
+    Large,
+}
+
 /// A line of a page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
@@ -65,12 +92,15 @@ pub struct Line {
     pub note: String,
     /// A line that does nothing is a heading.
     pub is_button: bool,
+    pub look: Look,
 }
 
 /// What a pane shows, as far as we draw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Named<'a> {
     pub name: &'a str,
+    /// Something about the spaces of an app, and whether the user has to know it.
+    pub status: (&'a str, bool),
     /// Only for our own pages: what is on it, and the first line that is visible.
     pub page: Option<(&'a [Line], usize)>,
 }
@@ -117,6 +147,31 @@ pub(crate) fn line_place(size: (i32, i32), first: usize, line: usize) -> Rect {
 /// The space for the text of a line, in a pane with this width.
 pub fn text_width(pane: i32) -> f64 {
     f64::from((PAGE_WIDTH.min(pane - 16) - 2 * PAGE_INSET).max(40))
+}
+
+/// The space for what the user writes, in a pane with this width.
+pub(crate) fn field_width(pane: i32) -> f64 {
+    text_width(pane) * (1.0 - LABEL) - 2.0 * FIELD_INSET
+}
+
+/// The place of a field in its line.
+pub(crate) fn field_place(line: &Rect) -> Exact {
+    let whole = exact(line);
+    let inset = f64::from(PAGE_INSET);
+    let (left, right) = (whole.x0 + inset, whole.x1 - inset);
+    Exact::new(
+        left + (right - left) * LABEL,
+        whole.y0 + 4.0,
+        right,
+        whole.y1 - 4.0,
+    )
+}
+
+/// The part of a title in which the status of the spaces is, if there is enough space.
+pub(crate) fn status_area(title: &Rect) -> Option<Rect> {
+    let end = cross(title, 1)?.x;
+    let width = (end - title.x) / 2;
+    (width >= 90).then(|| Rect::new(end - width, title.y, width, title.height))
 }
 
 /// How far a page can be scrolled.
@@ -167,6 +222,10 @@ pub fn spot<'a>(
                 Spot::ClosePane(it.pane)
             } else if is_button(1) {
                 Spot::FullPane(it.pane)
+            } else if !named(it.pane).status.0.is_empty()
+                && status_area(&it.title).is_some_and(|area| is_at(&area))
+            {
+                Spot::Status(it.pane)
             } else {
                 Spot::Title(it.pane)
             };
@@ -271,7 +330,7 @@ pub fn strips<'a>(
         let name = named(it.pane);
         if window.fullscreen.is_none() {
             let has_focus = is_active && it.pane == focus;
-            strips.push(title(it.pane, it.title, name.name, has_focus, hover));
+            strips.push(title(it.pane, it.title, &name, has_focus, hover));
         }
         if let Some((lines, first)) = name.page {
             strips.push(page(it.pane, it.content, lines, first, hover));
@@ -350,7 +409,7 @@ fn bar<'a>(
     }
 }
 
-fn title(pane: PaneNo, place: Rect, name: &str, has_focus: bool, hover: &Spot) -> Strip {
+fn title(pane: PaneNo, place: Rect, named: &Named<'_>, has_focus: bool, hover: &Spot) -> Strip {
     let all = Rect::new(0, 0, place.width, place.height);
     let color = if has_focus { FRONT_COLOR } else { BAR_COLOR };
     let mut marks = vec![area(exact(&all), color, 0.0)];
@@ -363,10 +422,29 @@ fn title(pane: PaneNo, place: Rect, name: &str, has_focus: bool, hover: &Spot) -
         start = 24.0;
     }
     let crosses = [cross(&all, 0), cross(&all, 1)];
-    let end = crosses[1].or(crosses[0]).map_or(all.width, |area| area.x);
+    let (status, is_bad) = named.status;
+    let status_area = status_area(&all).filter(|_| !status.is_empty());
+    let end = status_area.or(crosses[1]).or(crosses[0]);
+    let end = end.map_or(all.width, |area| area.x);
     let space = Exact::new(start, 0.0, f64::from(end).max(start), all.height.into());
     let color = if has_focus { TEXT_COLOR } else { QUIET_COLOR };
-    marks.push(text(space, name, has_focus, color));
+    marks.push(text(space, named.name, has_focus, color));
+    if let Some(area_of) = status_area {
+        let whole = exact(&area_of);
+        if *hover == Spot::Status(pane) {
+            marks.push(area(whole.inset((0.0, -3.0)), HOVER_COLOR, 6.0));
+        }
+        let mut start = whole.x0 + 8.0;
+        if is_bad {
+            // Not only another colour.
+            let mark = Exact::new(start, whole.y0, start + 10.0, whole.y1);
+            marks.push(text(mark, "!", true, BAD_COLOR));
+            start += 12.0;
+        }
+        let color = if is_bad { TEXT_COLOR } else { QUIET_COLOR };
+        let place = Exact::new(start, whole.y0, (whole.x1 - 8.0).max(start), whole.y1);
+        marks.push(text(place, status, false, color));
+    }
     let small: Vec<_> = FRAME_LINES
         .iter()
         .map(|line| line.map(|at| at * 0.8))
@@ -394,9 +472,70 @@ fn title(pane: PaneNo, place: Rect, name: &str, has_focus: bool, hover: &Spot) -
 fn page(pane: PaneNo, place: Rect, page: &[Line], first: usize, hover: &Spot) -> Strip {
     let all = Exact::new(0.0, 0.0, place.width.into(), place.height.into());
     let mut marks = vec![area(all, PAGE_COLOR, 0.0)];
-    for (at, line_area) in lines((place.width, place.height), page.len(), first) {
+    let size = (place.width, place.height);
+    for (at, line_area) in lines(size, page.len(), first) {
+        // A square can begin in one line and end in the next one.
+        if let Look::Picture { qr, line } = &page[at].look {
+            marks.push(qr.ground(*line, &exact(&line_area)));
+        }
+    }
+    for (at, line_area) in lines(size, page.len(), first) {
         let line = &page[at];
         let whole = exact(&line_area).inset(-2.0);
+        match &line.look {
+            Look::Text => {}
+            Look::Large => {
+                let field = field_place(&line_area);
+                let left = whole.x0 + 12.0;
+                let label = Exact::new(left, whole.y0, (field.x0 - 8.0).max(left), whole.y1);
+                marks.push(text(label, &line.text, true, QUIET_COLOR));
+                marks.push(Mark::Text {
+                    place: Exact::new(field.x0, whole.y0, whole.x1, whole.y1),
+                    text: line.note.clone(),
+                    size: LARGE_TEXT,
+                    bold: true,
+                    color: TEXT_COLOR,
+                });
+                continue;
+            }
+            Look::Picture { qr, line } => {
+                marks.extend(qr.marks(*line, &exact(&line_area)));
+                continue;
+            }
+            Look::Bar(percent) => {
+                let whole = exact(&line_area).inset((-f64::from(PAGE_INSET), -13.0));
+                let share = f64::from(*percent) / 100.0;
+                let done = Exact::new(
+                    whole.x0,
+                    whole.y0,
+                    whole.x0 + whole.width() * share,
+                    whole.y1,
+                );
+                marks.push(area(whole, HOVER_COLOR, 4.0));
+                marks.push(area(done, ACCENT, 4.0));
+                continue;
+            }
+            Look::Field { cursor } => {
+                let field = field_place(&line_area);
+                let left = whole.x0 + 12.0;
+                let label = Exact::new(left, whole.y0, (field.x0 - 8.0).max(left), whole.y1);
+                marks.push(text(label, &line.text, false, QUIET_COLOR));
+                marks.push(area(field, ACCENT, 6.0));
+                marks.push(area(field.inset(-1.0), BAR_COLOR, 5.0));
+                let inner = field.inset((-FIELD_INSET, 0.0));
+                // The text was cut already, and must not be cut again because of a part of a point.
+                let inner = Exact::new(inner.x0, inner.y0, inner.x1 + FIELD_INSET, inner.y1);
+                marks.push(text(inner, &line.note, false, TEXT_COLOR));
+                let x = inner.x0 + f64::from(*cursor);
+                marks.push(Mark::Line {
+                    from: Point::new(x, inner.y0 + 5.0),
+                    to: Point::new(x, inner.y1 - 5.0),
+                    color: TEXT_COLOR,
+                    width: 1.0,
+                });
+                continue;
+            }
+        }
         if *hover == Spot::Line(pane, at) {
             marks.push(area(whole, HOVER_COLOR, 6.0));
         }

@@ -1,7 +1,8 @@
 //! The two secret keys of this computer that belong to no database.
 //!
 //! - **The person key** says which devices belong to the person, and signs what they decide as an
-//!   owner. It never leaves this process. [`Person`] has one function for each thing that it can
+//!   owner. It leaves this process only for another device of the person, encrypted, after the user has
+//!   compared the digits on both, see [`crate::pairing`]. [`Person`] has one function for each thing that it can
 //!   sign, and none that signs bytes of somebody else. So a store that was taken over can at most
 //!   ask for one of these things, and what is asked for has a name.
 //! - **The connection key** is only for the sync service, which faces the network. The broker makes
@@ -30,6 +31,7 @@ use frt_sync::governance::{GovOp, SignedGovOp};
 use frt_sync::identity::DeviceCert;
 use frt_sync::message::{LeaveRequest, RemovedNotice};
 use frt_sync::names::{Name, PersonCard};
+use frt_sync::pairing::{OldDevice, PairingError, PairingMessage};
 
 use crate::state::BROKER_FILE_MODE;
 
@@ -47,6 +49,24 @@ impl Person {
     pub fn open(dir: &Path, create: bool) -> io::Result<Self> {
         let seed = key_file(dir, "person", PERSON, create)?;
         Ok(Self(PersonSecret::from_seed(seed.0)))
+    }
+
+    /// This computer belongs to the person with this key from now on, and the key from before is gone.
+    /// Only for a computer that has no spaces yet.
+    pub(crate) fn replace(dir: &Path, seed: &[u8; 32]) -> io::Result<Self> {
+        write_key_file(dir, "person", PERSON, seed)?;
+        Self::open(dir, false)
+    }
+
+    /// Give the key to another device of the person. `talk` refuses this unless it has shown the digits
+    /// here, and the caller does it only after the user has agreed.
+    pub(crate) fn give(
+        &self,
+        talk: &mut OldDevice,
+        card: Option<&PersonCard>,
+        device_name: Option<&Name>,
+    ) -> Result<PairingMessage, PairingError> {
+        talk.agreed(&self.0, card, device_name)
     }
 
     pub fn key(&self) -> PersonKey {
@@ -133,11 +153,16 @@ fn key_file(dir: &Path, name: &str, kind: &[u8; 8], create: bool) -> io::Result<
     seed.map(Secret32).ok_or_else(|| error("damaged"))
 }
 
-/// After a crash, there is either no key or a complete one.
 fn new_key_file(dir: &Path, name: &str, kind: &[u8; 8]) -> io::Result<Secret32> {
     let mut seed = Secret32([0; 32]);
     getrandom::fill(&mut seed.0).map_err(|err| io::Error::other(err.to_string()))?;
-    let mut bytes = [&kind[..], &seed.0].concat();
+    write_key_file(dir, name, kind, &seed.0)?;
+    Ok(seed)
+}
+
+/// After a crash, there is either what was there before or a complete key.
+fn write_key_file(dir: &Path, name: &str, kind: &[u8; 8], seed: &[u8; 32]) -> io::Result<()> {
+    let mut bytes = [&kind[..], seed].concat();
     bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
     let new = dir.join(format!("{name}.new"));
     // Left over from a crash. Nobody has used what is in it.
@@ -153,8 +178,7 @@ fn new_key_file(dir: &Path, name: &str, kind: &[u8; 8]) -> io::Result<Secret32> 
     file.write_all(&bytes)?;
     file.sync_all()?;
     fs::rename(&new, dir.join(name))?;
-    File::open(dir)?.sync_all()?;
-    Ok(seed)
+    File::open(dir)?.sync_all()
 }
 
 #[cfg(test)]
@@ -210,6 +234,19 @@ mod tests {
         // Somebody else, with a key of their own.
         let other = Dir::new("other");
         assert_ne!(Person::open(&other.0, true).unwrap().key(), person);
+    }
+
+    #[test]
+    fn another_device_gives_a_computer_its_person() {
+        let dir = Dir::new("replaced");
+        let before = Person::open(&dir.0, true).unwrap().key();
+        let given = PersonSecret::from_seed([6; 32]);
+        let now = Person::replace(&dir.0, &given.to_seed()).unwrap().key();
+        assert_eq!(now, given.public());
+        assert_ne!(now, before);
+        assert_eq!(Person::open(&dir.0, false).unwrap().key(), now);
+        assert_eq!(dir.mode("person"), 0o600);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]

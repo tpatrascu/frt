@@ -168,6 +168,7 @@ record Path { from: SpaceName, to: SpaceName, through: [AppName], seen_by: [Pers
 
 - **`Install`, the limits and the rights** were [added in phase F of U2](ui_u2_results.md#f--popups-prompts-and-settings), which draws them.
 - **The calls of Y3** (`Invite`, `Look`, `Join`, `Leave`, `RemoveMember`, `Members`, `SpaceState`, `SetNetwork`, `SetPower`) and its two events are on the same channel.
+- **Phase G of U2 has built them** as [calls for pages](ui_u2_results.md#g--status-invitations-names-pairing): `Spaces`, `Members`, `Invite`, `Look`, `Join`, `Leave`, the computers of the user, pairing, and the network. `Invite` first answers with the new paths, if there are any, and needs a second call that agrees.
 - **`AppName`, `SpaceName` and `PersonName`** contain the text and where it comes from: chosen by this user, by the owner of the space, or by the person or app itself. The UI service shows the difference.
 - **Everything survives an end of the UI service.** A new one calls `Prompt()` and gets the open question again. Prompts are not stored: if the broker ends, so do the apps that asked.
 - **For tests,** `frt-broker` has a stand-in that answers prompts from a list. U2 has one that asks them.

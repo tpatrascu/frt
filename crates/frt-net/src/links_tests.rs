@@ -1034,6 +1034,28 @@ fn stores_ask_a_host_one_after_the_other() {
     assert_eq!(links.refused(link, 3), []);
 }
 
+/// The store only knows devices. If it heard of each end of a turn, all its other spaces would ask the
+/// host again, which hears only one of them.
+#[test]
+fn the_end_of_a_turn_is_no_loss_while_the_host_is_there_for_others() {
+    let (mut links, link) = two_joins();
+    receive(
+        &mut links,
+        link,
+        &answer_for(SPACE, JoinStatus::Accepted),
+        1,
+    );
+    for space in [SPACE, OTHER] {
+        assert!(links.is_host(voice_in(space)));
+    }
+    let no = links.refused(link, 2);
+    assert_eq!(links.for_stores(no), [Action::Refused(voice_in(OTHER))]);
+    // When the connection ends, it is gone for all.
+    let ended = links.closed(link, 3);
+    let lost = Action::Lost(voice_in(SPACE));
+    assert!(links.for_stores(ended).contains(&lost));
+}
+
 /// The host knows this device already and so refuses its invitation. But this one cannot know it, so
 /// it has to be able to go on.
 #[test]
@@ -1356,21 +1378,52 @@ fn whoever_waits_for_the_home_asks_a_partner_again() {
     let waits = answer_for(OTHER, JoinStatus::WaitingForHome);
     let actions = receive(&mut links, link, &waits, SECOND);
     assert!(actions.contains(&Action::Lost(voice_in(OTHER))));
-    let again = (31 * SECOND, vec![Action::Reached(voice_in(OTHER))]);
-    assert_eq!(wait(&mut links), again);
-    // A store that sleeps is started for that, but not as often.
-    let more = receive(&mut links, link, &waits, 32 * SECOND);
-    for action in actions.into_iter().chain(more) {
-        if let Action::Deliver { message, database } = action {
-            links.taken(message, database, 32 * SECOND);
+    // The home may decide at once, so the first pauses are short.
+    let mut last = SECOND;
+    for pause in [2, 4, 8, 16, 30, 30] {
+        let again = vec![Action::Reached(voice_in(OTHER))];
+        assert_eq!(wait(&mut links), (last + pause * SECOND, again));
+        last += pause * SECOND;
+        let more = receive(&mut links, link, &waits, last);
+        for action in more {
+            if let Action::Deliver { message, database } = action {
+                links.taken(message, database, last);
+            }
         }
     }
-    links.ended(DB, in_order(1), 33 * SECOND);
+    for action in actions {
+        if let Action::Deliver { message, database } = action {
+            links.taken(message, database, last);
+        }
+    }
+    // A store that sleeps is started for that, but then not as often.
+    links.ended(DB, in_order(1), last + SECOND);
     let (now, actions) = wait(&mut links);
     assert!(starts(&actions), "{actions:?}");
-    assert_eq!(now, 62 * SECOND + 5 * MINUTE);
+    assert_eq!(now, last + 30 * SECOND + 5 * MINUTE);
     let actions = links.opened(DB, now + 1);
     assert!(actions.contains(&Action::Reached(voice_in(OTHER))));
+}
+
+/// Another computer of the same person can only pass the question on. The store has nothing else to do in
+/// the meantime, and ends.
+#[test]
+fn a_store_that_sleeps_asks_soon_whether_the_home_has_decided() {
+    let mut links = new_links();
+    links.opened(DB, 0);
+    let actions = links.set_space(DB, SPACE, space(&[1]), 0);
+    let link = connect(&mut links, &actions, 0);
+    links.set_space(DB, OTHER, hosted(&[]), 0);
+    let waits = answer_for(OTHER, JoinStatus::WaitingForHome);
+    for action in receive(&mut links, link, &waits, SECOND) {
+        if let Action::Deliver { message, database } = action {
+            links.taken(message, database, SECOND);
+        }
+    }
+    links.ended(DB, in_order(1), SECOND + 1);
+    let (now, actions) = wait(&mut links);
+    assert!(starts(&actions), "{actions:?}");
+    assert_eq!(now, 5 * SECOND);
 }
 
 #[test]

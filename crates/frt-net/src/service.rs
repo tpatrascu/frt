@@ -24,6 +24,7 @@ use crate::announce::Scope;
 use crate::channel::Channel;
 use crate::links::{DatabaseId, Ending, MessageId, Partner, Removed, Rules, Space, Voice};
 use crate::node::{Event, Node, Settings};
+use crate::pairing::PairingEvent;
 use crate::proto::space_sync::{self, Call as StoreCall, Reply as StoreReply, StreamItem};
 use crate::proto::sync_control::{self, Call, Event as ToBroker, Reply};
 use crate::proto::{Out, SpaceSyncDeliverReply, SyncControlConfigureReply};
@@ -113,7 +114,8 @@ struct Store {
 /// What a store has to hear, in this order.
 enum Order {
     Reachable(Arc<Vec<String>>),
-    Reached(DeviceKey),
+    /// With the space whose turn it is, if the device is its host.
+    Reached(DeviceKey, Option<u64>),
     Lost(DeviceKey),
     Refused(u64),
     Deliver(MessageId, Arc<Vec<u8>>),
@@ -212,6 +214,36 @@ impl Service {
                 }
                 Some(Reply::Unavailable)
             }
+            Ok(Call::PairWait { promise }) => {
+                if let Some(node) = &self.node {
+                    node.wait_for_pair(promise).await;
+                }
+                Some(Reply::PairWait)
+            }
+            Ok(Call::PairWith {
+                connection,
+                addresses,
+                promise,
+            }) => {
+                let addresses = addresses.iter().filter_map(|text| address(text));
+                let addresses = addresses.take(MAX_ADDRESSES).collect();
+                if let Some(node) = &self.node {
+                    (node.pair(ConnectionKey(connection), addresses, promise)).await;
+                }
+                Some(Reply::PairWith)
+            }
+            Ok(Call::PairSay { message }) => {
+                if let Some(node) = &self.node {
+                    node.say_to_pair(message).await;
+                }
+                Some(Reply::PairSay)
+            }
+            Ok(Call::PairEnd) => {
+                if let Some(node) = &self.node {
+                    node.end_pair().await;
+                }
+                Some(Reply::PairEnd)
+            }
             Err(_) => None,
         };
         let encoded = reply.and_then(|reply| reply.encode(sync_control::VERSION).ok());
@@ -299,7 +331,11 @@ impl Service {
                 database,
                 bytes,
             } => (database, Order::Deliver(message, bytes)),
-            Event::Reached(voice) => (voice.database, Order::Reached(voice.device)),
+            Event::Reached(voice) => (voice.database, Order::Reached(voice.device, None)),
+            Event::Turn(voice) => {
+                let turn = Some(voice.space);
+                (voice.database, Order::Reached(voice.device, turn))
+            }
             Event::Lost(voice) => (voice.database, Order::Lost(voice.device)),
             Event::Addresses(addresses) => {
                 let addresses = Arc::new(texts(&addresses));
@@ -316,6 +352,14 @@ impl Service {
                 return;
             }
             Event::Refused(voice) => (voice.database, Order::Refused(voice.space)),
+            Event::Pairing(event) => {
+                self.tell(&match event {
+                    PairingEvent::Reached(key) => ToBroker::PairReached { connection: key.0 },
+                    PairingEvent::Heard(message) => ToBroker::PairHeard { message },
+                    PairingEvent::Lost => ToBroker::PairLost,
+                });
+                return;
+            }
             Event::Failed(reason) => {
                 self.tell(&ToBroker::Failed { reason });
                 return;
@@ -493,12 +537,12 @@ impl Talk {
             let Some(order) = self.queue.pop_front() else {
                 return Ok(());
             };
-            if let Order::Reached(device) | Order::Lost(device) = order {
+            if let Order::Reached(device, _) | Order::Lost(device) = order {
                 self.telling.retain(|_, told| *told != device);
                 self.heard_of.remove(&device);
             }
             let reached = match order {
-                Order::Reached(device) => Some(device),
+                Order::Reached(device, _) => Some(device),
                 _ => None,
             };
             let call = match order {
@@ -506,7 +550,10 @@ impl Talk {
                     connection: self.own.0,
                     addresses: addresses.to_vec(),
                 },
-                Order::Reached(device) => StoreCall::Reached { device: device.0 },
+                Order::Reached(device, turn) => StoreCall::Reached {
+                    device: device.0,
+                    turn,
+                },
                 Order::Lost(device) => StoreCall::Lost { device: device.0 },
                 Order::Refused(space) => StoreCall::Refused { space },
                 Order::Deliver(message, bytes) => {

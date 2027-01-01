@@ -15,7 +15,7 @@ use crate::keys::{Key, NONE};
 use crate::layout::{PaneNo, Place, Side, WindowNo};
 use crate::place::Area;
 use crate::proto::pane::Event;
-use crate::proto::{ComposeStep, Modifiers, PointerKind};
+use crate::proto::{ComposeStep, Modifiers, PointerKind, Purpose};
 use crate::service::{Open, Service};
 use crate::shell_proto::shell::Call;
 
@@ -43,6 +43,8 @@ pub(crate) enum Why {
     Copy(PaneNo),
     /// The user drags it out of an app.
     Carry(PaneNo),
+    /// The user has pasted it into one of our own pages.
+    Write(PaneNo),
 }
 
 impl Why {
@@ -104,6 +106,11 @@ impl Typing {
         } else {
             NONE
         }
+    }
+
+    /// For our own pages.
+    pub fn all_modifiers(&self) -> Modifiers {
+        self.modifiers.clone()
     }
 
     /// This pane has the keyboard, and knows it.
@@ -304,15 +311,23 @@ impl Service {
         }
         let focus = self.layout.focus();
         self.follow_focus(focus);
-        let Some(pane) = self.typing.focus else {
+        let page = focus.filter(|pane| self.pages.contains_key(pane));
+        let Some(pane) = self.typing.focus.or(page) else {
             return;
         };
-        self.typing.held.insert(code, pane);
-        if let Some(open) = self.panes.get_mut(&pane) {
-            open.acted();
-        }
         let pastes = pastes(&key, &self.typing.modifiers);
-        self.tell_key(pane, key.clone(), true, false);
+        if page.is_some() {
+            if pastes {
+                return self.paste_in_page(pane);
+            }
+            self.key_in_page(pane, &key);
+        } else {
+            self.typing.held.insert(code, pane);
+            if let Some(open) = self.panes.get_mut(&pane) {
+                open.acted();
+            }
+            self.tell_key(pane, key.clone(), true, false);
+        }
         if pastes {
             self.paste(pane, Kept::Clipboard);
         } else if repeats && let Some((delay, every)) = self.desk.repeats() {
@@ -353,8 +368,12 @@ impl Service {
         let (pane, key) = (repeat.pane, repeat.key.clone());
         if let Some(open) = self.panes.get_mut(&pane) {
             open.acted();
+            self.tell_key(pane, key, true, true);
+        } else if self.focused() != Some(pane) {
+            self.typing.repeat = None;
+        } else if key.name != "Enter" {
+            self.key_in_page(pane, &key);
         }
-        self.tell_key(pane, key, true, true);
     }
 
     fn on_shortcut(&mut self, shortcut: Shortcut) {
@@ -368,7 +387,7 @@ impl Service {
         let (next, numbers) = (it.active + 1, it.tabs.iter().map(|tab| tab.number));
         let numbers: Vec<_> = numbers.collect();
         match shortcut {
-            Shortcut::NewTab => self.open_page(Place::Tab(window, next)),
+            Shortcut::NewTab => _ = self.open_page(Place::Tab(window, next)),
             Shortcut::CloseTab => self.close_tab(tab),
             Shortcut::Tab(step) => self.layout.next_tab(step),
             Shortcut::TabAt(at) => {
@@ -376,10 +395,10 @@ impl Service {
                     self.layout.show_tab(*tab);
                 }
             }
-            Shortcut::NewWindow => self.open_page(Place::NewWindow),
+            Shortcut::NewWindow => _ = self.open_page(Place::NewWindow),
             Shortcut::ClosePane => self.close_pane(pane),
             Shortcut::Fullscreen => self.toggle_fullscreen(pane),
-            Shortcut::Split(side) => self.open_page(Place::Beside(pane, side)),
+            Shortcut::Split(side) => _ = self.open_page(Place::Beside(pane, side)),
             Shortcut::Focus(side) => _ = self.layout.focus_side(side),
             Shortcut::Nothing => {}
         }
@@ -414,13 +433,59 @@ impl Service {
                 purpose: purpose.clone(),
             })
         });
+        let (pane, place) = match place {
+            Some(_) => (pane, place),
+            None => self.field_place().unzip(),
+        };
         let writes_in = pane.filter(|_| place.is_some());
         let is_same = writes_in == self.typing.writes_in;
         self.typing.writes_in = writes_in;
         self.desk.set_text_place(place, is_same);
     }
 
+    /// Where the user writes on one of our own pages.
+    fn field_place(&self) -> Option<(PaneNo, TextPlace)> {
+        let pane = self.focused()?;
+        let page = self.pages.get(&pane)?;
+        let is_field = |line: &chrome::Line| matches!(line.look, chrome::Look::Field { .. });
+        let line = page.lines.iter().position(is_field)?;
+        let screen = self.screens.get(&self.layout.find(pane)?.0)?;
+        let mut panes = screen.places.panes.iter();
+        let content = panes.find(|it| it.pane == pane)?.content;
+        let line = chrome::line_place((content.width, content.height), page.first, line);
+        let field = chrome::field_place(&line);
+        let is_visible = line.y >= 0 && line.y + line.height <= content.height;
+        let place = TextPlace {
+            window: screen.id,
+            area: Area {
+                x: content.x + field.x0 as i32,
+                y: content.y + field.y0 as i32,
+                width: (field.width() as i32).max(1),
+                height: (field.height() as i32).max(1),
+            },
+            purpose: Purpose::Text,
+        };
+        is_visible.then_some((pane, place))
+    }
+
+    fn compose_page(&mut self, pane: PaneNo, steps: Vec<ComposeStep>) {
+        for step in steps {
+            match step {
+                ComposeStep::Preedit { text, .. } => self.compose_in_page(pane, &text),
+                ComposeStep::Commit { text } => self.write_in_page(pane, &text),
+            }
+        }
+    }
+
     pub(crate) fn on_compose(&mut self, steps: Vec<ComposeStep>) {
+        if let Some(pane) = self.typing.writes_in
+            && self.pages.contains_key(&pane)
+        {
+            if self.focused() == Some(pane) {
+                self.compose_page(pane, steps);
+            }
+            return;
+        }
         let pane = self
             .typing
             .writes_in
@@ -468,6 +533,34 @@ impl Service {
         }
     }
 
+    /// Only text goes into our own pages.
+    fn paste_in_page(&mut self, pane: PaneNo) {
+        if let Some(own) = self.desk.own_content() {
+            let own = self.typing.contents.get(&own);
+            if let Some(text) = own.and_then(text_of) {
+                self.write_in_page(pane, &text);
+            }
+            return;
+        }
+        let kinds = self.desk.kept(Kept::Clipboard);
+        let best = carry::best(kinds).map(|at| kinds[at].clone());
+        let (Some(kind), Ok((read, write))) =
+            (best.filter(|kind| carry::is_text(kind)), carry::pipe())
+        else {
+            return;
+        };
+        self.desk.receive(Kept::Clipboard, &kind, &write);
+        let name = carry::name(&kind).to_owned();
+        self.typing.carrier.receive(Why::Write(pane), name, read);
+    }
+
+    /// From now on, other programs can paste this.
+    pub(crate) fn copy_content(&mut self, content: Content) {
+        let number = self.typing.number();
+        self.desk.copy(number, &content.kinds);
+        self.typing.contents.insert(number, content);
+    }
+
     /// Something was read or copied, or could not be.
     pub(crate) fn on_arrived(&mut self) {
         for ready in std::mem::take(&mut self.typing.ready) {
@@ -507,9 +600,12 @@ impl Service {
             }
             Why::Copy(_) => {
                 if let Some(content) = content {
-                    let number = self.typing.number();
-                    self.desk.copy(number, &content.kinds);
-                    self.typing.contents.insert(number, content);
+                    self.copy_content(content);
+                }
+            }
+            Why::Write(pane) => {
+                if let Some(text) = content.as_ref().and_then(text_of) {
+                    self.write_in_page(pane, &text);
                 }
             }
             Why::Carry(pane) => {
@@ -637,6 +733,13 @@ impl Service {
             self.arrived(Arrived { why, content: None });
         }
     }
+}
+
+/// Links and names are short.
+fn text_of(content: &Content) -> Option<String> {
+    let is_text = content.kinds.iter().any(|kind| carry::is_text(kind));
+    let bytes = carry::bytes(content, 64 * 1024).ok()?;
+    is_text.then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn pasted(content: &Content) -> Option<Event> {

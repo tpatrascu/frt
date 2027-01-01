@@ -606,8 +606,8 @@ fn the_user_takes_a_right_away_and_lets_an_app_ask_again() {
         thread::sleep(SILENCE);
     };
     thread::sleep(SILENCE);
-    // "Apps", "Reports", "More", "Settings"
-    click(3);
+    // "Apps", "Reports", "More", "Spaces", "Settings"
+    click(4);
     setup
         .desktop
         .until("no settings", |it| it.titles() == ["Settings"]);

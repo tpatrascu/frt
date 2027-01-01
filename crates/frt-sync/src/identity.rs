@@ -1,4 +1,4 @@
-//! Identity certificates, 6-digit SAS pairing code, and one-time space invitations.
+//! Identity certificates and one-time space invitations.
 //!
 //! All structures have a single canonical little-endian byte encoding with exact length prefixes
 //! and zero trailing bytes.
@@ -9,8 +9,8 @@ use crate::change::{Malformed, Reader, Writer};
 use crate::contact::{Address, MAX_ADDRESSES, read_addresses, write_addresses};
 use crate::crypto::{
     ConnectionKey, CryptoError, DOMAIN_CONNECTION_CERT, DOMAIN_DEVICE_CERT, DOMAIN_DEVICE_OWNER,
-    DOMAIN_INVITE_HASH, DOMAIN_INVITE_TEXT, DOMAIN_JOIN_REQUEST, DOMAIN_PAIRING_CODE, DeviceKey,
-    DeviceSecret, InviteSecret, PersonKey, PersonSecret, Signature, X25519Public, ct_eq_32,
+    DOMAIN_INVITE_HASH, DOMAIN_INVITE_TEXT, DOMAIN_JOIN_REQUEST, DeviceKey, DeviceSecret,
+    InviteSecret, PersonKey, PersonSecret, Signature, X25519Public, ct_eq_32,
     validate_ed25519_public, validate_x25519_public,
 };
 use crate::names::PersonCard;
@@ -188,34 +188,6 @@ impl ConnectionCert {
     }
 }
 
-/// 6-digit decimal SAS pairing code shown on both devices when adding a new device.
-///
-/// Uses rejection sampling over BLAKE3 XOF so all 1,000,000 codes are uniformly distributed.
-pub fn pairing_code(person: PersonKey, new_device: DeviceKey, nonce: &[u8; 32]) -> [u8; 6] {
-    let mut hasher = Hasher::new_derive_key(DOMAIN_PAIRING_CODE);
-    hasher.update(&person.0);
-    hasher.update(&new_device.0);
-    hasher.update(nonce);
-    let mut xof = hasher.finalize_xof();
-    // Largest multiple of 1_000_000 below 2^32 is 4_294_000_000.
-    const LIMIT: u32 = 4_294_000_000;
-    let value = loop {
-        let mut buf = [0u8; 4];
-        xof.fill(&mut buf);
-        let raw = u32::from_le_bytes(buf);
-        if raw < LIMIT {
-            break raw % 1_000_000;
-        }
-    };
-    let mut digits = [b'0'; 6];
-    let mut n = value;
-    for slot in digits.iter_mut().rev() {
-        *slot = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    digits
-}
-
 /// Hash of an invitation secret stored in `frt_invites` and used as the keyed BLAKE3 MAC key.
 pub fn invite_secret_hash(secret: &InviteSecret) -> Hash {
     Hash(blake3::derive_key(DOMAIN_INVITE_HASH, secret.as_bytes()))
@@ -322,34 +294,42 @@ impl Invitation {
         Ok(invitation)
     }
 
-    /// For sending it as text: base32 (RFC 4648, small letters, no padding) of the encoding with a
-    /// checksum behind it.
     pub fn to_text(&self) -> Result<String, Malformed> {
-        let mut bytes = self.encode()?;
-        let checksum = checksum(&bytes);
-        bytes.extend_from_slice(&checksum);
-        Ok(to_base32(&bytes))
+        Ok(to_text(DOMAIN_INVITE_TEXT, self.encode()?))
     }
 
-    /// Capital letters and white space anywhere make no difference, because programs that pass the
-    /// text on can add both.
     pub fn from_text(text: &str) -> Result<Self, Malformed> {
         if text.len() > MAX_INVITATION_TEXT_BYTES {
             return Err(Malformed::TooLarge);
         }
-        let bytes = from_base32(text)?;
-        let (bytes, sum) = bytes
-            .split_last_chunk::<CHECKSUM_BYTES>()
-            .ok_or(Malformed::Truncated)?;
-        if *sum != checksum(bytes) {
-            return Err(Malformed::WrongChecksum);
-        }
-        Self::decode(bytes)
+        Self::decode(&from_text(DOMAIN_INVITE_TEXT, text)?)
     }
 }
 
-fn checksum(bytes: &[u8]) -> [u8; CHECKSUM_BYTES] {
-    let hash = blake3::derive_key(DOMAIN_INVITE_TEXT, bytes);
+/// For sending something as text: base32 (RFC 4648, small letters, no padding) of its bytes with a
+/// checksum behind them.
+pub(crate) fn to_text(domain: &str, mut bytes: Vec<u8>) -> String {
+    let checksum = checksum(domain, &bytes);
+    bytes.extend_from_slice(&checksum);
+    to_base32(&bytes)
+}
+
+/// Capital letters and white space anywhere make no difference, because programs that pass the text on
+/// can add both.
+pub(crate) fn from_text(domain: &str, text: &str) -> Result<Vec<u8>, Malformed> {
+    let mut bytes = from_base32(text)?;
+    let (content, sum) = bytes
+        .split_last_chunk::<CHECKSUM_BYTES>()
+        .ok_or(Malformed::Truncated)?;
+    if *sum != checksum(domain, content) {
+        return Err(Malformed::WrongChecksum);
+    }
+    bytes.truncate(bytes.len() - CHECKSUM_BYTES);
+    Ok(bytes)
+}
+
+fn checksum(domain: &str, bytes: &[u8]) -> [u8; CHECKSUM_BYTES] {
+    let hash = blake3::derive_key(domain, bytes);
     std::array::from_fn(|i| hash[i])
 }
 
@@ -687,21 +667,6 @@ mod tests {
         let mut bad_conn = ccert.clone();
         bad_conn.connection = ConnectionSecret::from_seed([99; 32]).public();
         assert_eq!(bad_conn.verify(), Err(CryptoError::InvalidSignature));
-    }
-
-    #[test]
-    fn pairing_code_is_six_ascii_digits_and_sensitive_to_all_inputs() {
-        let p = PersonSecret::from_seed([10; 32]).public();
-        let d = DeviceSecret::from_seed([20; 32]).public();
-        let n1 = [0xaa; 32];
-        let n2 = [0xab; 32];
-
-        let code = pairing_code(p, d, &n1);
-        assert!(code.iter().all(u8::is_ascii_digit));
-        assert_eq!(code, pairing_code(p, d, &n1));
-        assert_ne!(code, pairing_code(p, d, &n2));
-        let d2 = DeviceSecret::from_seed([21; 32]).public();
-        assert_ne!(code, pairing_code(p, d2, &n1));
     }
 
     #[test]

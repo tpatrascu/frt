@@ -20,9 +20,13 @@ use stores::{BEGIN_MS, SPACE, World, insert, key_of, note, person};
 const OTHER: u64 = 8;
 
 fn invite(world: &World, by: usize, role: Role) -> Invitation {
+    invite_to(world, by, SPACE, role)
+}
+
+fn invite_to(world: &World, by: usize, space: u64, role: Role) -> Invitation {
     let new = NewInvitation {
         space_name: "Family".into(),
-        role,
+        role: Some(role),
         expires: BEGIN_MS / 1_000 + 3_600,
         database: SpaceDatabase {
             publisher: [1; 32],
@@ -34,7 +38,7 @@ fn invite(world: &World, by: usize, role: Role) -> Invitation {
         connection: ConnectionSecret::from_seed([3; 32]).public(),
         addresses: Vec::new(),
     };
-    world.store(by).invite(SPACE, new).unwrap()
+    world.store(by).invite(space, new).unwrap()
 }
 
 /// What a device has said about a space that it does not have.
@@ -637,4 +641,40 @@ fn whoever_joins_brings_a_name_and_gets_those_of_the_others() {
             assert_eq!(member.unwrap().name, Some(name(text)), "device {at}");
         }
     }
+}
+
+/// A host answers one question at a time, and the service says whose turn it is. Whoever else asks then
+/// takes the turn away from that space, which would wait for a long time.
+#[test]
+fn only_the_space_that_has_its_turn_asks() {
+    let mut world = World::empty(2);
+    (0..2).for_each(|at| can_be_reached(&world, at));
+    for space in [SPACE, OTHER] {
+        world.store(0).create_space(space).unwrap();
+        let invited = invite_to(&world, 0, space, Role::Writer);
+        world.store(1).join(invited).unwrap();
+    }
+    // Nobody hears of it by this alone.
+    world.links.insert((0, 1));
+    let mut asked = |turn: Option<u64>| {
+        let host = world.device(0);
+        match turn {
+            Some(space) => world.store(1).has_turn(host, space),
+            None => world.store(1).reached(host),
+        }
+        world.wait(1);
+        world.listen();
+        let letters = world.wire.drain(..).filter(|letter| letter.from == 1);
+        let asked = letters.filter_map(|letter| match letter.message() {
+            Message::JoinRequest(request) => Some(request.space),
+            _ => None,
+        });
+        asked.collect::<Vec<_>>()
+    };
+    assert_eq!(asked(Some(SPACE)), [SPACE]);
+    assert_eq!(asked(Some(OTHER)), [OTHER]);
+    // The host is there for another reason too, and that is nothing new.
+    assert_eq!(asked(None), []);
+    // The turn comes again if there was no answer.
+    assert_eq!(asked(Some(SPACE)), [SPACE]);
 }

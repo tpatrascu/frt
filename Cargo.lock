@@ -1494,6 +1494,7 @@ dependencies = [
  "frt-sync",
  "getrandom 0.4.4",
  "libc",
+ "png",
  "sqlparser",
  "zbus",
 ]
@@ -1628,6 +1629,7 @@ dependencies = [
  "libc",
  "masonry_core",
  "png",
+ "qrcodegen",
  "wayland-client",
  "wayland-protocols",
  "wayland-server",

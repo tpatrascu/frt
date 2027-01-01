@@ -324,15 +324,22 @@ impl Draft {
     }
 }
 
-/// What an owner decides when a device comes with an invitation.
-pub fn admitting(cert: &DeviceCert, role: Role, adds_member: bool) -> Vec<GovOp> {
+/// What whoever has made an invitation decides when a device comes with it. `None` if its person would
+/// be a new member without a role.
+pub fn admitting(cert: &DeviceCert, role: Option<Role>, adds_member: bool) -> Option<Vec<GovOp>> {
     let person = cert.person;
-    let member = adds_member.then_some(GovOp::AddMember { person, role });
+    let member = match (adds_member, role) {
+        (false, _) => None,
+        (true, Some(role)) => Some(GovOp::AddMember { person, role }),
+        (true, None) => return None,
+    };
     let device = GovOp::AddDevice { cert: cert.clone() };
-    member.into_iter().chain([device]).collect()
+    Some(member.into_iter().chain([device]).collect())
 }
 
-/// Look at a one-time [`JoinRequest`] on a device of `owner`.
+/// Look at a one-time [`JoinRequest`] on a device of `owner`, who has made the invitation. Without a
+/// role in it, only another device of the same person can come, and the person does not have to be an
+/// owner.
 ///
 /// An invitation admits at most one device even across crashes, because it is noted in the same
 /// transaction as the device itself. This device can ask again, because answers get lost and the
@@ -360,7 +367,12 @@ pub fn admission<T: Tx>(
         checkpoint: None,
     };
     let refused = Ok(Admission::Answer(Box::new(response(JoinStatus::Refused))));
-    if request.space != space || !tx.members()?.get(&owner).is_some_and(|r| r.is_owner()) {
+    let own = tx.members()?.get(&owner).copied();
+    let is_allowed = |role: Option<Role>| match role {
+        Some(_) => own.is_some_and(Role::is_owner),
+        None => own.is_some() && request.cert.person == owner,
+    };
+    if request.space != space {
         return refused;
     }
     // Checks certificate, signature of the device, and in constant time whether it knows the secret.
@@ -369,7 +381,7 @@ pub fn admission<T: Tx>(
     let matched = (invites.values())
         .filter(|inv| inv.is_open(now_secs) || inv.used_by == Some(device))
         .find(|inv| request.verify(&inv.secret_hash).is_ok());
-    let Some(&(mut invite)) = matched else {
+    let Some(&(mut invite)) = matched.filter(|invite| is_allowed(invite.role)) else {
         return refused;
     };
     // With the own decisions that the home has not confirmed yet.
@@ -384,7 +396,10 @@ pub fn admission<T: Tx>(
             return Ok(look);
         }
         let is_new = !expected.members.contains_key(&request.cert.person);
-        let ops = admitting(&request.cert, invite.role, is_new);
+        let Some(ops) = admitting(&request.cert, invite.role, is_new) else {
+            // The own removal is on its way.
+            return refused;
+        };
         invite.used_by = Some(device);
         return Ok(Admission::Admit(Box::new(Draft {
             space,

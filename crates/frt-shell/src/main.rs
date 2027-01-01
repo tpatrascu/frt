@@ -20,6 +20,10 @@ const LOST: u8 = 1;
 /// There is no desktop that it could work with, so starting it again does not help.
 const NO_DESKTOP: u8 = 3;
 
+unsafe extern "C" {
+    fn tzset();
+}
+
 fn main() -> ExitCode {
     let desk = match Desk::connect() {
         Ok(desk) => desk,
@@ -32,6 +36,9 @@ fn main() -> ExitCode {
         eprintln!("frt-shell is started by the broker of FRT");
         return ExitCode::from(NO_DESKTOP);
     };
+    // Later, it cannot read anymore which time it is here.
+    // SAFETY: no other thread changes the environment meanwhile.
+    unsafe { tzset() };
     if let Err(err) = frt_sandbox::apply_ui_sandbox() {
         eprintln!("frt-shell cannot lock itself, so it does not run: {err}");
         return ExitCode::from(NO_DESKTOP);

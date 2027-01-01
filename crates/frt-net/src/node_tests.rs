@@ -7,6 +7,7 @@ use frt_sync::contact::Contact;
 use frt_sync::crypto::{DeviceKey, DeviceSecret, Nonce, PersonSecret, Signature, SpaceTag};
 use frt_sync::envelope::Envelope;
 use frt_sync::message::{Changes, CopyId, MAX_MESSAGE_BYTES, Message, RemovedNotice, SnapshotPart};
+use frt_sync::pairing::MAX_PAIRING_BYTES;
 use iroh::Endpoint;
 use iroh::endpoint::VarInt;
 
@@ -443,9 +444,13 @@ impl Raw {
     }
 
     async fn connect(&self, to: u8, port: u16) -> Connection {
+        self.connect_as(to, port, ALPN).await
+    }
+
+    async fn connect_as(&self, to: u8, port: u16, alpn: &[u8]) -> Connection {
         let key = PublicKey::from_bytes(&connection_secret(to).public().0).unwrap();
         let to = EndpointAddr::from_parts(key, [TransportAddr::Ip(here(port))]);
-        self.endpoint.connect(to, ALPN).await.unwrap()
+        self.endpoint.connect(to, alpn).await.unwrap()
     }
 }
 
@@ -524,7 +529,7 @@ async fn a_store_that_takes_nothing_makes_the_sender_wait() {
                 assert_eq!((seen.held, waiting.len()), (MAX_MESSAGE_BYTES, 1));
                 node.taken(waiting.pop().unwrap(), DB).await;
             }
-            Event::Reached(_) => {}
+            Event::Reached(_) | Event::Turn(_) => {}
             event => panic!("{event:?}"),
         }
     }
@@ -737,7 +742,7 @@ async fn closing_waits_until_everything_was_read() {
                 b.taken(message, database).await;
             }
             Event::Lost(_) => break,
-            Event::Reached(_) => {}
+            Event::Reached(_) | Event::Turn(_) => {}
             event => panic!("{event:?}"),
         }
     }
@@ -799,4 +804,95 @@ async fn own_addresses_are_told_once_they_are_stable() {
     assert!(begin.elapsed() >= crate::addresses::FIRST);
     let more = timeout(Duration::from_secs(1), events.recv()).await;
     assert!(more.is_err(), "{more:?}");
+}
+
+const PROMISE: [u8; 32] = [7; 32];
+
+async fn pairing(events: &mut Events) -> PairingEvent {
+    match next(events).await {
+        Event::Pairing(event) => event,
+        event => panic!("{event:?}"),
+    }
+}
+
+fn anywhere() -> Vec<Address> {
+    vec![Address::new(Ipv4Addr::new(192, 0, 2, 1).into(), 9).unwrap()]
+}
+
+/// The new device is 1, and the old one is 2.
+async fn two_that_pair() -> ((Node, Events), (Node, Events), u16) {
+    let ports = [free_port(), free_port()];
+    let new = start(settings(1, ports[0], &[]), &[]).await;
+    let old = start(settings(2, ports[1], &[(1, ports[0])]), &[]).await;
+    (new, old, ports[0])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_that_do_not_know_each_other_talk_about_a_code() {
+    let ((new, mut new_events), (old, mut old_events), _) = two_that_pair().await;
+    new.wait_for_pair(PROMISE).await;
+    let key = |number| connection_secret(number).public();
+    old.pair(key(1), anywhere(), PROMISE).await;
+    // This waits for the connection.
+    old.say_to_pair(vec![1; MAX_PAIRING_BYTES]).await;
+    let reached = pairing(&mut old_events).await;
+    assert_eq!(reached, PairingEvent::Reached(key(1)));
+    let reached = pairing(&mut new_events).await;
+    assert_eq!(reached, PairingEvent::Reached(key(2)));
+    let heard = pairing(&mut new_events).await;
+    assert_eq!(heard, PairingEvent::Heard(vec![1; MAX_PAIRING_BYTES]));
+    new.say_to_pair(vec![2]).await;
+    let heard = pairing(&mut old_events).await;
+    assert_eq!(heard, PairingEvent::Heard(vec![2]));
+    // The last words arrive, although this side ends at once.
+    for number in 0..100 {
+        old.say_to_pair(vec![number]).await;
+    }
+    old.end_pair().await;
+    for number in 0..100 {
+        let heard = pairing(&mut new_events).await;
+        assert_eq!(heard, PairingEvent::Heard(vec![number]));
+    }
+    assert_eq!(pairing(&mut new_events).await, PairingEvent::Lost);
+    let more = timeout(Duration::from_millis(300), next(&mut old_events)).await;
+    assert!(more.is_err(), "{more:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_first_one_with_the_code_is_heard() {
+    let ((new, mut new_events), (old, mut old_events), port) = two_that_pair().await;
+    let key = |number| connection_secret(number).public();
+    // Nobody waits for it.
+    old.pair(key(1), anywhere(), PROMISE).await;
+    assert_eq!(pairing(&mut old_events).await, PairingEvent::Lost);
+
+    new.wait_for_pair(PROMISE).await;
+    old.pair(key(1), anywhere(), [8; 32]).await;
+    assert_eq!(pairing(&mut old_events).await, PairingEvent::Lost);
+    // Strangers that say nothing do not hold up anybody.
+    let raw = Raw::new(8).await;
+    let mut silent = Vec::new();
+    for _ in 0..3 {
+        silent.push(raw.connect_as(1, port, pairing::ALPN).await);
+    }
+    old.pair(key(1), anywhere(), PROMISE).await;
+    assert_eq!(
+        pairing(&mut old_events).await,
+        PairingEvent::Reached(key(1))
+    );
+    assert_eq!(
+        pairing(&mut new_events).await,
+        PairingEvent::Reached(key(2))
+    );
+    // Somebody else who knows the code as well.
+    let late = raw.connect_as(1, port, pairing::ALPN).await;
+    if let Ok(mut to) = late.open_uni().await {
+        let _ = to.write_all(&32u32.to_le_bytes()).await;
+        let _ = to.write_all(&PROMISE).await;
+    }
+    late.closed().await;
+    old.say_to_pair(vec![1]).await;
+    assert_eq!(pairing(&mut new_events).await, PairingEvent::Heard(vec![1]));
+    new.end_pair().await;
+    assert_eq!(pairing(&mut old_events).await, PairingEvent::Lost);
 }

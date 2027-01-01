@@ -476,6 +476,7 @@ So viewers and charts decide the design, and games use the same path. Compatibil
 | **Mouse pointer** | Chosen from a list of standard shapes | A fake pointer image could mislead clicks |
 | **Fonts** | Read-only memory from the UI service. The app can bring its own, which only it reads | No access to files |
 | **Fullscreen** | The user chooses it for any pane, in its title. An app that asks for it needs its own right. For 3 s, and whenever the pointer is at the upper edge, the UI service shows the name of the app and the way back | An app could imitate the desktop |
+| **Spaces, people and computers** | On pages of the UI service: the status of each space, inviting, joining, names, pairing and the network. The title of a pane has a short form of the status, and a click on it opens the page. Refused changes and a stopped space stay there until the user has read them. A name that people have chosen themselves is in “ ” until the user confirms it | The broker does what the user presses, and no app hears of it |
 | **Prompts, synchronization status** | Drawn by the UI service, outside the area of the app. A prompt hangs from the title bar, over the titles of all panes, and everything around it is dark. No app gets any input in this window meanwhile | An app could fake them otherwise |
 
 ## 8. Order of work

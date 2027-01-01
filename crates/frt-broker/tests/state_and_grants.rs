@@ -33,9 +33,9 @@ use frt_broker::proto::broker::{
 };
 use frt_broker::proto::store_control::{Call as StoreControlCall, Reply as StoreControlReply};
 use frt_broker::proto::{
-    AppLimits, AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, GivenName,
-    GrantChoices, GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp, NetworkRecord,
-    OwnName, PublisherRecord, StoreControlAddAppReply, StoredTableGrant,
+    AppLimits, AppRecord, BrokerRequestDatabaseReply, BrokerState, DatabaseRecord, DeviceName,
+    GivenName, GrantChoices, GrantObject, GrantRecord, GrantSource, GrantUntil, InstalledApp,
+    NetworkRecord, OwnName, PublisherRecord, StoreControlAddAppReply, StoredTableGrant,
 };
 use frt_broker::serve::{BrokerLoop, InitialBrokerState};
 use frt_broker::state::{
@@ -276,6 +276,10 @@ fn rich_sample_state() -> BrokerState {
         people: vec![GivenName {
             person: key32(30),
             name: "Bob".into(),
+        }],
+        devices: vec![DeviceName {
+            connection: key32(31),
+            name: "Laptop".into(),
         }],
         layout: Vec::new(),
     }

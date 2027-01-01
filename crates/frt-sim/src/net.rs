@@ -585,7 +585,11 @@ impl<D: Database> World<D> {
                 self.computers[c].messages.remove(&message);
             }
             Action::Start(_) => self.start_store(c),
-            Action::Reached(voice) => self.order(c, Order::Call(Call::Reached(voice.device))),
+            Action::Reached(voice) => {
+                let is_host = self.computers[c].links.is_host(voice);
+                let turn = is_host.then_some(voice.space);
+                self.order(c, Order::Call(Call::Reached(voice.device, turn)));
+            }
             Action::Lost(voice) => self.order(c, Order::Call(Call::Lost(voice.device))),
             Action::Refused(voice) => self.order(c, Order::Call(Call::Refused(voice.space))),
         }
@@ -922,7 +926,7 @@ impl<D: Database> World<D> {
     /// Something for the store from the service.
     fn order(&mut self, c: usize, order: Order) {
         let computer = &mut self.computers[c];
-        if let Order::Call(Call::Reached(device) | Call::Lost(device)) = &order {
+        if let Order::Call(Call::Reached(device, _) | Call::Lost(device)) = &order {
             computer.heard_of.remove(device);
         }
         computer.orders.push_back(order);
@@ -1035,7 +1039,7 @@ impl<D: Database> World<D> {
         let order = computer.orders.pop_front();
         match order {
             Some(Order::Call(call)) => {
-                if let Call::Reached(device) = &call {
+                if let Call::Reached(device, _) = &call {
                     computer.heard_of.insert(*device);
                 }
                 self.call(c, call)?;

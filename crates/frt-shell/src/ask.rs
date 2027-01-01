@@ -7,10 +7,12 @@ use std::thread;
 
 use frt_ipc::{AppChannel, HandleSet, ServiceHandle};
 
+use crate::layout::PaneNo;
 use crate::service::VERSION;
-use crate::shell_proto::shell::{Call, Client};
+use crate::shell_proto::shell::{Call, Client, Reply};
 use crate::shell_proto::{
-    AppInfo, Choice, GrantInfo, Path, Prompt, ShellAnswerReply, ShellPromptReply, ShellStartReply,
+    AppInfo, Choice, Computer, GrantInfo, MemberInfo, Path, Place, Prompt, ShellAnswerReply,
+    ShellPromptReply, ShellStartReply, SpaceInfo,
 };
 
 /// More installed apps than anybody has.
@@ -18,6 +20,8 @@ const MAX_APPS: usize = 1_000;
 /// Rights of one app, and ways for data.
 const MAX_GRANTS: usize = 1_000;
 const MAX_PATHS: usize = 1_000;
+const MAX_SPACES: usize = 10_000;
+const MAX_MEMBERS: usize = 10_000;
 /// Enough for all of them.
 const STREAM_BYTES: u32 = 1024 * 1024;
 
@@ -42,6 +46,18 @@ pub enum Question {
     },
     /// Nobody needs to know what comes of it.
     Tell(Call),
+    Spaces,
+    Places,
+    Computers,
+    /// For this visit of this page.
+    Members {
+        pane: PaneNo,
+        visit: u64,
+        database: Vec<u8>,
+        space: u64,
+    },
+    /// The same, for everything with a single answer.
+    Call(PaneNo, u64, Call),
 }
 
 pub enum Answer {
@@ -57,6 +73,11 @@ pub enum Answer {
     Grants(u64, Option<Vec<GrantInfo>>),
     /// And whether these are all.
     Paths(Vec<Path>, bool),
+    Spaces(Vec<SpaceInfo>),
+    Places(Vec<Place>),
+    Computers(Vec<Computer>),
+    Members(PaneNo, u64, Option<Vec<MemberInfo>>),
+    Reply(PaneNo, u64, Option<Box<Reply>>),
 }
 
 /// What comes of an answer to a question.
@@ -166,11 +187,39 @@ fn ask(channel: &AppChannel, question: Question) -> Option<Answer> {
             Err(_) => Some(Answer::Refused(app, "the broker does not answer".into())),
         },
         Question::Tell(call) => {
-            if let Ok((method, payload, _)) = call.encode(VERSION) {
-                let sent = channel.start_unary(method, payload, HandleSet::new());
-                _ = sent.map(|call| call.wait());
-            }
+            _ = call_for(channel, &call);
             None
         }
+        Question::Spaces => Some(Answer::Spaces(
+            all!(client.spaces(STREAM_BYTES), MAX_SPACES).0,
+        )),
+        Question::Places => Some(Answer::Places(
+            all!(client.places(STREAM_BYTES), MAX_SPACES).0,
+        )),
+        Question::Computers => Some(Answer::Computers(
+            all!(client.computers(STREAM_BYTES), MAX_SPACES).0,
+        )),
+        Question::Members {
+            pane,
+            visit,
+            database,
+            space,
+        } => {
+            let members = client.members(database, space, STREAM_BYTES);
+            let (members, is_complete) = all!(members, MAX_MEMBERS);
+            Some(Answer::Members(pane, visit, is_complete.then_some(members)))
+        }
+        Question::Call(pane, visit, call) => {
+            let reply = call_for(channel, &call).map(Box::new);
+            Some(Answer::Reply(pane, visit, reply))
+        }
     }
+}
+
+/// `None` if the broker has no answer.
+fn call_for(channel: &AppChannel, call: &Call) -> Option<Reply> {
+    let (method, payload, _) = call.encode(VERSION).ok()?;
+    let sent = channel.start_unary(method, payload, HandleSet::new());
+    let (payload, handles) = sent.ok()?.wait().ok()?;
+    Reply::decode(VERSION, method, &payload, handles).ok()
 }

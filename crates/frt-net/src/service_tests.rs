@@ -125,7 +125,7 @@ impl Broker {
                     return;
                 }
                 ToBroker::Addresses { .. } => {}
-                ToBroker::Failed { reason } => panic!("{reason}"),
+                other => panic!("{other:?}"),
             }
         }
     }
@@ -260,9 +260,13 @@ impl Store {
     }
 
     async fn reached(&mut self, other: u8) {
+        self.reached_for(other, None).await;
+    }
+
+    async fn reached_for(&mut self, other: u8, turn: Option<u64>) {
         let (id, call) = self.next().await;
         let device = device(other).public().0;
-        assert_eq!(call, StoreCall::Reached { device });
+        assert_eq!(call, StoreCall::Reached { device, turn });
         self.answer(id, StoreReply::Reached);
     }
 
@@ -481,7 +485,8 @@ async fn a_stranger_is_refused_without_a_message_and_then_answered() {
     };
 
     guest.is_invited().await;
-    guest.reached(1).await;
+    // It is its turn to ask.
+    guest.reached_for(1, Some(SPACE)).await;
     guest.send(1, &request).await;
     let asked =
         |(_, call)| matches!(call, StoreCall::Deliver { bytes, last: true } if bytes == request);

@@ -91,7 +91,8 @@ enum Order {
     Begin(u64, What, BTreeSet<DeviceKey>),
     /// Forget an invitation, whether it was for looking or joining.
     Stop(u64),
-    Reached(DeviceKey),
+    /// With the space that may ask it now, if only one may.
+    Reached(DeviceKey, Option<u64>),
     Lost(DeviceKey),
     Refused(u64),
     Message(u64, Box<WireMessage>),
@@ -221,11 +222,11 @@ impl Outsiders {
         Ok(())
     }
 
-    pub(crate) fn reached(&self, sync: &Arc<Exchange>, device: DeviceKey) {
+    pub(crate) fn reached(&self, sync: &Arc<Exchange>, device: DeviceKey, turn: Option<u64>) {
         self.wait_again(device);
         let mut shared = lock(&self.shared);
         shared.connected.insert(device);
-        self.push_if_any(sync, &mut shared, Order::Reached(device));
+        self.push_if_any(sync, &mut shared, Order::Reached(device, turn));
     }
 
     pub(crate) fn lost(&self, sync: &Arc<Exchange>, device: DeviceKey) {
@@ -408,10 +409,15 @@ fn handle(sync: &Arc<Exchange>, spaces: &mut BTreeMap<u64, Space>, order: Order)
                 end(sync, spaces, number, Stage::Gone);
             }
         }
-        Order::Reached(device) => {
+        Order::Reached(device, turn) => {
             for (&number, space) in spaces.iter_mut() {
-                if space.is_about(device) {
-                    space.connected.insert(device);
+                if turn.is_some_and(|turn| turn != number) || !space.is_about(device) {
+                    continue;
+                }
+                // Another space that it is in says nothing about this one. If this one asked again each
+                // time, the host would not hear the one whose turn it is.
+                let is_new = space.connected.insert(device);
+                if is_new || turn.is_some() || matches!(space.state, State::Leave { .. }) {
                     space.lose_acceptance();
                     space.ask(sync, number);
                 }

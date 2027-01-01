@@ -33,12 +33,37 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 
 | Event | What happens |
 | --- | --- |
-| **Add a device** | The new one shows a code, the old one scans it. Both show the same six digits. The person key signs the new device |
+| **Add a device** | The new one shows a code, the old one reads it. Both show the same six digits, and the user agrees on the old one ([below](#31-a-second-device)). Then the new one has the person key as well |
 | **Lose a device** | Any other device of the person removes it. All spaces get a new key ([section 4](#4-keys)) |
 | **Lose all devices** | An owner removes the old ones and invites the person again. Private spaces come back only from an encrypted backup, on a server or a USB disk, with the recovery code that the person has written down. Without the code, they are lost. Nobody else has a key |
 | **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change. If this happens unnoticed, for example because a disk lost its last commits, the [exchange](#51-one-rule-for-everything) detects it |
 
 **Invitation.** An owner creates a link or code with the space, their address and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
+
+### 3.1 A second device
+
+Built with [phase G of U2](../plans/ui_u2_results.md#g--status-invitations-names-pairing).
+
+```text
+old                                                 new
+     Hello: its person, its number               ->
+     <-  Reveal: its number, a key to encrypt for
+         both show six digits, and the user compares them on the old device
+     Gift: the key of the person, encrypted      ->
+     <-  Taken
+     Space: an invitation to each space, sealed  ->
+     End                                         ->
+```
+
+- **The code of the new device is no secret.** It has the addresses, the connection key, and a promise: the hash of the number and the key that it reveals later. So neither side can choose its number after it has seen the other one.
+- **The digits are made from both numbers, both connection keys, the person, and the key for encrypting.** Somebody in between who exchanges keys gets other digits, except once in a million. A code is good for one attempt and for 15 minutes, because each attempt would be another chance.
+- **Only the user of the old device agrees.** Before that, nothing secret leaves it. The new device takes only the key of the person in its digits.
+- **The sync services only carry the messages.** They can read nothing behind the digits.
+- **The new device gets an invitation without a role to each space.** It works only for the same person, and then the device joins as usual. If an app is missing, its invitations wait for it. If one of the devices later has more spaces, pairing again brings them.
+- **A computer with spaces of another person is refused,** because its devices are members there.
+- **A new device does not ask its own user.** Whoever exchanges its code could make it one of theirs. It is still empty then, and the digits on the two devices of the user are never the same.
+
+### 3.2 Names
 
 **Names (Y4).** People choose their own name. It travels as a card that is signed with the key of the person, and the card with the highest number counts. A name is only a claim, so each user can give another person a different one, which only this user sees and which counts more. An owner names the space, with an entry in the log.
 
@@ -355,7 +380,9 @@ Importing in **5,000-row portions** (small tables first) keeps concurrent writes
 
 **A new member is known only after it has said how to reach it.** Until then, it comes with its invitation again on each new connection. The other way round, the device that has invited it stays its host until its contact is here. If that device is removed before it has told anybody how to reach the new member, nobody recognizes the new member, and its changes stay on its own device. Nothing solves this yet.
 
-**If the owner who invites is not the home,** the invitation counts only after the home has confirmed the new device. Until then the joiner is told to wait, and asks again. The same device can ask as often as it wants, and always gets the current key.
+**If the owner who invites is not the home,** the invitation counts only after the home has confirmed the new device. Until then the joiner is told to wait, and asks again: after 2, 4, 8 and 16 s, because the home often decides at once, and then every 30 s. The same device can ask as often as it wants, and always gets the current key.
+
+**Several spaces of one host ask one after the other.** A host hears one question on a connection at a time. So the service tells the store which space has its turn, and only this one asks.
 
 **Removing.** An owner removes a person or a device with a signed entry in the log, which begins a new epoch. **Members remove their own devices without an owner,** for example a stolen laptop. The home and its person cannot be removed before the home has moved. Each removed device is told with a signed `RemovedNotice`, but only after the home has confirmed the removal: the home can still refuse it. The others delete the contact of the removed device, and whoever has its notice keeps only its connection key, to recognize it when it comes. The removed device deletes the space's rows in 5,000-row portions (leaving other spaces intact) when it learns about it. It could refuse, so local deletion is tidiness while epoch rotation and membership checks enforce protection.
 

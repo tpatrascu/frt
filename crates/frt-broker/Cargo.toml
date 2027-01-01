@@ -22,3 +22,6 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 
 [build-dependencies]
 frt-ipc-gen.workspace = true
+
+[dev-dependencies]
+png = "0.18"

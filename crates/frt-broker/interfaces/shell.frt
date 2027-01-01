@@ -130,6 +130,118 @@ record GrantInfo {
     spaces: [SpaceName]?,
 }
 
+union Role {
+    Reader,
+    // Can also read.
+    Writer,
+    // Can do everything, also invite others.
+    Owner,
+}
+
+// The last one in a space that was heard of: who, and when.
+record Contact {
+    who: PersonName,
+    // Another computer of this user.
+    is_me: bool,
+    is_connected: bool,
+    at_ms: u64?,
+}
+
+record SpaceStatus {
+    // Changes that are only on this computer.
+    waiting: u64,
+    // Changes that were refused, and that the user has not seen yet.
+    refused: u32,
+    // Why nothing goes on here, if the user has not seen it yet.
+    stopped: text?,
+    contact: Contact?,
+}
+
+union SpaceWay {
+    Here,
+    // Somebody has removed this computer.
+    Removed,
+    // The space is not here yet. It waits for the computer that has invited.
+    Asking,
+    // That one was reached, and waits for the home of the space.
+    WaitingForHome,
+    Copying(done: u64, total: u64),
+    Refused,
+    Leaving,
+    // It is on another computer of the user, and the app for it is missing here.
+    NeedsApp(app: text, version: u64),
+}
+
+record SpaceInfo {
+    // Empty if it has no place here yet.
+    database: bytes,
+    name: SpaceName,
+    // The app that the space belongs to.
+    app: text,
+    // The apps that may see it.
+    apps: [u64],
+    way: SpaceWay,
+    // Of this user.
+    role: Role?,
+    members: u32,
+    // Whose computer decides the order of all changes. None if the store has not said yet.
+    home: PersonName?,
+    is_home: bool,
+    // None if the store has not said anything since the broker has started.
+    status: SpaceStatus?,
+}
+
+record MemberInfo {
+    person: PersonName,
+    role: Role,
+    is_me: bool,
+    devices: u32,
+    is_connected: bool,
+    last_contact_ms: u64?,
+}
+
+// Where a space can be made.
+record Place {
+    database: bytes,
+    name: text,
+    app: text,
+}
+
+record Computer {
+    // The key of its connections.
+    connection: bytes,
+    name: text?,
+    is_here: bool,
+    is_connected: bool,
+    last_contact_ms: u64?,
+    spaces: u32,
+}
+
+// A computer could not be removed from this space.
+record KeptIn {
+    space: SpaceName,
+    // Because it is the home. Otherwise it may work later.
+    is_home: bool,
+}
+
+record Network {
+    // Show this computer to others in the same network.
+    announces: bool,
+    // Where others reach it from outside, if the user has entered something.
+    address: text?,
+}
+
+union Nameable {
+    // What the user is called, everywhere.
+    Me,
+    // Only for this user.
+    Person(key: bytes),
+    // For all members.
+    Space(database: bytes, space: u64),
+    // Only for this user.
+    Computer(connection: bytes),
+}
+
 interface Shell @1 {
     // At most one prompt is open. It stays the same until it is answered or gone.
     Prompt() -> Open(prompt: Prompt) | None
@@ -158,6 +270,56 @@ interface Shell @1 {
     SetLayout(layout: bytes)
     // So that a dialog of another program can be attached to the window.
     WindowHandle(handle: text)
+
+    // With the spaces that are on their way. This starts no store.
+    Spaces() -> stream SpaceInfo
+    // Who is in this space. Starts its store.
+    Members(database: bytes, space: u64) -> stream MemberInfo
+    // The user has read what went wrong there.
+    Seen(database: bytes, space: u64)
+    Places() -> stream Place
+    NewSpace(database: bytes, name: text) -> Ok | Failed(reason: text)
+    Me() -> text?
+    // Without a name, the given one is forgotten.
+    SetName(what: Nameable, name: text?) -> Ok | Failed(reason: text)
+
+    // The user has read what an invitation would make possible if `agreed`. Otherwise it is asked first
+    // whenever there is something.
+    Invite(database: bytes, space: u64, role: Role, agreed: bool)
+        -> Invited(text: text, expires: u64)
+         | Ask(paths: [Path], more: u32, may_miss_paths: bool)
+         | Failed(reason: text)
+    IsUsed(invitation: text) -> bool
+    // The first call asks for the preview. After StatusChanged, the same call says what has come.
+    Look(invitation: text)
+        -> Asking(owner: PersonName)
+         | Preview(name: text, app: text, owner: PersonName, members: u32, rows: u64)
+         | Refused
+         | Cannot(reason: text)
+    StopLooking(invitation: text)
+    Join(invitation: text) -> Ok | Failed(reason: text)
+    Leave(database: bytes, space: u64) -> Ok | Failed(reason: text)
+
+    Computers() -> stream Computer
+    RemoveComputer(connection: bytes) -> Removed(spaces: u32, kept: [KeptIn]) | Failed(reason: text)
+    // Shows a code on a new computer. Ends a pairing that was there before.
+    PairingCode() -> Ok | Failed(reason: text)
+    // The code of the new computer, entered on the old one.
+    PairWith(code: text) -> Ok | Failed(reason: text)
+    Pairing()
+        -> None
+         | Waiting(code: text)
+         | Connecting
+         | Compare(digits: text, is_old: bool)
+         | Giving
+         | Done(spaces: u32)
+         | Failed(reason: text)
+    // Only on the old computer.
+    AgreeToPair(same: bool) -> Ok | Failed(reason: text)
+    StopPairing()
+
+    Network() -> Network
+    SetNetwork(network: Network) -> Ok | Failed(reason: text)
 
     event PromptsChanged() @coalesce
     // The app has the other end of the channel, which is a `Pane` that the UI service serves.

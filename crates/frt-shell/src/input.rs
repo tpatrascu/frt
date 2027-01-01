@@ -526,7 +526,7 @@ impl Service {
             Spot::CloseTab(tab) => self.close_tab(tab),
             Spot::NewTab => {
                 let at = self.layout.window(window).map_or(0, |it| it.active + 1);
-                self.open_page(Place::Tab(window, at));
+                _ = self.open_page(Place::Tab(window, at));
             }
             Spot::Minimize => {
                 if let Some(screen) = self.screens.get(&window) {
@@ -537,6 +537,7 @@ impl Service {
             Spot::Close => self.close_window(window),
             Spot::ClosePane(pane) => self.close_pane(pane),
             Spot::FullPane(pane) => self.toggle_fullscreen(pane),
+            Spot::Status(pane) => self.open_status(pane),
             Spot::Banner => self.layout.leave_fullscreen(window),
             Spot::Prompt(Some(control)) => self.press_prompt(control),
             Spot::Line(pane, line) => {

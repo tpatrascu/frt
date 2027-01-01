@@ -466,10 +466,13 @@ impl Memory {
         self.disk.spaces.keys().copied().collect()
     }
 
-    fn reached(&mut self, device: DeviceKey) {
-        self.run().connected.insert(device);
+    fn reached(&mut self, device: DeviceKey, turn: Option<u64>) {
+        let is_new = self.run().connected.insert(device);
         for space in self.run().away.keys().copied().collect::<Vec<_>>() {
-            if self.is_about(space, device) {
+            // Another space that it is in says nothing about this one.
+            let leaves = matches!(self.disk.outside.get(&space), Some(Outside::Leaving(_)));
+            let may_ask = turn.map_or(is_new || leaves, |turn| turn == space);
+            if may_ask && self.is_about(space, device) {
                 let away = self.run().away.get_mut(&space).expect("just seen");
                 away.is_accepted = false;
                 self.ask(space);
@@ -1170,7 +1173,7 @@ impl Memory {
                     self.renew_contact(space);
                 }
             }
-            Call::Reached(device) => self.reached(device),
+            Call::Reached(device, turn) => self.reached(device, turn),
             Call::Lost(device) => self.lost(device),
             Call::Refused(space) => self.refused(space),
             Call::Deliver(bytes) => return Ok(self.deliver(&bytes)),

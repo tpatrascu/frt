@@ -67,7 +67,7 @@ impl Home {
             let sample = invitation();
             let new = NewInvitation {
                 space_name: "S".into(),
-                role: Role::Writer,
+                role: Some(Role::Writer),
                 expires: NOW + INVITATION_SECS,
                 database: sample.database,
                 connection: sample.connection,

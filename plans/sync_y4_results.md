@@ -79,7 +79,7 @@ Belongs to the [plan](sync_y4_plan.md). Each phase adds a section.
 
 - The 200,000 runs in memory and the 10,000 with fdb (`--test net`). Only the user starts them.
 - **Names that only look the same:** a Cyrillic `а` instead of a Latin `a` is another name here. Names that people give themselves are therefore in quotation marks.
-- Entering and showing names is phase G of [U2](ui_u2_plan.md).
+- Entering and showing names is [built in phase G of U2](ui_u2_results.md#g--status-invitations-names-pairing).
 
 ### Verification (B)
 

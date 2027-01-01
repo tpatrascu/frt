@@ -22,6 +22,9 @@ const MAX_FAILURES: u32 = 8;
 const CHANNEL_PAUSE: Duration = Duration::from_secs(1);
 /// More members of a space are not kept.
 const MAX_MEMBERS: usize = 65_536;
+/// So long can two devices take to become a pair. Without an end, a code that the user has forgotten
+/// would keep the service running.
+const PAIRING: Duration = Duration::from_secs(15 * 60);
 /// Longer than anybody waits.
 const FAR: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 
@@ -39,6 +42,45 @@ pub(crate) struct Power {
     pub battery: bool,
     /// The user sees an app that uses a shared space.
     pub visible: bool,
+}
+
+/// What the worker wants from the connection with another device of the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PairOrder {
+    /// Wait for somebody who knows this promise.
+    Wait([u8; 32]),
+    With {
+        connection: [u8; 32],
+        addresses: Vec<String>,
+        promise: [u8; 32],
+    },
+    Say(Vec<u8>),
+    End,
+}
+
+/// What it hears about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PairNews {
+    /// The device with this key is there.
+    Reached([u8; 32]),
+    Heard(Vec<u8>),
+    /// Nothing more comes.
+    Lost,
+}
+
+/// How far the service is with it.
+enum PairStage {
+    /// It does not run yet.
+    Waiting(PairOrder),
+    /// It has the call with this number. What it says before the answer belongs to an earlier talk.
+    Begun(u32),
+    Open,
+}
+
+struct Pair {
+    number: u64,
+    stage: PairStage,
+    until: Instant,
 }
 
 struct Channel {
@@ -76,6 +118,7 @@ pub(super) struct Sync {
     recheck: Option<Instant>,
     /// Lists of members of which more is to come.
     partial: HashMap<(DatabaseId, u64), Vec<MemberRecord>>,
+    pair: Option<Pair>,
     /// What each running store knows about whether somebody sees its apps.
     visible: HashMap<u64, bool>,
 }
@@ -97,6 +140,7 @@ impl Sync {
             // Look at the list at the start.
             recheck: Some(Instant::now()),
             partial: HashMap::new(),
+            pair: None,
             visible: HashMap::new(),
         }
     }
@@ -113,6 +157,7 @@ impl Sync {
         let asking = self.asking.iter().map(|(until, _)| *until);
         let channel = self.channel.as_ref();
         let own = [
+            self.pair.as_ref().map(|pair| pair.until),
             self.life.next_due(),
             self.recheck,
             channel.and_then(|channel| channel.until),
@@ -151,7 +196,7 @@ impl Loop {
             (spaces.shared(now_secs), spaces.next_end(now_secs))
         };
         sync.recheck = next_end.map(|end| now + Duration::from_secs(end - now_secs));
-        let wanted = !shared.is_empty() || !sync.asking.is_empty();
+        let wanted = !shared.is_empty() || !sync.asking.is_empty() || sync.pair.is_some();
         let actions = sync.life.want(wanted, now);
         self.act_sync(actions);
         self.greet(now);
@@ -197,6 +242,12 @@ impl Loop {
     }
 
     pub(super) fn tick_sync(&mut self, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        if let Some(pair) = sync.pair.take_if(|pair| pair.until <= now) {
+            self.end_pair(&pair, now);
+        }
         let Some(sync) = &mut self.sync else {
             return;
         };
@@ -285,10 +336,9 @@ impl Loop {
             && flush_store_channel(self.ep, run, store)
     }
 
-    fn call_sync(&mut self, call: Call) {
-        let Some(channel) = self.sync.as_mut().and_then(|sync| sync.channel.as_mut()) else {
-            return;
-        };
+    /// Returns the number of the call, if the service has got it.
+    fn call_sync(&mut self, call: Call) -> Option<u32> {
+        let channel = (self.sync.as_mut()).and_then(|sync| sync.channel.as_mut())?;
         let sent = call.encode(1).ok().and_then(|(method, bytes, handles)| {
             let id = channel.state.start_call(method, false, 0, &bytes, handles);
             id.ok().map(|id| (method, id))
@@ -299,7 +349,91 @@ impl Loop {
         if sent.is_none() || !flush(self.ep, channel) {
             let run = channel.run;
             self.close(Who::Sync(run));
+            return None;
         }
+        sent.map(|(_, id)| id)
+    }
+
+    pub(super) fn pair(&mut self, number: u64, order: PairOrder) {
+        let now = Instant::now();
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let is_current = sync.pair.as_ref().is_some_and(|pair| pair.number == number);
+        match order {
+            PairOrder::Wait(_) | PairOrder::With { .. } => {
+                sync.pair = Some(Pair {
+                    number,
+                    stage: PairStage::Waiting(order),
+                    until: now + PAIRING,
+                });
+                self.begin_pair();
+                self.sync_changed(now);
+            }
+            PairOrder::Say(message) if is_current => {
+                self.call_sync(Call::PairSay { message });
+            }
+            PairOrder::End if is_current => {
+                sync.pair = None;
+                self.call_sync(Call::PairEnd);
+                self.sync_changed(now);
+            }
+            // The worker has not heard yet that it is over.
+            PairOrder::Say(_) | PairOrder::End => {}
+        }
+    }
+
+    /// If the service runs, and has not been told yet.
+    fn begin_pair(&mut self) {
+        let Some(sync) = self.sync.as_ref().filter(|sync| sync.is_ready()) else {
+            return;
+        };
+        let Some(PairStage::Waiting(order)) = sync.pair.as_ref().map(|pair| &pair.stage) else {
+            return;
+        };
+        let call = match order.clone() {
+            PairOrder::Wait(promise) => Call::PairWait { promise },
+            PairOrder::With {
+                connection,
+                addresses,
+                promise,
+            } => Call::PairWith {
+                connection,
+                addresses,
+                promise,
+            },
+            PairOrder::Say(_) | PairOrder::End => return,
+        };
+        if let Some(id) = self.call_sync(call)
+            && let Some(pair) = self.sync.as_mut().and_then(|sync| sync.pair.as_mut())
+        {
+            pair.stage = PairStage::Begun(id);
+        }
+    }
+
+    fn end_pair(&mut self, pair: &Pair, now: Instant) {
+        self.tell(Work::Pair {
+            number: pair.number,
+            news: PairNews::Lost,
+        });
+        self.call_sync(Call::PairEnd);
+        self.sync_changed(now);
+    }
+
+    fn pair_says(&mut self, news: PairNews, now: Instant) {
+        let Some(sync) = &mut self.sync else {
+            return;
+        };
+        let Some(pair) = (sync.pair.as_ref()).filter(|it| matches!(it.stage, PairStage::Open))
+        else {
+            return;
+        };
+        let number = pair.number;
+        if news == PairNews::Lost {
+            sync.pair = None;
+            self.sync_changed(now);
+        }
+        self.tell(Work::Pair { number, news });
     }
 
     fn configure_sync(&mut self) {
@@ -393,6 +527,8 @@ impl Loop {
                             }
                             _ => return false,
                         }
+                    } else {
+                        self.sync_pair_begun(call_id);
                     }
                 }
                 Incoming::Event(ProtocolEvent::Event {
@@ -424,6 +560,17 @@ impl Loop {
             let actions = sync.life.ready(run, now);
             self.act_sync(actions);
             self.greet(now);
+            self.begin_pair();
+        }
+    }
+
+    /// The service has answered this call, which may have been the beginning of a pair.
+    fn sync_pair_begun(&mut self, call: u32) {
+        let pair = self.sync.as_mut().and_then(|sync| sync.pair.as_mut());
+        if let Some(pair) = pair
+            && matches!(pair.stage, PairStage::Begun(begun) if begun == call)
+        {
+            pair.stage = PairStage::Open;
         }
     }
 
@@ -434,7 +581,8 @@ impl Loop {
                     return;
                 };
                 if !sync.directory.lock().has_database(database) {
-                    return self.call_sync(Call::Unavailable { database });
+                    self.call_sync(Call::Unavailable { database });
+                    return;
                 }
                 // It asks only if it has no channel to the store. So the last one is lost, also if
                 // the store still runs. A service that was taken over could ask all the time, and
@@ -460,6 +608,11 @@ impl Loop {
                     self.sync_changed(now);
                 }
             }
+            Event::PairReached { connection } => {
+                self.pair_says(PairNews::Reached(connection), now);
+            }
+            Event::PairHeard { message } => self.pair_says(PairNews::Heard(message), now),
+            Event::PairLost => self.pair_says(PairNews::Lost, now),
             Event::Failed { reason } => eprintln!("frt-broker: sync: {reason}"),
         }
     }
@@ -705,11 +858,18 @@ impl Loop {
             sync.greeting.clear();
             sync.needed.clear();
             sync.addresses = None;
+            // The next service does not know whom the last one has talked with.
+            let has_begun = |pair: &mut Pair| !matches!(pair.stage, PairStage::Waiting(_));
+            let lost = sync.pair.take_if(has_begun);
             for life in self.lives.values_mut() {
                 life.withdraw(|who| matches!(who, Waiter::Sync));
             }
             let actions = sync.life.closed(run, Instant::now());
             self.act_sync(actions);
+            if let Some(Pair { number, .. }) = lost {
+                let news = PairNews::Lost;
+                self.tell(Work::Pair { number, news });
+            }
         }
     }
 

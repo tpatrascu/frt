@@ -124,7 +124,8 @@ impl Write {
 pub enum Call {
     ConnectAnew,
     Reachable(ConnectionKey, Vec<Address>),
-    Reached(DeviceKey),
+    /// With a space, only this one may ask the device something now.
+    Reached(DeviceKey, Option<u64>),
     Lost(DeviceKey),
     Refused(u64),
     Deliver(Arc<Vec<u8>>),
@@ -236,7 +237,7 @@ pub fn new_invitation(
 ) -> NewInvitation {
     NewInvitation {
         space_name: "Net".into(),
-        role,
+        role: Some(role),
         expires: now_ms / 1_000 + INVITED_SECS,
         database: SpaceDatabase {
             publisher: [1; 32],
@@ -375,8 +376,11 @@ impl Real {
                 store.set_reachable(key, addresses);
                 Answer::Done
             }
-            Call::Reached(device) => {
-                store.reached(device);
+            Call::Reached(device, turn) => {
+                match turn {
+                    Some(space) => store.has_turn(device, space),
+                    None => store.reached(device),
+                }
                 Answer::Done
             }
             Call::Lost(device) => {

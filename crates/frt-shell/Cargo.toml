@@ -12,6 +12,7 @@ frt-ipc.workspace = true
 frt-sandbox.workspace = true
 frt-ui.workspace = true
 libc = "0.2"
+qrcodegen = "1.8.0"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 xkbcommon-dl = "0.4.2"

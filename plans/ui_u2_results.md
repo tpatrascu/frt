@@ -1,6 +1,6 @@
 # Results: UI service with windows, tabs and panes (U2)
 
-Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to F and H, menus of the toolkit, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
+Belongs to the [plan](ui_u2_plan.md) and the [UI specification](../specs/frt_ui.md). Phases A to H, menus of the toolkit, and asking early. Ubuntu 26.04, GNOME Shell 50.1 without a screen (`--headless`), in a virtual machine with 16 processors. `wayland-client` 0.31.15, `wayland-server` 0.31.14 (tests only), `xkbcommon-dl` 0.4.2.
 
 ## What GNOME does
 
@@ -89,7 +89,7 @@ More than the exit check asks for:
 | At most 256 buffers for each pane | Each one is a file and a mapping |
 | New: `Redraw` for apps, `Opened` for the UI service, `Broker::open_ui` | For buffers that were given back, and for opening FRT without an app |
 
-**Open:** the numbers of members and the spaces in the titles, and "Join a space" on the page, need names ([phase B of Y4](sync_y4_plan.md)) and come with phase G. The line at the bottom is empty until then.
+**Open:** the numbers of members and the spaces in the titles, and "Join a space" on the page, need names ([phase B of Y4](sync_y4_plan.md)) and came with [phase G](#g--status-invitations-names-pairing), in the titles and on pages. The line at the bottom is still empty.
 
 **Tests of the whole workspace,** in a copy of this phase outside of the repository: 97 test programs, the desktop tests on GNOME (4 in `frt`, 2 in `frt-shell`), `cargo fmt`, `cargo clippy` without a warning, 2,000 `ui-runs`, 20,000 `shell` runs. 92 programs passed at the first attempt, and the other five when they were repeated. This phase changes none of their crates:
 
@@ -318,7 +318,7 @@ One more was not found: without the line that closes all popups when a question 
 **Open:**
 
 - **"(only you)"** behind the source of a way, as in the plan, is missing: the contract does not say who sees the source.
-- **Spaces with members, network, own name and devices** are not in the settings. They need [Y4](sync_y4_plan.md#6-b--names-of-people-and-spaces) and come with phase G.
+- **Spaces with members, network, own name and devices** came with [phase G](#g--status-invitations-names-pairing).
 - **Refused questions** can be shown and allowed again, but the broker remembers none before [phase C of B4](broker_b4_plan.md#7-c--asking).
 - **Nobody calls `Broker::install` yet** except for tests. There is no way for the user to open a package.
 - **Popups were tried on GNOME only.** Other desktops may place them differently.
@@ -379,6 +379,84 @@ Menus of `frt-ui` are popups of the UI service now. Before, nobody answered when
 One more was not found: without our own loop that closed the menu when the pane lost the keyboard. Masonry does that already, so the loop is gone.
 
 **Open:** the options of a `Selector` are fixed when it is built, and Masonry does not move through them with the arrow keys.
+
+## G — Status, invitations, names, pairing
+
+New: `pairing.rs` in `frt-sync` (what the two devices say, without clock or network), in `frt-net` (its way through the network) and in `frt-broker` (who agrees, and what goes over); `devices.rs` (the computers of the user) and `status.rs` (what the pages show) in `frt-broker`; `sharing.rs` (the pages), `words.rs`, `field.rs` (a line to write in) and `qr.rs` in `frt-shell`. The old `pairing_code` is gone.
+
+| Exit check | Result |
+| --- | --- |
+| Two complete installations on one computer, each with its own folder and the desktop without a screen: Ana creates a space, invites Bob, he joins, both edit, the status is right on both | Passed: `two_people_share_a_space_and_one_of_them_gets_a_second_computer` in `frt-broker`, on GNOME, with the real services in their sandboxes. Everything is pressed and read through the interface for screen readers. The home also goes away and comes back: Bob sees what is only on his computer, and when Ana was there last |
+| Ana adds a second device | Passed in the same test, with a third installation. Both show the same digits, only the old one has the button, and then the new one writes into the space |
+| A man in the middle who exchanges keys causes different digits in all of 10,000 attempts except about one in a million | Passed: `whoever_exchanges_the_keys_gets_other_digits` |
+
+All installations use the same desktop, which the computer has only once. The apps of the exit check have no window. They are scripts that read and write the database, because the app of the desktop tests has no database.
+
+**Found by the tests, and corrected:**
+
+| What was wrong | Now |
+| --- | --- |
+| **Only the first space came over to a second device.** A host hears one question on a connection at a time, but the store asked for all spaces as soon as one had its turn | The service says which space has its turn (`Reached(device, turn)`), and only that one asks |
+| **The next space came after 30 s or 5 min.** The home has to confirm each new device, and the host was asked again only then | The first pauses are 2, 4, 8 and 16 s. In the test with two spaces, the second one is there after about 5 s |
+| **"They can only read" would have invited somebody who can write.** The pages and the broker counted the roles differently | Roles have names in `shell.frt` |
+| Going to the page for pairing ended the pairing at once | The new page ends nothing |
+| A computer counted as removed although a space did not know yet on which computer one of the user's devices is | This space is listed as one that is still open |
+| A screen reader could not read or write our own fields | Their text is an element of its own, as the library wants it |
+| The warning before an invitation said "could reach 0 people" | "whoever joins" |
+| A long code was cut off at the end of a line | It is written in groups of eight letters. Spaces do not matter when it is read |
+
+| Decided while building | Why |
+| --- | --- |
+| **The status is in the title of the pane:** "Garden, 2 members", "3 only here", "1 refused", "has stopped", or "2 spaces" if the app shows several. A click opens the page of the space | The plan wants a short form there, and everything after a click |
+| **Refused changes and a stopped space stay** until the user presses "I have read this". The broker remembers that | The plan |
+| **The mark of a name that nobody has checked is “ ”** | Quotation marks are read aloud, and need no colour |
+| **Before an invitation, the map of data flows is asked with a person whom nobody knows** | Nobody knows who will come. Otherwise, the first guest of a private space would not cause a warning |
+| **The spaces of a second device go over as invitations without a role,** which only the same person can use | The plan wanted the old device to enter the new one in each space by itself. Copying, waiting for apps and continuing after a break exist already for invitations |
+| A code for pairing is good for one attempt and 15 minutes | Each attempt is a chance of one in a million |
+| A computer is recognised by the key of its connection | Each database on it has a device key of its own |
+| Leaving, removing a computer and agreeing to the digits need two presses | They cannot be undone |
+| A new dependency: `qrcodegen` 1.8.0, without any others | For the picture of a code |
+
+**Planted mistakes,** in a copy outside of the repository. All 23 were found:
+
+| Mistake | Found by |
+| --- | --- |
+| The digits come from the number of only one of the two (15 of the [plan](ui_u2_plan.md#13-i--prove-that-it-holds)) | `whoever_knows_one_number_cannot_choose_the_other_one` |
+| The old device gives the key away without its user, or the new one has the button as well (16) | `nothing_goes_over_without_the_same_digits`, `only_the_old_computer_agrees_and_it_is_asked_twice` |
+| The promise is not checked | `the_new_device_keeps_its_promise` |
+| The new device takes the key of any person, or a gift from another connection | `nobody_else_can_give_the_new_device_a_person` |
+| A code is good for a second attempt, or the service lets somebody in who does not know it | `a_code_is_good_for_one_attempt`, `only_the_first_one_with_the_code_is_heard` |
+| Messages behind the gift can be repeated | `nothing_can_be_left_out_or_repeated_behind_the_gift` |
+| A computer with spaces gets another person | `nothing_goes_over_without_the_same_digits` |
+| All spaces ask when one has its turn, or the end of a turn counts as a loss for all | `only_the_space_that_has_its_turn_asks`, `the_end_of_a_turn_is_no_loss_while_the_host_is_there_for_others` |
+| The home is asked again only after 30 s | `whoever_waits_for_the_home_asks_a_partner_again` and one more |
+| Nobody hears that a lost computer is still in a space, as its home or because nobody knows | `another_device_of_a_person_gets_all_their_spaces`, `a_computer_that_could_still_be_in_a_space_is_not_forgotten` |
+| The warning counts only those who are in the space already | `whoever_invites_hears_what_the_others_will_see` |
+| A refused change counts as being on its way, or comes back after it was read | `a_refused_change_waits_for_nobody_and_is_shown_once` |
+| One press is enough to agree, or pairing goes on without its page | `only_the_old_computer_agrees_and_it_is_asked_twice` |
+| The code stays after it was used | `an_invitation_disappears_when_somebody_has_used_it` |
+| An invitation that was only looked at is never forgotten | `an_invitation_that_is_not_used_is_forgotten` |
+
+**Open**
+
+- **The new device does not ask its own user.** Somebody who exchanges the code on its way could make a new and empty device one of theirs. The user notices it, because their old device finds nobody.
+- **A lost computer keeps the key of the person.** Removing it takes it out of the spaces, and nothing more. Invitations that another computer of the user has made for it can be used until they expire.
+- **Spaces that come after pairing** reach the other computer only by pairing again, or with an ordinary invitation.
+- **Inviting and the code for pairing wait up to 5 s** for the addresses of this computer. Meanwhile, the broker answers no other question of the pages.
+- **Other members cannot be removed on a page yet,** and no role can be changed. The broker can do it.
+- **A link from another program does not open FRT.** An invitation has to be pasted.
+- **Whoever waits for the home asks again and again,** now sooner. The home does not tell them by itself.
+- The long random runs of `frt-sim`. Only the user starts them.
+
+**Tests of the whole workspace:** 111 test programs, those of `frt-cli` in a copy outside of the repository, the desktop tests on GNOME (6 in `frt`, 5 in `frt-shell`, 1 in `frt-broker`), `cargo fmt`, `cargo clippy` without a warning. Short runs of `frt-sim` with new seeds: 3,000 `net` in memory, 2,000 `links`, 1,000 `net-hostile`. Another session compiled on this computer all the time. In the first run, six programs did not pass:
+
+| Test | What happened |
+| --- | --- |
+| `the_user_takes_a_right_away_and_lets_an_app_ask_again` in `frt-shell` | It pressed the fourth line of a page, which has a new line now. The test was changed, and the same place in the desktop test of `frt` |
+| `hostile` of `frt-store` | **Passed as a whole only once in 4 runs,** built without debug information, and not at all in the other 6. Writes took up to 1.19 s, and the limit is 800 ms. It is not new: with the same kind of build and in turns, 5 tests failed in 4 runs, and 6 with the state before this phase. In twelve more runs of one of them, the longest write took 739 ms on average, and 772 ms before |
+| `a_large_paste_drops_no_frame_of_the_app_next_to_it` in `frt-shell`, `hostile_syscall_flooder_is_stopped_while_honest_app_stays_under_5ms` in `frt-broker` | Too slow next to other test programs. Passed twice alone |
+| `scope_and_bwrap` of `frt-launch` | Found the sandboxes of other tests that ran at the same time. Passed twice alone |
+| Library of `frt-app-macros` | Did not start, because the way it was started here did not say where the library of the compiler is. Passed twice afterwards |
 
 ## H — Screen readers
 

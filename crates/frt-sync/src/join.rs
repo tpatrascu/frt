@@ -129,11 +129,12 @@ pub fn preview_space(store: &FdbStore, space: u64, space_name: &str) -> Result<J
     })
 }
 
-/// What an owner decides about a new invitation, and where the owner's device is.
+/// What a member decides about a new invitation, and where the member's device is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewInvitation {
     pub space_name: String,
-    pub role: Role,
+    /// What whoever comes may do. `None` for another device of the same person.
+    pub role: Option<Role>,
     /// Unix time in seconds, usually [`INVITATION_SECS`](crate::identity::INVITATION_SECS) from now.
     pub expires: u64,
     pub database: SpaceDatabase,
@@ -143,8 +144,8 @@ pub struct NewInvitation {
 
 /// Create a one-time invitation for `space`, storing `BLAKE3(secret)` and its end in `frt_invites`.
 ///
-/// Refuses if `owner_person` is not currently an active `Role::Owner` of `space`, and if the
-/// invitation could not be sent because something in it is too long.
+/// Only an owner can invite somebody, and every member another device of their own. Refuses also if
+/// the invitation could not be sent because something in it is too long.
 pub fn create_invitation<T: Tx>(
     tx: &mut T,
     space: u64,
@@ -159,7 +160,8 @@ pub fn create_invitation<T: Tx>(
         return Err(Error::Stop(stop));
     }
     let members = tx.members()?;
-    if !members.get(&owner_person).is_some_and(|r| r.is_owner()) {
+    let own = members.get(&owner_person);
+    if !own.is_some_and(|own| own.is_owner() || new.role.is_none()) {
         return Err(Error::Device(
             "only an active owner can create an invitation".into(),
         ));
@@ -933,7 +935,7 @@ mod tests {
         let sample = invitation();
         NewInvitation {
             space_name: space_name.into(),
-            role: Role::Writer,
+            role: Some(Role::Writer),
             expires: NOW + crate::identity::INVITATION_SECS,
             database: sample.database,
             connection: sample.connection,

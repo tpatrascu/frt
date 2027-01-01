@@ -31,6 +31,7 @@ use crate::proto::{
     store_control::{Call, Reply},
     *,
 };
+use crate::spaces::SpaceEvent;
 use crate::state::{find_app, find_database, stored_table_grant_from_package};
 
 /// How often a decision is signed again because its number was taken.
@@ -219,7 +220,7 @@ impl Context {
             old.stop(ExitReason::Closed)?;
         }
         let dir = self.database(&db.id);
-        let call = open_call(&self.person, db, card, fd(file(&dir, pkg::SCHEMA_PATH)?)?);
+        let call = open_call(&self.person(), db, card, fd(file(&dir, pkg::SCHEMA_PATH)?)?);
         self.step("store starting");
         let (child, socket, listener) = spawn_package_store(
             &self.paths,
@@ -448,7 +449,7 @@ impl Manager {
                 },
                 other => return Err(io::Error::other(format!("store refused: {other:?}"))),
             };
-            let signed = govern::sign(&self.person, &device, space, wish, &missing)?;
+            let signed = govern::sign(&self.person(), &device, space, wish, &missing)?;
             let decision = self.decide(run, signed)?;
             if decision != Decision::Again {
                 return Ok(decision);
@@ -473,13 +474,16 @@ impl Manager {
     /// invitations that the broker knows itself count.
     pub fn admit(&mut self, id: DatabaseId, request: Vec<u8>) -> io::Result<()> {
         let asked = JoinRequest::decode(&request).map_err(io::Error::other)?;
-        let role = (self.directory.lock()).admit(id, &asked, now_unix_secs());
+        let me = self.person().key();
+        let role = (self.directory.lock()).admit(id, &asked, me, now_unix_secs());
         let run = self.need_store(id)?;
         let Some(role) = role else {
             return self.command(run, Call::TurnAway { request });
         };
         // Before the first signature, so that nobody else can use it after a crash.
         self.keep_spaces()?;
+        // Whoever still shows the invitation can put it away.
+        self.directory.log().tell(SpaceEvent::PairingChanged);
         let unknown = || io::Error::other("unknown database");
         let record = find_database(&self.state, &id).ok_or_else(unknown)?;
         let own = DeviceSecret::from_seed(record.device_seed.0);
@@ -494,15 +498,18 @@ impl Manager {
                     number,
                     adds_member,
                 }) => {
-                    let signed =
-                        govern::admit(&self.person, &own, &asked, role, number, adds_member);
+                    let person = self.person();
+                    let signed = govern::admit(&person, &own, &asked, role, number, adds_member);
+                    let signed = signed.ok_or_else(|| {
+                        io::Error::other("the store wants a new member without a role")
+                    })?;
                     self.decide(run, signed)?;
                 }
                 Reply::Admit(StoreControlAdmitReply::Wrap { epoch, key }) => {
                     let key = EpochKey::from_bytes(key.0);
                     let DeviceCert { device, x25519, .. } = asked.cert;
                     let package =
-                        (self.person).key_package(asked.space, epoch, &key, device, x25519);
+                        (self.person()).key_package(asked.space, epoch, &key, device, x25519);
                     let package = package.map_err(io::Error::other)?.encode();
                     return self.command(run, Call::Package { package });
                 }
@@ -523,7 +530,7 @@ impl Manager {
             device,
             ..
         } = request;
-        let me = self.person.key();
+        let me = self.person().key();
         let wish = {
             let spaces = self.directory.lock();
             let members = spaces.members(id, space).unwrap_or_default();

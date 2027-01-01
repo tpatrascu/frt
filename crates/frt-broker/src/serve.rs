@@ -48,7 +48,7 @@ use crate::proto::{
     BrokerRequestDatabaseReply, GrantObject, NetworkRecord, StoreControlAddAppReply,
 };
 
-pub(crate) use sync::{Power, SyncSettings};
+pub(crate) use sync::{PairNews, PairOrder, Power, SyncSettings};
 
 /// Upper bound on notifications drained from one listener FD per `epoll_wait` tick so a flooding
 /// app can never monopolize the broker thread before honest IPC channels are serviced.
@@ -217,6 +217,12 @@ impl LoopControl {
 
     pub fn set_power(&self, power: Power) {
         self.0.push(ControlCmd::SetPower(power));
+    }
+
+    /// Something for the connection with another device of the user, see [`crate::pairing`]. What comes
+    /// of it arrives as [`Work::Pair`] with the same number.
+    pub fn pair(&self, number: u64, order: PairOrder) {
+        self.0.push(ControlCmd::Pair { number, order });
     }
 
     /// The list of spaces was changed by somebody else than a store.
@@ -431,6 +437,10 @@ enum ControlCmd {
     },
     SetNetwork(NetworkRecord),
     SetPower(Power),
+    Pair {
+        number: u64,
+        order: PairOrder,
+    },
     SpacesChanged,
     Addresses {
         until: Instant,
@@ -1875,6 +1885,7 @@ impl Loop {
             }
             ControlCmd::SetNetwork(network) => self.set_network(network),
             ControlCmd::SetPower(power) => self.set_power(power),
+            ControlCmd::Pair { number, order } => self.pair(number, order),
             ControlCmd::SpacesChanged => self.sync_changed(Instant::now()),
             ControlCmd::Addresses { until, reply } => self.ask_addresses(until, reply),
             ControlCmd::Serving { db, reply } => {

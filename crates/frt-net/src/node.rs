@@ -27,6 +27,7 @@ use crate::announce::{self, Announcer, Scope};
 use crate::endpoint::{self, ALPN, Opened, SILENCE, is_link_local};
 use crate::links::{Action, DatabaseId, Ending, LinkId, Links, MessageId, Rules, Space, Voice};
 use crate::network::Changes;
+use crate::pairing::{self, Pairing, PairingEvent, PairingInput};
 use crate::wake::Wake;
 use crate::wire::{Heard, Outgoing, Streams, read_all, says_that_it_rests};
 
@@ -95,6 +96,8 @@ pub enum Event {
     },
     /// See [`Action::Reached`].
     Reached(Voice),
+    /// The same for the host of a space. Only this space may ask it something now.
+    Turn(Voice),
     /// See [`Action::Lost`].
     Lost(Voice),
     /// Tell the stores that this device can be reached here from now on.
@@ -103,6 +106,8 @@ pub enum Event {
     Port(u16),
     /// See [`Action::Refused`].
     Refused(Voice),
+    /// See [`crate::pairing`].
+    Pairing(PairingEvent),
     /// Something does not work at the moment. It is tried again.
     Failed(String),
 }
@@ -121,6 +126,14 @@ enum Command {
     SetEntered(Option<Address>),
     SetSaving(bool),
     Slept(Duration),
+    WaitForPair([u8; 32]),
+    Pair {
+        to: ConnectionKey,
+        addresses: Vec<Address>,
+        promise: [u8; 32],
+    },
+    SayToPair(Vec<u8>),
+    EndPair,
     Close(oneshot::Sender<()>),
     #[cfg(test)]
     Cut,
@@ -241,6 +254,30 @@ impl Node {
         self.tell(Command::SetSaving(saves)).await;
     }
 
+    /// Wait for a new connection of somebody who knows this promise.
+    pub async fn wait_for_pair(&self, promise: [u8; 32]) {
+        self.tell(Command::WaitForPair(promise)).await;
+    }
+
+    /// Connect to the device that has shown a code with this promise.
+    pub async fn pair(&self, to: ConnectionKey, addresses: Vec<Address>, promise: [u8; 32]) {
+        let pair = Command::Pair {
+            to,
+            addresses,
+            promise,
+        };
+        self.tell(pair).await;
+    }
+
+    pub async fn say_to_pair(&self, message: Vec<u8>) {
+        self.tell(Command::SayToPair(message)).await;
+    }
+
+    /// What was said before still arrives. Nothing more is heard of it.
+    pub async fn end_pair(&self) {
+        self.tell(Command::EndPair).await;
+    }
+
     /// The computer has slept for so long. The node usually notices that by itself.
     pub async fn slept(&self, time: Duration) {
         self.tell(Command::Slept(time)).await;
@@ -269,6 +306,8 @@ enum Input {
     Accepted(Connection),
     /// Whether the other side comes back by itself.
     Closed(LinkId, bool),
+    /// Somebody has connected to become a pair.
+    Stranger(Connection),
 }
 
 struct Open {
@@ -276,6 +315,8 @@ struct Open {
     /// Reads, and waits for the end.
     _tasks: JoinSet<()>,
 }
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Both ends, since the tasks that send into it come and go.
 type Inbox<T> = (mpsc::Sender<T>, mpsc::Receiver<T>);
@@ -298,6 +339,8 @@ struct Worker {
     open: HashMap<LinkId, Open>,
     /// Connections that end as soon as the others have read everything.
     farewells: JoinSet<()>,
+    pairing: Pairing,
+    pairs: Inbox<PairingInput>,
     inputs: Inbox<Input>,
     heard: Inbox<(LinkId, Heard)>,
     /// Messages that wait for [`Action::Read`].
@@ -344,6 +387,8 @@ impl Worker {
             dials: HashMap::new(),
             open: HashMap::new(),
             farewells: JoinSet::new(),
+            pairing: Pairing::default(),
+            pairs: mpsc::channel(16),
             inputs: mpsc::channel(256),
             heard: mpsc::channel(256),
             rooms: HashMap::new(),
@@ -403,6 +448,12 @@ impl Worker {
                 }
                 Some((link, heard)) = self.heard.1.recv() => self.on_heard(link, heard),
                 Some(event) = self.found.1.recv() => self.on_found(event),
+                Some(input) = self.pairs.1.recv() => {
+                    let inputs = self.pairs.0.clone();
+                    if let Some(event) = self.pairing.on_input(input, inputs) {
+                        self.tell(Event::Pairing(event));
+                    }
+                }
                 changed = async {
                     match &mut changes {
                         Some(changes) => changes.next().await.is_some(),
@@ -507,6 +558,26 @@ impl Worker {
                 self.on_slept(time).await;
                 vec![]
             }
+            Command::WaitForPair(promise) => {
+                self.pairing.wait(promise);
+                vec![]
+            }
+            Command::Pair {
+                to,
+                addresses,
+                promise,
+            } => {
+                self.pair(to, &addresses, promise);
+                vec![]
+            }
+            Command::SayToPair(message) => {
+                self.pairing.send(message);
+                vec![]
+            }
+            Command::EndPair => {
+                self.pairing.end();
+                vec![]
+            }
             Command::Close(_) => unreachable!("the loop has ended"),
             #[cfg(test)]
             Command::Cut => {
@@ -586,6 +657,9 @@ impl Worker {
                 }
                 Action::Drop(message) => drop(self.held.remove(&message)),
                 Action::Start(database) => self.tell(Event::Start(database)),
+                Action::Reached(voice) if self.links.is_host(voice) => {
+                    self.tell(Event::Turn(voice));
+                }
                 Action::Reached(voice) => self.tell(Event::Reached(voice)),
                 Action::Lost(voice) => self.tell(Event::Lost(voice)),
                 Action::Refused(voice) => self.tell(Event::Refused(voice)),
@@ -606,26 +680,45 @@ impl Worker {
     }
 
     fn dial(&mut self, link: LinkId, to: ConnectionKey, addresses: &[Address]) {
-        let addresses = self.real_addresses(to, addresses);
+        let connect = self.connect(to, addresses, ALPN);
         let inputs = self.inputs.0.clone();
-        let endpoint = self.opened.as_ref().map(|opened| opened.endpoint.clone());
         let mut task = JoinSet::new();
         task.spawn(async move {
-            let connect = async {
-                let key = PublicKey::from_bytes(&to.0).ok()?;
-                // Without an address, iroh would look for one.
-                let addresses = (!addresses.is_empty()).then_some(addresses)?;
-                let to =
-                    EndpointAddr::from_parts(key, addresses.into_iter().map(TransportAddr::Ip));
-                endpoint?.connect(to, ALPN).await.ok()
-            };
-            let result = match connect.await {
+            let result = match connect().await {
                 Some(connection) => Input::Connected(link, connection),
                 None => Input::Failed(link),
             };
             let _ = inputs.send(result).await;
         });
         self.dials.insert(link, task);
+    }
+
+    /// What it takes to connect to somebody, as often as it is called.
+    fn connect(
+        &self,
+        to: ConnectionKey,
+        addresses: &[Address],
+        alpn: &'static [u8],
+    ) -> impl Fn() -> BoxFuture<Option<Connection>> + Send + Sync + use<> {
+        let addresses = self.real_addresses(to, addresses);
+        let endpoint = self.opened.as_ref().map(|opened| opened.endpoint.clone());
+        move || {
+            let (addresses, endpoint) = (addresses.clone(), endpoint.clone());
+            Box::pin(async move {
+                let key = PublicKey::from_bytes(&to.0).ok()?;
+                // Without an address, iroh would look for one.
+                let addresses = (!addresses.is_empty()).then_some(addresses)?;
+                let to =
+                    EndpointAddr::from_parts(key, addresses.into_iter().map(TransportAddr::Ip));
+                endpoint?.connect(to, alpn).await.ok()
+            })
+        }
+    }
+
+    fn pair(&mut self, to: ConnectionKey, addresses: &[Address], promise: [u8; 32]) {
+        let connect = self.connect(to, addresses, pairing::ALPN);
+        let inputs = self.pairs.0.clone();
+        (self.pairing).begin(pairing::attempts(connect), promise, inputs);
     }
 
     /// A link-local address needs its interface, which only an announcement can tell.
@@ -705,6 +798,11 @@ impl Worker {
                 let (link, actions) = self.links.accepted(key, now);
                 self.use_connection(link, connection);
                 actions
+            }
+            Input::Stranger(connection) => {
+                let inputs = self.pairs.0.clone();
+                self.pairing.accepted(connection, inputs);
+                return;
             }
             Input::Closed(link, rests) => {
                 self.forget_link(link);
@@ -945,6 +1043,7 @@ impl Worker {
             self.farewells.spawn(open.streams.close());
         }
         while self.farewells.join_next().await.is_some() {}
+        self.pairing.close().await;
         if let Some(opened) = &self.opened {
             let _ = timeout(CLOSING, opened.endpoint.close()).await;
         }
@@ -968,7 +1067,12 @@ async fn accept_all(endpoint: iroh::Endpoint, inputs: mpsc::Sender<Input>) {
         let inputs = inputs.clone();
         handshakes.spawn(async move {
             if let Ok(Ok(connection)) = timeout(HANDSHAKE, incoming).await {
-                let _ = inputs.send(Input::Accepted(connection)).await;
+                let input = if connection.alpn() == pairing::ALPN {
+                    Input::Stranger(connection)
+                } else {
+                    Input::Accepted(connection)
+                };
+                let _ = inputs.send(input).await;
             }
         });
     }

@@ -19,10 +19,25 @@ interface SyncControl @1 {
     // The answer to `Need` if the store does not start.
     Unavailable(database: bytes32)
 
+    // Two devices of the same person meet for the first time, see `frt_sync::pairing`. There is one
+    // talk at a time, and each of the first two calls ends the one before. The service passes on what
+    // the brokers say, and can read only what comes before the digits.
+    // Wait for somebody who knows the promise of the code that the user sees. The first one counts.
+    PairWait(promise: bytes32)
+    // Connect to the device with this code.
+    PairWith(connection: bytes32, addresses: [text], promise: bytes32)
+    PairSay(message: bytes)
+    // What was said still arrives. No event comes anymore.
+    PairEnd()
+
     // Somebody has something for this database, but its store does not run.
     event Need(database: bytes32)
     // How others can reach this computer from now on.
     event Addresses(addresses: [text])
+    event PairReached(connection: bytes32)
+    event PairHeard(message: bytes)
+    // The connection has ended, or there was none.
+    event PairLost()
     // Something does not work at the moment. The service tries it again.
     event Failed(reason: text)
 }
@@ -61,8 +76,9 @@ interface SpaceSync @1 {
     Follow() -> stream Out
     // How this computer can be reached.
     SetReachable(connection: bytes32, addresses: [text])
-    // A device can be reached now, or cannot anymore.
-    Reached(device: bytes32)
+    // A device can be reached now, or cannot anymore. With a space, it is the host of that space, and
+    // only that space may ask it something now. The others get their turn later.
+    Reached(device: bytes32, turn: u64?)
     Lost(device: bytes32)
     // The host of a space says no to this device.
     Refused(space: u64)

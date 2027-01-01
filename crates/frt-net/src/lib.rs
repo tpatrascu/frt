@@ -5,7 +5,8 @@
 //! process, so random runs can test pauses of 15 minutes without waiting. [`node`] does what it
 //! says, with iroh. For that, [`endpoint`] opens the sockets, [`wire`] puts messages on streams,
 //! and [`announce`] finds devices in the same local network. [`service`] connects all of it with the
-//! stores and the broker, which are other processes.
+//! stores and the broker, which are other processes. [`pairing`] is for two devices that meet for the
+//! first time.
 
 mod addresses;
 pub mod announce;
@@ -15,6 +16,7 @@ pub mod links;
 mod network;
 pub mod news;
 pub mod node;
+pub mod pairing;
 pub mod service;
 #[cfg(test)]
 mod test_ports;

@@ -924,7 +924,7 @@ impl World {
         assert!(!node.stopped.get(), "the store of {} is stopped", node.name);
         let new = NewInvitation {
             space_name: name.clone(),
-            role,
+            role: Some(role),
             expires: self.now_of(home) / 1_000 + INVITATION_SECS,
             database: SpaceDatabase {
                 publisher: [1; 32],

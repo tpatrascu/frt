@@ -215,7 +215,7 @@ impl Stores {
             for other in (0..count).filter(|&other| other != n) {
                 let device = identity(other).device();
                 self.call(n, Call::Lost(device))?;
-                self.call(n, Call::Reached(device))?;
+                self.call(n, Call::Reached(device, None))?;
             }
         }
         Ok(())
@@ -904,7 +904,7 @@ fn taken_over(seed: u64) -> Result {
             let device = identity(rng.below(MEMBERS)).device();
             let lies = [
                 Call::Lost(device),
-                Call::Reached(device),
+                Call::Reached(device, None),
                 Call::Refused(SPACE),
                 Call::ConnectAnew,
             ];

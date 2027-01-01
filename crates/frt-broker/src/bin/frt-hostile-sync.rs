@@ -95,6 +95,10 @@ fn main() {
                         has_answer = true;
                         Reply::Unavailable
                     }
+                    Ok(Call::PairWait { .. }) => Reply::PairWait,
+                    Ok(Call::PairWith { .. }) => Reply::PairWith,
+                    Ok(Call::PairSay { .. }) => Reply::PairSay,
+                    Ok(Call::PairEnd) => Reply::PairEnd,
                     Err(err) => panic!("an unknown call: {err:?}"),
                 };
                 let (_, payload, handles) = reply.encode(1).expect("it is short");

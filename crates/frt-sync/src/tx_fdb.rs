@@ -707,6 +707,7 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                         | "order_sig"
                         | "cert"
                         | "used_by"
+                        | "role"
                         | "space_name"
                 ),
             )
@@ -1349,7 +1350,7 @@ impl<'a> FdbTx<'a> {
         for (secret_hash, rec) in &records.invites {
             let key = [UInt64(self.space), VarBytes(secret_hash.0.into())];
             let others = vec![
-                Int32(rec.role.as_i32()),
+                (rec.role).map_or(Null, |role| Int32(role.as_i32())),
                 UInt64(rec.expires),
                 (rec.used_by).map_or(Null, |device| VarBytes(device.0.into())),
             ];
@@ -1571,18 +1572,17 @@ impl Tx for FdbTx<'_> {
         let rows = self.own_space_rows(self.store.own.invites)?;
         (rows.into_iter())
             .map(|row| {
-                let [
-                    _,
-                    VarBytes(secret_hash),
-                    Int32(role),
-                    UInt64(expires),
-                    used_by,
-                ] = &row[..]
-                else {
+                let [_, VarBytes(secret_hash), role, UInt64(expires), used_by] = &row[..] else {
                     return Err(damaged("frt_invites"));
                 };
                 let secret_hash = Hash(bytes32(secret_hash).ok_or_else(|| damaged("frt_invites"))?);
-                let role = Role::from_i32(*role).ok_or_else(|| damaged("frt_invites"))?;
+                let role = match role {
+                    Null => None,
+                    Int32(role) => {
+                        Some(Role::from_i32(*role).ok_or_else(|| damaged("frt_invites"))?)
+                    }
+                    _ => return Err(damaged("frt_invites")),
+                };
                 let used_by = match used_by {
                     Null => None,
                     VarBytes(device) => Some(DeviceKey(

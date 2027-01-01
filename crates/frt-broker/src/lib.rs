@@ -5,6 +5,8 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod ask;
+mod devices;
+pub use devices::{Kept, OwnDevice, Removed};
 mod cgroups;
 mod events;
 pub mod flow;
@@ -16,11 +18,14 @@ pub mod life;
 mod names;
 pub mod offer;
 mod page;
+mod pairing;
+pub use pairing::PairingState;
 mod reconcile;
 mod sharing;
 pub use sharing::{InvitationText, Joining, Looked, Obstacle, Preview};
 mod space_sync;
 mod spaces;
+mod status;
 pub use install::{Choices, DatabaseChoice};
 pub use offer::{Offer, Update};
 pub use spaces::{SpaceEvent, SpaceEvents};

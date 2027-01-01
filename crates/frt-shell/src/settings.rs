@@ -1,15 +1,20 @@
 //! Our own pages: where the user chooses an app, and the settings.
 //!
-//! The settings show what the broker knows. The members of spaces, the network and the devices are on
-//! the page for sharing.
+//! The settings show what the broker knows. Spaces, people, computers and the network are in
+//! [`crate::sharing`].
+
+use std::sync::Arc;
 
 use frt_ui::paint::MarkPainter;
 
 use crate::ask::Question;
-use crate::chrome::{Line, TEXT, clean, clean_text, text_width};
+use crate::chrome::{Line, Look, ROW, TEXT, clean, clean_text, field_width, text_width};
+use crate::field::Field;
 use crate::layout::PaneNo;
 use crate::prompt::{key_text, path_text, space_name, wrap};
+use crate::qr::Qr;
 use crate::service::{Page, Service};
+use crate::sharing::{Do, SpaceKey, What, write_shared};
 use crate::shell_proto::{AppInfo, AppName, GrantInfo, NamedBy, Path};
 
 /// What one of our pages is about.
@@ -20,6 +25,22 @@ pub(crate) enum View {
     Settings,
     App(u64),
     Paths,
+    // The rest is in `sharing.rs`.
+    Spaces,
+    Space(SpaceKey),
+    /// For which app.
+    NewSpace,
+    /// In this database.
+    NewSpaceIn([u8; 32]),
+    Invite(SpaceKey),
+    Join,
+    Name(What),
+    Computers,
+    Computer([u8; 32]),
+    /// The code of a new computer goes in here.
+    PairWith,
+    Pair,
+    Network,
 }
 
 /// What a line of a page does.
@@ -36,6 +57,7 @@ pub(crate) enum Act {
     AskToRevoke(u64),
     Revoke(u64),
     AllowAgain(String),
+    Do(Do),
 }
 
 /// All ways that data can take now.
@@ -47,29 +69,60 @@ pub(crate) struct Paths {
 }
 
 /// Writes the lines of a page.
-struct Lines<'a> {
+pub(crate) struct Lines<'a> {
     lines: Vec<Line>,
     acts: Vec<Act>,
     painter: &'a mut MarkPainter,
     width: f64,
+    field_width: f64,
 }
 
 impl Lines<'_> {
-    fn add(&mut self, text: &str, note: &str, act: Act) {
+    pub fn add(&mut self, text: &str, note: &str, act: Act) {
+        self.add_with(text, note, act, Look::Text);
+    }
+
+    pub fn add_with(&mut self, text: &str, note: &str, act: Act, look: Look) {
         self.lines.push(Line {
             text: text.into(),
             note: note.into(),
             is_button: act != Act::Nothing,
+            look,
         });
         self.acts.push(act);
     }
 
-    fn heading(&mut self, text: &str) {
+    /// The part of it that fits, and the place of the cursor.
+    pub fn fit_field(&mut self, field: &Field) -> (String, i32) {
+        let painter = &mut *self.painter;
+        let measure = &mut |text: &str| painter.width(text, TEXT, false);
+        let (text, cursor) = field.shown(self.field_width, measure);
+        (text, cursor.round() as i32)
+    }
+
+    pub fn picture(&mut self, qr: &Arc<Qr>) {
+        let width = self.width as i32;
+        for line in 0..qr.lines(width, ROW) {
+            let text = match line {
+                0 => "The same as a picture, for the camera of another device",
+                _ => "",
+            };
+            let qr = Arc::clone(qr);
+            self.add_with(text, "", Act::Nothing, Look::Picture { qr, line });
+        }
+    }
+
+    pub fn bar(&mut self, percent: u8) {
+        let text = format!("{percent} % is here");
+        self.add_with(&text, "", Act::Nothing, Look::Bar(percent));
+    }
+
+    pub fn heading(&mut self, text: &str) {
         self.add(text, "", Act::Nothing);
     }
 
     /// A text that may need more than one line.
-    fn text(&mut self, text: String) {
+    pub fn text(&mut self, text: String) {
         // Lines that are not buttons have bold letters.
         let painter = &mut *self.painter;
         let lines = wrap(
@@ -106,6 +159,7 @@ impl Service {
                 acts: Vec::new(),
                 painter: &mut self.painter,
                 width,
+                field_width: field_width(page.width),
             };
             if let Some(message) = &page.message {
                 to.text(message.clone());
@@ -128,6 +182,7 @@ impl Service {
                             to.add(&names.join(", "), "", Act::Reopen(at));
                         }
                         to.heading("More");
+                        to.add("Spaces", "", Act::Show(View::Spaces));
                         to.add("Settings", "", Act::Show(View::Settings));
                     }
                 }
@@ -145,6 +200,12 @@ impl Service {
                     to.heading("What could get to others");
                     let act = Act::Show(View::Paths);
                     to.add("All ways that data can take", "", act);
+                    to.heading("You and others");
+                    to.add("Spaces", "", Act::Show(View::Spaces));
+                    let me = self.shared.me.as_deref().map_or("none yet".into(), clean);
+                    to.add("Your name", &me, Act::Show(View::Name(What::Me)));
+                    to.add("Your computers", "", Act::Show(View::Computers));
+                    to.add("Network", "", Act::Show(View::Network));
                 }
                 View::App(id) => {
                     to.add("Back", "", Act::Show(View::Settings));
@@ -161,11 +222,15 @@ impl Service {
                         Some(paths) => write_paths(&mut to, paths),
                     }
                 }
+                _ => write_shared(&mut to, page, &self.shared),
             }
             (page.lines, page.acts) = (to.lines, to.acts);
             page.first = page.first.min(page.lines.len().saturating_sub(1));
         }
         self.pages = pages;
+        for open in self.panes.values_mut() {
+            open.status = self.shared.title(open.slot.app);
+        }
     }
 
     /// Texts are cut into lines for the width of their pane.
@@ -188,39 +253,62 @@ impl Service {
 
     /// Go to another page in the same pane, or read this one again.
     pub(crate) fn show_view(&mut self, pane: PaneNo, view: View) {
+        let Some(page) = self.pages.get(&pane) else {
+            return;
+        };
+        let is_new = page.view != view;
+        if is_new {
+            self.end_visit(pane);
+        }
         let Some(page) = self.pages.get_mut(&pane) else {
             return;
         };
-        if page.view != view {
+        if is_new {
             (page.view, page.first, page.wheel) = (view, 0, 0.0);
             (page.grants, page.paths, page.message) = (None, None, None);
             page.name = match view {
                 View::Start => "New tab".into(),
-                _ => "Settings".into(),
+                _ => view.shared_name().unwrap_or("Settings").into(),
             };
         }
         page.revokes = None;
+        if is_new {
+            self.begin_visit(pane);
+        }
         match view {
-            View::Start | View::Settings => self.broker.ask(Question::Apps),
+            View::Start => self.broker.ask(Question::Apps),
+            View::Settings => {
+                self.broker.ask(Question::Apps);
+                self.read_shared(pane);
+            }
             View::App(app) => {
                 self.broker.ask(Question::Apps);
                 self.broker.ask(Question::Grants(app));
             }
             View::Paths => self.broker.ask(Question::Paths),
+            _ => self.read_shared(pane),
         }
     }
 
     /// Something is different now, so all pages that show it need it again.
-    pub(crate) fn read_pages_again(&self) {
+    pub(crate) fn read_pages_again(&mut self) {
+        // The titles of all panes need them too.
+        self.read_spaces();
         if self.pages.is_empty() {
             return;
         }
         self.broker.ask(Question::Apps);
-        for page in self.pages.values() {
-            match page.view {
+        let views: Vec<_> = self
+            .pages
+            .iter()
+            .map(|(&at, page)| (at, page.view))
+            .collect();
+        for (pane, view) in views {
+            match view {
                 View::App(app) => self.broker.ask(Question::Grants(app)),
                 View::Paths => self.broker.ask(Question::Paths),
-                View::Start | View::Settings => {}
+                View::Start => {}
+                _ => self.read_shared(pane),
             }
         }
     }
@@ -255,6 +343,7 @@ impl Service {
         };
         match (act, page.view) {
             (Act::Show(view), _) => self.show_view(pane, view),
+            (Act::Do(act), _) => self.act_in_shared(pane, act),
             (Act::AskToRevoke(grant), _) => page.revokes = Some(grant),
             (Act::Revoke(grant), View::App(app)) => {
                 page.revokes = None;

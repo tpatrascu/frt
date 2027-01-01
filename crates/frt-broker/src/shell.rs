@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -21,9 +22,11 @@ use frt_ipc::{
 };
 use frt_sandbox::Limits;
 use frt_sandbox::systemd::{ScopedChild, StdioMode, has_exited, spawn_in_scope, unique_unit_name};
+use frt_sync::crypto::ConnectionKey;
+use frt_sync::identity::Invitation;
 
 use crate::ask::{Answered, Asks};
-use crate::flow::settled;
+use crate::flow::{SpaceKey, settled};
 use crate::install::{Manager, Work, limits_of, manage, revoke};
 use crate::names::{app_name, fit};
 use crate::page::rights_text;
@@ -31,11 +34,17 @@ use crate::process::ExitReason;
 use crate::proto::broker::Event as BrokerEvent;
 use crate::reader::{self, Watch};
 use crate::serve::LoopControl;
+use crate::sharing::{ADDRESSES, read};
 use crate::shell_proto::shell::{self, Event, Server, VERSION};
 use crate::shell_proto::{
-    AppInfo, AppLimits, AppName, Choice, GrantInfo, Path as FlowPath, Prompt, ShellAnswerReply,
-    ShellPromptReply, ShellStartReply,
+    AppInfo, AppLimits, AppName, Choice, Computer, GrantInfo, MemberInfo, Nameable, Network,
+    Path as FlowPath, Place, Prompt, Role as RoleInfo, ShellAgreeToPairReply, ShellAnswerReply,
+    ShellInviteReply, ShellJoinReply, ShellLeaveReply, ShellLookReply, ShellNewSpaceReply,
+    ShellPairWithReply, ShellPairingCodeReply, ShellPairingReply, ShellPromptReply,
+    ShellRemoveComputerReply, ShellSetNameReply, ShellSetNetworkReply, ShellStartReply, SpaceInfo,
 };
+use crate::spaces::SpaceEvents;
+use crate::status::{key, pairing_reply, reason, role_of, why_not};
 use crate::ui_life::UiLife;
 
 /// The buffers of apps count for whoever writes to them first, which is mostly the app.
@@ -46,6 +55,8 @@ const LIMITS: Limits = Limits {
 };
 /// While the UI service is away, apps count as visible for this long.
 const STILL_VISIBLE: Duration = Duration::from_secs(5);
+/// The pages hear of changes this often at most.
+const TOGETHER: Duration = Duration::from_millis(200);
 const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Leaves room for the message itself.
 const MAX_LAYOUT_BYTES: usize = 63 * 1024;
@@ -85,6 +96,8 @@ enum Order {
     Asked,
     /// The bus of the screen readers, or none anymore.
     Reader(Option<String>),
+    /// Something about the spaces or computers of the user is different.
+    Changed,
     Stop,
 }
 
@@ -166,6 +179,7 @@ impl UiThread {
         paths: UiPaths,
         control: LoopControl,
         worker: mpsc::Sender<Work>,
+        changes: SpaceEvents,
     ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel();
         let ui = Ui {
@@ -188,12 +202,31 @@ impl UiThread {
             readers: None,
             reader: None,
         };
+        let ui_of_changes = ui.clone();
+        thread::Builder::new()
+            .name("frt-ui-status".into())
+            .spawn(move || tell_changes(&changes, &ui_of_changes))?;
         let thread = thread::Builder::new().name("frt-ui-host".into());
         Ok(Self {
             ui,
             pid,
             thread: Some(thread.spawn(move || host.work(&rx))?),
         })
+    }
+}
+
+/// Ends together with the broker.
+fn tell_changes(changes: &SpaceEvents, ui: &Ui) {
+    while !changes.is_closed() {
+        if changes.next(A_DAY).is_none() {
+            continue;
+        }
+        // Many changes come together, and the pages read everything again.
+        thread::sleep(TOGETHER);
+        while changes.next(Duration::ZERO).is_some() {}
+        if ui.orders.send(Order::Changed).is_err() {
+            return;
+        }
     }
 }
 
@@ -341,6 +374,7 @@ impl Host {
                     None => self.tell(Event::ReaderGone),
                 }
             }
+            Order::Changed => self.tell(Event::StatusChanged),
             Order::Stop => {}
         }
     }
@@ -547,6 +581,39 @@ impl Calls {
     ) -> Result<T, Error> {
         manage(&self.worker, job).map_err(|_| Error::Internal)
     }
+
+    /// For what can go wrong in a way that the user can understand.
+    fn attempt<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Manager) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, String> {
+        manage(&self.worker, job).map_err(|err| reason(&err))
+    }
+
+    /// How others reach this computer. Not on the worker, which has to start the service for that.
+    fn addresses(&self) -> Result<Vec<String>, String> {
+        self.control
+            .addresses(ADDRESSES)
+            .map_err(|err| reason(&err))
+    }
+}
+
+/// Of a call that says why it has failed.
+macro_rules! said {
+    ($done:expr, $reply:ident) => {
+        Ok(match $done {
+            Ok(()) => $reply::Ok,
+            Err(reason) => $reply::Failed { reason },
+        })
+    };
+}
+
+fn space_key(database: &[u8], space: u64) -> Result<SpaceKey, Error> {
+    Ok((key(database).ok_or(Error::Invalid)?, space))
+}
+
+fn invitation(text: &str) -> Result<Invitation, String> {
+    read(text).map_err(|err| reason(&err))
 }
 
 impl Server for Calls {
@@ -689,6 +756,176 @@ impl Server for Calls {
             return Err(Error::TooLarge);
         }
         self.manage(move |manager| manager.set_layout(layout))
+    }
+
+    fn spaces(
+        &mut self,
+        sink: &mut dyn FnMut(SpaceInfo) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let spaces = self.manage(|manager| Ok(manager.space_infos()))?;
+        spaces.into_iter().try_for_each(sink)
+    }
+
+    fn members(
+        &mut self,
+        database: Vec<u8>,
+        space: u64,
+        sink: &mut dyn FnMut(MemberInfo) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let space = space_key(&database, space)?;
+        let members = self.manage(move |manager| manager.member_infos(space))?;
+        members.into_iter().try_for_each(sink)
+    }
+
+    fn seen(&mut self, database: Vec<u8>, space: u64) -> Result<(), Error> {
+        let space = space_key(&database, space)?;
+        self.manage(move |manager| manager.set_seen(space))
+    }
+
+    fn places(&mut self, sink: &mut dyn FnMut(Place) -> Result<(), Error>) -> Result<(), Error> {
+        let places = self.manage(|manager| Ok(manager.places()))?;
+        places.into_iter().try_for_each(sink)
+    }
+
+    fn new_space(&mut self, database: Vec<u8>, name: String) -> Result<ShellNewSpaceReply, Error> {
+        let id = key(&database).ok_or(Error::Invalid)?;
+        let made = self.attempt(move |manager| manager.new_space(id, &name));
+        said!(made, ShellNewSpaceReply)
+    }
+
+    fn me(&mut self) -> Result<Option<String>, Error> {
+        self.manage(|manager| Ok(manager.state.me.as_ref().map(|me| me.name.clone())))
+    }
+
+    fn set_name(
+        &mut self,
+        what: Nameable,
+        name: Option<String>,
+    ) -> Result<ShellSetNameReply, Error> {
+        let done = self.attempt(move |manager| manager.set_name(&what, name.as_deref()));
+        said!(done, ShellSetNameReply)
+    }
+
+    fn invite(
+        &mut self,
+        database: Vec<u8>,
+        space: u64,
+        role: RoleInfo,
+        agreed: bool,
+    ) -> Result<ShellInviteReply, Error> {
+        let space = space_key(&database, space)?;
+        let role = role_of(&role);
+        let invited = self.addresses().and_then(|addresses| {
+            self.attempt(move |manager| manager.invite_or_ask(space, role, agreed, addresses))
+        });
+        Ok(invited.unwrap_or_else(|reason| ShellInviteReply::Failed { reason }))
+    }
+
+    fn is_used(&mut self, text: String) -> Result<bool, Error> {
+        let invitation = read(&text).map_err(|_| Error::Invalid)?;
+        self.manage(move |manager| Ok(manager.is_used(&invitation)))
+    }
+
+    fn look(&mut self, text: String) -> Result<ShellLookReply, Error> {
+        let looked = invitation(&text).and_then(|invitation| {
+            self.attempt(move |manager| manager.look_on(text.trim(), &invitation))
+        });
+        Ok(looked.unwrap_or_else(|reason| ShellLookReply::Cannot { reason }))
+    }
+
+    fn stop_looking(&mut self, text: String) -> Result<(), Error> {
+        let invitation = read(&text).map_err(|_| Error::Invalid)?;
+        self.manage(move |manager| manager.stop_looking_at(&invitation))
+    }
+
+    fn join(&mut self, text: String) -> Result<ShellJoinReply, Error> {
+        let joined = invitation(&text).and_then(|invitation| {
+            let text = text.trim().to_owned();
+            let joined = self.attempt(move |manager| manager.join(text, &invitation))?;
+            joined.map(drop).map_err(|obstacle| obstacle.to_string())
+        });
+        said!(joined, ShellJoinReply)
+    }
+
+    fn leave(&mut self, database: Vec<u8>, space: u64) -> Result<ShellLeaveReply, Error> {
+        let (id, space) = space_key(&database, space)?;
+        let left = self
+            .attempt(move |manager| manager.leave(id, space))
+            .and_then(|left| left.map_err(why_not));
+        said!(left, ShellLeaveReply)
+    }
+
+    fn computers(
+        &mut self,
+        sink: &mut dyn FnMut(Computer) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let computers = self.manage(|manager| Ok(manager.computers()))?;
+        computers.into_iter().try_for_each(sink)
+    }
+
+    fn remove_computer(&mut self, connection: Vec<u8>) -> Result<ShellRemoveComputerReply, Error> {
+        let connection = ConnectionKey(key(&connection).ok_or(Error::Invalid)?);
+        let removed = self.attempt(move |manager| manager.remove_computer(connection));
+        Ok(match removed {
+            Ok((spaces, kept)) => ShellRemoveComputerReply::Removed { spaces, kept },
+            Err(reason) => ShellRemoveComputerReply::Failed { reason },
+        })
+    }
+
+    fn pairing_code(&mut self) -> Result<ShellPairingCodeReply, Error> {
+        let shown = self.addresses().and_then(|addresses| {
+            self.attempt(move |manager| manager.pairing_code(&addresses).map(drop))
+        });
+        said!(shown, ShellPairingCodeReply)
+    }
+
+    fn pair_with(&mut self, code: String) -> Result<ShellPairWithReply, Error> {
+        let code = crate::pairing::read(&code).map_err(|err| reason(&err));
+        let begun = code.and_then(|code| {
+            let addresses = self.addresses()?;
+            self.attempt(move |manager| manager.pair_with(code, addresses))
+        });
+        said!(begun, ShellPairWithReply)
+    }
+
+    fn pairing(&mut self) -> Result<ShellPairingReply, Error> {
+        let state = self.manage(|manager| Ok(manager.pairing_state()))?;
+        Ok(pairing_reply(state))
+    }
+
+    fn agree_to_pair(&mut self, same: bool) -> Result<ShellAgreeToPairReply, Error> {
+        let agreed = self.attempt(move |manager| manager.agree_to_pair(same));
+        said!(agreed, ShellAgreeToPairReply)
+    }
+
+    fn stop_pairing(&mut self) -> Result<(), Error> {
+        self.manage(|manager| {
+            manager.stop_pairing();
+            Ok(())
+        })
+    }
+
+    fn network(&mut self) -> Result<Network, Error> {
+        self.manage(|manager| {
+            let network = manager.state.network.clone();
+            Ok(Network {
+                announces: network.announce,
+                address: network.entered,
+            })
+        })
+    }
+
+    fn set_network(&mut self, network: Network) -> Result<ShellSetNetworkReply, Error> {
+        let address = network
+            .address
+            .map(|text| text.trim().parse::<SocketAddr>());
+        let done = match address.transpose() {
+            Err(_) => Err("This is not an address with a port, like 203.0.113.7:4040".into()),
+            Ok(address) => {
+                self.attempt(move |manager| manager.set_network(network.announces, address))
+            }
+        };
+        said!(done, ShellSetNetworkReply)
     }
 }
 

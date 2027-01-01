@@ -84,6 +84,9 @@ pub struct Rules {
     pub start_ms: u64,
     /// A host gets the same question again after this time, if it could not say yes yet.
     pub ask_again_ms: u64,
+    /// The home often decides at once, and the host has only passed the question on. So the first pauses
+    /// after that are as short as this, and each is twice as long as the one before.
+    pub first_again_ms: u64,
     /// The longest pause before the next attempt to reach a host, because somebody waits for it.
     pub longest_host_pause_ms: u64,
     /// While saving energy, a connection rests after so long without a message.
@@ -113,6 +116,7 @@ impl Default for Rules {
             message_ms: 2 * MINUTE_MS,
             start_ms: 10_000,
             ask_again_ms: 30_000,
+            first_again_ms: 2_000,
             longest_host_pause_ms: 5 * MINUTE_MS,
             idle_ms: 30_000,
             rest_ms: 5 * MINUTE_MS,
@@ -127,6 +131,13 @@ impl Rules {
         first_ms
             .saturating_mul(1 << failures.saturating_sub(1).min(20))
             .min(self.longest_pause_ms / 5 * 4)
+    }
+
+    /// The pause before a host is asked again that waits for the home, if it is one of the short ones.
+    fn soon_again(&self, waits: u32) -> Option<u64> {
+        let doubled = waits.checked_sub(1)?.min(20);
+        let pause = self.first_again_ms.saturating_mul(1 << doubled);
+        (pause < self.ask_again_ms).then_some(pause)
     }
 }
 
@@ -420,6 +431,9 @@ struct Link {
     asks: Option<(Voice, u64)>,
     /// The others that want to ask, and when their next turn may begin.
     turns: BTreeMap<Voice, u64>,
+    /// How often the host has said that it waits for the home, to all of them together, because it
+    /// counts their questions together as well.
+    waits: u32,
     /// Those that got a yes over this connection.
     admitted: BTreeSet<Voice>,
     /// Of these, those whose store has ended since then, or was not running. When it opens, it does not
@@ -1002,23 +1016,52 @@ impl Links {
     /// The actions as a store has to hear them. It only knows devices, so whom it has lost in one space
     /// is gone for it in all. If the device can still be reached in another one, it hears that again,
     /// or it would say nothing there until the connection or the store begins anew.
+    ///
+    /// The end of a turn is no loss while the device is there for somebody else. Otherwise all the
+    /// others would ask it again, and it hears only one of them.
     #[must_use]
-    pub fn for_stores(&self, mut actions: Vec<Action>) -> Vec<Action> {
+    pub fn for_stores(&self, actions: Vec<Action>) -> Vec<Action> {
+        let mut told = Vec::with_capacity(actions.len());
         let mut again = BTreeMap::new();
-        for action in &actions {
+        for action in actions {
             match action {
                 Action::Lost(lost) => {
                     let whom = (lost.database, lost.device);
                     let reached = self.open.values().flat_map(|id| &self.links[id].reached);
-                    let mut same = reached.filter(|voice| (voice.database, voice.device) == whom);
-                    again.extend(same.next().map(|voice| (whom, *voice)));
+                    let same = reached.filter(|voice| (voice.database, voice.device) == whom);
+                    let (hosts, partners): (Vec<_>, Vec<_>) =
+                        same.copied().partition(|voice| self.is_host(*voice));
+                    let is_there = !hosts.is_empty() || !partners.is_empty();
+                    if is_there && self.is_host(lost) {
+                        continue;
+                    }
+                    // A partner stands for all spaces, and a host only for its own.
+                    let all = match partners.first() {
+                        Some(&partner) => vec![partner],
+                        None => hosts,
+                    };
+                    again.insert(whom, all);
                 }
-                Action::Reached(voice) => drop(again.remove(&(voice.database, voice.device))),
+                Action::Reached(voice) if !self.is_host(voice) => {
+                    again.remove(&(voice.database, voice.device));
+                }
                 _ => {}
             }
+            told.push(action);
         }
-        actions.extend(again.into_values().map(Action::Reached));
-        actions
+        for voice in again.into_values().flatten() {
+            if !told.contains(&Action::Reached(voice)) {
+                told.push(Action::Reached(voice));
+            }
+        }
+        told
+    }
+
+    /// Whether this is the host of a space, which only one space may ask at a time.
+    #[must_use]
+    pub fn is_host(&self, voice: Voice) -> bool {
+        let mut peers = self.peers.values();
+        peers.any(|peer| peer.hosts.contains(&voice))
     }
 
     /// Whether a store may still need the bytes of a message that is complete.
@@ -1098,7 +1141,8 @@ impl Links {
                 Store::Starting => None,
                 // Starting it only to ask again is not worth it as often.
                 Store::Asleep => {
-                    let pause = self.rules.longest_host_pause_ms;
+                    let soon = self.rules.soon_again(link.waits);
+                    let pause = soon.unwrap_or(self.rules.longest_host_pause_ms);
                     Some((last.map_or(0, |at| at + pause), *voice))
                 }
             }
@@ -1150,17 +1194,21 @@ impl Links {
             Message::Preview(preview) => (preview.space, None),
             _ => return,
         };
-        let again = now + self.rules.ask_again_ms;
         let link = self.links.get_mut(&id).expect("it has said something");
         let Some((voice, _)) = link.asks.filter(|(voice, _)| voice.space == space) else {
             return;
         };
         link.asks = None;
+        let mut pause = self.rules.ask_again_ms;
+        if status == Some(JoinStatus::WaitingForHome) {
+            link.waits += 1;
+            pause = self.rules.soon_again(link.waits).unwrap_or(pause);
+        }
         if status == Some(JoinStatus::Accepted) {
             link.admitted.insert(voice);
             link.outdated.remove(&voice);
         } else {
-            link.turns.insert(voice, again);
+            link.turns.insert(voice, now + pause);
         }
         self.tell_stores(id, out);
         self.end_quiet(id, now, out);
@@ -2090,6 +2138,7 @@ impl Link {
             asks: None,
             is_doubled: false,
             turns: BTreeMap::new(),
+            waits: 0,
             admitted: BTreeSet::new(),
             outdated: BTreeSet::new(),
             quiet: None,

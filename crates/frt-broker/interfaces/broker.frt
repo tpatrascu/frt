@@ -110,6 +110,12 @@ record GivenName {
     name: text,
 }
 
+// What the user calls a computer of theirs. Nobody else hears of it.
+record DeviceName {
+    connection: bytes32,
+    name: text,
+}
+
 record BrokerState {
     generation: u64,
     next_app_id: u64,
@@ -121,6 +127,7 @@ record BrokerState {
     network: NetworkRecord,
     me: OwnName?,
     people: [GivenName],
+    devices: [DeviceName],
     layout: bytes,
 }
 
@@ -172,17 +179,34 @@ record InvitedRecord {
     database: bytes32,
     space: u64,
     secret_hash: bytes32,
-    role: u8,
+    // None if it is only for another device of the user.
+    role: u8?,
     // In Unix seconds.
     expires: u64,
     // The device that has come with it.
     used_by: bytes32?,
 }
 
+// What the user has seen of what went wrong in a space.
+record SeenRecord {
+    database: bytes32,
+    space: u64,
+    // The own change with the highest number that was refused.
+    refused: u64,
+    stopped: bool,
+}
+
+// An invitation from the other device of the user. It waits until the app of the space is there.
+record OfferedRecord {
+    invitation: text,
+}
+
 record SpaceList {
     spaces: [SpaceRecord],
     away: [AwayRecord],
     invited: [InvitedRecord],
+    seen: [SeenRecord],
+    offered: [OfferedRecord],
 }
 
 // ============================================================================
@@ -239,6 +263,8 @@ union Wish {
 
 record DeviceRecord {
     device: bytes32,
+    // The computer that it is on, once it has said so.
+    connection: bytes32?,
     connected: bool,
     // Unix time in milliseconds, if there was any contact since the store was opened.
     last_contact_ms: u64?,
@@ -252,6 +278,8 @@ record SpaceStateRecord {
     blocked: [u64],
     refused: [u64],
     stopped: text?,
+    // The device that decides the order.
+    home: bytes32,
     removed_by: bytes32?,
     devices: [DeviceRecord],
 }
@@ -301,7 +329,7 @@ interface StoreControl @1 {
     AddSync(channel: handle<channel>) -> Ok | Denied
     // `publisher`, `app`, `version`, `database` and `schema_hash` name the database for whoever joins, and
     // `connection` and `addresses` say where this computer is.
-    Invite(space: u64, name: text, role: u8, expires: u64, publisher: bytes32, app: text, version: u64, database: text, schema_hash: bytes32, connection: bytes32, addresses: [text]) -> Invited(invitation: text) | Refused(reason: text)
+    Invite(space: u64, name: text, role: u8?, expires: u64, publisher: bytes32, app: text, version: u64, database: text, schema_hash: bytes32, connection: bytes32, addresses: [text]) -> Invited(invitation: text) | Refused(reason: text)
     // What to do with the request of `JoinAsked`, for which the user has made an invitation.
     // Sign: the changes that admit the device are missing. The first one has this number. If its
     // person is not a member yet, there are two of them. After `Decide`, the broker calls this again.

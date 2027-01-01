@@ -187,6 +187,21 @@ impl<T: Send + 'static> Carrier<T> {
     }
 }
 
+/// A text of ours.
+pub fn text(text: &str) -> io::Result<Content> {
+    let mut to = File::from(create_memfd(c"frt-content", 0)?);
+    to.write_all(text.as_bytes())?;
+    Ok(Content {
+        kinds: names(&[TEXTS[0].into()]),
+        memory: seal(to)?,
+    })
+}
+
+/// Whether programs call plain text like this.
+pub fn is_text(kind: &str) -> bool {
+    name(kind) == TEXTS[0]
+}
+
 /// Nobody can change it from now on.
 fn seal(file: File) -> io::Result<RegionFd> {
     add_seals(file.as_fd(), REGION_REQUIRED_SEALS)?;

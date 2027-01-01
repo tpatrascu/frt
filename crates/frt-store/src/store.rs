@@ -447,7 +447,13 @@ impl Store {
     /// There is a connection to a device now, which has proved who it is. Also after a short
     /// interruption, because messages may be lost.
     pub fn reached(&self, device: DeviceKey) {
-        self.sync.reached(device);
+        self.sync.reached(device, None);
+    }
+
+    /// The same for the host of a space that this device wants to join or has asked to leave. A host
+    /// answers one question at a time, so only this space asks now.
+    pub fn has_turn(&self, device: DeviceKey, space: u64) {
+        self.sync.reached(device, Some(space));
     }
 
     /// The connection has ended.

@@ -26,18 +26,19 @@ use frt_sync::decide::Wish;
 
 use crate::{
     Broker, BrokerPaths,
-    flow::{Access, Rights},
+    flow::{Access, Rights, SpaceKey},
     grants::*,
     names::Names,
     offer::{Offer, Offers},
+    pairing::Pairing,
     person::{Person, connection_key},
     pressure::Memory,
     process::{ExitReason, Process, ProcessTable, Times, spawn_app},
     proto::{store_control::Call, *},
     reconcile::{Start, directory, grant_rights, schema_hash, store_grant, table_text},
     serve::{
-        BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, StoreStatus,
-        SyncSettings,
+        BrokerLoop, InitialBrokerState, LOOP_TIMEOUT, Launch, LoopControl, Management, PairNews,
+        StoreStatus, SyncSettings,
     },
     shell::{Shows, Ui, UiThread},
     shell_proto::GrantInfo,
@@ -71,7 +72,7 @@ pub struct Choices {
 }
 
 /// The device that a database of this computer is.
-fn own_device(db: &DatabaseRecord) -> DeviceKey {
+pub(crate) fn own_device(db: &DatabaseRecord) -> DeviceKey {
     DeviceSecret::from_seed(db.device_seed.0).public()
 }
 
@@ -116,6 +117,17 @@ pub(crate) enum Work {
         db: DatabaseId,
         run: u64,
     },
+    /// Something about another device of the user, see [`crate::pairing`].
+    Pair {
+        number: u64,
+        news: PairNews,
+    },
+    /// The other device gets the next space.
+    PairNext {
+        number: u64,
+    },
+    /// Another app is here, so spaces that have waited for it can come.
+    JoinOffered,
     /// The answer to [`LoopControl::need`].
     Served {
         number: u64,
@@ -159,7 +171,8 @@ pub(crate) struct Context {
     pub paths: BrokerPaths,
     pub control: LoopControl,
     pub times: Times,
-    pub person: Person,
+    /// See [`Context::person`]. Only pairing ever replaces it.
+    person: Mutex<Arc<Person>>,
     /// Whom others see when the sync service connects to them. It alone has the secret key.
     pub connection: ConnectionKey,
     /// The folder of the sync service.
@@ -173,6 +186,18 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    /// Who uses this computer.
+    pub fn person(&self) -> Arc<Person> {
+        let person = self.person.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&person)
+    }
+
+    /// From now on, this computer belongs to somebody else. Stores that run have to start again.
+    pub fn set_person(&self, person: Person) {
+        let mut before = self.person.lock().unwrap_or_else(|err| err.into_inner());
+        *before = Arc::new(person);
+    }
+
     pub fn next_id(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -195,7 +220,7 @@ struct AppStart {
 }
 
 pub(crate) struct Manager {
-    disk: StateStore,
+    pub(crate) disk: StateStore,
     pub state: BrokerState,
     pub context: Arc<Context>,
     pub processes: Arc<Mutex<ProcessTable>>,
@@ -209,6 +234,10 @@ pub(crate) struct Manager {
     pub starts: HashMap<DatabaseId, Start>,
     /// The same of the sync service.
     pub sync_start: Option<Start>,
+    /// Another device of the user, while the two become a pair.
+    pub pairing: Option<Pairing>,
+    /// What each store has said last about its spaces.
+    pub states: HashMap<SpaceKey, SpaceStateRecord>,
 }
 
 impl Deref for Manager {
@@ -305,7 +334,7 @@ impl Broker {
             paths,
             control: event_loop.control(),
             times,
-            person,
+            person: Mutex::new(Arc::new(person)),
             connection,
             sync,
             directory: Arc::clone(&directory),
@@ -314,7 +343,10 @@ impl Broker {
             sequence,
         });
         let ui = context.paths.ui.clone();
-        let ui = ui.map(|paths| UiThread::start(paths, event_loop.control(), tx.clone()));
+        let ui = ui.map(|paths| {
+            let changes = directory.log().subscribe();
+            UiThread::start(paths, event_loop.control(), tx.clone(), changes)
+        });
         let ui = ui.transpose()?;
         let mut manager = Manager {
             disk,
@@ -328,6 +360,8 @@ impl Broker {
             backlog: VecDeque::new(),
             starts: HashMap::new(),
             sync_start: None,
+            pairing: None,
+            states: HashMap::new(),
         };
         let thread = thread::Builder::new()
             .name("frt-management".into())
@@ -377,7 +411,7 @@ impl Broker {
     }
     /// The person who uses this computer. Members of spaces know them by this key.
     pub fn person(&self) -> io::Result<PersonKey> {
-        self.manage(|m| Ok(m.person.key()))
+        self.manage(|m| Ok(m.person().key()))
     }
     /// Whom others see when this computer connects to them.
     pub fn connection_key(&self) -> io::Result<ConnectionKey> {
@@ -540,7 +574,7 @@ impl Manager {
     fn shows(&self, app: AppId) -> Shows {
         let grants = self.state.grants.iter().filter(|grant| grant.holder == app);
         let mut spaces = grants.filter_map(|grant| grant.choices.spaces.as_ref()?.first());
-        let number = self.person.key().0.first_chunk().copied();
+        let number = self.person().key().0.first_chunk().copied();
         Shows {
             space: spaces.next().copied(),
             me: number.map_or(0, u64::from_le_bytes),
@@ -616,6 +650,9 @@ impl Manager {
                         eprintln!("frt-broker: weight of {}: {e}", process.unit_name());
                     }
                 }
+                Work::Pair { number, news } => self.pair_news(number, news),
+                Work::PairNext { number } => self.pair_next(number),
+                Work::JoinOffered => self.join_offered(),
                 // Nobody waits for this any more.
                 Work::Served { .. } => {}
                 Work::Stop => return,
@@ -936,6 +973,7 @@ impl Manager {
         self.control
             .publish(GrantTable::load(&after).map_err(io::Error::other)?)?;
         self.revoke_stores(&dropped)?;
+        let _ = self.tx.send(Work::JoinOffered);
         Ok(app)
     }
 

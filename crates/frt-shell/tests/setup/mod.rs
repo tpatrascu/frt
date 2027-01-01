@@ -21,9 +21,14 @@ use frt_shell::layout::{Arranged, Layout, PaneNo, Place, Rect as PlaceIn};
 use frt_shell::proto::pane::{Client, Event};
 use frt_shell::proto::{Content, Layer, PaneCommitReply, PaneNewBufferReply, PixelRect, Rect};
 use frt_shell::service::Service;
+use frt_shell::shell_proto::shell::Call;
 use frt_shell::shell_proto::{
-    AppInfo, AppLimits, AppName, Choice, GrantInfo, NamedBy, Path as FlowPath, Prompt,
-    ShellAnswerReply, ShellPromptReply, ShellStartReply, shell,
+    AppInfo, AppLimits, AppName, Choice, Computer, GrantInfo, MemberInfo, Nameable, NamedBy,
+    Network, Path as FlowPath, Place as SpacePlace, Prompt, Role, ShellAgreeToPairReply,
+    ShellAnswerReply, ShellInviteReply, ShellJoinReply, ShellLeaveReply, ShellLookReply,
+    ShellNewSpaceReply, ShellPairWithReply, ShellPairingCodeReply, ShellPairingReply,
+    ShellPromptReply, ShellRemoveComputerReply, ShellSetNameReply, ShellSetNetworkReply,
+    ShellStartReply, SpaceInfo, shell,
 };
 use wayland_client::Connection;
 
@@ -54,6 +59,20 @@ pub struct Known {
     pub paths: Vec<FlowPath>,
     /// What the user has refused for good, for every app.
     pub refused: Vec<String>,
+    pub spaces: Vec<SpaceInfo>,
+    pub members: Vec<MemberInfo>,
+    pub places: Vec<SpacePlace>,
+    pub computers: Vec<Computer>,
+    pub me: Option<String>,
+    pub network: Option<Network>,
+    /// The next answers. Without them, the calls about sharing fail.
+    pub invited: Option<ShellInviteReply>,
+    pub looked: Option<ShellLookReply>,
+    pub pairing: Option<ShellPairingReply>,
+    pub removed: Option<ShellRemoveComputerReply>,
+    pub is_used: bool,
+    /// Everything that the user has done on the pages about sharing.
+    pub done: Vec<Call>,
 }
 
 pub struct StandIn(Arc<Mutex<Known>>);
@@ -177,6 +196,168 @@ impl shell::Server for StandIn {
 
     fn window_handle(&mut self, _: String) -> Result<(), Error> {
         Ok(())
+    }
+
+    fn spaces(
+        &mut self,
+        sink: &mut dyn FnMut(SpaceInfo) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let spaces = self.0.lock().unwrap().spaces.clone();
+        spaces.into_iter().try_for_each(sink)
+    }
+
+    fn members(
+        &mut self,
+        _: Vec<u8>,
+        _: u64,
+        sink: &mut dyn FnMut(MemberInfo) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let members = self.0.lock().unwrap().members.clone();
+        members.into_iter().try_for_each(sink)
+    }
+
+    fn seen(&mut self, database: Vec<u8>, space: u64) -> Result<(), Error> {
+        self.did(Call::Seen { database, space });
+        Ok(())
+    }
+
+    fn places(
+        &mut self,
+        sink: &mut dyn FnMut(SpacePlace) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let places = self.0.lock().unwrap().places.clone();
+        places.into_iter().try_for_each(sink)
+    }
+
+    fn new_space(&mut self, database: Vec<u8>, name: String) -> Result<ShellNewSpaceReply, Error> {
+        self.did(Call::NewSpace { database, name });
+        Ok(ShellNewSpaceReply::Ok)
+    }
+
+    fn me(&mut self) -> Result<Option<String>, Error> {
+        Ok(self.0.lock().unwrap().me.clone())
+    }
+
+    fn set_name(
+        &mut self,
+        what: Nameable,
+        name: Option<String>,
+    ) -> Result<ShellSetNameReply, Error> {
+        if what == Nameable::Me {
+            self.0.lock().unwrap().me.clone_from(&name);
+        }
+        self.did(Call::SetName { what, name });
+        Ok(ShellSetNameReply::Ok)
+    }
+
+    fn invite(
+        &mut self,
+        database: Vec<u8>,
+        space: u64,
+        role: Role,
+        agreed: bool,
+    ) -> Result<ShellInviteReply, Error> {
+        self.did(Call::Invite {
+            database,
+            space,
+            role,
+            agreed,
+        });
+        let asks = self.0.lock().unwrap().invited.take_if(|_| !agreed);
+        Ok(asks.unwrap_or(ShellInviteReply::Invited {
+            text: INVITATION.into(),
+            expires: 4_000_000_000,
+        }))
+    }
+
+    fn is_used(&mut self, _: String) -> Result<bool, Error> {
+        Ok(self.0.lock().unwrap().is_used)
+    }
+
+    fn look(&mut self, invitation: String) -> Result<ShellLookReply, Error> {
+        self.did(Call::Look { invitation });
+        let looked = self.0.lock().unwrap().looked.clone();
+        Ok(looked.unwrap_or(ShellLookReply::Cannot {
+            reason: "this is no invitation".into(),
+        }))
+    }
+
+    fn stop_looking(&mut self, invitation: String) -> Result<(), Error> {
+        self.did(Call::StopLooking { invitation });
+        Ok(())
+    }
+
+    fn join(&mut self, invitation: String) -> Result<ShellJoinReply, Error> {
+        self.did(Call::Join { invitation });
+        Ok(ShellJoinReply::Ok)
+    }
+
+    fn leave(&mut self, database: Vec<u8>, space: u64) -> Result<ShellLeaveReply, Error> {
+        self.did(Call::Leave { database, space });
+        Ok(ShellLeaveReply::Failed {
+            reason: "You are the only owner".into(),
+        })
+    }
+
+    fn computers(
+        &mut self,
+        sink: &mut dyn FnMut(Computer) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let computers = self.0.lock().unwrap().computers.clone();
+        computers.into_iter().try_for_each(sink)
+    }
+
+    fn remove_computer(&mut self, connection: Vec<u8>) -> Result<ShellRemoveComputerReply, Error> {
+        self.did(Call::RemoveComputer { connection });
+        let removed = self.0.lock().unwrap().removed.clone();
+        Ok(removed.expect("nobody expected that"))
+    }
+
+    fn pairing_code(&mut self) -> Result<ShellPairingCodeReply, Error> {
+        self.did(Call::PairingCode {});
+        Ok(ShellPairingCodeReply::Ok)
+    }
+
+    fn pair_with(&mut self, code: String) -> Result<ShellPairWithReply, Error> {
+        self.did(Call::PairWith { code });
+        Ok(ShellPairWithReply::Ok)
+    }
+
+    fn pairing(&mut self) -> Result<ShellPairingReply, Error> {
+        let pairing = self.0.lock().unwrap().pairing.clone();
+        Ok(pairing.unwrap_or(ShellPairingReply::None))
+    }
+
+    fn agree_to_pair(&mut self, same: bool) -> Result<ShellAgreeToPairReply, Error> {
+        self.did(Call::AgreeToPair { same });
+        Ok(ShellAgreeToPairReply::Ok)
+    }
+
+    fn stop_pairing(&mut self) -> Result<(), Error> {
+        self.did(Call::StopPairing {});
+        Ok(())
+    }
+
+    fn network(&mut self) -> Result<Network, Error> {
+        let network = self.0.lock().unwrap().network.clone();
+        network.ok_or(Error::Internal)
+    }
+
+    fn set_network(&mut self, network: Network) -> Result<ShellSetNetworkReply, Error> {
+        self.0.lock().unwrap().network = Some(network.clone());
+        self.did(Call::SetNetwork { network });
+        Ok(ShellSetNetworkReply::Ok)
+    }
+}
+
+/// As long as a real one.
+pub const INVITATION: &str = "mfrggzdfmztwq2lknnwg23tpobyxe43uov3ho6dzpiydcmrtgq2tmnzyhfqwey3eixtg\
+     wq2lknnwg23tpobyxe43uov3ho6dzpiydcmrtgq2tmnzyhfqwey3emfrggzdfmztwq2lknnwg23tpobyxe43uov3ho6dz\
+     piydcmrtgq2tmnzyhfqwey3emfrggzdfmztwq2lknnwg23tpobyxe43uov3ho6dzpiydcmrtgq2tmnzyhfqwey3e";
+
+impl StandIn {
+    fn did(&self, call: Call) {
+        self.0.lock().unwrap().done.push(call);
     }
 }
 

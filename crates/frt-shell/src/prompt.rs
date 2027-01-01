@@ -133,7 +133,7 @@ pub fn space_name(space: &SpaceName) -> String {
 }
 
 /// With a part of the key if somebody else is called the same.
-fn person_name(person: &PersonName) -> String {
+pub fn person_name(person: &PersonName) -> String {
     let name = name(&person.text, &person.by);
     if person.same {
         format!("{name} ({})", key_text(&person.key))
@@ -160,6 +160,8 @@ pub fn path_text(path: &Path) -> Vec<Span> {
     text.push(plain(" could reach "));
     let count = path.seen_by.len() + path.more as usize;
     match path.seen_by.as_slice() {
+        // Only on the page for inviting, where nobody knows yet who comes.
+        [] if count == 0 => text.push(bold("whoever joins")),
         [] => text.push(plain(format!("{count} people"))),
         [one, two] if count == 2 => text.extend([
             bold(person_name(one)),

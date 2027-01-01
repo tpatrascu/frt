@@ -44,7 +44,7 @@ pub const NOW_SECS: u64 = 1_700_000_000;
 pub fn new_invitation(role: Role) -> NewInvitation {
     NewInvitation {
         space_name: "Sim".into(),
-        role,
+        role: Some(role),
         expires: NOW_SECS + INVITATION_SECS,
         database: SpaceDatabase {
             publisher: [1; 32],

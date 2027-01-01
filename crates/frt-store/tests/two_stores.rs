@@ -952,7 +952,7 @@ impl Joiner {
 fn invitation(role: Role) -> NewInvitation {
     NewInvitation {
         space_name: "Family".into(),
-        role,
+        role: Some(role),
         expires: BEGIN_MS / 1_000 + 3_600,
         database: SpaceDatabase {
             publisher: [1; 32],

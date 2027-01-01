@@ -43,7 +43,12 @@ pub const DOMAIN_JOIN_REQUEST: &str = "frt v1 join request";
 pub const DOMAIN_LEAVE_REQUEST: &str = "frt v1 leave request";
 pub const DOMAIN_JOIN_FRAME: &str = "frt v1 join frame";
 pub const DOMAIN_SPACE_TAG: &str = "frt v1 space tag";
-pub const DOMAIN_PAIRING_CODE: &str = "frt v1 pairing code";
+pub const DOMAIN_PAIRING_DIGITS: &str = "frt v1 pairing digits";
+pub const DOMAIN_PAIRING_PROMISE: &str = "frt v1 pairing promise";
+pub const DOMAIN_PAIRING_TALK: &str = "frt v1 pairing talk";
+pub const DOMAIN_PAIRING_GIFT: &str = "frt v1 pairing gift";
+pub const DOMAIN_PAIRING_SPACES: &str = "frt v1 pairing spaces";
+pub const DOMAIN_PAIRING_TEXT: &str = "frt v1 pairing text";
 pub const DOMAIN_INVITE_HASH: &str = "frt v1 invite secret hash";
 pub const DOMAIN_INVITE_TEXT: &str = "frt v1 invitation text";
 pub const DOMAIN_HPKE_INFO: &str = "frt v1 hpke epoch key";
@@ -397,6 +402,17 @@ impl DeviceSecret {
             ciphertext,
         )
     }
+
+    /// Open what [`hpke_seal_raw`] has made for this device.
+    pub fn hpke_open_raw(
+        &self,
+        info: &[u8],
+        enc_key: &[u8; 32],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        hpke_open_raw(&self.x_seed, enc_key, info, aad, ciphertext)
+    }
 }
 
 /// Sync-service connection Ed25519 secret key (Y3). Zeroized on drop.
@@ -573,12 +589,22 @@ pub fn hpke_seal(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<([u8; 32], Vec<u8>), CryptoError> {
+    let info = hpke_info(space, epoch, recipient_device);
+    hpke_seal_raw(recipient_x25519, &info, aad, plaintext)
+}
+
+/// The same with any `info`. Only [`DeviceSecret::hpke_open_raw`] with the same one can open it.
+pub fn hpke_seal_raw(
+    recipient_x25519: X25519Public,
+    info: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<([u8; 32], Vec<u8>), CryptoError> {
     validate_x25519_public(recipient_x25519)?;
     let pk = <HpkeKem as hpke::Kem>::PublicKey::from_bytes(&recipient_x25519.0)
         .map_err(|_| CryptoError::InvalidKey)?;
-    let info = hpke_info(space, epoch, recipient_device);
     let (enc, ct) =
-        single_shot_seal::<HpkeAead, HpkeKdf, HpkeKem>(&OpModeS::Base, &pk, &info, plaintext, aad)
+        single_shot_seal::<HpkeAead, HpkeKdf, HpkeKem>(&OpModeS::Base, &pk, info, plaintext, aad)
             .map_err(|_| CryptoError::HpkeFailed)?;
     let enc_bytes: [u8; 32] = enc
         .to_bytes()

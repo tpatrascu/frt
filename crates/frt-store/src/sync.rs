@@ -165,6 +165,8 @@ pub struct SpaceState {
     /// members, for example if somebody else was faster.
     pub refused: Vec<u64>,
     pub stopped: Option<Stop>,
+    /// The device that decides the order.
+    pub home: DeviceKey,
     /// Who has removed this device. The rows are still here.
     pub removed_by: Option<PersonKey>,
     /// All others.
@@ -174,6 +176,8 @@ pub struct SpaceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceState {
     pub device: DeviceKey,
+    /// The computer that it is on, once it has said so.
+    pub connection: Option<ConnectionKey>,
     pub connected: bool,
     /// Unix time in milliseconds. `None` if there was no contact since the store was opened.
     pub last_contact_ms: Option<u64>,
@@ -624,7 +628,7 @@ impl Exchange {
         Delivered::Taken
     }
 
-    pub(crate) fn reached(self: &Arc<Self>, device: DeviceKey) {
+    pub(crate) fn reached(self: &Arc<Self>, device: DeviceKey, turn: Option<u64>) {
         self.job(move |sync| {
             let spaces = {
                 let mut shared = lock(&sync.shared);
@@ -632,7 +636,7 @@ impl Exchange {
                 shared.contact_ms.insert(device, sync.unix_ms());
                 shared.spaces.keys().copied().collect::<Vec<_>>()
             };
-            sync.outside.reached(sync, device);
+            sync.outside.reached(sync, device, turn);
             let working = &mut *lock(&sync.working);
             for space in spaces {
                 sync.connect(working, space, device);
@@ -731,6 +735,7 @@ impl Exchange {
         state.devices = devices
             .map(|device| DeviceState {
                 device,
+                connection: known.contacts.get(&device).map(|it| it.cert.connection),
                 connected: shared.connected.contains(&device),
                 last_contact_ms: shared.contact_ms.get(&device).copied(),
             })
@@ -1630,6 +1635,7 @@ impl Exchange {
             blocked: blocked.map(|own| own.number).collect(),
             refused: tx.refused()?.into_keys().collect(),
             stopped: meta.stopped,
+            home: meta.home,
             removed_by: None,
             devices: Vec::new(),
         };

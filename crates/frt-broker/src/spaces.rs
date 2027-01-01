@@ -35,7 +35,10 @@ use frt_sync::tx::Hash;
 use crate::flow::{Audience, SpaceKey};
 use crate::grants::DatabaseId;
 use crate::names::SpaceNames;
-use crate::proto::{AwayKind, AwayRecord, InvitedRecord, MemberRecord, SpaceList, SpaceRecord};
+use crate::proto::{
+    AwayKind, AwayRecord, InvitedRecord, MemberRecord, OfferedRecord, SeenRecord, SpaceList,
+    SpaceRecord,
+};
 use crate::state::BROKER_FILE_MODE;
 
 const MAGIC: &[u8; 8] = b"FRTSPAC\0";
@@ -75,9 +78,18 @@ pub(crate) struct Away {
 pub(crate) struct Invited {
     pub space: u64,
     pub secret_hash: Hash,
-    pub role: Role,
+    /// `None` if it is only for another device of the user.
+    pub role: Option<Role>,
     pub expires: u64,
     pub used_by: Option<DeviceKey>,
+}
+
+/// What the user has seen already.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// The own change with the highest number that was refused.
+    pub refused: u64,
+    pub stopped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -87,6 +99,8 @@ struct Database {
     spaces: BTreeMap<u64, Space>,
     away: BTreeMap<u64, Away>,
     invited: Vec<Invited>,
+    /// What the user has seen of what went wrong in a space.
+    seen: BTreeMap<u64, Seen>,
     /// Nothing is known until the store has opened.
     is_unknown: bool,
 }
@@ -95,6 +109,8 @@ struct Database {
 #[derive(Debug, Default)]
 pub(crate) struct Spaces {
     databases: BTreeMap<DatabaseId, Database>,
+    /// Invitations from the other device of the user that wait for their app.
+    offered: Vec<String>,
 }
 
 impl Space {
@@ -181,9 +197,16 @@ impl Spaces {
         database.invited.push(new);
     }
 
-    /// The role that the user has offered to this device. From then on, nobody else can come with the
-    /// same invitation, so save the list before anything is signed.
-    pub fn admit(&mut self, id: DatabaseId, request: &JoinRequest, now_secs: u64) -> Option<Role> {
+    /// The role that the user, who is `me`, has offered to this device. Without a role in it, it is
+    /// another device of the user. From then on, nobody else can come with the same invitation, so save
+    /// the list before anything is signed.
+    pub fn admit(
+        &mut self,
+        id: DatabaseId,
+        request: &JoinRequest,
+        me: PersonKey,
+        now_secs: u64,
+    ) -> Option<Option<Role>> {
         let device = request.cert.device;
         let invited = &mut self.databases.get_mut(&id)?.invited;
         let one = invited.iter_mut().find(|one| {
@@ -191,11 +214,70 @@ impl Spaces {
                 Some(by) => by == device,
                 None => one.expires > now_secs,
             };
-            let is_meant = one.space == request.space && !request.is_look;
+            let is_own = one.role.is_some() || request.cert.person == me;
+            let is_meant = one.space == request.space && !request.is_look && is_own;
             is_open && is_meant && request.verify(&one.secret_hash).is_ok()
         })?;
         one.used_by = Some(device);
         Some(one.role)
+    }
+
+    /// Whether somebody has come with this invitation, so that nobody else can.
+    pub fn is_used(&self, secret_hash: &Hash) -> bool {
+        let mut invited = self.databases.values().flat_map(|one| &one.invited);
+        invited.any(|one| one.secret_hash == *secret_hash && one.used_by.is_some())
+    }
+
+    /// Nobody can come anymore with an invitation for another device of the user, except those who have
+    /// used it already.
+    pub fn withdraw_own_invitations(&mut self) {
+        for database in self.databases.values_mut() {
+            let invited = &mut database.invited;
+            invited.retain(|one| one.role.is_some() || one.used_by.is_some());
+        }
+    }
+
+    pub fn seen(&self, id: DatabaseId, space: u64) -> Seen {
+        let database = self.databases.get(&id);
+        let seen = database.and_then(|database| database.seen.get(&space));
+        seen.copied().unwrap_or_default()
+    }
+
+    pub fn set_seen(&mut self, id: DatabaseId, space: u64, seen: Seen) {
+        if let Some(database) = self.databases.get_mut(&id) {
+            database.seen.insert(space, seen);
+        }
+    }
+
+    pub fn offered(&self) -> &[String] {
+        &self.offered
+    }
+
+    pub fn set_offered(&mut self, offered: Vec<String>) {
+        self.offered = offered;
+    }
+
+    /// Whether this computer is in any space, or on the way into one or out of it. Nobody knows that
+    /// while a store has not said what it has.
+    pub fn has_any(&self) -> bool {
+        self.databases.values().any(|database| {
+            let mut away = database.away.values();
+            database.is_unknown
+                || !database.spaces.is_empty()
+                || away.any(|away| away.why != Why::Look)
+        })
+    }
+
+    /// The spaces that this person is in, and this computer too.
+    pub fn spaces_with(&self, person: PersonKey) -> Vec<SpaceKey> {
+        let all = self.databases.iter().flat_map(|(&id, database)| {
+            let spaces = database.spaces.iter().filter(|(_, space)| {
+                let mut members = space.members.iter();
+                !space.removed && members.any(|member| member.person == person)
+            });
+            spaces.map(move |(&space, _)| (id, space))
+        });
+        all.collect()
     }
 
     /// The store has been asked for this space, but has not said anything yet.
@@ -324,7 +406,12 @@ impl Spaces {
             spaces: vec![],
             away: vec![],
             invited: vec![],
+            seen: vec![],
+            offered: vec![],
         };
+        let offered = self.offered.iter().cloned();
+        list.offered
+            .extend(offered.map(|invitation| OfferedRecord { invitation }));
         for (&database, known) in &self.databases {
             for (&number, space) in &known.spaces {
                 list.spaces.push(SpaceRecord {
@@ -349,12 +436,20 @@ impl Spaces {
                     kind,
                 });
             }
+            for (&space, seen) in &known.seen {
+                list.seen.push(SeenRecord {
+                    database,
+                    space,
+                    refused: seen.refused,
+                    stopped: seen.stopped,
+                });
+            }
             for one in &known.invited {
                 list.invited.push(InvitedRecord {
                     database,
                     space: one.space,
                     secret_hash: one.secret_hash.0,
-                    role: one.role.as_u16() as u8,
+                    role: one.role.map(|role| role.as_u16() as u8),
                     expires: one.expires,
                     used_by: one.used_by.map(|device| device.0),
                 });
@@ -387,9 +482,20 @@ impl Spaces {
                 database.away.insert(record.space, Away { why, stage });
             }
         }
+        self.offered = (list.offered.into_iter())
+            .map(|offered| offered.invitation)
+            .collect();
+        for record in list.seen {
+            let (refused, stopped) = (record.refused, record.stopped);
+            let seen = Seen { refused, stopped };
+            self.set_seen(record.database, record.space, seen);
+        }
         for record in list.invited {
+            let role = record.role.map(|role| Role::from_u16(role.into()));
+            // Not one with a role that does not exist.
+            let role = role.map_or(Some(None), |role| role.map(Some));
             if let Some(database) = self.databases.get_mut(&record.database)
-                && let Some(role) = Role::from_u16(record.role.into())
+                && let Some(role) = role
             {
                 database.invited.push(Invited {
                     space: record.space,
@@ -546,6 +652,9 @@ pub enum SpaceEvent {
     StateChanged { database: DatabaseId, space: u64 },
     /// See [`Broker::away`](crate::Broker::away).
     StageChanged { database: DatabaseId, space: u64 },
+    /// What the user calls somebody or something, or how far another device of the user is, see
+    /// [`Broker::pairing`](crate::Broker::pairing).
+    PairingChanged,
 }
 
 #[derive(Default)]
@@ -605,6 +714,11 @@ impl SpaceLog {
 pub struct SpaceEvents(Arc<Reader>);
 
 impl SpaceEvents {
+    /// The broker has ended, and nothing comes anymore.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().is_closed
+    }
+
     /// `None` after this time, or at once if the broker has ended.
     pub fn next(&self, timeout: Duration) -> Option<SpaceEvent> {
         let end = Instant::now() + timeout;
@@ -631,6 +745,7 @@ mod tests {
 
     const DB: DatabaseId = [7; 32];
     const OWN: DeviceKey = DeviceKey([1; 32]);
+    const ME: PersonKey = PersonKey([9; 32]);
     const OTHER: DeviceKey = DeviceKey([2; 32]);
 
     fn space(devices: &[DeviceKey], invited_until: Option<u64>) -> Space {
@@ -688,7 +803,7 @@ mod tests {
         Invited {
             space,
             secret_hash: Hash([space as u8; 32]),
-            role: Role::Writer,
+            role: Some(Role::Writer),
             expires,
             used_by: None,
         }
@@ -734,17 +849,17 @@ mod tests {
         };
         spaces.invited(DB, new, 100);
         // A look uses up nothing, and another space or a time after the end is none of it.
-        assert_eq!(spaces.admit(DB, &request(1, 7, true), 100), None);
-        assert_eq!(spaces.admit(DB, &request(2, 7, false), 100), None);
-        assert_eq!(spaces.admit(DB, &request(1, 7, false), 200), None);
+        assert_eq!(spaces.admit(DB, &request(1, 7, true), ME, 100), None);
+        assert_eq!(spaces.admit(DB, &request(2, 7, false), ME, 100), None);
+        assert_eq!(spaces.admit(DB, &request(1, 7, false), ME, 200), None);
         let mut changed = request(1, 7, false);
         changed.invite_mac[0] ^= 1;
-        assert_eq!(spaces.admit(DB, &changed, 100), None);
+        assert_eq!(spaces.admit(DB, &changed, ME, 100), None);
         assert_eq!(
-            spaces.admit(DB, &request(1, 7, false), 100),
-            Some(Role::Writer)
+            spaces.admit(DB, &request(1, 7, false), ME, 100),
+            Some(Some(Role::Writer))
         );
-        assert_eq!(spaces.admit(DB, &request(1, 8, false), 100), None);
+        assert_eq!(spaces.admit(DB, &request(1, 8, false), ME, 100), None);
         // The same one can ask again, also after the end and after a restart.
         let list = spaces.to_list();
         let mut again = Spaces::default();
@@ -752,10 +867,10 @@ mod tests {
         again.add_list(list);
         for spaces in [&mut spaces, &mut again] {
             assert_eq!(
-                spaces.admit(DB, &request(1, 7, false), 300),
-                Some(Role::Writer)
+                spaces.admit(DB, &request(1, 7, false), ME, 300),
+                Some(Some(Role::Writer))
             );
-            assert_eq!(spaces.admit(DB, &request(1, 8, false), 100), None);
+            assert_eq!(spaces.admit(DB, &request(1, 8, false), ME, 100), None);
         }
     }
 

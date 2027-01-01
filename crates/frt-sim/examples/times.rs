@@ -1066,7 +1066,7 @@ fn join_bench(setup: &Setup) -> Result<()> {
             donor_dev.public(),
             NewInvitation {
                 space_name: "Bench Space".into(),
-                role: Role::Writer,
+                role: Some(Role::Writer),
                 expires: u64::MAX,
                 database: SpaceDatabase {
                     publisher: [1; 32],
