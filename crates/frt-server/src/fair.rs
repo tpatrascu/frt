@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use frt_box::{AccountKey, AccountOrigin};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Mutex as TurnMutex, OwnedSemaphorePermit, Semaphore};
 
 use crate::config::FairUseConfig;
 
@@ -106,7 +106,7 @@ impl RateBucket {
         }
     }
 
-    /// Consume `amount` only if at least `leave` stays.
+    /// Consume `amount` only if at least `leave` stays, and say how long that takes otherwise.
     fn try_take_leaving(
         &mut self,
         amount: u64,
@@ -114,14 +114,19 @@ impl RateBucket {
         rate_per_sec: u64,
         burst: u64,
         now: Instant,
-    ) -> bool {
+    ) -> Result<(), Duration> {
         self.refill(rate_per_sec, burst, now);
         let scale = |n: u64| u128::from(n).saturating_mul(NS_PER_SEC);
-        if self.scaled_tokens < scale(amount).saturating_add(scale(leave)) {
-            return false;
+        // With a very small limit, a message could otherwise wait forever.
+        let amount = amount.min(self.burst.saturating_sub(leave));
+        let needed = scale(amount).saturating_add(scale(leave));
+        if self.scaled_tokens < needed {
+            let wait_ns = (needed - self.scaled_tokens).div_ceil(u128::from(self.rate_per_sec));
+            let wait_ms = (wait_ns.min(u128::from(u64::MAX)) as u64).div_ceil(1_000_000);
+            return Err(Duration::from_millis(wait_ms.max(1)));
         }
         self.scaled_tokens -= scale(amount);
-        true
+        Ok(())
     }
 
     /// Consume `amount` post-hoc (e.g. outbound response bytes), clamping at 0 without failing.
@@ -142,6 +147,8 @@ struct AccountBuckets {
     bytes: RateBucket,
     open_connections: u32,
     in_flight: Arc<Semaphore>,
+    /// Whoever holds it is the next one that gets traffic for its news.
+    news_turn: Arc<TurnMutex<()>>,
 }
 
 struct IpState {
@@ -395,22 +402,55 @@ impl FairUse {
             .debit_saturating(outbound_bytes, byte_rate, byte_burst, now);
     }
 
-    /// Whether an account has traffic left to send `bytes` along with its news, and takes them.
-    ///
-    /// A quarter stays for calls. Otherwise the news would take all of it, and the devices could
-    /// not bring anything new.
+    /// Take the traffic for news with so many bytes of contents, if nobody else waits for it and
+    /// there is enough. Otherwise, [`FairUse::take_news_bytes`] waits.
     pub fn try_take_news_bytes(
         &self,
         account: AccountKey,
         origin: AccountOrigin,
-        bytes: u64,
+        bytes: usize,
     ) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let turn = self.news_turn(account, origin);
+        let Ok(_turn) = turn.try_lock() else {
+            return false;
+        };
+        self.news_bytes(account, origin, bytes).is_ok()
+    }
+
+    /// Wait until the account has traffic for news with so many bytes of contents, and take it.
+    ///
+    /// Who waits first is first. So all devices of a busy team get their news equally late.
+    pub async fn take_news_bytes(&self, account: AccountKey, origin: AccountOrigin, bytes: usize) {
+        let turn = self.news_turn(account, origin);
+        let _turn = turn.lock().await;
+        while let Err(wait) = self.news_bytes(account, origin, bytes) {
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    fn news_turn(&self, account: AccountKey, origin: AccountOrigin) -> Arc<TurnMutex<()>> {
+        let mut inner = self.inner.lock().unwrap();
+        let b = self.account_buckets_mut(&mut inner, account, origin, Instant::now());
+        Arc::clone(&b.news_turn)
+    }
+
+    /// A quarter stays for calls. Otherwise the news would take all of it, and the devices could
+    /// not bring anything new.
+    fn news_bytes(
+        &self,
+        account: AccountKey,
+        origin: AccountOrigin,
+        bytes: usize,
+    ) -> Result<(), Duration> {
         let now = Instant::now();
         let (_, _, byte_rate, byte_burst) = self.rates_for(origin);
         let mut inner = self.inner.lock().unwrap();
         let b = self.account_buckets_mut(&mut inner, account, origin, now);
         b.bytes
-            .try_take_leaving(bytes, byte_burst / 4, byte_rate, byte_burst, now)
+            .try_take_leaving(bytes as u64, byte_burst / 4, byte_rate, byte_burst, now)
     }
 
     /// Check anonymous/unregistered request rate per IP (protects against tag guessing or
@@ -508,6 +548,7 @@ impl FairUse {
                 bytes: RateBucket::new(byte_rate, byte_burst, now),
                 open_connections: 0,
                 in_flight: Arc::new(Semaphore::new(max_in_flight)),
+                news_turn: Arc::default(),
             })
     }
 }
@@ -569,6 +610,45 @@ mod tests {
             fair.try_take_account_request(b, AccountOrigin::Admin, 500)
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn news_wait_in_turn_and_leave_traffic_for_calls() {
+        const ADMIN: AccountOrigin = AccountOrigin::Admin;
+        let cfg = FairUseConfig {
+            bytes_per_sec: 100_000,
+            bytes_burst: 40_000,
+            ..FairUseConfig::default()
+        };
+        let fair = FairUse::new(cfg);
+        let (a, b) = (AccountKey([1; 32]), AccountKey([2; 32]));
+        let begin = Instant::now();
+        assert!(fair.try_take_news_bytes(a, ADMIN, 30_000));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut waiting = tokio::task::JoinSet::new();
+        for n in 0..10 {
+            let (fair, order) = (fair.clone(), Arc::clone(&order));
+            waiting.spawn(async move {
+                fair.take_news_bytes(a, ADMIN, 2_000).await;
+                order.lock().unwrap().push(n);
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Nobody gets ahead of them, but nothing to pay for has nothing to wait for.
+        assert!(!fair.try_take_news_bytes(a, ADMIN, 1));
+        assert!(fair.try_take_news_bytes(a, ADMIN, 0));
+        // Calls are still served, and so is another account.
+        assert!(fair.try_take_account_request(a, ADMIN, 5_000).is_ok());
+        assert!(fair.try_take_news_bytes(b, ADMIN, 30_000));
+        while waiting.join_next().await.is_some() {}
+        assert_eq!(*order.lock().unwrap(), (0..10).collect::<Vec<_>>());
+        // 20,000 bytes of news and 5,000 of the call.
+        assert!(begin.elapsed() >= Duration::from_millis(250));
+        // More than there can ever be.
+        let all = fair.take_news_bytes(a, ADMIN, 1_000_000);
+        tokio::time::timeout(Duration::from_secs(10), all)
+            .await
+            .unwrap();
     }
 
     #[test]

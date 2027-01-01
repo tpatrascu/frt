@@ -4,7 +4,7 @@
 //! Uses `iroh::endpoint::presets::Minimal` with `RelayMode::Disabled` and no address lookup so
 //! zero public iroh servers are ever contacted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use frt_box::{
 use iroh::endpoint::{Connection, IncomingAddr, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use tokio::sync::{Notify, watch};
+use tokio::task::JoinSet;
 
 use crate::config::ServerConfig;
 use crate::connlog::{ConnEvent, ConnEventKind};
@@ -354,48 +355,71 @@ async fn run_news_sender(
     fair: FairUse,
 ) {
     let mut uni: Option<iroh::endpoint::SendStream> = None;
+    // Tags whose account has no traffic left. The others go on meanwhile.
+    let mut without_traffic = BTreeSet::new();
+    let mut waiting = JoinSet::new();
+    let authorized = |tag| {
+        let bindings = engine.bindings().read().unwrap();
+        bindings.authorized_account(device, tag)
+    };
     loop {
-        let batch = queue.feed.lock().unwrap().take();
-        let Some(batch) = batch else {
-            queue.notify.notified().await;
+        let paid = match waiting.try_join_next() {
+            Some(paid) => Some(paid),
+            None => {
+                let next = queue.feed.lock().unwrap().next(&without_traffic);
+                if let Some((tag, bytes)) = next {
+                    if let Some((account, origin)) = authorized(tag)
+                        && !fair.try_take_news_bytes(account, origin, bytes)
+                    {
+                        let fair = fair.clone();
+                        without_traffic.insert(tag);
+                        waiting.spawn(async move {
+                            fair.take_news_bytes(account, origin, bytes).await;
+                            (tag, bytes)
+                        });
+                        continue;
+                    }
+                    Some(Ok((tag, bytes)))
+                } else {
+                    tokio::select! {
+                        Some(paid) = waiting.join_next() => Some(paid),
+                        _ = queue.notify.notified() => None,
+                    }
+                }
+            }
+        };
+        let (tag, bytes) = match paid {
+            Some(Ok(paid)) => paid,
+            Some(Err(_)) => return,
+            None => continue,
+        };
+        without_traffic.remove(&tag);
+        let Some(batch) = queue.feed.lock().unwrap().take(tag, bytes) else {
             continue;
         };
         let news = match batch {
             Batch::Behind(tag) => News::Behind { tag },
             Batch::Pieces(pieces) => {
+                // No longer on the list.
+                if authorized(tag).is_none() {
+                    continue;
+                }
                 let Some((last, _)) = pieces.last() else {
                     continue;
                 };
-                let (tag, position) = (last.tag, last.position);
-                let account = engine
-                    .bindings()
-                    .read()
-                    .unwrap()
-                    .authorized_account(device, tag);
-                // No longer on the list.
-                let Some((account, origin)) = account else {
-                    continue;
-                };
-                let pieces = pieces
-                    .iter()
-                    .filter(|(_, told)| *told != Told::Own)
-                    .map(|(item, told)| {
-                        let bytes = item.bytes.as_ref().filter(|bytes| {
-                            *told == Told::WithBytes
-                                && fair.try_take_news_bytes(account, origin, bytes.len() as u64)
-                        });
-                        NewsPiece {
+                News::Pieces {
+                    tag,
+                    position: last.position,
+                    pieces: pieces
+                        .iter()
+                        .filter(|(_, told)| *told != Told::Own)
+                        .map(|(item, _)| NewsPiece {
                             stream: item.stream,
                             number: item.number,
                             size: item.size,
-                            bytes: bytes.cloned(),
-                        }
-                    })
-                    .collect();
-                News::Pieces {
-                    tag,
-                    position,
-                    pieces,
+                            bytes: item.bytes.clone(),
+                        })
+                        .collect(),
                 }
             }
         };

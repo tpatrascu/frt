@@ -214,7 +214,7 @@ pub enum News {
         /// Empty if the pieces came from this device.
         pieces: Vec<NewsPiece>,
     },
-    /// The device was too slow. There are no more news of this tag until its next `List`.
+    /// Too much was waiting for the device. There are no more news of this tag until its next `List`.
     Behind { tag: SpaceTag },
 }
 
@@ -223,7 +223,7 @@ pub struct NewsPiece {
     pub stream: StreamRef,
     pub number: u64,
     pub size: u32,
-    /// Without the bytes, the device needs a `Get`.
+    /// Left out if there are more than [`MAX_NEWS_PIECE_BYTES`]. Then the device needs a `Get`.
     pub bytes: Option<Vec<u8>>,
 }
 

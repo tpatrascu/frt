@@ -57,7 +57,7 @@ To the devices, it is one more partner in the [exchange](frt_sync.md#51-one-rule
 
 **Who may do what.** An owner gives the server a signed list of connection keys for each space. It serves only these. The space has a hidden name that changes when a member leaves.
 
-**1,000 devices in one space.** If each device fetched and confirmed each message on its own, one change would cause 2,000 calls. So the server sends messages of up to 16 KB along with the news. It numbers everything that arrives for a space, and a device confirms with a single number, at most every 30 seconds: I have everything up to here. With 10 changes per second, that is about 45 calls per second instead of 20,000. If a confirmation is lost, the server only keeps the messages a little longer.
+**1,000 devices in one space.** If each device fetched and confirmed each message on its own, one change would cause 2,000 calls. So the server sends messages of up to 16 KB along with the news. It numbers everything that arrives for a space, and a device confirms with a single number, at most every 30 seconds: I have everything up to here. With 10 changes per second, that is about 45 calls per second instead of 20,000. If a confirmation is lost, the server only keeps the messages a little longer. If a team sends more than its share of the traffic, its news come later, but still with the messages.
 
 **What it can see:** which devices exchange data, when, how much, and from which addresses. What it can do wrong: delay or lose messages. Devices notice missing ones, since they are numbered. As home, it decides the order, and could for example favour one side when two people claim the same task.
 

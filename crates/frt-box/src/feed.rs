@@ -2,18 +2,28 @@
 //!
 //! A device sees the pieces of a tag in the order of their positions, beginning after its `List`.
 //! It confirms a position only because it was told about everything up to there, so nothing may be
-//! left out silently. If it is too slow, it is told that too.
+//! left out silently. If too much waits for it, it is told that too.
+//!
+//! Small pieces always come with their contents. If they came without them whenever an account has
+//! no traffic left, each device would fetch each piece with a call of its own, just when there is
+//! too much to do already.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use crate::{ConnectionKey, MAX_NEWS_PIECES, SpaceTag, StreamRef};
+use crate::{ConnectionKey, MAX_NEWS_PIECE_BYTES, MAX_NEWS_PIECES, SpaceTag, StreamRef};
 
 /// Whoever has more pieces waiting has to ask with `List` again.
 pub const MAX_WAITING_PIECES: usize = 1_000;
 
-/// Contents that wait for one connection. What comes on top is only announced.
-pub const MAX_WAITING_BYTES: usize = 256 * 1024;
+/// Contents that wait for one connection. If more come, the tag with the most of them has to be
+/// asked for with `List` again.
+pub const MAX_WAITING_BYTES: usize = 1024 * 1024;
+
+/// Contents in one message.
+pub const MAX_BATCH_BYTES: usize = 256 * 1024;
+
+const _: () = assert!(MAX_NEWS_PIECE_BYTES <= MAX_BATCH_BYTES);
 
 /// A stored piece, as it is told to others. All connections share one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +43,7 @@ pub struct NewsItem {
 pub enum Told {
     /// It is its own, so only the position counts.
     Own,
+    /// It is too large for the news.
     Announced,
     WithBytes,
 }
@@ -49,9 +60,9 @@ enum State {
     /// The answer to `List` is not known yet. Everything waits.
     Asked,
     Running,
-    /// Too slow, and not told yet.
+    /// Too much was waiting, and the device has not been told yet.
     Lost,
-    /// Too slow, and told.
+    /// Too much was waiting, and the device knows.
     Ended,
 }
 
@@ -63,6 +74,26 @@ struct TagFeed {
     /// Everything up to here is known to the device, or waits in `waiting`.
     position: u64,
     waiting: VecDeque<(Arc<NewsItem>, Told)>,
+}
+
+impl TagFeed {
+    fn bytes(&self) -> usize {
+        self.waiting.iter().map(bytes_of).sum()
+    }
+
+    /// How many pieces fit into a message with at most so many bytes of contents, and their bytes.
+    fn batch(&self, most: usize) -> (usize, usize) {
+        let mut sum = 0;
+        let mut count = 0;
+        for piece in self.waiting.iter().take(MAX_NEWS_PIECES) {
+            if sum + bytes_of(piece) > most {
+                break;
+            }
+            sum += bytes_of(piece);
+            count += 1;
+        }
+        (count, sum)
+    }
 }
 
 /// The news of one connection.
@@ -114,7 +145,7 @@ impl Feed {
             return;
         }
         let Some(position) = position else {
-            self.waiting_bytes -= feed.waiting.iter().map(bytes_of).sum::<usize>();
+            self.waiting_bytes -= feed.bytes();
             self.tags.remove(&tag);
             return;
         };
@@ -137,41 +168,63 @@ impl Feed {
             return;
         }
         if feed.waiting.len() >= MAX_WAITING_PIECES {
-            self.waiting_bytes -= feed.waiting.iter().map(bytes_of).sum::<usize>();
-            feed.waiting = VecDeque::new();
-            feed.state = State::Lost;
+            self.lose(item.tag);
             return;
         }
         let told = match &item.bytes {
             _ if item.sender == self.device => Told::Own,
-            Some(bytes) if self.waiting_bytes + bytes.len() <= MAX_WAITING_BYTES => {
-                self.waiting_bytes += bytes.len();
-                Told::WithBytes
-            }
-            _ => Told::Announced,
+            Some(_) => Told::WithBytes,
+            None => Told::Announced,
         };
+        let piece = (Arc::clone(item), told);
+        self.waiting_bytes += bytes_of(&piece);
         feed.position = item.position;
-        feed.waiting.push_back((Arc::clone(item), told));
+        feed.waiting.push_back(piece);
+        // Not simply this one: a team that is too busy must not stop the news of another one.
+        if self.waiting_bytes > MAX_WAITING_BYTES
+            && let Some((&most, _)) = self.tags.iter().max_by_key(|(_, feed)| feed.bytes())
+        {
+            self.lose(most);
+        }
     }
 
-    /// What to send next.
-    pub fn take(&mut self) -> Option<Batch> {
-        for (&tag, feed) in &mut self.tags {
-            match feed.state {
-                State::Lost => {
-                    feed.state = State::Ended;
-                    return Some(Batch::Behind(tag));
-                }
-                State::Running if !feed.waiting.is_empty() => {
-                    let count = feed.waiting.len().min(MAX_NEWS_PIECES);
-                    let batch: Vec<_> = feed.waiting.drain(..count).collect();
-                    self.waiting_bytes -= batch.iter().map(bytes_of).sum::<usize>();
-                    return Some(Batch::Pieces(batch));
-                }
-                _ => {}
-            }
+    fn lose(&mut self, tag: SpaceTag) {
+        if let Some(feed) = self.tags.get_mut(&tag) {
+            self.waiting_bytes -= feed.bytes();
+            feed.waiting = VecDeque::new();
+            feed.state = State::Lost;
         }
-        None
+    }
+
+    /// A tag that has something to send, and how many bytes of contents the next message has. Not
+    /// one of `except`: those wait for the traffic of their account.
+    pub fn next(&self, except: &BTreeSet<SpaceTag>) -> Option<(SpaceTag, usize)> {
+        let mut tags = self.tags.iter().filter(|(tag, _)| !except.contains(tag));
+        tags.find_map(|(&tag, feed)| match feed.state {
+            State::Lost => Some((tag, 0)),
+            State::Running if !feed.waiting.is_empty() => {
+                Some((tag, feed.batch(MAX_BATCH_BYTES).1))
+            }
+            _ => None,
+        })
+    }
+
+    /// The next message of this tag, with at most so many bytes of contents.
+    pub fn take(&mut self, tag: SpaceTag, most: usize) -> Option<Batch> {
+        let feed = self.tags.get_mut(&tag)?;
+        match feed.state {
+            State::Lost => {
+                feed.state = State::Ended;
+                Some(Batch::Behind(tag))
+            }
+            State::Running => {
+                let (count, bytes) = feed.batch(most);
+                self.waiting_bytes -= bytes;
+                let batch: Vec<_> = feed.waiting.drain(..count).collect();
+                (!batch.is_empty()).then_some(Batch::Pieces(batch))
+            }
+            State::Asked | State::Ended => None,
+        }
     }
 }
 
@@ -192,19 +245,30 @@ mod tests {
     const BOB: ConnectionKey = ConnectionKey([3; 32]);
 
     fn item(position: u64, sender: ConnectionKey, size: usize) -> Arc<NewsItem> {
+        item_of(TAG, position, sender, size)
+    }
+
+    fn item_of(tag: SpaceTag, position: u64, sender: ConnectionKey, size: usize) -> Arc<NewsItem> {
         Arc::new(NewsItem {
-            tag: TAG,
+            tag,
             position,
             stream: StreamRef::numbered(StreamId([4; 32])),
             number: position,
             sender,
             size: size as u32,
-            bytes: Some(vec![5; size]),
+            bytes: (size <= MAX_NEWS_PIECE_BYTES).then(|| vec![5; size]),
         })
     }
 
+    fn take_any(feed: &mut Feed) -> Option<Batch> {
+        let (tag, bytes) = feed.next(&BTreeSet::new())?;
+        let batch = feed.take(tag, bytes);
+        assert!(batch.is_some(), "there is something");
+        batch
+    }
+
     fn take(feed: &mut Feed) -> Vec<(u64, Told)> {
-        match feed.take() {
+        match take_any(feed) {
             Some(Batch::Pieces(pieces)) => pieces.iter().map(|(i, t)| (i.position, *t)).collect(),
             Some(Batch::Behind(_)) => panic!("behind"),
             None => vec![],
@@ -215,13 +279,13 @@ mod tests {
     fn nothing_is_lost_or_told_twice_around_a_list() {
         let mut feed = Feed::new(BOB);
         feed.push(&item(1, ANA, 10));
-        assert!(feed.take().is_none(), "nobody has asked yet");
+        assert!(take_any(&mut feed).is_none(), "nobody has asked yet");
 
         let round = feed.ask(TAG);
         // Saved before the answer was made, and told after it. The answer contains 2 and not 3.
         feed.push(&item(2, ANA, 10));
         feed.push(&item(3, ANA, 10));
-        assert!(feed.take().is_none());
+        assert!(take_any(&mut feed).is_none());
         feed.start(TAG, round, Some(2));
         feed.push(&item(2, ANA, 10));
         feed.push(&item(4, BOB, 10));
@@ -240,7 +304,7 @@ mod tests {
 
         feed.push(&item(6, ANA, 10));
         feed.start(TAG, again, None);
-        assert!(feed.take().is_none(), "the device was removed");
+        assert!(take_any(&mut feed).is_none(), "the device was removed");
         assert_eq!(feed.waiting_bytes, 0);
     }
 
@@ -253,39 +317,78 @@ mod tests {
             feed.push(&item(position, ANA, 1_000));
             assert!(feed.waiting_bytes <= MAX_WAITING_BYTES);
         }
-        assert_eq!(feed.take(), Some(Batch::Behind(TAG)));
-        assert!(feed.take().is_none());
+        assert_eq!(take_any(&mut feed), Some(Batch::Behind(TAG)));
+        assert!(take_any(&mut feed).is_none());
         assert_eq!(feed.waiting_bytes, 0);
         feed.push(&item(2_000, ANA, 10));
-        assert!(feed.take().is_none());
+        assert!(take_any(&mut feed).is_none());
 
         let new = feed.ask(TAG);
         feed.push(&item(2_001, ANA, 10));
         // The answer to a `List` from before the gap.
         feed.start(TAG, old, Some(3));
-        assert!(feed.take().is_none());
+        assert!(take_any(&mut feed).is_none());
         feed.start(TAG, new, Some(2_000));
         assert_eq!(take(&mut feed), [(2_001, Told::WithBytes)]);
     }
 
     #[test]
-    fn only_contents_are_left_out_if_too_many_bytes_wait() {
+    fn small_pieces_always_come_with_their_contents_in_several_messages() {
         let mut feed = Feed::new(BOB);
         let round = feed.ask(TAG);
         feed.start(TAG, round, Some(0));
-        let size = MAX_WAITING_BYTES / 2;
-        for position in 1..=3 {
-            feed.push(&item(position, ANA, size));
+        let all = (MAX_WAITING_BYTES / MAX_NEWS_PIECE_BYTES) as u64 - 1;
+        for position in 1..=all {
+            feed.push(&item(position, ANA, MAX_NEWS_PIECE_BYTES));
         }
-        assert_eq!(
-            take(&mut feed),
-            [
-                (1, Told::WithBytes),
-                (2, Told::WithBytes),
-                (3, Told::Announced)
-            ]
-        );
-        feed.push(&item(4, ANA, size));
-        assert_eq!(take(&mut feed), [(4, Told::WithBytes)]);
+        feed.push(&item(all + 1, ANA, MAX_NEWS_PIECE_BYTES + 1));
+        feed.push(&item(all + 2, BOB, MAX_NEWS_PIECE_BYTES));
+        // While they wait for traffic, nothing else of this tag is sent.
+        assert_eq!(feed.next(&BTreeSet::from([TAG])), None);
+        let mut told = Vec::new();
+        while let Some((tag, bytes)) = feed.next(&BTreeSet::new()) {
+            assert!(bytes <= MAX_BATCH_BYTES);
+            // Arrives after the traffic was counted, so it comes with a later message.
+            if told.is_empty() {
+                feed.push(&item(all + 3, ANA, 10));
+                let Some((_, same)) = feed.next(&BTreeSet::new()) else {
+                    panic!("it is gone");
+                };
+                assert_eq!(same, bytes);
+            }
+            let Some(Batch::Pieces(pieces)) = feed.take(tag, bytes) else {
+                panic!("behind");
+            };
+            assert_eq!(pieces.iter().map(bytes_of).sum::<usize>(), bytes);
+            told.extend(pieces.iter().map(|(item, told)| (item.position, *told)));
+        }
+        let expected = (1..=all + 3).map(|position| match position - all.min(position) {
+            1 => (position, Told::Announced),
+            2 => (position, Told::Own),
+            _ => (position, Told::WithBytes),
+        });
+        assert!(told.into_iter().eq(expected));
+        assert_eq!(feed.waiting_bytes, 0);
+    }
+
+    #[test]
+    fn a_busy_team_does_not_stop_the_news_of_another_one() {
+        const OTHER: SpaceTag = SpaceTag([9; 32]);
+        let mut feed = Feed::new(BOB);
+        for tag in [TAG, OTHER] {
+            let round = feed.ask(tag);
+            feed.start(tag, round, Some(0));
+        }
+        let all = (MAX_WAITING_BYTES / MAX_NEWS_PIECE_BYTES) as u64;
+        for position in 1..=all {
+            feed.push(&item(position, ANA, MAX_NEWS_PIECE_BYTES));
+        }
+        // This is one byte too many, but the other team has used the space.
+        feed.push(&item_of(OTHER, 1, ANA, 1));
+        assert_eq!(feed.waiting_bytes, 1);
+        assert_eq!(feed.next(&BTreeSet::from([TAG])), Some((OTHER, 1)));
+        assert!(matches!(feed.take(OTHER, 1), Some(Batch::Pieces(p)) if p.len() == 1));
+        assert_eq!(feed.take(TAG, 0), Some(Batch::Behind(TAG)));
+        assert!(take_any(&mut feed).is_none());
     }
 }

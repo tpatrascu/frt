@@ -220,14 +220,12 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Large pieces are only announced, and without traffic left the small ones too. A device that was
-/// taken off the list and comes back has to ask again.
+/// Large pieces are only announced, and come in order with the small ones. A device that was taken
+/// off the list and comes back has to ask again.
 #[tokio::test]
-async fn news_without_contents_and_after_coming_back() {
+async fn news_of_large_pieces_and_after_coming_back() {
     let dir = fresh_dir("news");
-    let mut cfg = local_config(&dir);
-    cfg.fair_use.bytes_per_sec = 1;
-    cfg.fair_use.bytes_burst = 8 * 1024 * 1024;
+    let cfg = local_config(&dir);
     let server = RunningServer::start_in_process(&cfg).await.unwrap();
     let code = &server.first_start.as_ref().unwrap().setup_code;
     let acct = code.account_secret().unwrap();
@@ -261,23 +259,18 @@ async fn news_without_contents_and_after_coming_back() {
     };
     put(1, MAX_NEWS_PIECE_BYTES).await;
     put(2, MAX_NEWS_PIECE_BYTES + 1).await;
-    // This leaves less than a quarter of the traffic.
     put(3, 4_400_000).await;
-    put(4, 2_000_000).await;
-    put(5, 10).await;
+    put(4, 10).await;
     let mut news = c_bob.accept_news_stream().await.unwrap();
     let mut told = Vec::new();
-    while told.len() < 5 {
+    while told.len() < 4 {
         let News::Pieces { pieces, .. } = news.next().await.unwrap() else {
             panic!("behind");
         };
         told.extend(pieces);
     }
     let with_bytes: Vec<_> = told.iter().map(|p| (p.number, p.bytes.is_some())).collect();
-    assert_eq!(
-        with_bytes,
-        [(1, true), (2, false), (3, false), (4, false), (5, false)]
-    );
+    assert_eq!(with_bytes, [(1, true), (2, false), (3, false), (4, true)]);
     assert_eq!(told[1].size as usize, MAX_NEWS_PIECE_BYTES + 1);
 
     // Bob is still in the other space. He would not notice that he misses a piece.

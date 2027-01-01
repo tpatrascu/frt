@@ -227,8 +227,9 @@ Before C, because C builds on these calls. It changes `frt-box` and `frt-server`
    - Each connection gets the pieces of a tag in the order of their positions, beginning after its `List`. No position is left out silently.
    - The author gets only the position of their own piece, without the bytes. Otherwise they could confirm a position although an older piece of somebody else is still on the way.
    - The bytes are read once and shared by all connections, not copied 1,000 times.
-   - The traffic counts for the account. If its share is used up, `News` comes without bytes.
-   - Whoever falls behind by more than 1,000 pieces gets no more news until the next `List`. So the memory per connection stays limited.
+   - The traffic counts for the account, and a quarter of what it may send at once stays free for calls. If the rest is used up, the news wait, and the connections take turns. They never come without bytes instead: then each device would fetch each piece with its own call, just when there is too much to do already.
+   - Each space waits on its own. A device that is also in another team gets the news of that one at once.
+   - If more than 1,000 pieces or 1 MB wait for a connection, the space with the most of it gets no more news until the next `List`. So the memory per connection stays limited.
 4. **`Done` with a position.** The server remembers one number per tag and device, in a table of its own, and no longer a list per piece. A piece can go when the smallest number of all keys on the list has reached it. One `Done` can be the last one for a million pieces, so the server deletes them in portions of 100, with the calls of others in between. Pieces for one device wait only for that one.
    - A position above the newest one is refused.
    - A device never saves positions. Each connection begins with `List`, so a server that was set back to an old state does no harm.
@@ -240,6 +241,7 @@ Before C, because C builds on these calls. It changes `frt-box` and `frt-server`
 
 - 1,000 devices behind one address and 10 changes of 1 KB per second for 30 s, in a release build: each change is on all devices within 1 s, no call is refused, and at most 60 calls per second.
 - A second account is at most 10% slower, measured as in `tests/fair_use.rs`.
+- With changes of 4 KB, which is twice the traffic of the account, they come later, but there are still at most 60 calls per second, and none is refused.
 - After the last `Done`, the server has no pieces left.
 - The 100,000 random runs of A pass with the new rules. New in them: connections end between `News` and `Done`, pieces for one device, second contents, and a server that is set back.
 - The 200 `SIGKILL`s of B pass, and no confirmed piece is missing for a device that has not confirmed it.

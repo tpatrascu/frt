@@ -1076,7 +1076,11 @@ fn device_step(
             }
             verify_no_deletions(seed, &before, mirror, device, now_ms);
         }
-        1..=8 => match conn.feed.take() {
+        1..=8 => match conn
+            .feed
+            .next(&BTreeSet::new())
+            .and_then(|(tag, bytes)| conn.feed.take(tag, bytes))
+        {
             None => {}
             Some(Batch::Behind(_)) => unreachable!("so many pieces never wait here"),
             Some(Batch::Pieces(pieces)) => {
@@ -1087,16 +1091,14 @@ fn device_step(
                 for (item, told) in pieces {
                     let item: Arc<NewsItem> = item;
                     assert_eq!(item.tag, tag);
-                    // The traffic of the account may be used up.
-                    let fetch = match told {
+                    match told {
                         Told::Own => continue,
-                        Told::Announced => true,
-                        Told::WithBytes => rng.chance(1, 10),
-                    };
-                    if !fetch {
-                        let bytes = item.bytes.clone().unwrap();
-                        devices.save(device, tag, item.stream, item.number, bytes);
-                        continue;
+                        Told::Announced => {}
+                        Told::WithBytes => {
+                            let bytes = item.bytes.clone().unwrap();
+                            devices.save(device, tag, item.stream, item.number, bytes);
+                            continue;
+                        }
                     }
                     let request = GetRequest {
                         tag,

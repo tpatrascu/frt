@@ -200,7 +200,8 @@ What a flood costs on a real server, with the clients on other computers, remain
 ### For the next phases (B2)
 
 - **Done: [pieces are deleted in portions](#deleting-in-portions).** Before, one `Done` could stop the server for a while.
-- **Before teams share a server: news without contents bring the flood of calls back.** This is [F-001 of the audit](../reviews/7489f99/AUDIT_REPORT.md), and it also happens without an attack. An account may send 15 MB of news at once, which is 15 changes of 1 KB for 1,000 devices. If the server stands still for longer than about 1.5 s, more than that go out at once. So they come without contents, each device fetches them, and calls are refused. Two of four runs of `tests/large_team.rs` failed like that while other programs kept the disk busy. Stopping the server for 2.5 s on purpose has the same effect, with and without [portions](#deleting-in-portions). The audit proposes that the news wait instead, until there is traffic again.
+- **Done: [news wait for traffic](#news-wait-for-traffic).** Before, they came without contents, and the devices fetched them with more calls than the account may make.
+- **Before teams share a server: a team that sends too much for minutes.** About 50 s of twice the allowed traffic fit into what may wait. After that, the devices are behind and begin again with `List` and `Get`. How they spread these calls is up to C. The same holds for pieces of more than 16 KB, which 1,000 devices always fetch one by one.
 - **Open:** the long random runs of `frt-sim`. The user decides when they run.
 - **C: `first_confirm_ms` and `CONFIRM_EVERY_MS`** say when a device confirms. It never saves a position, and begins each connection with `List`. After `Behind`, it asks with `List` again.
 - **C: a device that takes itself off a list,** or removes its space, is disconnected at once, see the notes of E.
@@ -224,3 +225,27 @@ Alone, somebody else waits 3 to 6 ms.
 - **Still in one step:** removing an account, lowering its limits, and pieces that expire after 30 days. Pieces expire one after the other, as they came. The other two are done by whoever runs the server.
 
 100,000 random runs pass. In them, the server now deletes in portions of any size at any moment, and a `Done` or a `List` may delete nothing but what has expired. Of eight planted mistakes, the tests found seven, and now find all.
+
+### News wait for traffic
+
+**Built** on 2027-01-01, after B2, as [F-001 of the audit](../reviews/7489f99/AUDIT_REPORT.md) proposes. An account may send 15 MB of news at once, which is 15 changes of 1 KB for 1,000 devices. If the server stood still for more than about 1.5 s, more than that went out at once. The news then came without contents, each device fetched them, and calls were refused. Two of four runs of `tests/large_team.rs` failed like that while other programs kept the disk busy.
+
+Now the news wait until the account may send again, always with the contents of small pieces.
+
+| 1,000 devices, 10 changes per second for 30 s, release build, one run each | Server stopped for 2.5 s, 1 KB | Twice the allowed traffic, 4 KB |
+| --- | --- | --- |
+| Calls per second | 43.4 | 43.2 |
+| Fetched with `Get` / refused | 0 / 0 | 0 / 0 |
+| Half of the changes have reached a device after | 10 ms | 14 s |
+| All of them after | 2.5 s | 31 s |
+| Another account, alone / meanwhile | 2.4 / 2.4 ms | 2.2 / 2.1 ms |
+| Memory of the server | 160 MB | 178 MB |
+
+With 4 KB, nothing can be faster: 1.2 GB for all devices take 60 s at 20 MB per second. The server before this change refused calls in the same test.
+
+`tests/busy_team.rs` checks it with 20 devices and a small limit: everything arrives once and with its contents, not faster than allowed, no call is refused, and the same devices get the news of another team at once.
+
+- **There was a second way to the same mistake:** if more than 256 KB waited for a connection, the rest came without contents. Now up to 1 MB may wait. If there is more, the device is told that it is behind.
+- **Ten planted mistakes** are all found, for example news without contents, no turns, or one team that waits for another.
+- **The checks of B2 still pass:** 100,000 random runs, 200 kills, and two full runs of `tests/large_team.rs`, without a fetch or a refused call.
+- **The disk of this computer** sometimes stands still for up to 1.3 s. `tests/many_leftovers.rs` failed once because of that, and no longer depends on a single slow save.
