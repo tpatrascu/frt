@@ -813,7 +813,10 @@ impl GrantTable {
         Ok(id)
     }
 
-    fn revoke_many(&mut self, roots: impl IntoIterator<Item = GrantId>) -> RevokeOutcome {
+    pub(crate) fn revoke_many(
+        &mut self,
+        roots: impl IntoIterator<Item = GrantId>,
+    ) -> RevokeOutcome {
         let mut to_revoke = BTreeSet::new();
         let mut queue = VecDeque::new();
 

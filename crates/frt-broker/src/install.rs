@@ -222,6 +222,8 @@ struct AppStart {
 pub(crate) struct Manager {
     pub(crate) disk: StateStore,
     pub state: BrokerState,
+    /// Grants were taken away, but the file still has them.
+    unsaved: bool,
     pub context: Arc<Context>,
     pub processes: Arc<Mutex<ProcessTable>>,
     launches: HashMap<u64, AppStart>,
@@ -268,7 +270,7 @@ pub(crate) fn revoke(
     // Deny even while the worker is busy with an unrelated package.
     let outcome = control.revoke_grant(grant);
     manage(worker, move |manager| {
-        manager.finish_revoke(outcome.clone())?;
+        manager.finish_revoke(Some(grant), &outcome)?;
         Ok(outcome)
     })
 }
@@ -351,6 +353,7 @@ impl Broker {
         let mut manager = Manager {
             disk,
             state,
+            unsaved: false,
             context: context.clone(),
             processes: processes.clone(),
             launches: HashMap::new(),
@@ -623,7 +626,7 @@ impl Manager {
                     }
                 }
                 Work::Expired(outcome) => {
-                    if let Err(e) = self.finish_revoke(outcome) {
+                    if let Err(e) = self.finish_revoke(None, &outcome) {
                         eprintln!("frt-broker: grant expiry failed: {e}")
                     }
                 }
@@ -718,6 +721,7 @@ impl Manager {
         state.generation = self.state.generation;
         self.disk.save(&mut state).map_err(io::Error::other)?;
         self.state = state;
+        self.unsaved = false;
         Ok(())
     }
 
@@ -815,19 +819,37 @@ impl Manager {
         result
     }
 
-    pub fn finish_revoke(&mut self, mut outcome: RevokeOutcome) -> io::Result<()> {
+    /// Save that grants are gone, and take the rights from the stores. The event loop knows only the
+    /// grants that were still active there, so `asked` is looked up in the state too.
+    pub fn finish_revoke(
+        &mut self,
+        asked: Option<GrantId>,
+        outcome: &RevokeOutcome,
+    ) -> io::Result<()> {
         // An update or removal already in progress may have retired these
         // IDs. Never remove the store rights of a later reinstall.
-        let active: HashSet<_> = self.state.grants.iter().map(|g| g.id).collect();
-        outcome.revoked_grants.retain(|g| active.contains(&g.id));
-        if outcome.revoked_grants.is_empty() {
+        let mut table = GrantTable::load(&self.state).map_err(io::Error::other)?;
+        let ids = outcome.revoked_grants.iter().map(|g| g.id).chain(asked);
+        let outcome = RevokeOutcome {
+            closed_channels: outcome.closed_channels.clone(),
+            ..table.revoke_many(ids)
+        };
+        if outcome.revoked_grants.is_empty() && !self.unsaved {
             return Ok(());
         }
         self.step("revoked in memory");
-        let mut state = self.state.clone();
         let revoked: HashSet<_> = outcome.revoked_grants.iter().map(|g| g.id).collect();
+        let mut state = self.state.clone();
         state.grants.retain(|g| !revoked.contains(&g.id));
-        let save = self.save(state);
+        let save = self.save(state.clone());
+        if save.is_err() {
+            // Nobody gets the rights back in the meantime, and the next save writes this too.
+            self.state = BrokerState {
+                generation: self.state.generation,
+                ..state
+            };
+            self.unsaved = true;
+        }
         // Even a persistence error must not leave the live channels usable.
         let removed = self.revoke_stores(&outcome);
         self.control.notify(outcome);

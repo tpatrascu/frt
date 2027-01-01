@@ -878,6 +878,46 @@ fn signal_store(b: &Broker, db: &[u8; 32], signal: i32) {
     }
 }
 
+/// The disk is full, and the user tries again later. Or something else is saved first.
+#[test]
+fn a_revocation_that_was_not_saved_is_saved_later() {
+    for again in [true, false] {
+        let home = Home::new("unsaved");
+        home.with_app();
+        let b = home.open();
+        let a = install(&b, home.pack("Tasks", 1, DEFINE, QUERY));
+        let other = install(&b, home.pack("Reports", 1, "", ""));
+        let state = b.state().unwrap();
+        let (db, grant) = (state.databases[0].id, state.grants[0].id);
+        drop(b);
+        home.pass_on(grant, other, "reports");
+
+        let b = home.open();
+        let held = hold(&b, a, "tasks", 1);
+        until(|| b.open_channel_count() == 1);
+        // The broker cannot write a file with this name now.
+        let blocked = home.0.join("broker/state.new");
+        fs::create_dir(&blocked).unwrap();
+        assert!(b.revoke(grant).is_err());
+        success(&b, held);
+        assert!(b.revoke(grant).is_err());
+        // A store that starts in the meantime does not give the rights back.
+        let pid = b.store_pid(&format_hex_32(&db)).unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        until(|| b.store_apps(db).is_ok_and(|apps| apps.is_empty()));
+        fs::remove_dir(&blocked).unwrap();
+        if again {
+            b.revoke(grant).unwrap();
+        } else {
+            install(&b, home.pack("Third", 1, "", ""));
+        }
+        drop(b);
+        let b = home.open();
+        assert!(b.state().unwrap().grants.is_empty());
+        assert!(b.store_apps(db).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn revoking_wins_over_a_store_that_answers_late_or_never() {
     let home = Home::new("stuck");
