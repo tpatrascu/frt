@@ -796,7 +796,7 @@ This stays normalized and needs no special storage in fdb. Old rows can be combi
 
 **What merging cannot do** is keep a rule such as "only one person can take this task" or "this name is unique". Such data needs ordered changes.
 
-**Removing a member** needs care, since devices may see the removal and that member's last changes in a different order. The entry that removes a member therefore states the last message number of each of their devices that still counts. For a message that arrives after the removal, the store checks this number instead of the role.
+**Taking away a right** needs care, since devices may see the entry and that member's last changes in a different order. Every entry that removes a member or a device, or turns a writer into a reader, therefore states the last message number of each of their devices that still counts. For a merged message of this device, the store checks this number instead of the role, whether it arrives before or after the entry. So a device that has already accepted a later one takes it back when it applies the entry. If the member gets the right again, that entry names the number from which their messages count.
 
 ### 11.7 Agreement (2PC)
 
