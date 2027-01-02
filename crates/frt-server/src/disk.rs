@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use fdb::index::key::encode_scan_bounds;
@@ -272,6 +274,34 @@ pub struct MailboxDisk {
     bytes_since_checkpoint: u64,
     total_commits: u64,
     total_ops_committed: u64,
+    /// Nobody knows whether the last commit is on disk.
+    in_doubt: bool,
+    #[cfg(test)]
+    pub(crate) faults: Arc<Faults>,
+}
+
+/// So many of the next calls fail.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Faults {
+    pub commits: AtomicU32,
+    pub loads: AtomicU32,
+    pub must_reopen: AtomicU32,
+}
+
+#[cfg(test)]
+impl Faults {
+    fn take(fault: &AtomicU32) -> bool {
+        let less = |left: u32| left.checked_sub(1);
+        fault.try_update(Relaxed, Relaxed, less).is_ok()
+    }
+
+    fn check(fault: &AtomicU32) -> Result<(), DiskError> {
+        match Self::take(fault) {
+            true => Err(DiskError::Schema("made by a test".into())),
+            false => Ok(()),
+        }
+    }
 }
 
 impl MailboxDisk {
@@ -364,6 +394,9 @@ impl MailboxDisk {
             bytes_since_checkpoint: 0,
             total_commits: 0,
             total_ops_committed: 0,
+            in_doubt: false,
+            #[cfg(test)]
+            faults: Arc::default(),
         })
     }
 
@@ -378,6 +411,8 @@ impl MailboxDisk {
     /// Read all persisted accounts, spaces, pieces, and confirmations in one consistent MVCC snapshot.
     /// The contents of the pieces stay on disk.
     pub fn load_records(&self) -> Result<LoadedMailboxRecords, DiskError> {
+        #[cfg(test)]
+        Faults::check(&self.faults.loads)?;
         let txn = self.db.begin_owned_txn();
         let acct_rows = scan_all_rows(&txn, self.accounts.table, None)?;
         let space_rows = scan_all_rows(&txn, self.spaces.table, None)?;
@@ -430,6 +465,8 @@ impl MailboxDisk {
         if ops.is_empty() {
             return Ok(false);
         }
+        #[cfg(test)]
+        Faults::check(&self.faults.commits)?;
         let mut txn = self.db.begin_owned_txn();
         // Of a row that was replaced or deleted, so many bytes are garbage.
         let mut garbage = [const { Vec::new() }; 4];
@@ -483,7 +520,10 @@ impl MailboxDisk {
                 }
             }
         }
-        txn.commit()?;
+        if let Err(err) = txn.commit() {
+            self.in_doubt = matches!(err, fdb::Error::CommitOutcomeUnknown { .. });
+            return Err(err.into());
+        }
         for (table, rows) in self.garbage.iter_mut().zip(garbage) {
             rows.into_iter().for_each(|bytes| table.add(bytes));
         }
@@ -492,6 +532,16 @@ impl MailboxDisk {
         self.total_commits += 1;
         self.total_ops_committed += ops.len() as u64;
         Ok(true)
+    }
+
+    /// Whether only opening the database again tells what is on disk, as after a failed sync. If the
+    /// disk was only full, fdb has undone everything and goes on.
+    pub fn must_reopen(&self) -> bool {
+        #[cfg(test)]
+        if Faults::take(&self.faults.must_reopen) {
+            return true;
+        }
+        self.in_doubt || self.db.needs_recovery()
     }
 
     /// Whether [`MailboxDisk::clean_step`] has something to do.

@@ -102,7 +102,7 @@ sudo frt-server account remove <account> --config /etc/frt-server.conf
 
 **Settings** are in `/etc/frt-server.conf`, each with an explanation. They count after `sudo systemctl restart frt-server`.
 
-**Messages** of the service: `journalctl -u frt-server`.
+**Messages** of the service: `journalctl -u frt-server`. If it can no longer save anything, for example because the disk is full, it says so there, ends, and starts again every 2 seconds until it can. Nothing is lost: devices keep what they could not send.
 
 **Large teams:** a space with 1,000 devices, all behind one router, needs no other settings. With all of them connected, the server uses less than 300 MB of memory. If several large teams are behind one router, or one account has more than 1,000 devices, add these lines to the settings, with two connections for each device:
 

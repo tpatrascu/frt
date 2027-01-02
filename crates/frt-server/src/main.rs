@@ -371,11 +371,16 @@ fn run_server(mut cfg: ServerConfig, no_setup_code: bool) -> Result<(), String> 
         );
         let _ = io::stdout().flush();
 
-        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        let engine = server.engine.clone();
+        while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) && engine.failure().is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         server.shutdown().await;
-        Ok(())
+        // Systemd starts it again, with what is on disk.
+        match engine.failure() {
+            Some(reason) => Err(reason.to_owned()),
+            None => Ok(()),
+        }
     })
 }
 

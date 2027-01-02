@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -480,6 +480,7 @@ enum EngineCmd {
 #[derive(Clone)]
 pub struct ShelfEngine {
     tx: mpsc::Sender<EngineCmd>,
+    failure: Arc<OnceLock<String>>,
     bindings: Arc<RwLock<AuthBindings>>,
     reader: MailboxReader,
 }
@@ -499,15 +500,14 @@ impl ShelfEngineHandle {
         checkpoint_every_commits: u64,
         sink: Arc<dyn SideEffectSink>,
     ) -> Result<Self, DiskError> {
-        let (accounts, spaces, pieces, done) = disk.load_records()?;
-        let initial_bindings = AuthBindings::from_records(&accounts, &spaces, &pieces, &done);
-        let shelf =
-            Shelf::from_records(policy, accounts, spaces, pieces, done).map_err(DiskError::Load)?;
+        let (shelf, initial_bindings) = load(&disk, policy)?;
         // Prune any already-expired connection-log entries immediately on startup (D9).
         let _ = connlog.prune(now_ms());
         let reader = disk.reader();
         let bindings = Arc::new(RwLock::new(initial_bindings));
         let bindings_worker = Arc::clone(&bindings);
+        let failure = Arc::new(OnceLock::new());
+        let noticed = FailureNotice(Arc::clone(&failure));
 
         let (tx, rx) = mpsc::channel::<EngineCmd>(4_096);
         let join = thread::Builder::new()
@@ -522,6 +522,7 @@ impl ShelfEngineHandle {
                     checkpoint_every_commits,
                     bindings_worker,
                     sink,
+                    &noticed,
                 );
             })
             .expect("spawn frt-box-writer thread");
@@ -529,6 +530,7 @@ impl ShelfEngineHandle {
         Ok(Self {
             engine: ShelfEngine {
                 tx,
+                failure,
                 bindings,
                 reader,
             },
@@ -569,7 +571,30 @@ impl Drop for ShelfEngineHandle {
     }
 }
 
+/// Says why the writer has ended, also if it panics.
+struct FailureNotice(Arc<OnceLock<String>>);
+
+impl FailureNotice {
+    fn give(&self, reason: String) {
+        let _ = self.0.set(reason);
+    }
+}
+
+impl Drop for FailureNotice {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.give("the writer has panicked".into());
+        }
+    }
+}
+
 impl ShelfEngine {
+    /// Why the server can no longer save anything, if that has happened. Then it has to end, and
+    /// begins again with what is on disk. Until then, nobody gets an answer.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.get().map(String::as_str)
+    }
+
     /// Shared read-only view of authorized `(caller, tag)` and `conn_key -> accounts` bindings
     /// for fair-use attribution and open-connection caps.
     pub fn bindings(&self) -> &Arc<RwLock<AuthBindings>> {
@@ -587,6 +612,9 @@ impl ShelfEngine {
         wire_in_bytes: u64,
         fair_key: Option<AccountKey>,
     ) -> Result<CallOutput, String> {
+        if let Some(reason) = self.failure() {
+            return Err(reason.to_owned());
+        }
         if let Some(fast) = self.try_fast_readonly(caller, &request, wire_in_bytes)? {
             return Ok(fast);
         }
@@ -828,11 +856,15 @@ impl ShelfEngine {
     }
 }
 
-fn reload_bindings_from_disk(disk: &MailboxDisk) -> Result<AuthBindings, DiskError> {
+/// What is really on disk, for the writer and for those who only read.
+fn load(
+    disk: &MailboxDisk,
+    policy: RegistrationPolicy,
+) -> Result<(Shelf, AuthBindings), DiskError> {
     let (accounts, spaces, pieces, done) = disk.load_records()?;
-    Ok(AuthBindings::from_records(
-        &accounts, &spaces, &pieces, &done,
-    ))
+    let bindings = AuthBindings::from_records(&accounts, &spaces, &pieces, &done);
+    let shelf = Shelf::from_records(policy, accounts, spaces, pieces, done);
+    Ok((shelf.map_err(DiskError::Load)?, bindings))
 }
 
 struct PendingBatchReply {
@@ -849,6 +881,7 @@ fn run_writer_loop(
     checkpoint_every_commits: u64,
     bindings: Arc<RwLock<AuthBindings>>,
     sink: Arc<dyn SideEffectSink>,
+    notice: &FailureNotice,
 ) {
     let mut deferred: VecDeque<EngineCmd> = VecDeque::new();
     let reader = disk.reader();
@@ -1147,24 +1180,40 @@ fn run_writer_loop(
                 }
 
                 // Also while there is always somebody who waits, or the files would only grow.
-                let _ = disk.clean_step();
+                let cleaned = disk.clean_step();
                 // Periodically checkpoint fdb to bound WAL recovery time.
-                let _ = disk.maybe_checkpoint(checkpoint_every_commits);
+                let checkpointed = disk.maybe_checkpoint(checkpoint_every_commits).map(|_| ());
+                for err in [cleaned, checkpointed].into_iter().filter_map(Result::err) {
+                    eprintln!("frt-server: cleaning the mailbox failed: {err}");
+                }
+                if disk.must_reopen() {
+                    notice.give("the mailbox can no longer be written".into());
+                    return;
+                }
             }
             Err(err) => {
                 let msg = format!("durable commit failed: {err}");
-                // Reload Shelf from fdb so memory stays 100% consistent with committed disk state!
-                if let Ok(reloaded) = disk.load_shelf(policy) {
-                    shelf = reloaded;
-                    if let Ok(rebuilt) = reload_bindings_from_disk(&disk)
-                        && let Ok(mut guard) = bindings.write()
-                    {
-                        *guard = rebuilt;
+                eprintln!("frt-server: {msg}");
+                // The shelf has what was not saved. With it, the next call would get `Ok` for a
+                // piece that is not on disk. So the server goes on only with what it reads again,
+                // and only if it can still write.
+                let reloaded = match disk.must_reopen() {
+                    true => Err("it has to be opened again".to_owned()),
+                    false => load(&disk, policy).map_err(|err| err.to_string()),
+                };
+                match reloaded {
+                    Ok((saved, rebuilt)) => {
+                        shelf = saved;
+                        *bindings.write().unwrap() = rebuilt;
+                        sink.on_disconnect_all();
                     }
-                    sink.on_disconnect_all();
+                    Err(reason) => notice.give(format!("{msg}, and {reason}")),
                 }
                 for send_err in error_senders {
                     send_err(msg.clone());
+                }
+                if notice.0.get().is_some() {
+                    return;
                 }
             }
         }
@@ -1474,6 +1523,135 @@ fn exec_protocol(
                 None,
                 delta,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
+
+    use frt_box::{
+        AccountSecret, ConnectionSecret, PutRequest, RegisterOutcome, SpaceList, StreamId,
+    };
+
+    use super::*;
+    use crate::disk::Faults;
+
+    struct Server {
+        dir: PathBuf,
+        faults: Arc<Faults>,
+        handle: ShelfEngineHandle,
+    }
+
+    const TAG: SpaceTag = SpaceTag([1; 32]);
+
+    fn key(seed: u8) -> ConnectionKey {
+        ConnectionSecret::from_seed([seed; 32]).public()
+    }
+
+    fn start(dir: PathBuf) -> Server {
+        let disk = MailboxDisk::open(&dir.join("mailbox")).unwrap();
+        let log = ConnLog::open(&dir.join("connlog"), 1_000_000).unwrap();
+        let faults = Arc::clone(&disk.faults);
+        let policy = RegistrationPolicy::default();
+        let handle = ShelfEngineHandle::start(disk, log, policy, 16, Arc::new(NoopSink)).unwrap();
+        Server {
+            dir,
+            faults,
+            handle,
+        }
+    }
+
+    /// Ana and Bob have a space.
+    async fn new_server(name: &str) -> Server {
+        let id = std::process::id();
+        let dir = PathBuf::from(format!("/var/tmp/frt-srv-engine-{name}-{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = start(dir);
+        let account = AccountSecret::from_seed([9; 32]);
+        let limits = AccountLimits::default();
+        let added = (server.handle.engine).add_account(account.public(), None, limits);
+        added.await.unwrap();
+        let list = SpaceList::sign(&account, TAG, 1, vec![key(1), key(2)], None).unwrap();
+        let answer = server.call(Request::Register(list)).await;
+        assert_eq!(answer, Ok(Response::Register(RegisterOutcome::Ok)));
+        server
+    }
+
+    impl Server {
+        async fn call(&self, request: Request) -> Result<Response, String> {
+            let address = "127.0.0.1:1".parse().unwrap();
+            let call = (self.handle.engine).call(key(1), address, request, 100, None);
+            call.await.map(|output| output.response)
+        }
+
+        async fn put(&self) -> Result<Response, String> {
+            self.call(Request::Put(PutRequest {
+                tag: TAG,
+                stream: StreamRef::numbered(StreamId::derive(TAG, "log", &[])),
+                number: 1,
+                bytes: vec![7; 100],
+            }))
+            .await
+        }
+
+        async fn restart(self) -> Self {
+            self.handle.shutdown().await;
+            start(self.dir)
+        }
+
+        async fn pieces(&self) -> usize {
+            self.handle.engine.stats().await.unwrap().total_pieces
+        }
+
+        async fn remove(self) {
+            self.handle.shutdown().await;
+            let _ = std::fs::remove_dir_all(self.dir);
+        }
+    }
+
+    const OK: Result<Response, String> = Ok(Response::Put(PutOutcome::Ok));
+
+    #[tokio::test]
+    async fn a_piece_that_was_not_saved_gets_no_ok() {
+        let server = new_server("again").await;
+        server.faults.commits.store(1, Ordering::Relaxed);
+        assert!(server.put().await.is_err());
+        assert_eq!(server.pieces().await, 0);
+        assert_eq!(server.handle.engine.failure(), None);
+        assert_eq!(server.put().await, OK);
+        let server = server.restart().await;
+        assert_eq!(server.pieces().await, 1);
+        server.remove().await;
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_read_or_write_any_more_ends() {
+        for (name, loads, must_reopen) in [("read", 1, 0), ("write", 0, 1)] {
+            let server = new_server(name).await;
+            server.faults.loads.store(loads, Ordering::Relaxed);
+            server
+                .faults
+                .must_reopen
+                .store(must_reopen, Ordering::Relaxed);
+            server.faults.commits.store(1, Ordering::Relaxed);
+            assert!(server.put().await.is_err());
+            assert!(server.handle.engine.failure().is_some(), "{name}");
+            // The same piece again, and something that needs no writer.
+            assert!(server.put().await.is_err(), "{name}");
+            let list = frt_box::ListRequest {
+                tag: TAG,
+                have: vec![],
+            };
+            assert!(server.call(Request::List(list)).await.is_err(), "{name}");
+
+            let server = server.restart().await;
+            assert_eq!(server.pieces().await, 0, "{name}");
+            assert_eq!(server.put().await, OK, "{name}");
+            server.remove().await;
         }
     }
 }

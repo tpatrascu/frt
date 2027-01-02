@@ -43,13 +43,18 @@ pub struct Server {
 
 impl Server {
     pub fn start(program: &Path, settings: &Path) -> Self {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command.stderr(Stdio::null());
+        Self::start_as(command, settings)
+    }
+
+    pub fn start_as(mut command: Command, settings: &Path) -> Self {
+        let mut child = command
             .arg("run")
             .arg("--config")
             .arg(settings)
             .arg("--no-setup-code")
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();

@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -11,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use frt_box::{
-    ConnectionSecret, GetOutcome, PutOutcome, RegisterOutcome, ServerKey, SpaceList, SpaceTag,
-    StreamId, StreamRef, reconnect_pause_ms,
+    ConnectionSecret, GetOutcome, ListOutcome, PutOutcome, RegisterOutcome, ServerKey, SpaceList,
+    SpaceTag, StreamId, StreamRef, reconnect_pause_ms,
 };
 use frt_server::client::MailboxClient;
 
@@ -102,6 +103,76 @@ fn the_program_alone_works_in_the_current_folder() {
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
         assert!(child.wait().unwrap().success());
     }
+}
+
+/// As with a full disk or a broken one: every write fails from some moment on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_write_any_more_ends_and_comes_back() {
+    let folder = Folder::new("write");
+    let (settings, port, _) = settings(&folder);
+    let mut command = Command::new(BUILT);
+    command.stderr(Stdio::piped());
+    // Otherwise the signal for a file that is too large ends the program, and not the error.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut server = Server::start_as(command, &settings);
+    let code = new_account(&settings);
+    let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let [ana, bob] = [1, 2].map(|n| ConnectionSecret::from_seed([n; 32]));
+    let tag = SpaceTag([1; 32]);
+    let stream = StreamRef::numbered(StreamId::derive(tag, "log", &[]));
+    let connect = async || {
+        let connected = MailboxClient::connect(&ana, code.server_key, address);
+        connected.await.unwrap()
+    };
+    let client = connect().await;
+    let keys = vec![ana.public(), bob.public()];
+    let list = SpaceList::sign(&code.account_secret().unwrap(), tag, 1, keys, None).unwrap();
+    assert_eq!(client.register(list).await.unwrap(), RegisterOutcome::Ok);
+    let put = client.put(tag, stream, 1, vec![1; 100]).await;
+    assert_eq!(put.unwrap(), PutOutcome::Ok);
+
+    let nothing = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let pid = server.child.id() as libc::pid_t;
+    let set = unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, &nothing, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    for _ in 0..2 {
+        let put = client.put(tag, stream, 2, vec![2; 100]);
+        let put = tokio::time::timeout(Duration::from_secs(10), put).await;
+        assert!(!matches!(put, Ok(Ok(PutOutcome::Ok))));
+    }
+    let begin = Instant::now();
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(20), "it goes on");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    // Only then does systemd start it again.
+    assert!(status.code().is_some_and(|code| code != 0), "{status}");
+    let mut said = String::new();
+    let mut stderr = server.child.stderr.take().unwrap();
+    stderr.read_to_string(&mut said).unwrap();
+    assert!(said.contains("commit failed"), "{said}");
+
+    let server = Server::start(Path::new(BUILT), &settings);
+    let client = connect().await;
+    let listed = client.list(tag, vec![]).await.unwrap();
+    let ListOutcome::Streams { streams, .. } = listed else {
+        panic!("{listed:?}");
+    };
+    assert_eq!((streams[0].first, streams[0].last), (1, 1));
+    let put = client.put(tag, stream, 2, vec![2; 100]).await;
+    assert_eq!(put.unwrap(), PutOutcome::Ok);
+    server.stop();
 }
 
 /// The commands on the page follow each other directly, and `systemctl` does not wait.

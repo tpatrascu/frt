@@ -4,6 +4,9 @@
 Description=FRT mailbox server
 Wants=network-online.target
 After=network-online.target
+# The server ends if it can no longer save anything, for example because the disk is full. It tries
+# again until it can.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
