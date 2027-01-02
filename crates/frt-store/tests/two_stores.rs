@@ -771,12 +771,9 @@ fn a_removed_device_learns_nothing_more() {
     world.settle();
     assert_eq!(world.titles(0).len(), 3);
     assert_eq!(world.titles(1), world.titles(0));
-    assert_eq!(world.titles(2), [(SPACE, 1, "before".into())]);
-    let removed = world.state(2, SPACE);
-    assert_eq!(
-        (removed.removed_by, removed.stopped),
-        (Some(key_of(0)), None)
-    );
+    // It was removed, so it has deleted everything.
+    assert_eq!(world.titles(2), []);
+    assert!(world.store(2).members(SPACE).is_none());
     let members = world.store(1).members(SPACE).unwrap();
     assert_eq!(members, world.store(0).members(SPACE).unwrap());
     assert!(members.iter().all(|member| member.person != key_of(2)));
@@ -1104,7 +1101,7 @@ fn somebody_joins_while_the_donor_goes_on() {
     };
     assert!(matches!(govern(&world, 0, removed), Decision::Saved { .. }));
     world.settle();
-    assert_eq!(world.state(at, SPACE).removed_by, Some(key_of(0)));
+    assert!(world.store(at).members(SPACE).is_none());
 }
 
 /// The entry counts only once the home has confirmed it.

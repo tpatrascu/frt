@@ -171,7 +171,7 @@ pub struct SpaceState {
     pub stopped: Option<Stop>,
     /// The device that decides the order.
     pub home: DeviceKey,
-    /// Who has removed this device. The rows are still here.
+    /// Who has removed this device. The rows are here only until the store has saved that they go.
     pub removed_by: Option<PersonKey>,
     /// Devices of the own person that this device has let in, and that the home has not confirmed yet.
     /// They are in no list of members, but get in as soon as the home is there.
@@ -1078,23 +1078,7 @@ impl Exchange {
                 Ok(record) => record,
                 Err(cannot) => return Ok(Err(cannot)),
             };
-            sync.own.leave_space(space, &record)?;
-            working.spaces.remove(&space);
-            if (working.current.as_ref()).is_some_and(|(current, _)| *current == space) {
-                working.current = None;
-            }
-            {
-                let mut shared = lock(&sync.shared);
-                shared.spaces.remove(&space);
-                let mut left = 0;
-                shared.waiting.retain(|(about, _, bytes)| {
-                    let stays = *about != space;
-                    left += if stays { *bytes } else { 0 };
-                    stays
-                });
-                shared.waiting_bytes = left;
-            }
-            sync.outside.begin(sync, space, What::Kept(record));
+            sync.let_go(working, space, record)?;
             Ok(Ok(()))
         })
     }
@@ -1102,6 +1086,45 @@ impl Exchange {
 
 // Everything from here on runs on the thread that writes.
 impl Exchange {
+    /// This device is no longer in a space. First it saves that, so that the rows also go after a crash.
+    fn let_go(
+        self: &Arc<Self>,
+        working: &mut Working,
+        space: u64,
+        record: Outside,
+    ) -> SyncResult<()> {
+        self.own.leave_space(space, &record)?;
+        working.spaces.remove(&space);
+        if (working.current.as_ref()).is_some_and(|(current, _)| *current == space) {
+            working.current = None;
+        }
+        {
+            let mut shared = lock(&self.shared);
+            shared.spaces.remove(&space);
+            let mut left = 0;
+            shared.waiting.retain(|(about, _, bytes)| {
+                let stays = *about != space;
+                left += if stays { *bytes } else { 0 };
+                stays
+            });
+            shared.waiting_bytes = left;
+        }
+        self.outside.begin(self, space, What::Kept(record));
+        Ok(())
+    }
+
+    /// Somebody who may do that has removed this device. So its copy goes, without asking anybody.
+    fn delete_if_removed(self: &Arc<Self>, working: &mut Working, space: u64) {
+        let known = working.spaces.get(&space);
+        let notice = known.and_then(|known| known.session.received_removal());
+        if notice.is_some()
+            && let Err(err) = self.let_go(working, space, Outside::Deleting)
+        {
+            // It tries it again after the pause.
+            self.failed(working, space, &err);
+        }
+    }
+
     /// Whether this device is the home and first has to learn again what it has decided before.
     pub(crate) fn has_lost_entries(&self, space: u64, tx: &impl Tx) -> SyncResult<bool> {
         let meta = tx.meta()?.ok_or_else(|| no_space(space))?;
@@ -1292,7 +1315,12 @@ impl Exchange {
     }
 
     /// Returns what is left to do of a message.
-    fn begin(&self, working: &mut Working, space: u64, wire: &WireMessage) -> Option<Box<Work>> {
+    fn begin(
+        self: &Arc<Self>,
+        working: &mut Working,
+        space: u64,
+        wire: &WireMessage,
+    ) -> Option<Box<Work>> {
         let handled = self.attempt(working, space, &mut |session, tx| session.begin(tx, wire));
         self.remember_ignored(working, space);
         match handled? {
@@ -1306,6 +1334,9 @@ impl Exchange {
                 };
                 if !says_nothing {
                     self.has_changed(working, space);
+                }
+                if matches!(wire.message, Message::RemovedNotice(_)) {
+                    self.delete_if_removed(working, space);
                 }
                 None
             }
@@ -1429,7 +1460,10 @@ impl Exchange {
             };
             if again {
                 space.again_at = None;
-                self.connect_all(working, number);
+                self.delete_if_removed(working, number);
+                if working.spaces.contains_key(&number) {
+                    self.connect_all(working, number);
+                }
                 continue;
             }
             for wire in held.into_values() {

@@ -256,7 +256,12 @@ impl Manager {
 
     fn space_info(&mut self, names: &Names, key: SpaceKey) -> Option<SpaceInfo> {
         let (id, space) = key;
-        let state = self.last_state(key);
+        // The store has no state of a space that it deletes.
+        let was_removed = self.directory.lock().was_removed(id, space);
+        let state = match was_removed {
+            true => None,
+            false => self.last_state(key),
+        };
         let me = self.person().key();
         let people = names.members(key);
         let (role, members, is_removed, mut seen) = {
@@ -333,6 +338,9 @@ impl Manager {
     /// Who is in a space, and when they were there last. This starts its store.
     pub(crate) fn member_infos(&mut self, key: SpaceKey) -> io::Result<Vec<MemberInfo>> {
         let (id, space) = key;
+        if self.directory.lock().was_removed(id, space) {
+            return Ok(vec![]);
+        }
         let state = self.space_state(id, space)?;
         let names = self.names().members(key);
         let me = self.person().key();

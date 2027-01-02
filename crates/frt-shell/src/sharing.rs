@@ -771,6 +771,9 @@ fn write_space(to: &mut Lines<'_>, visit: &Visit, shared: &Shared, key: SpaceKey
     if status.is_some_and(|it| it.refused > 0 || it.stopped.is_some()) {
         to.button(visit, "I have read this", Do::Seen);
     }
+    if space.way == SpaceWay::Removed {
+        return to.button(visit, "Take it off the list", Do::Leave);
+    }
     let is_owner = space.role == Some(Role::Owner) && space.way == SpaceWay::Here;
     if is_owner {
         to.add("Invite somebody", "", Act::Show(View::Invite(key)));

@@ -53,7 +53,7 @@ pub(crate) struct Space {
     pub name: Option<Name>,
     pub members: Vec<Member>,
     pub invited_until: Option<u64>,
-    /// Then the members are the ones from before.
+    /// Then the members are the ones from before, and the store deletes its copy.
     pub removed: bool,
 }
 
@@ -175,8 +175,8 @@ impl Spaces {
         }
     }
 
-    /// Returns whether something is different now. A removal stays, because the store remembers it
-    /// only until it closes.
+    /// Returns whether something is different now. A removal stays, because the store forgets it with
+    /// the space.
     pub fn set(&mut self, id: DatabaseId, space: u64, mut now: Space) -> bool {
         let database = self.databases.entry(id).or_default();
         now.removed |= database
@@ -325,7 +325,13 @@ impl Spaces {
         let before = database.away.get(&space).copied();
         let why = match stage {
             Stage::Leaving { .. } | Stage::Deleting => {
-                database.spaces.remove(&space);
+                if stage != Stage::Deleting {
+                    database.spaces.remove(&space);
+                } else if let Some(known) = database.spaces.get_mut(&space) {
+                    // Somebody else has removed this device. It stays in the list until the user has
+                    // seen that.
+                    (known.removed, known.invited_until) = (true, None);
+                }
                 database.invited.retain(|one| one.space != space);
                 Why::Leave
             }
@@ -404,6 +410,22 @@ impl Spaces {
     pub fn was_removed(&self, id: DatabaseId, space: u64) -> bool {
         let space = self.databases.get(&id).and_then(|db| db.spaces.get(&space));
         space.is_some_and(|space| space.removed)
+    }
+
+    /// The user has seen that this device was removed, so the space goes from the list. Returns `false` if
+    /// the store still has to hear that. `store_knows` if it has just said that the space is not here.
+    pub fn put_away(&mut self, id: DatabaseId, space: u64, store_knows: bool) -> bool {
+        let Some(database) = self.databases.get_mut(&id) else {
+            return false;
+        };
+        let is_removed = (database.spaces.get(&space)).is_some_and(|space| space.removed);
+        let away = database.away.get(&space);
+        let is_going = store_knows || away.is_some_and(|away| away.why == Why::Leave);
+        if !is_removed || !is_going {
+            return false;
+        }
+        database.spaces.remove(&space);
+        true
     }
 
     pub fn spaces_of(&self, id: DatabaseId) -> Vec<u64> {
@@ -833,6 +855,41 @@ mod tests {
         assert!(spaces.set(DB, 1, removed));
         assert!(!spaces.set(DB, 1, before));
         assert!(spaces.was_removed(DB, 1) && !spaces.is_shared(DB, 0));
+    }
+
+    /// The store deletes its copy by itself. The user still sees what has happened, until they put it away.
+    #[test]
+    fn a_space_that_was_taken_away_stays_in_the_list_until_the_user_has_seen_it() {
+        let mut spaces = Spaces::default();
+        spaces.add_database(DB, OWN);
+        spaces.set(DB, 1, space(&[OWN, OTHER], Some(100)));
+        assert!(!spaces.put_away(DB, 1, true), "nobody has removed it");
+        // Also if the store had no time to say why.
+        assert!(spaces.set_stage(DB, 1, Stage::Deleting));
+        assert!(spaces.was_removed(DB, 1) && spaces.is_busy(DB));
+        assert!(spaces.set_stage(DB, 1, Stage::Gone));
+        assert!(spaces.was_removed(DB, 1) && !spaces.is_busy(DB) && !spaces.is_shared(DB, 0));
+        let mut again = Spaces::default();
+        again.add_database(DB, OWN);
+        again.add_list(spaces.to_list());
+        for spaces in [&mut spaces, &mut again] {
+            assert_eq!(
+                (spaces.was_removed(DB, 1), spaces.spaces_of(DB)),
+                (true, vec![1])
+            );
+            assert!(spaces.put_away(DB, 1, false));
+            assert!(spaces.spaces_of(DB).is_empty() && !spaces.put_away(DB, 1, false));
+        }
+
+        // The store has told that it was removed, but not yet that its copy goes.
+        let removed = Space {
+            removed: true,
+            ..space(&[OWN, OTHER], None)
+        };
+        spaces.set(DB, 2, removed);
+        assert!(!spaces.put_away(DB, 2, false));
+        assert!(spaces.put_away(DB, 2, true));
+        assert!(spaces.spaces_of(DB).is_empty());
     }
 
     fn invited(space: u64, expires: u64) -> Invited {

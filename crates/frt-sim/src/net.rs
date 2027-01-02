@@ -1726,7 +1726,11 @@ impl<D: Database> World<D> {
                 computer.phase = Phase::Running;
                 computer.db.open()?;
             }
-            for &space in computer.told.keys() {
+            for (&space, told) in &computer.told {
+                // After a crash, somebody has to tell it again.
+                if told.is_removed && self.counts.store_crashes + self.counts.crashes_inside == 0 {
+                    return Err(format!("{c} was removed from {space}, but still has it"));
+                }
                 if let Some(content) = computer.db.content(space)? {
                     if let Some(stop) = content.stopped {
                         return Err(format!("space {space} of {c} has stopped: {stop:?}"));

@@ -98,10 +98,11 @@ pub fn long(space: &SpaceInfo, now_ms: u64) -> Vec<String> {
     let mut all = Vec::new();
     if space.way == SpaceWay::Removed {
         all.push(
-            "You were removed from this space. What is here stays here, and nobody gets what you \
-             change now."
+            "You were removed from this space. Everything of it was deleted here, also changes that \
+             nobody else had yet."
                 .into(),
         );
+        return all;
     }
     let members = count(space.members.into(), "member", "members");
     all.push(match &space.role {
@@ -307,6 +308,17 @@ mod tests {
         // Nobody claims that everything has arrived without knowing it.
         let text = long(&space(None), 0).join(" ");
         assert!(!text.contains("arrived"), "{text}");
+        // Nothing of this space is here anymore.
+        all.way = SpaceWay::Removed;
+        assert_eq!(
+            (short(&all).as_str(), is_bad(&all)),
+            ("you were removed", true)
+        );
+        let text = long(&all, 0).join(" ");
+        assert!(
+            text.contains("was deleted here") && !text.contains("members"),
+            "{text}"
+        );
     }
 
     #[test]

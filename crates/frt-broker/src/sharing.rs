@@ -572,6 +572,10 @@ impl Manager {
         id: DatabaseId,
         space: u64,
     ) -> io::Result<Result<(), CannotLeave>> {
+        if self.directory.lock().put_away(id, space, false) {
+            self.keep_spaces()?;
+            return Ok(Ok(()));
+        }
         let (is_here, away) = {
             let spaces = self.directory.lock();
             (spaces.members(id, space).is_some(), spaces.away(id, space))
@@ -600,6 +604,10 @@ impl Manager {
         if !is_here {
             // It was only a question or a wish. The store may have forgotten it already.
             self.directory.lock().set_stage(id, space, Stage::Gone);
+        }
+        if left.is_ok() {
+            // It was removed before, and the store had not told yet that its copy goes.
+            self.directory.lock().put_away(id, space, true);
         }
         self.keep_spaces()?;
         self.control.spaces_changed();

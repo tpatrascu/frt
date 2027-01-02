@@ -599,21 +599,36 @@ fn the_home_and_the_last_owner_stay() {
     world.assert_equal();
 }
 
+/// It asks nobody, and the user does not have to do anything either.
 #[test]
-fn a_device_that_was_removed_only_deletes_its_copy() {
+fn a_device_that_was_removed_deletes_its_copy() {
     let mut world = World::new(&[Role::Writer]);
     world.link(0, 1);
     world.commit(0, vec![insert(SPACE, 1, "Hello")]);
     world.settle();
+    assert_eq!(world.rows(1).len(), 1);
     let wish = frt_sync::decide::Wish::RemoveMember { person: key_of(1) };
     world.store(0).govern(SPACE, &wish, &person(0)).unwrap();
     world.settle();
-    assert_eq!(world.state(1, SPACE).removed_by, Some(key_of(0)));
-    assert_eq!(world.rows(1).len(), 1);
-    assert_eq!(leave(&world, 1, SPACE), Ok(()));
-    world.settle();
-    assert_eq!(stages(&mut world, 1), [Stage::Deleting, Stage::Gone]);
+    let news = world.news(1);
+    let told = news.iter().position(|event| {
+        let SyncEvent::Members { is_removed, .. } = event else {
+            return false;
+        };
+        *is_removed
+    });
+    let stages = news[told.expect("the host hears why")..].iter();
+    let stages: Vec<_> = stages
+        .filter_map(|event| match event {
+            SyncEvent::Outside { stage, .. } => Some(*stage),
+            SyncEvent::Failed { reason, .. } => panic!("{reason}"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stages, [Stage::Deleting, Stage::Gone]);
     assert_gone(&world, 1);
+    // Whoever wants to leave at the same moment finds nothing left to do.
+    assert_eq!(leave(&world, 1, SPACE), Ok(()));
 }
 
 /// Deleting needs several transactions. The store closes between two of them.
@@ -627,10 +642,19 @@ fn deleting_goes_on_after_the_store_was_closed() {
     }
     world.settle();
     let wish = frt_sync::decide::Wish::RemoveMember { person: key_of(1) };
-    world.store(0).govern(SPACE, &wish, &person(0)).unwrap();
-    world.settle();
     assert_eq!(world.rows(1).len(), 20_000);
-    assert_eq!(leave(&world, 1, SPACE), Ok(()));
+    world.store(0).govern(SPACE, &wish, &person(0)).unwrap();
+    world.listen();
+    let mut letters = world.wire.drain(..);
+    let notice = letters.find(|letter| matches!(letter.message(), Message::RemovedNotice(_)));
+    let notice = notice.expect("it is connected");
+    drop(letters);
+    world.store(1).deliver(&notice.bytes);
+    let begin = Instant::now();
+    while world.store(1).members(SPACE).is_some() {
+        assert!(begin.elapsed() < Duration::from_secs(60), "it stays");
+        std::thread::sleep(Duration::from_micros(50));
+    }
     world.open_again(1);
     world.settle();
     assert_gone(&world, 1);

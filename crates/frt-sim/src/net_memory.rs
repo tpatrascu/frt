@@ -585,6 +585,10 @@ impl Memory {
                 let messages = self.attempt(space, |session, tx| session.handle(tx, &wire));
                 self.send(space, messages.unwrap_or_default());
                 self.has_changed(space);
+                if self.run().known[&space].is_removed {
+                    self.forgets(space, None);
+                    self.ends(space, Stage::Gone);
+                }
             }
         }
         Answer::Done
@@ -831,6 +835,19 @@ impl Memory {
     }
 
     /// Nothing is left to do for a space that is not here.
+    /// The space is not here anymore.
+    fn forgets(&mut self, space: u64, record: Option<Outside>) {
+        self.save(|disk| {
+            disk.spaces.remove(&space);
+            match record {
+                Some(record) => disk.outside.insert(space, record),
+                None => disk.outside.remove(&space),
+            };
+        });
+        self.run().sessions.remove(&space);
+        self.run().known.remove(&space);
+    }
+
     fn ends(&mut self, space: u64, stage: Stage) {
         self.run().away.remove(&space);
         if self.disk.outside.contains_key(&space) {
@@ -1129,7 +1146,6 @@ impl Memory {
             return Ok(Answer::Done);
         }
         let request = LeaveRequest::sign(&self.person, space, self.me());
-        let is_removed = self.run().known[&space].is_removed;
         let invitation = match self.disk.outside.get(&space) {
             Some(Outside::Joining(invitation)) => Some(Invitation::clone(invitation)),
             _ => None,
@@ -1139,25 +1155,10 @@ impl Memory {
             let contacts = tx.contacts()?.into_values();
             Ok(Leaving::new(request, &members, contacts, invitation))
         })?;
-        let leaving = match leaving {
-            _ if is_removed => None,
-            Ok(leaving) => Some(Outside::Leaving(Box::new(leaving))),
-            Err(_) => return Ok(Answer::No),
+        let Ok(leaving) = leaving else {
+            return Ok(Answer::No);
         };
-        let is_over = leaving.is_none();
-        self.save(|disk| {
-            disk.spaces.remove(&space);
-            match leaving {
-                Some(leaving) => disk.outside.insert(space, leaving),
-                None => disk.outside.remove(&space),
-            };
-        });
-        self.run().sessions.remove(&space);
-        self.run().known.remove(&space);
-        if is_over {
-            self.ends(space, Stage::Gone);
-            return Ok(Answer::Done);
-        }
+        self.forgets(space, Some(Outside::Leaving(Box::new(leaving))));
         self.run().away.insert(space, Away::default());
         self.tell_partners(space);
         self.tell_stage(space, Stage::Leaving { is_deleted: true });

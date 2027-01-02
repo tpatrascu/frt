@@ -642,8 +642,13 @@ fn a_member_that_is_removed_hears_of_it_and_then_nobody_needs_the_service() {
     assert!(matches!(decision, Decision::Saved { .. }), "{decision:?}");
     until(|| brokers[0].members(db, SPACE).unwrap().unwrap().len() == 1);
     until(|| brokers[1].was_removed(db, SPACE).unwrap());
-    let state = brokers[1].space_state(db, SPACE).unwrap();
-    assert_eq!(state.removed_by, Some(owner.0));
+    // Its copy goes without a word of the user, who still sees why.
+    wait_for(&brokers[1], &sides[1], REACHED, |stage| {
+        stage == Some(Stage::Gone)
+    });
+    assert!(brokers[1].space_state(db, SPACE).is_err());
+    assert!(brokers[1].was_removed(db, SPACE).unwrap());
+    assert_eq!(brokers[1].spaces(db).unwrap(), [SPACE]);
     // Nobody is left to talk to.
     until(|| {
         let mut phases = brokers.iter().map(|b| b.sync_status().unwrap().phase);

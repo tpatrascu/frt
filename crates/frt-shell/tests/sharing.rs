@@ -326,6 +326,27 @@ fn a_pasted_invitation_is_looked_at_before_the_user_joins() {
 }
 
 #[test]
+fn a_space_that_was_taken_away_can_only_go_from_the_list() {
+    let pages = Pages::new("taken", known());
+    pages.press("New tab");
+    pages.press("Spaces");
+    pages.press("Project X (Tasks)");
+    pages.read("Leave this space");
+    pages.change(|it| (it.spaces[0].way, it.members) = (SpaceWay::Removed, vec![]));
+    pages.read("Everything of it was deleted here");
+    for gone in ["Leave this space", "Who is here", "Invite somebody"] {
+        pages.is_silent(gone);
+    }
+    pages.press("Take it off the list");
+    pages.press("Really? Take it off the list");
+    pages.told(&Call::Leave {
+        database: DB.to_vec(),
+        space: SPACE,
+    });
+    pages.setup.no_mistakes();
+}
+
+#[test]
 fn an_invitation_that_is_not_used_is_forgotten() {
     let looked = Some(ShellLookReply::Refused);
     let pages = Pages::new("look", Known { looked, ..known() });
