@@ -190,6 +190,8 @@ pub enum ListOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutOutcome {
     Ok,
+    /// There is no room in streams that are never evicted, for now: the space or the account has too
+    /// much there, or this device more than its share. The same piece can be taken later.
     Full,
     TooLarge,
     RateLimited,

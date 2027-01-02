@@ -202,6 +202,14 @@ event Behind(tag)                    // no more news of this tag until the next 
 3. **A new list for the same space** (`replaces`) moves nothing. The old tag stays readable for those who are on **both** lists, until they have collected their new key, at most 30 days. Whoever was removed gets `Unknown` for both, at once.
 4. **Limits per account:** bytes, spaces, keys per space (1,000), pieces and bytes per device and hour (so one hostile member cannot rapidly flush the shelf). Per piece `MAX_MESSAGE_BYTES`.
 5. **`Full`** is returned only if protected streams alone would exceed the quota (never evicting protected metadata or epoch-key wraps). Numbered streams evict their oldest pieces instead so new edits keep flowing.
+   **Nobody can fill a space alone** (2027-01-02, d54b1a4 F-001). `Full` also comes if one device would have more than its share, so that the others can still store something:
+
+   | Of a space | One device at most |
+   | --- | --- |
+   | Bytes in protected streams, also of the whole account | A quarter |
+   | Streams | Half. The home of a large space brings a few for each member |
+
+   Only keys for single devices can use the last quarter of the streams. A device that gets `Full` tries again later.
 6. **Checks of messages** as in Y2: sizes before memory, no recursion, everything else refused.
 
 **Exit check.** 100,000 random runs with up to 20 devices: a piece is never deleted before all have it, 30 days are over, or the 1 GB quota evicts oldest numbered pieces; protected metadata and epoch-key wraps are never evicted; nothing is ever readable for others, and the counted bytes are right. 1,000,000 damaged messages cause no crash.

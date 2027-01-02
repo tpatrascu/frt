@@ -421,6 +421,47 @@ impl Variant {
 struct StreamEntry {
     /// Piece number -> variants sorted by `sender` (at most `MAX_VARIANTS_PER_NUMBER`).
     pieces: BTreeMap<u64, Vec<Variant>>,
+    /// How many of them each device has brought.
+    senders: BTreeMap<ConnectionKey, u32>,
+}
+
+/// What one device has brought to a space and is still there.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Share {
+    /// The streams with a piece of it.
+    streams: u32,
+    /// In streams that are never evicted.
+    protected_bytes: u64,
+}
+
+/// One piece that comes or goes, for the counters of its space and its account.
+struct Counted {
+    pid: PieceId,
+    size: u64,
+    stored_at_ms: u64,
+    insert_seq: u64,
+    /// No other piece is in its stream.
+    is_only: bool,
+    /// Its sender has no other piece there.
+    is_only_of_sender: bool,
+}
+
+/// The most streams that one device may bring to a space. Enough for the home of a large one, which
+/// brings a few for each member. Without a limit, a single member could take all of them, and the
+/// others would get no keys any more.
+fn most_streams_of_one(limits: &AccountLimits) -> u32 {
+    (limits.max_streams_per_space / 2).max(1)
+}
+
+/// Streams for single devices may use all. They carry the keys.
+fn most_streams_for_all(limits: &AccountLimits) -> u32 {
+    limits.max_streams_per_space - limits.max_streams_per_space / 4
+}
+
+/// The most bytes that one device may have in streams that are never evicted. There is enough left
+/// for the others, and for numbered pieces.
+fn most_protected_bytes_of_one(limit: u64) -> u64 {
+    limit / 4
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +574,10 @@ struct LogicalSpace {
     bytes_used: u64,
     numbered_bytes: u64,
     stream_count: u32,
+    /// Of these, the ones that are not for a single device.
+    streams_for_all: u32,
+    /// Only devices that have something here.
+    shares: BTreeMap<ConnectionKey, Share>,
     /// Evictable (`StreamKind::Numbered`) pieces across all tags of this space.
     evict_index: BTreeSet<(u64, u64, PieceId)>,
     device_buckets: BTreeMap<ConnectionKey, DeviceUploadBuckets>,
@@ -544,8 +589,81 @@ struct AccountEntry {
     active_spaces: u32,
     bytes_used: u64,
     numbered_bytes: u64,
+    /// The rest, by the device that has brought it.
+    protected_by: BTreeMap<ConnectionKey, u64>,
     /// Evictable (`StreamKind::Numbered`) pieces across all spaces of this account.
     evict_index: BTreeSet<(u64, u64, PieceId)>,
+}
+
+impl LogicalSpace {
+    fn add(&mut self, piece: &Counted) {
+        let Counted { pid, size, .. } = *piece;
+        let share = self.shares.entry(pid.sender).or_default();
+        share.streams += u32::from(piece.is_only_of_sender);
+        self.stream_count += u32::from(piece.is_only);
+        if pid.stream.kind.recipient().is_none() {
+            self.streams_for_all += u32::from(piece.is_only);
+        }
+        self.bytes_used += size;
+        if pid.stream.kind == StreamKind::Numbered {
+            self.numbered_bytes += size;
+            self.evict_index
+                .insert((piece.stored_at_ms, piece.insert_seq, pid));
+        } else {
+            share.protected_bytes += size;
+        }
+    }
+
+    fn remove(&mut self, piece: &Counted) {
+        let Counted { pid, size, .. } = *piece;
+        let share = self.shares.get_mut(&pid.sender).expect("has brought this");
+        share.streams -= u32::from(piece.is_only_of_sender);
+        self.stream_count -= u32::from(piece.is_only);
+        if pid.stream.kind.recipient().is_none() {
+            self.streams_for_all -= u32::from(piece.is_only);
+        }
+        self.bytes_used -= size;
+        if pid.stream.kind == StreamKind::Numbered {
+            self.numbered_bytes -= size;
+            self.evict_index
+                .remove(&(piece.stored_at_ms, piece.insert_seq, pid));
+        } else {
+            share.protected_bytes -= size;
+        }
+        if *share == Share::default() {
+            self.shares.remove(&pid.sender);
+        }
+    }
+}
+
+impl AccountEntry {
+    fn add(&mut self, piece: &Counted) {
+        let Counted { pid, size, .. } = *piece;
+        self.bytes_used += size;
+        if pid.stream.kind == StreamKind::Numbered {
+            self.numbered_bytes += size;
+            self.evict_index
+                .insert((piece.stored_at_ms, piece.insert_seq, pid));
+        } else {
+            *self.protected_by.entry(pid.sender).or_default() += size;
+        }
+    }
+
+    fn remove(&mut self, piece: &Counted) {
+        let Counted { pid, size, .. } = *piece;
+        self.bytes_used -= size;
+        if pid.stream.kind == StreamKind::Numbered {
+            self.numbered_bytes -= size;
+            self.evict_index
+                .remove(&(piece.stored_at_ms, piece.insert_seq, pid));
+            return;
+        }
+        let of_sender = (self.protected_by.get_mut(&pid.sender)).expect("has brought this");
+        *of_sender -= size;
+        if *of_sender == 0 {
+            self.protected_by.remove(&pid.sender);
+        }
+    }
 }
 
 /// Pure in-memory mailbox shelf enforcing authorization, quotas, eviction, expiry, and limits.
@@ -637,6 +755,7 @@ impl Shelf {
                     active_spaces: 0,
                     bytes_used: 0,
                     numbered_bytes: 0,
+                    protected_by: BTreeMap::new(),
                     evict_index: BTreeSet::new(),
                 },
             );
@@ -735,6 +854,8 @@ impl Shelf {
                     bytes_used: 0,
                     numbered_bytes: 0,
                     stream_count: 0,
+                    streams_for_all: 0,
+                    shares: BTreeMap::new(),
                     evict_index: BTreeSet::new(),
                     device_buckets: BTreeMap::new(),
                 },
@@ -766,8 +887,8 @@ impl Shelf {
             };
 
             let tag_entry = shelf.tags.get_mut(&rec.tag).unwrap();
-            let is_new_stream = !tag_entry.streams.contains_key(&rec.stream);
             let stream_entry = tag_entry.streams.entry(rec.stream).or_default();
+            let is_only = stream_entry.pieces.is_empty();
             let variants = stream_entry.pieces.entry(rec.number).or_default();
             if variants.iter().any(|v| v.sender == rec.sender)
                 || variants.len() >= MAX_VARIANTS_PER_NUMBER
@@ -783,6 +904,9 @@ impl Shelf {
                 position: rec.position,
             });
             variants.sort_by_key(|v| v.sender);
+            let of_sender = stream_entry.senders.entry(rec.sender).or_default();
+            *of_sender += 1;
+            let is_only_of_sender = *of_sender == 1;
             if !tag_entry.index(rec.position, pid) {
                 return Err(ShelfLoadError::DuplicatePosition);
             }
@@ -792,25 +916,16 @@ impl Shelf {
                 .expiry_index
                 .insert((rec.stored_at_ms, rec.insert_seq, pid));
 
-            let space = shelf.spaces.get_mut(&space_id).unwrap();
-            if is_new_stream {
-                space.stream_count += 1;
-            }
-            space.bytes_used += piece_len;
-            if rec.stream.kind == StreamKind::Numbered {
-                space.numbered_bytes += piece_len;
-                space
-                    .evict_index
-                    .insert((rec.stored_at_ms, rec.insert_seq, pid));
-            }
-
-            let acct = shelf.accounts.get_mut(&account).unwrap();
-            acct.bytes_used += piece_len;
-            if rec.stream.kind == StreamKind::Numbered {
-                acct.numbered_bytes += piece_len;
-                acct.evict_index
-                    .insert((rec.stored_at_ms, rec.insert_seq, pid));
-            }
+            let counted = Counted {
+                pid,
+                size: piece_len,
+                stored_at_ms: rec.stored_at_ms,
+                insert_seq: rec.insert_seq,
+                is_only,
+                is_only_of_sender,
+            };
+            shelf.spaces.get_mut(&space_id).unwrap().add(&counted);
+            shelf.accounts.get_mut(&account).unwrap().add(&counted);
         }
 
         for rec in done {
@@ -870,6 +985,7 @@ impl Shelf {
                 active_spaces: 0,
                 bytes_used: 0,
                 numbered_bytes: 0,
+                protected_by: BTreeMap::new(),
                 evict_index: BTreeSet::new(),
             },
         );
@@ -1180,6 +1296,7 @@ impl Shelf {
                 active_spaces: 0,
                 bytes_used: 0,
                 numbered_bytes: 0,
+                protected_by: BTreeMap::new(),
                 evict_index: BTreeSet::new(),
             },
         );
@@ -1441,7 +1558,8 @@ impl Shelf {
         self.remove_leftovers_while(account, &mut disk_ops, |shelf, of| {
             let space = &shelf.spaces[&space_id];
             let is_full = space.bytes_used.saturating_add(piece_len) > space_limit
-                || space.stream_count >= limits.max_streams_per_space;
+                || shelf.lacks_streams(space_id, caller, req.stream, &limits)
+                || shelf.lacks_bytes(space_id, caller, req.stream, piece_len, &limits);
             (of == space_id && is_full)
                 || (shelf.accounts[&account].bytes_used).saturating_add(piece_len) > account_limit
         });
@@ -1506,9 +1624,10 @@ impl Shelf {
                     }
                 }
             }
-        } else if self.spaces[&space_id].stream_count >= limits.max_streams_per_space {
+        } else if self.lacks_streams(space_id, caller, req.stream, &limits) {
+            // Not `Refused`, because then the device would never bring it again.
             return PutResult {
-                outcome: PutOutcome::Refused,
+                outcome: PutOutcome::Full,
                 disk_ops,
                 cut_off,
                 notify: None,
@@ -1573,8 +1692,11 @@ impl Shelf {
         let acct = &self.accounts[&account];
         let space_protected_after = (space.bytes_used - space.numbered_bytes) - replaced_bytes;
         let account_protected_after = (acct.bytes_used - acct.numbered_bytes) - replaced_bytes;
+        // The older piece makes room for the new one.
+        let more_bytes = piece_len.saturating_sub(replaced_bytes);
         if space_protected_after.saturating_add(piece_len) > space_limit
             || account_protected_after.saturating_add(piece_len) > account_limit
+            || self.lacks_bytes(space_id, caller, req.stream, more_bytes, &limits)
         {
             return PutResult {
                 outcome: PutOutcome::Full,
@@ -1942,6 +2064,8 @@ impl Shelf {
                     bytes_used: 0,
                     numbered_bytes: 0,
                     stream_count: 0,
+                    streams_for_all: 0,
+                    shares: BTreeMap::new(),
                     evict_index: BTreeSet::new(),
                     device_buckets: BTreeMap::new(),
                 },
@@ -2266,6 +2390,42 @@ impl Shelf {
         }
     }
 
+    /// Whether `sender` may not begin another stream like this one in the space for now.
+    fn lacks_streams(
+        &self,
+        space_id: u64,
+        sender: ConnectionKey,
+        stream: StreamRef,
+        limits: &AccountLimits,
+    ) -> bool {
+        let space = &self.spaces[&space_id];
+        let of_sender = space.shares.get(&sender).map_or(0, |share| share.streams);
+        let is_for_all = stream.kind.recipient().is_none();
+        space.stream_count >= limits.max_streams_per_space
+            || (is_for_all && space.streams_for_all >= most_streams_for_all(limits))
+            || of_sender >= most_streams_of_one(limits)
+    }
+
+    /// Whether `sender` would have too many bytes in protected streams, with so many more.
+    fn lacks_bytes(
+        &self,
+        space_id: u64,
+        sender: ConnectionKey,
+        stream: StreamRef,
+        more: u64,
+        limits: &AccountLimits,
+    ) -> bool {
+        if stream.kind == StreamKind::Numbered || more == 0 {
+            return false;
+        }
+        let space = &self.spaces[&space_id];
+        let in_space = (space.shares.get(&sender)).map_or(0, |share| share.protected_bytes);
+        let in_account = (self.accounts[&space.account].protected_by.get(&sender)).copied();
+        let most = most_protected_bytes_of_one;
+        in_space.saturating_add(more) > most(limits.effective_space_bytes())
+            || in_account.unwrap_or(0).saturating_add(more) > most(limits.max_bytes)
+    }
+
     /// Delete the leftovers that a new piece would meet in its stream.
     fn remove_leftovers_at(
         &mut self,
@@ -2410,30 +2570,27 @@ impl Shelf {
         tag_entry.index(variant.position, pid);
         let space_id = tag_entry.space_id;
         let account = tag_entry.account;
-        let is_new_stream = !tag_entry.streams.contains_key(&stream);
         let stream_entry = tag_entry.streams.entry(stream).or_default();
+        let is_only = stream_entry.pieces.is_empty();
         let variants = stream_entry.pieces.entry(number).or_default();
         variants.push(variant);
         variants.sort_by_key(|v| v.sender);
+        let of_sender = stream_entry.senders.entry(pid.sender).or_default();
+        *of_sender += 1;
+        let is_only_of_sender = *of_sender == 1;
 
         self.expiry_index.insert((stored_at_ms, insert_seq, pid));
 
-        let space = self.spaces.get_mut(&space_id).unwrap();
-        if is_new_stream {
-            space.stream_count += 1;
-        }
-        space.bytes_used += piece_len;
-        if stream.kind == StreamKind::Numbered {
-            space.numbered_bytes += piece_len;
-            space.evict_index.insert((stored_at_ms, insert_seq, pid));
-        }
-
-        let acct = self.accounts.get_mut(&account).unwrap();
-        acct.bytes_used += piece_len;
-        if stream.kind == StreamKind::Numbered {
-            acct.numbered_bytes += piece_len;
-            acct.evict_index.insert((stored_at_ms, insert_seq, pid));
-        }
+        let counted = Counted {
+            pid,
+            size: piece_len,
+            stored_at_ms,
+            insert_seq,
+            is_only,
+            is_only_of_sender,
+        };
+        self.spaces.get_mut(&space_id).unwrap().add(&counted);
+        self.accounts.get_mut(&account).unwrap().add(&counted);
 
         disk_ops.push(DiskOp::PutPiece(record, bytes));
     }
@@ -2448,7 +2605,7 @@ impl Shelf {
         update_account_and_space: bool,
         disk_ops: &mut Vec<DiskOp>,
     ) {
-        let (space_id, account, removed, stream_removed) = {
+        let (space_id, account, counted) = {
             let Some(tag_entry) = self.tags.get_mut(&pid.tag) else {
                 return;
             };
@@ -2467,12 +2624,16 @@ impl Shelf {
             if variants.is_empty() {
                 stream_entry.pieces.remove(&pid.number);
             }
-            let stream_removed = if stream_entry.pieces.is_empty() {
+            let of_sender = (stream_entry.senders.get_mut(&pid.sender)).expect("has brought this");
+            *of_sender -= 1;
+            let is_only_of_sender = *of_sender == 0;
+            if is_only_of_sender {
+                stream_entry.senders.remove(&pid.sender);
+            }
+            let is_only = stream_entry.pieces.is_empty();
+            if is_only {
                 tag_entry.streams.remove(&pid.stream);
-                true
-            } else {
-                false
-            };
+            }
             match pid.stream.kind {
                 StreamKind::ForDevice(target) => {
                     tag_entry.for_one.remove(&(target, removed.position));
@@ -2481,33 +2642,26 @@ impl Shelf {
                     tag_entry.for_all.remove(&removed.position);
                 }
             }
-            (space_id, account, removed, stream_removed)
+            let counted = Counted {
+                pid,
+                size: u64::from(removed.size),
+                stored_at_ms: removed.stored_at_ms,
+                insert_seq: removed.insert_seq,
+                is_only,
+                is_only_of_sender,
+            };
+            (space_id, account, counted)
         };
 
-        let piece_len = u64::from(removed.size);
         self.expiry_index
-            .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
+            .remove(&(counted.stored_at_ms, counted.insert_seq, pid));
 
         if update_account_and_space {
             if let Some(space) = self.spaces.get_mut(&space_id) {
-                if stream_removed {
-                    space.stream_count -= 1;
-                }
-                space.bytes_used -= piece_len;
-                if pid.stream.kind == StreamKind::Numbered {
-                    space.numbered_bytes -= piece_len;
-                    space
-                        .evict_index
-                        .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
-                }
+                space.remove(&counted);
             }
             if let Some(acct) = self.accounts.get_mut(&account) {
-                acct.bytes_used -= piece_len;
-                if pid.stream.kind == StreamKind::Numbered {
-                    acct.numbered_bytes -= piece_len;
-                    acct.evict_index
-                        .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
-                }
+                acct.remove(&counted);
             }
         }
 
@@ -2567,6 +2721,10 @@ impl Shelf {
         let mut expected_tag_expiry: BTreeSet<(u64, SpaceTag)> = BTreeSet::new();
         let mut expected_space_bytes: BTreeMap<u64, (u64, u64, u32)> = BTreeMap::new();
         let mut expected_acct_bytes: BTreeMap<AccountKey, (u64, u64, u32)> = BTreeMap::new();
+        let mut expected_for_all_streams: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut expected_shares: BTreeMap<u64, BTreeMap<ConnectionKey, Share>> = BTreeMap::new();
+        let mut expected_protected: BTreeMap<AccountKey, BTreeMap<ConnectionKey, u64>> =
+            BTreeMap::new();
 
         for (&acct_key, acct) in &self.accounts {
             expected_acct_bytes.insert(acct_key, (0, 0, 0));
@@ -2605,9 +2763,32 @@ impl Shelf {
             }
             let space_entry = expected_space_bytes.get_mut(&tag_entry.space_id).unwrap();
             let acct_entry = expected_acct_bytes.get_mut(&tag_entry.account).unwrap();
+            let shares = expected_shares.entry(tag_entry.space_id).or_default();
             for (&stream, stream_entry) in &tag_entry.streams {
                 assert!(!stream_entry.pieces.is_empty());
                 space_entry.2 += 1;
+                if stream.kind.recipient().is_none() {
+                    *expected_for_all_streams
+                        .entry(tag_entry.space_id)
+                        .or_default() += 1;
+                }
+                let mut by_sender = BTreeMap::new();
+                for v in stream_entry.pieces.values().flatten() {
+                    *by_sender.entry(v.sender).or_default() += 1;
+                    let share = shares.entry(v.sender).or_default();
+                    if stream.kind != StreamKind::Numbered {
+                        share.protected_bytes += u64::from(v.size);
+                        *expected_protected
+                            .entry(tag_entry.account)
+                            .or_default()
+                            .entry(v.sender)
+                            .or_default() += u64::from(v.size);
+                    }
+                }
+                for sender in by_sender.keys() {
+                    shares.get_mut(sender).unwrap().streams += 1;
+                }
+                assert_eq!(stream_entry.senders, by_sender);
                 if stream.kind == StreamKind::Latest {
                     let mut senders = BTreeSet::new();
                     for variants in stream_entry.pieces.values() {
@@ -2658,6 +2839,10 @@ impl Shelf {
                 "space {space_id} numbered_bytes"
             );
             assert_eq!(space.stream_count, streams, "space {space_id} stream_count");
+            let for_all = expected_for_all_streams.remove(&space_id).unwrap_or(0);
+            assert_eq!(space.streams_for_all, for_all, "space {space_id}");
+            let shares = expected_shares.remove(&space_id).unwrap_or_default();
+            assert_eq!(space.shares, shares, "space {space_id} shares");
             if space.active {
                 expected_acct_bytes.get_mut(&space.account).unwrap().2 += 1;
             }
@@ -2671,6 +2856,8 @@ impl Shelf {
             let (bytes, numbered, active_spaces) = expected_acct_bytes[&acct_key];
             assert_eq!(acct.bytes_used, bytes, "account bytes_used");
             assert_eq!(acct.numbered_bytes, numbered, "account numbered_bytes");
+            let protected = expected_protected.remove(&acct_key).unwrap_or_default();
+            assert_eq!(acct.protected_by, protected, "account protected_by");
             assert_eq!(acct.active_spaces, active_spaces, "account active_spaces");
         }
         assert_eq!(self.open_account_count, open_count);
@@ -3084,6 +3271,111 @@ mod tests {
         }
     }
 
+    /// Mallory brings as much as she may, and much faster than a server would let her.
+    #[test]
+    fn one_member_cannot_take_the_room_of_the_others() {
+        let account = acct(1);
+        let [ana, bob, mallory] = [10, 20, 30].map(key);
+        let tag = SpaceTag([7; 32]);
+        let limits = AccountLimits {
+            max_pieces_per_device_hour: u32::MAX,
+            max_bytes_per_device_hour: u64::MAX,
+            ..AccountLimits::open_registration()
+        };
+        let id = |what: &str, n: u32| StreamId::derive(tag, what, &n.to_le_bytes());
+        let (log, for_bob) = (StreamRef::numbered(id("log", 0)), id("key", 0));
+        for (what, size) in [("streams", 1), ("bytes", MAX_MESSAGE_BYTES)] {
+            let mut shelf = Shelf::default();
+            shelf
+                .add_account(account.public(), None, limits, 0)
+                .unwrap();
+            let list = SpaceList::sign(&account, tag, 1, vec![ana, bob, mallory], None).unwrap();
+            assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+            let mut put = |sender, stream, number, size| {
+                let request = PutRequest {
+                    tag,
+                    stream,
+                    number,
+                    bytes: vec![number as u8; size],
+                };
+                shelf.put(sender, request, 1).outcome
+            };
+            assert_eq!(put(ana, log, 1, 1_000), PutOutcome::Ok);
+
+            let kinds = [StreamRef::latest, StreamRef::numbered, |id| {
+                StreamRef::for_device(id, key(20))
+            }];
+            let mut taken = 0;
+            for (n, kind) in (0..).zip(kinds) {
+                // `Full`, and not `Refused`: she might be honest and have to try again later.
+                let mut outcomes =
+                    (0..1_000).map(|i| put(mallory, kind(id(what, 1_000 * n + i)), 1, size));
+                let brought = outcomes
+                    .by_ref()
+                    .take_while(|&it| it == PutOutcome::Ok)
+                    .count();
+                taken += brought;
+                if what == "streams" || n != 1 {
+                    assert_eq!(outcomes.next(), Some(PutOutcome::Full), "{what} {n}");
+                }
+            }
+            assert!(taken > 10, "{taken}");
+
+            // The same piece is in the log still, unless newer ones have taken its place.
+            assert_eq!(put(ana, log, 2, 1_000), PutOutcome::Ok, "{what}");
+            let contact = StreamRef::latest(id("contact", 1));
+            assert_eq!(put(ana, contact, 1, 200), PutOutcome::Ok, "{what}");
+            let key_for_bob = StreamRef::for_device(for_bob, bob);
+            assert_eq!(put(ana, key_for_bob, 1, 200), PutOutcome::Ok, "{what}");
+            shelf.assert_invariants();
+        }
+    }
+
+    /// Everybody together has brought so many streams that there is only room for keys.
+    #[test]
+    fn the_last_streams_are_for_keys() {
+        let account = acct(1);
+        let devices: Vec<_> = (10..14).map(key).collect();
+        let tag = SpaceTag([7; 32]);
+        let mut shelf = Shelf::default();
+        let limits = AccountLimits {
+            max_streams_per_space: 16,
+            ..AccountLimits::default()
+        };
+        shelf
+            .add_account(account.public(), None, limits, 0)
+            .unwrap();
+        let list = SpaceList::sign(&account, tag, 1, devices.clone(), None).unwrap();
+        assert_eq!(shelf.register(list, 0).outcome, RegisterOutcome::Ok);
+        let mut put = |sender, stream| {
+            let request = PutRequest {
+                tag,
+                stream,
+                number: 1,
+                bytes: vec![1],
+            };
+            shelf.put(sender, request, 1).outcome
+        };
+        for n in 0..12u32 {
+            let id = StreamId::derive(tag, "changes", &n.to_le_bytes());
+            let outcome = put(devices[n as usize % 4], StreamRef::numbered(id));
+            assert_eq!(outcome, PutOutcome::Ok, "{n}");
+        }
+        let id = StreamId::derive(tag, "card", &[]);
+        assert_eq!(put(devices[0], StreamRef::latest(id)), PutOutcome::Full);
+        // Each device for the one after it.
+        for (n, target) in devices.iter().enumerate() {
+            let id = StreamId::derive(tag, "key", &target.0);
+            let outcome = put(devices[(n + 3) % 4], StreamRef::for_device(id, *target));
+            assert_eq!(outcome, PutOutcome::Ok);
+        }
+        // Now there are 16.
+        let id = StreamId::derive(tag, "offer", &[]);
+        let outcome = put(devices[1], StreamRef::for_device(id, devices[2]));
+        assert_eq!(outcome, PutOutcome::Full);
+        shelf.assert_invariants();
+    }
+
     #[test]
     fn eviction_protects_latest_and_for_device_streams() {
         let mut shelf = Shelf::default();
@@ -3092,8 +3384,8 @@ mod tests {
         let bob = key(20);
         let tag = SpaceTag([7; 32]);
         let limits = AccountLimits {
-            max_bytes: 100,
-            max_space_bytes: 100,
+            max_bytes: 400,
+            max_space_bytes: 400,
             ..AccountLimits::default()
         };
         shelf
@@ -3137,7 +3429,7 @@ mod tests {
                 .outcome,
             PutOutcome::Ok
         );
-        // 40 bytes numbered fills the remaining quota to 100.
+        // 340 bytes numbered fills the remaining quota to 400.
         for n in 1..=4 {
             assert_eq!(
                 shelf
@@ -3147,7 +3439,7 @@ mod tests {
                             tag,
                             stream: numbered,
                             number: n,
-                            bytes: vec![n as u8; 10],
+                            bytes: vec![n as u8; 85],
                         },
                         20 + n
                     )
@@ -3155,9 +3447,9 @@ mod tests {
                 PutOutcome::Ok
             );
         }
-        assert_eq!(shelf.total_bytes_used(), 100);
+        assert_eq!(shelf.total_bytes_used(), 400);
 
-        // Adding a 25-byte numbered piece evicts the oldest numbered pieces (1, 2, 3 = 30 bytes),
+        // Adding a 250-byte numbered piece evicts the oldest numbered pieces (1, 2, 3 = 255 bytes),
         // keeping piece 4 and both protected streams untouched.
         assert_eq!(
             shelf
@@ -3167,14 +3459,14 @@ mod tests {
                         tag,
                         stream: numbered,
                         number: 5,
-                        bytes: vec![5; 25],
+                        bytes: vec![5; 250],
                     },
                     30
                 )
                 .outcome,
             PutOutcome::Ok
         );
-        assert_eq!(shelf.total_bytes_used(), 95);
+        assert_eq!(shelf.total_bytes_used(), 395);
         // `List` reports `first = 4` so Bob sees pieces 1..=3 were evicted.
         let listed = shelf
             .list(bob, ListRequest { tag, have: vec![] }, 31)
@@ -3189,7 +3481,7 @@ mod tests {
         let num_range = ranges.iter().find(|r| r.stream == numbered).unwrap();
         assert_eq!((num_range.first, num_range.last), (4, 5));
 
-        // Adding 50 bytes of protected `ForDevice` would require 60 + 50 = 110 > 100 -> `Full`,
+        // Adding 50 bytes of protected `ForDevice` would give Ana 60 + 50 = 110 > 400 / 4 -> `Full`,
         // without evicting numbered pieces 4 or 5!
         assert_eq!(
             shelf
@@ -3206,7 +3498,7 @@ mod tests {
                 .outcome,
             PutOutcome::Full
         );
-        assert_eq!(shelf.total_bytes_used(), 95);
+        assert_eq!(shelf.total_bytes_used(), 395);
         shelf.assert_invariants();
     }
 
