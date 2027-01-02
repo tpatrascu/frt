@@ -1035,6 +1035,41 @@ fn stores_ask_a_host_one_after_the_other() {
     assert_eq!(links.refused(link, 3), []);
 }
 
+/// A new computer is a stranger for the one that invites it, which ends the connection after each answer
+/// that is no yes. The home of the first space may stay away for weeks.
+#[test]
+fn a_space_that_waits_for_its_home_does_not_keep_the_others_away() {
+    let (mut links, mut link) = two_joins();
+    let waits = |space| answer_for(space, JoinStatus::WaitingForHome);
+    let mut now = 0;
+    // The third and the fourth time, the host ends the connection without any answer, because it cannot
+    // open the store.
+    for (number, space) in [SPACE, OTHER, SPACE, OTHER, SPACE, OTHER]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(links.link_to(voice_in(*space)), Some(link), "{number}");
+        if ![2, 3].contains(&number) {
+            for action in receive(&mut links, link, &waits(*space), now + 1) {
+                if let Action::Deliver { message, database } = action {
+                    links.taken(message, database, now + 1);
+                }
+            }
+        }
+        links.closed(link, now + 2);
+        let (due, actions) = wait(&mut links);
+        link = dials(&actions)[0].0;
+        now = due;
+        links.connected(link, now);
+    }
+    // The second space joins over the connection that the first one has begun.
+    receive(&mut links, link, &waits(SPACE), now + 1);
+    let yes = answer_for(OTHER, JoinStatus::Accepted);
+    assert_eq!(links.link_to(voice_in(OTHER)), Some(link));
+    receive(&mut links, link, &yes, now + 2);
+    assert_eq!(links.link_to(voice_in(OTHER)), Some(link));
+}
+
 /// The store only knows devices. If it heard of each end of a turn, all its other spaces would ask the
 /// host again, which hears only one of them.
 #[test]
@@ -1078,12 +1113,18 @@ fn a_device_that_has_joined_can_speak_after_its_invitation_is_refused() {
     ];
     assert_eq!(links.refused(link, 1), next);
     assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
-    // This counts for one connection only.
+    // This counts for one connection only. The other one has heard nothing yet, so it comes first.
     links.closed(link, 2);
     let (now, actions) = wait(&mut links);
     let link = dials(&actions)[0].0;
     let actions = links.connected(link, now);
-    assert_eq!(actions, [Action::Reached(voice_in(SPACE))]);
+    assert_eq!(actions, [Action::Reached(voice_in(OTHER))]);
+    let next = [
+        Action::Refused(voice_in(OTHER)),
+        Action::Lost(voice_in(OTHER)),
+        Action::Reached(voice_in(SPACE)),
+    ];
+    assert_eq!(links.refused(link, now + 1), next);
 }
 
 /// For the host, this device is a stranger, and strangers can only ask to join. It would close the

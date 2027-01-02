@@ -15,7 +15,9 @@
 //!
 //! **Whoever joins asks one space at a time.** For the device that has invited this one, this one is
 //! a stranger that may say one thing only. So the stores that want something from a host take turns,
-//! and each has it until the host has answered.
+//! and each has it until the host has answered. A host often ends the connection after a no or a
+//! "later", so the next connection goes on with whoever has waited longest. Otherwise one space whose
+//! home is away would keep all others of this host away as well.
 //!
 //! **To save energy,** a connection that nobody needs rests: it is closed, and this side begins it
 //! again a few minutes later. The other side knows that it does not have to try.
@@ -352,6 +354,8 @@ struct Peer {
     listed: BTreeSet<Voice>,
     /// Where it is the host of a space, and may not know this device yet.
     hosts: BTreeSet<Voice>,
+    /// When the last turn of each of these was over, on any connection.
+    had_turn: BTreeMap<Voice, u64>,
     /// From its contacts.
     addresses: Vec<Address>,
     /// From its last announcement, and when that was.
@@ -431,6 +435,8 @@ struct Link {
     asks: Option<(Voice, u64)>,
     /// The others that want to ask, and when their next turn may begin.
     turns: BTreeMap<Voice, u64>,
+    /// Whether any turn was over before this connection was.
+    had_turns: bool,
     /// How often the host has said that it waits for the home, to all of them together, because it
     /// counts their questions together as well.
     waits: u32,
@@ -876,6 +882,7 @@ impl Links {
             && let Some((voice, _)) = link.asks.take()
         {
             link.turns.insert(voice, again);
+            link.turn_is_over(&mut self.peers, voice, now);
             // A host that knows this device already refuses it too, because it needs no invitation.
             // Then the store has to be able to say something else. All others do not listen to it.
             let database = self.databases.get(&voice.database);
@@ -1164,11 +1171,15 @@ impl Links {
             let link = self.links.get_mut(&id).expect("it is open");
             if let Some((late, _)) = link.asks.take() {
                 link.turns.insert(late, again);
+                link.turn_is_over(&mut self.peers, late, now);
             }
             link.quiet = link.quiet.filter(|_| !is_late);
+            let turns = (self.peers.get(&self.links[&id].peer)).map(|peer| &peer.had_turn);
+            let last = |voice| turns.and_then(|turns| turns.get(&voice)).copied();
             let due = self.waiting_turns(&self.links[&id]);
-            let due: BTreeSet<_> = due.filter(|(at, _)| *at <= now).collect();
-            for (_, voice) in due {
+            let due = due.filter(|(at, _)| *at <= now);
+            let due: BTreeSet<_> = due.map(|(at, voice)| (at, last(voice), voice)).collect();
+            for (_, _, voice) in due {
                 let is_running = self.databases[&voice.database].is_running();
                 let link = self.links.get_mut(&id).expect("it is open");
                 if is_running {
@@ -1199,6 +1210,7 @@ impl Links {
             return;
         };
         link.asks = None;
+        link.turn_is_over(&mut self.peers, voice, now);
         let mut pause = self.rules.ask_again_ms;
         if status == Some(JoinStatus::WaitingForHome) {
             link.waits += 1;
@@ -1547,6 +1559,13 @@ impl Links {
     fn end(&mut self, id: LinkId, now: u64, out: &mut Actions) {
         let link = self.remove_link(id);
         out.extend(link.reached.into_iter().map(Action::Lost));
+        // A host that ends the connection after an answer has not heard the next question anymore. But
+        // if it never answers the first one, the others come first next time.
+        if let Some((voice, _)) = link.asks.filter(|_| !link.had_turns)
+            && let Some(peer) = self.peers.get_mut(&link.peer)
+        {
+            peer.had_turn.insert(voice, now);
+        }
         if self.peers.contains_key(&link.peer) && !self.open.contains_key(&link.peer) {
             let healthy = matches!(link.state, LinkState::Open { since }
                 if now - since >= self.rules.healthy_ms);
@@ -1653,6 +1672,7 @@ impl Links {
             peer.listed = all.into_iter().map(|(_, voice)| voice).collect();
             peer.hosts = peer.listed.iter().copied().filter(is_host).collect();
             peer.listed.retain(|voice| !peer.hosts.contains(voice));
+            peer.had_turn.retain(|voice, _| peer.hosts.contains(voice));
             peer.addresses = addresses;
             if is_new {
                 peer.refresh(&self.rules, now);
@@ -2138,11 +2158,20 @@ impl Link {
             asks: None,
             is_doubled: false,
             turns: BTreeMap::new(),
+            had_turns: false,
             waits: 0,
             admitted: BTreeSet::new(),
             outdated: BTreeSet::new(),
             quiet: None,
             last_use: 0,
+        }
+    }
+
+    /// The host has answered a question, or had enough time for it.
+    fn turn_is_over(&mut self, peers: &mut BTreeMap<ConnectionKey, Peer>, voice: Voice, now: u64) {
+        self.had_turns = true;
+        if let Some(peer) = peers.get_mut(&self.peer) {
+            peer.had_turn.insert(voice, now);
         }
     }
 
