@@ -1035,6 +1035,33 @@ fn stores_ask_a_host_one_after_the_other() {
     assert_eq!(links.refused(link, 3), []);
 }
 
+/// The host says yes, and speaks about the space at once. The store has not read the yes yet, so nobody
+/// here knows the tag. If that space asked again now, the host would not hear the question of the next one.
+#[test]
+fn a_space_that_has_its_yes_does_not_ask_while_another_one_has_its_turn() {
+    let (mut links, link) = two_joins();
+    let yes = answer_for(SPACE, JoinStatus::Accepted);
+    receive(&mut links, link, &yes, 1);
+    assert_eq!(links.link_to(voice_in(OTHER)), Some(link));
+    let ask = Message::SnapshotRequest(SnapshotRequest {
+        space_tag: SpaceTag([8; 32]),
+        copy: None,
+        from: 0,
+    });
+    let actions = receive(&mut links, link, &wire(1, ask), 2);
+    assert!(matches!(actions[..], [Action::Drop(_)]), "{actions:?}");
+    // Its copy goes on meanwhile.
+    assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
+    // Then it asks once more, because it may lack a key.
+    let waits = answer_for(OTHER, JoinStatus::WaitingForHome);
+    let actions = receive(&mut links, link, &waits, 3);
+    let asks = |actions: &[Action]| actions.contains(&Action::Reached(voice_in(SPACE)));
+    assert!(asks(&actions), "{actions:?}");
+    let actions = receive(&mut links, link, &yes, 4);
+    assert!(!asks(&actions), "{actions:?}");
+    assert_eq!(links.link_to(voice_in(SPACE)), Some(link));
+}
+
 /// A new computer is a stranger for the one that invites it, which ends the connection after each answer
 /// that is no yes. The home of the first space may stay away for weeks.
 #[test]

@@ -1185,6 +1185,8 @@ impl Links {
                 if is_running {
                     link.asks = Some((voice, until));
                     link.quiet = link.quiet.map(|_| until);
+                    // Also if it knows the connection already, because it asks again.
+                    link.reached.remove(&voice);
                     break;
                 }
                 // It gets its turn when it runs.
@@ -1894,6 +1896,10 @@ impl Links {
     /// A partner has the key of a later epoch, and does not know that this device lacks it. So the
     /// stores say again what they have. Without this, both would wait until the connection ends,
     /// which can take weeks.
+    ///
+    /// A host takes one question at a time and does not hear the others. So whoever wants to ask it
+    /// again waits for its turn. This happens often: the host speaks about a space as soon as it has
+    /// said yes, and the store may not have read that yet.
     fn on_unknown_tag(&mut self, id: LinkId, from: DeviceKey, now: u64, out: &mut Actions) {
         for voice in self.voices(id).into_iter().filter(|v| v.device == from) {
             let link = self.links.get_mut(&id).expect("it has sent something");
@@ -1904,7 +1910,14 @@ impl Links {
                 continue;
             }
             if self.links[&id].reached.contains(&voice) && self.corrects(id, voice, now) {
-                out.push(Action::Reached(voice));
+                if !self.is_host(voice) {
+                    out.push(Action::Reached(voice));
+                    continue;
+                }
+                let link = self.links.get_mut(&id).expect("it has sent something");
+                if link.admitted.contains(&voice) {
+                    link.outdated.insert(voice);
+                }
             }
         }
     }
