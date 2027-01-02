@@ -129,6 +129,32 @@ fn entries_come_through_a_third_device() {
     world.assert_equal();
 }
 
+/// The answer got lost, for example because the store of the home had just ended. Then nothing is missing
+/// on either side, and the home still asks.
+#[test]
+fn the_home_asks_again_who_has_its_changes() {
+    let mut world = World::new(&[Role::Writer]);
+    world.link(0, 1);
+    world.settle();
+    world.commit(0, vec![insert(SPACE, 1, "Home")]);
+    world.listen();
+    while let Some(letter) = world.wire.pop_front() {
+        let is_answer = |have: &frt_sync::message::Have| have.seen.contains_key(&world.device(0));
+        if !matches!(letter.message(), Message::Have(have) if letter.to == 0 && is_answer(&have)) {
+            world.deliver(&letter);
+        }
+    }
+    assert_eq!(world.rows(1).len(), 1);
+    assert_eq!(world.state(0, SPACE).arrived_through, 0);
+    world.open_again(0);
+    // Only the home hears of the connection, so the other one does not speak first.
+    world.links.insert((0, 1));
+    let partner = world.device(1);
+    world.store(0).reached(partner);
+    world.settle();
+    assert_eq!(world.state(0, SPACE).arrived_through, 1);
+}
+
 /// The home gives its changes their place at once, but that is no copy of them.
 #[test]
 fn the_home_knows_which_changes_nobody_else_has() {

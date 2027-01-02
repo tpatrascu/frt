@@ -1226,6 +1226,7 @@ impl World {
                 .map(|(&device, &number)| (device, number))
                 .collect(),
             cards: BTreeMap::new(),
+            asks: false,
         }
     }
 

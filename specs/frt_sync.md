@@ -226,7 +226,7 @@ on envelope from device d:
     send to all
 ```
 
-**A place in the log is not a copy.** The home gives its own changes their place at once, also when nobody else is there. So it remembers in `arrived` up to which number another device has said with its `Have` that it has them. The user sees all later ones as "only here", as on every other device before the home has confirmed them. If its store crashes before it has saved that, it hears it again with the next contact or the next change. Until then it says too little, never too much.
+**A place in the log is not a copy.** The home gives its own changes their place at once, also when nobody else is there. So it remembers in `arrived` up to which number another device has said with its `Have` that it has them. The user sees all later ones as "only here", as on every other device before the home has confirmed them. While it does not know that, its `Have` asks for it, and whoever has everything answers, also if nothing is missing on either side. For a store that sleeps, its service answers with its last `Have`. If the store of the home crashes before it has saved that, it hears it again with the next contact or the next change. Until then it says too little, never too much.
 
 The home does not check whether a change makes sense. It could not agree with devices that see it differently, and a [server](frt_server.md) as home cannot even read it.
 

@@ -674,6 +674,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
             seen: BTreeMap::from([(a.ana_d.public(), 999)]),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: true,
         }),
     );
     let spoofed_have_row_seen = WireMessage::sign(
@@ -690,6 +691,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
             seen: BTreeMap::from([(a.ana_d.public(), 999), (a.home_d.public(), 999)]),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: true,
         }),
     );
     let spoofed_high_log = WireMessage::sign(
@@ -706,6 +708,7 @@ pub fn hostile_member_cannot_stop_space_with_spoofed_have_or_entries() -> Result
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: true,
         }),
     );
     let fake_env = Envelope::seal(

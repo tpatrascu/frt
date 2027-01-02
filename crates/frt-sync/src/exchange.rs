@@ -1065,7 +1065,9 @@ impl Session {
         let asks_for_news = lacks_news && answers.is_empty();
         // The partner did not know that this device lacks the key when it got it itself.
         let lacks_key = have.epoch >= meta.epoch && !epochs.contains_key(&meta.epoch);
-        if peer_ahead || lacks_changes || lacks_key || asks_for_news {
+        // It may have missed what was said here before, while its store did not run.
+        let confirms = have.asks && from == meta.home && answers.is_empty();
+        if peer_ahead || lacks_changes || lacks_key || asks_for_news || confirms {
             let mut out: Vec<Outgoing> = answers
                 .into_iter()
                 .map(|m| self.sign_outgoing(from, m))
@@ -1690,6 +1692,7 @@ impl Session {
             seen,
             contacts,
             cards,
+            asks: meta.home == self.device && meta.arrived < meta.next_number - 1,
         };
         Ok(self.sign_outgoing(to, Message::Have(have)))
     }

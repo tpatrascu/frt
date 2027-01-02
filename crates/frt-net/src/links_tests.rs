@@ -88,6 +88,7 @@ fn have(log_number: u64) -> Message {
         seen: BTreeMap::new(),
         contacts: BTreeMap::new(),
         cards: BTreeMap::new(),
+        asks: false,
     })
 }
 
@@ -487,6 +488,31 @@ fn the_service_speaks_for_a_store_that_sleeps() {
     let message = Arc::new(wire(0, have(5)));
     let actions = links.connected(link, 2 * MINUTE + 5 * SECOND);
     assert_eq!(actions, [send(link, message)]);
+}
+
+/// The home may have missed it the last time, because its own store slept.
+#[test]
+fn the_service_tells_the_home_who_has_its_changes() {
+    let (mut links, actions) = links_with(&[1]);
+    let link = connect(&mut links, &actions, 0);
+    links.ended(DB, in_order(5), MINUTE);
+    let asks = |log_number| {
+        let Message::Have(have) = have(log_number) else {
+            unreachable!();
+        };
+        wire(1, Message::Have(Have { asks: true, ..have }))
+    };
+    let answer = send(link, Arc::new(wire(0, have(5))));
+    for now in [2 * MINUTE, 2 * MINUTE + 1] {
+        let actions = receive(&mut links, link, &asks(5), now);
+        assert!(
+            matches!(&actions[..], [first, Action::Drop(_)] if *first == answer),
+            "{actions:?}"
+        );
+    }
+    // Here, the store does not have everything.
+    let actions = receive(&mut links, link, &asks(6), 3 * MINUTE);
+    assert_eq!(actions, [Action::Start(DB)]);
 }
 
 #[test]

@@ -5,6 +5,9 @@ use frt_sync::message::{Have, Message};
 /// Whether a message can contain something that a store with this last [`Have`] does not know, or
 /// ask for something. In case of doubt, it does.
 ///
+/// A home that only [asks](Have::asks) who has its changes needs no store: the last [`Have`] is the
+/// answer.
+///
 /// Nothing is verified here. A member can always start a store, and [`crate::links`] limits how
 /// often.
 pub fn is_news(last: &Have, message: &Message) -> bool {
@@ -54,6 +57,7 @@ fn is_different(one: &Have, other: &Have) -> bool {
         seen,
         contacts,
         cards,
+        asks: _,
     } = one;
     (term, epoch, log_number, log_hash)
         != (

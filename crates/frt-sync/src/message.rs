@@ -157,6 +157,9 @@ pub struct Have {
     pub contacts: BTreeMap<DeviceKey, u64>,
     /// The number of the card of each member that the sender knows.
     pub cards: BTreeMap<PersonKey, u64>,
+    /// Only from the home: it does not know yet that somebody else has all of its changes. Whoever has
+    /// them says so, although nothing is missing on either side.
+    pub asks: bool,
 }
 
 /// Signed, encrypted envelopes of one device for the home, without a place in the log yet.
@@ -457,6 +460,7 @@ impl Message {
                 write_numbers(have.seen.iter().map(|(device, n)| (&device.0, *n)), out);
                 write_numbers(have.contacts.iter().map(|(device, n)| (&device.0, *n)), out);
                 write_numbers(have.cards.iter().map(|(person, n)| (&person.0, *n)), out);
+                out.bytes(&[u8::from(have.asks)]);
                 0u16
             }
             Message::Changes(changes) => {
@@ -735,6 +739,11 @@ impl Have {
         let seen = read_numbers(input, DeviceKey, Malformed::DeviceOrder)?;
         let contacts = read_numbers(input, DeviceKey, Malformed::DeviceOrder)?;
         let cards = read_numbers(input, PersonKey, Malformed::PersonOrder)?;
+        let asks = match input.array::<1>()?[0] {
+            0 => false,
+            1 => true,
+            other => return Err(Malformed::UnknownMessage(u16::from(other))),
+        };
         Ok(Self {
             space_tag,
             term,
@@ -747,6 +756,7 @@ impl Have {
             seen,
             contacts,
             cards,
+            asks,
         })
     }
 }
@@ -1000,6 +1010,7 @@ mod tests {
                 seen: BTreeMap::from([(DeviceKey::from_u64_id(1), 2), (DeviceKey([255; 32]), 5)]),
                 contacts: BTreeMap::from([(ana.public(), 3)]),
                 cards: BTreeMap::from([(PersonKey([4; 32]), 3), (PersonKey([5; 32]), 1)]),
+                asks: true,
             }),
             Message::Changes(Changes {
                 space_tag: tag,
@@ -1107,10 +1118,12 @@ mod tests {
             seen: BTreeMap::new(),
             contacts: BTreeMap::from([(DeviceKey(first), 5), (DeviceKey(second), 5)]),
             cards: BTreeMap::from([(PersonKey(first), 5), (PersonKey(second), 5)]),
+            asks: false,
         });
         let bytes = have.encode();
         let item = LENGTH + KEY_LEN + NUMBER;
-        let person_at = bytes.len() - (KEY_LEN + NUMBER);
+        // Behind it is whether the home asks.
+        let person_at = bytes.len() - 1 - (KEY_LEN + NUMBER);
         // Before it are the first person and how many there are.
         let device_at = person_at - 2 * item - LENGTH;
         for fill in [0u8, 1u8] {

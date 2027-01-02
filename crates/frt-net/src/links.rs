@@ -30,7 +30,7 @@ use std::sync::Arc;
 use frt_sync::contact::{Address, Contact, MAX_ADDRESSES};
 use frt_sync::crypto::{ConnectionKey, CryptoError, DeviceKey, SpaceTag};
 use frt_sync::message::{
-    JoinResponse, JoinStatus, MAX_MESSAGE_BYTES, Message, Preview, WireMessage,
+    Have, JoinResponse, JoinStatus, MAX_MESSAGE_BYTES, Message, Preview, WireMessage,
 };
 
 use crate::news::is_news;
@@ -1876,6 +1876,15 @@ impl Links {
                 continue;
             }
             if database.store == Store::Asleep && !is_news() {
+                if let Message::Have(Have { asks: true, .. }) = &wire.message
+                    && let Some(last) = database.haves.get(&voice.space)
+                {
+                    out.push(Action::Send {
+                        link: id,
+                        about: (voice.database, voice.space),
+                        message: Arc::clone(last),
+                    });
+                }
                 continue;
             }
             let cause = Cause::Device(voice.device);

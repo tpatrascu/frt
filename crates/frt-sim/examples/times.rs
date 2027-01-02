@@ -590,6 +590,7 @@ fn offline(setup: &Setup) -> Result<()> {
                 seen: Default::default(),
                 contacts: Default::default(),
                 cards: BTreeMap::new(),
+                asks: false,
             }),
         )
         .encode();

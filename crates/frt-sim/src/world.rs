@@ -868,6 +868,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         seen: BTreeMap::from([(dev(target), 999)]),
                         contacts: BTreeMap::from([(dev(target), 999)]),
                         cards: BTreeMap::new(),
+                        asks: true,
                     }),
                 )
             }
@@ -887,6 +888,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         seen: BTreeMap::from([(dev(target), 999)]),
                         contacts: BTreeMap::from([(dev(target), 999)]),
                         cards: BTreeMap::new(),
+                        asks: true,
                     }),
                 )
             }
@@ -906,6 +908,7 @@ impl<'a, F: Files<'a>> World<'a, F> {
                         seen: BTreeMap::new(),
                         contacts: BTreeMap::new(),
                         cards: BTreeMap::new(),
+                        asks: true,
                     }),
                 )
             }

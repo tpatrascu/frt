@@ -1487,6 +1487,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             seen: BTreeMap::from([(ana, 999), (home, 999)]),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: false,
         }),
     );
 
@@ -1505,6 +1506,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             seen: BTreeMap::from([(ana, 999), (home, 999)]),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: false,
         }),
     );
 
@@ -1523,6 +1525,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: false,
         }),
     );
 
@@ -1578,6 +1581,7 @@ fn hostile_non_home_cannot_stop_or_freeze_honest_devices() {
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: false,
         }),
     );
     forged_wire.from = home;
@@ -1647,6 +1651,7 @@ fn what_the_home_signed_for_another_space_counts_for_nothing() {
             seen: BTreeMap::new(),
             contacts: BTreeMap::new(),
             cards: BTreeMap::new(),
+            asks: false,
         })
     };
     let mut messages = Vec::new();
