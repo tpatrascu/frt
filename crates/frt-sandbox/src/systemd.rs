@@ -1,7 +1,7 @@
 //! `systemd` user scope launcher (`systemd-run --user --scope --slice=frt.slice`) and cleanup.
 //!
 //! Zero D-Bus dependencies in B1 (Decision D4): spawns transient scopes with `MemoryMax`,
-//! `TasksMax`, `CPUWeight`, and `CollectMode=inactive-or-failed`, preserves inherited
+//! `MemorySwapMax=0`, `TasksMax`, `CPUWeight`, and `CollectMode=inactive-or-failed`, preserves inherited
 //! `SOCK_SEQPACKET` file descriptors cleanly into `bwrap`, and stops units thoroughly on drop.
 //! A running scope is controlled through its cgroup ([`Scope`]). `systemctl` is only needed for one
 //! that has none yet, or whose process is unknown.
@@ -398,6 +398,9 @@ pub fn spawn_in_scope(
         unit_name,
         "-p",
         &format!("MemoryMax={}", limits.memory_max_bytes),
+        "-p",
+        // Without this, the kernel moves what is above the limit to the swap of the computer.
+        "MemorySwapMax=0",
         "-p",
         &format!("TasksMax={}", limits.tasks_max),
         "-p",

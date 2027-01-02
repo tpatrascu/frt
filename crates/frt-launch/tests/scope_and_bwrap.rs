@@ -219,6 +219,10 @@ fn test_cgroup_limits_fd3_and_stop_scope() {
         fs::read_to_string(cg.join("memory.max")).unwrap().trim(),
         limits.memory_max_bytes.to_string()
     );
+    // The file is missing if the kernel does not count swap.
+    if let Ok(swap) = fs::read_to_string(cg.join("memory.swap.max")) {
+        assert_eq!(swap.trim(), "0", "an app over its limit must not fill the swap");
+    }
     assert_eq!(
         fs::read_to_string(cg.join("pids.max")).unwrap().trim(),
         limits.tasks_max.to_string()
