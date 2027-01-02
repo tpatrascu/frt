@@ -1,15 +1,15 @@
 # Remediation state of all audits
 
-Kept by the remediation itself, and not part of its commits. Order: severity, then the age of the audited commit. Worktree: `.claude/worktrees/audit-fix-all`. Build cache: `~/.cache/audit-target/frt`. Work files: `/var/tmp/frt-fix`.
+Kept by the remediation itself, and not part of its commits. Order: severity, then the age of the audited commit. Worktree: `.claude/worktrees/audit-fix-all` (deleted, create it again). Build cache: `~/.cache/audit-target/frt`. Work files: `/var/tmp/frt-fix`.
 
 `VERIFIED` means: committed, the whole suite of the batch has passed, and it is on `main`.
 
 | Severity | PENDING | IN_PROGRESS | IMPLEMENTED | TARGET_VERIFIED | VERIFIED | ALREADY_RESOLVED | INVALID | BLOCKED | DEFERRED |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
-| High | 12 | 0 | 0 | 0 | 48 | 43 | 0 | 0 | 0 |
-| Medium | 312 | 0 | 0 | 0 | 14 | 86 | 0 | 0 | 0 |
-| Low | 330 | 0 | 0 | 0 | 4 | 55 | 0 | 0 | 0 |
+| High | 20 | 0 | 0 | 0 | 47 | 43 | 0 | 0 | 0 |
+| Medium | 343 | 0 | 0 | 0 | 14 | 93 | 0 | 0 | 0 |
+| Low | 364 | 0 | 0 | 0 | 4 | 62 | 0 | 0 | 0 |
 
 ## Batches
 
@@ -17,7 +17,7 @@ Kept by the remediation itself, and not part of its commits. Order: severity, th
 | --- | --- | --- | --- |
 | 1 | 12 fixes of the specification, and the home that has lost entries. Begun oldest first, before the order changed to severity | passed | yes |
 | 2, 3, 4 | High findings of IPC, broker, sync, UI, shell and simulator | passed | yes |
-| 5 | 8 High findings: ded3cbc F-003, fea2391 F-001, 883bbad F-002, 1b85cdf F-001 and F-002, 67ab1ae F-001, c55e9b7 F-001, 321f4fd F-001 | passed | yes |
+| 5 | 8 High findings: ded3cbc F-003, fea2391 F-001, 883bbad F-002, 1b85cdf F-001 and F-002 (F-002 is open again), 67ab1ae F-001, c55e9b7 F-001, 321f4fd F-001 | passed | yes |
 
 The suite ran on `343a8d3`, which is `main` since 2027-01-02: 115 test programs, clippy, fmt, and 3,000 random runs of `--test net` in memory (seed 8150203). Three programs failed while several ran at once and passed alone: `frt-store` `hostile` (measures time), `frt-cli` `broken` and `random` (they share a folder). `frt-app-macros` ran through cargo.
 
@@ -25,7 +25,19 @@ Not run: the long random runs (only the user starts them), `frt-shell tests/desk
 
 Scope, from the user on 2027-01-01: finish all Critical and High findings. Medium and Low stay open.
 
-**PAUSED** on the wish of the user. Still open, all High: bc42a75 F-001 to F-008 (F-002 looks resolved by `box_done`, check it), d54b1a4 F-001 and F-002 (F-002 together with bc42a75 F-003), 0aede16 F-002 and F-003 (only the plan `server_o1_plan.md`).
+**PAUSED** on the wish of the user.
+
+On 2027-01-02, 66 commits from `82c692c` to `dfeb65f` were audited (`8e0a83c`), among them all corrections of batches 1 to 5. This list has their 86 findings, and the old rows are corrected after them. A row that is `VERIFIED` and says **Left** is corrected, but not completely. The named finding describes the rest.
+
+Still open, all High. These are 20 rows for 19 problems:
+
+| Area | Findings |
+| --- | --- |
+| Server | bc42a75 F-001 and F-003 to F-008, d54b1a4 F-001 and F-002 (F-002 together with bc42a75 F-003), 98fda43 F-001 (together with bc42a75 F-007) |
+| Plan of the server | 0aede16 F-002 and F-003 (only `server_o1_plan.md`) |
+| Store and IPC | 64e2a74 F-011 (the rows of a removed device), 1b85cdf F-002 with 0a2328e F-001 (the same problem), 4a9e226 F-001 |
+| UI | 479229b F-001 |
+| Devices and status | 82c692c F-001 to F-003 |
 
 ## Findings
 
@@ -40,9 +52,9 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 3f85235:F-001 | Critical | ALREADY_RESOLVED | One app can end the UI service with a huge row height |  | `5967ef5`, after the audit: a row is as high as the largest window at most (crates/frt-shell/src/screen.rs:973). Has a test |
 | 3719d76:F-001 | High | ALREADY_RESOLVED | A change that fails locally blocks all later changes of its device |  | See "At HEAD" in the audit |
 | 3719d76:F-002 | High | ALREADY_RESOLVED | After a move of the home, copies can stay different |  | See "At HEAD" in the audit |
-| 3719d76:F-003 | High | VERIFIED | A stolen device keeps the key of its person | specs/frt_sync.md | Sections 3 and 12 name the case, its limit and the way out. Own commit, all links checked |
+| 3719d76:F-003 | High | VERIFIED | A stolen device keeps the key of its person | specs/frt_sync.md | Sections 3 and 12 name the case, its limit and the way out. `233bd30`, all links checked. **Left:** 233bd30:F-001 |
 | 3719d76:F-004 | High | ALREADY_RESOLVED | Expensive live queries of one app slow down every commit |  | See "At HEAD" in the audit |
-| 2254ec2:F-001 | High | VERIFIED | Only the build tool checks what a migration reads | specs/frt_store.md | The store checks each migration itself. Own commit, all links checked |
+| 2254ec2:F-001 | High | VERIFIED | Only the build tool checks what a migration reads | specs/frt_store.md | The store checks each migration itself. `1c766b2`, all links checked. **Left:** 1c766b2:F-001 |
 | 3c79a81:F-001 | High | ALREADY_RESOLVED | One wrong hash from any partner stops the space |  | See "At HEAD" in the audit |
 | b5540b7:F-001 | High | ALREADY_RESOLVED | A saved change is reported to the user as not saved |  | See "At HEAD" in the audit |
 | 6cc6b18:F-001 | High | ALREADY_RESOLVED | The time limit of a batch ends before its rows are written |  | The audit says so under "At HEAD", not checked again |
@@ -55,8 +67,8 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | a511f2e:F-004 | High | VERIFIED | Messages that a peer sends right before it closes are lost | crates/frt-ipc/src/channel.rs, crates/frt-ipc/src/loop.rs, crates/frt-ipc/src/socket.rs | `39964a1`: 3 tests for what is sent right before a close, each fails without its part of the fix |
 | a511f2e:F-005 | High | ALREADY_RESOLVED | Stream items sent from another thread vanish when the credit is used up |  | The audit says so under "At HEAD", not checked again |
 | a511f2e:F-006 | High | VERIFIED | A full socket between two apps closes the channel instead of returning `Busy` | crates/frt-ipc/src/channel.rs, crates/frt-ipc/src/loop.rs, crates/frt-ipc/src/wire.rs, specs/frt_ipc.md | `bf54922`: tests a_full_socket_between_two_apps_does_not_end_open_calls, another_app_cannot_fill_the_memory, a_stream_cannot_send_more_than_it_was_allowed |
-| a511f2e:F-007 | High | VERIFIED | A hostile peer app can fill the memory of the other app | crates/frt-ipc/src/channel.rs, crates/frt-ipc/src/loop.rs, crates/frt-ipc/src/wire.rs, specs/frt_ipc.md | `bf54922`: tests a_full_socket_between_two_apps_does_not_end_open_calls, another_app_cannot_fill_the_memory, a_stream_cannot_send_more_than_it_was_allowed |
-| 7a92874:F-001 | High | VERIFIED | A hostile app holds more than 64 MiB by reporting a release too early | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/store_host.rs, crates/frt-ipc/src/lib.rs, crates/frt-ipc/src/region.rs, crates/frt-store/src/client.rs, crates/frt-store/src/regions.rs, crates/frt-store/src/serve.rs, crates/frt-store/src/serve_tests.rs, specs/frt_ipc.md, specs/frt_store.md | `4a9e226`: frt-ipc region tests 7, frt-store serve_tests 14, frt-broker store_host 2 |
+| a511f2e:F-007 | High | VERIFIED | A hostile peer app can fill the memory of the other app | crates/frt-ipc/src/channel.rs, crates/frt-ipc/src/loop.rs, crates/frt-ipc/src/wire.rs, specs/frt_ipc.md | `bf54922`: tests a_full_socket_between_two_apps_does_not_end_open_calls, another_app_cannot_fill_the_memory, a_stream_cannot_send_more_than_it_was_allowed. **Left:** bf54922:F-001 |
+| 7a92874:F-001 | High | VERIFIED | A hostile app holds more than 64 MiB by reporting a release too early | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/store_host.rs, crates/frt-ipc/src/lib.rs, crates/frt-ipc/src/region.rs, crates/frt-store/src/client.rs, crates/frt-store/src/regions.rs, crates/frt-store/src/serve.rs, crates/frt-store/src/serve_tests.rs, specs/frt_ipc.md, specs/frt_store.md | `4a9e226`: frt-ipc region tests 7, frt-store serve_tests 14, frt-broker store_host 2. **Left:** 4a9e226:F-001 (High), 4a9e226:F-002 |
 | c3fcc81:F-001 | High | VERIFIED | The hostile app of the benchmark never floods, so the 5 ms limit is untested | crates/frt-sim/examples/ipc_times.rs | `d631606`: ipc_times --quick --hostile: 90,827 and 234,901 frames/s for the whole run |
 | fb0ad1e:F-001 | High | VERIFIED | One app that floods its channel holds the only broker thread | crates/frt-broker/src/serve.rs, crates/frt-broker/src/serve/sync.rs, crates/frt-broker/tests/state_and_grants.rs | `3288941`: test an_app_that_floods_its_channel_holds_up_nobody |
 | fb0ad1e:F-002 | High | ALREADY_RESOLVED | A store cannot start a second time on its database |  | The audit says so under "At HEAD", not checked again |
@@ -68,8 +80,8 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 9f6b7db:F-004 | High | ALREADY_RESOLVED | Genuine messages can be replayed by another member | crates/frt-net/src/links.rs | on_message gives a message only to voices whose device is its author, and a connection has only the voices that it proved |
 | 9f6b7db:F-005 | High | VERIFIED | Tiny changes in large envelopes make the home read gigabytes at once | crates/frt-sync/src/exchange.rs, crates/frt-sync/src/exchange_tests.rs, crates/frt-sync/src/tx.rs, crates/frt-sync/src/tx_fdb.rs, crates/frt-sync/src/tx_mem.rs, crates/frt-sync/src/tx_tests.rs | `03ef269`: tests large_proofs_of_small_changes_are_read_in_parts, and the limit of log in tx_tests |
 | 9f6b7db:F-006 | High | ALREADY_RESOLVED | A wrapped key exists only in the memory of one session |  | The audit says so under "At HEAD", not checked again |
-| 9f6b7db:F-007 | High | VERIFIED | The limit for bytes in flight and the fair queue have no caller | crates/frt-sim/examples/times.rs, crates/frt-sim/src/hostile.rs, crates/frt-sync/src/exchange.rs, crates/frt-sync/src/exchange_tests.rs, crates/frt-sync/src/limits.rs, specs/frt_sync.md | `d9abd77`: tests answers_have_a_limit_of_their_own, whoever_asks_again_and_again_gets_no_more_than_its_share |
-| 9f6b7db:F-008 | High | VERIFIED | With more than 4,096 devices, nobody can send its state anymore | crates/frt-sync/src/governance.rs, crates/frt-sync/src/message.rs, specs/frt_sync.md | `4598f37`: test a_space_has_a_limit_for_devices_and_members |
+| 9f6b7db:F-007 | High | VERIFIED | The limit for bytes in flight and the fair queue have no caller | crates/frt-sim/examples/times.rs, crates/frt-sim/src/hostile.rs, crates/frt-sync/src/exchange.rs, crates/frt-sync/src/exchange_tests.rs, crates/frt-sync/src/limits.rs, specs/frt_sync.md | `d9abd77`: tests answers_have_a_limit_of_their_own, whoever_asks_again_and_again_gets_no_more_than_its_share. **Left:** d9abd77:F-001 |
+| 9f6b7db:F-008 | High | VERIFIED | With more than 4,096 devices, nobody can send its state anymore | crates/frt-sync/src/governance.rs, crates/frt-sync/src/message.rs, specs/frt_sync.md | `4598f37`: test a_space_has_a_limit_for_devices_and_members. **Left:** 4598f37:F-001 |
 | 64e2a74:F-002 | High | ALREADY_RESOLVED | Two removals at nearly the same time: one is lost, or its author is locked out |  | The audit says so under "At HEAD", not checked again |
 | 64e2a74:F-003 | High | ALREADY_RESOLVED | A Writer who removes an own device locks out everybody else or stops the space |  | The audit says so under "At HEAD", not checked again |
 | 64e2a74:F-004 | High | ALREADY_RESOLVED | New keys and removal notices are lost if the app restarts |  | The audit says so under "At HEAD", not checked again |
@@ -79,43 +91,43 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 64e2a74:F-008 | High | ALREADY_RESOLVED | A device that has just joined cannot help one that is further behind |  | The audit says so under "At HEAD", not checked again |
 | 64e2a74:F-009 | High | ALREADY_RESOLVED | A lost answer to an invitation locks the device out for good |  | The audit says so under "At HEAD", not checked again |
 | 64e2a74:F-010 | High | ALREADY_RESOLVED | A joining device trusts the rows and the member list of the donor |  | `3a85af3`, after the audit: a copy must be the state that the home has signed. Has a test |
-| 64e2a74:F-011 | High | ALREADY_RESOLVED | A removed device never deletes its copy |  | The audit says so under "At HEAD", not checked again |
-| 926696b:F-001 | High | VERIFIED | The random runs leave out removed devices, other owners and writes during a join | crates/frt-sim/src/files.rs, crates/frt-sim/src/shorten.rs, crates/frt-sim/src/world.rs | `0c70dce`: world::tests (2,000 random runs in memory, 10 with fdb, all fixed seeds) |
+| 64e2a74:F-011 | High | PENDING | A removed device never deletes its copy |  | Only the key is done. The rows stay until the user leaves the space (crates/frt-store/src/sync.rs:1604-1617), see dfeb65f:F-001 |
+| 926696b:F-001 | High | VERIFIED | The random runs leave out removed devices, other owners and writes during a join | crates/frt-sim/src/files.rs, crates/frt-sim/src/shorten.rs, crates/frt-sim/src/world.rs | `0c70dce`: world::tests (2,000 random runs in memory, 10 with fdb, all fixed seeds). **Left:** 0c70dce:F-001 |
 | 926696b:F-002 | High | ALREADY_RESOLVED | The simulator hides that new keys are lost when the home restarts |  | The audit says so under "At HEAD", not checked again |
 | 431d5b9:F-001 | High | VERIFIED | The benchmark for single batches measures 20 batches, not 10,000 | crates/frt-sim/examples/times.rs, plans/sync_y2_results.md, plans/sync_y3_results.md, specs/frt_sync.md | `7f00ec2`: times absent-single: 2,212 to 2,541 entries/s in three runs; asserts one batch per entry |
 | 904f422:F-001 | High | ALREADY_RESOLVED | The comparison with the store does not compile and breaks all workspace checks |  | The audit says so under "At HEAD", not checked again |
 | 5c73eee:F-001 | High | VERIFIED | A snapshot prepared after another update is lost, and the table stays wrong | crates/frt-app/src/background.rs, crates/frt-app/src/table.rs, crates/frt-app/src/table_tests.rs, crates/frt-sim/src/app_table.rs | `6775145`: frt-app table tests; app-table 2,000 random runs, seed 70101 |
 | 0b60cd0:F-001 | High | VERIFIED | Fonts for other scripts are loaded but never used for text | crates/frt-ui/src/host.rs, crates/frt-ui/src/paint.rs, crates/frt-ui/tests/toolkit.rs | `522842d`: test letters_that_the_first_font_lacks_come_from_the_others |
 | ab0fac0:F-001 | High | VERIFIED | Widgets that move because of a layout change are not drawn again | crates/frt-ui/src/frame.rs, crates/frt-ui/src/lib.rs, crates/frt-ui/tests/toolkit.rs | `6475d56`: tests elements_that_a_value_pushes_away…, the_old_focus_and_the_old_hover…, the_old_focus_in_a_row… |
-| ab0fac0:F-002 | High | VERIFIED | A bound text input overwrites typed text and cannot be cleared | crates/frt-ui/src/binding.rs, crates/frt-ui/src/frame.rs, crates/frt-ui/src/host.rs, crates/frt-ui/src/list.rs, crates/frt-ui/tests/toolkit.rs, specs/frt_ui.md | `cef2673`: tests a_field_keeps_what_the_user_writes…, text_that_was_not_saved… |
+| ab0fac0:F-002 | High | VERIFIED | A bound text input overwrites typed text and cannot be cleared | crates/frt-ui/src/binding.rs, crates/frt-ui/src/frame.rs, crates/frt-ui/src/host.rs, crates/frt-ui/src/list.rs, crates/frt-ui/tests/toolkit.rs, specs/frt_ui.md | `cef2673`: tests a_field_keeps_what_the_user_writes…, text_that_was_not_saved…. **Left:** cef2673:F-001, cef2673:F-002 |
 | 75db1bc:F-001 | High | VERIFIED | Text typed in one row appears in another row and is saved there | crates/frt-ui/src/binding.rs, crates/frt-ui/src/frame.rs, crates/frt-ui/src/host.rs, crates/frt-ui/src/list.rs, crates/frt-ui/tests/toolkit.rs, specs/frt_ui.md | `cef2673`: tests a_field_keeps_what_the_user_writes…, text_that_was_not_saved… |
 | 75db1bc:F-002 | High | VERIFIED | A focused row outside the view misses updates and shows old data later | crates/frt-ui/src/list.rs, crates/frt-ui/tests/toolkit.rs | `9942f6a`: test a_row_with_the_focus_hears_of_changes… |
 | b1a8e58:F-001 | High | VERIFIED | Click on a partly hidden row hits the next row or another element | crates/frt-ui/src/frame.rs, crates/frt-ui/tests/toolkit.rs | `83db3c8`: test a_click_on_the_hidden_part_of_a_row_hits_nothing_else |
 | b1a8e58:F-002 | High | VERIFIED | Old focus ring, caret and hover stay on the screen after input | crates/frt-ui/src/frame.rs, crates/frt-ui/src/lib.rs, crates/frt-ui/tests/toolkit.rs | `6475d56`: tests elements_that_a_value_pushes_away…, the_old_focus_and_the_old_hover…, the_old_focus_in_a_row… |
-| cb4209b:F-001 | High | VERIFIED | Elements between lists and 3D views are in no layer | crates/frt-ui/src/frame.rs, crates/frt-ui/src/layer.rs, crates/frt-ui/tests/toolkit.rs | `479229b`: tests everything_is_in_a_layer, a_hidden_3d_view…, a_change_at_an_unknown_place… |
+| cb4209b:F-001 | High | VERIFIED | Elements between lists and 3D views are in no layer | crates/frt-ui/src/frame.rs, crates/frt-ui/src/layer.rs, crates/frt-ui/tests/toolkit.rs | `479229b`: tests everything_is_in_a_layer, a_hidden_3d_view…, a_change_at_an_unknown_place…. **Left:** 479229b:F-003 |
 | cb4209b:F-002 | High | ALREADY_RESOLVED | Two of the three screens of a list layer are never drawn |  | The audit says so under "At HEAD", not checked again |
-| cb4209b:F-003 | High | VERIFIED | Hover, lost focus and blinking caret are never drawn | crates/frt-ui/src/frame.rs, crates/frt-ui/src/layer.rs, crates/frt-ui/tests/toolkit.rs | `479229b`: tests everything_is_in_a_layer, a_hidden_3d_view…, a_change_at_an_unknown_place… |
-| cb4209b:F-004 | High | VERIFIED | Hidden 3D view or list stays in front of the pane | crates/frt-ui/src/frame.rs, crates/frt-ui/src/layer.rs, crates/frt-ui/tests/toolkit.rs | `479229b`: tests everything_is_in_a_layer, a_hidden_3d_view…, a_change_at_an_unknown_place… |
+| cb4209b:F-003 | High | VERIFIED | Hover, lost focus and blinking caret are never drawn | crates/frt-ui/src/frame.rs, crates/frt-ui/src/layer.rs, crates/frt-ui/tests/toolkit.rs | `479229b`: tests everything_is_in_a_layer, a_hidden_3d_view…, a_change_at_an_unknown_place…. **Left:** 479229b:F-002, 479229b:F-004 |
+| cb4209b:F-004 | High | VERIFIED | Hidden 3D view or list stays in front of the pane | crates/frt-ui/src/frame.rs, crates/frt-ui/src/layer.rs, crates/frt-ui/tests/toolkit.rs | `479229b`: tests everything_is_in_a_layer, a_hidden_3d_view…, a_change_at_an_unknown_place…. **Left:** 479229b:F-001 (High) |
 | 36ccfdc:F-001 | High | VERIFIED | Random runs never check what the rows show on the screen | crates/frt-sim/src/ui.rs | `3d5835f`: 2,000 UI runs, and 400 with new seeds; a planted mistake in reused rows fails in the first run |
 | d570f82:F-001 | High | VERIFIED | Each frame with a new glyph processes the whole 64 MiB atlas page | Cargo.lock, Cargo.toml, crates/frt-sim/examples/ui_times.rs, crates/frt-ui/tests/ime.rs, plans/ui_u1_results.md, specs/frt_ui.md, third_party/vello_cpu/Cargo.toml, third_party/vello_cpu/LICENSE-APACHE, third_party/vello_cpu/LICENSE-MIT, third_party/vello_cpu/README.md, third_party/vello_cpu/src/coarse/bucketer.rs, third_party/vello_cpu/src/coarse/cmd.rs, third_party/vello_cpu/src/coarse/depth.rs, third_party/vello_cpu/src/coarse/mod.rs, third_party/vello_cpu/src/dispatch/mod.rs, third_party/vello_cpu/src/dispatch/multi_threaded.rs, third_party/vello_cpu/src/dispatch/multi_threaded/cost.rs, third_party/vello_cpu/src/dispatch/multi_threaded/worker.rs, third_party/vello_cpu/src/dispatch/single_threaded.rs, third_party/vello_cpu/src/filter/context.rs, third_party/vello_cpu/src/filter/drop_shadow.rs, third_party/vello_cpu/src/filter/flood.rs, third_party/vello_cpu/src/filter/gaussian_blur.rs, third_party/vello_cpu/src/filter/mod.rs, third_party/vello_cpu/src/filter/offset.rs, third_party/vello_cpu/src/filter/shift.rs, third_party/vello_cpu/src/fine/common/gradient/linear.rs, third_party/vello_cpu/src/fine/common/gradient/mod.rs, third_party/vello_cpu/src/fine/common/gradient/radial.rs, third_party/vello_cpu/src/fine/common/gradient/sweep.rs, third_party/vello_cpu/src/fine/common/image.rs, third_party/vello_cpu/src/fine/common/mod.rs, third_party/vello_cpu/src/fine/common/rounded_blurred_rect.rs, third_party/vello_cpu/src/fine/highp/blend.rs, third_party/vello_cpu/src/fine/highp/compose.rs, third_party/vello_cpu/src/fine/highp/mod.rs, third_party/vello_cpu/src/fine/lowp/blend.rs, third_party/vello_cpu/src/fine/lowp/compose.rs, third_party/vello_cpu/src/fine/lowp/gradient.rs, third_party/vello_cpu/src/fine/lowp/image.rs, third_party/vello_cpu/src/fine/lowp/mod.rs, third_party/vello_cpu/src/fine/mod.rs, third_party/vello_cpu/src/lib.rs, third_party/vello_cpu/src/record.rs, third_party/vello_cpu/src/region.rs, third_party/vello_cpu/src/render.rs, third_party/vello_cpu/src/span.rs, third_party/vello_cpu/src/text.rs, third_party/vello_cpu/src/text_debug.rs, third_party/vello_cpu/src/util.rs | `16f6547`: many_letters_look_the_same_as_in_a_new_atlas; ui_times three times: p99 of new letters 11.0-13.6 ms before, 0.76-1.32 ms after; 300 UI runs |
 | b971f57:F-001 | High | ALREADY_RESOLVED | After a failed sync, going on loses commits that were reported as saved |  | The audit says so under "At HEAD", not checked again |
 | 9549a7e:F-001 | High | VERIFIED | After an update, a running v1 gets the queries and statements of v2 on every new channel | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/reconcile.rs, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/b2.rs, crates/frt-broker/tests/store_host.rs, crates/frt-store/src/store.rs | `6322822`: b2 late/versions, store_host pass |
 | 9549a7e:F-002 | High | ALREADY_RESOLVED | An offer holds up every revocation without a limit |  | The audit says so under "At HEAD", not checked again |
-| 9549a7e:F-003 | High | VERIFIED | Revoking again after a failed write reports success, and the grant returns at the next start | crates/frt-broker/src/grants.rs, crates/frt-broker/src/install.rs, crates/frt-broker/tests/b2.rs | `233e96c`: b2 a_revocation_that_was_not_saved_is_saved_later, b2_crash revoking pass |
+| 9549a7e:F-003 | High | VERIFIED | Revoking again after a failed write reports success, and the grant returns at the next start | crates/frt-broker/src/grants.rs, crates/frt-broker/src/install.rs, crates/frt-broker/tests/b2.rs | `233e96c`: b2 a_revocation_that_was_not_saved_is_saved_later, b2_crash revoking pass. **Left:** 233e96c:F-001 |
 | 9549a7e:F-004 | High | VERIFIED | A lost expiry now leaves the app its access until the next start | crates/frt-broker/src/grants.rs, crates/frt-broker/src/install.rs, crates/frt-broker/src/serve.rs, crates/frt-broker/tests/state_and_grants.rs | `047d1cb`: state_and_grants, b2 pass |
 | 80a0a79:F-001 | High | VERIFIED | A flooding app can hold the loop and avoid being frozen | crates/frt-broker/src/serve.rs, crates/frt-broker/src/serve/sync.rs, crates/frt-broker/tests/state_and_grants.rs | `3288941`: test an_app_that_floods_its_channel_holds_up_nobody |
 | 275c362:F-002 | High | ALREADY_RESOLVED | Unfinished live jobs keep the database locked after closing |  | The audit says so under "At HEAD", not checked again |
 | 0aede16:F-001 | High | ALREADY_RESOLVED | A returning device believes the copy of any partner |  | `0322483`, after the audit: the plan asks for the signed state |
 | 0aede16:F-002 | High | PENDING | The mailbox server could read names, person keys and addresses |  |  |
 | 0aede16:F-003 | High | PENDING | An invited device cannot use the relay it needs to join |  |  |
-| 5a9e716:F-001 | High | VERIFIED | Every extra database channel gives an app another 16 MiB | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/store_host.rs, crates/frt-ipc/src/lib.rs, crates/frt-ipc/src/region.rs, crates/frt-store/src/client.rs, crates/frt-store/src/regions.rs, crates/frt-store/src/serve.rs, crates/frt-store/src/serve_tests.rs, specs/frt_ipc.md, specs/frt_store.md | `4a9e226`: frt-ipc region tests 7, frt-store serve_tests 14, frt-broker store_host 2 |
+| 5a9e716:F-001 | High | VERIFIED | Every extra database channel gives an app another 16 MiB | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/store_host.rs, crates/frt-ipc/src/lib.rs, crates/frt-ipc/src/region.rs, crates/frt-store/src/client.rs, crates/frt-store/src/regions.rs, crates/frt-store/src/serve.rs, crates/frt-store/src/serve_tests.rs, specs/frt_ipc.md, specs/frt_store.md | `4a9e226`: frt-ipc region tests 7, frt-store serve_tests 14, frt-broker store_host 2. **Left:** 4a9e226:F-001 (High), 4a9e226:F-002 |
 | 1b85cdf:F-001 | High | VERIFIED | `NewX::new` stores the wrong value for a column named `value` | crates/frt-app-macros/src/schema.rs, crates/frt-app/tests/names.sql, crates/frt-app/tests/queries.rs | `4ac12f7`: frt-app queries 11 pass, frt-app-macros 14 pass |
-| 1b85cdf:F-002 | High | VERIFIED | Read, SQL, then delete needs an update right nobody lists | crates/frt-store/src/batch.rs, crates/frt-store/src/write_tests.rs, plans/app_a2_results.md, specs/frt_app.md | `0a2328e`: frt-store write_tests, rights tests pass |
+| 1b85cdf:F-002 | High | PENDING | Read, SQL, then delete needs an update right nobody lists | crates/frt-store/src/batch.rs, crates/frt-store/src/write_tests.rs, plans/app_a2_results.md, specs/frt_app.md | `0a2328e` is not enough: with an SQL statement in between, the command still gets `Denied` (crates/frt-store/src/batch.rs:364), tried with a test. The same as 0a2328e:F-001 |
 | 67ab1ae:F-001 | High | VERIFIED | A resent batch answered with Busy can be saved twice | crates/frt-app/src/remote.rs, crates/frt-app/tests/remote.rs | `6b983c7`: frt-app remote 13, in_process 17 pass |
 | d54b1a4:F-001 | High | PENDING | One member can wedge a space with protected pieces or streams |  |  |
 | d54b1a4:F-002 | High | PENDING | Shelf holds every stored payload in memory |  |  |
 | bc42a75:F-001 | High | PENDING | Deleted pieces never free disk space |  |  |
-| bc42a75:F-002 | High | PENDING | Each Done rewrites the whole piece on disk |  |  |
+| bc42a75:F-002 | High | ALREADY_RESOLVED | Each Done rewrites the whole piece on disk |  | `98fda43`: a `Done` writes one record into `box_done`, and only `Put` writes a piece. `b9ff542` deletes in portions |
 | bc42a75:F-003 | High | PENDING | The server keeps every stored payload in memory |  |  |
 | bc42a75:F-004 | High | PENDING | A failed commit is silent and can later become Ok |  |  |
 | bc42a75:F-005 | High | PENDING | Unread responses hold in-flight permits forever and block an account |  |  |
@@ -140,36 +152,43 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | ded3cbc:F-003 | High | VERIFIED | Closing the store during deletion leaves rows behind forever | crates/frt-store/src/outside.rs, crates/frt-store/tests/joining.rs | `16882b0`: frt-store joining 20 pass, lib tests pass |
 | c55e9b7:F-001 | High | VERIFIED | Installing fails after yes if a window layout was saved meanwhile | crates/frt-broker/src/bin/frt-b4-shell.rs, crates/frt-broker/src/install.rs, crates/frt-broker/src/offer.rs, crates/frt-broker/src/page.rs, crates/frt-broker/tests/shell.rs | `b58a8c3`: frt-broker shell 10 pass, b3 offer/update 4 pass; the test fails with 'stale offer' under the old rule |
 | 321f4fd:F-001 | High | VERIFIED | One author whose envelopes are refused holds up the carried changes of all others | crates/frt-sync/src/carry.rs, crates/frt-sync/src/carry_tests.rs, crates/frt-sync/src/exchange.rs, crates/frt-sync/src/limits.rs | `124afc0`: frt-sync carry, exchange, flood, limits, members tests pass; 4 tests fail with the old order |
+| 82c692c:F-001 | High | PENDING | Removing a lost computer reports success although it can still be in a space |  |  |
+| 82c692c:F-002 | High | PENDING | One space whose home is away blocks all other spaces of a new computer |  |  |
+| 82c692c:F-003 | High | PENDING | The home says that everything has arrived although nobody else has it |  |  |
 | fea2391:F-001 | High | VERIFIED | The third way of installing does not work: the server cannot start with a relative folder | crates/frt-server/src/main.rs, crates/frt-server/tests/operation.rs | `60df082`: frt-server operation: the_program_alone_works_in_the_current_folder, a_new_server pass |
+| 98fda43:F-001 | High | PENDING | Any account can end the connections of devices of another account |  |  |
+| 479229b:F-001 | High | PENDING | A hidden list redirects clicks to another element or drops them |  |  |
+| 4a9e226:F-001 | High | PENDING | Reused regions grow the pool far past 64 MiB without a check |  |  |
+| 0a2328e:F-001 | High | PENDING | Read, SQL, then delete is still always denied in an installed app |  | The same as 1b85cdf:F-002 |
 | 3719d76:F-005 | Medium | ALREADY_RESOLVED | Nothing signs a receipt, so the sync service can invent it |  | See "At HEAD" in the audit |
-| 3719d76:F-006 | Medium | VERIFIED | A new device trusts the copy of any member | specs/frt_design_v1.md | The code already compares the copy with the signed state (crates/frt-sync/src/join.rs:761). The design now says so |
-| 3719d76:F-007 | Medium | VERIFIED | One counter for ordered and merged changes makes false gaps | specs/frt_sync.md, specs/frt_design_v1.md | Separate counts for ordered and merged changes (Y5). Own commit, all links checked |
-| 3719d76:F-008 | Medium | VERIFIED | Merged data differs after a member becomes a reader | specs/frt_design_v1.md | Each entry that takes away a right names the last numbers. Own commit, all links checked |
+| 3719d76:F-006 | Medium | VERIFIED | A new device trusts the copy of any member | specs/frt_design_v1.md | The code already compares the copy with the signed state (crates/frt-sync/src/join.rs:761). The design now says so. `19ab496` |
+| 3719d76:F-007 | Medium | VERIFIED | One counter for ordered and merged changes makes false gaps | specs/frt_sync.md, specs/frt_design_v1.md | Separate counts for ordered and merged changes (Y5). `c4d801c`, all links checked |
+| 3719d76:F-008 | Medium | VERIFIED | Merged data differs after a member becomes a reader | specs/frt_design_v1.md | Each entry that takes away a right names the last numbers. `c9f0007`, all links checked |
 | 3719d76:F-009 | Medium | ALREADY_RESOLVED | A copy does not say which messages it already contains |  | See "At HEAD" in the audit |
 | 3719d76:F-010 | Medium | ALREADY_RESOLVED | The limits of one app add up to more memory than the store has |  | See "At HEAD" in the audit |
-| 3719d76:F-011 | Medium | VERIFIED | Whoever knows a hash can read the object, also from another space | specs/frt_store.md, specs/frt_sync.md | An object belongs to a space, and a reference cannot be made up. Own commit, all links checked |
+| 3719d76:F-011 | Medium | VERIFIED | Whoever knows a hash can read the object, also from another space | specs/frt_store.md, specs/frt_sync.md | An object belongs to a space, and a reference cannot be made up. `5975a11`, all links checked |
 | 3719d76:F-012 | Medium | ALREADY_RESOLVED | The store prepares the queries of a package before the user agrees |  | See "At HEAD" in the audit |
-| 3719d76:F-013 | Medium | VERIFIED | A server for messages sees hashes of contents | specs/frt_sync.md | Keyed names for objects, and no row sum for a server. Own commit, all links checked |
+| 3719d76:F-013 | Medium | VERIFIED | A server for messages sees hashes of contents | specs/frt_sync.md | Keyed names for objects, and no row sum for a server. `5975a11`, all links checked |
 | 3719d76:F-014 | Medium | ALREADY_RESOLVED | Log entries are deleted before every device has them |  | See "At HEAD" in the audit |
-| 2254ec2:F-002 | Medium | VERIFIED | Any writer can give the approval of somebody else | specs/frt_sync.md | Only the person in the row can answer. Own commit, all links checked |
+| 2254ec2:F-002 | Medium | VERIFIED | Any writer can give the approval of somebody else | specs/frt_sync.md | Only the person in the row can answer. `ef4c4f2`, all links checked |
 | 2254ec2:F-003 | Medium | ALREADY_RESOLVED | One device can invent receipts of all others |  | See "At HEAD" in the audit |
 | 2254ec2:F-004 | Medium | ALREADY_RESOLVED | SQL statements of one app hold up everybody who writes |  | See "At HEAD" in the audit |
-| 2254ec2:F-005 | Medium | VERIFIED | Two devices can disagree whether an approval came in time | specs/frt_sync.md | An entry ends the time limit. Own commit, all links checked |
-| 2254ec2:F-006 | Medium | VERIFIED | Parts of a raw object count as unused and are deleted | specs/frt_store.md | Lists count their parts. Own commit, all links checked |
+| 2254ec2:F-005 | Medium | VERIFIED | Two devices can disagree whether an approval came in time | specs/frt_sync.md | An entry ends the time limit. `ef4c4f2`, all links checked |
+| 2254ec2:F-006 | Medium | VERIFIED | Parts of a raw object count as unused and are deleted | specs/frt_store.md | Lists count their parts. `db1b160`, all links checked |
 | 3c79a81:F-002 | Medium | ALREADY_RESOLVED | A planned move of the home looks like a split history |  | See "At HEAD" in the audit |
 | 3c79a81:F-003 | Medium | VERIFIED | The home can wait for lost entries without an end | crates/frt-sync/src/exchange.rs, crates/frt-sync/src/tx.rs | The wait is stored and ends after 7 days. `727e35a`: tests in frt-sync, two_stores and frt-sim |
 | 3c79a81:F-004 | Medium | ALREADY_RESOLVED | The only record of a conflict disappears with its log entry |  | See "At HEAD" in the audit |
-| 3c79a81:F-005 | Medium | VERIFIED | A blocked change can apply together with its replacement | specs/frt_sync.md, specs/frt_design_v1.md | Withdrawing (Y4). Own commit, all links checked |
+| 3c79a81:F-005 | Medium | VERIFIED | A blocked change can apply together with its replacement | specs/frt_sync.md, specs/frt_design_v1.md | Withdrawing (Y4). `727207f`, all links checked |
 | 48e6c11:F-001 | Medium | ALREADY_RESOLVED | One app can use up the memory for all live views |  | See "At HEAD" in the audit |
-| 48e6c11:F-002 | Medium | VERIFIED | Taking away a right has no effect while the original is quiet | specs/frt_store.md | Rights are checked without an event too. Own commit, all links checked |
+| 48e6c11:F-002 | Medium | VERIFIED | Taking away a right has no effect while the original is quiet | specs/frt_store.md | Rights are checked without an event too. `502e1fc`, all links checked |
 | 316bbda:F-001 | Medium | ALREADY_RESOLVED | A change has no limit for the size of the rows it touches |  | The audit says so under "At HEAD", not checked again |
 | 316bbda:F-002 | Medium | PENDING | The decoder reserves memory for a claimed number of columns, beyond the promised limit |  |  |
 | 316bbda:F-003 | Medium | PENDING | The tests do not notice if the decoder stops checking the form of a step |  |  |
 | 09390a5:F-001 | Medium | PENDING | An ordinary index on a long column stops the space at a valid change |  |  |
 | f152da7:F-001 | Medium | ALREADY_RESOLVED | Portions ignore the size of rows, so long rows stop a device for good |  | The audit says so under "At HEAD", not checked again |
 | b5540b7:F-002 | Medium | ALREADY_RESOLVED | The home waits forever for lost entries that nobody has any more |  | See "At HEAD" in the audit |
-| b5540b7:F-003 | Medium | VERIFIED | A forked home with the shorter log blocks the space without a stop | crates/frt-sync/src/exchange.rs, crates/frt-store/src/sync.rs | The stopped device shows the home why. `727e35a`: tests in frt-sync, two_stores and frt-sim |
-| b5540b7:F-004 | Medium | VERIFIED | After a restart, the home forgets that it lacks entries | crates/frt-sync/src/tx.rs, crates/frt-sync/src/tx_fdb.rs | Stored in frt_space. `727e35a`: tests in frt-sync, two_stores and frt-sim |
+| b5540b7:F-003 | Medium | VERIFIED | A forked home with the shorter log blocks the space without a stop | crates/frt-sync/src/exchange.rs, crates/frt-store/src/sync.rs | The stopped device shows the home why. `727e35a`: tests in frt-sync, two_stores and frt-sim. **Left:** 727e35a:F-001 |
+| b5540b7:F-004 | Medium | VERIFIED | After a restart, the home forgets that it lacks entries | crates/frt-sync/src/tx.rs, crates/frt-sync/src/tx_fdb.rs | Stored in frt_space. `727e35a`: tests in frt-sync, two_stores and frt-sim. **Left:** 727e35a:F-002 |
 | b5540b7:F-005 | Medium | PENDING | A burst of changes makes the partner send everything again for each of them |  |  |
 | b535dbe:F-001 | Medium | VERIFIED | A late `Have` lets the home give out numbers that are already used | crates/frt-sync/src/exchange.rs, crates/frt-sync/src/message.rs | The newest message counts. `727e35a`: tests in frt-sync, two_stores and frt-sim |
 | b535dbe:F-002 | Medium | PENDING | After one return, the runs accept every stop of every device |  |  |
@@ -536,7 +555,7 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 321f4fd:F-005 | Medium | PENDING | Others get unconfirmed changes although the home is connected |  |  |
 | 321f4fd:F-006 | Medium | PENDING | One person with five devices takes all the room of a carrier |  |  |
 | 321f4fd:F-007 | Medium | PENDING | Each message looks at all carried envelopes, and their number has no limit |  |  |
-| 9de6646:F-001 | Medium | PENDING | Two honest devices ask each other for the same name without end |  |  |
+| 9de6646:F-001 | Medium | ALREADY_RESOLVED | Two honest devices ask each other for the same name without end |  | `46ec78b`: the same question waits for a second, so it is no longer without end. What is left: 46ec78b:F-001 (Low) |
 | 9de6646:F-002 | Medium | PENDING | Two people can look exactly the same, and no prompt says so |  |  |
 | 9de6646:F-003 | Medium | PENDING | Two names with the same number: members see different ones forever |  |  |
 | 9de6646:F-004 | Medium | PENDING | The random runs cannot notice most mistakes with names |  |  |
@@ -544,6 +563,16 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 9de6646:F-006 | Medium | PENDING | Somebody can still make a space that looks like one of the user |  |  |
 | 9de6646:F-007 | Medium | PENDING | The way of data no longer says which data it is |  |  |
 | 9de6646:F-008 | Medium | PENDING | The map of data flows is much slower with names |  |  |
+| 82c692c:F-004 | Medium | PENDING | One store that does not open ends the hand over of all later spaces |  |  |
+| 82c692c:F-005 | Medium | PENDING | With more than a few spaces, pauses of 30 to 70 seconds come back |  |  |
+| 82c692c:F-006 | Medium | PENDING | A store that starts during pairing keeps the certificate of the old person |  |  |
+| 82c692c:F-007 | Medium | PENDING | The last contact is lost when a store restarts, and the page says "not seen yet" |  |  |
+| 82c692c:F-008 | Medium | PENDING | After one press, no page says anymore that a space has stopped |  |  |
+| 82c692c:F-009 | Medium | PENDING | A join that waits cannot be given up, and it blocks newer invitations |  |  |
+| 82c692c:F-010 | Medium | PENDING | The preview shows the inviter only as eight hexadecimal digits |  |  |
+| 82c692c:F-011 | Medium | PENDING | A member without a name can be confirmed under their key, which hides the real name |  |  |
+| 82c692c:F-012 | Medium | PENDING | Leaving a page before the answer comes leaves a look open or cuts pairing off |  |  |
+| 82c692c:F-013 | Medium | PENDING | A double click counts as both presses for things that cannot be undone |  |  |
 | fea2391:F-002 | Medium | PENDING | The setting `contact` has no effect |  |  |
 | fea2391:F-003 | Medium | PENDING | With an IPv6 address as `name`, nobody can connect |  |  |
 | fea2391:F-004 | Medium | PENDING | A code can still contain 0.0.0.0 or an old address |  |  |
@@ -551,10 +580,38 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | fea2391:F-006 | Medium | PENDING | If the disk is full, neither the log nor the numbers say so |  |  |
 | fea2391:F-007 | Medium | PENDING | Several promises could break without a failing test |  |  |
 | f79b112:F-001 | Medium | PENDING | 128 foreign connections lock out the whole team behind the same router |  |  |
-| 7489f99:F-001 | Medium | PENDING | When the traffic is used up, the flood of calls comes back |  |  |
-| 7489f99:F-002 | Medium | PENDING | Nothing says that the counter of the positions survives |  |  |
-| 3719d76:F-015 | Low | VERIFIED | Two promises contradict each other | specs/frt_sync.md, specs/frt_server.md | Both contradictions are decided. Own commit, all links checked |
-| 2254ec2:F-007 | Low | VERIFIED | Adding to a counter also expects its old value | specs/frt_store.md | Additions do not become expect. Own commit, all links checked |
+| 7489f99:F-001 | Medium | ALREADY_RESOLVED | When the traffic is used up, the flood of calls comes back |  | `e251a81`: the news wait for traffic and keep their contents. What is left: e251a81:F-001 to F-004 |
+| 7489f99:F-002 | Medium | ALREADY_RESOLVED | Nothing says that the counter of the positions survives |  | `98fda43`: the counter begins at the highest position of the pieces and confirmations that are left (`from_records` in crates/frt-box/src/shelf.rs). plans/server_o1_results.md:165 says so |
+| 98fda43:F-002 | Medium | PENDING | `List` hides a second content, but its position confirms it |  |  |
+| 98fda43:F-003 | Medium | ALREADY_RESOLVED | Under load, news without contents bring the flood of calls back |  | `e251a81`: the news wait for traffic and keep their contents. What is left: e251a81:F-001 to F-004 |
+| 98fda43:F-004 | Medium | ALREADY_RESOLVED | One `Done` can delete very many pieces at once and stop the server |  | `b9ff542`: the server deletes in portions. What is left: b9ff542:F-002 |
+| 98fda43:F-005 | Medium | PENDING | The check for the second account accepts three times the waiting time |  |  |
+| b9ff542:F-001 | Medium | PENDING | If the disk refuses writes, the server disconnects everybody in an endless loop |  |  |
+| b9ff542:F-002 | Medium | PENDING | Adding a device still deletes everything in one step and stops the server |  |  |
+| e251a81:F-001 | Medium | PENDING | Devices that fetch a lot stop the news of their whole account |  |  |
+| e251a81:F-002 | Medium | PENDING | A busy space still holds up other spaces of the same account |  |  |
+| 233bd30:F-001 | Medium | PENDING | The way out after a theft does not work for the person with the home |  |  |
+| bf6e01b:F-001 | Medium | PENDING | One value far in the future stops honest new values from counting |  |  |
+| 1c766b2:F-001 | Medium | PENDING | A migration with the rights of the app gives different rows on each device |  |  |
+| 727e35a:F-001 | Medium | PENDING | The home never learns that the histories differ if a new epoch began there |  |  |
+| 727e35a:F-002 | Medium | PENDING | For up to 7 days, every change fails as busy, and nobody says why |  |  |
+| 39964a1:F-001 | Medium | PENDING | After a revocation, waiting replies still go to the app |  |  |
+| bf54922:F-001 | Medium | PENDING | An honest app that sends fast is closed instead of getting `Busy` |  |  |
+| d9abd77:F-001 | Medium | PENDING | A question whose answer is not sent still makes the home read 8 MB for free |  |  |
+| 4598f37:F-001 | Medium | PENDING | One member still gets 64 times the limits against flooding |  |  |
+| 0c70dce:F-001 | Medium | PENDING | No run adds a second device to a member, or crashes during a decision |  |  |
+| cef2673:F-001 | Medium | PENDING | The app cannot restore a text that the user has passed through |  |  |
+| cef2673:F-002 | Medium | PENDING | An edit that the app refuses stays in the field of a row |  |  |
+| 479229b:F-002 | Medium | PENDING | Scrolling by less than a row draws the whole base layer |  |  |
+| 479229b:F-003 | Medium | PENDING | A thin line between two lists is never visible |  |  |
+| 4a9e226:F-002 | Medium | PENDING | Two processes of one app reset the count by taking turns |  |  |
+| 4a9e226:F-003 | Medium | PENDING | After much honest use, larger rows can never be read again |  |  |
+| 4a9e226:F-004 | Medium | PENDING | The fifth window of an app is told that it has no right |  |  |
+| 233e96c:F-001 | Medium | PENDING | The settings show access as revoked although it was not saved |  |  |
+| dfeb65f:F-001 | Medium | ALREADY_RESOLVED | Two High findings are called done, but the problem is still there |  | Both rows are `PENDING` since the update of 2027-01-02 |
+| dfeb65f:F-002 | Medium | ALREADY_RESOLVED | 16 corrected findings still have an open part that the list does not name |  | The 16 rows name what is left since the update of 2027-01-02 |
+| 3719d76:F-015 | Low | VERIFIED | Two promises contradict each other | specs/frt_sync.md, specs/frt_server.md | Both contradictions are decided. `bf6e01b`, all links checked. **Left:** bf6e01b:F-001 |
+| 2254ec2:F-007 | Low | VERIFIED | Adding to a counter also expects its old value | specs/frt_store.md | Additions do not become expect. `ac2d500`, all links checked |
 | 3c79a81:F-006 | Low | ALREADY_RESOLVED | The random runs never plan an error of the database |  | See "At HEAD" in the audit |
 | 3c79a81:F-007 | Low | ALREADY_RESOLVED | The smallest page size of fdb is 8 KiB and not 16 KiB |  | See "At HEAD" in the audit |
 | 316bbda:F-004 | Low | ALREADY_RESOLVED | The missing check for databases with small pages is not listed as open |  | The audit says so under "At HEAD", not checked again |
@@ -570,7 +627,7 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | a9aac48:F-007 | Low | PENDING | A preview can wait forever |  |  |
 | 4394efc:F-006 | Low | ALREADY_RESOLVED | In an unoptimized build, a short condition with many operators ends the process |  | The audit says so under "At HEAD", not checked again |
 | 4394efc:F-007 | Low | PENDING | A refused repetition records the old grant while fdb keeps the new rights |  |  |
-| 4394efc:F-008 | Low | PENDING | `check` answers `NotFound` instead of `Revoked` after the app lost a table |  |  |
+| 4394efc:F-008 | Low | ALREADY_RESOLVED | `check` answers `NotFound` instead of `Revoked` after the app lost a table |  | The code is gone since `6cc6b18`, checked at `dfeb65f` |
 | 4394efc:F-009 | Low | ALREADY_RESOLVED | The log can contain an earlier error instead of the current one |  | The audit says so under "At HEAD", not checked again |
 | 09dc1a4:F-005 | Low | ALREADY_RESOLVED | The log can name an older error of the session |  | The audit says so under "At HEAD", not checked again |
 | 09dc1a4:F-006 | Low | PENDING | After a failed removal, old handles can work with the rights of a new app |  |  |
@@ -643,7 +700,7 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | fb0ad1e:F-016 | Low | PENDING | Refused calls wait until the last app has started |  |  |
 | fb0ad1e:F-017 | Low | ALREADY_RESOLVED | Large or duplicate app ids are not refused |  | The audit says so under "At HEAD", not checked again |
 | fb0ad1e:F-018 | Low | ALREADY_RESOLVED | A temporary problem looks like a missing right |  | The audit says so under "At HEAD", not checked again |
-| fb0ad1e:F-019 | Low | PENDING | The flood guard sends `SIGKILL` to a stored process number |  |  |
+| fb0ad1e:F-019 | Low | ALREADY_RESOLVED | The flood guard sends `SIGKILL` to a stored process number |  | The code is gone since `52dd43e`, checked at `dfeb65f` |
 | 68bcc03:F-004 | Low | PENDING | The launch time includes the end of the app and its scope |  |  |
 | 68bcc03:F-005 | Low | PENDING | The results call a failed second start a slow one |  |  |
 | 68bcc03:F-006 | Low | PENDING | The results and a spec claim more than the tests show |  |  |
@@ -692,7 +749,7 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | b1a8e58:F-012 | Low | ALREADY_RESOLVED | Cancelled press keeps the shift for later moves |  | The audit says so under "At HEAD", not checked again |
 | cb4209b:F-008 | Low | PENDING | Pane that is filled by a list paints in every frame |  |  |
 | cb4209b:F-009 | Low | PENDING | Transparent pane shows old rows behind the list |  |  |
-| d570f82:F-004 | Low | PENDING | Two thirds of the list buffer hold old pixels after a resize |  |  |
+| d570f82:F-004 | Low | ALREADY_RESOLVED | Two thirds of the list buffer hold old pixels after a resize |  | The code is gone since `3f85235`: pages draw the lists and remember each row. Checked at `dfeb65f` |
 | d570f82:F-005 | Low | PENDING | An open popup makes the shared drawing context start again twice per frame |  |  |
 | d570f82:F-006 | Low | PENDING | The checks of the burst can never fail |  |  |
 | d570f82:F-007 | Low | PENDING | Three statements in the results do not match the benchmark |  |  |
@@ -730,7 +787,7 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 620d5c8:F-001 | Low | ALREADY_RESOLVED | Reopen signal is lost when the second checkpoint's own sync fails |  | The audit says so under "At HEAD", not checked again |
 | e2d56e2:F-004 | Low | PENDING | Retrying an interrupted `Remove` reports failure although it succeeded |  |  |
 | e2d56e2:F-005 | Low | PENDING | `Install` can answer `Refused` although the app is installed |  |  |
-| e2d56e2:F-006 | Low | PENDING | `Submit` never answers `Denied`, only text inside `Rejected` |  |  |
+| e2d56e2:F-006 | Low | ALREADY_RESOLVED | `Submit` never answers `Denied`, only text inside `Rejected` |  | The code is gone: `Submit` of the store has no `Denied`. Checked at `dfeb65f` |
 | e2d56e2:F-007 | Low | PENDING | The 100,000 random files only show that nothing panics |  |  |
 | e2d56e2:F-008 | Low | PENDING | No test of the host for a command that fails |  |  |
 | 9549a7e:F-011 | Low | ALREADY_RESOLVED | Reading the output of a running app can block the worker for ever |  | The audit says so under "At HEAD", not checked again |
@@ -851,7 +908,7 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 2fc5586:F-002 | Low | PENDING | A dropped `only` condition or reason passes the TOML comparison |  |  |
 | 2fc5586:F-003 | Low | PENDING | Random projects never check `tx.sql` statements in the package |  |  |
 | 088cfad:F-001 | Low | PENDING | Shared rows are read once before their applying is timed |  |  |
-| 088cfad:F-002 | Low | PENDING | The regression test counts plan numbers, not the corrected plan |  |  |
+| 088cfad:F-002 | Low | ALREADY_RESOLVED | The regression test counts plan numbers, not the corrected plan |  | The code is gone since `16f2a78`, checked at `dfeb65f` |
 | 088cfad:F-003 | Low | PENDING | The specification gives a smaller range for the disk than the measurements |  |  |
 | 883bbad:F-007 | Low | PENDING | Revoking and removing are never tested while the other side sends |  |  |
 | 883bbad:F-008 | Low | PENDING | The attack "execute an own file" passes without any protection |  |  |
@@ -927,6 +984,16 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | 9de6646:F-016 | Low | PENDING | Changing the own name keeps the broker busy until all stores have started |  |  |
 | 9de6646:F-017 | Low | PENDING | No test shows the part of the key, and none has names in a prompt of the broker |  |  |
 | 9de6646:F-018 | Low | PENDING | Three sentences in the documents are not exact |  |  |
+| 82c692c:F-014 | Low | PENDING | A waiting space is tried again only when another app is installed |  |  |
+| 82c692c:F-015 | Low | PENDING | Pairing again overwrites the names that the user has given to computers |  |  |
+| 82c692c:F-016 | Low | PENDING | After a crash, the old user name of the computer replaces the person's name |  |  |
+| 82c692c:F-017 | Low | PENDING | A space that was left, or a refused invitation, prevents pairing with a wrong reason |  |  |
+| 82c692c:F-018 | Low | PENDING | Eight silent strangers keep the real old device away from a code |  |  |
+| 82c692c:F-019 | Low | PENDING | "I have read this" also covers what the user has not seen yet |  |  |
+| 82c692c:F-020 | Low | PENDING | Questions of pages pile up while the broker answers slowly |  |  |
+| 82c692c:F-021 | Low | PENDING | A slow paste lands in the field of another page |  |  |
+| 82c692c:F-022 | Low | PENDING | A screen reader gets only the visible part of a field |  |  |
+| 82c692c:F-023 | Low | PENDING | The local number of a space gets into its name for others |  |  |
 | fea2391:F-008 | Low | PENDING | After a check from a computer whose clock is ahead, all others fail |  |  |
 | fea2391:F-009 | Low | PENDING | An interrupted check leaves its space behind, and a check can push out a real change |  |  |
 | fea2391:F-010 | Low | PENDING | If only the program runs, other users of the computer can read the IP addresses |  |  |
@@ -940,5 +1007,36 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 | f79b112:F-002 | Low | PENDING | The test of fair use still fails on a busy computer, and measures less than before |  |  |
 | f79b112:F-003 | Low | PENDING | The two settings for larger teams are not enough |  |  |
 | f79b112:F-004 | Low | PENDING | Nine accounts can now take all connections of the server |  |  |
-| 7489f99:F-003 | Low | PENDING | How a device learns that something was left out |  |  |
+| 7489f99:F-003 | Low | ALREADY_RESOLVED | How a device learns that something was left out |  | `98fda43`: the event `Behind`, and each `News` names its position |
 | 7489f99:F-004 | Low | PENDING | D10 is not part of the table of decisions |  |  |
+| 98fda43:F-006 | Low | PENDING | News can arrive before the answer to the `List` that started them |  |  |
+| 98fda43:F-007 | Low | PENDING | What waits for a connection can hold 16 MB instead of 256 KB |  |  |
+| 98fda43:F-008 | Low | PENDING | The daily numbers of an account leave out the traffic of the news |  |  |
+| 46ec78b:F-001 | Low | PENDING | With a slow connection, two devices still ask once per round trip |  |  |
+| b9ff542:F-003 | Low | PENDING | The large test reads the number of pieces while they are still being deleted |  |  |
+| e251a81:F-003 | Low | PENDING | A device that is behind waits and pays for news that are not sent |  |  |
+| e251a81:F-004 | Low | PENDING | With open registration, large pieces are refused while news wait |  |  |
+| 233bd30:F-002 | Low | PENDING | Section 9 still recommends removing only the stolen laptop |  |  |
+| c4d801c:F-001 | Low | PENDING | The envelope does not say to which of the two counts its number belongs |  |  |
+| 1c766b2:F-002 | Low | PENDING | A `SELECT` with a limit and no complete order passes the check |  |  |
+| ef4c4f2:F-001 | Low | PENDING | Any member can end an approval before its time is over |  |  |
+| 727207f:F-001 | Low | PENDING | The plan for Y4 does not know that changes can be withdrawn |  |  |
+| 727e35a:F-003 | Low | PENDING | A wrong clock ends the wait at once or makes it very long |  |  |
+| 727e35a:F-004 | Low | PENDING | The results still say that the home waits until it is restarted |  |  |
+| a5e9604:F-001 | Low | PENDING | The broker can still write its wake-up into a foreign file |  |  |
+| c4a6710:F-001 | Low | PENDING | No test covers the limit in the loop of the app |  |  |
+| 3288941:F-001 | Low | PENDING | No test freezes a hidden app that floods |  |  |
+| 39964a1:F-002 | Low | PENDING | A grant for one use is used up although the app is gone |  |  |
+| 39964a1:F-003 | Low | PENDING | The slow case never fills the socket |  |  |
+| bf54922:F-002 | Low | PENDING | `ServiceHandle::send_event` between two apps loses events without a sign |  |  |
+| d9abd77:F-002 | Low | PENDING | The results still list the limit for bytes in flight and the fair queue |  |  |
+| 522842d:F-001 | Low | PENDING | A font registered after the first frame does not change visible text |  |  |
+| cef2673:F-003 | Low | PENDING | Letters written right after Enter can be lost |  |  |
+| 479229b:F-004 | Low | PENDING | An unknown change in a row is still lost |  |  |
+| 7f00ec2:F-001 | Low | PENDING | The text says that other rows were measured again than the table |  |  |
+| 5dce8a8:F-001 | Low | PENDING | A full picture for an old frame number is thrown away for good |  |  |
+| 047d1cb:F-001 | Low | PENDING | No test lets the timer fail in the running broker |  |  |
+| 4b9a39b:F-001 | Low | PENDING | The text still claims `Busy` answers that never came |  |  |
+| 60df082:F-001 | Low | PENDING | In a very deep folder, the server cannot open its admin socket |  |  |
+| dfeb65f:F-003 | Low | ALREADY_RESOLVED | Some findings are still open in the list although they are done |  | The ten rows are corrected since the update of 2027-01-02 |
+| dfeb65f:F-004 | Low | PENDING | For many rows, nobody can see what was checked |  | The 14 rows name their commits since the update of 2027-01-02. The rows that say "not checked again" are left |
