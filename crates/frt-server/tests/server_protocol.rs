@@ -338,13 +338,19 @@ async fn another_account_cannot_end_the_connections_of_a_team() {
     for round in 0..3 {
         for devices in [vec![mallory.public(), bob.public()], vec![mallory.public()]] {
             let number = 2 * round + 3 - devices.len() as u64;
+            // Bob comes back to a space that the server knows.
+            let expected = match (round, devices.len()) {
+                (1.., 2) => RegisterOutcome::Added,
+                _ => RegisterOutcome::Ok,
+            };
             let list = SpaceList::sign(&foreign, theirs, number, devices, None).unwrap();
-            assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+            assert_eq!(c_mallory.register(list).await.unwrap(), expected);
         }
     }
     // Also if she gives up the whole space.
     let list = SpaceList::sign(&foreign, theirs, 9, vec![bob.public()], None).unwrap();
-    assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+    let outcome = c_mallory.register(list).await.unwrap();
+    assert_eq!(outcome, RegisterOutcome::Added);
     let list = SpaceList::sign(&foreign, theirs, 10, vec![], None).unwrap();
     assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
 
