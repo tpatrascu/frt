@@ -67,6 +67,8 @@ pub struct FairUseConfig {
     pub max_concurrent_bidi_streams: u32,
     /// Whoever does not take the answer within this time does not get it. Devices do not wait longer.
     pub longest_call: Duration,
+    /// Memory for requests that have not come completely. A single account gets only a part of it.
+    pub memory_for_requests: usize,
     /// Memory for answers that are not sent yet. A single account gets only a part of it.
     pub memory_for_answers: usize,
 }
@@ -95,6 +97,7 @@ impl Default for FairUseConfig {
             max_unregistered_connections: 256,
             max_concurrent_bidi_streams: 32,
             longest_call: Duration::from_secs(120),
+            memory_for_requests: 128_000_000,
             memory_for_answers: 256_000_000,
         }
     }

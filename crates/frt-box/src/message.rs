@@ -413,6 +413,28 @@ fn wrap_union(case: u16, body: &[u8]) -> Vec<u8> {
 }
 
 impl Request {
+    /// So many bytes at the beginning say for which space a request is.
+    pub const HEAD: usize = CASE + LENGTH + KEY_LEN;
+
+    /// The space that the request is for, if it is one for a space.
+    pub fn tag_of(head: &[u8]) -> Option<SpaceTag> {
+        let mut input = Reader(head);
+        let case = input.u16().ok()?;
+        input.length().ok()?;
+        let tag = SpaceTag(input.array().ok()?);
+        (2..=6).contains(&case).then_some(tag)
+    }
+
+    /// The answer to a large request for a space that this device may not use. It is the same as if
+    /// the whole request had been read.
+    pub fn unknown(head: &[u8]) -> Option<Response> {
+        match Reader(head).u16().ok()? {
+            3 => Some(Response::List(ListOutcome::Unknown)),
+            4 => Some(Response::Put(PutOutcome::Unknown)),
+            _ => None,
+        }
+    }
+
     /// Encode this request into its canonical wire representation.
     pub fn encode(&self) -> Vec<u8> {
         let mut body = Writer(Vec::new());

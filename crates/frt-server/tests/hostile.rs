@@ -2,17 +2,19 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use frt_box::{
     AccountKey, AccountSecret, ConnectionKey, ConnectionSecret, CreateAccountRequest, GetOutcome,
-    GetRequest, HelloRequest, MAX_GET_BYTES, PutOutcome, RegisterOutcome, Request, ServerKey,
-    SpaceList, SpaceTag, StreamId, StreamRef,
+    GetRequest, HelloRequest, MAX_GET_BYTES, PutOutcome, PutRequest, RegisterOutcome, Request,
+    ServerKey, SpaceList, SpaceTag, StreamId, StreamRef,
 };
 use frt_server::client::MailboxClient;
 use frt_server::wire;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 mod program;
@@ -85,6 +87,7 @@ impl Place {
     }
 
     async fn connect_hostile(&self, seed: u8) -> Hostile {
+        // It allows the server to send nothing at all on a stream.
         let transport = QuicTransportConfig::builder()
             .stream_receive_window(VarInt::from_u32(0))
             .build();
@@ -110,7 +113,6 @@ impl Place {
     }
 }
 
-/// It allows the server to send nothing at all on a stream.
 struct Hostile {
     _endpoint: Endpoint,
     connection: Connection,
@@ -198,5 +200,89 @@ async fn answers_that_nobody_reads_take_little_memory() {
         panic!("nothing");
     };
     assert_eq!(pieces.len(), 3);
+    place.server.stop();
+}
+
+/// Each announces a large request, and sends all of it except for the last byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn unfinished_requests_take_little_memory() {
+    let place = Place::new("unfinished");
+    let bob = place.connect(2).await;
+    let registered = bob.register(place.list(1, TAG, &[1, 2], None)).await;
+    assert_eq!(registered.unwrap(), RegisterOutcome::Ok);
+
+    let before = place.memory();
+    let foreign = SpaceTag([7; 32]);
+    let mut connections = Vec::new();
+    let mut sending = JoinSet::new();
+    // Mallory is in the team, and the others are in none.
+    for (seed, tag) in [
+        (1, TAG),
+        (1, TAG),
+        (1, TAG),
+        (1, TAG),
+        (3, foreign),
+        (4, foreign),
+    ] {
+        let hostile = place.connect_hostile(seed).await;
+        let put = Request::Put(PutRequest {
+            tag,
+            stream: stream(),
+            number: 1,
+            bytes: vec![1; 4_500_000],
+        });
+        // The size is right for a small request, and wrong for what it says.
+        let create = Request::CreateAccount(CreateAccountRequest {
+            account_key: AccountSecret::from_seed([50; 32]).public(),
+            contact: None,
+        });
+        let mut large = create.encode();
+        large.resize(4_500_000, 0);
+        for bytes in [put.encode(), large] {
+            let bytes = Arc::new(bytes);
+            for _ in 0..15 {
+                let opened = timeout(SOON, hostile.connection.open_bi()).await;
+                let (mut send, recv) = opened.unwrap().unwrap();
+                let bytes = Arc::clone(&bytes);
+                sending.spawn(async move {
+                    let length = bytes.len() as u32;
+                    let _ = send.write_all(&length.to_le_bytes()).await;
+                    let _ = send.write_all(&bytes[..bytes.len() - 1]).await;
+                    std::future::pending::<()>().await;
+                    drop((send, recv));
+                });
+            }
+        }
+        connections.push(hostile);
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let more = place.memory().saturating_sub(before);
+    println!("{more} bytes more for 180 requests of 4.5 MB");
+    assert!(more < 60_000_000, "{more} bytes more");
+
+    // Everybody else goes on.
+    let put = timeout(SOON, bob.put(TAG, stream(), 2, vec![2; 4_500_000])).await;
+    assert_eq!(put.expect("a teammate waits").unwrap(), PutOutcome::Ok);
+    let other = place.connect(5).await;
+    let key = AccountSecret::from_seed([51; 32]).public();
+    let created = timeout(SOON, other.create_account(key, None)).await;
+    created.expect("another stranger waits").unwrap();
+    place.server.stop();
+}
+
+/// The server answers a large request for an unknown space without reading it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_was_removed_hears_it_for_large_pieces_too() {
+    let place = Place::new("foreign");
+    let eve = place.connect(3).await;
+    for bytes in [100, 4_500_000] {
+        let put = timeout(SOON, eve.put(TAG, stream(), 1, vec![1; bytes])).await;
+        assert_eq!(put.unwrap().unwrap(), PutOutcome::Unknown, "{bytes}");
+    }
+    // The connection is still good, and large pieces may come as soon as the space is registered.
+    let registered = eve.register(place.list(1, TAG, &[3], None)).await;
+    assert_eq!(registered.unwrap(), RegisterOutcome::Ok);
+    let put = eve.put(TAG, stream(), 1, vec![1; 4_500_000]).await;
+    assert_eq!(put.unwrap(), PutOutcome::Ok);
     place.server.stop();
 }

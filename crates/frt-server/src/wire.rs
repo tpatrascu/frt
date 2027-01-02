@@ -7,7 +7,7 @@
 use std::fmt;
 
 use frt_box::message::{MAX_WIRE_REQUEST_BYTES, MAX_WIRE_RESPONSE_BYTES};
-use frt_box::{Malformed, Request, Response};
+use frt_box::{Malformed, Request, Response, SpaceTag};
 use iroh::endpoint::{RecvStream, SendStream};
 
 #[derive(Debug)]
@@ -31,11 +31,14 @@ impl fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
-async fn read_framed(recv: &mut RecvStream, max_bytes: usize) -> Result<Vec<u8>, FrameError> {
+async fn read_exact(recv: &mut RecvStream, bytes: &mut [u8]) -> Result<(), FrameError> {
+    let read = recv.read_exact(bytes).await;
+    read.map_err(|e| FrameError::Io(e.to_string()))
+}
+
+async fn read_length(recv: &mut RecvStream, max_bytes: usize) -> Result<usize, FrameError> {
     let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
-        .await
-        .map_err(|e| FrameError::Io(e.to_string()))?;
+    read_exact(recv, &mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 {
         return Err(FrameError::Empty);
@@ -43,11 +46,7 @@ async fn read_framed(recv: &mut RecvStream, max_bytes: usize) -> Result<Vec<u8>,
     if len > max_bytes {
         return Err(FrameError::TooLarge(len));
     }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf)
-        .await
-        .map_err(|e| FrameError::Io(e.to_string()))?;
-    Ok(buf)
+    Ok(len)
 }
 
 async fn write_framed(send: &mut SendStream, bytes: &[u8]) -> Result<(), FrameError> {
@@ -61,13 +60,45 @@ async fn write_framed(send: &mut SendStream, bytes: &[u8]) -> Result<(), FrameEr
     Ok(())
 }
 
-/// Read one strictly validated [`Request`] from a client-opened bidirectional stream.
-/// Returns `(request, wire_bytes)`.
-pub async fn read_request(recv: &mut RecvStream) -> Result<(Request, u64), FrameError> {
-    let buf = read_framed(recv, MAX_WIRE_REQUEST_BYTES).await?;
-    let wire_bytes = (4 + buf.len()) as u64;
-    let req = Request::decode(&buf).map_err(FrameError::Malformed)?;
-    Ok((req, wire_bytes))
+/// The beginning of a request. Who sends it can announce anything, so the rest gets memory only once
+/// it is known whose it is, and only as it comes.
+pub struct Begun {
+    length: usize,
+    head: Vec<u8>,
+}
+
+impl Begun {
+    pub async fn read(recv: &mut RecvStream) -> Result<Self, FrameError> {
+        let length = read_length(recv, MAX_WIRE_REQUEST_BYTES).await?;
+        let mut head = vec![0; length.min(Request::HEAD)];
+        read_exact(recv, &mut head).await?;
+        Ok(Self { length, head })
+    }
+
+    /// With the length itself.
+    pub fn size(&self) -> u64 {
+        (4 + self.length) as u64
+    }
+
+    pub fn tag(&self) -> Option<SpaceTag> {
+        Request::tag_of(&self.head)
+    }
+
+    /// The answer if the device may not use the space, without reading the rest.
+    pub fn unknown(&self) -> Option<Response> {
+        Request::unknown(&self.head)
+    }
+
+    /// Read the rest, and check all of it.
+    pub async fn finish(self, recv: &mut RecvStream) -> Result<Request, FrameError> {
+        let mut bytes = self.head;
+        while bytes.len() < self.length {
+            let at = bytes.len();
+            bytes.resize(self.length.min(at + 64 * 1024), 0);
+            read_exact(recv, &mut bytes[at..]).await?;
+        }
+        Request::decode(&bytes).map_err(FrameError::Malformed)
+    }
 }
 
 /// Write one canonical [`Request`] onto a bidirectional stream and finish the send side.
@@ -97,6 +128,7 @@ pub async fn write_news_frame(send: &mut SendStream, resp: &Response) -> Result<
 
 /// Read one strictly validated [`Response`] from a bidirectional or unidirectional stream.
 pub async fn read_response(recv: &mut RecvStream) -> Result<Response, FrameError> {
-    let buf = read_framed(recv, MAX_WIRE_RESPONSE_BYTES).await?;
+    let mut buf = vec![0; read_length(recv, MAX_WIRE_RESPONSE_BYTES).await?];
+    read_exact(recv, &mut buf).await?;
     Response::decode(&buf).map_err(FrameError::Malformed)
 }

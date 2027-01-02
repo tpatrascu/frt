@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use frt_box::feed::{Batch, Feed, Told};
-use frt_box::message::MAX_WIRE_RESPONSE_BYTES;
+use frt_box::message::{MAX_WIRE_REQUEST_BYTES, MAX_WIRE_RESPONSE_BYTES};
 use frt_box::{
     ALPN, AccountKey, AccountOrigin, ConnectionKey, CutOff, ListOutcome, MAX_LIST_STREAMS, News,
     NewsNotice, NewsPiece, PutOutcome, Request, Response, ServerSecret, StreamRange,
@@ -20,19 +20,26 @@ use iroh::endpoint::{
     Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
 };
 use iroh::{Endpoint, RelayMode, SecretKey};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::config::ServerConfig;
 use crate::connlog::{ConnEvent, ConnEventKind};
 use crate::engine::{ShelfEngine, SideEffectSink, now_ms};
-use crate::fair::{FairUse, IpAcceptError, IpConnGuard, Room};
+use crate::fair::{FairUse, IpAcceptError, IpConnGuard, Room, Rooms, take_memory};
 use crate::watch::{Refusal, Refusals};
 use crate::wire::{self, FrameError};
 
 /// Maximum time a non-`Put` call will pace on its own async task when an account hits its bucket.
 const MAX_FAIR_PACE_WAIT: Duration = Duration::from_millis(250);
+
+/// The largest request that belongs to no account yet. The list of the largest space fits.
+const MOST_OF_STRANGER: usize = 256 * 1024;
+
+/// So much can come on a connection before the server reads it, and as much can be on its way back.
+/// On a connection with a round trip of 200 ms, that is enough for 20 MB per second.
+const WINDOW: u32 = 4 << 20;
 
 /// The largest answer to a `List`.
 const LIST_BYTES: u64 = (MAX_LIST_STREAMS * size_of::<StreamRange>()) as u64;
@@ -56,8 +63,28 @@ struct ActiveConn {
     id: u64,
     conn: Connection,
     news: Arc<NewsQueue>,
-    /// For one large answer at a time, on all connections of the device together.
-    answers: Room,
+    memory: Memory,
+}
+
+/// Memory for one large request and one large answer at a time, on all connections of a device
+/// together.
+#[derive(Clone)]
+struct Memory {
+    rooms: Rooms,
+    /// For requests that belong to no account.
+    stranger: Room,
+}
+
+impl Memory {
+    fn new() -> Self {
+        Self {
+            rooms: Rooms {
+                requests: Room::new(MAX_WIRE_REQUEST_BYTES),
+                answers: Room::new(MAX_WIRE_RESPONSE_BYTES),
+            },
+            stranger: Room::new(MOST_OF_STRANGER),
+        }
+    }
 }
 
 /// Active connection registry implementing [`SideEffectSink`] for post-commit `News` and evictions.
@@ -72,14 +99,14 @@ impl ConnectionRegistry {
         Arc::new(Self::default())
     }
 
-    fn insert(&self, key: ConnectionKey, conn: Connection) -> (u64, Arc<NewsQueue>, Room) {
+    fn insert(&self, key: ConnectionKey, conn: Connection) -> (u64, Arc<NewsQueue>, Memory) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let news = Arc::new(NewsQueue::new(key));
         let mut guard = self.by_key.lock().unwrap();
         let list = guard.entry(key).or_default();
-        let answers = match list.first() {
-            Some(other) => other.answers.clone(),
-            None => Room::new(MAX_WIRE_RESPONSE_BYTES),
+        let memory = match list.first() {
+            Some(other) => other.memory.clone(),
+            None => Memory::new(),
         };
         // Bound simultaneous connections from the same device key to at most 4 (evict oldest).
         if list.len() >= 4 {
@@ -90,9 +117,9 @@ impl ConnectionRegistry {
             id,
             conn,
             news: Arc::clone(&news),
-            answers: answers.clone(),
+            memory: memory.clone(),
         });
-        (id, news, answers)
+        (id, news, memory)
     }
 
     fn remove(&self, key: ConnectionKey, id: u64) {
@@ -176,6 +203,9 @@ pub async fn bind_endpoint(
     let transport = QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(VarInt::from_u32(cfg.fair_use.max_concurrent_bidi_streams))
         .max_concurrent_uni_streams(VarInt::from_u32(4))
+        // Until the device has shown that it is on a list.
+        .receive_window(VarInt::from_u32(MOST_OF_STRANGER as u32))
+        .send_window(u64::from(WINDOW))
         .build();
 
     let endpoint = Endpoint::builder(presets::Minimal)
@@ -316,7 +346,7 @@ async fn handle_connection(
         detail: "connected".into(),
     });
 
-    let (reg_id, news_queue, answers) = registry.insert(conn_key, conn.clone());
+    let (reg_id, news_queue, memory) = registry.insert(conn_key, conn.clone());
 
     let news_task = tokio::spawn(run_news_sender(
         conn.clone(),
@@ -332,9 +362,14 @@ async fn handle_connection(
         fair,
         refusals,
         news: news_queue,
-        answers,
+        memory,
     };
+    let mut is_stranger = true;
     loop {
+        if is_stranger && calls.is_registered() {
+            is_stranger = false;
+            conn.set_receive_window(VarInt::from_u32(WINDOW));
+        }
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -472,10 +507,31 @@ struct Calls {
     fair: FairUse,
     refusals: Arc<Refusals>,
     news: Arc<NewsQueue>,
-    answers: Room,
+    memory: Memory,
 }
 
 impl Calls {
+    /// Whether the device is on the list of a space.
+    fn is_registered(&self) -> bool {
+        let bindings = self.engine.bindings().read().unwrap();
+        !bindings.accounts_for_key(self.device).is_empty()
+    }
+
+    async fn room_for_answer(
+        &self,
+        account: AccountKey,
+        origin: AccountOrigin,
+        bytes: u64,
+    ) -> Vec<OwnedSemaphorePermit> {
+        let of_account = self.fair.rooms_of(account, origin).answers;
+        let rooms = [
+            &self.memory.rooms.answers,
+            &of_account,
+            &self.fair.rooms.answers,
+        ];
+        take_memory(rooms, bytes).await
+    }
+
     async fn answer(&self, send: &mut SendStream, recv: &mut RecvStream, peer_addr: SocketAddr) {
         let Self {
             device: caller,
@@ -483,19 +539,46 @@ impl Calls {
             fair,
             refusals,
             news,
-            answers,
+            memory,
         } = self;
         let caller = *caller;
-        let (request, wire_in_bytes) = match wire::read_request(recv).await {
-            Ok(v) => v,
-            Err(e) => {
-                // A connection that ended in the middle of a message is not refused.
-                if !matches!(e, FrameError::Io(_)) {
-                    refusals.count(Refusal::Malformed);
-                }
-                let _ = send.reset(VarInt::from_u32(1));
+        let malformed = |err, send: &mut SendStream| {
+            // A connection that ended in the middle of a message is not refused.
+            if !matches!(err, FrameError::Io(_)) {
+                refusals.count(Refusal::Malformed);
+            }
+            let _ = send.reset(VarInt::from_u32(1));
+        };
+        let begun = match wire::Begun::read(recv).await {
+            Ok(begun) => begun,
+            Err(err) => return malformed(err, send),
+        };
+        let wire_in_bytes = begun.size();
+        let of_space = begun.tag().and_then(|tag| {
+            let bindings = engine.bindings().read().unwrap();
+            bindings.authorized_account(caller, tag)
+        });
+        let request_room = match of_space {
+            Some((account, origin)) => {
+                let of_account = fair.rooms_of(account, origin).requests;
+                let rooms = [&memory.rooms.requests, &of_account, &fair.rooms.requests];
+                take_memory(rooms, wire_in_bytes).await
+            }
+            None if wire_in_bytes <= MOST_OF_STRANGER as u64 => {
+                vec![memory.stranger.take(wire_in_bytes).await]
+            }
+            None => {
+                let Some(answer) = begun.unknown() else {
+                    return malformed(FrameError::TooLarge(wire_in_bytes as usize), send);
+                };
+                refusals.count(Refusal::Unknown);
+                let _ = wire::write_response(send, answer).await;
                 return;
             }
+        };
+        let request = match begun.finish(recv).await {
+            Ok(request) => request,
+            Err(err) => return malformed(err, send),
         };
 
         // Determine fair-use account attribution using the engine's read-only authorized bindings
@@ -557,10 +640,7 @@ impl Calls {
 
         let mut room = None;
         if let (Request::List(_), Some((account, origin))) = (&request, fair_acct) {
-            room = Some(
-                fair.room_for_answer(answers, account, origin, LIST_BYTES)
-                    .await,
-            );
+            room = Some(self.room_for_answer(account, origin, LIST_BYTES).await);
         }
 
         // Acquire per-account in-flight writer permit so no account can flood the writer queue while
@@ -590,9 +670,9 @@ impl Calls {
             }
         };
         // Others of the account may go on, however long this device takes to read its answer.
-        drop(in_flight);
+        drop((in_flight, request_room));
         if let Some((account, origin, bytes)) = answer.contents() {
-            room = Some(fair.room_for_answer(answers, account, origin, bytes).await);
+            room = Some(self.room_for_answer(account, origin, bytes).await);
         }
         let Ok(output) = engine.read(answer) else {
             let _ = send.reset(VarInt::from_u32(6));

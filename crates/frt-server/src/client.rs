@@ -69,12 +69,13 @@ impl MailboxClient {
             .open_bi()
             .await
             .map_err(|e| format!("open_bi failed: {e}"))?;
-        wire::write_request(&mut send, req)
-            .await
-            .map_err(|e| e.to_string())?;
-        wire::read_response(&mut recv)
-            .await
-            .map_err(|e| e.to_string())
+        // The server may answer without reading everything. Then only writing fails.
+        let sent = wire::write_request(&mut send, req).await;
+        let answer = wire::read_response(&mut recv).await;
+        answer.map_err(|err| match sent {
+            Ok(()) => err.to_string(),
+            Err(sent) => format!("{sent}, and {err}"),
+        })
     }
 
     pub async fn create_account(

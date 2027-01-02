@@ -12,7 +12,7 @@ use std::time::Duration;
 use frt_box::message::MAX_WIRE_RESPONSE_BYTES;
 use frt_box::{ALPN, News, Request, Response};
 use frt_sync::server::ServerKey;
-use iroh::endpoint::{Connection, RecvStream, VarInt};
+use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr, PublicKey, TransportAddr};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -204,14 +204,21 @@ async fn hear(
 }
 
 async fn call(connection: &Connection, request: &Request) -> io::Result<Response> {
-    let (mut send, mut receive) = connection.open_bi().await.map_err(io::Error::other)?;
+    let (send, mut receive) = connection.open_bi().await.map_err(io::Error::other)?;
+    // The server may answer without reading everything. Then only writing fails.
+    let sent = write(send, request).await;
+    match read(&mut receive).await? {
+        Some(response) => Ok(response),
+        None => Err(sent.err().unwrap_or(io::ErrorKind::UnexpectedEof.into())),
+    }
+}
+
+async fn write(mut stream: SendStream, request: &Request) -> io::Result<()> {
     let bytes = request.encode();
     let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
-    (send.write_all(&length.to_le_bytes()).await).map_err(io::Error::other)?;
-    send.write_all(&bytes).await.map_err(io::Error::other)?;
-    send.finish().map_err(io::Error::other)?;
-    let response = read(&mut receive).await?;
-    response.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+    (stream.write_all(&length.to_le_bytes()).await).map_err(io::Error::other)?;
+    stream.write_all(&bytes).await.map_err(io::Error::other)?;
+    stream.finish().map_err(io::Error::other)
 }
 
 /// `None` at the end of the stream.
@@ -242,4 +249,62 @@ async fn read(stream: &mut RecvStream) -> io::Result<Option<Response>> {
     response
         .map(Some)
         .map_err(|err| io::Error::other(format!("{err:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use frt_box::{PutOutcome, PutRequest, SpaceTag, StreamId, StreamRef};
+    use iroh::{RelayMode, endpoint::presets};
+
+    use super::*;
+
+    async fn endpoint() -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .relay_mode(RelayMode::Disabled)
+            .clear_address_lookup()
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// A server answers a large piece for a space that it does not know without reading it.
+    #[tokio::test]
+    async fn an_answer_counts_before_everything_is_sent() {
+        let (server, device) = (endpoint().await, endpoint().await);
+        let to = EndpointAddr::new(server.id()).with_ip_addr(server.bound_sockets()[0]);
+        let (connection, incoming) = tokio::join!(device.connect(to, ALPN), async {
+            server.accept().await.unwrap().await.unwrap()
+        });
+        let connection = connection.unwrap();
+        let tag = SpaceTag([1; 32]);
+        let put = Request::Put(PutRequest {
+            tag,
+            stream: StreamRef::numbered(StreamId::derive(tag, "log", &[])),
+            number: 1,
+            bytes: vec![1; 4_000_000],
+        });
+        let unknown = Response::Put(PutOutcome::Unknown);
+        let refuse = async {
+            let (mut send, mut receive) = incoming.accept_bi().await.unwrap();
+            receive.read_exact(&mut [0; 42]).await.unwrap();
+            let bytes = unknown.encode();
+            let length = bytes.len() as u32;
+            send.write_all(&length.to_le_bytes()).await.unwrap();
+            send.write_all(&bytes).await.unwrap();
+            send.finish().unwrap();
+            drop(receive);
+            // The stream ends without an answer.
+            let _ = incoming.accept_bi().await.unwrap();
+        };
+        let asked = async {
+            assert_eq!(call(&connection, &put).await.unwrap(), unknown);
+            assert!(call(&connection, &put).await.is_err());
+        };
+        let both = async { tokio::join!(refuse, asked) };
+        timeout(Duration::from_secs(20), both).await.unwrap();
+    }
 }
