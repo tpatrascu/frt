@@ -8,8 +8,8 @@ Kept by the remediation itself, and not part of its commits. Order: severity, th
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
 | High | 0 | 0 | 0 | 20 | 47 | 43 | 0 | 0 | 0 |
-| Medium | 342 | 0 | 0 | 1 | 14 | 93 | 0 | 0 | 0 |
-| Low | 363 | 0 | 0 | 1 | 4 | 62 | 0 | 0 | 0 |
+| Medium | 330 | 0 | 0 | 11 | 14 | 95 | 0 | 0 | 0 |
+| Low | 362 | 0 | 0 | 2 | 4 | 62 | 0 | 0 | 0 |
 
 ## Batches
 
@@ -20,8 +20,9 @@ Kept by the remediation itself, and not part of its commits. Order: severity, th
 | 5 | 8 High findings: ded3cbc F-003, fea2391 F-001, 883bbad F-002, 1b85cdf F-001 and F-002 (F-002 is open again), 67ab1ae F-001, c55e9b7 F-001, 321f4fd F-001 | passed | yes |
 | 6 | 11 High rows for 10 problems: 64e2a74 F-011, 82c692c F-001 to F-003, 1b85cdf F-002 with 0a2328e F-001, 4a9e226 F-001, 479229b F-001, 98fda43 F-001, 0aede16 F-002 and F-003 (only the plan). With them 5ac76a0 F-001 (Medium), and `b553f19`: a space that has its yes does not ask out of turn | only targeted tests | yes, `27e53f3` |
 | 7 | The rest of the server, 9 High rows for 8 problems: bc42a75 F-001 and F-003 to F-008, d54b1a4 F-001 and F-002. 16f2a78 F-002 was the fdb part of bc42a75 F-001 and is done with `5f1e536`. Before them `70375cf` (the test tool accepts that a removed device deletes its copy) and `5d23857` (an outdated test of the server) | only targeted tests | yes, `b59a7ac` |
+| 8 | The first 10 corrections of Medium findings, for 11 rows, about what a program that was taken over can do to the sandbox and the broker: a3d1c2d F-001, d891b06 F-001 to F-003, 52dd43e F-001 (with it bc42a75 F-020, Low), 883bbad F-003 to F-006, 39964a1 F-001. Already corrected before: f9bf045 F-001, a511f2e F-008 | only targeted tests | yes |
 
-**Batches 6 and 7** have no complete run of the suite. On 2027-01-02 the user decided: no full tests, only targeted ones. So their rows stay `TARGET_VERIFIED`: each fix has tests of its own, and most of them were shown to fail without it.
+**Batches 6, 7 and 8** have no complete run of the suite. On 2027-01-02 the user decided: no full tests, only targeted ones. So their rows stay `TARGET_VERIFIED`: each fix has tests of its own, and most of them were shown to fail without it.
 
 What is known beyond that: a run on `b59a7ac`, with both batches, was stopped after 103 of the 112 programs of its first part, and 99 had passed.
 
@@ -35,7 +36,7 @@ Not run on this state: `frt-store` (library, `hostile`, `memory`), the libraries
 
 Not run: the long random runs (only the user starts them), `frt-shell tests/desk.rs` (needs a real desktop), and the tests that are marked as ignored.
 
-Scope, from the user on 2027-01-01: finish all Critical and High findings. Medium and Low stay open.
+Scope, from the user on 2027-01-01: finish all Critical and High findings. **Since 2027-01-02**, also Medium and Low about performance, correctness, integrity and security, in batches of 10 with targeted tests only. Findings that are only about tests, documents or the work itself are not in scope, and stay `PENDING`.
 
 **Going on** since 2027-01-02 on the wish of the user ("audit-fix-all in new workspace"), branch `worktree-audit-fix-all` from `ce5845b`. Scope as before. Batch 6: the findings of UI, store, IPC, devices and status, 98fda43 F-001 and the plan of the server. Batch 7: the rest of the server.
 
@@ -250,7 +251,7 @@ These have no ID, and are not in the numbers above.
 | 63bdd97:F-007 | Medium | PENDING | A home that cannot decrypt cannot compute the hash that it has to sign |  |  |
 | 63bdd97:F-008 | Medium | PENDING | Values of rows that are only read are no longer checked, although the spec promises it |  |  |
 | a6f6822:F-001 | Medium | PENDING | The measurement that the decision rests on cannot be repeated |  |  |
-| f9bf045:F-001 | Medium | PENDING | The last frames of a peer are lost if it closes with unread data |  |  |
+| f9bf045:F-001 | Medium | ALREADY_RESOLVED | The last frames of a peer are lost if it closes with unread data |  | `39964a1`: recv_into_with_max_handles reads on after the first ECONNRESET |
 | f9bf045:F-002 | Medium | PENDING | One message can reserve far more than six times its size |  |  |
 | 73f6279:F-001 | Medium | PENDING | The random test leaves out many decoders, also those for messages from apps |  |  |
 | 73f6279:F-002 | Medium | PENDING | Valid inputs count as accepted random ones, so a check can never fail |  |  |
@@ -266,7 +267,7 @@ These have no ID, and are not in the numbers above.
 | 73f6279:F-012 | Medium | PENDING | The broker fixture is not a mirror, and the connector's stream cannot be written |  |  |
 | 73f6279:F-013 | Medium | PENDING | A `Bundle` can never carry a column with children, and the checker is silent |  |  |
 | 73f6279:F-014 | Medium | PENDING | A small hostile definition exhausts the memory or the stack of its reader |  |  |
-| a511f2e:F-008 | Medium | PENDING | `AppLoop` accepts calls of its peer and never answers them |  |  |
+| a511f2e:F-008 | Medium | ALREADY_RESOLVED | `AppLoop` accepts calls of its peer and never answers them |  | `bf54922`: AppLoop closes the channel of a peer that calls |
 | a511f2e:F-009 | Medium | PENDING | A reply that is too large removes the call, and the client waits for ever |  |  |
 | a511f2e:F-010 | Medium | PENDING | An honest burst of large calls closes the own channel of the app |  |  |
 | a511f2e:F-011 | Medium | ALREADY_RESOLVED | The UI thread is not woken when its channel closes |  | The audit says so under "At HEAD", not checked again |
@@ -290,11 +291,11 @@ These have no ID, and are not in the numbers above.
 | 577f13b:F-002 | Medium | ALREADY_RESOLVED | The memory for views is not enough for the promised 16 apps |  | The audit says so under "At HEAD", not checked again |
 | 577f13b:F-003 | Medium | ALREADY_RESOLVED | Many slow queries cannot all have a new snapshot within one query time |  | The audit says so under "At HEAD", not checked again |
 | 216bbf7:F-001 | Medium | PENDING | The tests compare the lists with themselves and miss a wrong entry |  |  |
-| a3d1c2d:F-001 | Medium | PENDING | An app can grow the memory of the broker with invented call numbers |  |  |
+| a3d1c2d:F-001 | Medium | TARGET_VERIFIED | An app can grow the memory of the broker with invented call numbers | crates/frt-sandbox/src/listener.rs | `622befd`: listener test invented_numbers_take_no_memory |
 | a3d1c2d:F-002 | Medium | PENDING | The test for the bypass flags also passes if the launcher accepts them |  |  |
-| d891b06:F-001 | Medium | PENDING | The memory limit does not cover swap, so an app can fill it |  |  |
-| d891b06:F-002 | Medium | PENDING | `systemd-run` replaces `$` in paths and arguments before `bwrap` sees them |  |  |
-| d891b06:F-003 | Medium | PENDING | `stop_scope` reports success when `systemctl` itself fails |  |  |
+| d891b06:F-001 | Medium | TARGET_VERIFIED | The memory limit does not cover swap, so an app can fill it | crates/frt-launch/tests/scope_and_bwrap.rs, crates/frt-sandbox/src/systemd.rs, specs/frt_broker.md | `6d4b8ff`: scope_and_bwrap (frt-launch) reads memory.swap.max of a started app. Without the limit it says max |
+| d891b06:F-002 | Medium | TARGET_VERIFIED | `systemd-run` replaces `$` in paths and arguments before `bwrap` sees them | crates/frt-launch/tests/scope_and_bwrap.rs, crates/frt-sandbox/src/systemd.rs | `5509ff0`: systemd test a_program_gets_its_arguments_unchanged, which fails without the option |
+| d891b06:F-003 | Medium | TARGET_VERIFIED | `stop_scope` reports success when `systemctl` itself fails | crates/frt-sandbox/src/systemd.rs | `32d0d24`: systemd test without_the_bus_of_the_user_nothing_counts_as_stopped (fails without the fix), scope_and_bwrap of frt-launch |
 | b22a105:F-001 | Medium | PENDING | The test of the memory limit passes without a limit |  |  |
 | b22a105:F-002 | Medium | PENDING | The startup check skips x32 and most targets without a word |  |  |
 | b22a105:F-003 | Medium | PENDING | Two announced checks verify nothing |  |  |
@@ -418,7 +419,7 @@ These have no ID, and are not in the numbers above.
 | a9df139:F-001 | Medium | PENDING | The 5 ms check never measures a granted request |  |  |
 | 69d719b:F-001 | Medium | ALREADY_RESOLVED | One app over its own memory limit can end all hidden apps |  | The audit says so under "At HEAD", not checked again |
 | 69d719b:F-002 | Medium | ALREADY_RESOLVED | A hidden app that never connects is never frozen |  | The audit says so under "At HEAD", not checked again |
-| 52dd43e:F-001 | Medium | PENDING | A hostile app can switch its core dumps back on |  |  |
+| 52dd43e:F-001 | Medium | TARGET_VERIFIED | A hostile app can switch its core dumps back on | crates/frt-escape/src/attacks.rs, crates/frt-sandbox/src/bpf.rs, crates/frt-sandbox/src/doc_check.rs, crates/frt-sandbox/src/profiles.rs, specs/frt_sandbox.md | `eae2020`: frt-sandbox library (the filter with and without a new limit), frt-escape (two new attacks: setrlimit and prlimit of a host process), store_sandbox and b1 of frt-broker, operation of frt-server, sandbox_syscalls of frt-ipc |
 | 80a0a79:F-002 | Medium | PENDING | An app that never connects runs 10 s after every hide |  |  |
 | 11839b5:F-001 | Medium | PENDING | Hiding several apps with little memory ends all of them |  |  |
 | a152c14:F-001 | Medium | PENDING | Check for connections to third parties silently removed |  |  |
@@ -523,10 +524,10 @@ These have no ID, and are not in the numbers above.
 | 4e9ea25:F-002 | Medium | PENDING | Columns without a read right silently become NULL |  |  |
 | 4e9ea25:F-003 | Medium | PENDING | Comparing rows is wrong for NaN and negative zero |  |  |
 | 6de8f16:F-001 | Medium | PENDING | `frt test` cannot reach the promised minute for 1,000 runs |  |  |
-| 883bbad:F-003 | Medium | PENDING | One number from a store crashes the broker, also after restarts |  |  |
-| 883bbad:F-004 | Medium | PENDING | An accepted network address can disable the sync service for good |  |  |
-| 883bbad:F-005 | Medium | PENDING | Service crash during greeting blocks later greetings |  |  |
-| 883bbad:F-006 | Medium | PENDING | A taken-over service or store can fill broker memory |  |  |
+| 883bbad:F-003 | Medium | TARGET_VERIFIED | One number from a store crashes the broker, also after restarts | crates/frt-broker/src/serve/sync.rs | `f44e64a`: serve::sync test no_end_of_an_invitation_stops_the_clock |
+| 883bbad:F-004 | Medium | TARGET_VERIFIED | An accepted network address can disable the sync service for good | crates/frt-broker/src/sharing.rs, crates/frt-broker/src/state.rs | `d87efab`: state test only_an_address_that_others_can_reach_is_saved |
+| 883bbad:F-005 | Medium | TARGET_VERIFIED | Service crash during greeting blocks later greetings | crates/frt-broker/src/serve/sync.rs | `7ecf9f7`: sync test services_that_are_killed_lose_nothing. No test of its own: the service has to die at exactly one call |
+| 883bbad:F-006 | Medium | TARGET_VERIFIED | A taken-over service or store can fill broker memory | crates/frt-broker/src/serve.rs, crates/frt-broker/src/serve/lists.rs, crates/frt-broker/src/serve/sync.rs, crates/frt-broker/src/spaces.rs | `859a797`: serve::lists tests, spaces test a_store_cannot_fill_the_memory_with_invented_spaces |
 | 40873bb:F-001 | Medium | PENDING | A returning device lets any member replace its rows |  |  |
 | ded3cbc:F-004 | Medium | PENDING | A restarting host permanently refuses valid joins |  |  |
 | ded3cbc:F-005 | Medium | PENDING | The end of a join can erase the new leave record |  |  |
@@ -612,7 +613,7 @@ These have no ID, and are not in the numbers above.
 | 1c766b2:F-001 | Medium | PENDING | A migration with the rights of the app gives different rows on each device |  |  |
 | 727e35a:F-001 | Medium | PENDING | The home never learns that the histories differ if a new epoch began there |  |  |
 | 727e35a:F-002 | Medium | PENDING | For up to 7 days, every change fails as busy, and nobody says why |  |  |
-| 39964a1:F-001 | Medium | PENDING | After a revocation, waiting replies still go to the app |  |  |
+| 39964a1:F-001 | Medium | TARGET_VERIFIED | After a revocation, waiting replies still go to the app | crates/frt-broker/src/store_host.rs, crates/frt-ipc/src/loop.rs | `cdab3a3`: frt-ipc loop test replies_right_before_a_close_reach_a_slow_app (with cut_channel, fails with close_channel), store_host and b3 of frt-broker |
 | bf54922:F-001 | Medium | PENDING | An honest app that sends fast is closed instead of getting `Busy` |  |  |
 | d9abd77:F-001 | Medium | PENDING | A question whose answer is not sent still makes the home read 8 MB for free |  |  |
 | 4598f37:F-001 | Medium | PENDING | One member still gets 64 times the limits against flooding |  |  |
@@ -874,7 +875,7 @@ These have no ID, and are not in the numbers above.
 | 67ab1ae:F-004 | Low | PENDING | The old broker test app was not replaced |  |  |
 | d54b1a4:F-011 | Low | PENDING | Get returns empty when the first number exceeds the budget |  |  |
 | d54b1a4:F-012 | Low | PENDING | Stream limit above 8,192 makes List answers undecodable |  |  |
-| bc42a75:F-020 | Low | PENDING | Locked server can change resource limits of the user's other programs |  |  |
+| bc42a75:F-020 | Low | TARGET_VERIFIED | Locked server can change resource limits of the user's other programs | crates/frt-escape/src/attacks.rs, crates/frt-sandbox/src/bpf.rs, crates/frt-sandbox/src/doc_check.rs, crates/frt-sandbox/src/profiles.rs, specs/frt_sandbox.md | `eae2020`: frt-sandbox library (the filter with and without a new limit), frt-escape (two new attacks: setrlimit and prlimit of a host process), store_sandbox and b1 of frt-broker, operation of frt-server, sandbox_syscalls of frt-ipc |
 | bc42a75:F-021 | Low | PENDING | Path traversal attack aims at a file that does not exist |  |  |
 | bc42a75:F-022 | Low | PENDING | Authorization exists twice |  |  |
 | bc42a75:F-023 | Low | PENDING | Connection counter stays zero and logs are world-readable |  |  |
