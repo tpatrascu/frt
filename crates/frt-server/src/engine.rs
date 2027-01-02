@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use frt_box::{
     AccountError, AccountKey, AccountLimits, AccountOrigin, AccountRecord, AccountSummary,
-    ConnectionKey, CutOff, DiskOp, DoneRecord, GetOutcome, HelloOutcome, ListOutcome,
+    ConnectionKey, CutOff, DiskOp, DoneRecord, Found, GetOutcome, HelloOutcome, ListOutcome,
     MAX_RETENTION_MS, NewsNotice, PieceRecord, PutOutcome, RegistrationPolicy, Request, Response,
     Shelf, SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
 };
@@ -217,7 +217,7 @@ impl AuthBindings {
                     self.newest.remove(tag);
                     changed_keys = true;
                 }
-                DiskOp::PutPiece(rec) => {
+                DiskOp::PutPiece(rec, _) => {
                     self.raise_newest(rec.tag, rec.position);
                     if let Some(tag_entry) = self.active_tags.get_mut(&rec.tag) {
                         tag_entry
@@ -851,6 +851,7 @@ fn run_writer_loop(
     sink: Arc<dyn SideEffectSink>,
 ) {
     let mut deferred: VecDeque<EngineCmd> = VecDeque::new();
+    let reader = disk.reader();
 
     loop {
         let first = match deferred.pop_front() {
@@ -938,10 +939,11 @@ fn run_writer_loop(
                     // or handle cleanly via a small enum.
                     let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
                     let slot_err = Arc::clone(&slot);
+                    let reader = reader.clone();
                     replies.push(PendingBatchReply {
                         send: Box::new(move || {
                             if let Some(tx) = slot.lock().unwrap().take() {
-                                let _ = tx.send(Ok(out));
+                                let _ = tx.send(out.finish(&reader));
                             }
                         }),
                     });
@@ -1220,6 +1222,34 @@ fn interleave_fair(batch: Vec<EngineCmd>) -> Vec<EngineCmd> {
     out
 }
 
+/// What a call gets once the batch is committed.
+enum Answer {
+    Ready(CallOutput),
+    /// The contents are still on disk. A piece of the same batch is there only after the commit.
+    Get {
+        found: Found,
+        account: Option<(AccountKey, AccountOrigin)>,
+    },
+}
+
+impl Answer {
+    fn finish(self, reader: &MailboxReader) -> Result<CallOutput, String> {
+        let (found, account) = match self {
+            Self::Ready(out) => return Ok(out),
+            Self::Get { found, account } => (found, account),
+        };
+        let outbound_bytes = found.size();
+        let outcome = found
+            .read(|piece| reader.read_piece(piece))
+            .map_err(|e| format!("get failed: {e}"))?;
+        Ok(CallOutput {
+            response: Response::Get(outcome),
+            account,
+            outbound_bytes,
+        })
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn exec_protocol(
     shelf: &mut Shelf,
@@ -1229,7 +1259,7 @@ fn exec_protocol(
     wire_in_bytes: u64,
     ts: u64,
 ) -> (
-    CallOutput,
+    Answer,
     Vec<DiskOp>,
     CutOff,
     Option<NewsNotice>,
@@ -1253,7 +1283,14 @@ fn exec_protocol(
                 account: None,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.cut_off, None, event, None)
+            (
+                Answer::Ready(out),
+                res.disk_ops,
+                res.cut_off,
+                None,
+                event,
+                None,
+            )
         }
         Request::Register(list) => {
             let acct_key = list.account;
@@ -1283,7 +1320,14 @@ fn exec_protocol(
                 account: origin.map(|o| (acct_key, o)),
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.cut_off, None, event, delta)
+            (
+                Answer::Ready(out),
+                res.disk_ops,
+                res.cut_off,
+                None,
+                event,
+                delta,
+            )
         }
         Request::Hello(req) => {
             let auth = shelf
@@ -1305,7 +1349,14 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.cut_off, None, None, delta)
+            (
+                Answer::Ready(out),
+                res.disk_ops,
+                res.cut_off,
+                None,
+                None,
+                delta,
+            )
         }
         Request::List(req) => {
             let auth = shelf
@@ -1327,7 +1378,14 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.cut_off, None, None, delta)
+            (
+                Answer::Ready(out),
+                res.disk_ops,
+                res.cut_off,
+                None,
+                None,
+                delta,
+            )
         }
         Request::Put(req) => {
             let auth = shelf
@@ -1353,19 +1411,21 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.cut_off, res.notify, None, delta)
+            (
+                Answer::Ready(out),
+                res.disk_ops,
+                res.cut_off,
+                res.notify,
+                None,
+                delta,
+            )
         }
         Request::Get(req) => {
             let auth = shelf
                 .authorize_tag(caller, req.tag)
                 .and_then(|a| shelf.account_origin(a).map(|o| (a, o)));
             let res = shelf.get(caller, req, ts);
-            let outbound_bytes: u64 = match &res.outcome {
-                frt_box::GetOutcome::Pieces(pieces) => {
-                    pieces.iter().map(|p| p.bytes.len() as u64).sum()
-                }
-                frt_box::GetOutcome::Unknown => 0,
-            };
+            let outbound_bytes = res.outcome.size();
             let delta = auth.map(|(a, _)| {
                 (
                     a,
@@ -1378,10 +1438,9 @@ fn exec_protocol(
                     },
                 )
             });
-            let out = CallOutput {
-                response: Response::Get(res.outcome),
+            let out = Answer::Get {
+                found: res.outcome,
                 account: auth,
-                outbound_bytes,
             };
             (out, res.disk_ops, res.cut_off, None, None, delta)
         }
@@ -1405,7 +1464,14 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.cut_off, None, None, delta)
+            (
+                Answer::Ready(out),
+                res.disk_ops,
+                res.cut_off,
+                None,
+                None,
+                delta,
+            )
         }
     }
 }

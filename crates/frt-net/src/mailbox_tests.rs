@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use frt_box::{
-    AccountLimits, AccountSecret, ConnectionKey, ConnectionSecret, HelloOutcome, NewsPiece,
-    NextSigner, RegistrationPolicy, Shelf,
+    AccountLimits, AccountSecret, ConnectionKey, ConnectionSecret, Contents, HelloOutcome,
+    NewsPiece, NextSigner, RegistrationPolicy, Shelf,
 };
 use frt_sync::crypto::DeviceKey;
 use frt_sync::mail::list_number;
@@ -115,6 +115,8 @@ struct Device {
 struct World {
     now: u64,
     shelf: Shelf,
+    /// What the real server has on disk. Nothing is deleted here.
+    contents: Contents,
     devices: Vec<Device>,
     actions: VecDeque<(usize, MailAction)>,
     puts: u32,
@@ -183,6 +185,7 @@ impl World {
         Self {
             now: 1_000_000,
             shelf,
+            contents: Contents::default(),
             devices: devices.collect(),
             actions: VecDeque::new(),
             puts: 0,
@@ -366,11 +369,15 @@ impl World {
                 Response::Hello(self.shelf.hello(caller, request, address, now).outcome)
             }
             Request::List(request) => Response::List(self.shelf.list(caller, request, now).outcome),
-            Request::Get(request) => Response::Get(self.shelf.get(caller, request, now).outcome),
+            Request::Get(request) => {
+                let found = self.shelf.get(caller, request, now).outcome;
+                Response::Get(self.contents.read(found))
+            }
             Request::Done(request) => Response::Done(self.shelf.done(caller, request, now).outcome),
             Request::Put(request) => {
                 self.puts += 1;
                 let result = self.shelf.put(caller, request, now);
+                self.contents.apply(&result.disk_ops);
                 if let Some(notice) = result.notify {
                     let item = notice.item;
                     let piece = NewsPiece {

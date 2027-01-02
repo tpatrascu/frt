@@ -3,7 +3,8 @@
 //! Tables stored inside `<data_dir>/mailbox/`:
 //! 1. `box_accounts` — registered accounts and their limits.
 //! 2. `box_spaces` — active, superseded, and retired space tags and their connection-key lists.
-//! 3. `box_pieces` — opaque encrypted pieces, timestamps, insert sequence, and position.
+//! 3. `box_pieces` — opaque encrypted pieces, timestamps, insert sequence, and position. Their
+//!    contents are only here, and are read when a device fetches them.
 //! 4. `box_done` — one number per tag and device: up to which position it has confirmed.
 //!
 //! No IP addresses, no connection metadata, and no plaintext user names or keys are ever written
@@ -29,6 +30,9 @@ const TABLE_SPACES: &str = "box_spaces";
 const SIGNER_BYTES: usize = 32 + 4 + 32;
 const TABLE_PIECES: &str = "box_pieces";
 const TABLE_DONE: &str = "box_done";
+/// The columns of a piece that a [`PieceRecord`] has. Only these are read to load the shelf.
+const PIECE_RECORD: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+const PIECE_CONTENTS: usize = 9;
 
 #[derive(Debug, Clone, Copy)]
 struct TableIds {
@@ -92,85 +96,106 @@ impl MailboxReader {
         if from == 0 || from == u64::MAX || max_bytes == 0 {
             return Ok(Some(Vec::new()));
         }
-        let budget = (max_bytes as usize).min(MAX_GET_BYTES);
-        let stream_bytes = encode_stream_ref(stream);
+        let budget = u64::from(max_bytes).min(MAX_GET_BYTES as u64);
         let prefix = [
             Value::VarBytes(tag.0.to_vec()),
-            Value::VarBytes(stream_bytes.clone()),
+            Value::VarBytes(encode_stream_ref(stream)),
         ];
         let from_val = Value::UInt64(from);
         let (lower, upper) = encode_scan_bounds(&prefix, Some((&from_val, true)), None)
             .expect("piece prefix and from are non-null");
 
         let txn = self.db.begin_owned_txn();
-        let mut by_number: std::collections::BTreeMap<u64, Vec<(ConnectionKey, Vec<u8>)>> =
-            std::collections::BTreeMap::new();
+        // Which pieces fit is known before the contents of any are read.
+        let mut by_number: BTreeMap<u64, Vec<(PieceRecord, RowId)>> = BTreeMap::new();
+        let (mut count, mut bytes) = (0, 0);
         let mut saw_expired = false;
+        let mut damaged = None;
 
         txn.index_scan_range(self.pieces.key, &lower, upper.as_deref(), |row_id| {
-            let Some(row) = txn.get(self.pieces.table, row_id)? else {
+            let row = txn.get_projected(self.pieces.table, row_id, Some(&PIECE_RECORD))?;
+            let Some(row) = row else {
                 return Ok(true);
             };
-            let [
-                Value::VarBytes(r_tag),
-                Value::VarBytes(r_stream),
-                Value::UInt64(number),
-                Value::VarBytes(r_sender),
-                Value::VarBytes(payload),
-                Value::UInt64(stored_at_ms),
-                Value::UInt64(_insert_seq),
-                Value::UInt64(_position),
-            ] = &row.values[..]
-            else {
-                return Ok(true);
+            let piece = match decode_piece_row(&row.values) {
+                Ok(piece) => piece,
+                Err(err) => {
+                    damaged = Some(err);
+                    return Ok(false);
+                }
             };
-            if r_tag.as_slice() != tag.0 || r_stream.as_slice() != stream_bytes || *number < from {
+            if piece.tag != tag || piece.stream != stream || piece.number < from {
                 return Ok(true);
             }
-            if now_ms >= stored_at_ms.saturating_add(MAX_RETENTION_MS) {
+            if now_ms >= piece.stored_at_ms.saturating_add(MAX_RETENTION_MS) {
                 saw_expired = true;
                 return Ok(false);
             }
-            let Ok(sender_arr): Result<[u8; 32], _> = r_sender.as_slice().try_into() else {
-                return Ok(true);
-            };
-            by_number
-                .entry(*number)
-                .or_default()
-                .push((ConnectionKey(sender_arr), payload.clone()));
-
-            // Stop scanning once we have strictly exceeded the caller's byte or piece budget so
-            // large streams never scan past what the response can carry.
-            let approx_bytes: usize = by_number
-                .values()
-                .flat_map(|v| v.iter())
-                .map(|(_, b)| b.len())
-                .sum();
-            let approx_count: usize = by_number.values().map(Vec::len).sum();
-            Ok(!(approx_bytes > budget && approx_count > 1 || approx_count > MAX_GET_PIECES))
+            count += 1;
+            bytes += u64::from(piece.size);
+            let variants = by_number.entry(piece.number).or_default();
+            variants.push((piece, row_id));
+            // The number that no longer fits is left out as a whole below.
+            Ok(bytes <= budget && count <= MAX_GET_PIECES)
         })?;
-        let _ = txn.finish_readonly();
-
+        if let Some(err) = damaged {
+            return Err(err);
+        }
         if saw_expired {
             return Ok(None);
         }
 
         let mut pieces = Vec::new();
-        let mut used = 0usize;
+        let mut used = 0;
         for (number, mut variants) in by_number {
-            variants.sort_by_key(|(sender, _)| *sender);
-            let group_bytes: usize = variants.iter().map(|(_, b)| b.len()).sum();
-            if used.saturating_add(group_bytes) > budget
-                || pieces.len() + variants.len() > MAX_GET_PIECES
-            {
+            variants.sort_by_key(|(piece, _)| piece.sender);
+            let size: u64 = variants.iter().map(|(p, _)| u64::from(p.size)).sum();
+            if used + size > budget || pieces.len() + variants.len() > MAX_GET_PIECES {
                 break;
             }
-            for (_, bytes) in variants {
-                pieces.push(Piece { number, bytes });
+            for (_, row_id) in variants {
+                let bytes = self.contents(&txn, row_id)?;
+                pieces.extend(bytes.map(|bytes| Piece { number, bytes }));
             }
-            used += group_bytes;
+            used += size;
         }
+        let _ = txn.finish_readonly();
         Ok(Some(pieces))
+    }
+
+    /// The contents of a committed piece, or `None` if it was deleted meanwhile.
+    pub fn read_piece(&self, piece: &PieceRecord) -> Result<Option<Vec<u8>>, DiskError> {
+        let key = piece_key_values(piece.tag, piece.stream, piece.number, piece.sender);
+        let txn = self.db.begin_owned_txn();
+        let mut found = None;
+        for row_id in txn.index_get(self.pieces.key, &key)? {
+            let row = txn.get_projected(self.pieces.table, row_id, Some(&PIECE_RECORD))?;
+            // Another one may have come under the same key.
+            if let Some(row) = row
+                && decode_piece_row(&row.values)? == *piece
+            {
+                found = self.contents(&txn, row_id)?;
+                break;
+            }
+        }
+        let _ = txn.finish_readonly();
+        Ok(found)
+    }
+
+    fn contents(
+        &self,
+        txn: &fdb::OwnedTransaction,
+        row_id: RowId,
+    ) -> Result<Option<Vec<u8>>, DiskError> {
+        let row = txn.get_projected(self.pieces.table, row_id, Some(&[PIECE_CONTENTS]))?;
+        match row.map(|row| row.values).as_deref_mut() {
+            None => Ok(None),
+            Some([Value::VarBytes(bytes)]) => Ok(Some(std::mem::take(bytes))),
+            Some(_) => Err(DiskError::CorruptRow {
+                table: TABLE_PIECES,
+                detail: "unexpected type of the contents".into(),
+            }),
+        }
     }
 }
 
@@ -252,10 +277,12 @@ impl MailboxDisk {
                 ColumnDef::new("stream", DataType::VarBytes, false),
                 ColumnDef::new("number", DataType::UInt64, false),
                 ColumnDef::new("sender", DataType::VarBytes, false),
-                ColumnDef::new("payload", DataType::VarBytes, false),
+                ColumnDef::new("size", DataType::UInt64, false),
+                ColumnDef::new("hash", DataType::VarBytes, false),
                 ColumnDef::new("stored_at_ms", DataType::UInt64, false),
                 ColumnDef::new("insert_seq", DataType::UInt64, false),
                 ColumnDef::new("position", DataType::UInt64, false),
+                ColumnDef::new("payload", DataType::VarBytes, false),
             ],
             vec![0, 1, 2, 3],
         )?;
@@ -292,12 +319,13 @@ impl MailboxDisk {
     }
 
     /// Read all persisted accounts, spaces, pieces, and confirmations in one consistent MVCC snapshot.
+    /// The contents of the pieces stay on disk.
     pub fn load_records(&self) -> Result<LoadedMailboxRecords, DiskError> {
         let txn = self.db.begin_owned_txn();
-        let acct_rows = scan_all_rows(&txn, self.accounts.table)?;
-        let space_rows = scan_all_rows(&txn, self.spaces.table)?;
-        let piece_rows = scan_all_rows(&txn, self.pieces.table)?;
-        let done_rows = scan_all_rows(&txn, self.done.table)?;
+        let acct_rows = scan_all_rows(&txn, self.accounts.table, None)?;
+        let space_rows = scan_all_rows(&txn, self.spaces.table, None)?;
+        let piece_rows = scan_all_rows(&txn, self.pieces.table, Some(&PIECE_RECORD))?;
+        let done_rows = scan_all_rows(&txn, self.done.table, None)?;
         let _ = txn.finish_readonly();
 
         let mut accounts = Vec::with_capacity(acct_rows.len());
@@ -323,7 +351,7 @@ impl MailboxDisk {
     /// transport fair-use bindings).
     pub fn read_space_records(&self) -> Result<Vec<SpaceRecord>, DiskError> {
         let txn = self.db.begin_owned_txn();
-        let space_rows = scan_all_rows(&txn, self.spaces.table)?;
+        let space_rows = scan_all_rows(&txn, self.spaces.table, None)?;
         let _ = txn.finish_readonly();
         let mut spaces = Vec::with_capacity(space_rows.len());
         for row in space_rows {
@@ -366,9 +394,9 @@ impl MailboxDisk {
                     let key = [Value::VarBytes(tag.0.to_vec())];
                     delete_row(&mut txn, self.spaces, &key)?;
                 }
-                DiskOp::PutPiece(rec) => {
+                DiskOp::PutPiece(rec, bytes) => {
                     let key = piece_key_values(rec.tag, rec.stream, rec.number, rec.sender);
-                    let row = encode_piece_row(rec);
+                    let row = encode_piece_row(rec, bytes);
                     upsert_row(&mut txn, self.pieces, &key, row)?;
                 }
                 DiskOp::PutDone(rec) => {
@@ -461,9 +489,10 @@ fn open_table(
 fn scan_all_rows(
     txn: &fdb::OwnedTransaction,
     table: TableId,
+    columns: Option<&[usize]>,
 ) -> Result<Vec<Vec<Value>>, DiskError> {
     let mut rows = Vec::new();
-    for batch in txn.scan_all_arrow(table, None)? {
+    for batch in txn.scan_all_arrow(table, columns)? {
         ExecBatch::new(batch.into_record_batch()).append_rows(&mut rows)?;
     }
     Ok(rows)
@@ -474,9 +503,11 @@ fn find_row_id(
     ids: TableIds,
     key: &[Value],
 ) -> Result<Option<RowId>, DiskError> {
+    // The key comes first in every table. Without the rest, no contents of a piece are read.
+    let columns: Vec<usize> = (0..key.len()).collect();
     for row_id in txn.index_get(ids.key, key)? {
-        if let Some(row) = txn.get(ids.table, row_id)?
-            && row.values.starts_with(key)
+        if let Some(row) = txn.get_projected(ids.table, row_id, Some(&columns))?
+            && row.values == key
         {
             return Ok(Some(row_id));
         }
@@ -815,16 +846,18 @@ fn decode_space_row(row: &[Value]) -> Result<SpaceRecord, DiskError> {
     })
 }
 
-fn encode_piece_row(rec: &PieceRecord) -> Vec<Value> {
+fn encode_piece_row(rec: &PieceRecord, bytes: &[u8]) -> Vec<Value> {
     vec![
         Value::VarBytes(rec.tag.0.to_vec()),
         Value::VarBytes(encode_stream_ref(rec.stream)),
         Value::UInt64(rec.number),
         Value::VarBytes(rec.sender.0.to_vec()),
-        Value::VarBytes(rec.bytes.clone()),
+        Value::UInt64(rec.size.into()),
+        Value::VarBytes(rec.hash.to_vec()),
         Value::UInt64(rec.stored_at_ms),
         Value::UInt64(rec.insert_seq),
         Value::UInt64(rec.position),
+        Value::VarBytes(bytes.to_vec()),
     ]
 }
 
@@ -854,13 +887,15 @@ fn decode_done_row(row: &[Value]) -> Result<DoneRecord, DiskError> {
     })
 }
 
+/// Takes the columns [`PIECE_RECORD`].
 fn decode_piece_row(row: &[Value]) -> Result<PieceRecord, DiskError> {
     let [
         Value::VarBytes(tag_b),
         Value::VarBytes(stream_b),
         Value::UInt64(number),
         Value::VarBytes(sender_b),
-        Value::VarBytes(payload),
+        Value::UInt64(size),
+        Value::VarBytes(hash),
         Value::UInt64(stored_at_ms),
         Value::UInt64(insert_seq),
         Value::UInt64(position),
@@ -876,7 +911,11 @@ fn decode_piece_row(row: &[Value]) -> Result<PieceRecord, DiskError> {
         stream: decode_stream_ref(stream_b)?,
         number: *number,
         sender: ConnectionKey(bytes32(TABLE_PIECES, sender_b)?),
-        bytes: payload.clone(),
+        size: u32::try_from(*size).map_err(|_| DiskError::CorruptRow {
+            table: TABLE_PIECES,
+            detail: format!("invalid size {size}"),
+        })?,
+        hash: bytes32(TABLE_PIECES, hash)?,
         stored_at_ms: *stored_at_ms,
         insert_seq: *insert_seq,
         position: *position,
@@ -1043,11 +1082,15 @@ mod tests {
             },
             2_000,
         );
-        let GetOutcome::Pieces(pieces) = got.outcome else {
-            panic!("expected pieces");
-        };
-        assert_eq!(pieces.len(), 1);
-        assert_eq!(pieces[0].bytes, big_payload);
+        let reader = disk.reader();
+        let got = got.outcome.read(|piece| reader.read_piece(piece)).unwrap();
+        // It keeps the database open.
+        drop(reader);
+        let expected = GetOutcome::Pieces(vec![Piece {
+            number: 1,
+            bytes: big_payload,
+        }]);
+        assert!(got == expected);
 
         // Her position did not get lost either. She confirms only the first piece, which nobody else
         // waits for: what Ana has confirmed was saved, and Bob is no longer on the list.

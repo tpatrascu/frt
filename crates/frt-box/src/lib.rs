@@ -270,8 +270,8 @@ pub use message::{
     PutOutcome, PutRequest, RegisterOutcome, Request, Response, StreamRange,
 };
 pub use shelf::{
-    AccountSummary, CallResult, CutOff, DiskOp, DoneRecord, NewsNotice, PieceRecord, PutResult,
-    RegisterResult, Shelf, ShelfLoadError, SpaceRecord,
+    AccountSummary, CallResult, Contents, CutOff, DiskOp, DoneRecord, Found, NewsNotice,
+    PieceRecord, PutResult, RegisterResult, Shelf, ShelfLoadError, SpaceRecord,
 };
 
 #[cfg(test)]

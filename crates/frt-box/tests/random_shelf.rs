@@ -18,7 +18,9 @@ use frt_box::message::{
     DoneOutcome, DoneRequest, GetOutcome, GetRequest, HelloOutcome, HelloRequest, ListOutcome,
     ListRequest, PutOutcome, PutRequest, RegisterOutcome, StreamRange,
 };
-use frt_box::shelf::{CutOff, DiskOp, DoneRecord, NewsNotice, PieceRecord, Shelf, SpaceRecord};
+use frt_box::shelf::{
+    Contents, CutOff, DiskOp, DoneRecord, Found, NewsNotice, PieceRecord, Shelf, SpaceRecord,
+};
 use frt_box::{
     AccountKey, ConnectionKey, HOUR_MS, MAX_MESSAGE_BYTES, MAX_RETENTION_MS,
     MAX_VARIANTS_PER_NUMBER, SpaceTag, StreamId, StreamKind, StreamRef,
@@ -56,11 +58,13 @@ struct DiskMirror {
     accounts: BTreeMap<AccountKey, AccountRecord>,
     spaces: BTreeMap<SpaceTag, SpaceRecord>,
     pieces: BTreeMap<DiskPieceKey, PieceRecord>,
+    contents: Contents,
     done: BTreeMap<(SpaceTag, ConnectionKey), u64>,
 }
 
 impl DiskMirror {
     fn apply(&mut self, ops: &[DiskOp]) {
+        self.contents.apply(ops);
         for op in ops {
             match op {
                 DiskOp::PutAccount(rec) => {
@@ -75,10 +79,11 @@ impl DiskMirror {
                 DiskOp::DeleteSpace(tag) => {
                     assert!(self.spaces.remove(tag).is_some(), "missing space");
                 }
-                DiskOp::PutPiece(rec) => {
+                DiskOp::PutPiece(rec, bytes) => {
+                    assert_eq!(rec.size as usize, bytes.len());
                     let key = (rec.tag, rec.stream, rec.number, rec.sender);
                     assert!(
-                        self.pieces.insert(key, rec.clone()).is_none(),
+                        self.pieces.insert(key, *rec).is_none(),
                         "duplicate PutPiece for {key:?}"
                     );
                 }
@@ -142,7 +147,7 @@ impl DiskMirror {
     }
 
     fn total_bytes(&self) -> u64 {
-        self.pieces.values().map(|p| p.bytes.len() as u64).sum()
+        self.pieces.values().map(|p| u64::from(p.size)).sum()
     }
 
     fn rebuild(&self, policy: RegistrationPolicy) -> Shelf {
@@ -168,7 +173,8 @@ impl DiskMirror {
 #[derive(Default)]
 struct Devices {
     connections: BTreeMap<ConnectionKey, Conn>,
-    saved: BTreeSet<(ConnectionKey, DiskPieceKey, Vec<u8>)>,
+    /// Each piece with the hash of its contents.
+    saved: BTreeSet<(ConnectionKey, DiskPieceKey, [u8; 32])>,
     /// Confirms what it does not have.
     careless: Option<ConnectionKey>,
 }
@@ -188,11 +194,12 @@ impl Devices {
         tag: SpaceTag,
         stream: StreamRef,
         number: u64,
-        bytes: Vec<u8>,
+        bytes: &[u8],
     ) {
         // Who sent it does not matter, and the device does not learn it.
         let key = (tag, stream, number, ConnectionKey([0; 32]));
-        self.saved.insert((device, key, bytes));
+        let hash = *blake3::hash(bytes).as_bytes();
+        self.saved.insert((device, key, hash));
     }
 
     fn tell(&mut self, notice: &NewsNotice) {
@@ -232,11 +239,26 @@ impl Devices {
                 ConnectionKey([0; 32]),
             );
             assert!(
-                self.saved.contains(&(device, key, piece.bytes.clone())),
+                self.saved.contains(&(device, key, piece.hash)),
                 "seed {seed}: {piece:?} is gone, and {device:?} does not have it"
             );
         }
     }
+}
+
+fn all(tag: SpaceTag, stream: StreamRef) -> GetRequest {
+    GetRequest {
+        tag,
+        stream,
+        from: 1,
+        max_bytes: 1024,
+    }
+}
+
+/// Whether a `Get` has found this piece and no other.
+fn is_only(found: &Found, number: u64, bytes: &[u8]) -> bool {
+    let hash = *blake3::hash(bytes).as_bytes();
+    matches!(found, Found::Pieces(p) if p.len() == 1 && p[0].number == number && p[0].hash == hash)
 }
 
 struct KeyPool {
@@ -646,7 +668,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 };
                 let before = mirror.clone();
                 // A device uploads only what it has saved.
-                devices.save(caller, tag, stream, number, req.bytes.clone());
+                devices.save(caller, tag, stream, number, &req.bytes);
                 let res = shelf.put(caller, req.clone(), now_ms);
                 mirror.apply(&res.disk_ops);
                 check_mirror_sync(seed, &shelf, &mirror);
@@ -781,7 +803,8 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                             mirror.apply(&get_res.disk_ops);
                             check_mirror_sync(seed, &shelf, &mirror);
                             verify_no_deletions(seed, &before_get, &mirror, caller, now_ms);
-                            let GetOutcome::Pieces(got) = get_res.outcome else {
+                            let GetOutcome::Pieces(got) = mirror.contents.read(get_res.outcome)
+                            else {
                                 panic!("seed {seed}: authorized Get returned Unknown");
                             };
                             assert!(!got.is_empty());
@@ -955,7 +978,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                         },
                         now_ms,
                     );
-                    assert_eq!(g.outcome, GetOutcome::Unknown);
+                    assert_eq!(g.outcome, Found::Unknown);
                     mirror.apply(&g.disk_ops);
                     let d = shelf.done(outsider, DoneRequest { tag, position: 1 }, now_ms);
                     assert_eq!(d.outcome, DoneOutcome::Unknown);
@@ -1010,7 +1033,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 },
                 now_ms,
             );
-            assert_eq!(g.outcome, GetOutcome::Pieces(vec![]));
+            assert_eq!(g.outcome, Found::Pieces(vec![]));
             mirror.apply(&g.disk_ops);
             let d = shelf.done(
                 other,
@@ -1099,7 +1122,7 @@ fn device_step(
                 let got = shelf.get(device, request, now_ms);
                 mirror.apply(&got.disk_ops);
                 devices.cut_off(&got.cut_off);
-                let GetOutcome::Pieces(pieces) = got.outcome else {
+                let GetOutcome::Pieces(pieces) = mirror.contents.read(got.outcome) else {
                     return;
                 };
                 let Some(last) = pieces.last() else {
@@ -1107,7 +1130,7 @@ fn device_step(
                 };
                 from = last.number + 1;
                 for piece in pieces {
-                    devices.save(device, tag, range.stream, piece.number, piece.bytes);
+                    devices.save(device, tag, range.stream, piece.number, &piece.bytes);
                 }
             }
         }
@@ -1160,7 +1183,7 @@ fn device_step(
                         Told::Own => continue,
                         Told::Announced => {}
                         Told::WithBytes => {
-                            let bytes = item.bytes.clone().unwrap();
+                            let bytes = item.bytes.as_deref().unwrap();
                             devices.save(device, tag, item.stream, item.number, bytes);
                             continue;
                         }
@@ -1174,11 +1197,11 @@ fn device_step(
                     let got = shelf.get(device, request, now_ms);
                     mirror.apply(&got.disk_ops);
                     devices.cut_off(&got.cut_off);
-                    let GetOutcome::Pieces(pieces) = got.outcome else {
+                    let GetOutcome::Pieces(pieces) = mirror.contents.read(got.outcome) else {
                         return;
                     };
                     for piece in pieces {
-                        devices.save(device, tag, item.stream, piece.number, piece.bytes);
+                        devices.save(device, tag, item.stream, piece.number, &piece.bytes);
                     }
                 }
                 let has = conn.has.entry(tag).or_default();
@@ -1589,42 +1612,10 @@ fn multi_rotation_chain_and_stream_id_hides_author_key() {
 
     // Eva wakes up: fetches epoch2 from tag1, then epoch3 from tag2 (which transitions her off
     // tag1), then contacts tag3 (which transitions her off tag2).
-    assert_eq!(
-        shelf
-            .get(
-                eva,
-                GetRequest {
-                    tag: tag1,
-                    stream: wrap1_eva,
-                    from: 1,
-                    max_bytes: 1024,
-                },
-                40
-            )
-            .outcome,
-        GetOutcome::Pieces(vec![frt_box::Piece {
-            number: 2,
-            bytes: b"epoch2-for-eva".to_vec(),
-        }])
-    );
-    assert_eq!(
-        shelf
-            .get(
-                eva,
-                GetRequest {
-                    tag: tag2,
-                    stream: wrap2_eva,
-                    from: 1,
-                    max_bytes: 1024,
-                },
-                41
-            )
-            .outcome,
-        GetOutcome::Pieces(vec![frt_box::Piece {
-            number: 3,
-            bytes: b"epoch3-for-eva".to_vec(),
-        }])
-    );
+    let got = shelf.get(eva, all(tag1, wrap1_eva), 40).outcome;
+    assert!(is_only(&got, 2, b"epoch2-for-eva"), "{got:?}");
+    let got = shelf.get(eva, all(tag2, wrap2_eva), 41).outcome;
+    assert!(is_only(&got, 3, b"epoch3-for-eva"), "{got:?}");
     // Contacting tag2 already transitioned Eva off tag1!
     assert_eq!(
         shelf

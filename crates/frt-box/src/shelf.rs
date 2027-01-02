@@ -51,19 +51,98 @@ pub struct SpaceRecord {
     pub retired: bool,
 }
 
-/// Persistent record of one stored piece variant.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Persistent record of one stored piece variant, without its contents. Only the disk has those: an
+/// account may store far more than fits into memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PieceRecord {
     pub tag: SpaceTag,
     pub stream: StreamRef,
     pub number: u64,
     pub sender: ConnectionKey,
-    pub bytes: Vec<u8>,
+    /// In bytes, never 0.
+    pub size: u32,
+    /// BLAKE3 of the contents. Tells whether a piece that comes again is the same.
+    pub hash: [u8; 32],
     pub stored_at_ms: u64,
     /// Counts over all accounts, so it never leaves the server.
     pub insert_seq: u64,
     /// Counts the pieces of this tag, from 1.
     pub position: u64,
+}
+
+/// The answer to a [`Shelf::get`], still without the contents of the pieces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    Unknown,
+    Pieces(Vec<PieceRecord>),
+}
+
+impl Found {
+    /// How many bytes the contents have.
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Unknown => 0,
+            Self::Pieces(pieces) => pieces.iter().map(|piece| u64::from(piece.size)).sum(),
+        }
+    }
+
+    /// Get the contents of each piece. `None` leaves out one that was deleted meanwhile.
+    pub fn read<E>(
+        self,
+        mut read: impl FnMut(&PieceRecord) -> Result<Option<Vec<u8>>, E>,
+    ) -> Result<GetOutcome, E> {
+        let Self::Pieces(found) = self else {
+            return Ok(GetOutcome::Unknown);
+        };
+        let mut pieces = Vec::with_capacity(found.len());
+        for piece in found {
+            let number = piece.number;
+            pieces.extend(read(&piece)?.map(|bytes| Piece { number, bytes }));
+        }
+        Ok(GetOutcome::Pieces(pieces))
+    }
+}
+
+/// The contents of all pieces, for tests and simulators that have no disk.
+#[derive(Debug, Default, Clone)]
+pub struct Contents(BTreeMap<PieceId, Vec<u8>>);
+
+impl Contents {
+    pub fn apply(&mut self, ops: &[DiskOp]) {
+        for op in ops {
+            match op {
+                DiskOp::PutPiece(piece, bytes) => {
+                    self.0.insert(piece.id(), bytes.clone());
+                }
+                &DiskOp::DeletePiece {
+                    tag,
+                    stream,
+                    number,
+                    sender,
+                } => {
+                    self.0.remove(&PieceId {
+                        tag,
+                        stream,
+                        number,
+                        sender,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// # Panics
+    ///
+    /// If the contents of a piece are missing or are not the ones that were stored.
+    pub fn read(&self, found: Found) -> GetOutcome {
+        let read = found.read(|piece| {
+            let bytes = &self.0[&piece.id()];
+            assert_eq!(*blake3::hash(bytes).as_bytes(), piece.hash);
+            Ok::<_, std::convert::Infallible>(Some(bytes.clone()))
+        });
+        read.unwrap_or_else(|never| match never {})
+    }
 }
 
 /// Persistent record of how far one device has confirmed a tag.
@@ -81,7 +160,8 @@ pub enum DiskOp {
     DeleteAccount(AccountKey),
     PutSpace(SpaceRecord),
     DeleteSpace(SpaceTag),
-    PutPiece(PieceRecord),
+    /// With its contents.
+    PutPiece(PieceRecord, Vec<u8>),
     DeletePiece {
         tag: SpaceTag,
         stream: StreamRef,
@@ -292,6 +372,17 @@ impl From<IpAddr> for IpBucketKey {
     }
 }
 
+impl PieceRecord {
+    fn id(&self) -> PieceId {
+        PieceId {
+            tag: self.tag,
+            stream: self.stream,
+            number: self.number,
+            sender: self.sender,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct PieceId {
     tag: SpaceTag,
@@ -303,10 +394,27 @@ struct PieceId {
 #[derive(Debug, Clone)]
 struct Variant {
     sender: ConnectionKey,
-    bytes: Vec<u8>,
+    size: u32,
+    hash: [u8; 32],
     stored_at_ms: u64,
     insert_seq: u64,
     position: u64,
+}
+
+impl Variant {
+    fn record(&self, tag: SpaceTag, stream: StreamRef, number: u64) -> PieceRecord {
+        PieceRecord {
+            tag,
+            stream,
+            number,
+            sender: self.sender,
+            size: self.size,
+            hash: self.hash,
+            stored_at_ms: self.stored_at_ms,
+            insert_seq: self.insert_seq,
+            position: self.position,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -636,8 +744,8 @@ impl Shelf {
         for rec in pieces {
             if rec.number == 0
                 || rec.number == u64::MAX
-                || rec.bytes.is_empty()
-                || rec.bytes.len() > MAX_MESSAGE_BYTES
+                || rec.size == 0
+                || rec.size as usize > MAX_MESSAGE_BYTES
                 || rec.insert_seq == 0
                 || rec.position == 0
                 || rec.position == u64::MAX
@@ -649,7 +757,7 @@ impl Shelf {
             };
             let space_id = tag_entry.space_id;
             let account = tag_entry.account;
-            let piece_len = rec.bytes.len() as u64;
+            let piece_len = u64::from(rec.size);
             let pid = PieceId {
                 tag: rec.tag,
                 stream: rec.stream,
@@ -668,7 +776,8 @@ impl Shelf {
             }
             variants.push(Variant {
                 sender: rec.sender,
-                bytes: rec.bytes,
+                size: rec.size,
+                hash: rec.hash,
                 stored_at_ms: rec.stored_at_ms,
                 insert_seq: rec.insert_seq,
                 position: rec.position,
@@ -1338,7 +1447,8 @@ impl Shelf {
         });
 
         // Check for identical duplicate (idempotent retry / peer deduplication).
-        if self.has_identical_variant(req.tag, req.stream, req.number, &req.bytes) {
+        let hash = *blake3::hash(&req.bytes).as_bytes();
+        if self.has_identical_variant(req.tag, req.stream, req.number, &hash) {
             return PutResult {
                 outcome: PutOutcome::Ok,
                 disk_ops,
@@ -1359,7 +1469,7 @@ impl Shelf {
                         for v in variants {
                             distinct_senders.insert(v.sender);
                             if v.sender == caller {
-                                existing_for_caller = Some((num, v.bytes.len() as u64));
+                                existing_for_caller = Some((num, u64::from(v.size)));
                             }
                         }
                     }
@@ -1535,11 +1645,13 @@ impl Shelf {
             req.number,
             Variant {
                 sender: caller,
-                bytes: req.bytes,
+                size: req.bytes.len() as u32,
+                hash,
                 stored_at_ms: now_ms,
                 insert_seq,
                 position,
             },
+            req.bytes,
             &mut disk_ops,
         );
 
@@ -1558,20 +1670,21 @@ impl Shelf {
         }
     }
 
-    /// Handle `Get(tag, stream, from, max_bytes)` from an authenticated device `caller`.
+    /// Handle `Get(tag, stream, from, max_bytes)` from an authenticated device `caller`. Says which
+    /// pieces belong to the answer, and [`Found::read`] adds their contents.
     pub fn get(
         &mut self,
         caller: ConnectionKey,
         req: GetRequest,
         now_ms: u64,
-    ) -> CallResult<GetOutcome> {
+    ) -> CallResult<Found> {
         let mut disk_ops = Vec::new();
         let mut cut_off = CutOff::default();
         self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         if self.authorize(caller, req.tag).is_none() {
             return CallResult {
-                outcome: GetOutcome::Unknown,
+                outcome: Found::Unknown,
                 disk_ops,
                 cut_off,
             };
@@ -1580,7 +1693,7 @@ impl Shelf {
 
         if req.from == 0 || req.from == u64::MAX || req.max_bytes == 0 {
             return CallResult {
-                outcome: GetOutcome::Pieces(Vec::new()),
+                outcome: Found::Pieces(Vec::new()),
                 disk_ops,
                 cut_off,
             };
@@ -1589,35 +1702,31 @@ impl Shelf {
             && target != caller
         {
             return CallResult {
-                outcome: GetOutcome::Pieces(Vec::new()),
+                outcome: Found::Pieces(Vec::new()),
                 disk_ops,
                 cut_off,
             };
         }
 
         let budget = (req.max_bytes as usize).min(MAX_GET_BYTES);
+        let (tag, stream) = (req.tag, req.stream);
         let mut pieces = Vec::new();
         let mut used = 0usize;
-        if let Some(stream_entry) = self.tags[&req.tag].streams.get(&req.stream) {
+        if let Some(stream_entry) = self.tags[&tag].streams.get(&stream) {
             for (&number, variants) in stream_entry.pieces.range(req.from..) {
-                let group_bytes: usize = variants.iter().map(|v| v.bytes.len()).sum();
+                let group_bytes: usize = variants.iter().map(|v| v.size as usize).sum();
                 if used.saturating_add(group_bytes) > budget
                     || pieces.len() + variants.len() > MAX_GET_PIECES
                 {
                     break;
                 }
-                for v in variants {
-                    pieces.push(Piece {
-                        number,
-                        bytes: v.bytes.clone(),
-                    });
-                }
+                pieces.extend(variants.iter().map(|v| v.record(tag, stream, number)));
                 used += group_bytes;
             }
         }
 
         CallResult {
-            outcome: GetOutcome::Pieces(pieces),
+            outcome: Found::Pieces(pieces),
             disk_ops,
             cut_off,
         }
@@ -2269,12 +2378,12 @@ impl Shelf {
         tag: SpaceTag,
         stream: StreamRef,
         number: u64,
-        bytes: &[u8],
+        hash: &[u8; 32],
     ) -> bool {
         self.tags
             .get(&tag)
             .and_then(|entry| entry.streams.get(&stream)?.pieces.get(&number))
-            .is_some_and(|variants| variants.iter().any(|v| v.bytes == bytes))
+            .is_some_and(|variants| variants.iter().any(|v| v.hash == *hash))
     }
 
     fn insert_variant(
@@ -2283,9 +2392,10 @@ impl Shelf {
         stream: StreamRef,
         number: u64,
         variant: Variant,
+        bytes: Vec<u8>,
         disk_ops: &mut Vec<DiskOp>,
     ) {
-        let piece_len = variant.bytes.len() as u64;
+        let piece_len = u64::from(variant.size);
         let stored_at_ms = variant.stored_at_ms;
         let insert_seq = variant.insert_seq;
         let pid = PieceId {
@@ -2294,16 +2404,7 @@ impl Shelf {
             number,
             sender: variant.sender,
         };
-        let record = PieceRecord {
-            tag,
-            stream,
-            number,
-            sender: variant.sender,
-            bytes: variant.bytes.clone(),
-            stored_at_ms,
-            insert_seq,
-            position: variant.position,
-        };
+        let record = variant.record(tag, stream, number);
 
         let tag_entry = self.tags.get_mut(&tag).unwrap();
         tag_entry.index(variant.position, pid);
@@ -2334,7 +2435,7 @@ impl Shelf {
             acct.evict_index.insert((stored_at_ms, insert_seq, pid));
         }
 
-        disk_ops.push(DiskOp::PutPiece(record));
+        disk_ops.push(DiskOp::PutPiece(record, bytes));
     }
 
     fn remove_variant(&mut self, pid: PieceId, disk_ops: &mut Vec<DiskOp>) {
@@ -2383,7 +2484,7 @@ impl Shelf {
             (space_id, account, removed, stream_removed)
         };
 
-        let piece_len = removed.bytes.len() as u64;
+        let piece_len = u64::from(removed.size);
         self.expiry_index
             .remove(&(removed.stored_at_ms, removed.insert_seq, pid));
 
@@ -2522,7 +2623,7 @@ impl Shelf {
                         assert!(pair[0].sender < pair[1].sender);
                     }
                     for v in variants {
-                        let len = v.bytes.len() as u64;
+                        let len = u64::from(v.size);
                         space_entry.0 += len;
                         acct_entry.0 += len;
                         if stream.kind == StreamKind::Numbered {
@@ -2597,6 +2698,23 @@ mod tests {
 
     fn acct(seed: u8) -> AccountSecret {
         AccountSecret::from_seed([seed; 32])
+    }
+
+    /// Contents by their hash, because the shelf has no more than that.
+    #[derive(Debug, PartialEq)]
+    struct Hash([u8; 32]);
+
+    impl<const N: usize> From<&[u8; N]> for Hash {
+        fn from(bytes: &[u8; N]) -> Self {
+            Self(*blake3::hash(bytes).as_bytes())
+        }
+    }
+
+    fn found(outcome: Found) -> Vec<(u64, Hash)> {
+        let Found::Pieces(pieces) = outcome else {
+            panic!("unknown");
+        };
+        pieces.iter().map(|p| (p.number, Hash(p.hash))).collect()
     }
 
     fn setup_two_devices() -> (Shelf, AccountSecret, ConnectionKey, ConnectionKey, SpaceTag) {
@@ -2794,13 +2912,7 @@ mod tests {
             },
             102,
         );
-        assert_eq!(
-            got.outcome,
-            GetOutcome::Pieces(vec![Piece {
-                number: 18,
-                bytes: b"cipher18".to_vec(),
-            }])
-        );
+        assert_eq!(found(got.outcome), [(18, b"cipher18".into())]);
 
         let done = |position| DoneRequest { tag, position };
         assert_eq!(shelf.done(bob, done(2), 103).outcome, DoneOutcome::Refused);
@@ -3199,23 +3311,15 @@ mod tests {
         );
 
         // Eva (still on both) reads wrap_eva from tag1, says Done, then moves to tag2.
+        let request = GetRequest {
+            tag: tag1,
+            stream: wrap_eva,
+            from: 1,
+            max_bytes: 1024,
+        };
         assert_eq!(
-            shelf
-                .get(
-                    eva,
-                    GetRequest {
-                        tag: tag1,
-                        stream: wrap_eva,
-                        from: 1,
-                        max_bytes: 1024,
-                    },
-                    25
-                )
-                .outcome,
-            GetOutcome::Pieces(vec![Piece {
-                number: 2,
-                bytes: b"sealed-key-for-eva".to_vec(),
-            }])
+            found(shelf.get(eva, request, 25).outcome),
+            [(2, b"sealed-key-for-eva".into())]
         );
         assert_eq!(
             shelf
@@ -3411,23 +3515,15 @@ mod tests {
                 .outcome,
             PutOutcome::Ok
         );
-        let GetOutcome::Pieces(got) = shelf
-            .get(
-                bob,
-                GetRequest {
-                    tag,
-                    stream: env,
-                    from: 5,
-                    max_bytes: 1024,
-                },
-                13,
-            )
-            .outcome
-        else {
-            panic!("expected pieces");
+        let request = GetRequest {
+            tag,
+            stream: env,
+            from: 5,
+            max_bytes: 1024,
         };
+        let got = found(shelf.get(bob, request, 13).outcome);
         assert_eq!(got.len(), 2);
-        assert!(got.iter().any(|p| p.bytes == b"real-envelope"));
+        assert!(got.contains(&(5, b"real-envelope".into())));
 
         // Hostile member puts u64::MAX - 1 into Ana's Latest stream; Ana's own updates still work!
         let contacts = StreamRef::latest(StreamId::derive(tag, "contacts", &[10]));
@@ -3476,24 +3572,15 @@ mod tests {
                 .outcome,
             PutOutcome::Ok
         );
-        let GetOutcome::Pieces(got_contacts) = shelf
-            .get(
-                bob,
-                GetRequest {
-                    tag,
-                    stream: contacts,
-                    from: 1,
-                    max_bytes: 1024,
-                },
-                23,
-            )
-            .outcome
-        else {
-            panic!("expected contacts");
+        let request = GetRequest {
+            tag,
+            stream: contacts,
+            from: 1,
+            max_bytes: 1024,
         };
-        assert_eq!(got_contacts.len(), 2);
-        assert_eq!(got_contacts[0].number, 2);
-        assert_eq!(got_contacts[0].bytes, b"contact-v2");
+        let got = found(shelf.get(bob, request, 23).outcome);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], (2, b"contact-v2".into()));
         shelf.assert_invariants();
     }
 

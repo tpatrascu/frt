@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use frt_box::feed::Batch;
 use frt_box::setup::SetupCode;
 use frt_box::{
-    AccountLimits, AccountSecret, CutOff, Feed, HelloOutcome, ListOutcome, News, NewsPiece,
-    RegistrationPolicy, Request, Response, ServerSecret, Shelf, StreamId,
+    AccountLimits, AccountSecret, Contents, CutOff, Feed, HelloOutcome, ListOutcome, News,
+    NewsPiece, RegistrationPolicy, Request, Response, ServerSecret, Shelf, StreamId,
 };
 use frt_net::links::DatabaseId;
 use frt_net::mailbox::{AskId, MailAction, MailRules, Mailbox, Place};
@@ -181,6 +181,8 @@ struct World<'c> {
     computers: Vec<Computer>,
     home: usize,
     shelf: Shelf,
+    /// What the real server has on disk.
+    contents: Contents,
     code: String,
     account: AccountSecret,
     has_server: bool,
@@ -289,6 +291,7 @@ impl<'c> World<'c> {
             computers,
             home,
             shelf: Shelf::new(open_policy()),
+            contents: Contents::default(),
             code: code.encode().map_err(|err| format!("{err:?}"))?,
             account,
             has_server: false,
@@ -507,6 +510,7 @@ impl<'c> World<'c> {
                 return Ok(());
             };
             let result = self.shelf.register(list, self.now);
+            self.contents.apply(&result.disk_ops);
             if result.outcome != frt_box::RegisterOutcome::Refused {
                 return Err(format!(
                     "{n} is no owner, and the server says {:?}",
@@ -794,6 +798,7 @@ impl<'c> World<'c> {
                     .first()
                     .map(|first| (first.key.0, list.signers.len()));
                 let result = self.shelf.register(list, now);
+                self.contents.apply(&result.disk_ops);
                 let is_ok = matches!(
                     result.outcome,
                     frt_box::RegisterOutcome::Ok | frt_box::RegisterOutcome::Added
@@ -808,6 +813,7 @@ impl<'c> World<'c> {
             }
             Request::Hello(request) => {
                 let result = self.shelf.hello(caller, request, address, now);
+                self.contents.apply(&result.disk_ops);
                 gone.add(result.cut_off);
                 Response::Hello(result.outcome)
             }
@@ -815,6 +821,7 @@ impl<'c> World<'c> {
                 let tag = request.tag;
                 let round = self.computers[n].feed.ask(tag);
                 let result = self.shelf.list(caller, request, now);
+                self.contents.apply(&result.disk_ops);
                 gone.add(result.cut_off);
                 let position = match &result.outcome {
                     ListOutcome::Streams { position, .. } => Some(*position),
@@ -832,6 +839,7 @@ impl<'c> World<'c> {
                     return Err(format!("{n} brings the same piece again and again"));
                 }
                 let result = self.shelf.put(caller, request, now);
+                self.contents.apply(&result.disk_ops);
                 // Before the news, as in the real one.
                 self.end_news(&result.cut_off);
                 gone.add(result.cut_off);
@@ -849,11 +857,13 @@ impl<'c> World<'c> {
             Request::Get(request) => {
                 self.counts.fetched += 1;
                 let result = self.shelf.get(caller, request, now);
+                self.contents.apply(&result.disk_ops);
                 gone.add(result.cut_off);
-                Response::Get(result.outcome)
+                Response::Get(self.contents.read(result.outcome))
             }
             Request::Done(request) => {
                 let result = self.shelf.done(caller, request, now);
+                self.contents.apply(&result.disk_ops);
                 gone.add(result.cut_off);
                 Response::Done(result.outcome)
             }
@@ -861,7 +871,7 @@ impl<'c> World<'c> {
         self.end_news(&gone);
         // The real one deletes only some at a time, between other calls.
         let most = self.rng.below(20);
-        self.shelf.tidy(most);
+        self.contents.apply(&self.shelf.tidy(most));
         self.shelf.assert_invariants();
         let is_lost = !self.is_calm && self.rng.percent(1);
         self.note(|| format!("{n} gets {}", short_answer(&response)));
@@ -1354,6 +1364,7 @@ impl<'c> World<'c> {
                 self.was_wiped = true;
                 self.counts.wiped += 1;
                 self.shelf = Shelf::new(open_policy());
+                self.contents = Contents::default();
                 // Former owners can sign again, until somebody has told it about the next key.
                 self.signers.clear();
                 self.add_account()?;

@@ -61,17 +61,21 @@ fn fill(folder: &Folder) -> (SpaceTag, SpaceTag) {
         ops.extend(registered.disk_ops);
     }
     let stream = StreamRef::numbered(StreamId::derive(team, "log", &[1]));
+    let bytes = vec![7; 1_000];
+    let hash = *blake3::hash(&bytes).as_bytes();
     ops.extend((1..=PIECES).map(|number| {
-        DiskOp::PutPiece(PieceRecord {
+        let piece = PieceRecord {
             tag: team,
             stream,
             number,
             sender: key(1),
-            bytes: vec![7; 1_000],
+            size: 1_000,
+            hash,
             stored_at_ms: now_ms(),
             insert_seq: number,
             position: number,
-        })
+        };
+        DiskOp::PutPiece(piece, bytes.clone())
     }));
     ops.push(DiskOp::PutDone(DoneRecord {
         tag: team,
