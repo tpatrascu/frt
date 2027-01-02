@@ -15,9 +15,13 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use fdb::index::key::encode_scan_bounds;
-use fdb::{ColumnDef, DataType, Database, DbConfig, ExecBatch, IndexId, RowId, TableId, Value};
+use fdb::{
+    ColumnDef, DEFAULT_PAGE_SIZE, DataType, Database, DbConfig, ExecBatch, IndexId, RowId, TableId,
+    Value,
+};
 use frt_box::{
     AccountKey, AccountLimits, AccountOrigin, AccountRecord, ConnectionKey, CurrentSigner, DiskOp,
     DoneRecord, MAX_GET_BYTES, MAX_GET_PIECES, MAX_RETENTION_MS, Piece, PieceRecord,
@@ -33,6 +37,16 @@ const TABLE_DONE: &str = "box_done";
 /// The columns of a piece that a [`PieceRecord`] has. Only these are read to load the shelf.
 const PIECE_RECORD: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 const PIECE_CONTENTS: usize = 9;
+const PIECE_SIZE: usize = 4;
+
+/// How many pages are cleaned at once. Takes about 1 ms, and then the next calls come first.
+const STEP_PAGES: usize = 16;
+/// Deleted contents that are worth a cleaning in any case.
+const MANY_BYTES: u64 = 64 << 20;
+/// How long deleted contents can stay on disk if nothing else makes a cleaning worth it.
+const LONGEST_WAIT: Duration = Duration::from_hours(24);
+/// The log begins again after so many bytes of contents, even if there were only a few commits.
+const MAX_LOG_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy)]
 struct TableIds {
@@ -207,6 +221,44 @@ pub type LoadedMailboxRecords = (
     Vec<DoneRecord>,
 );
 
+/// What was deleted or replaced in a table. fdb gives the room back only if somebody asks.
+struct Garbage {
+    rows: u64,
+    bytes: u64,
+    /// How many pages the last cleaning has left. The next one goes through all of them.
+    pages: u64,
+    /// The same for the cleaning that goes on, as far as it has come.
+    cleaned: Option<u64>,
+    last: Instant,
+}
+
+impl Garbage {
+    /// Nobody knows what was left when the database was closed.
+    fn unknown() -> Self {
+        Self {
+            rows: 1,
+            bytes: 0,
+            pages: 0,
+            cleaned: None,
+            last: Instant::now(),
+        }
+    }
+
+    fn add(&mut self, bytes: Option<u64>) {
+        self.rows += u64::from(bytes.is_some());
+        self.bytes += bytes.unwrap_or(0);
+    }
+
+    /// Whether there is enough for a cleaning, compared to what it costs.
+    fn is_due(&self) -> bool {
+        let many = MANY_BYTES.max(self.pages * DEFAULT_PAGE_SIZE as u64 / 4);
+        self.rows > 0
+            && (self.rows >= self.pages
+                || self.bytes >= many
+                || self.last.elapsed() >= LONGEST_WAIT)
+    }
+}
+
 /// Persistent four-table `fdb` storage for [`Shelf`].
 pub struct MailboxDisk {
     db: Arc<Database>,
@@ -214,7 +266,10 @@ pub struct MailboxDisk {
     spaces: TableIds,
     pieces: TableIds,
     done: TableIds,
+    /// Of `accounts`, `spaces`, `pieces` and `done`.
+    garbage: [Garbage; 4],
     commits_since_checkpoint: u64,
+    bytes_since_checkpoint: u64,
     total_commits: u64,
     total_ops_committed: u64,
 }
@@ -304,7 +359,9 @@ impl MailboxDisk {
             spaces,
             pieces,
             done,
+            garbage: [(); 4].map(|()| Garbage::unknown()),
             commits_since_checkpoint: 0,
+            bytes_since_checkpoint: 0,
             total_commits: 0,
             total_ops_committed: 0,
         })
@@ -374,39 +431,45 @@ impl MailboxDisk {
             return Ok(false);
         }
         let mut txn = self.db.begin_owned_txn();
+        // Of a row that was replaced or deleted, so many bytes are garbage.
+        let mut garbage = [const { Vec::new() }; 4];
+        let [of_accounts, of_spaces, of_pieces, of_done] = &mut garbage;
+        let mut put_bytes = 0;
         for op in ops {
             match op {
                 DiskOp::PutAccount(rec) => {
                     let key = [Value::VarBytes(rec.key.0.to_vec())];
                     let row = encode_account_row(rec);
-                    upsert_row(&mut txn, self.accounts, &key, row)?;
+                    of_accounts.push(upsert_row(&mut txn, self.accounts, &key, row)?);
                 }
                 DiskOp::DeleteAccount(acct_key) => {
                     let key = [Value::VarBytes(acct_key.0.to_vec())];
-                    delete_row(&mut txn, self.accounts, &key)?;
+                    of_accounts.push(delete_row(&mut txn, self.accounts, &key, None)?);
                 }
                 DiskOp::PutSpace(rec) => {
                     let key = [Value::VarBytes(rec.tag.0.to_vec())];
                     let row = encode_space_row(rec);
-                    upsert_row(&mut txn, self.spaces, &key, row)?;
+                    of_spaces.push(upsert_row(&mut txn, self.spaces, &key, row)?);
                 }
                 DiskOp::DeleteSpace(tag) => {
                     let key = [Value::VarBytes(tag.0.to_vec())];
-                    delete_row(&mut txn, self.spaces, &key)?;
+                    of_spaces.push(delete_row(&mut txn, self.spaces, &key, None)?);
                 }
                 DiskOp::PutPiece(rec, bytes) => {
                     let key = piece_key_values(rec.tag, rec.stream, rec.number, rec.sender);
                     let row = encode_piece_row(rec, bytes);
-                    upsert_row(&mut txn, self.pieces, &key, row)?;
+                    of_pieces.push(upsert_row(&mut txn, self.pieces, &key, row)?);
+                    put_bytes += bytes.len() as u64;
                 }
                 DiskOp::PutDone(rec) => {
                     let key = done_key_values(rec.tag, rec.device);
                     let mut row = key.to_vec();
                     row.push(Value::UInt64(rec.position));
-                    upsert_row(&mut txn, self.done, &key, row)?;
+                    of_done.push(upsert_row(&mut txn, self.done, &key, row)?);
                 }
                 DiskOp::DeleteDone { tag, device } => {
-                    delete_row(&mut txn, self.done, &done_key_values(*tag, *device))?;
+                    let key = done_key_values(*tag, *device);
+                    of_done.push(delete_row(&mut txn, self.done, &key, None)?);
                 }
                 DiskOp::DeletePiece {
                     tag,
@@ -415,20 +478,65 @@ impl MailboxDisk {
                     sender,
                 } => {
                     let key = piece_key_values(*tag, *stream, *number, *sender);
-                    delete_row(&mut txn, self.pieces, &key)?;
+                    let size = Some(PIECE_SIZE);
+                    of_pieces.push(delete_row(&mut txn, self.pieces, &key, size)?);
                 }
             }
         }
         txn.commit()?;
+        for (table, rows) in self.garbage.iter_mut().zip(garbage) {
+            rows.into_iter().for_each(|bytes| table.add(bytes));
+        }
         self.commits_since_checkpoint += 1;
+        self.bytes_since_checkpoint += put_bytes;
         self.total_commits += 1;
         self.total_ops_committed += ops.len() as u64;
         Ok(true)
     }
 
-    /// Run an `fdb` checkpoint when `threshold > 0` and enough commits have accumulated.
+    /// Whether [`MailboxDisk::clean_step`] has something to do.
+    pub fn wants_cleaning(&self) -> bool {
+        let mut tables = self.garbage.iter();
+        tables.any(|table| table.cleaned.is_some() || table.is_due())
+    }
+
+    /// Clean a few pages of a table where enough was deleted, so that fdb can use the room again.
+    pub fn clean_step(&mut self) -> Result<(), DiskError> {
+        let tables = [self.accounts, self.spaces, self.pieces, self.done];
+        for (ids, garbage) in tables.into_iter().zip(&mut self.garbage) {
+            if garbage.cleaned.is_none() {
+                if !garbage.is_due() {
+                    continue;
+                }
+                garbage.cleaned = Some(0);
+                // What comes from here on counts for the next one.
+                (garbage.rows, garbage.bytes) = (0, 0);
+                garbage.last = Instant::now();
+            }
+            let step = match self.db.vacuum_step(ids.table, STEP_PAGES) {
+                Ok(step) => step,
+                Err(err) => {
+                    // Not again at once, but with the next row that is deleted.
+                    garbage.cleaned = None;
+                    return Err(err.into());
+                }
+            };
+            let left = (step.stats.pages_scanned).saturating_sub(step.stats.pages_freed);
+            let cleaned = garbage.cleaned.unwrap_or(0) + left as u64;
+            garbage.cleaned = (!step.done).then_some(cleaned);
+            if step.done {
+                garbage.pages = cleaned;
+            }
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    /// Run an `fdb` checkpoint when `threshold > 0` and enough commits or bytes have accumulated.
     pub fn maybe_checkpoint(&mut self, threshold: u64) -> Result<bool, DiskError> {
-        if threshold == 0 || self.commits_since_checkpoint < threshold {
+        let is_enough = self.commits_since_checkpoint >= threshold
+            || self.bytes_since_checkpoint >= MAX_LOG_BYTES;
+        if threshold == 0 || !is_enough {
             return Ok(false);
         }
         self.checkpoint()?;
@@ -439,6 +547,7 @@ impl MailboxDisk {
     pub fn checkpoint(&mut self) -> Result<(), DiskError> {
         let _ = self.db.checkpoint()?;
         self.commits_since_checkpoint = 0;
+        self.bytes_since_checkpoint = 0;
         Ok(())
     }
 
@@ -515,30 +624,42 @@ fn find_row_id(
     Ok(None)
 }
 
+/// Returns `Some` if the row was there already. The contents of a piece are never replaced.
 fn upsert_row(
     txn: &mut fdb::OwnedTransaction,
     ids: TableIds,
     key: &[Value],
     row: Vec<Value>,
-) -> Result<(), DiskError> {
+) -> Result<Option<u64>, DiskError> {
     if let Some(row_id) = find_row_id(txn, ids, key)? {
         let updates: Vec<(usize, Value)> = row.into_iter().enumerate().skip(key.len()).collect();
         txn.update(ids.table, row_id, &updates)?;
+        Ok(Some(0))
     } else {
         txn.insert(ids.table, row)?;
+        Ok(None)
     }
-    Ok(())
 }
 
+/// Returns how large the contents were, which is in the column `size`, or `None` without such a row.
 fn delete_row(
     txn: &mut fdb::OwnedTransaction,
     ids: TableIds,
     key: &[Value],
-) -> Result<(), DiskError> {
-    if let Some(row_id) = find_row_id(txn, ids, key)? {
-        txn.delete(ids.table, row_id)?;
-    }
-    Ok(())
+    size: Option<usize>,
+) -> Result<Option<u64>, DiskError> {
+    let Some(row_id) = find_row_id(txn, ids, key)? else {
+        return Ok(None);
+    };
+    let row = match size {
+        Some(column) => txn.get_projected(ids.table, row_id, Some(&[column]))?,
+        None => None,
+    };
+    txn.delete(ids.table, row_id)?;
+    Ok(Some(match row.as_ref().map(|row| &row.values[..]) {
+        Some([Value::UInt64(size)]) => *size,
+        _ => 0,
+    }))
 }
 
 fn piece_key_values(
@@ -941,6 +1062,54 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Otherwise the server would be busy with it forever.
+    #[test]
+    fn cleaning_comes_to_an_end() {
+        let dir = fresh_dir("cleaning");
+        let mut disk = MailboxDisk::open(&dir).unwrap();
+        let rest = |disk: &mut MailboxDisk| {
+            let mut steps = 0;
+            while disk.wants_cleaning() {
+                disk.clean_step().unwrap();
+                steps += 1;
+                assert!(steps < 1_000);
+            }
+            steps
+        };
+        assert!(rest(&mut disk) > 0, "nobody knows what was left");
+        let device = ConnectionSecret::from_seed([2; 32]).public();
+        let tag = SpaceTag([1; 32]);
+        let piece = |number| PieceRecord {
+            tag,
+            stream: StreamRef::numbered(StreamId::derive(tag, "env", &[1])),
+            number,
+            sender: device,
+            size: 1_000,
+            hash: [0; 32],
+            stored_at_ms: 1,
+            insert_seq: number,
+            position: number,
+        };
+        let put = (1..=2_000).map(|n| DiskOp::PutPiece(piece(n), vec![1; 1_000]));
+        disk.commit_ops(&put.collect::<Vec<_>>()).unwrap();
+        assert_eq!(rest(&mut disk), 0, "nothing was deleted");
+
+        let delete = |number| DiskOp::DeletePiece {
+            tag,
+            stream: piece(number).stream,
+            number,
+            sender: device,
+        };
+        disk.commit_ops(&(1..=1_999).map(delete).collect::<Vec<_>>())
+            .unwrap();
+        assert!(rest(&mut disk) > 0);
+        // There is not much left to look at, so a single row is worth it again.
+        disk.commit_ops(&[delete(2_000)]).unwrap();
+        assert!(rest(&mut disk) > 0);
+        drop(disk);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

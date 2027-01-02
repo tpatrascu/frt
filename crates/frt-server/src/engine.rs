@@ -856,8 +856,8 @@ fn run_writer_loop(
     loop {
         let first = match deferred.pop_front() {
             Some(cmd) => Some(cmd),
-            // Nobody has to wait for anything, so there is time to delete more.
-            None if shelf.has_leftovers() => match rx.try_recv() {
+            // Nobody has to wait for anything, so there is time to delete more and to clean.
+            None if shelf.has_leftovers() || disk.wants_cleaning() => match rx.try_recv() {
                 Ok(cmd) => Some(cmd),
                 Err(mpsc::error::TryRecvError::Empty) => None,
                 Err(mpsc::error::TryRecvError::Disconnected) => break,
@@ -1146,6 +1146,8 @@ fn run_writer_loop(
                     sink.on_news(notice);
                 }
 
+                // Also while there is always somebody who waits, or the files would only grow.
+                let _ = disk.clean_step();
                 // Periodically checkpoint fdb to bound WAL recovery time.
                 let _ = disk.maybe_checkpoint(checkpoint_every_commits);
             }
