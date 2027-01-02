@@ -20,12 +20,14 @@
 //! EOF           no trailing bytes allowed
 //! ```
 
+use frt_sync::contact::Address;
 use frt_sync::names::Name;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -223,12 +225,18 @@ pub fn validate_state(state: &BrokerState) -> Result<(), StateError> {
         ));
     }
 
-    if let Some(entered) = &state.network.entered
-        && entered.parse::<std::net::SocketAddr>().is_err()
-    {
-        return Err(StateError::InvalidState(format!(
-            "{entered:?} is not an IP address with a port"
-        )));
+    // The sync service refuses to begin with any other address, and nobody could use one.
+    if let Some(entered) = &state.network.entered {
+        let Ok(address) = entered.parse::<SocketAddr>() else {
+            return Err(StateError::InvalidState(format!(
+                "{entered:?} is not an IP address with a port"
+            )));
+        };
+        if Address::new(address.ip(), address.port()).is_none() {
+            return Err(StateError::InvalidState(format!(
+                "nobody else can reach {entered}"
+            )));
+        }
     }
 
     // Names: as others may see them, and one for each person.
@@ -1220,6 +1228,29 @@ fn unlink_if_exists(dir_fd: RawFd, name: &CStr) -> Result<bool, StateError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_address_that_others_can_reach_is_saved() {
+        let with = |address: &str| {
+            let mut state = empty_broker_state();
+            state.network.entered = Some(address.into());
+            validate_state(&state)
+        };
+        for address in ["203.0.113.9:4000", "192.168.1.4:1", "[2001:db8::1]:4000"] {
+            with(address).unwrap();
+        }
+        // The sync service would end with each of them, and start again forever.
+        for address in [
+            "127.0.0.1:4000",
+            "203.0.113.9:0",
+            "0.0.0.0:4000",
+            "[::1]:4000",
+            "224.0.0.1:4000",
+            "router:4000",
+        ] {
+            assert!(with(address).is_err(), "{address}");
+        }
+    }
 
     #[test]
     fn owned_broker_fds_have_cloexec_set() {

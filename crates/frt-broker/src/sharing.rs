@@ -18,6 +18,7 @@ use frt_box::Request;
 use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::sync::{Decision, Member};
+use frt_sync::contact::Address;
 use frt_sync::crypto::{ConnectionKey, DeviceSecret, PersonKey, SpaceTag};
 use frt_sync::decide::Wish;
 use frt_sync::identity::{INVITATION_SECS, Invitation};
@@ -509,6 +510,10 @@ impl Manager {
         announce: bool,
         entered: Option<SocketAddr>,
     ) -> io::Result<()> {
+        if entered.is_some_and(|it| Address::new(it.ip(), it.port()).is_none()) {
+            let text = "Nobody else can reach this address";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        }
         let network = NetworkRecord {
             announce,
             entered: entered.map(|address| address.to_string()),
