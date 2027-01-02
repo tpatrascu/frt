@@ -1,14 +1,14 @@
 # Remediation state of all audits
 
-Kept by the remediation itself, and not part of its commits. Order: severity, then the age of the audited commit. Worktree: `.claude/worktrees/audit-fix-all` (deleted, create it again). Build cache: `~/.cache/audit-target/frt`. Work files: `/var/tmp/frt-fix`.
+Kept by the remediation itself, and not part of its commits. Order: severity, then the age of the audited commit. Worktree: `.claude/worktrees/audit-fix-all`. Build cache: `~/.cache/audit-target/frt`. Work files: `/var/tmp/frt-fix`.
 
 `VERIFIED` means: committed, the whole suite of the batch has passed, and it is on `main`.
 
 | Severity | PENDING | IN_PROGRESS | IMPLEMENTED | TARGET_VERIFIED | VERIFIED | ALREADY_RESOLVED | INVALID | BLOCKED | DEFERRED |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
-| High | 20 | 0 | 0 | 0 | 47 | 43 | 0 | 0 | 0 |
-| Medium | 343 | 0 | 0 | 0 | 14 | 93 | 0 | 0 | 0 |
+| High | 9 | 0 | 0 | 11 | 47 | 43 | 0 | 0 | 0 |
+| Medium | 342 | 0 | 0 | 1 | 14 | 93 | 0 | 0 | 0 |
 | Low | 364 | 0 | 0 | 0 | 4 | 62 | 0 | 0 | 0 |
 
 ## Batches
@@ -18,26 +18,43 @@ Kept by the remediation itself, and not part of its commits. Order: severity, th
 | 1 | 12 fixes of the specification, and the home that has lost entries. Begun oldest first, before the order changed to severity | passed | yes |
 | 2, 3, 4 | High findings of IPC, broker, sync, UI, shell and simulator | passed | yes |
 | 5 | 8 High findings: ded3cbc F-003, fea2391 F-001, 883bbad F-002, 1b85cdf F-001 and F-002 (F-002 is open again), 67ab1ae F-001, c55e9b7 F-001, 321f4fd F-001 | passed | yes |
+| 6 | 11 High rows for 10 problems: 64e2a74 F-011, 82c692c F-001 to F-003, 1b85cdf F-002 with 0a2328e F-001, 4a9e226 F-001, 479229b F-001, 98fda43 F-001, 0aede16 F-002 and F-003 (only the plan). With them 5ac76a0 F-001 (Medium), and `b553f19`: a space that has its yes does not ask out of turn | not complete yet | yes, `27e53f3` |
 
-The suite ran on `343a8d3`, which is `main` since 2027-01-02: 115 test programs, clippy, fmt, and 3,000 random runs of `--test net` in memory (seed 8150203). Three programs failed while several ran at once and passed alone: `frt-store` `hostile` (measures time), `frt-cli` `broken` and `random` (they share a folder). `frt-app-macros` ran through cargo.
+**Batch 6** is on `main` since 2027-01-02 on the wish of the user, before its suite was complete. The first run on `27e53f3` stopped after 37 of the 108 programs of its first part: 36 passed, and `frt-app-macros` only runs through cargo. So its rows stay `TARGET_VERIFIED` until a whole run has passed.
+
+**Batches 1 to 5:** the suite ran on `343a8d3`, which is `main` since 2027-01-02: 115 test programs, clippy, fmt, and 3,000 random runs of `--test net` in memory (seed 8150203). Three programs failed while several ran at once and passed alone: `frt-store` `hostile` (measures time), `frt-cli` `broken` and `random` (they share a folder). `frt-app-macros` ran through cargo.
 
 Not run: the long random runs (only the user starts them), `frt-shell tests/desk.rs` (needs a real desktop), and the tests that are marked as ignored.
 
 Scope, from the user on 2027-01-01: finish all Critical and High findings. Medium and Low stay open.
 
-**PAUSED** on the wish of the user.
+**Going on** since 2027-01-02 on the wish of the user ("audit-fix-all in new workspace"), branch `worktree-audit-fix-all` from `ce5845b`. Scope as before. Batch 6: the findings of UI, store, IPC, devices and status, 98fda43 F-001 and the plan of the server. Batch 7: the rest of the server.
 
 On 2027-01-02, 66 commits from `82c692c` to `dfeb65f` were audited (`8e0a83c`), among them all corrections of batches 1 to 5. This list has their 86 findings, and the old rows are corrected after them. A row that is `VERIFIED` and says **Left** is corrected, but not completely. The named finding describes the rest.
 
-Still open, all High. These are 20 rows for 19 problems:
+Still open, all High, and all in the server. These are 9 rows for 8 problems, for batch 7:
 
-| Area | Findings |
+| Findings | Problem |
 | --- | --- |
-| Server | bc42a75 F-001 and F-003 to F-008, d54b1a4 F-001 and F-002 (F-002 together with bc42a75 F-003), 98fda43 F-001 (together with bc42a75 F-007) |
-| Plan of the server | 0aede16 F-002 and F-003 (only `server_o1_plan.md`) |
-| Store and IPC | 64e2a74 F-011 (the rows of a removed device), 1b85cdf F-002 with 0a2328e F-001 (the same problem), 4a9e226 F-001 |
-| UI | 479229b F-001 |
-| Devices and status | 82c692c F-001 to F-003 |
+| bc42a75 F-003 with d54b1a4 F-002 | All stored payloads are in memory |
+| d54b1a4 F-001 | One member can wedge a space with protected pieces |
+| bc42a75 F-001 | Deleted pieces never free disk space |
+| bc42a75 F-004 | A failed commit is silent |
+| bc42a75 F-005, F-006, F-008 | Limits for answers that nobody reads, unfinished requests, and traffic |
+| bc42a75 F-007 | One account at its limit for connections locks out devices of others. `fd2b7c6` does not correct this: a connection still needs room in every account that lists its key |
+
+**Waits for the user:** D11 and D12 of `plans/server_o1_plan.md` are proposals. They have to be accepted before phase C. 0aede16 F-002 and F-003 are corrected only in the plan until phases C and D are built.
+
+### Found during batch 6, in no audit yet
+
+These have no ID, and are not in the numbers above.
+
+| Problem | Known so far |
+| --- | --- |
+| `frt-net` `node::tests::messages_arrive_complete_and_in_order_or_not_at_all` fails with "not in order" under load | 28 of 42 runs with 14 at once, and 24 of 42 on `ce5845b`, so it is older than batch 6. Nobody has looked yet whether the test is wrong (a connection that was replaced without `Lost`), or the node delivers twice or out of order |
+| A removed device can stay at "Asking" and never hear of its removal | If it was removed before the others knew its connection key, and it asks for another invitation of the same host. The host closes the connection of a stranger without a word (`crates/frt-net/src/links.rs`, `on_request` and `is_invited`). It does not get in. Older behavior, Low or Medium |
+| Removing a lost computer does not name databases whose spaces are unknown | If `<home>/broker/spaces` is damaged (`is_unknown`), `remove_own_device` says nothing about them. Left open on purpose while correcting 82c692c F-001 |
+| `frt-store` `serve_tests::many_large_snapshots_arrive_at_once` fails under load with `TooLarge` | 4 of 84 runs, also on `ce5845b`. Each open snapshot reserves 4 MiB, so the last of 55 does not fit |
 
 ## Findings
 
@@ -91,7 +108,7 @@ Still open, all High. These are 20 rows for 19 problems:
 | 64e2a74:F-008 | High | ALREADY_RESOLVED | A device that has just joined cannot help one that is further behind |  | The audit says so under "At HEAD", not checked again |
 | 64e2a74:F-009 | High | ALREADY_RESOLVED | A lost answer to an invitation locks the device out for good |  | The audit says so under "At HEAD", not checked again |
 | 64e2a74:F-010 | High | ALREADY_RESOLVED | A joining device trusts the rows and the member list of the donor |  | `3a85af3`, after the audit: a copy must be the state that the home has signed. Has a test |
-| 64e2a74:F-011 | High | PENDING | A removed device never deletes its copy |  | Only the key is done. The rows stay until the user leaves the space (crates/frt-store/src/sync.rs:1604-1617), see dfeb65f:F-001 |
+| 64e2a74:F-011 | High | TARGET_VERIFIED | A removed device never deletes its copy | crates/frt-broker/src/sharing.rs, crates/frt-broker/src/spaces.rs, crates/frt-broker/src/status.rs, crates/frt-broker/tests/sync.rs, crates/frt-shell/src/sharing.rs, crates/frt-shell/src/words.rs, crates/frt-shell/tests/sharing.rs, crates/frt-sim/src/net.rs, crates/frt-sim/src/net_memory.rs, crates/frt-store/src/sync.rs, crates/frt-store/tests/joining.rs, crates/frt-store/tests/two_stores.rs, specs/frt_sync.md | `0bd4541`: frt-store joining and two_stores, frt-broker sync and lib, frt-shell lib and sharing, frt-sim net tests, 1,500 random runs in memory and 40 with real stores, clippy |
 | 926696b:F-001 | High | VERIFIED | The random runs leave out removed devices, other owners and writes during a join | crates/frt-sim/src/files.rs, crates/frt-sim/src/shorten.rs, crates/frt-sim/src/world.rs | `0c70dce`: world::tests (2,000 random runs in memory, 10 with fdb, all fixed seeds). **Left:** 0c70dce:F-001 |
 | 926696b:F-002 | High | ALREADY_RESOLVED | The simulator hides that new keys are lost when the home restarts |  | The audit says so under "At HEAD", not checked again |
 | 431d5b9:F-001 | High | VERIFIED | The benchmark for single batches measures 20 batches, not 10,000 | crates/frt-sim/examples/times.rs, plans/sync_y2_results.md, plans/sync_y3_results.md, specs/frt_sync.md | `7f00ec2`: times absent-single: 2,212 to 2,541 entries/s in three runs; asserts one batch per entry |
@@ -118,11 +135,11 @@ Still open, all High. These are 20 rows for 19 problems:
 | 80a0a79:F-001 | High | VERIFIED | A flooding app can hold the loop and avoid being frozen | crates/frt-broker/src/serve.rs, crates/frt-broker/src/serve/sync.rs, crates/frt-broker/tests/state_and_grants.rs | `3288941`: test an_app_that_floods_its_channel_holds_up_nobody |
 | 275c362:F-002 | High | ALREADY_RESOLVED | Unfinished live jobs keep the database locked after closing |  | The audit says so under "At HEAD", not checked again |
 | 0aede16:F-001 | High | ALREADY_RESOLVED | A returning device believes the copy of any partner |  | `0322483`, after the audit: the plan asks for the signed state |
-| 0aede16:F-002 | High | PENDING | The mailbox server could read names, person keys and addresses |  |  |
-| 0aede16:F-003 | High | PENDING | An invited device cannot use the relay it needs to join |  |  |
+| 0aede16:F-002 | High | TARGET_VERIFIED | The mailbox server could read names, person keys and addresses | plans/server_o1_plan.md, plans/server_o1_results.md, specs/frt_server.md | `27e53f3`: plan only: read against iroh-relay 1.7.0 (AccessControl, auth_token) and frt-sync, all links checked. Phases C and D are not built, D11 and D12 wait for the user |
+| 0aede16:F-003 | High | TARGET_VERIFIED | An invited device cannot use the relay it needs to join | plans/server_o1_plan.md, plans/server_o1_results.md, specs/frt_server.md | `27e53f3`: plan only: read against iroh-relay 1.7.0 (AccessControl, auth_token) and frt-sync, all links checked. Phases C and D are not built, D11 and D12 wait for the user |
 | 5a9e716:F-001 | High | VERIFIED | Every extra database channel gives an app another 16 MiB | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/store_host.rs, crates/frt-ipc/src/lib.rs, crates/frt-ipc/src/region.rs, crates/frt-store/src/client.rs, crates/frt-store/src/regions.rs, crates/frt-store/src/serve.rs, crates/frt-store/src/serve_tests.rs, specs/frt_ipc.md, specs/frt_store.md | `4a9e226`: frt-ipc region tests 7, frt-store serve_tests 14, frt-broker store_host 2. **Left:** 4a9e226:F-001 (High), 4a9e226:F-002 |
 | 1b85cdf:F-001 | High | VERIFIED | `NewX::new` stores the wrong value for a column named `value` | crates/frt-app-macros/src/schema.rs, crates/frt-app/tests/names.sql, crates/frt-app/tests/queries.rs | `4ac12f7`: frt-app queries 11 pass, frt-app-macros 14 pass |
-| 1b85cdf:F-002 | High | PENDING | Read, SQL, then delete needs an update right nobody lists | crates/frt-store/src/batch.rs, crates/frt-store/src/write_tests.rs, plans/app_a2_results.md, specs/frt_app.md | `0a2328e` is not enough: with an SQL statement in between, the command still gets `Denied` (crates/frt-store/src/batch.rs:364), tried with a test. The same as 0a2328e:F-001 |
+| 1b85cdf:F-002 | High | TARGET_VERIFIED | Read, SQL, then delete needs an update right nobody lists | crates/frt-store/src/batch.rs, crates/frt-store/src/statement_tests.rs, crates/frt-store/src/writer.rs | `bebdb9d`: statement_tests a_check_before_a_statement_needs_no_right_to_update, which fails without the fix, 78 tests of writing, statements and regions pass |
 | 67ab1ae:F-001 | High | VERIFIED | A resent batch answered with Busy can be saved twice | crates/frt-app/src/remote.rs, crates/frt-app/tests/remote.rs | `6b983c7`: frt-app remote 13, in_process 17 pass |
 | d54b1a4:F-001 | High | PENDING | One member can wedge a space with protected pieces or streams |  |  |
 | d54b1a4:F-002 | High | PENDING | Shelf holds every stored payload in memory |  |  |
@@ -152,14 +169,14 @@ Still open, all High. These are 20 rows for 19 problems:
 | ded3cbc:F-003 | High | VERIFIED | Closing the store during deletion leaves rows behind forever | crates/frt-store/src/outside.rs, crates/frt-store/tests/joining.rs | `16882b0`: frt-store joining 20 pass, lib tests pass |
 | c55e9b7:F-001 | High | VERIFIED | Installing fails after yes if a window layout was saved meanwhile | crates/frt-broker/src/bin/frt-b4-shell.rs, crates/frt-broker/src/install.rs, crates/frt-broker/src/offer.rs, crates/frt-broker/src/page.rs, crates/frt-broker/tests/shell.rs | `b58a8c3`: frt-broker shell 10 pass, b3 offer/update 4 pass; the test fails with 'stale offer' under the old rule |
 | 321f4fd:F-001 | High | VERIFIED | One author whose envelopes are refused holds up the carried changes of all others | crates/frt-sync/src/carry.rs, crates/frt-sync/src/carry_tests.rs, crates/frt-sync/src/exchange.rs, crates/frt-sync/src/limits.rs | `124afc0`: frt-sync carry, exchange, flood, limits, members tests pass; 4 tests fail with the old order |
-| 82c692c:F-001 | High | PENDING | Removing a lost computer reports success although it can still be in a space |  |  |
-| 82c692c:F-002 | High | PENDING | One space whose home is away blocks all other spaces of a new computer |  |  |
-| 82c692c:F-003 | High | PENDING | The home says that everything has arrived although nobody else has it |  |  |
+| 82c692c:F-001 | High | TARGET_VERIFIED | Removing a lost computer reports success although it can still be in a space | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/interfaces/shell.frt, crates/frt-broker/src/devices.rs, crates/frt-broker/src/pairing.rs, crates/frt-broker/src/sharing.rs, crates/frt-broker/src/spaces.rs, crates/frt-broker/src/status.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/sync.rs, crates/frt-shell/src/words.rs, crates/frt-shell/tests/sharing.rs, crates/frt-store/src/sync.rs, specs/frt_sync.md | `0ff5a82`: frt-broker devices, spaces, status, all of sync (new: a_lost_computer_does_not_get_in_when_the_home_returns), frt-store two_stores and joining, frt-shell lib and sharing, clippy |
+| 82c692c:F-002 | High | TARGET_VERIFIED | One space whose home is away blocks all other spaces of a new computer | crates/frt-net/src/links.rs, crates/frt-net/src/links_tests.rs | `d232d8a`: links_tests a_space_that_waits_for_its_home_does_not_keep_the_others_away, all 106 tests of frt-net pass |
+| 82c692c:F-003 | High | TARGET_VERIFIED | The home says that everything has arrived although nobody else has it | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/interfaces/shell.frt, crates/frt-broker/src/devices.rs, crates/frt-broker/src/status.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/sync.rs, crates/frt-net/src/links.rs, crates/frt-net/src/links_tests.rs, crates/frt-net/src/news.rs, crates/frt-net/src/service_tests.rs, crates/frt-shell/src/words.rs, crates/frt-shell/tests/sharing.rs, crates/frt-sim/examples/times.rs, crates/frt-sim/src/device.rs, crates/frt-sim/src/hostile.rs, crates/frt-sim/src/links.rs, crates/frt-sim/src/net.rs, crates/frt-sim/src/net_hostile.rs, crates/frt-sim/src/net_memory.rs, crates/frt-sim/src/net_store.rs, crates/frt-sim/src/run.rs, crates/frt-sim/src/world.rs, crates/frt-store/src/sync.rs, crates/frt-store/tests/stores/mod.rs, crates/frt-store/tests/two_stores.rs, crates/frt-sync/src/exchange.rs, crates/frt-sync/src/exchange_tests.rs, crates/frt-sync/src/join.rs, crates/frt-sync/src/message.rs, crates/frt-sync/src/ordered.rs, crates/frt-sync/src/tx.rs, crates/frt-sync/src/tx_fdb.rs, crates/frt-sync/src/tx_tests.rs, specs/frt_sync.md | `a531a25`: frt-sync lib, frt-store two_stores, joining, same_as_store, idle, frt-broker status, devices, sync, frt-shell lib and sharing, frt-test two_devices, all frt-sim tests, 3,000 random runs in memory (seeds 901100 to 904099), 40 with real stores. `94174b3`: the home asks who has its changes, because nobody answered a message without news (random run with seed 920838) |
 | fea2391:F-001 | High | VERIFIED | The third way of installing does not work: the server cannot start with a relative folder | crates/frt-server/src/main.rs, crates/frt-server/tests/operation.rs | `60df082`: frt-server operation: the_program_alone_works_in_the_current_folder, a_new_server pass |
-| 98fda43:F-001 | High | PENDING | Any account can end the connections of devices of another account |  |  |
-| 479229b:F-001 | High | PENDING | A hidden list redirects clicks to another element or drops them |  |  |
-| 4a9e226:F-001 | High | PENDING | Reused regions grow the pool far past 64 MiB without a check |  |  |
-| 0a2328e:F-001 | High | PENDING | Read, SQL, then delete is still always denied in an installed app |  | The same as 1b85cdf:F-002 |
+| 98fda43:F-001 | High | TARGET_VERIFIED | Any account can end the connections of devices of another account | crates/frt-box/src/feed.rs, crates/frt-box/src/lib.rs, crates/frt-box/src/shelf.rs, crates/frt-box/tests/random_shelf.rs, crates/frt-server/src/engine.rs, crates/frt-server/src/node.rs, crates/frt-server/tests/server_protocol.rs, plans/server_o1_results.md | `fd2b7c6`: frt-box and frt-server, all tests (new: another_account_cannot_end_the_connections_of_a_team, which fails without the fix), clippy |
+| 479229b:F-001 | High | TARGET_VERIFIED | A hidden list redirects clicks to another element or drops them | crates/frt-ui/src/layer.rs, crates/frt-ui/src/list.rs, crates/frt-ui/tests/toolkit.rs | `8707ee2`: toolkit clicks_do_not_reach_the_rows_of_a_hidden_list, 11 tests of clicks, lists and hidden elements pass |
+| 4a9e226:F-001 | High | TARGET_VERIFIED | Reused regions grow the pool far past 64 MiB without a check | crates/frt-ipc/src/region.rs | `73cea0c`: region tests 8 pass, with kept_regions_cannot_grow_beyond_the_limit, which fails without the fix |
+| 0a2328e:F-001 | High | TARGET_VERIFIED | Read, SQL, then delete is still always denied in an installed app | crates/frt-store/src/batch.rs, crates/frt-store/src/statement_tests.rs, crates/frt-store/src/writer.rs | `bebdb9d`: statement_tests a_check_before_a_statement_needs_no_right_to_update, which fails without the fix, 78 tests of writing, statements and regions pass |
 | 3719d76:F-005 | Medium | ALREADY_RESOLVED | Nothing signs a receipt, so the sync service can invent it |  | See "At HEAD" in the audit |
 | 3719d76:F-006 | Medium | VERIFIED | A new device trusts the copy of any member | specs/frt_design_v1.md | The code already compares the copy with the signed state (crates/frt-sync/src/join.rs:761). The design now says so. `19ab496` |
 | 3719d76:F-007 | Medium | VERIFIED | One counter for ordered and merged changes makes false gaps | specs/frt_sync.md, specs/frt_design_v1.md | Separate counts for ordered and merged changes (Y5). `c4d801c`, all links checked |
@@ -548,7 +565,7 @@ Still open, all High. These are 20 rows for 19 problems:
 | 3a85af3:F-001 | Medium | PENDING | The check against rows of other spaces is no longer tested |  |  |
 | 0322483:F-001 | Medium | PENDING | Honest copies differ from the signed state, because receipts arrive at different times |  |  |
 | 0322483:F-002 | Medium | PENDING | The rows of a wrong copy are visible before it is refused |  |  |
-| 5ac76a0:F-001 | Medium | PENDING | "A removed device never deletes its copy" is called fixed, but only half of it is |  |  |
+| 5ac76a0:F-001 | Medium | TARGET_VERIFIED | "A removed device never deletes its copy" is called fixed, but only half of it is | crates/frt-store/src/sync.rs, crates/frt-store/tests/joining.rs, crates/frt-store/tests/two_stores.rs, specs/frt_sync.md | `0bd4541`, the same fix as 64e2a74:F-011: the store deletes its copy when it takes the notice. frt-store joining a_device_that_was_removed_deletes_its_copy and deleting_goes_on_after_the_store_was_closed, two_stores a_removed_device_learns_nothing_more |
 | 321f4fd:F-002 | Medium | PENDING | Repeating a real envelope uses up the share of its author |  |  |
 | 321f4fd:F-003 | Medium | PENDING | A removal destroys the carried changes that come in the same message |  |  |
 | 321f4fd:F-004 | Medium | PENDING | Many small changes take seconds, although their author would need one message |  |  |
