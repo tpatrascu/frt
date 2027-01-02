@@ -37,9 +37,14 @@ const MAX_FAIR_PACE_WAIT: Duration = Duration::from_millis(250);
 /// The largest request that belongs to no account yet. The list of the largest space fits.
 const MOST_OF_STRANGER: usize = 256 * 1024;
 
-/// So much can come on a connection before the server reads it, and as much can be on its way back.
-/// On a connection with a round trip of 200 ms, that is enough for 20 MB per second.
-const WINDOW: u32 = 4 << 20;
+/// So much can be on its way to a device. With a round trip of 200 ms, that is enough for 20 MB per
+/// second.
+const SEND_WINDOW: u64 = 4 << 20;
+
+/// So much can come of a single request before the server reads it. A connection has room for twice
+/// that of all its calls. Otherwise, those that wait for memory could stop the one that has it: the
+/// device hears that there is room again only when an eighth of it is free.
+const STREAM_WINDOW: u32 = 512 * 1024;
 
 /// The largest answer to a `List`.
 const LIST_BYTES: u64 = (MAX_LIST_STREAMS * size_of::<StreamRange>()) as u64;
@@ -205,7 +210,8 @@ pub async fn bind_endpoint(
         .max_concurrent_uni_streams(VarInt::from_u32(4))
         // Until the device has shown that it is on a list.
         .receive_window(VarInt::from_u32(MOST_OF_STRANGER as u32))
-        .send_window(u64::from(WINDOW))
+        .stream_receive_window(VarInt::from_u32(STREAM_WINDOW))
+        .send_window(SEND_WINDOW)
         .build();
 
     let endpoint = Endpoint::builder(presets::Minimal)
@@ -368,7 +374,8 @@ async fn handle_connection(
     loop {
         if is_stranger && calls.is_registered() {
             is_stranger = false;
-            conn.set_receive_window(VarInt::from_u32(WINDOW));
+            let streams = calls.fair.config().max_concurrent_bidi_streams;
+            conn.set_receive_window(VarInt::from_u32(streams.saturating_mul(2 * STREAM_WINDOW)));
         }
         tokio::select! {
             _ = shutdown.changed() => {

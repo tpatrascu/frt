@@ -63,7 +63,8 @@ pub struct FairUseConfig {
     pub max_total_connections: u32,
     /// Maximum concurrent anonymous/unregistered connections (for `CreateAccount` / `Register`).
     pub max_unregistered_connections: u32,
-    /// Maximum concurrent QUIC bidirectional streams per connection.
+    /// Maximum concurrent QUIC bidirectional streams per connection, so the calls of a device at the
+    /// same time. More would only wait for `max_in_flight_per_account`.
     pub max_concurrent_bidi_streams: u32,
     /// Whoever does not take the answer within this time does not get it. Devices do not wait longer.
     pub longest_call: Duration,
@@ -95,7 +96,7 @@ impl Default for FairUseConfig {
             max_strangers_per_ip: 128,
             max_total_connections: 16_384,
             max_unregistered_connections: 256,
-            max_concurrent_bidi_streams: 32,
+            max_concurrent_bidi_streams: 16,
             longest_call: Duration::from_secs(120),
             memory_for_requests: 128_000_000,
             memory_for_answers: 256_000_000,

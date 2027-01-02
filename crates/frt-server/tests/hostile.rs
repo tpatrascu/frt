@@ -1,5 +1,7 @@
 //! Devices that keep to the protocol, but take no answers and finish no requests.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +23,8 @@ mod program;
 use program::{BUILT, Folder, Server, new_account, settings};
 
 const TAG: SpaceTag = SpaceTag([1; 32]);
+/// So many calls can a connection have at the same time.
+const CALLS: usize = 16;
 /// Far less than the time after which the server gives up a call.
 const SOON: Duration = Duration::from_secs(10);
 
@@ -47,8 +51,14 @@ struct Place {
 
 impl Place {
     fn new(name: &str) -> Self {
+        Self::with(name, "")
+    }
+
+    fn with(name: &str, more_settings: &str) -> Self {
         let folder = Folder::new(name);
         let (settings, port, _) = settings(&folder);
+        let mut file = OpenOptions::new().append(true).open(&settings).unwrap();
+        file.write_all(more_settings.as_bytes()).unwrap();
         let server = Server::start(Path::new(BUILT), &settings);
         let code = new_account(&settings);
         Self {
@@ -141,7 +151,7 @@ async fn answers_that_nobody_reads_block_nobody() {
 
     let mut mallory = place.connect_hostile(1).await;
     let hello = Request::Hello(HelloRequest { tag: TAG });
-    mallory.ask(&hello, 20).await;
+    mallory.ask(&hello, CALLS).await;
     let put = timeout(SOON, bob.put(TAG, stream(), 1, vec![1; 100])).await;
     assert_eq!(put.expect("a teammate waits").unwrap(), PutOutcome::Ok);
     // Nobody could remove Mallory otherwise.
@@ -158,7 +168,9 @@ async fn answers_that_nobody_reads_block_nobody() {
         account_key: AccountSecret::from_seed([seed; 32]).public(),
         contact: None,
     };
-    stranger.ask(&Request::CreateAccount(create(50)), 20).await;
+    stranger
+        .ask(&Request::CreateAccount(create(50)), CALLS)
+        .await;
     let account: AccountKey = create(51).account_key;
     let other = place.connect(4).await;
     let created = timeout(SOON, other.create_account(account, None)).await;
@@ -188,11 +200,11 @@ async fn answers_that_nobody_reads_take_little_memory() {
     let mut connections = Vec::new();
     for _ in 0..4 {
         let mut mallory = place.connect_hostile(1).await;
-        mallory.ask(&get, 30).await;
+        mallory.ask(&get, CALLS).await;
         connections.push(mallory);
     }
     let more = place.memory().saturating_sub(before);
-    println!("{more} bytes more for 120 answers of 12 MB");
+    println!("{more} bytes more for 64 answers of 12 MB");
     assert!(more < 60_000_000, "{more} bytes more");
 
     let get = timeout(SOON, bob.get(TAG, stream(), 1, MAX_GET_BYTES as u32)).await;
@@ -240,7 +252,7 @@ async fn unfinished_requests_take_little_memory() {
         large.resize(4_500_000, 0);
         for bytes in [put.encode(), large] {
             let bytes = Arc::new(bytes);
-            for _ in 0..15 {
+            for _ in 0..CALLS / 2 {
                 let opened = timeout(SOON, hostile.connection.open_bi()).await;
                 let (mut send, recv) = opened.unwrap().unwrap();
                 let bytes = Arc::clone(&bytes);
@@ -257,7 +269,7 @@ async fn unfinished_requests_take_little_memory() {
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
     let more = place.memory().saturating_sub(before);
-    println!("{more} bytes more for 180 requests of 4.5 MB");
+    println!("{more} bytes more for 96 requests of 4.5 MB");
     assert!(more < 60_000_000, "{more} bytes more");
 
     // Everybody else goes on.
@@ -284,5 +296,27 @@ async fn a_device_that_was_removed_hears_it_for_large_pieces_too() {
     assert_eq!(registered.unwrap(), RegisterOutcome::Ok);
     let put = eve.put(TAG, stream(), 1, vec![1; 4_500_000]).await;
     assert_eq!(put.unwrap(), PutOutcome::Ok);
+    place.server.stop();
+}
+
+/// They wait for each other, but what waits must not take the line of what is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn large_pieces_of_one_device_do_not_stop_each_other() {
+    let traffic = "fair_use_bytes_per_sec = 400000000\nfair_use_bytes_burst = 400000000\n";
+    let place = Place::with("parallel", traffic);
+    let bob = Arc::new(place.connect(2).await);
+    let registered = bob.register(place.list(1, TAG, &[1, 2], None)).await;
+    assert_eq!(registered.unwrap(), RegisterOutcome::Ok);
+    let mut tasks = JoinSet::new();
+    for number in 1..=20 {
+        let bob = Arc::clone(&bob);
+        tasks.spawn(async move { bob.put(TAG, stream(), number, vec![1; 4_400_000]).await });
+    }
+    let all = async {
+        while let Some(put) = tasks.join_next().await {
+            assert_eq!(put.unwrap().unwrap(), PutOutcome::Ok);
+        }
+    };
+    timeout(SOON, all).await.expect("they wait for each other");
     place.server.stop();
 }
