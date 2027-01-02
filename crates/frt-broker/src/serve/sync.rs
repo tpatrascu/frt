@@ -9,8 +9,9 @@ use super::*;
 use crate::life::{SyncAction, SyncLife};
 use crate::proto::store_control::Event as StoreEvent;
 use crate::proto::{MemberRecord, NetworkRecord};
+use crate::sharing::WantedList;
 use crate::space_sync;
-use crate::spaces::{self, Directory, Space, SpaceEvent};
+use crate::spaces::{self, Contacted, Directory, Space, SpaceEvent};
 use crate::sync_proto::SyncControlConfigureReply;
 use crate::sync_proto::sync_control::{Call, Event, METHOD_CONFIGURE, Reply};
 
@@ -620,6 +621,26 @@ impl Loop {
             }
             Event::PairHeard { message } => self.pair_says(PairNews::Heard(message), now),
             Event::PairLost => self.pair_says(PairNews::Lost, now),
+            Event::Server {
+                database,
+                space,
+                reachable,
+                known,
+                last_contact_ms,
+                used_bytes,
+            } => {
+                let now = Contacted {
+                    reachable,
+                    known,
+                    last_contact_ms,
+                    used_bytes,
+                };
+                if let Some(sync) = &self.sync
+                    && sync.directory.lock().set_server(database, space, now)
+                {
+                    (sync.directory.log()).tell(SpaceEvent::StateChanged { database, space });
+                }
+            }
             Event::Failed { reason } => eprintln!("frt-broker: sync: {reason}"),
         }
     }
@@ -740,6 +761,7 @@ impl Loop {
                 members,
                 last,
                 invited_until,
+                server: has_server,
                 removed,
             } => {
                 let list = sync.partial.entry((db, space)).or_default();
@@ -763,6 +785,7 @@ impl Loop {
                     name: spaces::name(name.as_deref()),
                     members: list.iter().filter_map(spaces::member).collect(),
                     invited_until,
+                    has_server,
                     removed,
                 };
                 if sync.directory.lock().set(db, space, known) {
@@ -799,6 +822,22 @@ impl Loop {
             }
             StoreEvent::JoinAsked { request } => self.tell(Work::Admit { db, request }),
             StoreEvent::LeaveAsked { request } => self.tell(Work::LetGo { db, request }),
+            StoreEvent::ListWanted {
+                space,
+                id,
+                server,
+                tag,
+                replaces,
+                connections,
+            } => self.tell(Work::SignList(Box::new(WantedList {
+                run,
+                space,
+                id,
+                server,
+                tag,
+                replaces,
+                connections,
+            }))),
             StoreEvent::MessageTaken => {
                 if let Some(life) = self.lives.get_mut(&db) {
                     life.touched(run, now);
@@ -865,6 +904,10 @@ impl Loop {
             sync.greeting.clear();
             sync.needed.clear();
             sync.addresses = None;
+            let lost = sync.directory.lock().servers_lost();
+            for (database, space) in lost {
+                (sync.directory.log()).tell(SpaceEvent::StateChanged { database, space });
+            }
             // The next service does not know whom the last one has talked with.
             let has_begun = |pair: &mut Pair| !matches!(pair.stage, PairStage::Waiting(_));
             let lost = sync.pair.take_if(has_begun);

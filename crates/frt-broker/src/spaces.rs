@@ -53,6 +53,7 @@ pub(crate) struct Space {
     pub name: Option<Name>,
     pub members: Vec<Member>,
     pub invited_until: Option<u64>,
+    pub has_server: bool,
     /// Then the members are the ones from before, and the store deletes its copy.
     pub removed: bool,
 }
@@ -106,8 +107,20 @@ struct Database {
     invited: Vec<Invited>,
     /// What the user has seen of what went wrong in a space.
     seen: BTreeMap<u64, Seen>,
+    /// What the sync service has said about the servers of spaces since it has started.
+    servers: BTreeMap<u64, Contacted>,
     /// Nothing is known until the store has opened.
     is_unknown: bool,
+}
+
+/// What is known of the server of a space.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Contacted {
+    pub reachable: bool,
+    /// The server knows the space.
+    pub known: bool,
+    pub last_contact_ms: Option<u64>,
+    pub used_bytes: Option<u64>,
 }
 
 /// See the top of this file. No clock.
@@ -125,7 +138,7 @@ impl Space {
         let is_member = devices.clone().any(|&device| Some(device) == own);
         let has_others = devices.any(|&device| Some(device) != own);
         let is_invited = self.invited_until.is_some_and(|until| until > now_secs);
-        !self.removed && is_member && (has_others || is_invited)
+        !self.removed && is_member && (has_others || is_invited || self.has_server)
     }
 }
 
@@ -407,6 +420,34 @@ impl Spaces {
         (spaces.collect(), is_complete)
     }
 
+    /// Returns whether something is different now.
+    pub fn set_server(&mut self, id: DatabaseId, space: u64, now: Contacted) -> bool {
+        // A service that was taken over could make up spaces.
+        let database = (self.databases.get_mut(&id)).filter(|it| it.spaces.contains_key(&space));
+        database.is_some_and(|database| database.servers.insert(space, now) != Some(now))
+    }
+
+    pub fn server(&self, id: DatabaseId, space: u64) -> Contacted {
+        let servers = self.databases.get(&id).map(|database| &database.servers);
+        servers
+            .and_then(|it| it.get(&space))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The service has ended, and with it all connections. Returns for which spaces that is news.
+    pub fn servers_lost(&mut self) -> Vec<SpaceKey> {
+        let mut lost = Vec::new();
+        for (&id, database) in &mut self.databases {
+            for (&space, server) in &mut database.servers {
+                if std::mem::take(&mut server.reachable) {
+                    lost.push((id, space));
+                }
+            }
+        }
+        lost
+    }
+
     pub fn was_removed(&self, id: DatabaseId, space: u64) -> bool {
         let space = self.databases.get(&id).and_then(|db| db.spaces.get(&space));
         space.is_some_and(|space| space.removed)
@@ -474,6 +515,7 @@ impl Spaces {
                     name: space.name.as_ref().map(Name::to_string),
                     members: space.members.iter().map(record).collect(),
                     invited_until: space.invited_until,
+                    server: space.has_server,
                     removed: space.removed,
                 });
             }
@@ -520,6 +562,7 @@ impl Spaces {
                 name: name(record.name.as_deref()),
                 members: record.members.iter().filter_map(member).collect(),
                 invited_until: record.invited_until,
+                has_server: record.server,
                 removed: record.removed,
             };
             // Not for databases that are gone.
@@ -816,6 +859,7 @@ mod tests {
                 devices: devices.to_vec(),
             }],
             invited_until,
+            has_server: false,
             removed: false,
         }
     }
@@ -915,6 +959,7 @@ mod tests {
             owner_device: OWN,
             connection: ConnectionKey([0; 32]),
             addresses: vec![],
+            server: None,
             database: SpaceDatabase {
                 publisher: [0; 32],
                 app: String::new(),

@@ -33,6 +33,7 @@ fn invitation(space: u64) -> Invitation {
         owner_device: crate::crypto::DeviceKey([5; 32]),
         connection: OLD,
         addresses: vec![],
+        server: None,
         database: SpaceDatabase {
             publisher: [6; 32],
             app: "Tasks".into(),

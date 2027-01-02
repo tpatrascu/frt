@@ -250,3 +250,103 @@ With 4 KB, nothing can be faster: 1.2 GB for all devices take 60 s at 20 MB per 
 - **Ten planted mistakes** are all found, for example news without contents, no turns, or one team that waits for another.
 - **The checks of B2 still pass:** 100,000 random runs, 200 kills, and two full runs of `tests/large_team.rs`, without a fetch or a refused call.
 - **The disk of this computer** sometimes stands still for up to 1.3 s. `tests/many_leftovers.rs` failed once because of that, and no longer depends on a single slow save.
+
+## C — Devices use the mailbox
+
+**Built** on 2027-01-01 with fdb `de80f0f`. An owner enters a server for a space, and from then on the devices no longer have to be on at the same time. It works with real brokers, stores and sync services in their sandboxes, and a real server.
+
+- **In the log (`frt-sync`):** `SetServer` names the server with its key, its addresses and its purpose. Only an owner can do that. An invitation names the server too.
+- **What is in the mailbox (`frt-sync/src/mail.rs`):** the store says what it has (`ToMail`), and takes what was fetched (`FromMail`). It knows nothing of connections, so `frt-sync` and `frt-store` still do not depend on `frt-box`.
+- **How it gets there (`frt-net/src/mailbox.rs`):** a state machine without a clock or a socket. It decides when to connect, what to bring, what to fetch and what to confirm. `mail_line.rs` has the connections.
+- **In the broker:** `set_server`, `remove_server` and `server_state`. The state says whether the server is reachable, whether it knows the space, when it has last answered, and how much is stored.
+- **On the server:** it says since when it knows a space. A list with more devices is a new kind of answer (`Added`).
+- **Random runs:** `frt-sim --test mailbox`.
+
+How it behaves is now in the [specification](../specs/frt_server.md#41-how-devices-use-it).
+
+### Decided while building (C)
+
+- **The key of the account is in the log,** sealed for the person who has entered the server. So each of their computers can sign lists, and nobody else can. **This means:** if another owner removes somebody, the new list waits until one of these computers is on. Until then, new changes are exchanged only directly.
+- **Everything under the old name is fetched before a device uses the new one.** If the server does not know the space, the first list is for the oldest name that the store still has, up to seven before the current one. So whoever has missed several keys gets all of them, also after the server has lost everything.
+- **New rule in the server:** it closes an old name only if everybody on the new list was on the old one (`Unlisted`). Otherwise, two computers of the same person could throw a new device off: the one that did not know it yet sent its older list directly before the name was closed. No device can rule that out alone.
+- **A new device on the list gets again what all others had already confirmed.** The server had deleted that.
+- **A contact that comes before the log entry of its device waits.** At first it was dropped. Then the computer with the account registered a list without the new device, and threw it off the server.
+- **A list needs the own connection first.** A list without any device deletes the space on the server. The end-to-end tests found this, the random runs could not.
+- **A server that has lost everything** is noticed by the time since which it knows the space. Comparing positions was not enough, because other devices may have filled it again.
+- **Answers that do not fit together** make a device ask again once, and then more and more rarely. Before, a hostile server could keep it busy without a pause.
+- **The number of a list is the time of the computer that signs it.** If a clock was ahead, later lists are refused until the time has caught up.
+- **Only one server per space.** To change it, remove the first one and enter the other one afterwards. Entering the same server again only changes its addresses. Moving in one step is part of O4.
+
+### Exit check (C)
+
+`crates/frt-broker/tests/mailbox.rs`, where nobody can reach anybody except the server:
+
+| Check | Result |
+| --- | --- |
+| Ana decides the order, writes and switches off. Bob gets it afterwards | Pass |
+| Bob decides the order. He gets it from the server and confirms it, and Ana sees that | Pass |
+| Eva decides the order and is off. Bob has the change, but it has no place yet. After Eva was on once, he sees it | Pass |
+| Bob is removed while he is off: he gets nothing more. Eva was off too, and gets the new key and everything after it | Pass |
+| A space without a server contacts none: 0 packets arrive at its address. After it was entered, some do | Pass |
+| A removed server keeps nothing, once everybody knows of it | Pass |
+| These six tests one after the other, with the finished code | 5 of 5 rounds pass |
+| Random runs with the finished code: `--test mailbox`, 8,000 | Pass. 1,077 of them had a server that lost everything |
+| `--test world`, 2,000, and `--test net --store memory`, 3,000, before the last two corrections, which do not concern them | Pass |
+| 100,000 random runs of the mailbox without a network | Pass |
+| `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Pass, and both still without `frt-box` |
+| Tests of the workspace | Pass, except for those below |
+
+**Planted mistakes,** each in a copy of its own. Each had the same 800 random runs and the tests of the mailbox in `frt-net` and `frt-sync`:
+
+| Mistake | Random runs that failed, of 800 | Tests that failed |
+| --- | --- | --- |
+| None | 0 | 0 |
+| The new name is registered before the keys and the log are under the old one | 18 | 0 |
+| All devices bring the same piece at once | 0 | 2 |
+| A position is confirmed before its pieces are saved | 3 | 0 |
+| A new device on the list does not get what was confirmed before | 3 | 1 |
+| Nobody notices that the server has lost everything | 0 | **0 at first,** now 1 |
+| A contact that is too early is dropped | 0 | 1 |
+| Signatures of contacts are not checked | 0 | **0 at first,** now 1 |
+| A new name is used before everything under the old one is fetched | 0 | **0 at first,** now 1 |
+| A list is signed before the own connection is known | 0 | 1 |
+
+Three of the nine were found by nothing at first. Each of them now has a test. The random runs alone found only three: if something is lost, it often comes again in another way. The runs for this table were made before the last two mistakes below were fixed.
+
+**Found late by the random runs,** the first in about 1 of 1,000, the second only once in about 7,000:
+
+- A device that had missed two keys before the server heard of the space never got the first one. The first list was only for the name before the current one.
+- Two computers of the same person threw a new device off the list, as described above.
+
+Before, the runs excused devices that lag behind if the server had lost everything or a list lacked them. Both exceptions are gone: in these runs, nobody has to meet anybody anymore.
+
+**Found by the other tests of the workspace:**
+
+- After each change, a store also planned a report for the mailbox of spaces without one. Until then, it did not say what it has, because something was still to be done. Six hostile runs of `frt-sim` failed.
+- After a server was removed, a piece of the log could also contain changes from after the removal.
+
+**The end-to-end tests depended on luck at first.** They took the number of pieces on the server as the sign that a change was there. But a device confirms old pieces at any time within 30 seconds, and then they are deleted. Now they wait until the server saves nothing more, and the next device has to have everything.
+
+**Tests that do not always pass.** None of them is about the mailbox:
+
+| Test | What was seen |
+| --- | --- |
+| `frt-sync`, `bulk_tests` | Sometimes exceeds its 100 ms of computing time. Without this phase too |
+| `frt-store`, `a_receiver_that_never_reads_is_limited` and `hostile.rs` | As described in [B2](#exit-check-b2). `hostile.rs` passes if its tests run one after the other |
+| `frt-broker`, `another_device_of_a_person_gets_all_their_spaces` | 2 of 8 rounds failed, and 1 of 8 without this phase |
+| `frt-broker`, `b1.rs`, `b2.rs`, `store_sandbox.rs`, and `invitations_that_are_not_valid_get_the_same_answer` | Failed once or twice because of a time limit, with the build folder on a network drive. On a local disk, `b1.rs` and `b2.rs` pass 4 of 4 times, `store_sandbox.rs` 8 of 8, and the last one 56 of 56 |
+| `frt-cli`, `the_broker_starts_a_new_app_with_exactly_its_needs` | Fails in a worktree inside the main folder, because `cargo` then takes the new app for a part of the outer workspace. Passes elsewhere |
+
+### For the next phases (C)
+
+- **Open:** the long random runs: 20,000 of `--test mailbox`, which phase F asks for, and those of `--test net`. The user decides when they run.
+- **D:** names and TCP in the addresses of a server. The devices only use IP addresses so far. A code that has only a name is accepted, but the server is then never reachable.
+- **F:** the other planted mistakes, and a hostile server against real stores. So far, only one test of the state machine has answers that make no sense.
+- **Before teams share a server:** 1,000 real devices with this code. The end-to-end tests have at most three. That only one of many brings a piece is tested with 300 devices in the state machine.
+- **Who still has to meet somebody:**
+  - A device that was off for more than seven changes of the key, if the server was new or has lost its data meanwhile.
+  - A device whose connection nobody has brought within 10 minutes. The list is then signed without it.
+  - A new device that lacks part of the log, because the owner who invited it was behind.
+  - A new device does not get names and connections again that changed before it was on the list.
+- **For U2:** the used storage is only as new as the last connection, and the last contact is forgotten when the broker starts again.
+- **A computer with the account that was removed from the space** asks with refused lists every 15 minutes, until the server is removed.

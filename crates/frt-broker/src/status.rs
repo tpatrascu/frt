@@ -659,6 +659,7 @@ mod tests {
             blocked: vec![],
             refused: vec![3, 8],
             stopped: Some("the disk is full".into()),
+            server: None,
             home: [1; 32],
             removed_by: None,
             joining: vec![],

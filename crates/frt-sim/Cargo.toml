@@ -11,6 +11,7 @@ arrow-schema = "60.2.0"
 fdb.workspace = true
 fdb-query.workspace = true
 frt-app.workspace = true
+frt-box.workspace = true
 frt-broker.workspace = true
 frt-ipc = { workspace = true, features = ["arrow"] }
 frt-net.workspace = true

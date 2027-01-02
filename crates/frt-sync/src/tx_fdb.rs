@@ -27,9 +27,10 @@ use crate::message::RemovedNotice;
 use crate::names::{Name, PersonCard};
 use crate::outside::Outside;
 use crate::schema::{ColumnNo, ColumnType, IndexNo, Schema, Table, TableNo};
+use crate::server::Server;
 use crate::tx::{
-    Carried, Claim, EpochRecord, Hash, InviteRecord, Limit, LogEntry, LostEntries, Meta, Origin,
-    OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
+    Carried, Claim, EpochRecord, Hash, InviteRecord, Limit, LogEntry, LostEntries, MailRecord,
+    Meta, Origin, OutboxEntry, OutboxState, OutboxWrite, Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value, row_bytes};
 
@@ -106,6 +107,7 @@ struct OwnTables {
     outside: Ids,
     /// `(space, number)`
     refused: Ids,
+    mail: Ids,
 }
 
 const LOG_PAYLOAD: usize = 6;
@@ -180,6 +182,7 @@ impl FdbStore {
                     ("home", DataType::VarBytes),
                     ("term", DataType::UInt64),
                     ("space_name", DataType::VarBytes),
+                    ("server", DataType::VarBytes),
                     ("epoch", DataType::UInt64),
                     ("epoch_tag", DataType::VarBytes),
                     ("next_number", DataType::UInt64),
@@ -345,6 +348,18 @@ impl FdbStore {
                 &db,
                 "frt_outside",
                 &[("space", DataType::UInt64), ("record", DataType::VarBytes)],
+                1,
+            )?,
+            mail: open_own(
+                &db,
+                "frt_mail",
+                &[
+                    ("space", DataType::UInt64),
+                    ("server", DataType::VarBytes),
+                    ("left_number", DataType::UInt64),
+                    ("left_secs", DataType::UInt64),
+                    ("memory", DataType::VarBytes),
+                ],
                 1,
             )?,
             refused: open_own(
@@ -589,6 +604,7 @@ impl FdbStore {
             self.own.contacts,
             self.own.cards,
             self.own.refused,
+            self.own.mail,
             self.own.space,
         ] {
             let mut row_ids = Vec::new();
@@ -713,6 +729,9 @@ fn open_own(db: &Database, name: &str, columns: &[(&str, DataType)], key: usize)
                         | "used_by"
                         | "role"
                         | "space_name"
+                        | "server"
+                        | "left_number"
+                        | "left_secs"
                 ),
             )
         })
@@ -1266,6 +1285,7 @@ impl<'a> FdbTx<'a> {
                 VarBytes(meta.home.0.into()),
                 UInt64(meta.term),
                 (meta.name.as_ref()).map_or(Null, |name| VarBytes(name.as_str().as_bytes().into())),
+                (meta.server.as_ref()).map_or(Null, |server| VarBytes(server.encode())),
                 UInt64(meta.epoch),
                 VarBytes(meta.epoch_tag.0.into()),
                 UInt64(meta.next_number),
@@ -1414,6 +1434,20 @@ impl<'a> FdbTx<'a> {
                 }
                 None => self.delete_values(own.carried, &key)?,
             }
+        }
+        match &records.mail {
+            Some(Some(mail)) => {
+                let (number, secs) = mail.left.unzip();
+                let others = vec![
+                    VarBytes(mail.server.encode()),
+                    number.map_or(Null, UInt64),
+                    secs.map_or(Null, UInt64),
+                    VarBytes(mail.memory.clone()),
+                ];
+                self.put(own.mail, &[self.space], others)?;
+            }
+            Some(None) => self.delete_values(own.mail, &[UInt64(self.space)])?,
+            None => {}
         }
         for (&number, reason) in &records.refused {
             self.at(Point::Write)?;
@@ -1696,6 +1730,27 @@ impl Tx for FdbTx<'_> {
         Ok(Some(envelope))
     }
 
+    fn mail(&self) -> Result<Option<MailRecord>> {
+        use fdb::Value::{Null, UInt64, VarBytes};
+
+        let Some((_, row)) = self.find_own(self.store.own.mail, &[self.space])? else {
+            return Ok(None);
+        };
+        let [_, VarBytes(server), number, secs, VarBytes(memory)] = &row[..] else {
+            return Err(damaged("frt_mail"));
+        };
+        let left = match (number, secs) {
+            (Null, Null) => None,
+            (&UInt64(number), &UInt64(secs)) => Some((number, secs)),
+            _ => return Err(damaged("frt_mail")),
+        };
+        Ok(Some(MailRecord {
+            server: Server::decode(server).map_err(|_| damaged("frt_mail"))?,
+            left,
+            memory: memory.clone(),
+        }))
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.write_with(difference, records, &[]).map(|_| ())
     }
@@ -1723,6 +1778,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         VarBytes(home),
         UInt64(term),
         name,
+        server,
         UInt64(epoch),
         VarBytes(epoch_tag),
         UInt64(next_number),
@@ -1748,6 +1804,11 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
                     .and_then(|name| Name::new(name).ok());
                 Some(name.ok_or_else(|| damaged("frt_space"))?)
             }
+            _ => return Err(damaged("frt_space")),
+        },
+        server: match server {
+            Null => None,
+            VarBytes(server) => Some(Server::decode(server).map_err(|_| damaged("frt_space"))?),
             _ => return Err(damaged("frt_space")),
         },
         epoch: *epoch,

@@ -818,6 +818,7 @@ fn the_host_learns_what_is_new() {
             name: None,
             members,
             invited_until: None,
+            has_server: false,
             is_removed: false,
         },
         SyncEvent::Partners {

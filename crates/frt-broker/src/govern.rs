@@ -12,6 +12,7 @@ use frt_sync::governance::{Role, SignedGovOp};
 use frt_sync::identity::{DeviceCert, JoinRequest};
 use frt_sync::message::RemovedNotice;
 use frt_sync::names::Name;
+use frt_sync::server::Server;
 
 use crate::person::Person;
 use crate::proto::Wish as Sent;
@@ -43,6 +44,9 @@ impl From<&Wish> for Sent {
             },
             Wish::SetSpaceName { name } => Sent::SetSpaceName {
                 name: name.to_string(),
+            },
+            Wish::SetServer { server } => Sent::SetServer {
+                server: server.as_ref().map(Server::encode),
             },
         }
     }
@@ -92,6 +96,12 @@ impl TryFrom<Sent> for Wish {
             Sent::SetSpaceName { name } => Wish::SetSpaceName {
                 name: Name::new(&name).map_err(|err| err.to_string())?,
             },
+            Sent::SetServer { server } => {
+                let server = server.as_deref().map(Server::decode).transpose();
+                Wish::SetServer {
+                    server: server.map_err(|err| err.to_string())?,
+                }
+            }
         })
     }
 }

@@ -288,6 +288,7 @@ mod tests {
             refused: vec![],
             stopped: None,
             joining: vec![],
+            server: None,
             devices,
         };
         let own = [1, 2, 3].map(|number| DeviceKey([number; 32]));
@@ -321,6 +322,7 @@ mod tests {
             arrived_through: 0,
             refused: vec![],
             stopped: None,
+            server: None,
             joining: vec![two.0],
             devices: vec![DeviceRecord {
                 device: three.0,

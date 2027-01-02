@@ -49,6 +49,12 @@ pub fn synthetic_fixed_db_id(store_name: &str) -> DatabaseId {
 
 /// Current wall-clock time as whole Unix seconds (clamped to `0` if before the Unix epoch).
 #[must_use]
+pub(crate) fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

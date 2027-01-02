@@ -38,6 +38,9 @@ interface SyncControl @1 {
     event PairHeard(message: bytes)
     // The connection has ended, or there was none.
     event PairLost()
+    // What the user can know about the server of a space. `known`: the server knows the space.
+    // `last_contact_ms` is Unix time, and `used_bytes` is what the space needs there.
+    event Server(database: bytes32, space: u64, reachable: bool, known: bool, last_contact_ms: u64?, used_bytes: u64?)
     // Something does not work at the moment. The service tries it again.
     event Failed(reason: text)
 }
@@ -67,6 +70,8 @@ union Out {
     Answer(space: u64, to: bytes32, bytes: bytes, last: bool),
     // The store is about to end. This is a part of its last signed `Have` of a space.
     Have(space: u64, bytes: bytes, last: bool),
+    // For the mailbox of this space: a part of a `ToMail` of frt-sync.
+    Mail(space: u64, bytes: bytes, last: bool),
 }
 
 // A store answers the service.
@@ -85,4 +90,7 @@ interface SpaceSync @1 {
     // A part of a `WireMessage`. Only the answer to the last part counts. After Busy, all of it
     // comes again later.
     Deliver(bytes: bytes, last: bool) -> Ok | Busy | Refused
+    // A part of a `FromMail` of frt-sync, about the mailbox of this space. The same counts as for
+    // `Deliver`.
+    Mail(space: u64, bytes: bytes, last: bool) -> Ok | Busy | Refused
 }

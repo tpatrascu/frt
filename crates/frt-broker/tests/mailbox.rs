@@ -1,0 +1,356 @@
+//! A space with a server of its own: real brokers, stores and sync services in their sandboxes, and a
+//! real server. The computers are almost never on at the same time.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+mod common;
+
+use common::sides::*;
+use common::*;
+use frt_broker::{Broker, CannotUse, ServerState};
+use frt_server::RunningServer;
+use frt_server::config::ServerConfig;
+use frt_server::engine::EngineStats;
+use frt_store::outside::Stage;
+use frt_store::own::Role;
+use frt_store::sync::Decision;
+use frt_sync::identity::Invitation;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use std::{fs, thread};
+use tokio::runtime::Runtime;
+
+/// The server of a test.
+struct TestServer {
+    runtime: Runtime,
+    server: Option<RunningServer>,
+    folder: PathBuf,
+    code: String,
+}
+
+impl TestServer {
+    fn new(tag: &str) -> Self {
+        let folder = std::env::temp_dir().join(format!("frt-server-{tag}-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let config = ServerConfig {
+            data_dir: folder.clone(),
+            bind_ip: Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            ..ServerConfig::default()
+        };
+        let runtime = Runtime::new().unwrap();
+        let server = runtime.block_on(RunningServer::start_in_process(&config));
+        let server = server.unwrap();
+        let code = server.first_start.as_ref().unwrap().encoded_code.clone();
+        Self {
+            runtime,
+            server: Some(server),
+            folder,
+            code,
+        }
+    }
+
+    fn server(&self) -> &RunningServer {
+        self.server.as_ref().unwrap()
+    }
+
+    fn stats(&self) -> EngineStats {
+        self.runtime.block_on(self.server().stats()).unwrap()
+    }
+
+    /// The services may talk to nobody else than this.
+    fn name_to(&self, sides: &mut [Side]) {
+        let key = frt_package::format_hex_32(&self.server().server_key.0);
+        instead(sides, &key, self.server().bound_addr);
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            self.runtime.block_on(server.shutdown());
+        }
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn instead(sides: &mut [Side], key: &str, address: SocketAddr) {
+    for side in sides {
+        side.args.push("--instead".into());
+        side.args.push(format!("{key}={address}").into());
+    }
+}
+
+/// Like `until`, for what takes longer than a few seconds.
+#[track_caller]
+fn until_later(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(40);
+    while !f() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn state(b: &Broker, side: &Side) -> Option<ServerState> {
+    b.server_state(side.db, SPACE).unwrap()
+}
+
+/// How many rows the app sees.
+fn visible(b: &Broker) -> usize {
+    let app = script(b, 1, &["open tasks", &format!("ids 0 {SPACE}")]);
+    let out = success_within(b, app, Duration::from_secs(20));
+    out.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+fn write(b: &Broker, first: u64, count: u64) {
+    let save = format!("save tasks tasks {SPACE} {first} {count}");
+    success(b, script(b, 1, &[&save]));
+}
+
+/// Whether nothing is saved on the server anymore.
+fn is_quiet(server: &TestServer) -> bool {
+    let before = server.stats().total_commits;
+    thread::sleep(Duration::from_millis(1_500));
+    server.stats().total_commits == before
+}
+
+/// Write five rows and give the server the time to save them. The number of its pieces says nothing: a
+/// device confirms old ones at any time within 30 seconds, and then they are deleted. Whoever comes
+/// next shows whether all is there.
+fn write_and_bring(b: &Broker, side: &Side, server: &TestServer) {
+    until_later("ready", || {
+        state(b, side).is_some_and(|it| it.reachable && it.is_ready) && is_quiet(server)
+    });
+    let before = server.stats().total_commits;
+    write(b, 1, 5);
+    until_later("brought", || {
+        server.stats().total_commits > before && is_quiet(server)
+    });
+}
+
+/// A space that this one has made, with the server and all the others in it. All are off again.
+fn team<const N: usize>(tag: &str, home: usize) -> ([Side; N], TestServer) {
+    let server = TestServer::new(tag);
+    let mut sides = homes(tag, [true; N]);
+    server.name_to(&mut sides);
+    let brokers = sides.each_ref().map(Side::open);
+    let (b, db) = (&brokers[home], sides[home].db);
+    b.create_space_numbered(db, SPACE).unwrap();
+    assert!(state(b, &sides[home]).is_none());
+    let wrong = b.set_server(db, SPACE, "no such code").unwrap();
+    assert!(matches!(wrong, Err(CannotUse::Code(_))), "{wrong:?}");
+    let decision = b.set_server(db, SPACE, &server.code).unwrap().unwrap();
+    assert!(matches!(decision, Decision::Saved { .. }), "{decision:?}");
+    until_later("the server knows the space", || {
+        state(b, &sides[home]).is_some_and(|it| it.is_ready)
+    });
+    for n in (0..N).filter(|&n| n != home) {
+        let text = b.invite(db, SPACE, "Family", Role::Writer).unwrap().text;
+        let named = Invitation::from_text(&text).unwrap().server.unwrap();
+        assert_eq!(named.key.0, server.server().server_key.0);
+        brokers[n].join(&text).unwrap().unwrap();
+        until_later("joined", || {
+            brokers[n].away(db).unwrap().get(&SPACE) == Some(&Stage::Joined)
+        });
+    }
+    for (b, side) in brokers.iter().zip(&sides) {
+        until_later("all know each other and the server", || {
+            let members = b.members(db, SPACE).unwrap();
+            members.is_some_and(|all| all.len() == N)
+                && state(b, side).is_some_and(|it| it.is_ready && it.reachable)
+                && b.space_state(db, SPACE).unwrap().devices.len() == N - 1
+        });
+    }
+    // Until nothing happens anymore.
+    until_later("quiet", || is_quiet(&server));
+    for b in brokers {
+        assert_eq!(b.sync_stats().unwrap().total, 0);
+        b.shutdown();
+    }
+    (sides, server)
+}
+
+/// Ana writes and goes, then Bob comes.
+#[test]
+fn whoever_comes_later_gets_it_from_the_server() {
+    let ([ana, bob], server) = team("later", 0);
+    let a = ana.open();
+    write_and_bring(&a, &ana, &server);
+    a.shutdown();
+
+    let b = bob.open();
+    until_later("Bob has it", || visible(&b) == 5);
+    let server_state = state(&b, &bob).unwrap();
+    assert!(server_state.reachable && server_state.last_contact_ms.is_some());
+    assert!(!server_state.is_leaving);
+    // Nobody else was there.
+    assert!((b.space_state(bob.db, SPACE).unwrap().devices.iter()).all(|other| !other.connected));
+    b.shutdown();
+}
+
+/// The same, but Bob's computer decides the order.
+#[test]
+fn the_home_takes_changes_from_the_server_and_confirms_them() {
+    let ([ana, bob], server) = team("home", 1);
+    let a = ana.open();
+    write_and_bring(&a, &ana, &server);
+    let own = a.space_state(ana.db, SPACE).unwrap();
+    assert!(own.confirmed_through < own.own_last);
+    a.shutdown();
+
+    let b = bob.open();
+    until_later("Bob has it", || visible(&b) == 5);
+    until_later("Bob has brought it", || is_quiet(&server));
+    b.shutdown();
+
+    let a = ana.open();
+    until_later("Ana knows that it is final", || {
+        let own = a.space_state(ana.db, SPACE).unwrap();
+        own.confirmed_through == own.own_last
+    });
+    a.shutdown();
+}
+
+/// Eva's computer decides the order, and is off.
+#[test]
+fn what_waits_for_the_home_comes_after_it_was_on_once() {
+    let ([ana, bob, eva], server) = team("waits", 2);
+    let a = ana.open();
+    write_and_bring(&a, &ana, &server);
+    a.shutdown();
+
+    let before = bob.have();
+    let b = bob.open();
+    let device = ana.identity_key();
+    until_later("connected", || {
+        state(&b, &bob).is_some_and(|it| it.reachable && it.is_ready)
+    });
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(visible(&b), 0);
+    b.shutdown();
+    // It is there, but nobody has given it its place.
+    let after = bob.have();
+    assert_eq!(before.log_number, after.log_number);
+    let seen = |have: &frt_sync::message::Have| have.seen.get(&device).copied().unwrap_or(0);
+    assert!(seen(&after) > seen(&before), "{before:?}\n{after:?}");
+
+    let e = eva.open();
+    until_later("Eva has it", || visible(&e) == 5);
+    until_later("Eva has brought it", || is_quiet(&server));
+    e.shutdown();
+
+    let b = bob.open();
+    until_later("Bob sees it", || visible(&b) == 5);
+    b.shutdown();
+}
+
+/// Ana removes Bob while he and Eva are off.
+#[test]
+fn a_new_key_waits_for_whoever_stays_and_not_for_whoever_was_removed() {
+    let ([ana, bob, eva], server) = team("removed", 0);
+    let b = bob.open();
+    let his = b.person().unwrap();
+    b.shutdown();
+    let before = bob.have();
+
+    let a = ana.open();
+    write(&a, 1, 5);
+    let decision = a.remove_member(ana.db, SPACE, his).unwrap();
+    assert!(matches!(decision, Decision::Saved { .. }), "{decision:?}");
+    write(&a, 100, 7);
+    until_later("quiet", || {
+        is_quiet(&server) && state(&a, &ana).is_some_and(|it| it.is_ready)
+    });
+    a.shutdown();
+
+    let b = bob.open();
+    until_later("the server does not know him", || {
+        state(&b, &bob).is_some_and(|it| it.reachable && !it.is_ready)
+    });
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(visible(&b), 0);
+    b.shutdown();
+    let after = bob.have();
+    assert_eq!(
+        (before.epoch, before.log_number),
+        (after.epoch, after.log_number)
+    );
+
+    let e = eva.open();
+    until_later("Eva has all of it", || visible(&e) == 12);
+    until_later("and knows who is left", || {
+        e.members(eva.db, SPACE).unwrap().unwrap().len() == 2
+    });
+    e.shutdown();
+    assert!(eva.have().epoch > before.epoch);
+}
+
+#[test]
+fn a_server_that_was_removed_keeps_nothing() {
+    let ([ana, bob], server) = team("leaves", 0);
+    assert_eq!(server.stats().total_active_spaces, 1);
+    let a = ana.open();
+    assert_eq!(
+        a.set_server(ana.db, SPACE, &TestServer::new("other").code)
+            .unwrap(),
+        Err(CannotUse::HasServer)
+    );
+    a.remove_server(ana.db, SPACE).unwrap();
+    until_later("Ana waits for Bob", || {
+        state(&a, &ana).is_some_and(|it| it.is_leaving && it.reachable)
+    });
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(server.stats().total_active_spaces, 1);
+    a.shutdown();
+
+    let b = bob.open();
+    until_later("Bob knows it", || state(&b, &bob).is_none());
+    b.shutdown();
+    let a = ana.open();
+    until_later("and then Ana ends it", || state(&a, &ana).is_none());
+    assert_eq!(server.stats().total_active_spaces, 0);
+    assert_eq!(server.stats().total_pieces, 0);
+    a.shutdown();
+}
+
+/// Everything that comes to the address of a server is counted.
+#[test]
+fn a_space_without_a_server_contacts_none() {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let mut packets = 0;
+    let mut count = || {
+        while socket.recv_from(&mut [0; 2_000]).is_ok() {
+            packets += 1;
+        }
+        packets
+    };
+    // Its code is a real one, but somebody else is at its address.
+    let server = TestServer::new("none");
+    let mut sides = homes("none", [true; 2]);
+    let key = frt_package::format_hex_32(&server.server().server_key.0);
+    instead(&mut sides, &key, socket.local_addr().unwrap());
+    let brokers = sides.each_ref().map(Side::open);
+    let [a, b] = &brokers;
+    let db = sides[0].db;
+    a.create_space_numbered(db, SPACE).unwrap();
+    let text = a.invite(db, SPACE, "Family", Role::Writer).unwrap().text;
+    assert!(Invitation::from_text(&text).unwrap().server.is_none());
+    b.join(&text).unwrap().unwrap();
+    until_later("joined", || {
+        b.away(db).unwrap().get(&SPACE) == Some(&Stage::Joined)
+    });
+    for n in 0..10 {
+        write(a, n * 10, 5);
+    }
+    until_later("Bob has it", || visible(b) == 50);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(count(), 0);
+
+    // The same socket counts as soon as the space has the server.
+    a.set_server(db, SPACE, &server.code).unwrap().unwrap();
+    until_later("packets", || count() > 0);
+    for b in brokers {
+        b.shutdown();
+    }
+}

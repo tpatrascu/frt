@@ -38,6 +38,8 @@ pub struct SpaceRecord {
     pub account: AccountKey,
     pub tag: SpaceTag,
     pub list_number: u64,
+    /// When the server has first heard of this name.
+    pub began_ms: u64,
     pub keys: Vec<ConnectionKey>,
     pub replaced_by: Option<SpaceTag>,
     pub expires_at_ms: Option<u64>,
@@ -314,6 +316,7 @@ struct TagEntry {
     account: AccountKey,
     tag: SpaceTag,
     list_number: u64,
+    began_ms: u64,
     keys: BTreeSet<ConnectionKey>,
     replaced_by: Option<SpaceTag>,
     expires_at_ms: Option<u64>,
@@ -385,6 +388,7 @@ impl TagEntry {
             account: self.account,
             tag: self.tag,
             list_number: self.list_number,
+            began_ms: self.began_ms,
             keys: self.keys.iter().copied().collect(),
             replaced_by: self.replaced_by,
             expires_at_ms: self.expires_at_ms,
@@ -572,6 +576,7 @@ impl Shelf {
                         account,
                         tag,
                         list_number: rec.list_number,
+                        began_ms: rec.began_ms,
                         keys,
                         replaced_by: rec.replaced_by,
                         expires_at_ms: rec.expires_at_ms,
@@ -1081,7 +1086,9 @@ impl Shelf {
         }
 
         let outcome = match list.replaces {
-            None => self.register_without_replace(list, limits, &mut disk_ops, &mut cut_off),
+            None => {
+                self.register_without_replace(list, limits, now_ms, &mut disk_ops, &mut cut_off)
+            }
             Some(old_tag) => {
                 self.register_with_replace(list, old_tag, now_ms, &mut disk_ops, &mut cut_off)
             }
@@ -1119,6 +1126,8 @@ impl Shelf {
             outcome: HelloOutcome::Welcome {
                 your_addr: caller_addr,
                 limits,
+                used_bytes: self.space_bytes_used(req.tag).unwrap_or(0),
+                began_ms: self.tags[&req.tag].began_ms,
             },
             disk_ops,
             cut_off,
@@ -1609,6 +1618,7 @@ impl Shelf {
         &mut self,
         list: SpaceList,
         limits: AccountLimits,
+        now_ms: u64,
         disk_ops: &mut Vec<DiskOp>,
         cut_off: &mut CutOff,
     ) -> RegisterOutcome {
@@ -1681,7 +1691,7 @@ impl Shelf {
 
             // Updating an active space tag in place (same tag, higher list_number, non-empty keys).
             let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
-            self.update_tag_keys(list.tag, list.number, &new_keys, disk_ops, cut_off);
+            let has_new = self.update_tag_keys(list.tag, list.number, &new_keys, disk_ops, cut_off);
 
             // Intersect all superseded predecessor tags of this space with `new_keys` so removed
             // devices lose access to predecessor tags immediately too.
@@ -1696,7 +1706,11 @@ impl Shelf {
                 .device_buckets
                 .retain(|k, _| new_keys.contains(k));
 
-            RegisterOutcome::Ok
+            if has_new {
+                RegisterOutcome::Added
+            } else {
+                RegisterOutcome::Ok
+            }
         } else {
             // Brand new space tag.
             if list.keys.is_empty() {
@@ -1716,6 +1730,7 @@ impl Shelf {
                 account: list.account,
                 tag: list.tag,
                 list_number: list.number,
+                began_ms: now_ms,
                 keys: new_keys,
                 replaced_by: None,
                 expires_at_ms: None,
@@ -1773,6 +1788,10 @@ impl Shelf {
         {
             return RegisterOutcome::Refused;
         }
+        // From now on, nobody can be added to the old name.
+        if list.keys.iter().any(|key| !old_entry.keys.contains(key)) {
+            return RegisterOutcome::Unlisted;
+        }
         let space_id = old_entry.space_id;
         if self.spaces[&space_id].superseded_tags.len() >= MAX_SUPERSEDED_PER_SPACE {
             return RegisterOutcome::LimitReached;
@@ -1790,6 +1809,7 @@ impl Shelf {
             account: list.account,
             tag: list.tag,
             list_number: list.number,
+            began_ms: now_ms,
             keys: new_keys.clone(),
             replaced_by: None,
             expires_at_ms: None,
@@ -1834,6 +1854,7 @@ impl Shelf {
         RegisterOutcome::Ok
     }
 
+    /// Returns whether there are new ones.
     fn update_tag_keys(
         &mut self,
         tag: SpaceTag,
@@ -1841,12 +1862,13 @@ impl Shelf {
         new_keys: &BTreeSet<ConnectionKey>,
         disk_ops: &mut Vec<DiskOp>,
         cut_off: &mut CutOff,
-    ) {
+    ) -> bool {
         let old_keys = self.tags[&tag].keys.clone();
         let added: Vec<ConnectionKey> = new_keys.difference(&old_keys).copied().collect();
         let removed: Vec<ConnectionKey> = old_keys.difference(new_keys).copied().collect();
 
-        if !added.is_empty() {
+        let has_new = !added.is_empty();
+        if has_new {
             self.tidy_tag(tag, disk_ops);
         }
         for k in added {
@@ -1867,6 +1889,7 @@ impl Shelf {
         if !removed.is_empty() {
             self.cleanup_after_removed_keys(tag, &removed, disk_ops);
         }
+        has_new
     }
 
     fn intersect_superseded_tag(
@@ -2628,7 +2651,7 @@ mod tests {
         assert_eq!(removed.cut_off, CutOff { devices, news });
         assert_eq!(shelf.put(ana, put(2), 4).outcome, PutOutcome::Ok);
         let with_bob = SpaceList::sign(&account, tag, 3, vec![ana, bob], None).unwrap();
-        assert_eq!(shelf.register(with_bob, 5).outcome, RegisterOutcome::Ok);
+        assert_eq!(shelf.register(with_bob, 5).outcome, RegisterOutcome::Added);
 
         assert_eq!(shelf.done(ana, done(2), 6).outcome, DoneOutcome::Ok);
         shelf.tidy(9);
@@ -2698,7 +2721,7 @@ mod tests {
         // Eva was not there then, so she gets nothing of it.
         let lists = |number, keys| SpaceList::sign(&account, tag, number, keys, None).unwrap();
         let with_eva = lists(2, vec![ana, bob, eva]);
-        assert_eq!(shelf.register(with_eva, 3).outcome, RegisterOutcome::Ok);
+        assert_eq!(shelf.register(with_eva, 3).outcome, RegisterOutcome::Added);
         assert_eq!(shelf.total_pieces(), 0);
 
         // The space is deleted, and then registered again.

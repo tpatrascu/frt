@@ -18,6 +18,7 @@ use crate::identity::{DeviceCert, JoinRequest};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
 use crate::names::{Name, PersonCard};
 use crate::ordered::Rotation;
+use crate::server::Server;
 use crate::tx::{InviteRecord, Tx};
 
 /// Everything that a person signs for a space. There is deliberately nothing for bytes of somebody
@@ -93,6 +94,9 @@ pub enum Wish {
     SetSpaceName {
         name: Name,
     },
+    SetServer {
+        server: Option<Server>,
+    },
 }
 
 impl Wish {
@@ -104,6 +108,9 @@ impl Wish {
             (&Wish::SetRole { person, role }, None) => GovOp::SetRole { person, role },
             (Wish::AddDevice { cert }, None) => GovOp::AddDevice { cert: cert.clone() },
             (Wish::SetSpaceName { name }, None) => GovOp::SetSpaceName { name: name.clone() },
+            (Wish::SetServer { server }, None) => GovOp::SetServer {
+                server: server.clone(),
+            },
             (&Wish::RemoveMember { person }, Some(new_tag)) => {
                 GovOp::RemoveMember { person, new_tag }
             }

@@ -44,6 +44,7 @@ frt-items = { path = "crates/frt-items" }
 frt-ipc-gen = { path = "crates/frt-ipc-gen" }
 frt-net = { path = "crates/frt-net" }
 frt-package = { path = "crates/frt-package" }
+frt-server = { path = "crates/frt-server" }
 frt-sandbox = { path = "crates/frt-sandbox" }
 frt-store = { path = "crates/frt-store" }
 frt-sync = { path = "crates/frt-sync" }

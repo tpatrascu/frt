@@ -154,6 +154,8 @@ record SpaceRecord {
     members: [MemberRecord],
     // Until when somebody may still come with an invitation, in Unix seconds. It can be over.
     invited_until: u64?,
+    // A server keeps messages for it.
+    server: bool,
     // Somebody has removed this computer from it. The members are the ones from before.
     removed: bool,
 }
@@ -263,6 +265,8 @@ union Wish {
     AddDevice(cert: bytes),
     RemoveDevice(person: bytes, device: bytes),
     SetSpaceName(name: text),
+    // A `Server` of frt-sync, or none anymore.
+    SetServer(server: bytes?),
 }
 
 record DeviceRecord {
@@ -283,6 +287,7 @@ record SpaceStateRecord {
     blocked: [u64],
     refused: [u64],
     stopped: text?,
+    server: ServerRecord?,
     // The device that decides the order.
     home: bytes32,
     removed_by: bytes32?,
@@ -290,6 +295,13 @@ record SpaceStateRecord {
     joining: [bytes32],
     // Those of the user come first.
     devices: [DeviceRecord],
+}
+
+// The server of a space. With `leaving`, an owner has removed it, and it does not know yet.
+record ServerRecord {
+    key: bytes32,
+    addresses: [text],
+    leaving: bool,
 }
 
 // How far a store is with a space that it does not have. See `Stage` in frt-store.
@@ -366,12 +378,15 @@ interface StoreControl @1 {
     SetVisible(visible: bool)
     // The user has chosen another name. This is the new PersonCard.
     SetCard(card: bytes) -> Ok | Refused(reason: text)
+    // The answer to `ListWanted`: a `Register` request of frt-box. None if the person of this computer has not
+    // entered the server.
+    ListSigned(space: u64, id: u32, list: bytes?)
 
     event ChannelClosed(number: u64)
     // The members of a space: when the store opens, and after each change. A long list comes in
     // several events. A person whose devices are in two of them is in both. With `removed`, somebody
     // has removed this computer from the space. The store forgets that when it closes.
-    event Members(space: u64, name: text?, first: bool, members: [MemberRecord], last: bool, invited_until: u64?, removed: bool)
+    event Members(space: u64, name: text?, first: bool, members: [MemberRecord], last: bool, invited_until: u64?, server: bool, removed: bool)
     // `SpaceState` is different now. Comes again only after somebody has asked for it.
     event SpaceChanged(space: u64)
     // Somebody else has sent something for this database, so it is in use.
@@ -382,4 +397,7 @@ interface StoreControl @1 {
     event JoinAsked(request: bytes)
     // A device wants to be removed, with this LeaveRequest of frt-sync.
     event LeaveAsked(request: bytes)
+    // These connections may use the mailbox of the space from now on. `server` is the Server of
+    // frt-sync. The answer is `ListSigned`.
+    event ListWanted(space: u64, id: u32, server: bytes, tag: bytes32, replaces: bytes32?, connections: [bytes32])
 }

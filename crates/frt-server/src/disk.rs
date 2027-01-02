@@ -233,6 +233,7 @@ impl MailboxDisk {
                 ColumnDef::new("replaced_by", DataType::VarBytes, true),
                 ColumnDef::new("expires_at_ms", DataType::UInt64, true),
                 ColumnDef::new("retired", DataType::Bool, false),
+                ColumnDef::new("began_ms", DataType::UInt64, false),
             ],
             vec![0],
         )?;
@@ -698,6 +699,7 @@ fn encode_space_row(rec: &SpaceRecord) -> Vec<Value> {
             None => Value::Null,
         },
         Value::Bool(rec.retired),
+        Value::UInt64(rec.began_ms),
     ]
 }
 
@@ -711,6 +713,7 @@ fn decode_space_row(row: &[Value]) -> Result<SpaceRecord, DiskError> {
         replaced_v,
         expires_v,
         Value::Bool(retired),
+        Value::UInt64(began_ms),
     ] = row
     else {
         return Err(DiskError::CorruptRow {
@@ -743,6 +746,7 @@ fn decode_space_row(row: &[Value]) -> Result<SpaceRecord, DiskError> {
         account: AccountKey(bytes32(TABLE_SPACES, acct_b)?),
         tag: SpaceTag(bytes32(TABLE_SPACES, tag_b)?),
         list_number: *list_number,
+        began_ms: *began_ms,
         keys: decode_keys(TABLE_SPACES, keys_b)?,
         replaced_by,
         expires_at_ms,

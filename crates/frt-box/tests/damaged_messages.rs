@@ -166,10 +166,14 @@ fn seed_responses() -> Vec<Vec<u8>> {
         Response::Register(RegisterOutcome::Ok).encode(),
         Response::Register(RegisterOutcome::Refused).encode(),
         Response::Register(RegisterOutcome::LimitReached).encode(),
+        Response::Register(RegisterOutcome::Added).encode(),
+        Response::Register(RegisterOutcome::Unlisted).encode(),
         Response::Hello(HelloOutcome::Unknown).encode(),
         Response::Hello(HelloOutcome::Welcome {
             your_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 4433),
             limits: AccountLimits::default().space_limits(),
+            used_bytes: 0,
+            began_ms: 1_700,
         })
         .encode(),
         Response::Hello(HelloOutcome::Welcome {
@@ -178,6 +182,8 @@ fn seed_responses() -> Vec<Vec<u8>> {
                 4433,
             ),
             limits: AccountLimits::open_registration().space_limits(),
+            used_bytes: 12_345,
+            began_ms: 1_700,
         })
         .encode(),
         Response::List(ListOutcome::Unknown).encode(),

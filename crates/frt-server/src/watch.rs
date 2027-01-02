@@ -81,7 +81,7 @@ impl Refusal {
     pub fn of(response: &Response) -> Option<Self> {
         match response {
             Response::CreateAccount(CreateAccountOutcome::Refused)
-            | Response::Register(RegisterOutcome::Refused)
+            | Response::Register(RegisterOutcome::Refused | RegisterOutcome::Unlisted)
             | Response::Put(PutOutcome::Refused)
             | Response::Done(DoneOutcome::Refused) => Some(Self::Refused),
             Response::CreateAccount(CreateAccountOutcome::LimitReached)
@@ -95,7 +95,7 @@ impl Refusal {
             Response::Put(PutOutcome::TooLarge) => Some(Self::Malformed),
             Response::Put(PutOutcome::RateLimited) => Some(Self::RateLimited),
             Response::CreateAccount(CreateAccountOutcome::Ok)
-            | Response::Register(RegisterOutcome::Ok)
+            | Response::Register(RegisterOutcome::Ok | RegisterOutcome::Added)
             | Response::Hello(HelloOutcome::Welcome { .. })
             | Response::List(ListOutcome::Streams { .. })
             | Response::Put(PutOutcome::Ok)

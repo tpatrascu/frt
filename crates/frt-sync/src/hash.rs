@@ -17,6 +17,7 @@ use crate::crypto::{
 use crate::governance::{DeviceRecord, Role};
 use crate::names::Name;
 use crate::schema::TableNo;
+use crate::server::Server;
 use crate::tx::{Hash, RowChange};
 use crate::value::Row;
 
@@ -53,6 +54,7 @@ pub struct SpaceState<'a> {
     pub epoch: u64,
     pub epoch_tag: SpaceTag,
     pub name: Option<&'a Name>,
+    pub server: Option<&'a Server>,
     pub members: &'a BTreeMap<PersonKey, Role>,
     pub devices: &'a BTreeMap<DeviceKey, DeviceRecord>,
     pub seen: &'a BTreeMap<DeviceKey, u64>,
@@ -75,6 +77,10 @@ impl SpaceState<'_> {
         let name = self.name.map_or("", Name::as_str);
         count(&mut hasher, name.len());
         hasher.update(name.as_bytes());
+        // Nor is a server.
+        let server = self.server.map_or(Vec::new(), Server::encode);
+        count(&mut hasher, server.len());
+        hasher.update(&server);
         count(&mut hasher, self.members.len());
         for (person, role) in self.members {
             hasher.update(&person.0);

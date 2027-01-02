@@ -16,6 +16,7 @@ use crate::identity::DeviceCert;
 use crate::message::MAX_SEEN_DEVICES;
 use crate::names::Name;
 use crate::schema::Schema;
+use crate::server::Server;
 
 /// Maximum encoded byte length of a single [`SignedGovOp`].
 pub const MAX_GOV_OP_BYTES: usize = 4096;
@@ -99,6 +100,8 @@ pub enum GovOp {
     },
     /// Owner gives the space a name, which everybody sees.
     SetSpaceName { name: Name },
+    /// Owner enters the server that helps the devices of the space, or removes it. Everybody sees it.
+    SetServer { server: Option<Server> },
 }
 
 impl GovOp {
@@ -154,6 +157,15 @@ impl GovOp {
                 out.number(5);
                 out.blob(&inner.0);
             }
+            GovOp::SetServer { server } => {
+                let mut inner = Writer(Vec::new());
+                inner.byte(u8::from(server.is_some()));
+                if let Some(server) = server {
+                    server.write_to(&mut inner);
+                }
+                out.number(6);
+                out.blob(&inner.0);
+            }
         }
     }
 
@@ -198,6 +210,13 @@ impl GovOp {
             }
             5 => GovOp::SetSpaceName {
                 name: Name::read_from(&mut rec)?,
+            },
+            6 => GovOp::SetServer {
+                server: match rec.byte()? {
+                    0 => None,
+                    1 => Some(Server::read_from(&mut rec)?),
+                    other => return Err(Malformed::InvalidBool(other)),
+                },
             },
             other => return Err(Malformed::UnknownCase(other)),
         };
@@ -437,6 +456,8 @@ pub struct GovDelta {
     pub new_epoch: Option<(u64, SpaceTag)>,
     /// What the space is called from now on.
     pub space_name: Option<Name>,
+    /// The new server, or `Some(None)` if there is none from now on.
+    pub server: Option<Option<Server>>,
 }
 
 /// Why a [`SignedGovOp`] did not apply (deterministic across all devices).
@@ -646,6 +667,12 @@ impl SpaceMembers {
                 }
                 delta.space_name = Some(name.clone());
             }
+            GovOp::SetServer { server } => {
+                if !author_role.is_owner() {
+                    return Err(GovRefusal::NotOwner);
+                }
+                delta.server = Some(server.clone());
+            }
             GovOp::RemoveDevice {
                 person,
                 device,
@@ -733,6 +760,20 @@ mod tests {
                 person: bob.public(),
                 device: bob_dev.public(),
                 new_tag: SpaceTag([3; 32]),
+            },
+            GovOp::SetServer { server: None },
+            GovOp::SetServer {
+                server: Some(crate::server::Server {
+                    key: crate::server::ServerKey(dev.public().0),
+                    addresses: vec!["192.0.2.7:4433".into(), "mail.example.org:4433".into()],
+                    purpose: crate::server::Purpose::Mailbox,
+                    account: crate::server::SealedAccount::seal(
+                        &owner,
+                        crate::server::ServerKey(dev.public().0),
+                        &[9; 32],
+                    )
+                    .unwrap(),
+                }),
             },
         ];
 

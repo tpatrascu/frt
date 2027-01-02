@@ -546,6 +546,10 @@ impl Tx for Hooked<'_, '_> {
         self.tx.carried_envelope(author, number)
     }
 
+    fn mail(&self) -> Result<Option<frt_sync::tx::MailRecord>> {
+        self.tx.mail()
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         (self.hook)(self.tx, Point::Commit);
         self.tx.write(difference, records)?;

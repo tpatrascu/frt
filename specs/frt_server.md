@@ -1,6 +1,6 @@
 # FRT: optional servers, V1
 
-**Status:** draft for discussion, 2026-12-23. Copying from a server's database was tested with fdb. Nothing else is implemented.
+**Status:** draft for discussion, 2026-12-23. The mailbox is built and the devices use it ([results of O1](../plans/server_o1_results.md)), but not the relay. Of the rest, only copying from a server's database was tested with fdb.
 **Belongs to:** the [runtime design](frt_design_v1.md), sections 11.8 and 11.9.
 **Based on:** fdb at commit `0f5f564` ([appendix A](#appendix-a-tests)).
 **Waiting on you:** nothing. Your decisions are in [section 11](#11-decided).
@@ -58,6 +58,33 @@ To the devices, it is one more partner in the [exchange](frt_sync.md#51-one-rule
 **Who may do what.** An owner gives the server a signed list of connection keys for each space. It serves only these. The space has a hidden name that changes when a member leaves.
 
 **1,000 devices in one space.** If each device fetched and confirmed each message on its own, one change would cause 2,000 calls. So the server sends messages of up to 16 KB along with the news. It numbers everything that arrives for a space, and a device confirms with a single number, at most every 30 seconds: I have everything up to here. With 10 changes per second, that is about 45 calls per second instead of 20,000. If a confirmation is lost, the server only keeps the messages a little longer. If a team sends more than its share of the traffic, its news come later, but still with the messages.
+
+### 4.1 How devices use it
+
+An owner enters the code that the server shows. That makes an entry in the log with the key and the addresses of the server, so all members see it, and each device connects by itself. An invitation names the server too. A device contacts no server that is not in the log of one of its spaces.
+
+- **Mailbox first, then directly.** A device brings its own changes at once, whoever is connected. The home brings the log.
+- **Everybody else helps only if it is necessary.** If something is missing on the server, a device waits for a random time between 5 and 60 seconds, and brings it only if nobody else has. Who brings the same thing makes the same bytes, so the server keeps them once.
+- **The server learns only numbers.** Each piece is encrypted once more as a whole. Otherwise it could read who has signed a change, and the contacts and names of members. The names of the streams are computed from the hidden name of the space.
+- **The server is nobody.** What it brings goes through the same checks as something that a member passes on for others. If a piece is wrong, that counts against no member. If its answers do not fit together, a device asks more and more rarely, up to every 15 minutes.
+- **A position is confirmed only when everything up to it is saved,** or can never be used. A contact or name of somebody who is not in the log yet waits until the entry is there.
+- **If the server has lost everything,** the devices notice it, because it says since when it knows the space. They bring what they have.
+
+**Who may use it** is a signed list. Only the computers of the person who has entered the server can sign it, because the key of the account is sealed for this person in the entry. If a device joins, one of them registers a new list, and brings again what was confirmed before the new device was on it.
+
+**After a removal,** things happen in this order, so that somebody who was off does not have to meet anybody:
+
+1. The entry of the removal and the new key for each device that stays go under the old name of the space.
+2. A computer of the account registers the new name with the new list. From then on, nobody can add anything under the old one, and the removed device cannot read it. The server refuses this if the new list has a device that is not on the old one, because that device could not fetch its key.
+3. Everything after that goes under the new name. A device that was off reads the old name first and then the new one.
+
+If the server does not know the space at all, because it is new or has lost everything, this begins with the oldest name that is still known, at most seven before the current one. So a device that has missed several keys gets all of them.
+
+If another owner removes somebody, steps 2 and 3 wait for a computer of the account. Until then, devices exchange the new changes only directly.
+
+**On battery,** the connection ends after 5 minutes without news. Then there is a short one every 15 minutes, and one at once if the device has something to say. There is one connection for all spaces on the same server.
+
+### 4.2 What it can see and do
 
 **What it can see:** which devices exchange data, when, how much, and from which addresses. What it can do wrong: delay or lose messages. Devices notice missing ones, since they are numbered. As home, it decides the order, and could for example favour one side when two people claim the same task.
 
@@ -143,7 +170,8 @@ For an encrypted space, a team can instead make a server an ordinary **member** 
 | From | To | How |
 | --- | --- | --- |
 | No server | Mailbox | An owner enters it. Devices send it what is missing |
-| Mailbox | No server | An owner removes it. If it was the home, a device takes over with a higher term |
+| Mailbox | No server | An owner removes it. The entry reaches the others directly or through the server. When all have confirmed it, a computer of the account has everything deleted. If that never happens, the server deletes it by itself after 30 days, and the devices give up then too. If it was the home, a device takes over with a higher term |
+| Mailbox | Another mailbox | Remove the first one, and enter the other one when that is done. Changing in one step comes with O4 |
 | Federated | Whole database | The home sends a snapshot. An entry in the log ends the old order. Unconfirmed changes are sent as new ones |
 | Whole database | Federated | An owner names a device as home. Its copy moves into the ordinary tables, as when [joining](frt_sync.md#9-joining-leaving-long-absence) |
 

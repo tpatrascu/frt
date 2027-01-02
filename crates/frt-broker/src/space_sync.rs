@@ -15,7 +15,7 @@ use frt_store::store::Store;
 use frt_store::sync::{Member, SyncEvent};
 use frt_sync::contact::Address;
 use frt_sync::crypto::DeviceKey;
-use frt_sync::message::MAX_MESSAGE_BYTES;
+use frt_sync::mail::MAX_MAIL_BYTES;
 
 use crate::proto::store_control::Event;
 use crate::proto::{AwayStage, MemberRecord};
@@ -57,6 +57,8 @@ enum To {
     Stranger(DeviceKey),
     /// Whoever asks when the store does not run.
     Anybody,
+    /// The mailbox of the space.
+    Server,
 }
 
 impl Item {
@@ -160,6 +162,24 @@ impl Link {
                     at: 0,
                 }]);
             }
+            SyncEvent::Mail { space, said } => {
+                self.say([Item::Message {
+                    space,
+                    to: To::Server,
+                    bytes: said.encode(),
+                    at: 0,
+                }]);
+            }
+            SyncEvent::ListWanted { space, list } => {
+                self.tell_broker(Event::ListWanted {
+                    space,
+                    id: list.id,
+                    server: list.server.encode(),
+                    tag: list.tag.0,
+                    replaces: list.replaces.map(|tag| tag.0),
+                    connections: list.connections.iter().map(|key| key.0).collect(),
+                });
+            }
             SyncEvent::Spaces { all } => {
                 let all: Vec<_> = all.into_iter().collect();
                 let parts: Vec<_> = all.chunks(MAX_KEYS).collect();
@@ -238,6 +258,7 @@ impl Link {
                 name,
                 members,
                 invited_until,
+                has_server: server,
                 is_removed: removed,
             } => {
                 let parts = member_parts(&members);
@@ -250,6 +271,7 @@ impl Link {
                         members,
                         last: at + 1 == count,
                         invited_until,
+                        server,
                         removed,
                     });
                 }
@@ -411,6 +433,11 @@ impl Link {
                             bytes: part,
                             last,
                         },
+                        To::Server => Out::Mail {
+                            space: *space,
+                            bytes: part,
+                            last,
+                        },
                     };
                     (out, last)
                 }
@@ -553,7 +580,7 @@ fn member_parts(members: &[Member]) -> Vec<Vec<MemberRecord>> {
     parts
 }
 
-/// Puts a message of the service together. Longer ones than allowed are refused.
+/// Puts a message of the service together. Much longer ones than allowed are refused.
 #[derive(Default)]
 pub(crate) struct Parts {
     bytes: Vec<u8>,
@@ -563,7 +590,7 @@ pub(crate) struct Parts {
 impl Parts {
     /// Returns the message after its last part.
     pub(crate) fn add(&mut self, bytes: &[u8], last: bool) -> Option<Result<Vec<u8>, ()>> {
-        if self.bytes.len() + bytes.len() > MAX_MESSAGE_BYTES {
+        if self.bytes.len() + bytes.len() > MAX_MAIL_BYTES {
             self.is_too_long = true;
             self.bytes = Vec::new();
         } else if !self.is_too_long {
@@ -617,6 +644,7 @@ mod tests {
                 members: part.clone(),
                 last: false,
                 invited_until: Some(1),
+                server: true,
                 removed: false,
             };
             assert!(event.encode(1).is_ok());
@@ -632,10 +660,10 @@ mod tests {
         assert_eq!(parts.add(&[1, 2], false), None);
         assert_eq!(parts.add(&[3], true), Some(Ok(vec![1, 2, 3])));
         let part = vec![0; 1 << 20];
-        for _ in 0..MAX_MESSAGE_BYTES.div_ceil(1 << 20) + 3 {
+        for _ in 0..MAX_MAIL_BYTES.div_ceil(1 << 20) + 3 {
             assert_eq!(parts.add(&part, false), None);
         }
-        assert!(parts.bytes.len() <= MAX_MESSAGE_BYTES);
+        assert!(parts.bytes.len() <= MAX_MAIL_BYTES);
         assert_eq!(parts.add(&part, true), Some(Err(())));
         assert_eq!(parts.add(&[], true), Some(Ok(vec![])));
     }

@@ -11,6 +11,7 @@ blake3 = "1.8.9"
 getrandom = "0.4.4"
 fdb.workspace = true
 frt-app-schema.workspace = true
+frt-box.workspace = true
 sqlparser.workspace = true
 frt-ipc.workspace = true
 frt-package.workspace = true
@@ -24,4 +25,6 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 frt-ipc-gen.workspace = true
 
 [dev-dependencies]
+frt-server.workspace = true
 png = "0.18"
+tokio = { version = "1", features = ["rt-multi-thread"] }

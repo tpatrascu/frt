@@ -20,7 +20,7 @@ use frt_box::{
     AccountError, AccountKey, AccountLimits, AccountOrigin, AccountRecord, AccountSummary,
     ConnectionKey, CutOff, DiskOp, DoneRecord, GetOutcome, HelloOutcome, ListOutcome,
     MAX_RETENTION_MS, NewsNotice, PieceRecord, PutOutcome, RegistrationPolicy, Request, Response,
-    Shelf, SpaceLimits, SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
+    Shelf, SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -64,7 +64,7 @@ struct CommittedTag {
 /// mutable writer thread so all state transitions remain 100% exact.
 #[derive(Debug, Default, Clone)]
 pub struct AuthBindings {
-    accounts: BTreeMap<AccountKey, (AccountOrigin, SpaceLimits)>,
+    accounts: BTreeMap<AccountKey, AccountOrigin>,
     /// `tag -> CommittedTag` for non-retired tags only.
     active_tags: BTreeMap<SpaceTag, CommittedTag>,
     /// The position of the newest piece of each tag.
@@ -93,13 +93,13 @@ impl AuthBindings {
         if !entry.keys.contains(&caller) {
             return None;
         }
-        let &(origin, _) = self.accounts.get(&entry.account)?;
+        let &origin = self.accounts.get(&entry.account)?;
         Some((entry.account, origin))
     }
 
     /// Look up an existing account's origin (for `Register` fair-use attribution).
     pub fn account_origin(&self, account: AccountKey) -> Option<AccountOrigin> {
-        self.accounts.get(&account).map(|&(o, _)| o)
+        self.accounts.get(&account).copied()
     }
 
     /// Distinct accounts whose non-retired space tags authorize `key`.
@@ -138,10 +138,6 @@ impl AuthBindings {
             }
         }
         false
-    }
-
-    fn space_limits(&self, account: AccountKey) -> Option<SpaceLimits> {
-        self.accounts.get(&account).map(|&(_, limits)| limits)
     }
 
     fn list_ranges(
@@ -183,8 +179,7 @@ impl AuthBindings {
         for op in ops {
             match op {
                 DiskOp::PutAccount(rec) => {
-                    self.accounts
-                        .insert(rec.key, (rec.origin, rec.limits.space_limits()));
+                    self.accounts.insert(rec.key, rec.origin);
                     changed_keys = true;
                 }
                 DiskOp::DeleteAccount(key) => {
@@ -292,8 +287,7 @@ impl AuthBindings {
             out.raise_newest(rec.tag, rec.position);
         }
         for rec in accounts {
-            out.accounts
-                .insert(rec.key, (rec.origin, rec.limits.space_limits()));
+            out.accounts.insert(rec.key, rec.origin);
         }
         for rec in spaces {
             if !rec.retired && !rec.keys.is_empty() {
@@ -364,7 +358,7 @@ impl AuthBindings {
         for (k, accts) in by_key {
             let list: Vec<(AccountKey, AccountOrigin)> = accts
                 .into_iter()
-                .filter_map(|a| self.accounts.get(&a).map(|&(o, _)| (a, o)))
+                .filter_map(|a| self.accounts.get(&a).map(|&o| (a, o)))
                 .collect();
             if !list.is_empty() {
                 self.key_accounts.insert(k, list);
@@ -593,7 +587,7 @@ impl ShelfEngine {
         wire_in_bytes: u64,
         fair_key: Option<AccountKey>,
     ) -> Result<CallOutput, String> {
-        if let Some(fast) = self.try_fast_readonly(caller, peer_addr, &request, wire_in_bytes)? {
+        if let Some(fast) = self.try_fast_readonly(caller, &request, wire_in_bytes)? {
             return Ok(fast);
         }
         let (reply, rx) = oneshot::channel();
@@ -620,7 +614,6 @@ impl ShelfEngine {
     fn try_fast_readonly(
         &self,
         caller: ConnectionKey,
-        peer_addr: SocketAddr,
         request: &Request,
         wire_in_bytes: u64,
     ) -> Result<Option<CallOutput>, String> {
@@ -628,34 +621,13 @@ impl ShelfEngine {
         match request {
             Request::Hello(req) => {
                 let guard = self.bindings.read().unwrap();
-                if guard.needs_expiry(ts) || guard.has_ancestor_transition(caller, req.tag) {
+                if guard.needs_expiry(ts) || guard.authorized_account(caller, req.tag).is_some() {
+                    // Only the shelf knows how much is stored.
                     return Ok(None);
                 }
-                let Some((acct, origin)) = guard.authorized_account(caller, req.tag) else {
-                    return Ok(Some(CallOutput {
-                        response: Response::Hello(HelloOutcome::Unknown),
-                        account: None,
-                        outbound_bytes: 0,
-                    }));
-                };
-                let Some(limits) = guard.space_limits(acct) else {
-                    return Ok(None);
-                };
-                drop(guard);
-                let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
-                    account: acct,
-                    delta: DailyAccountCounters {
-                        requests: 1,
-                        bytes_in: wire_in_bytes,
-                        ..Default::default()
-                    },
-                });
                 Ok(Some(CallOutput {
-                    response: Response::Hello(HelloOutcome::Welcome {
-                        your_addr: peer_addr,
-                        limits,
-                    }),
-                    account: Some((acct, origin)),
+                    response: Response::Hello(HelloOutcome::Unknown),
+                    account: None,
                     outbound_bytes: 0,
                 }))
             }

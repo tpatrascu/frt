@@ -303,6 +303,8 @@ enum Cause {
     /// All requests to join count as one, because everybody can make up a device.
     Join,
     Device(DeviceKey),
+    /// The mailbox of one of its spaces has something, see [`crate::mailbox`].
+    Server,
 }
 
 #[derive(Debug)]
@@ -2125,6 +2127,13 @@ impl Links {
     }
 
     // Stores.
+
+    /// A server has something for the store.
+    pub fn needs_store(&mut self, database: DatabaseId, now: u64) -> Actions {
+        let (now, mut out) = self.begin(now);
+        let _ = self.want(database, Cause::Server, now, &mut out);
+        out
+    }
 
     /// Somebody needs the store. If it may not start yet, it does so later, as long as there is a
     /// message for it or anybody is connected.

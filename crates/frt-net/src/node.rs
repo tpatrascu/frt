@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use frt_sync::contact::{Address, MAX_ADDRESSES};
 use frt_sync::crypto::{ConnectionKey, ConnectionSecret};
+use frt_sync::mail::{FromMail, ToMail};
 use frt_sync::message::WireMessage;
 use iroh::endpoint::Connection;
 use iroh::{EndpointAddr, PublicKey, TransportAddr};
@@ -26,6 +27,8 @@ use crate::addresses::{self, OwnAddresses, Settling};
 use crate::announce::{self, Announcer, Scope};
 use crate::endpoint::{self, ALPN, Opened, SILENCE, is_link_local};
 use crate::links::{Action, DatabaseId, Ending, LinkId, Links, MessageId, Rules, Space, Voice};
+use crate::mail_line::{Lines, MailInput};
+use crate::mailbox::{MailAction, MailRules, Mailbox, Place, ServerState};
 use crate::network::Changes;
 use crate::pairing::{self, Pairing, PairingEvent, PairingInput};
 use crate::wake::Wake;
@@ -56,6 +59,7 @@ const CLOSING: Duration = Duration::from_secs(1);
 pub struct Settings {
     pub secret: ConnectionSecret,
     pub rules: Rules,
+    pub mail_rules: MailRules,
     /// Use this port if it is free. Whoever remembers [`Node::port`] for the next time keeps the
     /// contacts that others have.
     pub port: Option<u16>,
@@ -74,6 +78,7 @@ impl Settings {
         Self {
             secret,
             rules: Rules::default(),
+            mail_rules: MailRules::default(),
             port: None,
             announce: true,
             entered: None,
@@ -106,6 +111,10 @@ pub enum Event {
     Port(u16),
     /// See [`Action::Refused`].
     Refused(Voice),
+    /// Say this to the store, which is open. See [`crate::mailbox`].
+    Mail(Place, FromMail),
+    /// The time of the last contact is that of [`Node::now`].
+    Server(Place, ServerState),
     /// See [`crate::pairing`].
     Pairing(PairingEvent),
     /// Something does not work at the moment. It is tried again.
@@ -122,6 +131,7 @@ enum Command {
     Taken(MessageId, DatabaseId),
     Answered(Voice, Arc<WireMessage>),
     Send(Voice, Outgoing),
+    Mail(Place, Box<ToMail>),
     SetAnnouncing(bool),
     SetEntered(Option<Address>),
     SetSaving(bool),
@@ -239,6 +249,11 @@ impl Node {
         self.tell(Command::Send(to, Outgoing::new(message))).await;
     }
 
+    /// What a store says about the mailbox of a space.
+    pub async fn mail(&self, place: Place, said: ToMail) {
+        self.tell(Command::Mail(place, Box::new(said))).await;
+    }
+
     /// See [`Settings::announce`].
     pub async fn set_announcing(&self, announce: bool) {
         self.tell(Command::SetAnnouncing(announce)).await;
@@ -324,6 +339,8 @@ type Inbox<T> = (mpsc::Sender<T>, mpsc::Receiver<T>);
 struct Worker {
     settings: Settings,
     links: Links,
+    mailbox: Mailbox,
+    lines: Lines,
     /// Times of the rules count from here.
     start: Instant,
     events: mpsc::UnboundedSender<Event>,
@@ -374,10 +391,13 @@ impl Worker {
         let scope = settings.scope;
         let seed = getrandom::u64().unwrap_or_default();
         let links = Links::new(settings.rules, settings.secret.public(), seed);
+        let mailbox = Mailbox::new(settings.mail_rules, seed.rotate_left(32));
         let now = Instant::now();
         Self {
             settings,
             links,
+            mailbox,
+            lines: Lines::new(),
             start: now,
             events,
             port: opened.port,
@@ -447,6 +467,7 @@ impl Worker {
                     self.on_input(input);
                 }
                 Some((link, heard)) = self.heard.1.recv() => self.on_heard(link, heard),
+                input = self.lines.next() => self.on_mail(input),
                 Some(event) = self.found.1.recv() => self.on_found(event),
                 Some(input) = self.pairs.1.recv() => {
                     let inputs = self.pairs.0.clone();
@@ -490,7 +511,9 @@ impl Worker {
         let rules = self.links.next_due();
         let rules = rules.map(|ms| self.start + Duration::from_millis(ms));
         let look = (self.looks_left > 0).then_some(self.next_look);
-        [rules, look, self.contact.due()]
+        let mail = self.mailbox.next_tick(self.now());
+        let mail = mail.map(|ms| self.start + Duration::from_millis(ms));
+        [rules, mail, look, self.contact.due()]
             .into_iter()
             .flatten()
             .min()
@@ -507,13 +530,32 @@ impl Worker {
         }
         let actions = self.links.tick(self.now());
         self.act(actions);
+        let actions = self.mailbox.tick(self.now());
+        self.act_mail(actions);
     }
 
     // The host.
 
     async fn on_command(&mut self, command: Command) {
         let now = self.now();
+        let mail = match &command {
+            &Command::Opened(database) => self.mailbox.opened(database, now),
+            &Command::Ended(database, _) => self.mailbox.closed(database, now),
+            &Command::RemoveSpace(database, space) => {
+                self.mailbox.remove_space(Place { database, space }, now)
+            }
+            Command::KeepSpaces(database, all) => self.mailbox.keep_spaces(*database, all, now),
+            &Command::RemoveDatabase(database) => {
+                self.mailbox.keep_spaces(database, &BTreeSet::new(), now)
+            }
+            &Command::SetSaving(saves) => self.mailbox.set_saving(saves, now),
+            _ => vec![],
+        };
         let actions = match command {
+            Command::Mail(place, said) => {
+                let actions = self.mailbox.on_store(place, *said, now);
+                return self.act_mail(actions);
+            }
             Command::Opened(database) => self.links.opened(database, now),
             Command::Ended(database, ending) => self.links.ended(database, ending, now),
             Command::SetSpace(database, number, space) => {
@@ -598,6 +640,7 @@ impl Worker {
             }
         };
         self.act(actions);
+        self.act_mail(mail);
         let known = self.links.known();
         if known != self.known {
             self.near.retain(|key, _| known.contains(key));
@@ -665,6 +708,82 @@ impl Worker {
                 Action::Refused(voice) => self.tell(Event::Refused(voice)),
             }
         }
+    }
+
+    // Servers.
+
+    fn act_mail(&mut self, actions: Vec<MailAction>) {
+        for action in actions {
+            match action {
+                MailAction::Connect { server, addresses } => {
+                    let addresses = self.server_addresses(ConnectionKey(server.0), &addresses);
+                    let endpoint = self.opened.as_ref().map(|opened| opened.endpoint.clone());
+                    self.lines.connect(server, endpoint, addresses);
+                }
+                MailAction::Close(server) => self.lines.close(server),
+                MailAction::Ask {
+                    server,
+                    ask,
+                    request,
+                } => self.lines.ask(server, ask, request),
+                MailAction::Tell { place, said } => self.tell(Event::Mail(place, said)),
+                MailAction::Want(database) => {
+                    let actions = self.links.needs_store(database, self.now());
+                    self.act(actions);
+                }
+                MailAction::State { place, state } => self.tell(Event::Server(place, state)),
+            }
+        }
+    }
+
+    /// Only those that are IP addresses. Asking for a name would tell somebody else who is connected
+    /// with whom.
+    fn server_addresses(&self, server: ConnectionKey, addresses: &[String]) -> Vec<SocketAddr> {
+        if let Some(instead) = self.settings.instead.get(&server) {
+            return vec![*instead];
+        }
+        if self.settings.scope == Scope::ThisComputer {
+            return vec![];
+        }
+        let addresses = addresses.iter().filter_map(|text| text.parse().ok());
+        addresses.collect()
+    }
+
+    fn on_mail(&mut self, input: MailInput) {
+        let now = self.now();
+        let actions = match input {
+            MailInput::Connected(server, number, connection) => {
+                match self.lines.connected(server, number, connection) {
+                    true => self.mailbox.connected(server, now),
+                    false => vec![],
+                }
+            }
+            MailInput::Answered(server, number, ask, response) => {
+                match self.lines.is_current(server, number) {
+                    true => self.mailbox.answered(ask, response, now),
+                    false => vec![],
+                }
+            }
+            MailInput::News(server, number, news) => match self.lines.is_current(server, number) {
+                true => self.mailbox.news(server, news, now),
+                false => vec![],
+            },
+            MailInput::Ended(server, number) => match self.lines.forget(server, number) {
+                true => self.mailbox.ended(server, now),
+                false => vec![],
+            },
+        };
+        self.act_mail(actions);
+    }
+
+    /// The network is another one, or the computer has slept. These connections do not work anymore.
+    fn connect_servers_again(&mut self) {
+        for server in self.lines.close_all() {
+            let actions = self.mailbox.ended(server, self.now());
+            self.act_mail(actions);
+        }
+        let actions = self.mailbox.try_again(self.now());
+        self.act_mail(actions);
     }
 
     /// The rest of its tasks ends with the returned value.
@@ -963,6 +1082,8 @@ impl Worker {
             self.near.clear();
             let actions = self.links.network_changed(self.now());
             self.act(actions);
+            let actions = self.mailbox.try_again(self.now());
+            self.act_mail(actions);
         }
         self.see_contact();
     }
@@ -1012,6 +1133,7 @@ impl Worker {
         }
         self.accept();
         self.announce();
+        self.connect_servers_again();
     }
 
     async fn on_slept(&mut self, time: Duration) {
@@ -1025,6 +1147,9 @@ impl Worker {
         }
         if let Some(opened) = &self.opened {
             opened.endpoint.network_change().await;
+        }
+        if time >= SILENCE {
+            self.connect_servers_again();
         }
         if let Some(announcer) = &self.announcer {
             announcer.restart();
@@ -1044,6 +1169,7 @@ impl Worker {
         }
         while self.farewells.join_next().await.is_some() {}
         self.pairing.close().await;
+        self.lines.close_all();
         if let Some(opened) = &self.opened {
             let _ = timeout(CLOSING, opened.endpoint.close()).await;
         }

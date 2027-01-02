@@ -7,6 +7,7 @@
 pub mod account;
 pub mod feed;
 pub mod message;
+pub mod setup;
 pub mod shelf;
 
 use std::fmt;

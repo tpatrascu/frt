@@ -802,6 +802,14 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                         }
                     }
                     let do_replace = rng.chance(1, 2);
+                    let old_keys = mirror.spaces[&old_tag].keys.clone();
+                    if do_replace && rng.chance(3, 4) {
+                        // As an honest device does it.
+                        keys.retain(|key| old_keys.contains(key));
+                        if keys.is_empty() {
+                            keys.extend(old_keys.iter().copied());
+                        }
+                    }
                     let new_tag = if do_replace {
                         let t = make_tag(seed, tag_counter);
                         tag_counter += 1;
@@ -823,7 +831,12 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                         devices.check_everybody_has(seed, &before, piece);
                     }
                     let keys_before = &before.spaces[&old_tag].keys;
-                    if res.outcome == RegisterOutcome::Ok
+                    let is_unlisted = list.keys.iter().any(|key| !keys_before.contains(key));
+                    if do_replace && is_unlisted {
+                        assert!(!is_ok(res.outcome), "seed {seed}");
+                        assert!(!mirror.spaces.contains_key(&new_tag), "seed {seed}");
+                    }
+                    if is_ok(res.outcome)
                         && !do_replace
                         && list.keys.iter().any(|k| !keys_before.contains(k))
                     {
@@ -835,7 +848,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                             );
                         }
                     }
-                    if res.outcome == RegisterOutcome::Ok {
+                    if is_ok(res.outcome) {
                         active_heads[idx] = (a, new_tag, new_num, list.keys.clone());
                         if do_replace {
                             all_known_tags.push(new_tag);
@@ -1176,6 +1189,10 @@ fn run_random_suite(runs: u64) {
     });
 }
 
+fn is_ok(outcome: RegisterOutcome) -> bool {
+    matches!(outcome, RegisterOutcome::Ok | RegisterOutcome::Added)
+}
+
 #[test]
 fn random_shelf_runs_hold() {
     #[cfg(debug_assertions)]
@@ -1189,6 +1206,31 @@ fn random_shelf_runs_hold() {
 #[ignore = "slow"]
 fn hundred_thousand_random_shelf_runs_always() {
     run_random_suite(100_000);
+}
+
+/// Another computer of the account can take a device off by accident, with a list from before it came.
+/// Then the old name must stay open, or this device never gets the key for the next one.
+#[test]
+fn a_name_is_replaced_only_if_everybody_could_read_it() {
+    let mut shelf = Shelf::default();
+    let account = AccountSecret::from_seed([42; 32]);
+    shelf
+        .add_account(account.public(), None, AccountLimits::default(), 0)
+        .unwrap();
+    let [ana, eva] = [1, 2].map(|n| ConnectionSecret::from_seed([n; 32]).public());
+    let [old, next] = [1, 2].map(|n| SpaceTag([n; 32]));
+    let mut register = |tag, number, keys: &[_], replaces| {
+        let list = SpaceList::sign(&account, tag, number, keys.to_vec(), replaces).unwrap();
+        shelf.register(list, 0).outcome
+    };
+    assert_eq!(register(old, 1, &[ana, eva], None), RegisterOutcome::Ok);
+    assert_eq!(register(old, 2, &[ana], None), RegisterOutcome::Ok);
+    let too_early = register(next, 3, &[ana, eva], Some(old));
+    assert_eq!(too_early, RegisterOutcome::Unlisted);
+    // Nothing has changed, also not the number.
+    assert_eq!(register(old, 3, &[ana, eva], None), RegisterOutcome::Added);
+    let after = register(next, 4, &[ana, eva], Some(old));
+    assert_eq!(after, RegisterOutcome::Ok);
 }
 
 #[test]

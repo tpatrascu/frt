@@ -318,6 +318,7 @@ fn start(dir: &Dir, others: &[(u8, u16)]) -> (Broker, JoinHandle<io::Result<()>>
             .map(|&(number, port)| (key(number), (Ipv4Addr::LOCALHOST, port).into()))
             .collect(),
         rules: short_pauses(),
+        mail_rules: short_mail_pauses(),
     };
     let task = tokio::spawn(run(service, options));
     (Broker(End::new(broker)), task)
@@ -460,6 +461,7 @@ async fn a_stranger_is_refused_without_a_message_and_then_answered() {
         owner_device: device(1).public(),
         connection: key(1),
         addresses: vec![],
+        server: None,
         database: SpaceDatabase {
             publisher: [1; 32],
             app: "Tasks".into(),

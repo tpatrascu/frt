@@ -1668,6 +1668,10 @@ impl Tx for ExchangeTx<'_> {
         self.tx.carried_envelope(author, number)
     }
 
+    fn mail(&self) -> SyncResult<Option<frt_sync::tx::MailRecord>> {
+        self.tx.mail()
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> SyncResult<()> {
         self.own.save(difference, || {
             self.own.attempt(Mutation::Message)?;

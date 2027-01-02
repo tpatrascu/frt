@@ -210,6 +210,7 @@ impl Member<'_> {
             home,
             term: 1,
             name: None,
+            server: None,
             epoch: 1,
             epoch_tag: tag,
             next_number: 1,
@@ -915,6 +916,12 @@ impl Member<'_> {
                 meta.checkpoint = batch.checkpoint();
             }
         }
+        let waiting_removals: Vec<_> = (outbox.iter())
+            .filter_map(|own| match &own.payload {
+                LogPayload::Governance(op) => op.op.new_tag(),
+                LogPayload::Data(_) => None,
+            })
+            .collect();
         for own in outbox {
             let state = match &own.payload {
                 LogPayload::Data(change) => {
@@ -934,6 +941,13 @@ impl Member<'_> {
                 let write = OutboxWrite::SetState(state);
                 records.outbox.insert(own.number, write);
             }
+        }
+        if epoch_before != meta.epoch {
+            // A mailbox has brought the others, and their epochs cannot begin anymore.
+            let gone = new_keys
+                .keys()
+                .filter(|tag| !waiting_removals.contains(tag));
+            (records.new_keys).extend(gone.map(|&tag| (tag, None)));
         }
         let carried = tx.carried()?;
         if !carried.is_empty() {
@@ -1037,9 +1051,7 @@ impl Member<'_> {
             }
             LogPayload::Governance(op) => {
                 let known = op.op.new_tag().and_then(|tag| new_keys.get_key_value(&tag));
-                if let Some((&tag, _)) = known
-                    && entry.device == self.device
-                {
+                if let Some((&tag, _)) = known {
                     // It waits no longer, whatever becomes of the removal.
                     records.new_keys.insert(tag, None);
                 }
@@ -1124,6 +1136,9 @@ fn apply_gov_delta(
     if delta.space_name.is_some() {
         meta.name = delta.space_name;
     }
+    if let Some(server) = delta.server {
+        meta.server = server;
+    }
     if let Some((epoch, space_tag)) = delta.new_epoch {
         meta.epoch = epoch;
         meta.epoch_tag = space_tag;
@@ -1163,6 +1178,7 @@ fn state_after<T: Tx>(tx: &T, meta: &Meta, records: &Records) -> Result<Hash> {
         epoch: meta.epoch,
         epoch_tag: meta.epoch_tag,
         name: meta.name.as_ref(),
+        server: meta.server.as_ref(),
         members: &members,
         devices: &devices,
         seen: &seen,

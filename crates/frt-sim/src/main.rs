@@ -18,6 +18,7 @@ mod ipc_runs;
 mod links;
 mod live;
 mod live_link;
+mod mailbox;
 mod memory;
 mod net;
 mod net_hostile;
@@ -42,7 +43,7 @@ use std::time::Instant;
 
 use store::{CopyAt, StoreKind};
 
-const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|net-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|links|net|flow] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
+const USAGE: &str = "usage: frt-sim [--test changes|device|crashes|world|old-copies|sync-hostile|net-hostile|apps|statements|twins|live|ipc-decode|ipc-runs|app-table|app-views|app-world|ui-runs|shell|links|net|mailbox|flow] [--store memory|fdb] [--runs NUMBER] [--seed NUMBER]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Test {
@@ -86,12 +87,14 @@ enum Test {
     Links,
     /// Whole computers with real stores and an invented network. In memory or with fdb.
     Net,
+    /// Devices that exchange their changes only through a server. Always in memory.
+    Mailbox,
     /// Which data could reach whom through apps, compared with marks that spread.
     Flow,
 }
 
 impl Test {
-    const ALL: [Test; 21] = [
+    const ALL: [Test; 22] = [
         Test::Changes,
         Test::Device,
         Test::Crashes,
@@ -112,6 +115,7 @@ impl Test {
         Test::Shell,
         Test::Links,
         Test::Net,
+        Test::Mailbox,
         Test::Flow,
     ];
     const DEFAULT: [Test; 4] = [Test::Changes, Test::Device, Test::World, Test::OldCopies];
@@ -138,6 +142,7 @@ impl Test {
             Test::Shell => "shell",
             Test::Links => "links",
             Test::Net => "net",
+            Test::Mailbox => "mailbox",
             Test::Flow => "flow",
         }
     }
@@ -254,6 +259,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
     let mut shell_runs = shell::Counts::default();
     let mut link_runs = links::Counts::default();
     let mut net = net::Counts::default();
+    let mut mail = mailbox::Counts::default();
     let mut flow = flow::Counts::default();
     let wide = wide_schema();
     let old_copies = test == Test::OldCopies;
@@ -282,6 +288,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
             Test::Shell => shell::run(seed, &mut shell_runs),
             Test::Links => links::run(seed, &mut link_runs),
             Test::Net => net::run(store, seed, &mut net),
+            Test::Mailbox => mailbox::run(seed, &mut mail),
             Test::Flow => flow::run(seed, &mut flow),
         }))
         .unwrap_or_else(|_| Err("panic, see above".into()))
@@ -314,6 +321,7 @@ fn run_test(test: Test, options: &Options) -> Result<(), String> {
         Test::Shell => (shell_runs.steps, shell_runs.all(), shell_runs.too_rare()),
         Test::Links => (link_runs.steps, link_runs.all(), link_runs.too_rare()),
         Test::Net => (net.steps, net.all(), net.too_rare()),
+        Test::Mailbox => (mail.steps, mail.all(), mail.too_rare()),
         Test::Flow => (flow.steps, flow.all(), flow.too_rare()),
     };
     println!("{total} steps in {:.1?}", start.elapsed());

@@ -171,6 +171,11 @@ impl<T: Tx> Tx for Faulty<'_, T> {
         self.inner.carried_envelope(author, number)
     }
 
+    fn mail(&self) -> Result<Option<frt_sync::tx::MailRecord>> {
+        self.call()?;
+        self.inner.mail()
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.call()?;
         self.inner.write(difference, records)

@@ -14,7 +14,8 @@ use std::process::exit;
 use frt_ipc::Socket;
 use frt_net::announce::Scope;
 use frt_net::links::Rules;
-use frt_net::service::{Options, run, short_pauses};
+use frt_net::mailbox::MailRules;
+use frt_net::service::{Options, run, short_mail_pauses, short_pauses};
 use frt_sync::crypto::ConnectionKey;
 
 const USAGE: &str = "usage: frt-net --serve <dir> [--this-computer] [--short-pauses] \
@@ -40,11 +41,15 @@ fn options(mut args: impl Iterator<Item = String>) -> Option<Options> {
         scope: Scope::LocalNetworks,
         instead: HashMap::new(),
         rules: Rules::default(),
+        mail_rules: MailRules::default(),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--this-computer" => options.scope = Scope::ThisComputer,
-            "--short-pauses" => options.rules = short_pauses(),
+            "--short-pauses" => {
+                options.rules = short_pauses();
+                options.mail_rules = short_mail_pauses();
+            }
             "--instead" => {
                 let place = args.next()?;
                 let (hex, address) = place.split_once('=')?;

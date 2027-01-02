@@ -14,18 +14,21 @@ use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use frt_box::Request;
 use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::sync::{Decision, Member};
-use frt_sync::crypto::{ConnectionKey, DeviceSecret, PersonKey};
+use frt_sync::crypto::{ConnectionKey, DeviceSecret, PersonKey, SpaceTag};
 use frt_sync::decide::Wish;
 use frt_sync::identity::{INVITATION_SECS, Invitation};
 use frt_sync::names::{Name, PersonCard};
 use frt_sync::outside::CannotLeave;
+use frt_sync::server::{Server, ServerKey};
 
-use crate::grants::{DatabaseId, now_unix_secs};
+use crate::grants::{DatabaseId, now_unix_ms, now_unix_secs};
 use crate::install::Manager;
 use crate::life::Phase;
+use crate::mailbox::WrongCode;
 use crate::proto::store_control::{Call, Reply};
 use crate::proto::{
     GivenName, NetworkRecord, OwnName, SpaceStateRecord, StoreControlInviteReply,
@@ -70,6 +73,52 @@ pub enum Looked {
     /// The computer that has sent the invitation is not there.
     NotReached,
     Cannot(Obstacle),
+}
+
+/// The server of a space, see [`Broker::server_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerState {
+    pub key: ServerKey,
+    pub addresses: Vec<String>,
+    /// An owner has removed it, but it still has something, or does not know yet.
+    pub is_leaving: bool,
+    /// This computer is connected with it, or was the last time it tried.
+    pub reachable: bool,
+    /// The server knows the space. Before that, a computer of whoever has entered it has to tell it.
+    pub is_ready: bool,
+    /// Unix time. `None` if there was no contact since the start.
+    pub last_contact_ms: Option<u64>,
+    /// What the space needs on the server.
+    pub used_bytes: Option<u64>,
+}
+
+/// Why a server cannot be used for a space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CannotUse {
+    Code(WrongCode),
+    /// The space has another one, or still leaves it.
+    HasServer,
+}
+
+impl fmt::Display for CannotUse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Code(wrong) => wrong.fmt(f),
+            Self::HasServer => f.write_str("the space still has another server"),
+        }
+    }
+}
+
+/// Signature that a store needs, see `ListWanted` in `broker.frt`.
+pub(crate) struct WantedList {
+    /// Which store asks.
+    pub run: u64,
+    pub space: u64,
+    pub id: u32,
+    pub server: Vec<u8>,
+    pub tag: [u8; 32],
+    pub replaces: Option<[u8; 32]>,
+    pub connections: Vec<[u8; 32]>,
 }
 
 /// A space that this computer joins now. See [`Broker::away`] for how far it is.
@@ -279,6 +328,32 @@ impl Broker {
         self.manage(move |m| m.space_state(id, space))
     }
 
+    /// Use the server of this code for a space. Only an owner can, and everybody in the space sees it.
+    /// The server keeps messages until all devices have them, and can read none of them.
+    ///
+    /// The code of the server that the space already has only changes its addresses. Another one is
+    /// refused until the first one is [removed](Broker::remove_server) everywhere.
+    pub fn set_server(
+        &self,
+        id: DatabaseId,
+        space: u64,
+        code: &str,
+    ) -> io::Result<Result<Decision, CannotUse>> {
+        let code = code.to_owned();
+        self.manage(move |m| m.set_server(id, space, &code))
+    }
+
+    /// Only an owner can. A computer of whoever has entered the server tells it to delete everything,
+    /// once all others know. If the server cannot be reached, it does so itself after 30 days.
+    pub fn remove_server(&self, id: DatabaseId, space: u64) -> io::Result<Decision> {
+        self.govern(id, space, Wish::SetServer { server: None })
+    }
+
+    /// `None` if the space has no server. Changes come as [`SpaceEvent::StateChanged`].
+    pub fn server_state(&self, id: DatabaseId, space: u64) -> io::Result<Option<ServerState>> {
+        self.manage(move |m| m.server_state(id, space))
+    }
+
     /// Changes to members and states of spaces from now on.
     pub fn space_events(&self) -> io::Result<SpaceEvents> {
         Ok(self.directory()?.log().subscribe())
@@ -314,6 +389,59 @@ impl Broker {
 }
 
 impl Manager {
+    fn set_server(
+        &mut self,
+        id: DatabaseId,
+        space: u64,
+        code: &str,
+    ) -> io::Result<Result<Decision, CannotUse>> {
+        let server = match self.person().server(code) {
+            Ok(server) => server,
+            Err(wrong) => return Ok(Err(CannotUse::Code(wrong))),
+        };
+        let has = self.space_state(id, space)?.server;
+        if has.is_some_and(|has| has.leaving || has.key != server.key.0) {
+            return Ok(Err(CannotUse::HasServer));
+        }
+        let server = Some(server);
+        self.govern(id, space, &Wish::SetServer { server }).map(Ok)
+    }
+
+    fn server_state(&mut self, id: DatabaseId, space: u64) -> io::Result<Option<ServerState>> {
+        let server = self.space_state(id, space)?.server;
+        let contact = self.directory.lock().server(id, space);
+        Ok(server.map(|server| ServerState {
+            key: ServerKey(server.key),
+            addresses: server.addresses,
+            is_leaving: server.leaving,
+            reachable: contact.reachable,
+            is_ready: contact.known,
+            last_contact_ms: contact.last_contact_ms,
+            used_bytes: contact.used_bytes,
+        }))
+    }
+
+    /// The store knows the members, but not the account at the server.
+    pub(crate) fn sign_list(&self, wanted: WantedList) -> io::Result<()> {
+        let server = Server::decode(&wanted.server).map_err(io::Error::other)?;
+        let connections: Vec<_> = wanted.connections.into_iter().map(ConnectionKey).collect();
+        let list = self.person().mailbox_list(
+            &server,
+            SpaceTag(wanted.tag),
+            wanted.replaces.map(SpaceTag),
+            &connections,
+            now_unix_ms(),
+        );
+        // If the store has ended meanwhile, the next one asks again.
+        let call = Call::ListSigned {
+            space: wanted.space,
+            id: wanted.id,
+            list: list.map(|list| Request::Register(list).encode()),
+        };
+        self.control.rpc(wanted.run, call, self.times.command)?;
+        Ok(())
+    }
+
     pub(crate) fn space_state(
         &mut self,
         id: DatabaseId,

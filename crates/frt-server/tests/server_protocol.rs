@@ -106,7 +106,9 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
 
     // Bob calls Hello -> Welcome with his loopback SocketAddr and SpaceLimits.
     match c_bob.hello(tag1).await.unwrap() {
-        HelloOutcome::Welcome { your_addr, limits } => {
+        HelloOutcome::Welcome {
+            your_addr, limits, ..
+        } => {
             assert_eq!(your_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
             assert_ne!(your_addr.port(), 0);
             assert_eq!(limits, AccountLimits::default().space_limits());
@@ -241,10 +243,10 @@ async fn news_of_large_pieces_and_after_coming_back() {
     let register = async |tag, number, devices: &[&ConnectionSecret]| {
         let keys = devices.iter().map(|d| d.public()).collect();
         let list = SpaceList::sign(&acct, tag, number, keys, None).unwrap();
-        assert_eq!(c_ana.register(list).await.unwrap(), RegisterOutcome::Ok);
+        c_ana.register(list).await.unwrap()
     };
-    register(tag, 1, &[&ana, &bob]).await;
-    register(other, 1, &[&bob]).await;
+    assert_eq!(register(tag, 1, &[&ana, &bob]).await, RegisterOutcome::Ok);
+    assert_eq!(register(other, 1, &[&bob]).await, RegisterOutcome::Ok);
     assert!(matches!(
         c_bob.list(tag, vec![]).await.unwrap(),
         ListOutcome::Streams { position: 0, .. }
@@ -275,9 +277,12 @@ async fn news_of_large_pieces_and_after_coming_back() {
 
     // Bob is still in the other space, so he stays connected. He has to notice that he misses a piece.
     let eva = ConnectionSecret::from_seed([3; 32]);
-    register(tag, 2, &[&ana, &eva]).await;
+    let outcome = register(tag, 2, &[&ana, &eva]).await;
+    assert_eq!(outcome, RegisterOutcome::Added);
     put(5, 10).await;
-    register(tag, 3, &[&ana, &bob, &eva]).await;
+    // Whoever has registered it knows now that somebody may lack something.
+    let outcome = register(tag, 3, &[&ana, &bob, &eva]).await;
+    assert_eq!(outcome, RegisterOutcome::Added);
     put(6, 10).await;
     let behind = tokio::time::timeout(Duration::from_secs(3), news.next()).await;
     assert_eq!(behind.unwrap().unwrap(), News::Behind { tag });

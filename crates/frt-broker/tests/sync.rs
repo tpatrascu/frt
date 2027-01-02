@@ -4,36 +4,29 @@
 
 mod common;
 
+use common::sides::*;
 use common::*;
-use frt_app_schema::AppSchema;
 use frt_broker::life::{Phase, Rules};
-use frt_broker::person::Person;
 use frt_broker::shell_proto::NamedBy;
-use frt_broker::state::StateStore;
 use frt_broker::{
     Broker, BrokerPaths, Kept, Looked, Obstacle, PairingState, Preview, SpaceEvent, Times,
 };
 use frt_sandbox::systemd::StdioMode;
-use frt_store::app_schema::store_schema;
 use frt_store::outside::Stage;
-use frt_store::own::{Identity, Role, TestSpace};
+use frt_store::own::{Role, TestSpace};
 use frt_store::store::{Settings, Store};
 use frt_store::sync::{Decision, SyncEvent};
 use frt_sync::contact::Address;
-use frt_sync::crypto::{ConnectionSecret, DeviceSecret, InviteSecret, PersonKey};
+use frt_sync::crypto::{InviteSecret, PersonKey};
 use frt_sync::identity::Invitation;
-use frt_sync::message::{Have, Message};
+use frt_sync::message::Have;
 use frt_sync::outside::CannotLeave;
-use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
-use std::net::UdpSocket;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-const SPACE: u64 = 7;
 const KILLS: u32 = 20;
 /// So many that a copy is not done before the last break. Without optimization, each start of a store
 /// with all of them would take seconds.
@@ -43,119 +36,9 @@ const MANY: u64 = if cfg!(debug_assertions) {
     300_000
 };
 
-fn times() -> Times {
-    Times {
-        stores: Rules {
-            // Longer than a store takes to start on a busy computer. Otherwise, two stores that have
-            // to talk can miss each other again and again.
-            idle: Duration::from_millis(1_500),
-            healthy: Duration::from_millis(100),
-            pause: Duration::from_millis(5),
-            longest_pause: Duration::from_millis(50),
-        },
-        // A store with many rows opens slowly without optimization.
-        command: Duration::from_secs(20),
-        ..Times::default()
-    }
-}
-
-/// Everything that a broker of one of the two needs.
-struct Side {
-    home: Home,
-    args: Vec<OsString>,
-    db: [u8; 32],
-}
-
-impl Side {
-    fn paths(&self) -> BrokerPaths {
-        BrokerPaths {
-            sync_args: self.args.clone(),
-            sync_stdio: StdioMode::Piped,
-            ..Home::paths()
-        }
-    }
-
-    fn open(&self) -> Broker {
-        Broker::open_with(&self.home.0, self.paths(), times(), None).unwrap()
-    }
-
-    fn folder(&self) -> PathBuf {
-        let name = frt_package::format_hex_32(&self.db);
-        self.home.0.join("databases").join(name)
-    }
-
-    /// Only while no broker is open.
-    fn identity(&self) -> Identity {
-        let (_disk, state) = StateStore::open(&self.home.0).unwrap();
-        let person = Person::open(&self.home.0.join("broker"), false).unwrap();
-        let seed = state.databases[0].device_seed.0;
-        let cert = person.device_cert(&DeviceSecret::from_seed(seed));
-        Identity::new(seed, cert).unwrap()
-    }
-
-    fn store(&self, settings: Settings) -> Store {
-        let schema = store_schema(&AppSchema::parse(SCHEMA).unwrap()).unwrap();
-        Store::open(&self.folder(), schema, self.identity(), settings).unwrap()
-    }
-
-    /// What it has, straight from its files.
-    fn have(&self) -> Have {
-        let store = self.store(Settings::default());
-        let haves = store.last_haves().unwrap();
-        let Message::Have(have) = &haves[&SPACE].message else {
-            panic!()
-        };
-        have.clone()
-    }
-
-    fn connection(&self) -> ConnectionSecret {
-        let file = fs::read(self.home.0.join("sync/connection")).unwrap();
-        ConnectionSecret::from_seed(file[8..40].try_into().unwrap())
-    }
-}
-
 /// Two homes with the same app, which do not know each other.
 fn two_homes(tag: &str) -> [Side; 2] {
     homes(tag, [true; 2])
-}
-
-/// So many, and which ones have the app.
-fn homes<const N: usize>(tag: &str, have_app: [bool; N]) -> [Side; N] {
-    // All stay taken until all are chosen.
-    let sockets = [0; N].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
-    let ports = sockets.map(|socket| socket.local_addr().unwrap().port());
-    let mut sides = std::array::from_fn(|n| {
-        let home = Home::new(&format!("{tag}{n}"));
-        home.with_app();
-        let b = home.open();
-        if have_app[n] {
-            assert_eq!(install(&b, home.pack("Tasks", 1, &define(), QUERY)), 1);
-        }
-        // Nobody answers at this address. The option below replaces it.
-        let nobody = format!("192.0.2.1:{}", ports[n]).parse().unwrap();
-        b.set_network(false, Some(nobody)).unwrap();
-        let db = (b.state().unwrap().databases.first()).map_or([0; 32], |db| db.id);
-        fs::write(home.0.join("sync/port"), ports[n].to_string()).unwrap();
-        Side {
-            home,
-            args: vec![],
-            db,
-        }
-    });
-    let mut args: Vec<OsString> = vec!["--this-computer".into(), "--short-pauses".into()];
-    for n in 0..N {
-        let key = frt_package::format_hex_32(&sides[n].connection().public().0);
-        args.push("--instead".into());
-        args.push(format!("{key}=127.0.0.1:{}", ports[n]).into());
-    }
-    for side in &mut sides {
-        side.args = args.clone();
-    }
-    sides
-}
-
-fn define() -> String {
-    DEFINE.replace("needs = [", "needs = [\"insert tasks(space, id, title)\", ")
 }
 
 /// The same with a space in both that everybody can write, without the network.

@@ -191,6 +191,10 @@ impl<T: Tx> Tx for Seen<'_, T> {
         self.all.carried_envelope(author, number)
     }
 
+    fn mail(&self) -> Result<Option<frt_sync::tx::MailRecord>> {
+        self.all.mail()
+    }
+
     fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {
         Err(Error::Bug("an app never writes itself".into()))
     }

@@ -472,6 +472,18 @@ impl Store {
         self.sync.deliver(message)
     }
 
+    /// What the sync service says about the mailbox of a space: a
+    /// [`FromMail`](frt_sync::mail::FromMail).
+    pub fn mail(&self, space: u64, bytes: &[u8]) -> Delivered {
+        self.sync.mail(space, bytes)
+    }
+
+    /// The answer to [`SyncEvent::ListWanted`](crate::sync::SyncEvent::ListWanted), as the server
+    /// gets it. `None` if this person cannot sign it.
+    pub fn list_signed(&self, space: u64, id: u32, list: Option<Vec<u8>>) {
+        self.sync.list_signed(space, id, list);
+    }
+
     /// Whether somebody is looking at an app of this database. Then the other devices hear of
     /// changes at once, and otherwise at most 20 times in a second.
     pub fn set_visible(&self, visible: bool) {

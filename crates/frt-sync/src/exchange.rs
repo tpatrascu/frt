@@ -56,6 +56,9 @@ const ASK_AGAIN_MS: u64 = 1_000;
 /// then, it goes on without them, and a device that comes with them later stops.
 pub const MAX_WAIT_FOR_LOST_MS: u64 = 7 * 24 * 3_600 * 1_000;
 
+/// The most keys from a mailbox that wait for their removal.
+const MAX_WAITING_KEYS: usize = 32;
+
 /// The numbers of the contacts and names that a device has.
 type News = (BTreeMap<DeviceKey, u64>, BTreeMap<PersonKey, u64>);
 
@@ -91,10 +94,21 @@ pub enum Handled {
 /// If it is dropped, nothing is wrong. The sender offers the rest again.
 #[derive(Debug)]
 pub struct Work {
-    from: DeviceKey,
+    /// `None` if it comes from a mailbox. Then there is nobody to answer.
+    from: Option<DeviceKey>,
     /// The state of the space when the message came.
     before: Meta,
     rest: Rest,
+}
+
+impl Work {
+    pub(crate) fn of(from: Option<DeviceKey>, before: Meta, entries: Entries) -> Self {
+        let rest = Rest::Entries {
+            batches: entries.batches.into(),
+            ready: VecDeque::new(),
+        };
+        Self { from, before, rest }
+    }
 }
 
 #[derive(Debug)]
@@ -141,7 +155,7 @@ pub struct Session {
     secret: DeviceSecret,
     partners: BTreeSet<DeviceKey>,
     /// Only on the home: when each partner has made the newest `Have` that arrived here. An older
-    /// one says nothing about what the partner has now.
+    /// one says nothing about what the partner has now. Under its own key is what a mailbox has shown.
     said: BTreeMap<DeviceKey, u64>,
     /// Whether the home has got the [proof](Session::proof) since the last connection.
     told_home: bool,
@@ -163,6 +177,10 @@ pub struct Session {
     ignored: BTreeSet<DeviceKey>,
     /// The authenticated notice that this device was removed, if any.
     received_removal: Option<RemovedNotice>,
+    /// See [`Session::epoch_start`]. These never change.
+    pub(crate) epoch_starts: BTreeMap<u64, u64>,
+    /// Something from the mailbox has to come again later.
+    throttled: bool,
 }
 
 impl Session {
@@ -193,6 +211,8 @@ impl Session {
             flood: FloodGuard::new(flood_config),
             ignored: BTreeSet::new(),
             received_removal: None,
+            epoch_starts: BTreeMap::new(),
+            throttled: false,
         }
     }
 
@@ -540,7 +560,7 @@ impl Session {
     }
 
     /// If the histories differ, save that.
-    fn stop_after<T: Tx, R>(&self, tx: &mut T, result: Result<R>) -> Result<R> {
+    pub(crate) fn stop_after<T: Tx, R>(&self, tx: &mut T, result: Result<R>) -> Result<R> {
         if let Err(Error::Stop(stop)) = result
             && self.member().meta(tx).is_ok()
         {
@@ -635,17 +655,11 @@ impl Session {
         let result = match &wire.message {
             Message::Have(have) => self.on_have(tx, &meta, &space_members, &epochs, from, have),
             Message::Changes(changes) => {
-                return self.on_changes(tx, meta, &space_members, &epochs, from, changes);
+                return self.on_changes(tx, meta, &space_members, &epochs, Some(from), changes);
             }
             Message::Entries(entries) => {
-                return Ok(Handled::More(Box::new(Work {
-                    from,
-                    before: meta,
-                    rest: Rest::Entries {
-                        batches: entries.batches.clone().into(),
-                        ready: VecDeque::new(),
-                    },
-                })));
+                let work = Work::of(Some(from), meta, entries.clone());
+                return Ok(Handled::More(Box::new(work)));
             }
             Message::KeyWrap(kw) => self.on_key_wrap(tx, &meta, &space_members, &epochs, from, kw),
             Message::Contacts(contacts) => self.on_contacts(tx, &space_members, &contacts.contacts),
@@ -685,6 +699,11 @@ impl Session {
         let mut lost = meta.lost.clone().unwrap_or_default();
         let before = (lost.claims.get(&from)).map(|before| before.said_ms);
         let newest = self.said.get(&from).copied().max(before);
+        // What the home has again by now says nothing about how long it waits for the rest.
+        lost.claims.retain(|_, claim| claim.end > meta.log_number);
+        if lost.claims.is_empty() {
+            lost.since_ms = self.flood.now_ms();
+        }
         if newest <= Some(claim.said_ms) {
             self.said.insert(from, claim.said_ms);
             // Both can be from the same millisecond.
@@ -696,9 +715,6 @@ impl Session {
             lost.claims.insert(from, Claim { end, ..claim });
         }
         lost.claims.retain(|_, claim| claim.end > meta.log_number);
-        if meta.lost.is_none() {
-            lost.since_ms = self.flood.now_ms();
-        }
         let lost = Some(lost).filter(|lost| !lost.claims.is_empty());
         if lost == meta.lost {
             return Ok(meta.clone());
@@ -765,7 +781,7 @@ impl Session {
         }
     }
 
-    fn wrap(
+    pub(crate) fn wrap(
         &self,
         space_members: &SpaceMembers,
         key: &EpochKey,
@@ -787,7 +803,7 @@ impl Session {
 
     /// The key for the first own removal after the change `last`, for the home. The removal goes
     /// with the changes.
-    fn offer<T: Tx>(
+    pub(crate) fn offer<T: Tx>(
         &self,
         tx: &T,
         space_members: &SpaceMembers,
@@ -1083,18 +1099,19 @@ impl Session {
 
     /// Changes that are not in the log yet. Each envelope has the signature of its author, and it does
     /// not matter who brings it. The home gives them their place, and everybody else carries them.
-    fn on_changes<T: Tx>(
+    pub(crate) fn on_changes<T: Tx>(
         &mut self,
         tx: &mut T,
         meta: Meta,
         space_members: &SpaceMembers,
         epochs: &BTreeMap<u64, EpochRecord>,
-        from: DeviceKey,
+        from: Option<DeviceKey>,
         changes: &Changes,
     ) -> Result<Handled> {
         let nothing = || Ok(Handled::Done(vec![]));
         let is_home = meta.home == self.device;
         if is_home && self.has_lost_entries(&meta) {
+            self.throttled |= from.is_none();
             return nothing();
         }
         let Some(epoch) = epochs.get(&meta.epoch) else {
@@ -1120,6 +1137,10 @@ impl Session {
             // If the sender does not know of the new epoch, it gets the key and our `Have`. Then it
             // encrypts its own changes again, and forgets those that it carries.
             if let Some(stale) = new.iter().find(|env| env.epoch < meta.epoch) {
+                // A mailbox has nobody who could do that. The author finds the new epoch there.
+                let Some(from) = from else {
+                    continue;
+                };
                 let (stale, tag) = (stale.epoch, changes.space_tag);
                 let key = self.next_key(&meta, space_members, epochs, from, stale, tag)?;
                 let mut out: Vec<_> = (key.into_iter())
@@ -1134,11 +1155,12 @@ impl Session {
                     break;
                 };
                 // Whoever sends this has paid for it. But an author must not get more by using several.
-                if author != from
+                if from != Some(author)
                     && let FloodDecision::Drop(_) =
                         self.flood.check_author(author, env.encoded_len())
                 {
-                    self.ignored.insert(from);
+                    self.ignored.extend(from);
+                    self.throttled |= from.is_none();
                     break;
                 }
                 checked.push((env.clone(), payloads));
@@ -1185,7 +1207,7 @@ impl Session {
         epoch: &EpochRecord,
         carried: &AllCarried,
         mut known: BTreeMap<DeviceKey, u64>,
-        from: DeviceKey,
+        from: Option<DeviceKey>,
         authors: VecDeque<Checked>,
     ) -> Result<Vec<Outgoing>> {
         let mut room = Room::new(carried);
@@ -1217,7 +1239,7 @@ impl Session {
             records.carried.insert((author, env.number), Some(env));
         }
         let mut messages = Vec::new();
-        if !passed.is_empty() && self.partners.contains(&meta.home) && from != meta.home {
+        if !passed.is_empty() && self.partners.contains(&meta.home) && from != Some(meta.home) {
             let changes = Message::Changes(Changes {
                 space_tag: epoch.space_tag,
                 envelopes: passed,
@@ -1229,7 +1251,10 @@ impl Session {
             messages.extend(self.announce(tx)?);
         }
         // The sender may have more.
-        if (has_gap || !records.carried.is_empty()) && !messages.iter().any(|m| m.to == from) {
+        if let Some(from) = from
+            && (has_gap || !records.carried.is_empty())
+            && !messages.iter().any(|m| m.to == from)
+        {
             messages.push(self.have(tx, from)?);
         }
         Ok(messages)
@@ -1240,16 +1265,17 @@ impl Session {
         &mut self,
         tx: &mut T,
         before: &Meta,
-        from: DeviceKey,
+        from: Option<DeviceKey>,
         authors: &mut VecDeque<Checked>,
         has_gap: &mut bool,
     ) -> Result<Option<Vec<Outgoing>>> {
         let changes = authors.front().expect("there is one until all are done");
         let author = changes[0].0.from;
         let last = (changes.last()).map_or(0, |(env, _)| env.last_number());
-        let nothing = BTreeMap::new();
-        let offered = self.offered.get(&author).unwrap_or(&nothing);
-        let taken = (self.member()).order_envelopes(tx, &self.secret, author, changes, offered)?;
+        // A mailbox has brought some of them, and says not from whom.
+        let mut offered = tx.new_keys()?;
+        offered.extend(self.offered.get(&author).cloned().unwrap_or_default());
+        let taken = (self.member()).order_envelopes(tx, &self.secret, author, changes, &offered)?;
         // What comes behind a new epoch was encrypted for the previous one, and must be sent again.
         if matches!(taken, Taken::UpTo(number) if number < last)
             && self.member().meta(tx)?.epoch == before.epoch
@@ -1269,7 +1295,7 @@ impl Session {
         }
         let messages = if self.member().meta(tx)?.log_number > before.log_number {
             self.tell_all(tx)?
-        } else if *has_gap {
+        } else if let Some(from) = from.filter(|_| *has_gap) {
             self.tell(tx, from)?
         } else {
             // If a key is missing, it comes with the change, and this device speaks when it has it.
@@ -1285,7 +1311,7 @@ impl Session {
         &mut self,
         tx: &mut T,
         before: &Meta,
-        from: DeviceKey,
+        from: Option<DeviceKey>,
         batches: &mut VecDeque<OrderBatch>,
         ready: &mut VecDeque<(OrderBatch, Vec<Entry>)>,
     ) -> Result<Option<Vec<Outgoing>>> {
@@ -1352,7 +1378,7 @@ impl Session {
         }
         if self.member().meta(tx)?.log_number > before.log_number {
             self.tell_all(tx).map(Some)
-        } else if too_early {
+        } else if let Some(from) = from.filter(|_| too_early) {
             self.tell(tx, from).map(Some)
         } else {
             Ok(Some(vec![]))
@@ -1360,7 +1386,12 @@ impl Session {
     }
 
     /// Whether the first batch that is not here yet is from the home, and comes next.
-    fn brings_more<T: Tx>(&self, tx: &T, meta: &Meta, entries: &Entries) -> Result<bool> {
+    pub(crate) fn brings_more<T: Tx>(
+        &self,
+        tx: &T,
+        meta: &Meta,
+        entries: &Entries,
+    ) -> Result<bool> {
         for batch in &entries.batches {
             if !is_here(tx, meta, batch)? {
                 return Ok(batch.term == meta.term
@@ -1497,15 +1528,8 @@ impl Session {
             return self.tell_all(tx);
         }
 
-        let known = tx.removals()?;
-        let news = kw.notices.iter().filter(|notice| {
-            let device = space_members.devices.get(&notice.device);
-            notice.space == self.space
-                && known.get(&notice.device) != Some(notice)
-                && device.is_some_and(|d| notice.is_valid(d.person, &space_members.members))
-        });
         let records = Records {
-            removals: news.map(|n| (n.device, n.clone())).collect(),
+            removals: self.new_notices(tx, space_members, &kw.notices)?,
             ..Records::default()
         };
         if records != Records::default() {
@@ -1519,7 +1543,112 @@ impl Session {
         Ok(vec![])
     }
 
-    fn on_contacts<T: Tx>(
+    /// A key from a mailbox. Nobody says whose it is, and its removal may come later.
+    ///
+    /// So every device keeps it until then. A member could bring any number of useless ones, so an
+    /// older one has to make room.
+    pub(crate) fn on_mailed_key<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        meta: &Meta,
+        space_members: &SpaceMembers,
+        epochs: &BTreeMap<u64, EpochRecord>,
+        kw: &KeyWrap,
+    ) -> Result<Vec<Outgoing>> {
+        let tag = kw.key.tag;
+        if tag == meta.epoch_tag {
+            return self.on_key_wrap(tx, meta, space_members, epochs, self.device, kw);
+        }
+        let waiting = tx.new_keys()?;
+        let is_known = epochs.values().any(|known| known.space_tag == tag);
+        if is_known || waiting.contains_key(&tag) {
+            return Ok(vec![]);
+        }
+        let Ok(key) = kw.key.open(self.space, &self.secret) else {
+            return Ok(vec![]);
+        };
+        let mut records = Records {
+            new_keys: BTreeMap::from([(tag, Some(key))]),
+            ..Records::default()
+        };
+        if waiting.len() >= MAX_WAITING_KEYS {
+            let own: BTreeSet<_> = (tx.outbox()?.iter())
+                .filter_map(|own| match &own.payload {
+                    LogPayload::Governance(op) => op.op.new_tag(),
+                    LogPayload::Data(_) => None,
+                })
+                .collect();
+            let other = waiting.keys().find(|tag| !own.contains(tag));
+            records.new_keys.extend(other.map(|&tag| (tag, None)));
+        }
+        if meta.home == self.device {
+            records.removals = self.new_notices(tx, space_members, &kw.notices)?;
+        }
+        tx.write(&[], &records)?;
+        Ok(vec![])
+    }
+
+    /// Those that the home does not know yet.
+    fn new_notices<T: Tx>(
+        &self,
+        tx: &T,
+        space_members: &SpaceMembers,
+        notices: &[RemovedNotice],
+    ) -> Result<BTreeMap<DeviceKey, RemovedNotice>> {
+        let known = tx.removals()?;
+        let news = notices.iter().filter(|notice| {
+            let device = space_members.devices.get(&notice.device);
+            notice.space == self.space
+                && known.get(&notice.device) != Some(notice)
+                && device.is_some_and(|d| notice.is_valid(d.person, &space_members.members))
+        });
+        Ok(news.map(|n| (n.device, n.clone())).collect())
+    }
+
+    /// The home has signed these entries. If it does not have them, it has lost them.
+    ///
+    /// The mailbox never takes this back. So the home waits until it has them, or for as long as it
+    /// waits for a partner.
+    pub(crate) fn notice_end<T: Tx>(
+        &mut self,
+        tx: &mut T,
+        meta: Meta,
+        entries: &Entries,
+    ) -> Result<Meta> {
+        let Some(batch) = entries.batches.last().filter(|_| meta.home == self.device) else {
+            return Ok(meta);
+        };
+        let last = batch.last_number().unwrap_or(0);
+        if last <= lost_end(&meta).max(meta.log_number)
+            || batch.term != meta.term
+            || batch.verify_home(self.device, self.space).is_err()
+        {
+            return Ok(meta);
+        }
+        // The clock can have gone back since the last one.
+        let claims = meta.lost.iter().flat_map(|lost| &lost.claims);
+        let before = (claims.filter(|(device, _)| **device == self.device))
+            .map(|(_, claim)| claim.said_ms)
+            .chain(self.said.get(&self.device).copied())
+            .max();
+        let claim = Claim {
+            said_ms: self.flood.now_ms().max(before.unwrap_or(0)),
+            end: last,
+        };
+        self.claim(tx, &meta, self.device, claim)
+    }
+
+    /// Whether the mailbox may bring something else now. It pays for itself, and for no member.
+    pub(crate) fn can_take_mail(&mut self, bytes: usize) -> bool {
+        // This device never sends itself anything, so its own key is free.
+        self.flood.check_message(self.device, bytes, 0, 0) == FloodDecision::Allow
+    }
+
+    pub(crate) fn take_throttled(&mut self) -> bool {
+        std::mem::take(&mut self.throttled)
+    }
+
+    pub(crate) fn on_contacts<T: Tx>(
         &mut self,
         tx: &mut T,
         space_members: &SpaceMembers,
@@ -1590,7 +1719,7 @@ impl Session {
     }
 
     /// The names of all members who have chosen one.
-    fn cards<T: Tx>(&self, tx: &T) -> Result<BTreeMap<PersonKey, PersonCard>> {
+    pub(crate) fn cards<T: Tx>(&self, tx: &T) -> Result<BTreeMap<PersonKey, PersonCard>> {
         let mut cards = tx.cards()?;
         if !cards.is_empty() {
             let members = tx.members()?;
@@ -1600,7 +1729,7 @@ impl Session {
     }
 
     /// The contacts of all active devices.
-    fn contacts<T: Tx>(
+    pub(crate) fn contacts<T: Tx>(
         &self,
         tx: &T,
         space_members: &SpaceMembers,
@@ -1705,7 +1834,7 @@ impl Session {
     ///
     /// Returns `Ok(None)` if this device joined via snapshot (or trimmed history) after
     /// `after_log_number`, or if the next stored batch requires an epoch newer than `max_epoch`.
-    fn entries<T: Tx>(
+    pub(crate) fn entries<T: Tx>(
         &self,
         tx: &T,
         space_tag: SpaceTag,
@@ -1805,7 +1934,7 @@ impl Session {
     }
 
     /// Pack our own unconfirmed payloads after `last` into one signed, encrypted [`Envelope`].
-    fn changes<T: Tx>(
+    pub(crate) fn changes<T: Tx>(
         &self,
         tx: &T,
         meta: &Meta,
@@ -1883,7 +2012,7 @@ impl Session {
 
     /// The last own change that others can carry, if not all of them. A removal needs its key, which
     /// only its author gives to the home. So it waits until the two meet, and so does what follows.
-    fn own_end<T: Tx>(&self, tx: &T) -> Result<Option<u64>> {
+    pub(crate) fn own_end<T: Tx>(&self, tx: &T) -> Result<Option<u64>> {
         let keys = tx.new_keys()?;
         if keys.is_empty() {
             return Ok(None);

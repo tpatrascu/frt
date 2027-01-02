@@ -104,8 +104,9 @@ async fn calls(
         .register(list(number, vec![ana.public(), bob.public()])?)
         .await?
     {
-        RegisterOutcome::Ok => done("registered a space"),
-        RegisterOutcome::Refused => {
+        RegisterOutcome::Ok | RegisterOutcome::Added => done("registered a space"),
+        // The second is only for lists with another name before them.
+        RegisterOutcome::Refused | RegisterOutcome::Unlisted => {
             return Err(
                 "the server does not accept the account. Was it removed, or is another check \
                  running?"

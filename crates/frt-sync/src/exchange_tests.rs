@@ -1352,6 +1352,11 @@ impl Tx for Failing<'_> {
         self.inner.carried_envelope(author, number)
     }
 
+    fn mail(&self) -> Result<Option<crate::tx::MailRecord>> {
+        self.call()?;
+        self.inner.mail()
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.call()?;
         self.inner.write(difference, records)

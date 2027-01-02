@@ -728,6 +728,10 @@ mod tests {
             unreachable!()
         }
 
+        fn mail(&self) -> Result<Option<crate::tx::MailRecord>> {
+            unreachable!()
+        }
+
         fn write(&mut self, _: &[RowChange], _: &Records) -> Result<()> {
             unreachable!()
         }

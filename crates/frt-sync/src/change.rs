@@ -130,6 +130,8 @@ pub enum Malformed {
     WrongChecksum,
     /// A text that cannot be a [`Name`](crate::names::Name).
     WrongName,
+    /// Something that cannot be a [`Server`](crate::server::Server).
+    WrongServer,
     /// A person appears twice or in the wrong order.
     PersonOrder(PersonKey),
 }

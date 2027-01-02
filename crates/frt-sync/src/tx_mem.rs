@@ -13,8 +13,8 @@ use crate::message::RemovedNotice;
 use crate::names::PersonCard;
 use crate::schema::{IndexNo, Schema, TableNo};
 use crate::tx::{
-    Carried, EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, OutboxEntry, OutboxWrite,
-    Records, RowChange, Tx,
+    Carried, EpochRecord, Hash, InviteRecord, Limit, LogEntry, MailRecord, Meta, OutboxEntry,
+    OutboxWrite, Records, RowChange, Tx,
 };
 use crate::value::{Key, Row, Value};
 
@@ -50,6 +50,7 @@ pub struct MemTx<'a> {
     cards: BTreeMap<PersonKey, PersonCard>,
     carried: BTreeMap<(DeviceKey, u64), Envelope>,
     refused: BTreeMap<u64, Option<Refusal>>,
+    mail: Option<MailRecord>,
 }
 
 impl<'a> MemTx<'a> {
@@ -79,6 +80,7 @@ impl<'a> MemTx<'a> {
             cards: BTreeMap::new(),
             carried: BTreeMap::new(),
             refused: BTreeMap::new(),
+            mail: None,
         }
     }
 
@@ -222,6 +224,10 @@ impl Tx for MemTx<'_> {
         Ok(self.carried.get(&(author, number)).cloned())
     }
 
+    fn mail(&self) -> Result<Option<MailRecord>> {
+        Ok(self.mail.clone())
+    }
+
     fn write(&mut self, difference: &[RowChange], records: &Records) -> Result<()> {
         self.check(difference, records)?;
         // All old values go first, because another row of the same difference may take them.
@@ -292,6 +298,9 @@ impl Tx for MemTx<'_> {
             self.invites.insert(secret_hash, *record);
         }
         put_or_delete(&mut self.new_keys, &records.new_keys);
+        if let Some(mail) = &records.mail {
+            self.mail.clone_from(mail);
+        }
         self.removals.extend(records.removals.clone());
         self.removed_keys.extend(&records.removed_keys);
         put_or_delete(&mut self.contacts, &records.contacts);

@@ -140,8 +140,15 @@ pub enum CreateAccountOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterOutcome {
     Ok,
+    /// The same, and the server already knew the space by this name, but not all of these devices.
+    /// They do not get what the others have confirmed before, so somebody has to bring it again.
+    Added,
     Refused,
     LimitReached,
+    /// The list for the next name has a device that is not in the list for the name before it, so this
+    /// device could not fetch the key for the next one. Perhaps another computer of the account has
+    /// sent an older list meanwhile. Nothing has changed: register the old name again first.
+    Unlisted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +157,11 @@ pub enum HelloOutcome {
     Welcome {
         your_addr: SocketAddr,
         limits: SpaceLimits,
+        /// What the pieces of this space need now, against `limits.max_space_bytes`.
+        used_bytes: u64,
+        /// When the server has first heard of this name. Another time than before means that it has
+        /// lost everything since then, however high its positions are.
+        began_ms: u64,
     },
 }
 
@@ -624,13 +636,20 @@ impl Response {
                     RegisterOutcome::Ok => 0,
                     RegisterOutcome::Refused => 1,
                     RegisterOutcome::LimitReached => 2,
+                    RegisterOutcome::Added => 3,
+                    RegisterOutcome::Unlisted => 4,
                 });
                 1u16
             }
             Response::Hello(outcome) => {
                 match outcome {
                     HelloOutcome::Unknown => body.byte(0),
-                    HelloOutcome::Welcome { your_addr, limits } => {
+                    HelloOutcome::Welcome {
+                        your_addr,
+                        limits,
+                        used_bytes,
+                        began_ms,
+                    } => {
                         body.byte(1);
                         body.socket_addr(*your_addr);
                         body.u32(limits.max_piece_bytes);
@@ -638,6 +657,8 @@ impl Response {
                         body.u32(limits.max_pieces_per_hour);
                         body.u64(limits.max_bytes_per_hour);
                         body.u32(limits.retention_secs);
+                        body.u64(*used_bytes);
+                        body.u64(*began_ms);
                     }
                 }
                 2u16
@@ -747,6 +768,8 @@ impl Response {
                 0 => RegisterOutcome::Ok,
                 1 => RegisterOutcome::Refused,
                 2 => RegisterOutcome::LimitReached,
+                3 => RegisterOutcome::Added,
+                4 => RegisterOutcome::Unlisted,
                 other => return Err(Malformed::UnknownCase(u16::from(other))),
             }),
             2 => Response::Hello(decode_hello_outcome(&mut body)?),
@@ -803,6 +826,8 @@ fn decode_hello_outcome(body: &mut Reader<'_>) -> Result<HelloOutcome, Malformed
                     max_bytes_per_hour,
                     retention_secs,
                 },
+                used_bytes: body.u64()?,
+                began_ms: body.u64()?,
             })
         }
         other => Err(Malformed::UnknownCase(u16::from(other))),
@@ -1005,10 +1030,14 @@ mod tests {
             Response::Register(RegisterOutcome::Ok),
             Response::Register(RegisterOutcome::Refused),
             Response::Register(RegisterOutcome::LimitReached),
+            Response::Register(RegisterOutcome::Added),
+            Response::Register(RegisterOutcome::Unlisted),
             Response::Hello(HelloOutcome::Unknown),
             Response::Hello(HelloOutcome::Welcome {
                 your_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 4433),
                 limits: AccountLimits::default().space_limits(),
+                used_bytes: 0,
+                began_ms: 1_700,
             }),
             Response::Hello(HelloOutcome::Welcome {
                 your_addr: SocketAddr::new(
@@ -1016,6 +1045,8 @@ mod tests {
                     4433,
                 ),
                 limits: AccountLimits::open_registration().space_limits(),
+                used_bytes: 12_345,
+                began_ms: 1_700,
             }),
             Response::List(ListOutcome::Unknown),
             Response::List(ListOutcome::Streams {

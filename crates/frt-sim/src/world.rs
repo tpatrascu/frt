@@ -1480,6 +1480,8 @@ impl<'a, F: Files<'a>> World<'a, F> {
                 epoch: final_members.epoch,
                 epoch_tag: meta.epoch_tag,
                 name: name.as_ref(),
+                // These runs have no server. See `mailbox.rs`.
+                server: None,
                 members: &final_members.members,
                 devices: &final_members.devices,
                 seen: &content.seen,

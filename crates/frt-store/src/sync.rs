@@ -24,6 +24,7 @@ use frt_sync::exchange::{Handled, Outgoing, Session, Work};
 use frt_sync::governance::{DeviceRecord, GovOp, LogPayload};
 use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
+use frt_sync::mail::ToMail;
 use frt_sync::message::{
     Have, JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
@@ -31,7 +32,8 @@ use frt_sync::names::{Name, PersonCard};
 use frt_sync::ordered::MIN_PORTION;
 use frt_sync::outside::{CannotLeave, Leaving, Outside};
 use frt_sync::schema::Schema;
-use frt_sync::tx::{OutboxEntry, OutboxState, Tx};
+use frt_sync::server::Server;
+use frt_sync::tx::{Limit, OutboxEntry, OutboxState, Tx};
 
 use crate::copies::{Copies, Wanted};
 use crate::housekeeping::Housekeeping;
@@ -40,6 +42,11 @@ use crate::outside::{Host, Outsiders, Stage, What};
 use crate::own::{ExchangeTx, Own, Role};
 use crate::reader::Reader;
 use crate::turns::Source;
+
+mod mail;
+
+use mail::Mail;
+pub use mail::WantedList;
 
 /// Messages that wait for the thread. The next one gets [`Delivered::Busy`].
 const MAX_WAITING: usize = 256;
@@ -121,6 +128,8 @@ pub enum SyncEvent {
         /// Until when somebody may still come with an invitation, as Unix time in seconds. Also with
         /// one that was used, as long as its device has not told its contact. It can be in the past.
         invited_until: Option<u64>,
+        /// So this device has somebody to talk with, also if there is no other one.
+        has_server: bool,
         /// Somebody has told this device that it is no longer a member, although `members` can still
         /// contain it. The store does not remember this when it closes.
         is_removed: bool,
@@ -128,6 +137,11 @@ pub enum SyncEvent {
     /// [`Store::space_state`](crate::store::Store::space_state) is different now. If several of these
     /// wait, one is enough.
     State { space: u64 },
+    /// For the mailbox of a space, see [`frt_sync::mail`]. Only the sync service needs it.
+    Mail { space: u64, said: Box<ToMail> },
+    /// The server has to hear who may use it. Somebody with the key of the person signs it, see
+    /// [`Store::list_signed`](crate::store::Store::list_signed).
+    ListWanted { space: u64, list: Box<WantedList> },
     /// A problem of this device. The store tries again by itself. The text can contain private data.
     Failed { space: u64, reason: String },
 }
@@ -169,6 +183,8 @@ pub struct SpaceState {
     /// members, for example if somebody else was faster.
     pub refused: Vec<u64>,
     pub stopped: Option<Stop>,
+    /// Keeps messages for devices that are off.
+    pub server: Option<ServerInUse>,
     /// The device that decides the order.
     pub home: DeviceKey,
     /// Who has removed this device. The rows are here only until the store has saved that they go.
@@ -178,6 +194,14 @@ pub struct SpaceState {
     pub joining: Vec<DeviceKey>,
     /// All others. Those of the own person come first.
     pub devices: Vec<DeviceState>,
+}
+
+/// The server of a space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInUse {
+    pub server: Server,
+    /// An owner has removed it. This device still has to tell it or to ask it something.
+    pub is_leaving: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,11 +262,28 @@ impl Clock {
 /// What others can look at while the thread works. Nobody holds the lock for long.
 #[derive(Default)]
 struct Shared {
-    waiting: VecDeque<(u64, WireMessage, usize)>,
+    waiting: VecDeque<(u64, Waiting, usize)>,
     waiting_bytes: usize,
     connected: BTreeSet<DeviceKey>,
     contact_ms: BTreeMap<DeviceKey, u64>,
     spaces: BTreeMap<u64, Known>,
+}
+
+/// What another device has said, or what the server had.
+enum Waiting {
+    Message(Box<WireMessage>),
+    Mail {
+        id: u32,
+        tag: SpaceTag,
+        bytes: Vec<u8>,
+    },
+}
+
+impl Shared {
+    fn has_room(&self, bytes: usize) -> bool {
+        let full = self.waiting_bytes + bytes > MAX_WAITING_BYTES;
+        self.waiting.len() < MAX_WAITING && (!full || self.waiting.is_empty())
+    }
 }
 
 /// What was told last about a space.
@@ -271,16 +312,24 @@ impl Known {
 #[derive(Default)]
 struct Working {
     spaces: BTreeMap<u64, Space>,
-    /// The message that it has saved a part of.
-    current: Option<(u64, Box<Work>)>,
+    /// What it has saved a part of.
+    current: Option<Current>,
     /// How this device can be reached.
     reachable: Option<(ConnectionKey, Vec<Address>)>,
     /// When the thread is woken next.
     wakes: Option<(u64, Deadline)>,
 }
 
+struct Current {
+    space: u64,
+    work: Box<Work>,
+    /// The number of the piece, if it came from the server.
+    mail: Option<u32>,
+}
+
 struct Space {
     session: Session,
+    mail: Mail,
     /// When others may hear of the next own changes, if nobody is looking.
     free_ms: u64,
     /// Own changes that nobody has heard of.
@@ -300,6 +349,7 @@ impl Space {
     fn new(session: Session) -> Self {
         Self {
             session,
+            mail: Mail::default(),
             free_ms: 0,
             tell_at: None,
             held: BTreeMap::new(),
@@ -329,6 +379,12 @@ impl Space {
             self.again_at,
         ];
         times.into_iter().flatten().min()
+    }
+
+    /// The same, or when the service has to hear what there is for the mailbox. That changes nothing
+    /// for other devices.
+    fn next_with_mail(&self) -> Option<u64> {
+        self.next().into_iter().chain(self.mail.due).min()
     }
 }
 
@@ -441,9 +497,14 @@ impl Exchange {
             Err(err) => self.has_failed(0, &err),
         }
         self.job(move |sync| {
-            for space in spaces {
+            for &space in &spaces {
                 sync.tell_partners(space);
             }
+            let working = &mut *lock(&sync.working);
+            for space in spaces {
+                sync.delete_if_removed(working, space);
+            }
+            sync.wake_later(working);
         });
     }
 
@@ -459,6 +520,9 @@ impl Exchange {
             for space in sync.all() {
                 sync.tell_partners(space);
             }
+            let working = &mut *lock(&sync.working);
+            sync.mail_anew(working);
+            sync.wake_later(working);
         });
     }
 
@@ -480,6 +544,7 @@ impl Exchange {
                 for space in working.spaces.values_mut() {
                     space.held_until = space.held_until.map(|_| now);
                     space.ignored_until = space.ignored_until.map(|_| now);
+                    space.mail.due = space.mail.due.map(|_| now);
                     if space.tell_at.is_some() {
                         space.free_ms = 0;
                     }
@@ -506,7 +571,7 @@ impl Exchange {
                 });
                 waiting.chain(only_here.map(|(space, _)| *space)).collect()
             };
-            busy.extend(working.current.iter().map(|(space, _)| *space));
+            busy.extend(working.current.iter().map(|current| current.space));
             let mut haves = BTreeMap::new();
             for (&number, space) in &working.spaces {
                 if busy.contains(&number) || space.next().is_some() {
@@ -656,12 +721,12 @@ impl Exchange {
             // It ends the record of the join, which is only about the connection.
             let _ = self.outside.deliver(self, space, wire.clone());
         }
-        let full = shared.waiting_bytes + bytes.len() > MAX_WAITING_BYTES;
-        if shared.waiting.len() >= MAX_WAITING || full && !shared.waiting.is_empty() {
+        if !shared.has_room(bytes.len()) {
             return Delivered::Busy;
         }
         shared.waiting_bytes += bytes.len();
-        shared.waiting.push_back((space, wire, bytes.len()));
+        let message = Waiting::Message(Box::new(wire));
+        shared.waiting.push_back((space, message, bytes.len()));
         drop(shared);
         // As many jobs wait as messages. A message with several parts adds one for each other part.
         self.job(|sync| sync.take());
@@ -798,7 +863,11 @@ impl Exchange {
     /// [`Clock::Manual`], somebody has to call [`Exchange::sync_now`] then.
     pub(crate) fn next_ms(&self) -> Option<u64> {
         let working = lock(&self.working);
-        working.spaces.values().filter_map(Space::next).min()
+        working
+            .spaces
+            .values()
+            .filter_map(Space::next_with_mail)
+            .min()
     }
 
     pub(crate) fn members(&self, space: u64) -> Option<Vec<Member>> {
@@ -1094,8 +1163,12 @@ impl Exchange {
         record: Outside,
     ) -> SyncResult<()> {
         self.own.leave_space(space, &record)?;
-        working.spaces.remove(&space);
-        if (working.current.as_ref()).is_some_and(|(current, _)| *current == space) {
+        let known = working.spaces.remove(&space);
+        if known.is_some_and(|known| known.mail.has_server()) {
+            // The service must not ask the server for it anymore.
+            self.say_mail(space, ToMail::Nothing);
+        }
+        if (working.current.as_ref()).is_some_and(|current| current.space == space) {
             working.current = None;
         }
         {
@@ -1113,11 +1186,14 @@ impl Exchange {
         Ok(())
     }
 
-    /// Somebody who may do that has removed this device. So its copy goes, without asking anybody.
+    /// Somebody who may do that has removed this device. So its copy goes, without asking anybody. The
+    /// device knows it from a notice, or from the entry of the log, which the mailbox can have.
     fn delete_if_removed(self: &Arc<Self>, working: &mut Working, space: u64) {
         let known = working.spaces.get(&space);
-        let notice = known.and_then(|known| known.session.received_removal());
-        if notice.is_some()
+        let has_notice = known.is_some_and(|known| known.session.received_removal().is_some());
+        let has_entry = (lock(&self.shared).spaces.get(&space))
+            .is_some_and(|known| known.state.removed_by.is_some());
+        if (has_notice || has_entry)
             && let Err(err) = self.let_go(working, space, Outside::Deleting)
         {
             // It tries it again after the pause.
@@ -1153,6 +1229,9 @@ impl Exchange {
             let now = self.now_ms();
             let next = space.may_tell_at(self.visible.load(Ordering::Acquire));
             space.tell_at = Some(next.max(now));
+        }
+        if space.mail.has_server() {
+            self.mail_changes(working, number);
         }
         self.event(SyncEvent::State { space: number });
         self.wake_later(working);
@@ -1268,50 +1347,67 @@ impl Exchange {
         });
     }
 
-    /// The next part of a message.
+    /// The next part of a message, or of a piece that the server had.
     fn take(self: &Arc<Self>) {
         let working = &mut *lock(&self.working);
-        let (space, mut work) = match working.current.take() {
-            Some(current) => current,
-            None => {
-                let next = {
-                    let mut shared = lock(&self.shared);
-                    let next = shared.waiting.pop_front();
-                    if let Some((_, wire, bytes)) = &next {
-                        shared.waiting_bytes -= bytes;
-                        if shared.connected.contains(&wire.from) {
-                            shared.contact_ms.insert(wire.from, self.unix_ms());
-                        }
-                    }
-                    next
-                };
-                let Some((space, wire, _)) = next else {
-                    return;
-                };
-                if self.hold(working, space, &wire) {
-                    self.wake_later(working);
-                    return;
-                }
-                match self.begin(working, space, &wire) {
-                    Some(work) => (space, work),
-                    None => {
-                        self.wake_later(working);
-                        return;
-                    }
-                }
-            }
+        let current = working.current.take().or_else(|| self.next(working));
+        let Some(mut current) = current else {
+            self.wake_later(working);
+            return;
         };
-        match self.attempt(working, space, &mut |session, tx| {
-            session.go_on(tx, &mut work)
-        }) {
+        let (space, mail) = (current.space, current.mail);
+        let step = self.attempt(working, space, &mut |session, tx| {
+            session.go_on(tx, &mut current.work)
+        });
+        let is_done = match step {
             Some(None) => {
-                working.current = Some((space, work));
+                working.current = Some(current);
                 self.job(|sync| sync.take());
+                self.wake_later(working);
+                return;
             }
-            Some(Some(messages)) => self.finished(working, space, messages),
-            None => {}
+            Some(Some(messages)) => {
+                self.finished(working, space, messages);
+                true
+            }
+            None => false,
+        };
+        if let Some(id) = mail {
+            let later = !is_done;
+            self.say_mail(space, ToMail::Taken { id, later });
+        }
+        if is_done {
+            self.delete_if_removed(working, space);
         }
         self.wake_later(working);
+    }
+
+    /// Begin with what waits next. Returns what is left to do of it.
+    fn next(self: &Arc<Self>, working: &mut Working) -> Option<Current> {
+        let (space, next) = {
+            let mut shared = lock(&self.shared);
+            let (space, next, bytes) = shared.waiting.pop_front()?;
+            shared.waiting_bytes -= bytes;
+            if let Waiting::Message(wire) = &next
+                && shared.connected.contains(&wire.from)
+            {
+                shared.contact_ms.insert(wire.from, self.unix_ms());
+            }
+            (space, next)
+        };
+        let (work, mail) = match next {
+            Waiting::Message(wire) => {
+                if self.hold(working, space, &wire) {
+                    return None;
+                }
+                (self.begin(working, space, &wire)?, None)
+            }
+            Waiting::Mail { id, tag, bytes } => {
+                let work = self.take_mail(working, space, id, tag, &bytes)?;
+                (work, Some(id))
+            }
+        };
+        Some(Current { space, work, mail })
     }
 
     /// Returns what is left to do of a message.
@@ -1458,6 +1554,12 @@ impl Exchange {
             } else {
                 BTreeMap::new()
             };
+            if is_due(space.mail.due) {
+                self.tell_mail(working, number);
+            }
+            let Some(space) = working.spaces.get_mut(&number) else {
+                continue;
+            };
             if again {
                 space.again_at = None;
                 self.delete_if_removed(working, number);
@@ -1490,7 +1592,12 @@ impl Exchange {
         if working.wakes.as_ref().is_some_and(|(at, _)| *at <= now) {
             working.wakes = None;
         }
-        let Some(next) = working.spaces.values().filter_map(Space::next).min() else {
+        let Some(next) = working
+            .spaces
+            .values()
+            .filter_map(Space::next_with_mail)
+            .min()
+        else {
             return;
         };
         if next <= now {
@@ -1692,17 +1799,26 @@ impl Exchange {
             self.failed(working, space, &err);
             return;
         }
+        // `state` is from before.
+        let has_server = (lock(&self.shared).spaces.get(&space))
+            .is_some_and(|known| known.state.server.is_some());
+        let had_server = (working.spaces.get(&space)).is_some_and(|it| it.mail.has_server());
+        if has_server || had_server {
+            self.mail_changes(working, space);
+        }
         let removed_by = (working.spaces.get(&space))
             .and_then(|space| space.session.received_removal())
             .map(|notice| notice.by);
         let changed = {
             let mut shared = lock(&self.shared);
             let known = shared.spaces.entry(space).or_default();
-            known.state.removed_by = removed_by;
+            known.state.removed_by = removed_by.or(known.state.removed_by);
             let is_removed = known.state.removed_by.is_some();
             [
                 known.state != state,
-                known.members != members || known.state.name != state.name,
+                known.members != members
+                    || known.state.name != state.name
+                    || known.state.server.is_some() != state.server.is_some(),
                 known.tags != tags || known.contacts != contacts || known.removed != removed,
                 known.invited_until != invited,
                 is_removed != state.removed_by.is_some(),
@@ -1740,9 +1856,20 @@ impl Exchange {
         let me = self.own.identity().device();
         let tx = self.own.exchange(space);
         let meta = tx.meta()?.ok_or_else(|| no_space(space))?;
+        let devices = tx.devices()?;
+        // From the mailbox, a device can get the entry that removes it before it meets anybody. That
+        // is the last one that it can read.
+        let removed_by = match devices.get(&me) {
+            Some(own) if !own.active => {
+                let last = tx.log(meta.log_number, Limit::count(1))?;
+                let by = last.first().and_then(|entry| devices.get(&entry.device));
+                by.map(|by| by.person)
+            }
+            _ => None,
+        };
         let confirmed_through = tx.seen()?.get(&me).copied().unwrap_or(0);
         let outbox = tx.outbox()?;
-        let joining = let_in(&outbox, self.own.identity().person(), &tx.devices()?);
+        let joining = let_in(&outbox, self.own.identity().person(), &devices);
         let blocked = outbox.into_iter();
         let blocked = blocked.filter(|own| own.state == OutboxState::Blocked);
         let state = SpaceState {
@@ -1756,8 +1883,19 @@ impl Exchange {
             blocked: blocked.map(|own| own.number).collect(),
             refused: tx.refused()?.into_keys().collect(),
             stopped: meta.stopped,
+            server: match (meta.server, tx.mail()?) {
+                (Some(server), _) => Some(ServerInUse {
+                    server,
+                    is_leaving: false,
+                }),
+                (None, Some(record)) => Some(ServerInUse {
+                    server: record.server,
+                    is_leaving: true,
+                }),
+                (None, None) => None,
+            },
             home: meta.home,
-            removed_by: None,
+            removed_by,
             joining,
             devices: Vec::new(),
         };
@@ -1770,7 +1908,7 @@ impl Exchange {
                 devices: Vec::new(),
             })
             .collect();
-        for record in tx.devices()?.into_values().filter(|record| record.active) {
+        for record in devices.into_values().filter(|record| record.active) {
             if let Ok(at) = members.binary_search_by_key(&record.person, |member| member.person) {
                 members[at].devices.push(record.device);
             }
@@ -1813,7 +1951,7 @@ impl Exchange {
         });
         let removed_by = known.state.removed_by;
         known.state = SpaceState {
-            removed_by,
+            removed_by: removed_by.or(state.removed_by),
             ..state
         };
         known.is_home = meta.home == me;
@@ -1828,6 +1966,7 @@ impl Exchange {
             name: known.state.name.clone(),
             members: known.members.clone(),
             invited_until: known.invited_until,
+            has_server: known.state.server.is_some(),
             is_removed: known.state.removed_by.is_some(),
         });
         if let Some(event) = event {

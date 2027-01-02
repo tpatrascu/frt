@@ -14,6 +14,7 @@ use crate::crypto::{
     validate_ed25519_public, validate_x25519_public,
 };
 use crate::names::PersonCard;
+use crate::server::ServerPlace;
 use crate::tx::Hash;
 
 /// Maximum UTF-8 byte length of a human-readable space name in an invitation.
@@ -28,7 +29,7 @@ pub const INVITATION_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// Longer texts are refused before anything is read. The longest invitation has about 1,600
 /// characters, and mail programs may add line breaks.
-pub const MAX_INVITATION_TEXT_BYTES: usize = 4096;
+pub const MAX_INVITATION_TEXT_BYTES: usize = 8192;
 
 const CHECKSUM_BYTES: usize = 4;
 
@@ -221,6 +222,8 @@ pub struct Invitation {
     pub connection: ConnectionKey,
     /// At most [`MAX_ADDRESSES`]. In the same local network, it also works without any.
     pub addresses: Vec<Address>,
+    /// The one of the space, if it has one. The inviting device is connected with it.
+    pub server: Option<ServerPlace>,
     pub database: SpaceDatabase,
     /// Unix time in seconds. The owner's device decides, this is only to tell the user.
     pub expires: u64,
@@ -250,6 +253,10 @@ impl Invitation {
         body.bytes(&self.owner_device.0);
         body.bytes(&self.connection.0);
         write_addresses(&self.addresses, &mut body);
+        body.0.push(self.server.is_some().into());
+        if let Some(server) = &self.server {
+            server.write_to(&mut body);
+        }
         body.bytes(&database.publisher);
         body.text(&database.app);
         body.text(&database.database);
@@ -279,6 +286,11 @@ impl Invitation {
             owner_device: DeviceKey(rec.array()?),
             connection: ConnectionKey(rec.array()?),
             addresses: read_addresses(&mut rec)?,
+            server: match rec.byte()? {
+                0 => None,
+                1 => Some(ServerPlace::read_from(&mut rec)?),
+                other => return Err(Malformed::InvalidBool(other)),
+            },
             database: SpaceDatabase {
                 publisher: rec.array()?,
                 app: name(&mut rec, MAX_APP_NAME_BYTES)?,
@@ -597,6 +609,10 @@ pub(crate) fn invitation() -> Invitation {
         owner_device: DeviceSecret::from_seed([2; 32]).public(),
         connection: ConnectionSecret::from_seed([3; 32]).public(),
         addresses: vec![address([192, 168, 1, 7]), address([203, 0, 113, 9])],
+        server: Some(ServerPlace {
+            key: crate::server::ServerKey(PersonSecret::from_seed([7; 32]).public().0),
+            addresses: vec!["box.example.org:7843".into()],
+        }),
         database: SpaceDatabase {
             publisher: [4; 32],
             app: "Tasks".into(),

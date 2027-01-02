@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use frt_ipc::{Error as IpcError, HEADER_LEN, HandleSet, ProtocolEvent, Socket};
 use frt_sync::contact::{Address, Contact, MAX_ADDRESSES};
 use frt_sync::crypto::{ConnectionKey, ConnectionSecret, DeviceKey, SpaceTag};
+use frt_sync::mail::{MAX_MAIL_BYTES, ToMail};
 use frt_sync::message::{MAX_MESSAGE_BYTES, WireMessage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -23,11 +24,12 @@ use tokio::time::{Instant, sleep_until, timeout};
 use crate::announce::Scope;
 use crate::channel::Channel;
 use crate::links::{DatabaseId, Ending, MessageId, Partner, Removed, Rules, Space, Voice};
+use crate::mailbox::{MailRules, Place, ServerState};
 use crate::node::{Event, Node, Settings};
 use crate::pairing::PairingEvent;
 use crate::proto::space_sync::{self, Call as StoreCall, Reply as StoreReply, StreamItem};
 use crate::proto::sync_control::{self, Call, Event as ToBroker, Reply};
-use crate::proto::{Out, SpaceSyncDeliverReply, SyncControlConfigureReply};
+use crate::proto::{Out, SpaceSyncDeliverReply, SpaceSyncMailReply, SyncControlConfigureReply};
 
 /// What fits into one message of a channel together with everything around it.
 const PART_BYTES: usize = 60 * 1024;
@@ -54,6 +56,22 @@ pub struct Options {
     pub scope: Scope,
     pub instead: HashMap<ConnectionKey, SocketAddr>,
     pub rules: Rules,
+    pub mail_rules: MailRules,
+}
+
+/// The same for the mailbox.
+#[must_use]
+pub fn short_mail_pauses() -> MailRules {
+    MailRules {
+        pause_ms: 20,
+        longest_pause_ms: 200,
+        help_ms: (200, 600),
+        probe_ms: 400,
+        later_ms: 20,
+        look_ms: 200,
+        spreads: false,
+        ..MailRules::default()
+    }
 }
 
 /// For tests that interrupt something all the time.
@@ -119,6 +137,8 @@ enum Order {
     Lost(DeviceKey),
     Refused(u64),
     Deliver(MessageId, Arc<Vec<u8>>),
+    /// About the mailbox of this space.
+    Mail(u64, Vec<u8>),
 }
 
 struct Service {
@@ -272,6 +292,7 @@ impl Service {
             scope: self.options.scope,
             instead: std::mem::take(&mut self.options.instead),
             rules: self.options.rules,
+            mail_rules: self.options.mail_rules,
             ..Settings::new(secret)
         };
         let started = Node::start(settings).await;
@@ -352,6 +373,8 @@ impl Service {
                 return;
             }
             Event::Refused(voice) => (voice.database, Order::Refused(voice.space)),
+            Event::Mail(place, said) => (place.database, Order::Mail(place.space, said.encode())),
+            Event::Server(place, state) => return self.tell_server(place, state),
             Event::Pairing(event) => {
                 self.tell(&match event {
                     PairingEvent::Reached(key) => ToBroker::PairReached { connection: key.0 },
@@ -371,6 +394,25 @@ impl Service {
         }
     }
 
+    fn tell_server(&mut self, place: Place, state: ServerState) {
+        let Some(node) = &self.node else {
+            return;
+        };
+        let unix = SystemTime::now().duration_since(UNIX_EPOCH);
+        let unix = unix.map_or(0, |since| since.as_millis() as u64);
+        let now = node.now();
+        let last_contact_ms =
+            (state.last_contact).map(|at| unix - now.saturating_sub(at).min(unix));
+        self.tell(&ToBroker::Server {
+            database: self.names[place.database.0 as usize],
+            space: place.space,
+            reachable: state.reachable,
+            known: state.known,
+            last_contact_ms,
+            used_bytes: state.used_bytes,
+        });
+    }
+
     /// The others can still read what was sent.
     async fn close(&mut self) {
         for (_, store) in self.stores.drain() {
@@ -383,9 +425,16 @@ impl Service {
     }
 }
 
+/// What is on its way to a store.
+#[derive(Debug, Clone, Copy)]
+enum What {
+    Message(MessageId),
+    Mail(u64),
+}
+
 /// A message on its way to a store.
 struct Sending {
-    message: MessageId,
+    what: What,
     bytes: Arc<Vec<u8>>,
     /// Everything before is on its way.
     at: usize,
@@ -397,9 +446,9 @@ struct Sending {
 }
 
 impl Sending {
-    fn new(message: MessageId, bytes: Arc<Vec<u8>>) -> Self {
+    fn new(what: What, bytes: Arc<Vec<u8>>) -> Self {
         Self {
-            message,
+            what,
             bytes,
             at: 0,
             parts: HashSet::new(),
@@ -525,7 +574,11 @@ impl Talk {
                 let bytes = sending.bytes[sending.at..end].to_vec();
                 let last = end == sending.bytes.len();
                 sending.at = end;
-                let id = self.call(&StoreCall::Deliver { bytes, last })?;
+                let call = match sending.what {
+                    What::Message(_) => StoreCall::Deliver { bytes, last },
+                    What::Mail(space) => StoreCall::Mail { space, bytes, last },
+                };
+                let id = self.call(&call)?;
                 let sending = self.sending.as_mut().expect("it is still there");
                 if last {
                     sending.last = Some(id);
@@ -557,7 +610,11 @@ impl Talk {
                 Order::Lost(device) => StoreCall::Lost { device: device.0 },
                 Order::Refused(space) => StoreCall::Refused { space },
                 Order::Deliver(message, bytes) => {
-                    self.sending = Some(Sending::new(message, bytes));
+                    self.sending = Some(Sending::new(What::Message(message), bytes));
+                    continue;
+                }
+                Order::Mail(space, bytes) => {
+                    self.sending = Some(Sending::new(What::Mail(space), Arc::new(bytes)));
                     continue;
                 }
             };
@@ -579,18 +636,26 @@ impl Talk {
             sending.parts.remove(&id);
             return Ok(());
         }
-        let method = space_sync::METHOD_DELIVER;
+        let what = sending.what;
+        let method = match what {
+            What::Message(_) => space_sync::METHOD_DELIVER,
+            What::Mail(_) => space_sync::METHOD_MAIL,
+        };
         let reply = StoreReply::decode(space_sync::VERSION, method, payload, HandleSet::new());
         match reply {
             // While this waits, its bytes count, so nobody reads more from its connection.
-            Ok(StoreReply::Deliver(SpaceSyncDeliverReply::Busy)) => {
+            Ok(
+                StoreReply::Deliver(SpaceSyncDeliverReply::Busy)
+                | StoreReply::Mail(SpaceSyncMailReply::Busy),
+            ) => {
                 sending.last = None;
                 sending.again = Some(Instant::now() + BUSY_PAUSE);
             }
-            Ok(StoreReply::Deliver(_)) => {
-                let message = sending.message;
+            Ok(StoreReply::Deliver(_) | StoreReply::Mail(_)) => {
                 self.sending = None;
-                self.node.taken(message, self.database).await;
+                if let What::Message(message) = what {
+                    self.node.taken(message, self.database).await;
+                }
             }
             _ => return Err(Broken),
         }
@@ -609,15 +674,22 @@ impl Talk {
 
     /// Returns the message once it is complete.
     fn add(&mut self, bytes: &[u8], last: bool) -> Result<Option<WireMessage>, Broken> {
-        if self.part.len() + bytes.len() > MAX_MESSAGE_BYTES {
+        let bytes = self.add_up_to(MAX_MESSAGE_BYTES, bytes, last)?;
+        let message = bytes.map(|bytes| WireMessage::decode(&bytes));
+        message.transpose().map_err(|_| Broken)
+    }
+
+    fn add_up_to(
+        &mut self,
+        most: usize,
+        bytes: &[u8],
+        last: bool,
+    ) -> Result<Option<Vec<u8>>, Broken> {
+        if self.part.len() + bytes.len() > most {
             return Err(Broken);
         }
         self.part.extend_from_slice(bytes);
-        if !last {
-            return Ok(None);
-        }
-        let bytes = std::mem::take(&mut self.part);
-        WireMessage::decode(&bytes).map(Some).map_err(|_| Broken)
+        Ok(last.then(|| std::mem::take(&mut self.part)))
     }
 
     async fn on_out(&mut self, payload: &[u8]) -> Result<(), Broken> {
@@ -733,6 +805,13 @@ impl Talk {
                         device: DeviceKey(to),
                     };
                     self.node.answered(to, Arc::new(message)).await;
+                }
+            }
+            Out::Mail { space, bytes, last } => {
+                if let Some(bytes) = self.add_up_to(MAX_MAIL_BYTES, &bytes, last)? {
+                    let said = ToMail::decode(&bytes).map_err(|_| Broken)?;
+                    let database = self.database;
+                    self.node.mail(Place { database, space }, said).await;
                 }
             }
             Out::Have { space, bytes, last } => {

@@ -27,13 +27,14 @@ use crate::schema::{
     Column, ColumnNo, ColumnType, IndexNo, MAX_INDEX_ENTRY_BYTES, Schema, Table, TableNo,
     UniqueIndex,
 };
+use crate::server::{Purpose, SealedAccount, Server, ServerKey};
 use crate::test_tables::{
     NOTE, TASKS, TITLE, VOTES, delete, insert, schema, task, task_key, text, update,
 };
 use crate::tx::{Claim, LostEntries};
 use crate::tx::{
-    EpochRecord, Hash, InviteRecord, Limit, LogEntry, Meta, Origin, OutboxEntry, OutboxState,
-    OutboxWrite, Records, RowChange, Tx,
+    EpochRecord, Hash, InviteRecord, Limit, LogEntry, MailRecord, Meta, Origin, OutboxEntry,
+    OutboxState, OutboxWrite, Records, RowChange, Tx,
 };
 use crate::tx_fdb::{FdbStore, FdbTx, Point};
 use crate::tx_mem::MemTx;
@@ -110,6 +111,7 @@ fn meta(next_number: u64) -> Meta {
         home: DeviceKey([255; 32]),
         term: 1,
         name: (next_number > 3).then(|| Name::new("Kitchen").unwrap()),
+        server: (next_number > 3).then(server),
         epoch: 1,
         epoch_tag: SpaceTag([6; 32]),
         next_number,
@@ -132,6 +134,24 @@ fn meta(next_number: u64) -> Meta {
                 .into(),
         }),
         arrived: next_number / 2,
+    }
+}
+
+fn server() -> Server {
+    let key = ServerKey(PersonSecret::from_seed([8; 32]).public().0);
+    Server {
+        key,
+        addresses: vec!["192.0.2.1:7843".into()],
+        purpose: Purpose::Mailbox,
+        account: SealedAccount::from_bytes([4; 72]),
+    }
+}
+
+fn left_mail() -> MailRecord {
+    MailRecord {
+        server: server(),
+        left: Some((3, 1_700_000_000)),
+        memory: vec![],
     }
 }
 
@@ -199,6 +219,11 @@ fn start() -> (Vec<RowChange>, Records) {
             .map(|(number, count)| ((dev.public(), number), Some(envelope(number, count))))
             .into(),
         refused: BTreeMap::new(),
+        mail: Some(Some(MailRecord {
+            server: server(),
+            left: None,
+            memory: vec![1, 2, 3],
+        })),
     };
     (rows, records)
 }
@@ -269,6 +294,7 @@ type ForOthers = (
     BTreeMap<DeviceKey, Contact>,
     BTreeMap<PersonKey, PersonCard>,
     BTreeMap<(DeviceKey, u64), Option<Envelope>>,
+    Option<MailRecord>,
 );
 
 fn content(tx: &dyn Tx) -> Result<Content> {
@@ -304,6 +330,7 @@ fn content(tx: &dyn Tx) -> Result<Content> {
                     Ok(((author, number), envelope))
                 })
                 .collect::<Result<_>>()?,
+            tx.mail()?,
         ),
     ))
 }
@@ -352,6 +379,7 @@ fn rows_and_records_are_written_together() {
                 ((dev.public(), 3), Some(envelope(3, 4))),
                 ((dev_key(9), 7), Some(envelope(7, 1))),
             ]),
+            mail: Some(Some(left_mail())),
             ..Records::default()
         };
         tx.write(&swap, &next).unwrap();
@@ -396,6 +424,7 @@ fn rows_and_records_are_written_together() {
                     ((dev.public(), 3), Some(envelope(3, 4))),
                     ((dev_key(9), 7), Some(envelope(7, 1))),
                 ]),
+                Some(left_mail()),
             ),
         );
         assert_eq!(content(tx).unwrap(), expected);

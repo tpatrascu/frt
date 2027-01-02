@@ -176,6 +176,7 @@ impl<'a> Model<'a> {
                 home: self.home,
                 term: 1,
                 name: None,
+                server: None,
                 epoch: 1,
                 epoch_tag: space_tag(&EpochKey::from_bytes([0x42; 32]), SPACE),
                 next_number: self.next_number,

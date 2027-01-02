@@ -39,7 +39,7 @@ The sync service has no list of what is missing. It asks the store. If it crashe
 | **Lose all devices** | An owner removes the old ones and invites the person again. Private spaces come back only from an encrypted backup, on a server or a USB disk, with the recovery code that the person has written down. Without the code, they are lost. Nobody else has a key |
 | **Restore a backup** | The device gets a **new identity**. Otherwise it could give a number to a second, different change. If this happens unnoticed, for example because a disk lost its last commits, the [exchange](#51-one-rule-for-everything) detects it |
 
-**Invitation.** An owner creates a link or code with the space, their address and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
+**Invitation.** An owner creates a link or code with the space, their address, the [server](frt_server.md#41-how-devices-use-it) of the space if it has one, and a secret that works once. When Eva uses it, the owner's device adds her to `members`. She sees name, members and size of the space before she joins.
 
 ### 3.1 A second device
 
@@ -124,7 +124,7 @@ Need  { space, object name, range }         // Y5. The name is keyed, see sectio
 
 **Old copies are detected — safely against hostile members.** `hash` is a running hash: each log entry includes that of the entry before it, so two devices with the same hash have the same history. Every `Have` carries the home's signed `HomeCheckpoint` for `log_number`, and `Entries` carries home-signed `OrderBatch`es. `HistoriesDiffer` and `NumberUsedTwice` trigger **only** from a valid home-signed `HomeCheckpoint` or `OrderBatch` that contradicts our own log or outbox; a hostile non-home device can never stop the space on honest devices or freeze the home with a spoofed `log_number`. Both are signed together with the ID of the space, which is not sent. So what a home has signed for one space proves nothing in another one that it orders with the same key. When a valid home-signed proof does contradict our history, synchronization of this space stops with an error and nothing is overwritten. If the home learns from a home-verified checkpoint that somebody has more entries of its term than itself, it first fetches these before it gives out new numbers.
 
-- **The home stores who has shown more,** so it still waits after a restart. The newest message of a partner counts, by `said`. An older one that arrives later changes nothing. If a partner has returned to an older copy too, its next message takes back what it has shown.
+- **The home stores who has shown more,** so it still waits after a restart. The newest message of a partner counts, by `said`. An older one that arrives later changes nothing. If a partner has returned to an older copy too, its next message takes back what it has shown. What the home finds in a [mailbox](frt_server.md#41-how-devices-use-it) counts in the same way, but nobody takes that back.
 - **It waits for at most 7 days,** counted from the first message that showed it. Then it goes on without these entries. If somebody brings them later, the histories differ, and the space stops as described above.
 - **A device that stops because the histories differ shows the home why,** with the entries that the home has signed there, once for each connection. Otherwise a home with the shorter log would only see that others have more, and wait for entries that do not fit.
 
@@ -166,6 +166,8 @@ In a model with 10,000 random runs in which the home went back to an older copy,
 
 None of this is tested with real connections and more than a few copies. The simulation had no times and no losses.
 
+**A server is not one of the partners.** If the space has [one for the mailbox](frt_server.md#41-how-devices-use-it), a device puts everything there first, and then tells its partners as usual. What comes from there is checked like something that is passed on for others.
+
 ### 5.3 Finding and connecting
 
 | Option | For | Against |
@@ -187,7 +189,7 @@ If two devices are both behind routers in different places, neither 1 nor 2 work
 - Own changes are collected for about 50 ms and sent together. While an app of this database is visible, they are sent at once, but on average not more often than that: after 20 in a row, the others wait again.
 - Without connections, attempts become rarer: after 1, 2, 4 seconds and so on, up to every 15 minutes. A change of network starts again at the beginning.
 - One connection per device, for all spaces and databases.
-- **On battery and without a visible app,** a connection ends after 30 seconds without use, and the devices connect again every 5 minutes. They also announce themselves in the local network only that often, instead of every 30 seconds, but still answer whoever asks. A change made in between waits until then. As soon as the user sees an app with a shared space, everything is connected again. A copy that is being joined, and somebody who waits for an answer, count as use.
+- **On battery and without a visible app,** a connection ends after 30 seconds without use, and the devices connect again every 5 minutes. They also announce themselves in the local network only that often, instead of every 30 seconds, but still answer whoever asks. A change made in between waits until then. As soon as the user sees an app with a shared space, everything is connected again. A copy that is being joined, and somebody who waits for an answer, count as use. The connection to a [server](frt_server.md#41-how-devices-use-it) has times of its own.
 
 ## 6. Ordered changes
 
@@ -196,7 +198,7 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped, lost, arrived)
+frt_space   (space, home, term, space_name, server, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped, lost, arrived)
 frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
@@ -214,6 +216,7 @@ frt_carried (space, author, number, last, bytes, envelope)          -- changes o
 frt_terms   (space, term, home, after_number, record)               -- which home gave out which numbers (Y4)
 frt_not_applied (space, device, number)                             -- did not apply, until the author has confirmed the entry (Y4)
 frt_cards   (space, person, card)                                   -- names that people have chosen
+frt_mail    (space, server, left_number, left_secs, memory)         -- the mailbox, and what the sync service has to remember about it
 ```
 
 ### 6.2 The home

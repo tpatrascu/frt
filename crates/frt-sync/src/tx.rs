@@ -12,6 +12,7 @@ use crate::hash::LtHash16;
 use crate::message::RemovedNotice;
 use crate::names::{Name, PersonCard};
 use crate::schema::{IndexNo, TableNo};
+use crate::server::Server;
 use crate::value::{Key, Row, Value};
 
 /// One row before and after something. It was inserted if `old` is missing, and deleted if `new`
@@ -63,6 +64,8 @@ pub struct Meta {
     pub term: u64,
     /// What the owners call the space. `None` until one of them has said it.
     pub name: Option<Name>,
+    /// The server that an owner has entered.
+    pub server: Option<Server>,
     /// Current encryption epoch (starts at 1; incremented on member/device removal).
     pub epoch: u64,
     /// The tag of its key. This device may not have the key yet, and takes no other one.
@@ -176,6 +179,19 @@ pub struct Carried {
     pub bytes: u64,
 }
 
+/// What this device knows about a mailbox (`frt_mail`). It never leaves the device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailRecord {
+    /// What the rest is about. Once it is not the server of the space anymore, this device still has
+    /// to tell the others through it, see [`crate::mail`].
+    pub server: Server,
+    /// When the server was removed from the space: the last number of the log then, and the Unix time
+    /// in seconds.
+    pub left: Option<(u64, u64)>,
+    /// What the mailbox has to remember. Only the sync service reads it.
+    pub memory: Vec<u8>,
+}
+
 /// Whose changes a transaction writes. This never decides what is written, only how much time live
 /// views may take for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -206,7 +222,7 @@ pub struct Records {
     pub epochs: BTreeMap<u64, EpochRecord>,
     /// Invitation updates (upserts).
     pub invites: BTreeMap<Hash, InviteRecord>,
-    /// Keys of epochs that own removals will begin (`None` deletes).
+    /// Keys of epochs that will begin (`None` deletes).
     pub new_keys: BTreeMap<SpaceTag, Option<EpochKey>>,
     /// Notices for removed devices (upserts).
     pub removals: BTreeMap<DeviceKey, RemovedNotice>,
@@ -221,6 +237,8 @@ pub struct Records {
     /// The own changes that have got their place in the log and did not apply, and why. A decision
     /// about members has no reason.
     pub refused: BTreeMap<u64, Option<Refusal>>,
+    /// What is known about the mailbox (`Some(None)` deletes).
+    pub mail: Option<Option<MailRecord>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,8 +284,8 @@ pub trait Tx {
     /// Owner's one-time invitations (`frt_invites`).
     fn invites(&self) -> Result<BTreeMap<Hash, InviteRecord>>;
 
-    /// The keys that belong to own removals which the home has not confirmed yet (`frt_new_keys`).
-    /// They have no epoch before that.
+    /// The keys that belong to removals which are not in the log yet (`frt_new_keys`): own ones, and
+    /// those that a mailbox has brought before the removal. They have no epoch before that.
     fn new_keys(&self) -> Result<BTreeMap<SpaceTag, EpochKey>>;
 
     /// What removed devices will be told (`frt_removals`). A notice is here before the removal is
@@ -290,6 +308,9 @@ pub trait Tx {
 
     /// One of them, as its author has signed it.
     fn carried_envelope(&self, author: DeviceKey, number: u64) -> Result<Option<Envelope>>;
+
+    /// What is known about the mailbox of this space (`frt_mail`).
+    fn mail(&self) -> Result<Option<MailRecord>>;
 
     /// Write and commit everything or nothing.
     ///

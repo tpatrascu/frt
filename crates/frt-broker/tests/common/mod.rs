@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 pub mod bench;
+pub mod sides;
 
 use frt_broker::{
     AppEntry, Broker, BrokerPaths, Choices, FixedConfig,

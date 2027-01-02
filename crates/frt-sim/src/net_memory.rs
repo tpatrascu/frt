@@ -362,6 +362,7 @@ impl Memory {
             name: None,
             members: known.members.clone(),
             invited_until: known.invited_until,
+            has_server: false,
             is_removed: known.is_removed,
         };
         self.event(event);

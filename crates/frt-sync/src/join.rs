@@ -46,6 +46,7 @@ use crate::hash::{LtHash16, SpaceState};
 use crate::identity::{Invitation, JoinRequest, SpaceDatabase, invite_secret_hash};
 use crate::message::{JoinResponse, JoinStatus, RemovedNotice};
 use crate::schema::{Schema, Table, TableNo};
+use crate::server::Server;
 use crate::snapshot::{
     Answer, FrameHook, SnapshotDonor, SnapshotReceiver, accepted_package, open_package,
 };
@@ -176,6 +177,7 @@ pub fn create_invitation<T: Tx>(
         owner_device,
         connection: new.connection,
         addresses: new.addresses,
+        server: meta.server.as_ref().map(Server::place),
         database: new.database,
         expires: new.expires,
         secret,
@@ -753,6 +755,7 @@ fn validate_donor_snapshot(
         epoch: donor_meta.epoch,
         epoch_tag: donor_meta.epoch_tag,
         name: donor_meta.name.as_ref(),
+        server: donor_meta.server.as_ref(),
         members: donor_members,
         devices: donor_devices,
         seen: donor_seen,
@@ -818,6 +821,7 @@ fn build_installed_records(
         home: donor_meta.home,
         term: donor_meta.term,
         name: donor_meta.name.clone(),
+        server: donor_meta.server.clone(),
         epoch: donor_meta.epoch,
         epoch_tag: donor_meta.epoch_tag,
         next_number: 1,

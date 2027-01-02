@@ -733,8 +733,13 @@ fn only_one_file_works_without_a_user() {
     ];
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = 0;
-    for entry in std::fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
+    let mut paths = vec![src];
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            let inside = std::fs::read_dir(path).unwrap();
+            paths.extend(inside.map(|entry| entry.unwrap().path()));
+            continue;
+        }
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         if name == "own.rs" || name.starts_with("test_") || name.ends_with("_tests.rs") {
             continue;

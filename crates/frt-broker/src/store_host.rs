@@ -43,8 +43,8 @@ use crate::proto::store_control::{self, Call, Event, Reply};
 use crate::proto::*;
 use crate::queries_file::{self, Queries};
 use crate::space_sync::{self, Link, Parts, Room};
-use crate::sync_proto::SpaceSyncDeliverReply;
 use crate::sync_proto::space_sync as sync;
+use crate::sync_proto::{SpaceSyncDeliverReply, SpaceSyncMailReply};
 use frt_app_schema::AppSchema;
 
 pub const TASKS_TABLE: TableNo = TableNo(0);
@@ -461,6 +461,11 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
         blocked: last(state.blocked),
         refused: last(state.refused),
         stopped: state.stopped.map(|stop| format!("{stop:?}")),
+        server: state.server.map(|used| ServerRecord {
+            key: used.server.key.0,
+            addresses: used.server.addresses,
+            leaving: used.is_leaving,
+        }),
         home: state.home.0,
         removed_by: state.removed_by.map(|person| person.0),
         joining: last(state.joining).iter().map(|device| device.0).collect(),
@@ -651,6 +656,22 @@ impl StoreService {
                     },
                 };
                 sync::Reply::Deliver(delivered)
+            }
+            sync::Call::Mail { space, bytes, last } => {
+                // The service sends one after the other, so the parts of two never mix.
+                sync::Reply::Mail(match self.parts.add(&bytes, last) {
+                    None => SpaceSyncMailReply::Ok,
+                    Some(Err(())) => SpaceSyncMailReply::Refused,
+                    Some(Ok(_)) if link.room() == Room::Ending => SpaceSyncMailReply::Busy,
+                    Some(Ok(said)) => match store.mail(space, &said) {
+                        Delivered::Taken => {
+                            link.taken();
+                            SpaceSyncMailReply::Ok
+                        }
+                        Delivered::Busy => SpaceSyncMailReply::Busy,
+                        Delivered::Refused => SpaceSyncMailReply::Refused,
+                    },
+                })
             }
         };
         if let Ok((_, bytes, handles)) = reply.encode(1) {
@@ -1047,6 +1068,12 @@ impl StoreService {
                     reason: bounded(reason),
                 },
             }),
+            Call::ListSigned { space, id, list } => {
+                if let Some(db) = &self.db {
+                    db.store.list_signed(space, id, list);
+                }
+                Reply::ListSigned
+            }
             Call::SetVisible { visible } => {
                 if let Some(db) = &self.db {
                     db.store.set_visible(visible);

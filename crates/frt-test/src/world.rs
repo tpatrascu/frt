@@ -480,6 +480,9 @@ impl World {
                 SyncEvent::Partners { .. }
                 | SyncEvent::Spaces { .. }
                 | SyncEvent::Members { .. }
+                // Nobody has a server.
+                | SyncEvent::Mail { .. }
+                | SyncEvent::ListWanted { .. }
                 | SyncEvent::State { .. } => {}
                 // In these worlds, everybody is in the space from the beginning.
                 SyncEvent::SpaceGone { .. }
