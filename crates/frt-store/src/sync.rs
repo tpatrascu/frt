@@ -24,7 +24,7 @@ use frt_sync::exchange::{Handled, Outgoing, Session, Work};
 use frt_sync::governance::{DeviceRecord, GovOp, LogPayload};
 use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
-use frt_sync::mail::{SignersDue, ToMail};
+use frt_sync::mail::{SignersDue, Spot, ToMail};
 use frt_sync::message::{
     Have, JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
@@ -275,11 +275,7 @@ struct Shared {
 /// What another device has said, or what the server had.
 enum Waiting {
     Message(Box<WireMessage>),
-    Mail {
-        id: u32,
-        tag: SpaceTag,
-        bytes: Vec<u8>,
-    },
+    Mail { id: u32, spot: Spot, bytes: Vec<u8> },
 }
 
 impl Shared {
@@ -1405,8 +1401,8 @@ impl Exchange {
                 }
                 (self.begin(working, space, &wire)?, None)
             }
-            Waiting::Mail { id, tag, bytes } => {
-                let work = self.take_mail(working, space, id, tag, &bytes)?;
+            Waiting::Mail { id, spot, bytes } => {
+                let work = self.take_mail(working, space, id, &spot, &bytes)?;
                 (work, Some(id))
             }
         };

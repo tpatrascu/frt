@@ -23,7 +23,7 @@ use frt_box::{
     SpaceTag, StreamId, StreamKind, StreamRef, first_confirm_ms, reconnect_pause_ms,
 };
 use frt_sync::crypto;
-use frt_sync::mail::{FromMail, Line, MailStock, ToMail, What, knows_more};
+use frt_sync::mail::{FromMail, Line, MailStock, NamesKey, Spot, ToMail, What, knows_more};
 use frt_sync::server::ServerKey;
 use frt_sync::tx::Hash;
 
@@ -248,17 +248,14 @@ impl Memory {
     }
 }
 
-/// The name of a stream. It says nothing about what is in it or whose it is.
-fn stream(tag: SpaceTag, what: What) -> StreamRef {
-    let name = |purpose, discriminator: &[u8]| StreamId::derive(tag, purpose, discriminator);
+/// The stream on the server. Its name says nothing about what is in it or whose it is.
+fn stream(names: &NamesKey, what: What) -> StreamRef {
+    let name = StreamId(names.name(what));
     match what {
-        What::Log(term) => StreamRef::numbered(name("log", &term.to_le_bytes())),
-        What::Changes(device) => StreamRef::numbered(name("changes", &device.0)),
-        What::Contact(device) => StreamRef::latest(name("contact", &device.0)),
-        What::Card(person) => StreamRef::latest(name("card", &person.0)),
-        What::Key(to) => StreamRef::for_device(name("key", &to.0), frt_box::ConnectionKey(to.0)),
-        What::Offer(to) => {
-            StreamRef::for_device(name("offer", &to.0), frt_box::ConnectionKey(to.0))
+        What::Log(_) | What::Changes(_) => StreamRef::numbered(name),
+        What::Contact(_) | What::Card(_) => StreamRef::latest(name),
+        What::Key(to) | What::Offer(to) => {
+            StreamRef::for_device(name, frt_box::ConnectionKey(to.0))
         }
     }
 }
@@ -314,7 +311,11 @@ enum Job {
         from: u64,
         last: u64,
     },
-    Take(Vec<u8>),
+    Take {
+        stream: StreamId,
+        number: u64,
+        bytes: Vec<u8>,
+    },
 }
 
 /// What has to be finished before a position can be confirmed.
@@ -331,6 +332,16 @@ enum Busy<T> {
     /// The store has to answer this question.
     Store(u32, T),
     Server(AskId, T),
+}
+
+/// What is on its way from the store to the server.
+#[derive(Debug, Clone, Copy)]
+struct Out {
+    what: What,
+    /// Where it goes. The store has encrypted it for this stream.
+    stream: StreamRef,
+    /// While the store is asked, what comes before the piece. Then the number of the piece.
+    number: u64,
 }
 
 #[derive(Debug)]
@@ -375,7 +386,7 @@ struct Space {
     /// The server or this device has dropped news. When all else is done, `List` says what is missing.
     missed: bool,
 
-    outgoing: Busy<(What, u64)>,
+    outgoing: Busy<Out>,
     /// What others have brought on this connection, and is not worth remembering.
     seen: BTreeMap<StreamRef, u64>,
     /// When this device brings what others should bring.
@@ -546,10 +557,15 @@ impl Space {
     fn index_lines(&mut self) {
         self.streams.clear();
         self.index.clear();
-        let Some(tag) = self.tag.filter(|&tag| tag == to_box(self.stock.at)) else {
+        if self.tag != Some(to_box(self.stock.at)) {
             return;
-        };
-        (self.streams).extend(self.stock.lines.iter().map(|line| stream(tag, line.what)));
+        }
+        (self.streams).extend(
+            self.stock
+                .lines
+                .iter()
+                .map(|line| stream(&self.stock.names, line.what)),
+        );
         (self.index).extend(
             self.streams
                 .iter()
@@ -737,7 +753,7 @@ impl Space {
         }
         let mut own = self.stock.lines.iter().filter(|line| line.is_own);
         own.any(|line| {
-            let there = self.memory.there.get(&stream(tag, line.what));
+            let there = self.memory.there.get(&stream(&self.stock.names, line.what));
             there.copied().unwrap_or(0).max(line.after) < line.last
         })
     }
@@ -867,7 +883,11 @@ impl Space {
         for piece in pieces {
             self.note(piece.stream, piece.number);
             jobs.push(match piece.bytes {
-                Some(bytes) if has_room => Job::Take(bytes),
+                Some(bytes) if has_room => Job::Take {
+                    stream: piece.stream.id,
+                    number: piece.number,
+                    bytes,
+                },
                 _ => Job::Get {
                     stream: piece.stream,
                     from: piece.number,
@@ -965,7 +985,13 @@ impl Space {
             memory.there.retain(|stream, _| !is_key(stream));
             self.seen.retain(|stream, _| !is_key(stream));
             // The refusal may still be on its way.
-            if let Busy::Server(_, (What::Key(_), _)) = self.outgoing {
+            if let Busy::Server(
+                _,
+                Out {
+                    what: What::Key(_), ..
+                },
+            ) = self.outgoing
+            {
                 self.outgoing = Busy::Idle;
             }
         }
@@ -1280,7 +1306,7 @@ impl Mailbox {
         let Some(space) = self.spaces.get_mut(&place) else {
             return;
         };
-        let Busy::Store(waiting, (what, after)) = space.outgoing else {
+        let Busy::Store(waiting, out) = space.outgoing else {
             return;
         };
         if waiting != id {
@@ -1290,7 +1316,8 @@ impl Mailbox {
         let Some(tag) = space.tag else {
             return;
         };
-        let stream = stream(tag, what);
+        let Out { what, stream, .. } = out;
+        let after = out.number;
         match piece {
             Some((number, bytes)) if number > after && bytes.len() <= space.max_piece => {
                 let request = Request::Put(PutRequest {
@@ -1302,7 +1329,7 @@ impl Mailbox {
                 let server = space.stock.server.key;
                 let ask = self.ask(server, place, Kind::Outgoing, request);
                 let space = self.spaces.get_mut(&place).expect("just seen");
-                space.outgoing = Busy::Server(ask, (what, number));
+                space.outgoing = Busy::Server(ask, Out { number, ..out });
                 self.is_busy(server, now);
             }
             // There is nothing, or nobody could take it. Without this, it would be asked forever.
@@ -1621,7 +1648,14 @@ impl Mailbox {
             .collect();
         let end = pieces.iter().map(|piece| piece.number).max();
         let mut jobs: Vec<_> = (pieces.into_iter())
-            .map(|piece| (group, Job::Take(piece.bytes)))
+            .map(|piece| {
+                let job = Job::Take {
+                    stream: stream.id,
+                    number: piece.number,
+                    bytes: piece.bytes,
+                };
+                (group, job)
+            })
             .collect();
         if let Some(end) = end.filter(|&end| end < last) {
             let from = end + 1;
@@ -1646,21 +1680,26 @@ impl Mailbox {
         let Some(space) = self.spaces.get_mut(&place) else {
             return;
         };
-        let Busy::Server(waiting, (what, number)) = space.outgoing else {
+        let Busy::Server(waiting, out) = space.outgoing else {
             return;
         };
         if waiting != ask {
             return;
         }
         space.outgoing = Busy::Idle;
-        let Some(tag) = space.tag else {
+        if space.tag.is_none() {
             return;
-        };
+        }
         match response {
             // It is refused if this device has put something else there, which says the same, or if
             // a new list has come. Then nothing more can be done under the old name.
             Response::Put(PutOutcome::Ok | PutOutcome::Refused | PutOutcome::TooLarge) => {
-                space.put(stream(tag, what), number);
+                let Out {
+                    what,
+                    stream,
+                    number,
+                } = out;
+                space.put(stream, number);
                 match (what, response) {
                     (What::Log(_), Response::Put(PutOutcome::Refused)) if space.is_again => {
                         let last = space.refused.map_or(number, |(last, _)| last);
@@ -2151,12 +2190,24 @@ impl Mailbox {
         let is_open = self.open.contains(&place.database);
         let space = self.spaces.get_mut(&place).expect("just seen");
         match &space.jobs[0] {
-            (_, Job::Take(_)) if !is_open => self.want(place.database, now),
-            (_, Job::Take(bytes)) => {
+            (_, Job::Take { .. }) if !is_open => self.want(place.database, now),
+            (
+                _,
+                Job::Take {
+                    stream,
+                    number,
+                    bytes,
+                },
+            ) => {
+                let spot = Spot {
+                    tag: from_box(tag),
+                    stream: stream.0,
+                    number: *number,
+                };
                 let bytes = bytes.clone();
                 let id = self.question(place, Kind::Incoming, |id| FromMail::Take {
                     id,
-                    tag: from_box(tag),
+                    spot,
                     bytes,
                 });
                 let space = self.spaces.get_mut(&place).expect("just seen");
@@ -2214,7 +2265,12 @@ impl Mailbox {
         let space = self.spaces.get_mut(&place).expect("just seen");
         space.loads_to = end;
         space.is_again = space.memory.again.is_some();
-        space.outgoing = Busy::Store(id, (what, after));
+        let out = Out {
+            what,
+            stream: stream(&space.stock.names, what),
+            number: after,
+        };
+        space.outgoing = Busy::Store(id, out);
     }
 
     fn step_confirm(&mut self, place: Place, server: ServerKey, now: u64, at_once: bool) {

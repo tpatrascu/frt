@@ -1,17 +1,19 @@
 //! What goes into the mailbox of a space and what is taken from it, without a server.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::apply::Outcome;
 use crate::change::Change;
 use crate::contact::Contact;
-use crate::crypto::{ConnectionSecret, DeviceSecret, EpochKey, PersonSecret, SpaceTag};
+use crate::crypto::{ConnectionSecret, DeviceKey, DeviceSecret, EpochKey, PersonSecret, SpaceTag};
 use crate::decide::{Decided, Draft, Wish};
 use crate::exchange::{MAX_WAIT_FOR_LOST_MS, Session};
 use crate::governance::{DeviceRecord, Role};
 use crate::identity::{DeviceCert, assert_strictly_canonical};
-use crate::mail::{FromMail, LEAVING_SECS, Line, MailStock, MailTaken, ToMail, What, lacks_names};
+use crate::mail::{
+    FromMail, LEAVING_SECS, Line, MailStock, MailTaken, NamesKey, Spot, ToMail, What, lacks_names,
+};
 use crate::ordered::Member;
 use crate::schema::Schema;
 use crate::server::{SealedKey, Server, SignerLink, example};
@@ -21,6 +23,13 @@ use crate::tx_mem::MemTx;
 
 const SPACE: u64 = 7;
 const NOW: u64 = 1_800_000_000;
+
+/// What the server keeps, and where.
+#[derive(Debug, Clone, PartialEq)]
+struct Piece {
+    spot: Spot,
+    bytes: Vec<u8>,
+}
 
 struct Device<'a> {
     person: PersonSecret,
@@ -61,31 +70,55 @@ impl<'a> Device<'a> {
     }
 
     /// Everything that this device could bring under this name, as if the server had nothing.
-    fn pieces(&mut self, at: SpaceTag) -> Vec<(What, Vec<u8>)> {
+    fn pieces(&mut self, at: SpaceTag) -> Vec<(What, Piece)> {
         let stock = self.stock_at(Some(at)).unwrap();
         assert_eq!(stock.at, at);
         let mut all = Vec::new();
         for line in stock.lines {
             let mut after = line.after;
             while after < line.last {
-                let piece = self
-                    .session
-                    .mail_piece(&self.tx, at, line.what, after, u64::MAX);
-                let Some((number, bytes)) = piece.unwrap() else {
+                let Some(piece) = self.piece(stock.names, at, line.what, after, u64::MAX) else {
                     panic!("{line:?} has nothing after {after}");
                 };
-                assert!(number > after);
-                after = number;
-                all.push((line.what, bytes));
+                assert!(piece.spot.number > after);
+                after = piece.spot.number;
+                all.push((line.what, piece));
             }
             assert_eq!(after, line.last, "{line:?}");
         }
         all
     }
 
-    /// Returns whether it could do something with it, or ever will.
-    fn take(&mut self, at: SpaceTag, bytes: &[u8]) -> bool {
-        match self.session.take_mail(&mut self.tx, at, bytes).unwrap() {
+    /// As the sync service gives it to the server.
+    fn piece(
+        &self,
+        names: NamesKey,
+        at: SpaceTag,
+        what: What,
+        after: u64,
+        up_to: u64,
+    ) -> Option<Piece> {
+        let piece = (self.session).mail_piece(&self.tx, at, what, after, up_to);
+        piece.unwrap().map(|(number, bytes)| Piece {
+            spot: Spot {
+                tag: at,
+                stream: names.name(what),
+                number,
+            },
+            bytes,
+        })
+    }
+
+    /// Returns whether it could do something with it, or ever will. The server had it under the name `at`.
+    fn take(&mut self, at: SpaceTag, piece: &Piece) -> bool {
+        let spot = Spot {
+            tag: at,
+            ..piece.spot
+        };
+        match (self.session)
+            .take_mail(&mut self.tx, &spot, &piece.bytes)
+            .unwrap()
+        {
             MailTaken::Done(_) => true,
             MailTaken::Later => false,
             MailTaken::More(mut work) => {
@@ -294,11 +327,11 @@ fn the_home_waits_for_lost_entries_that_the_mailbox_shows() {
         let meta = ana.tx.meta().unwrap().unwrap();
         ana.session.has_lost_entries(&meta)
     };
+    let names = ana.stock().names;
     let last_piece = |ana: &Device<'_>| {
         let meta = ana.tx.meta().unwrap().unwrap();
         let log = What::Log(meta.term);
-        let piece = (ana.session).mail_piece(&ana.tx, at, log, meta.log_number - 1, u64::MAX);
-        piece.unwrap().unwrap().1
+        (ana.piece(names, at, log, meta.log_number - 1, u64::MAX)).unwrap()
     };
 
     let mut now_ms = NOW * 1_000;
@@ -354,7 +387,8 @@ fn what_is_wrong_with_a_piece_counts_against_nobody() {
     let at = bob.stock().at;
     let all = bob.pieces(at);
     let end = ana.end();
-    for (_, bytes) in &all {
+    for (_, piece) in &all {
+        let bytes = &piece.bytes;
         let mut wrong = vec![
             vec![],
             bytes[..20].to_vec(),
@@ -365,11 +399,12 @@ fn what_is_wrong_with_a_piece_counts_against_nobody() {
             changed[at] ^= 1;
             wrong.push(changed);
         }
-        for wrong in wrong {
-            assert!(ana.take(at, &wrong));
+        for bytes in wrong {
+            let spot = piece.spot;
+            assert!(ana.take(at, &Piece { spot, bytes }));
         }
         // And the right one under another name.
-        assert!(ana.take(SpaceTag([9; 32]), bytes));
+        assert!(ana.take(SpaceTag([9; 32]), piece));
     }
     assert_eq!(ana.end(), end);
     assert!(ana.tx.meta().unwrap().unwrap().stopped.is_none());
@@ -377,6 +412,90 @@ fn what_is_wrong_with_a_piece_counts_against_nobody() {
         assert!(ana.take(at, bytes));
     }
     assert_eq!(ana.end(), (end.0, end.1 + 1));
+}
+
+/// The server knows the tag, and may know the keys of persons and devices. All that it could do with a
+/// piece is to say that it was somewhere else.
+#[test]
+fn a_piece_counts_only_where_it_was_put() {
+    let schema = schema();
+    let [mut ana, mut bob, mut eva] = with_server(&schema);
+    bob.write(1, "milk");
+    bob.write(2, "salt");
+    let at = bob.stock().at;
+    let all = bob.pieces(at);
+    let names: BTreeSet<_> = all.iter().map(|(_, piece)| piece.spot.stream).collect();
+    assert!(names.len() > 2);
+    let (end, before) = (ana.end(), ana.tx.contacts().unwrap());
+    let carried = |device: &Device<'_>| device.tx.carried().unwrap();
+    let none = carried(&eva);
+    for (_, piece) in &all {
+        let other = |change: &dyn Fn(&mut Spot)| {
+            let mut wrong = piece.clone();
+            change(&mut wrong.spot);
+            wrong
+        };
+        let mut wrong = vec![
+            other(&|spot| spot.number += 1),
+            other(&|spot| spot.number -= 1),
+            other(&|spot| spot.stream[31] ^= 1),
+        ];
+        let others = names.iter().filter(|name| **name != piece.spot.stream);
+        wrong.extend(others.map(|name| other(&|spot| spot.stream = *name)));
+        for wrong in &wrong {
+            assert!(ana.take(at, wrong) && eva.take(at, wrong));
+        }
+    }
+    assert_eq!(ana.end(), end);
+    assert_eq!(ana.tx.contacts().unwrap(), before);
+    assert_eq!(carried(&eva), none);
+    for (_, piece) in &all {
+        assert!(ana.take(at, piece));
+    }
+    assert_eq!(ana.end(), (end.0, end.1 + 2));
+}
+
+/// Without the key of the epoch, nobody can find out which stream is whose.
+#[test]
+fn the_names_of_the_streams_come_from_a_key_that_only_members_have() {
+    let schema = schema();
+    let [mut ana, mut bob, _] = with_server(&schema);
+    let stock = ana.stock();
+    // All members find the same ones.
+    assert_eq!(stock.names, bob.stock().names);
+    let (device, person) = (bob.secret.public(), bob.person.public());
+    let connection = bob.contact(1).cert.connection;
+    let all = [
+        What::Log(1),
+        What::Log(2),
+        What::Changes(device),
+        What::Contact(device),
+        What::Changes(DeviceKey(person.0)),
+        What::Card(person),
+        What::Key(connection),
+        What::Offer(connection),
+    ];
+    let named =
+        |names: &NamesKey| -> BTreeSet<_> { all.iter().map(|&what| names.name(what)).collect() };
+    let its = named(&stock.names);
+    assert_eq!(its.len(), all.len());
+    // The same name of the space with another key, and the other way round.
+    let key = ana.tx.epochs().unwrap()[&1].key.clone();
+    let others = [
+        NamesKey::new(&EpochKey::from_bytes([0x56; 32]), stock.at),
+        NamesKey::new(&key, SpaceTag([9; 32])),
+    ];
+    assert_eq!(named(&NamesKey::new(&key, stock.at)), its);
+    for names in others {
+        assert!(named(&names).is_disjoint(&its));
+    }
+    assert!(!format!("{stock:?}").contains("NamesKey("));
+
+    // A new epoch has new names.
+    ana.decide(&Wish::RemoveMember { person });
+    let next = ana.stock();
+    assert_ne!(next.at, stock.at);
+    assert!(named(&next.names).is_disjoint(&its));
 }
 
 /// The contact of a new device can be there before the entry that lets it in. Nobody would bring it
@@ -389,14 +508,20 @@ fn a_contact_of_somebody_unknown_waits() {
     let secret = DeviceSecret::from_seed([14; 32]);
     let connection = ConnectionSecret::from_seed([74; 32]).public();
     let contact = Contact::sign(&secret, connection, vec![], 1).unwrap();
-    let at = ana.stock().at;
+    let (at, names) = (ana.stock().at, ana.stock().names);
     let piece = |contact: Contact, device: &Device<'_>| {
         let epochs = device.tx.epochs().unwrap();
+        let spot = Spot {
+            tag: at,
+            stream: names.name(What::Contact(contact.device())),
+            number: contact.number,
+        };
         let message = crate::message::Message::Contacts(crate::message::Contacts {
             space_tag: epochs[&1].space_tag,
             contacts: vec![contact],
         });
-        crate::mail::seal(&epochs[&1], &message).unwrap()
+        let bytes = crate::mail::seal(&epochs[&1], &spot, &message).unwrap();
+        Piece { spot, bytes }
     };
     let bytes = piece(contact.clone(), &ana);
     assert!(!ana.take(at, &bytes));
@@ -649,18 +774,19 @@ fn a_part_of_the_log_that_comes_too_early_has_to_come_again() {
     let before = ana.end().1;
     ana.write(1, "milk");
     ana.write(2, "salt");
-    let piece = |after, up_to| {
-        let piece = (ana.session).mail_piece(&ana.tx, at, What::Log(1), after, up_to);
-        piece.unwrap().unwrap()
-    };
+    let names = ana.stock().names;
+    let piece = |after, up_to| (ana.piece(names, at, What::Log(1), after, up_to)).unwrap();
     let (first, last) = (piece(before, before + 1), piece(before + 1, u64::MAX));
-    assert_eq!((first.0, last.0), (before + 1, before + 2));
-    assert!(!bob.take(at, &last.1));
-    assert!(bob.take(at, &first.1));
-    assert!(bob.take(at, &last.1));
+    assert_eq!(
+        (first.spot.number, last.spot.number),
+        (before + 1, before + 2)
+    );
+    assert!(!bob.take(at, &last));
+    assert!(bob.take(at, &first));
+    assert!(bob.take(at, &last));
     assert_eq!(bob.end().1, before + 2);
     // What is here already is never too early.
-    assert!(bob.take(at, &last.1) && bob.take(at, &first.1));
+    assert!(bob.take(at, &last) && bob.take(at, &first));
 }
 
 #[test]
@@ -762,7 +888,11 @@ fn all_that_store_and_service_say_is_strictly_canonical() {
         },
         FromMail::Take {
             id: 1,
-            tag,
+            spot: Spot {
+                tag,
+                stream: [6; 32],
+                number: u64::MAX,
+            },
             bytes: vec![1, 2],
         },
         FromMail::Sign {

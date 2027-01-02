@@ -26,6 +26,11 @@ fn rules() -> MailRules {
     }
 }
 
+/// What the stores make the names of the streams from.
+fn names(tag: crypto::SpaceTag) -> NamesKey {
+    NamesKey::from_bytes(tag.0.map(|byte| byte ^ 0x5a))
+}
+
 /// The account, and the keys that sign one after the other.
 fn secret(place: usize) -> AccountSecret {
     AccountSecret::from_seed([5 + place as u8; 32])
@@ -97,6 +102,8 @@ struct Device {
     is_on: bool,
     /// What its store was given.
     taken: Vec<Vec<u8>>,
+    /// Where the server had each of them.
+    spots: Vec<Spot>,
     /// Which pieces it was asked for, and after which number.
     loaded: Vec<(What, u64)>,
     /// How much that was when it went over to another name.
@@ -166,12 +173,14 @@ impl World {
                     lacks_names: false,
                     tags: vec![tag],
                     at: tag,
+                    names: names(tag),
                     lines: vec![line(LOG, n == 0)],
                     members: Hash([1; 32]),
                     memory: vec![],
                 },
                 is_on: false,
                 taken: vec![],
+                spots: vec![],
                 loaded: vec![],
                 taken_at_change: None,
                 names: vec![],
@@ -320,10 +329,11 @@ impl World {
                     piece: piece.map(|last| (last, text(last))),
                 }
             }
-            FromMail::Take { id, bytes, .. } => {
+            FromMail::Take { id, spot, bytes } => {
                 let later = bytes == b"early";
                 if !later {
                     device.taken.push(bytes);
+                    device.spots.push(spot);
                 }
                 ToMail::Taken { id, later }
             }
@@ -347,7 +357,7 @@ impl World {
                 // Nothing of this is under the new name.
                 device.taken_at_change = Some(device.taken.len());
                 device.names.push(tag);
-                device.stock.at = tag;
+                (device.stock.at, device.stock.names) = (tag, names(tag));
                 device.stock.lines.clear();
                 ToMail::Stock(Box::new(device.stock.clone()))
             }
@@ -607,7 +617,7 @@ fn the_first_list_is_for_the_oldest_name() {
     let mut world = World::new(1);
     let [old, middle, new] = [1, 2, 3].map(|n| crypto::SpaceTag([n; 32]));
     let stock = &mut world.devices[0].stock;
-    (stock.tags, stock.at) = (vec![new, middle, old], new);
+    (stock.tags, stock.at, stock.names) = (vec![new, middle, old], new, names(new));
     world.switch_on(0);
     world.run_for(5 * MINUTE_MS);
     assert_eq!(world.devices[0].names, [old, middle, new]);
@@ -844,7 +854,7 @@ fn what_the_server_has_already_is_brought_once_at_most() {
     });
     let put = Request::Put(PutRequest {
         tag,
-        stream: stream(tag, changes),
+        stream: stream(&names(crypto::SpaceTag(tag.0)), changes),
         number: 5,
         bytes: b"early".to_vec(),
     });
@@ -854,6 +864,27 @@ fn what_the_server_has_already_is_brought_once_at_most() {
     world.switch_on(2);
     world.run_for(30 * MINUTE_MS);
     assert!(world.puts <= 2, "{}", world.puts);
+}
+
+/// The store cannot decrypt a piece without that, whether the device has fetched it or it came with the
+/// news.
+#[test]
+fn the_store_hears_where_a_piece_was() {
+    let mut world = World::new(2);
+    world.devices[1].stock.lines.clear();
+    world.switch_on(0);
+    world.run_for(MINUTE_MS);
+    world.switch_on(1);
+    world.run_for(MINUTE_MS);
+    world.change(0, |stock| stock.lines[0].last = 2);
+    world.run_for(MINUTE_MS);
+    let tag = crypto::SpaceTag([1; 32]);
+    let spot = |number| Spot {
+        tag,
+        stream: names(tag).name(LOG),
+        number,
+    };
+    assert_eq!(world.devices[1].spots, [spot(1), spot(2)]);
 }
 
 /// The home has brought entry after entry, and one of the devices on the list was off. Then a new device
@@ -1080,7 +1111,9 @@ fn whoever_lacks_older_names_leaves_the_first_list_to_others() {
     let (old, new) = ([1; 32], [2; 32]);
     for device in &mut world.devices {
         device.stock.can_sign = true;
-        (device.stock.tags, device.stock.at) = (vec![crypto::SpaceTag(new)], crypto::SpaceTag(new));
+        let tag = crypto::SpaceTag(new);
+        (device.stock.tags, device.stock.at) = (vec![tag], tag);
+        device.stock.names = names(tag);
     }
     world.devices[0].stock.tags.push(crypto::SpaceTag(old));
     world.devices[1].stock.lacks_names = true;

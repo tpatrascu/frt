@@ -63,6 +63,23 @@ impl TestServer {
         self.runtime.block_on(self.server().stats()).unwrap()
     }
 
+    /// Everything that it has saved for the spaces. It is off after that.
+    fn files(&mut self) -> Vec<(PathBuf, Vec<u8>)> {
+        let server = self.server.take().unwrap();
+        self.runtime.block_on(server.shutdown());
+        let (mut folders, mut files) = (vec![self.folder.join("mailbox")], vec![]);
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false => files.push((path.clone(), fs::read(path).unwrap())),
+                }
+            }
+        }
+        files
+    }
+
     /// The services may talk to nobody else than this.
     fn name_to(&self, sides: &mut [Side]) {
         let key = frt_package::format_hex_32(&self.server().server_key.0);
@@ -303,6 +320,75 @@ fn a_new_key_waits_for_whoever_stays_and_not_for_whoever_was_removed() {
 }
 
 /// What the log says about the server.
+/// Whoever has the files of the server finds nobody and nothing in them. Eva is off all the time, so
+/// nothing is deleted.
+#[test]
+fn the_files_of_the_server_say_nothing_about_the_space() {
+    let ([ana, bob, _eva], mut server) = team("files", 0);
+    let (a, b) = (ana.open(), bob.open());
+    a.set_my_name("Ana Kowalska").unwrap();
+    b.set_my_name("Bob Nowak").unwrap();
+    let named = a.set_space_name(ana.db, SPACE, "Holidays").unwrap();
+    assert!(matches!(named, Decision::Saved { .. }), "{named:?}");
+    write(&a, 1, 5);
+    write(&b, 100, 5);
+    for (b, side) in [(&a, &ana), (&b, &bob)] {
+        until_later("all have everything", || {
+            let names = b.member_names(side.db, SPACE).unwrap();
+            let has = |name| names.iter().any(|it| it.text == name);
+            visible(b) == 10
+                && has("Ana Kowalska")
+                && has("Bob Nowak")
+                && b.space_name(side.db, SPACE).unwrap().text == "Holidays"
+        });
+    }
+    until_later("brought", || {
+        is_quiet(&server)
+            && [(&a, &ana), (&b, &bob)]
+                .iter()
+                .all(|(b, side)| state(b, side).is_some_and(|it| it.is_ready))
+    });
+    assert!(server.stats().total_pieces > 0);
+    a.shutdown();
+    b.shutdown();
+
+    let mut secret: Vec<(String, Vec<u8>)> = Vec::new();
+    for text in [
+        "kowalska", "nowak", "holidays", "family", "tasks", "title", "row 1",
+    ] {
+        secret.push((text.into(), text.into()));
+    }
+    let mut known = Vec::new();
+    for side in [&ana, &bob] {
+        let identity = side.identity();
+        let port = fs::read_to_string(side.home.0.join("sync/port")).unwrap();
+        let first = port.trim().parse::<u16>().unwrap() as u8 | 0x80;
+        for (what, key) in [
+            ("a person", identity.person().0),
+            ("a device", identity.device().0),
+        ] {
+            secret.push((what.into(), key.to_vec()));
+            secret.push((what.into(), frt_package::format_hex_32(&key).into()));
+        }
+        secret.push(("an address".into(), vec![192, 0, 2, 1, first]));
+        secret.push(("an address".into(), "192.0.2.1".into()));
+        known.push(side.connection().public().0);
+    }
+    let files = server.files();
+    let has = |needle: &[u8]| {
+        let mut all = files.iter();
+        all.any(|(_, bytes)| {
+            let mut parts = bytes.windows(needle.len());
+            parts.any(|part| part.eq_ignore_ascii_case(needle))
+        })
+    };
+    // It needs these, so the search would find the others too.
+    assert!(known.iter().all(|key| has(key)));
+    let mut found = secret.iter().filter(|(_, needle)| has(needle));
+    let found: Vec<_> = found.by_ref().map(|(what, _)| what).collect();
+    assert!(found.is_empty(), "{found:?}");
+}
+
 fn entry(b: &Broker, side: &Side) -> Server {
     let state = b.space_state(side.db, SPACE).unwrap();
     Server::decode(&state.server.unwrap().entry).unwrap()

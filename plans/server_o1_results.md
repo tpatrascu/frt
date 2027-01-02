@@ -356,7 +356,13 @@ Done after everything below was finished.
 - **The random runs of the mailbox follow the new rule of the server:** a device that is taken off one list and is still in another space stays connected, and only hears that it is behind.
 - **Limit:** on `main`, the home shows its own changes as "only here" until another device has said that it has them. Nobody says that through the mailbox. So if the home meets nobody directly, its changes look as if they were only there, although the server and others have them. It says too little, never too much.
 
-**Checks after this rebase:** `cargo fmt`, `cargo clippy -D warnings`, and the two tests in `joining.rs` about a device that was removed pass. The other tests and the random runs had not run again when `main` was moved to this. The tables below are from before the rebase.
+**Checks after this rebase:** `main` was moved to this before the tests had run again. They ran afterwards, on the same commit:
+
+- All tests of `frt-box`, `frt-net`, `frt-sync`, `frt-server`, `frt-store`, `frt-broker`, `frt-sim`, `frt-test` and `frt-app-schema` pass, except for one. Also 1,800 new random runs of `--test mailbox`, and 1,000 each of `--test net` and `--test world` in memory.
+- **The one that failed was an outdated test.** `another_account_cannot_end_the_connections_of_a_team` came from `main` and expected `Ok`, where the server has answered `Added` since this phase. The rebase showed no conflict there. With the right answer, all of it passes.
+- The library tests of `frt-net` and `frt-store` failed once next to two builds, and passed alone.
+
+The tables below are from before the rebase.
 
 ### Every owner can sign (2027-01-02)
 
@@ -430,14 +436,31 @@ Decided by the user: every owner can sign the list of devices, and the key for i
 
 400 random runs do not find 16 of the 23. Two of these need somebody who forges a signature or sends an old list. The other 14 had really been in the code. They came to light only among several thousand runs, and then got a test each.
 
+### The server learns less (D11, 2027-01-02)
+
+[D11](server_o1_plan.md#4-decisions) was accepted after the rest of this phase was finished. Each piece was encrypted as a whole already, and two things were missing:
+
+- **The names of the streams come from a key that only members have.** Before, they came from the tag, which the server knows. So it could find out which stream is the log, and whether somebody whose public key it knew was in the space. Now the store makes a key for the names from the key of the epoch and the tag, and gives it to the sync service, which cannot decrypt anything with it.
+- **A piece counts only where it was put.** Tag, stream and number are checked with the encryption, and the nonce depends on them too. Two devices that bring the same piece still make the same bytes. The sync service tells the store where the server had a piece.
+
+`StreamId::derive`, which makes names from the tag, is now only used by the test client, `frt-server check` and tests.
+
+| Check | Result |
+| --- | --- |
+| **The text search of the [exit check in the plan](server_o1_plan.md#7-c--devices-use-the-mailbox):** `the_files_of_the_server_say_nothing_about_the_space`, with real brokers and stores and a real server. Two persons with names write into a space with a name, a third one is off, so nothing is deleted. Then the files of the server have no name, no title, no key of a person or device and no address, neither as bytes nor as text. They do have the connection keys, which the server needs | Pass |
+| The same search with the encryption of the pieces switched off | It finds both names of persons, the keys of persons and devices, and an address. It does not find the name of the space or a title, because the entries and changes inside are encrypted too |
+| All tests of `frt-box`, `frt-net`, `frt-sync` and `frt-sim`, and those of `frt-store`, `frt-broker` and `frt-server` that this touches | 876 pass |
+| Random runs in memory: `--test mailbox`, 3,600, `--test net`, 1,000, `--test world`, 1,000 | Pass |
+| `cargo fmt`, `cargo clippy -D warnings`, `cargo tree` for `frt-sync` and `frt-store` | Pass, and both still without `frt-box` |
+
+**Planted mistakes,** each alone. Each is found by one of the three new tests in `frt-sync` and `frt-net`: the names come from the tag alone, the number of a piece is not checked, its stream is not checked, and the service tells the store a wrong number.
+
+**Not looked at:** receipts, which the plan also names for the text search. Devices do not bring any to the mailbox so far.
+
 ### For the next phases (C)
 
 - **Open:** the long random runs: 20,000 of `--test mailbox`, which phase F asks for, and those of `--test net`. The user decides when they run.
 - **Not about the server, and the same on `main`:** in rare runs of `--test net`, devices that were removed and the others keep waking each other for hours. `--seed 27014001` starts 3,941 stores for 32 changes. The median of 300 other runs is 38. Nobody has looked for the cause yet.
-- **Open from [D11](server_o1_plan.md#4-decisions), which was accepted after this phase was finished:**
-  - The names of the streams are computed from the tag, which the server knows. So it can find out which stream is the log, and whether somebody whose public key it knows is in the space. They should come from a key that only members have.
-  - Stream and number are not checked together with the encryption, only the tag. So a server could pass off one piece as another. What is inside is signed, so it cannot forge anything.
-  - The text search of the [exit check in the plan](server_o1_plan.md#7-c--devices-use-the-mailbox) with real devices.
 - **D:** names and TCP in the addresses of a server. The devices only use IP addresses so far. A code that has only a name is accepted, but the server is then never reachable.
 - **F:** the other planted mistakes, and a hostile server against real stores. So far, only one test of the state machine has answers that make no sense.
 - **Before teams share a server:** 1,000 real devices with this code. The end-to-end tests have at most three. That only one of many brings a piece is tested with 300 devices in the state machine.

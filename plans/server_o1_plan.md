@@ -5,7 +5,7 @@
 - **Overlaps:** phases C and D change `frt-net`, `frt-sync` and the sandbox of the sync service, so not at the same time as Y4
 - **Database:** the latest `main` of `fdb`, on the server too
 - **Results:** record them in `server_o1_results.md` in this directory
-- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes, and D10 on 2027-01-01. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says. D11 and D13 were accepted on 2027-01-02. Phase C does not have all of D11 yet, see [its results](server_o1_results.md#for-the-next-phases-c). **D12 is new since the audit of 2027-01-02, and not accepted yet.** It only concerns phase D
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes, and D10 on 2027-01-01. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says. D11 and D13 were accepted on 2027-01-02. **D12 is new since the audit of 2027-01-02, and not accepted yet.** It only concerns phase D
 - **Waiting on you:** D12 before phase D, and for phase G a rented computer with a public address. `sudo` for the test network is allowed, as in Y3
 
 ## 1. Goal

@@ -552,9 +552,9 @@ impl<'c> World<'c> {
                 let piece = piece.map_err(text)?;
                 self.say(n, ToMail::Piece { id, piece });
             }
-            FromMail::Take { id, tag, bytes } => {
+            FromMail::Take { id, spot, bytes } => {
                 let taken = self.with(n, |session, tx| {
-                    let mut work = match session.take_mail(tx, tag, &bytes)? {
+                    let mut work = match session.take_mail(tx, &spot, &bytes)? {
                         MailTaken::Done(_) => return Ok(true),
                         MailTaken::Later => return Ok(false),
                         MailTaken::More(work) => work,

@@ -130,7 +130,9 @@ impl StreamId {
     /// Derive an opaque 32-byte stream name from a space tag, purpose label, and discriminator.
     ///
     /// Uses BLAKE3 key derivation so neither the author's key nor the stream's role is visible
-    /// in the resulting bytes.
+    /// in the resulting bytes. But whoever knows the tag, as the server does, can try them. So this is
+    /// only for tests and checks. Real devices make the names from a key that only members have, see
+    /// `frt_sync::mail::NamesKey`.
     pub fn derive(tag: SpaceTag, purpose: &str, discriminator: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new_derive_key(DOMAIN_STREAM_ID);
         hasher.update(&tag.0);

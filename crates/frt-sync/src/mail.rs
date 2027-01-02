@@ -33,6 +33,8 @@ use crate::tx::{EpochRecord, Hash, Limit, MailRecord, Meta, Records, Tx};
 
 const DOMAIN_MAIL_KEY: &str = "frt v1 mail key";
 const DOMAIN_MAIL_NONCE: &str = "frt v1 mail nonce";
+/// What the names of the streams are made from.
+const DOMAIN_MAIL_NAMES: &str = "frt v1 mail names";
 const DOMAIN_MAIL_MEMBERS: &str = "frt v1 mail members";
 
 const NONCE_BYTES: usize = 24;
@@ -115,6 +117,57 @@ impl What {
     }
 }
 
+/// The name of a stream on the server.
+pub type StreamName = [u8; 32];
+
+/// The names of the streams of a space are made from this. Only members have it, so the server cannot
+/// try which stream is whose, as it could if they were made from the tag. Nothing can be decrypted with
+/// it, so the sync service may have it too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct NamesKey([u8; 32]);
+
+impl NamesKey {
+    /// For the space while the server knows it by the name `tag`.
+    pub(crate) fn new(epoch: &EpochKey, tag: SpaceTag) -> Self {
+        let mut hasher = Hasher::new_derive_key(DOMAIN_MAIL_NAMES);
+        hasher.update(epoch.as_bytes());
+        hasher.update(&tag.0);
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// It says nothing about what is in the stream or whose it is.
+    pub fn name(&self, what: What) -> StreamName {
+        let mut out = Writer(Vec::new());
+        what.write_to(&mut out);
+        *blake3::keyed_hash(&self.0, &out.0).as_bytes()
+    }
+}
+
+impl std::fmt::Debug for NamesKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NamesKey")
+    }
+}
+
+/// Where the server keeps a piece. The encryption is checked together with it, so the server cannot pass
+/// off one piece as another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Spot {
+    pub tag: SpaceTag,
+    pub stream: StreamName,
+    pub number: u64,
+}
+
+impl Spot {
+    fn bytes(&self) -> Vec<u8> {
+        [&self.tag.0[..], &self.stream, &self.number.to_le_bytes()].concat()
+    }
+}
+
 /// What this device has of a stream: everything after `after`, up to `last`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Line {
@@ -152,6 +205,8 @@ pub struct MailStock {
     pub tags: Vec<SpaceTag>,
     /// What `lines` is about, one of `tags`.
     pub at: SpaceTag,
+    /// For the streams under the name `at`.
+    pub names: NamesKey,
     pub lines: Vec<Line>,
     /// Another one means that the server needs another list: because other devices belong to the space
     /// now, one of them has another connection, or another key signs.
@@ -194,9 +249,10 @@ pub enum FromMail {
         /// Of the log, nothing after this number.
         up_to: u64,
     },
+    /// A piece that the server has kept there.
     Take {
         id: u32,
-        tag: SpaceTag,
+        spot: Spot,
         bytes: Vec<u8>,
     },
     /// Who may use the mailbox, signed for the server. With `is_empty` nobody, so it deletes all.
@@ -230,6 +286,7 @@ impl ToMail {
                 out.length(stock.tags.len());
                 stock.tags.iter().for_each(|tag| out.bytes(&tag.0));
                 out.bytes(&stock.at.0);
+                out.bytes(&stock.names.0);
                 out.length(stock.lines.len());
                 for line in &stock.lines {
                     line.what.write_to(&mut out);
@@ -283,6 +340,7 @@ impl ToMail {
                 let count = input.length()?;
                 let tags = input.list(count, 32, |input| Ok(SpaceTag(input.array()?)))?;
                 let at = SpaceTag(input.array()?);
+                let names = NamesKey(input.array()?);
                 let count = input.length()?;
                 let lines = input.list(count, 2 + 8 + 8 + 8 + 1, |input| {
                     Ok(Line {
@@ -304,6 +362,7 @@ impl ToMail {
                     lacks_names,
                     tags,
                     at,
+                    names,
                     lines,
                     members: Hash(input.array()?),
                     memory: input.blob()?.to_vec(),
@@ -355,10 +414,12 @@ impl FromMail {
                 out.long(*after);
                 out.long(*up_to);
             }
-            Self::Take { id, tag, bytes } => {
+            Self::Take { id, spot, bytes } => {
                 out.number(2);
                 out.length(*id as usize);
-                out.bytes(&tag.0);
+                out.bytes(&spot.tag.0);
+                out.bytes(&spot.stream);
+                out.long(spot.number);
                 out.blob(bytes);
             }
             Self::Sign {
@@ -405,7 +466,11 @@ impl FromMail {
             },
             2 => Self::Take {
                 id: input.length()? as u32,
-                tag: SpaceTag(input.array()?),
+                spot: Spot {
+                    tag: SpaceTag(input.array()?),
+                    stream: input.array()?,
+                    number: input.long()?,
+                },
                 bytes: input.blob()?.to_vec(),
             },
             3 => Self::Sign {
@@ -488,33 +553,35 @@ fn mail_key(epoch: &EpochKey) -> EpochKey {
     EpochKey::from_bytes(blake3::derive_key(DOMAIN_MAIL_KEY, epoch.as_bytes()))
 }
 
-/// The same contents are always the same bytes, so that the server keeps them once, whoever brings
-/// them. For that, the nonce is computed from them.
+/// The same contents at the same spot are always the same bytes, so that the server keeps them once,
+/// whoever brings them. For that, the nonce is computed from both.
 pub(crate) fn seal(
     epoch: &EpochRecord,
+    spot: &Spot,
     message: &Message,
 ) -> std::result::Result<Vec<u8>, CryptoError> {
-    let (key, plain) = (mail_key(&epoch.key), message.encode());
+    let (key, spot, plain) = (mail_key(&epoch.key), spot.bytes(), message.encode());
     let mut hasher = Hasher::new_derive_key(DOMAIN_MAIL_NONCE);
     hasher.update(key.as_bytes());
+    // It has always the same length.
+    hasher.update(&spot);
     hasher.update(&plain);
     let mut nonce = [0; NONCE_BYTES];
     hasher.finalize_xof().fill(&mut nonce);
-    let sealed = aead_seal_with_nonce(&key, Nonce(nonce), &epoch.space_tag.0, &plain)?;
+    let sealed = aead_seal_with_nonce(&key, Nonce(nonce), &spot, &plain)?;
     let mut all = Vec::with_capacity(SEAL_BYTES + plain.len());
     all.extend_from_slice(&nonce);
     all.extend_from_slice(&sealed);
     Ok(all)
 }
 
-/// `None` if nobody with the key of this epoch has made it.
-fn open(epoch: &EpochRecord, bytes: &[u8]) -> Option<Message> {
+/// `None` if nobody with the key of this epoch has made it for this spot.
+fn open(epoch: &EpochRecord, spot: &Spot, bytes: &[u8]) -> Option<Message> {
     if bytes.len() > MAX_MESSAGE_BYTES {
         return None;
     }
     let (nonce, sealed) = bytes.split_first_chunk::<NONCE_BYTES>()?;
-    let (key, tag) = (mail_key(&epoch.key), &epoch.space_tag.0);
-    let plain = aead_open(&key, Nonce(*nonce), tag, sealed).ok()?;
+    let plain = aead_open(&mail_key(&epoch.key), Nonce(*nonce), &spot.bytes(), sealed).ok()?;
     Message::decode(&plain).ok()
 }
 
@@ -622,6 +689,7 @@ impl Session {
             lacks_names: lacks_names(&epochs),
             tags,
             at,
+            names: NamesKey::new(&epoch.key, at),
             lines,
             members: needed,
             memory: record.memory,
@@ -841,7 +909,8 @@ impl Session {
         let Some(epoch) = known_as(&epochs, &record.server, at) else {
             return Ok(None);
         };
-        let at = epoch.space_tag;
+        // The server has its own name for the space.
+        let (name, at) = (at, epoch.space_tag);
         let members = self.member().load_members(tx, &meta)?;
         let is_now = epoch.epoch == meta.epoch;
         let me = self.member().device;
@@ -923,7 +992,12 @@ impl Session {
         let Some((number, message)) = piece else {
             return Ok(None);
         };
-        let bytes = seal(epoch, &message)
+        let spot = Spot {
+            tag: name,
+            stream: NamesKey::new(&epoch.key, name).name(what),
+            number,
+        };
+        let bytes = seal(epoch, &spot, &message)
             .map_err(|err| Error::Device(format!("cannot encrypt for the mailbox: {err}")))?;
         Ok(Some((number, bytes)))
     }
@@ -942,31 +1016,21 @@ impl Session {
 
     /// Take a piece that the server has brought for the space with the name `tag`. The same as
     /// [`Session::begin`], only that nobody has sent it.
-    pub fn take_mail<T: Tx>(
-        &mut self,
-        tx: &mut T,
-        tag: SpaceTag,
-        bytes: &[u8],
-    ) -> Result<MailTaken> {
-        let result = self.examine_mail(tx, tag, bytes);
+    pub fn take_mail<T: Tx>(&mut self, tx: &mut T, spot: &Spot, bytes: &[u8]) -> Result<MailTaken> {
+        let result = self.examine_mail(tx, spot, bytes);
         self.stop_after(tx, result)
     }
 
-    fn examine_mail<T: Tx>(
-        &mut self,
-        tx: &mut T,
-        tag: SpaceTag,
-        bytes: &[u8],
-    ) -> Result<MailTaken> {
+    fn examine_mail<T: Tx>(&mut self, tx: &mut T, spot: &Spot, bytes: &[u8]) -> Result<MailTaken> {
         let nothing = || Ok(MailTaken::Done(vec![]));
         let mut meta = self.member().meta(tx)?;
         let epochs = tx.epochs()?;
         let record = tx.mail()?;
-        let epoch = (record.as_ref()).and_then(|it| known_as(&epochs, &it.server, tag));
+        let epoch = (record.as_ref()).and_then(|it| known_as(&epochs, &it.server, spot.tag));
         let Some(epoch) = epoch else {
             return nothing();
         };
-        let message = open(epoch, bytes);
+        let message = open(epoch, spot, bytes);
         // Entries that the home has signed and that are new here cost nothing, as in the exchange.
         let brings_more = match &message {
             Some(Message::Entries(entries)) => {

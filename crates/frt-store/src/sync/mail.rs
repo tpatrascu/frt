@@ -4,7 +4,7 @@
 //! other devices, because a session can only do one thing after the other. Everything that the
 //! service hears about a space was saved before.
 
-use frt_sync::mail::{FromMail, MailStock, MailTaken, ToMail, list_number};
+use frt_sync::mail::{FromMail, MailStock, MailTaken, Spot, ToMail, list_number};
 
 use super::*;
 
@@ -70,13 +70,13 @@ impl Exchange {
             return Delivered::Refused;
         }
         match said {
-            FromMail::Take { id, tag, bytes } => {
+            FromMail::Take { id, spot, bytes } => {
                 let size = bytes.len();
                 if !shared.has_room(size) {
                     return Delivered::Busy;
                 }
                 shared.waiting_bytes += size;
-                let piece = Waiting::Mail { id, tag, bytes };
+                let piece = Waiting::Mail { id, spot, bytes };
                 shared.waiting.push_back((space, piece, size));
                 drop(shared);
                 self.job(|sync| sync.take());
@@ -186,11 +186,11 @@ impl Exchange {
         working: &mut Working,
         space: u64,
         id: u32,
-        tag: SpaceTag,
+        spot: &Spot,
         bytes: &[u8],
     ) -> Option<Box<Work>> {
         let taken = self.attempt(working, space, &mut |session, tx| {
-            session.take_mail(tx, tag, bytes)
+            session.take_mail(tx, spot, bytes)
         });
         let later = match taken {
             Some(MailTaken::More(work)) => return Some(work),

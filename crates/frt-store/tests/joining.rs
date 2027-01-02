@@ -12,7 +12,7 @@ use frt_sync::crypto::{ConnectionSecret, Signature};
 use frt_sync::decide::Wish;
 use frt_sync::identity::{Invitation, SpaceDatabase};
 use frt_sync::join::NewInvitation;
-use frt_sync::mail::{FromMail, ToMail, What};
+use frt_sync::mail::{FromMail, Spot, ToMail, What};
 use frt_sync::message::{LeaveRequest, Message};
 use frt_sync::names::{Name, PersonCard};
 use frt_sync::outside::CannotLeave;
@@ -692,15 +692,16 @@ fn whoever_hears_of_the_removal_from_the_mailbox_deletes_the_copy_too() {
     assert_eq!(last, log.last);
 
     say(&world, 1, FromMail::At { tag: old });
-    say(
-        &world,
-        1,
-        FromMail::Take {
-            id: 1,
+    let take = FromMail::Take {
+        id: 1,
+        spot: Spot {
             tag: old,
-            bytes,
+            stream: has.names.name(log.what),
+            number: last,
         },
-    );
+        bytes,
+    };
+    say(&world, 1, take);
     world.wait(1);
     let news = world.news(1);
     let is_told =
