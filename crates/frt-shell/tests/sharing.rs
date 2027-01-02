@@ -7,9 +7,9 @@ mod setup;
 use frt_ipc::handle::{ChannelFd, Handle};
 use frt_shell::shell_proto::shell::{Call, Event};
 use frt_shell::shell_proto::{
-    AppName, Computer, Contact, KeptIn, MemberInfo, Nameable, NamedBy, Network, Path, PersonName,
-    Place, Role, ShellInviteReply, ShellLookReply, ShellPairingReply, ShellRemoveComputerReply,
-    SpaceInfo, SpaceName, SpaceStatus, SpaceWay,
+    AppName, Computer, Contact, KeptIn, KeptWhy, MemberInfo, Nameable, NamedBy, Network, Path,
+    PersonName, Place, Role, ShellInviteReply, ShellLookReply, ShellPairingReply,
+    ShellRemoveComputerReply, SpaceInfo, SpaceName, SpaceStatus, SpaceWay,
 };
 use reader::{Element, Folder, Reader};
 use setup::compositor::Desktop;
@@ -451,10 +451,12 @@ fn a_lost_computer_is_removed_from_all_spaces() {
     };
     let removed = ShellRemoveComputerReply::Removed {
         spaces: 1,
-        kept: vec![KeptIn {
-            space: space(SpaceWay::Here).name,
-            is_home: true,
-        }],
+        kept: [KeptWhy::IsHome, KeptWhy::Failed, KeptWhy::NotHere]
+            .map(|why| KeptIn {
+                space: space(SpaceWay::Here).name,
+                why,
+            })
+            .to_vec(),
     };
     let pages = Pages::new(
         "computers",
@@ -481,7 +483,9 @@ fn a_lost_computer_is_removed_from_all_spaces() {
         connection: vec![2; 32],
     });
     pages.read("It was removed from 1 space");
-    pages.read("It is still in Project X");
+    pages.read("It is still in Project X, because it decides");
+    pages.read("It can still be in Project X, because removing it there did not work");
+    pages.read("This computer is not in that space yet");
 }
 
 #[test]

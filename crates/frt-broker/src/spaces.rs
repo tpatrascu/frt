@@ -27,7 +27,7 @@ use frt_ipc::{Decoder, Encoder, HandleCursor, HandleSet};
 use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::sync::Member;
-use frt_sync::crypto::{DeviceKey, PersonKey};
+use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey};
 use frt_sync::identity::{INVITATION_SECS, JoinRequest};
 use frt_sync::names::Name;
 use frt_sync::tx::Hash;
@@ -82,6 +82,11 @@ pub(crate) struct Invited {
     pub role: Option<Role>,
     pub expires: u64,
     pub used_by: Option<DeviceKey>,
+    /// The computer of the user that it is for.
+    pub computer: Option<ConnectionKey>,
+    /// This computer was removed since then. What is known about it stays, in case the home of the
+    /// space has to hear of it again.
+    pub is_withdrawn: bool,
 }
 
 /// What the user has seen already.
@@ -211,6 +216,7 @@ impl Spaces {
         let invited = &mut self.databases.get_mut(&id)?.invited;
         let one = invited.iter_mut().find(|one| {
             let is_open = match one.used_by {
+                _ if one.is_withdrawn => false,
                 Some(by) => by == device,
                 None => one.expires > now_secs,
             };
@@ -229,12 +235,38 @@ impl Spaces {
     }
 
     /// Nobody can come anymore with an invitation for another device of the user, except those who have
-    /// used it already.
-    pub fn withdraw_own_invitations(&mut self) {
+    /// used it already. `lost` cannot do that either: its device may still wait for the home of a space,
+    /// and would get the key as soon as that has confirmed it.
+    pub fn withdraw_own_invitations(&mut self, lost: ConnectionKey) {
         for database in self.databases.values_mut() {
             let invited = &mut database.invited;
             invited.retain(|one| one.role.is_some() || one.used_by.is_some());
+            for one in invited.iter_mut() {
+                one.is_withdrawn |= one.computer == Some(lost);
+            }
         }
+    }
+
+    /// On which computer of the user a device is, if it has come with an invitation for that one.
+    /// Otherwise, only the device itself says it, after it has joined.
+    pub fn computers(&self, id: DatabaseId, space: u64) -> BTreeMap<DeviceKey, ConnectionKey> {
+        let invited = self.databases.get(&id).map(|database| &database.invited);
+        let invited = invited.into_iter().flatten();
+        let known = invited.filter(|one| one.space == space);
+        known
+            .filter_map(|one| Some((one.used_by?, one.computer?)))
+            .collect()
+    }
+
+    /// The spaces that this computer is about to join.
+    pub fn joining(&self) -> Vec<SpaceKey> {
+        let all = self.databases.iter().flat_map(|(&id, database)| {
+            let away = database.away.iter().filter(|(space, away)| {
+                away.why == Why::Join && away.goes_on() && !database.spaces.contains_key(space)
+            });
+            away.map(move |(&space, _)| (id, space))
+        });
+        all.collect()
     }
 
     pub fn seen(&self, id: DatabaseId, space: u64) -> Seen {
@@ -452,6 +484,8 @@ impl Spaces {
                     role: one.role.map(|role| role.as_u16() as u8),
                     expires: one.expires,
                     used_by: one.used_by.map(|device| device.0),
+                    computer: one.computer.map(|computer| computer.0),
+                    withdrawn: one.is_withdrawn,
                 });
             }
         }
@@ -503,6 +537,8 @@ impl Spaces {
                     role,
                     expires: record.expires,
                     used_by: record.used_by.map(DeviceKey),
+                    computer: record.computer.map(ConnectionKey),
+                    is_withdrawn: record.withdrawn,
                 });
             }
         }
@@ -806,6 +842,8 @@ mod tests {
             role: Some(Role::Writer),
             expires,
             used_by: None,
+            computer: None,
+            is_withdrawn: false,
         }
     }
 
@@ -871,6 +909,49 @@ mod tests {
                 Some(Some(Role::Writer))
             );
             assert_eq!(spaces.admit(DB, &request(1, 8, false), ME, 100), None);
+        }
+    }
+
+    #[test]
+    fn a_lost_computer_cannot_use_its_invitation_again() {
+        let (lost, other) = (ConnectionKey([20; 32]), ConnectionKey([21; 32]));
+        let mut spaces = Spaces::default();
+        spaces.add_database(DB, OWN);
+        let secret = InviteSecret::from_bytes([5; 32]);
+        for (space, computer) in [(1, lost), (2, other), (3, lost)] {
+            let new = Invited {
+                secret_hash: invite_secret_hash(&secret),
+                role: None,
+                computer: Some(computer),
+                ..invited(space, 200)
+            };
+            spaces.invited(DB, new, 100);
+        }
+        let person = PersonSecret::from_seed([4; 32]).public();
+        let come = |spaces: &mut Spaces, space: u8| {
+            let request = request(space.into(), 6 + space, false);
+            spaces.admit(DB, &request, person, 100)
+        };
+        assert_eq!(
+            [1, 2].map(|space| come(&mut spaces, space)),
+            [Some(None); 2]
+        );
+        spaces.withdraw_own_invitations(lost);
+        // Also after a restart, and it is still known which device was let in.
+        let list = spaces.to_list();
+        let mut again = Spaces::default();
+        again.add_database(DB, OWN);
+        again.add_list(list);
+        for spaces in [&mut spaces, &mut again] {
+            let all = [1, 2, 3].map(|space| come(spaces, space));
+            assert_eq!(all, [None, Some(None), None]);
+            let device = |number| DeviceSecret::from_seed([number; 32]).public();
+            assert_eq!(spaces.computers(DB, 1), BTreeMap::from([(device(7), lost)]));
+            assert_eq!(
+                spaces.computers(DB, 2),
+                BTreeMap::from([(device(8), other)])
+            );
+            assert!(spaces.computers(DB, 3).is_empty());
         }
     }
 

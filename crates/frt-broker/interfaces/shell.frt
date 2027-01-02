@@ -219,11 +219,20 @@ record Computer {
     spaces: u32,
 }
 
+// Why a computer can still be in a space.
+union KeptWhy {
+    // It is the home.
+    IsHome,
+    // It may work later.
+    Failed,
+    // This computer is not in the space yet, so it cannot remove anybody there.
+    NotHere,
+}
+
 // A computer could not be removed from this space.
 record KeptIn {
     space: SpaceName,
-    // Because it is the home. Otherwise it may work later.
-    is_home: bool,
+    why: KeptWhy,
 }
 
 record Network {

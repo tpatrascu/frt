@@ -446,7 +446,8 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
     fn last<T>(mut list: Vec<T>) -> Vec<T> {
         list.split_off(list.len().saturating_sub(MAX_LISTED))
     }
-    let devices = last(state.devices).into_iter().map(|device| DeviceRecord {
+    let devices = state.devices.into_iter().take(MAX_LISTED);
+    let devices = devices.map(|device| DeviceRecord {
         device: device.device.0,
         connection: device.connection.map(|connection| connection.0),
         connected: device.connected,
@@ -462,6 +463,7 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
         stopped: state.stopped.map(|stop| format!("{stop:?}")),
         home: state.home.0,
         removed_by: state.removed_by.map(|person| person.0),
+        joining: last(state.joining).iter().map(|device| device.0).collect(),
         devices: devices.collect(),
     }
 }

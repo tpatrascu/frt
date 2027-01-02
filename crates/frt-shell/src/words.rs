@@ -4,7 +4,7 @@
 
 use crate::chrome::clean_text;
 use crate::prompt::{person_name, space_name};
-use crate::shell_proto::{Contact, KeptIn, MemberInfo, Role, SpaceInfo, SpaceWay};
+use crate::shell_proto::{Contact, KeptIn, KeptWhy, MemberInfo, Role, SpaceInfo, SpaceWay};
 
 /// One, or so many.
 pub fn count(count: u64, one: &str, many: &str) -> String {
@@ -195,12 +195,18 @@ pub fn removed_text(spaces: u32, kept: &[KeptIn]) -> Vec<String> {
     let mut all = vec![format!("It was removed from {spaces}.")];
     all.extend(kept.iter().map(|kept| {
         let name = space_name(&kept.space);
-        match kept.is_home {
-            true => format!(
+        match kept.why {
+            KeptWhy::IsHome => format!(
                 "It is still in {name}, because it decides the order of all changes there, and no \
                  other computer can take that over yet."
             ),
-            false => format!("It is still in {name}, because that did not work. Try it again."),
+            KeptWhy::Failed => format!(
+                "It can still be in {name}, because removing it there did not work. Try it again."
+            ),
+            KeptWhy::NotHere => format!(
+                "It can still be in {name}. This computer is not in that space yet, so it cannot \
+                 remove anybody there. Try it again when it is."
+            ),
         }
     }));
     all

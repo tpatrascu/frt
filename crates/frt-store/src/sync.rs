@@ -21,6 +21,7 @@ use frt_sync::crypto::{ConnectionKey, DeviceKey, PersonKey, SpaceTag};
 use frt_sync::decide::{Admission, Decided, Draft, Signed, Signer, Wish, admission};
 use frt_sync::errors::{Error, Result as SyncResult, Stop};
 use frt_sync::exchange::{Handled, Outgoing, Session, Work};
+use frt_sync::governance::{DeviceRecord, GovOp, LogPayload};
 use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
 use frt_sync::message::{
@@ -30,7 +31,7 @@ use frt_sync::names::{Name, PersonCard};
 use frt_sync::ordered::MIN_PORTION;
 use frt_sync::outside::{CannotLeave, Leaving, Outside};
 use frt_sync::schema::Schema;
-use frt_sync::tx::{OutboxState, Tx};
+use frt_sync::tx::{OutboxEntry, OutboxState, Tx};
 
 use crate::copies::{Copies, Wanted};
 use crate::housekeeping::Housekeeping;
@@ -172,7 +173,10 @@ pub struct SpaceState {
     pub home: DeviceKey,
     /// Who has removed this device. The rows are still here.
     pub removed_by: Option<PersonKey>,
-    /// All others.
+    /// Devices of the own person that this device has let in, and that the home has not confirmed yet.
+    /// They are in no list of members, but get in as soon as the home is there.
+    pub joining: Vec<DeviceKey>,
+    /// All others. Those of the own person come first.
     pub devices: Vec<DeviceState>,
 }
 
@@ -352,6 +356,31 @@ pub(crate) struct Exchange {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// See [`SpaceState::joining`].
+fn let_in(
+    outbox: &[OutboxEntry],
+    person: PersonKey,
+    known: &BTreeMap<DeviceKey, DeviceRecord>,
+) -> Vec<DeviceKey> {
+    let mut joining = BTreeSet::new();
+    for own in outbox {
+        let LogPayload::Governance(signed) = &own.payload else {
+            continue;
+        };
+        match &signed.op {
+            GovOp::AddDevice { cert } if cert.person == person => {
+                joining.insert(cert.device);
+            }
+            GovOp::RemoveDevice { device, .. } => {
+                joining.remove(device);
+            }
+            _ => {}
+        }
+    }
+    joining.retain(|device| !known.contains_key(device));
+    joining.into_iter().collect()
 }
 
 fn no_space(space: u64) -> Error {
@@ -741,9 +770,12 @@ impl Exchange {
         let shared = lock(&self.shared);
         let known = shared.spaces.get(&space)?;
         let mut state = known.state.clone();
-        let me = self.own.identity().device();
-        let devices = known.devices().filter(|&device| device != me);
-        state.devices = devices
+        let (me, person) = (self.own.identity().device(), self.own.identity().person());
+        let (own, others): (Vec<_>, Vec<_>) =
+            (known.members.iter()).partition(|member| member.person == person);
+        let devices = own.into_iter().chain(others);
+        let devices = devices.flat_map(|member| member.devices.iter().copied());
+        state.devices = (devices.filter(|&device| device != me))
             .map(|device| DeviceState {
                 device,
                 connection: known.contacts.get(&device).map(|it| it.cert.connection),
@@ -1675,7 +1707,9 @@ impl Exchange {
         let tx = self.own.exchange(space);
         let meta = tx.meta()?.ok_or_else(|| no_space(space))?;
         let confirmed_through = tx.seen()?.get(&me).copied().unwrap_or(0);
-        let blocked = tx.outbox()?.into_iter();
+        let outbox = tx.outbox()?;
+        let joining = let_in(&outbox, self.own.identity().person(), &tx.devices()?);
+        let blocked = outbox.into_iter();
         let blocked = blocked.filter(|own| own.state == OutboxState::Blocked);
         let state = SpaceState {
             name: meta.name,
@@ -1690,6 +1724,7 @@ impl Exchange {
             stopped: meta.stopped,
             home: meta.home,
             removed_by: None,
+            joining,
             devices: Vec::new(),
         };
         let mut names = tx.cards()?;

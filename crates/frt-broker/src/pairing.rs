@@ -240,6 +240,14 @@ impl Manager {
         }
     }
 
+    /// The new computer that gets the spaces now.
+    pub(crate) fn paired_with(&self) -> Option<ConnectionKey> {
+        match &self.pairing.as_ref()?.side {
+            Side::Old { other, .. } => Some(*other),
+            Side::New(_) | Side::Over => None,
+        }
+    }
+
     pub(crate) fn agree_to_pair(&mut self, is_same: bool) -> io::Result<()> {
         let is_asked = matches!(
             self.pairing_state(),
@@ -515,7 +523,8 @@ impl Manager {
     fn offer_space(&mut self, key: SpaceKey, addresses: Vec<String>) -> Result<(), Failure> {
         let (id, space) = key;
         let name = self.names().space(key).text;
-        let invited = self.invite(id, space, name, None, addresses);
+        let other = self.paired_with();
+        let invited = self.invite(id, space, name, None, other, addresses);
         let Some(pairing) = &mut self.pairing else {
             return Ok(());
         };

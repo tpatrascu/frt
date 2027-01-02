@@ -1336,6 +1336,77 @@ fn another_device_of_a_person_gets_all_their_spaces() {
     }
 }
 
+/// Ana pairs a laptop while the home of a space is off. The laptop waits for it, and is stolen.
+#[test]
+fn a_lost_computer_does_not_get_in_when_the_home_returns() {
+    const OTHER: u64 = 8;
+    let sides = homes("lost", [true; 3]);
+    let [ana, bob, laptop] = sides.each_ref().map(Side::open);
+    let db = sides[0].db;
+    ana.create_space_numbered(db, SPACE).unwrap();
+    bob.create_space_numbered(db, OTHER).unwrap();
+    let text = bob.invite(db, OTHER, "Bob's", Role::Writer).unwrap().text;
+    ana.join(&text).unwrap().unwrap();
+    until(|| ana.members(db, OTHER).unwrap().is_some());
+    bob.shutdown();
+
+    pair(&ana, &laptop, 2);
+    let stage = |laptop: &Broker| laptop.away(db).unwrap().get(&OTHER).copied();
+    until_later(|| stage(&laptop) == Some(Stage::WaitingForHome));
+    let lost = laptop.connection_key().unwrap();
+    until_later(|| {
+        let devices = ana.space_state(db, SPACE).unwrap().devices;
+        devices.iter().any(|one| one.connection == Some(lost.0))
+    });
+    for b in [ana, laptop] {
+        b.shutdown();
+    }
+
+    // While the store does not open, nobody knows who is in its spaces.
+    let data = sides[0].folder().join("data.pax");
+    let aside = sides[0].home.0.join("aside");
+    fs::rename(&data, &aside).unwrap();
+    fs::write(&data, "broken").unwrap();
+    let ana = sides[0].open();
+    let mut removed = ana.remove_own_device(lost).unwrap();
+    removed.kept.sort_by_key(|(space, _)| *space);
+    let both = [SPACE, OTHER].map(|space| ((db, space), Kept::Failed));
+    assert_eq!((removed.spaces, removed.kept), (0, both.to_vec()));
+    // So it stays in the list, and the user can try again.
+    let all = ana.own_devices().unwrap();
+    assert!(all.iter().any(|device| device.connection == lost));
+    ana.shutdown();
+    fs::rename(&aside, &data).unwrap();
+
+    let ana = sides[0].open();
+    let removed = ana.remove_own_device(lost).unwrap();
+    assert_eq!(
+        (removed.spaces, removed.kept, removed.offered),
+        (2, vec![], 0)
+    );
+    assert_eq!(ana.own_devices().unwrap().len(), 1);
+    // Bob confirms both that it was let in and that it was removed.
+    let bob = sides[1].open();
+    until_later(|| {
+        let state = ana.space_state(db, OTHER).unwrap();
+        state.own_last > 0 && state.confirmed_through == state.own_last
+    });
+    let members = bob.members(db, OTHER).unwrap().unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|member| member.devices.len() == 1));
+
+    // Now somebody turns the laptop on, and it asks for both spaces again.
+    let laptop = sides[2].open();
+    until_later(|| laptop.was_removed(db, SPACE).unwrap());
+    for _ in 0..50 {
+        assert!(laptop.members(db, OTHER).unwrap().is_none());
+        thread::sleep(Duration::from_millis(100));
+    }
+    for b in [ana, bob, laptop] {
+        b.shutdown();
+    }
+}
+
 #[test]
 fn nothing_goes_over_without_the_same_digits() {
     let sides = homes("digits", [true; 2]);

@@ -185,6 +185,10 @@ record InvitedRecord {
     expires: u64,
     // The device that has come with it.
     used_by: bytes32?,
+    // The computer of the user that it is for.
+    computer: bytes32?,
+    // That computer was removed since then, so its device may not come again.
+    withdrawn: bool,
 }
 
 // What the user has seen of what went wrong in a space.
@@ -282,6 +286,9 @@ record SpaceStateRecord {
     // The device that decides the order.
     home: bytes32,
     removed_by: bytes32?,
+    // Devices of the user that were let in here, and that the home has not confirmed yet.
+    joining: [bytes32],
+    // Those of the user come first.
     devices: [DeviceRecord],
 }
 

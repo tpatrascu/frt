@@ -28,8 +28,9 @@ use crate::proto::store_control::Call;
 use crate::sharing::readable;
 use crate::shell_proto::shell::VERSION;
 use crate::shell_proto::{
-    Computer, Contact, KeptIn, MemberInfo, Nameable, Path, PersonName, Place, Role as RoleInfo,
-    ShellInviteReply, ShellLookReply, ShellPairingReply, SpaceInfo, SpaceStatus, SpaceWay,
+    Computer, Contact, KeptIn, KeptWhy, MemberInfo, Nameable, Path, PersonName, Place,
+    Role as RoleInfo, ShellInviteReply, ShellLookReply, ShellPairingReply, SpaceInfo, SpaceStatus,
+    SpaceWay,
 };
 use crate::spaces::{Seen, SpaceEvent, Why};
 use crate::state::{find_app, find_database};
@@ -297,7 +298,7 @@ impl Manager {
     }
 
     /// Those of the other device of the user that wait for their apps.
-    fn spaces_offered(&self) -> Vec<SpaceInfo> {
+    pub(crate) fn spaces_offered(&self) -> Vec<SpaceInfo> {
         let offered = self.directory.lock().offered().to_vec();
         let now = now_unix_secs();
         let read = offered
@@ -422,7 +423,7 @@ impl Manager {
             }
         }
         let name = names.space(key).text;
-        let invited = self.invite(key.0, key.1, name, Some(role), addresses)?;
+        let invited = self.invite(key.0, key.1, name, Some(role), None, addresses)?;
         Ok(ShellInviteReply::Invited {
             text: invited.text,
             expires: invited.expires,
@@ -533,8 +534,17 @@ impl Manager {
         let names = self.names();
         let kept = removed.kept.into_iter().map(|(key, why)| KeptIn {
             space: names.space(key),
-            is_home: why == Kept::IsHome,
+            why: match why {
+                Kept::IsHome => KeptWhy::IsHome,
+                Kept::Failed => KeptWhy::Failed,
+                Kept::NotHere => KeptWhy::NotHere,
+            },
         });
+        let offered = self.spaces_offered().into_iter().map(|space| KeptIn {
+            space: space.name,
+            why: KeptWhy::NotHere,
+        });
+        let kept = kept.chain(offered);
         // More than anybody reads.
         Ok((removed.spaces, kept.take(100).collect()))
     }
@@ -643,6 +653,7 @@ mod tests {
             stopped: Some("the disk is full".into()),
             home: [1; 32],
             removed_by: None,
+            joining: vec![],
             devices: vec![other],
         };
         let status = |refused, stopped| SpaceStatus::of(&state, Seen { refused, stopped }, None);

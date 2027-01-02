@@ -40,8 +40,10 @@ pub struct OwnDevice {
 pub enum Kept {
     /// It decides the order of the changes there, and nobody else can do that yet.
     IsHome,
-    /// The store could not decide it now. Another attempt can work.
+    /// The store could not decide it now, or does not answer. Another attempt can work.
     Failed,
+    /// This computer is not in the space yet, so it cannot remove anybody there.
+    NotHere,
 }
 
 /// What has become of a lost computer.
@@ -49,7 +51,21 @@ pub enum Kept {
 pub struct Removed {
     /// It is out of so many spaces.
     pub spaces: u32,
+    /// Where it can still be.
     pub kept: Vec<(SpaceKey, Kept)>,
+    /// It can also be in so many spaces that wait here for their app.
+    pub offered: u32,
+}
+
+/// A space that the user is in.
+struct OwnSpace {
+    key: SpaceKey,
+    /// The devices of the user in it.
+    own: Vec<DeviceKey>,
+    /// Those for which this computer has made the invitation.
+    computers: BTreeMap<DeviceKey, ConnectionKey>,
+    /// `None` if its store does not answer.
+    state: Option<SpaceStateRecord>,
 }
 
 impl Broker {
@@ -76,25 +92,26 @@ impl Manager {
         self.state.databases.iter().map(|db| db.id).collect()
     }
 
-    /// The states of all spaces of the user, with the devices of the user in them.
-    fn own_spaces(&mut self) -> Vec<(SpaceKey, Vec<DeviceKey>, SpaceStateRecord)> {
+    /// All spaces of the user, also those of which nobody knows the state now.
+    fn own_spaces(&mut self) -> Vec<OwnSpace> {
         let me = self.person().key();
         let spaces = self.directory.lock().spaces_with(me);
         let mut found = Vec::new();
         for (id, space) in spaces {
-            let state = match self.space_state(id, space) {
-                Ok(state) => state,
-                Err(err) => {
-                    eprintln!("frt-broker: devices of a space: {err}");
-                    continue;
-                }
-            };
+            let state = self.space_state(id, space);
+            let state = state
+                .inspect_err(|err| eprintln!("frt-broker: devices of a space: {err}"))
+                .ok();
             let spaces = self.directory.lock();
             let members = spaces.members(id, space).unwrap_or_default();
             let own = members.iter().find(|member| member.person == me);
             let own = own.map_or(vec![], |member| member.devices.clone());
-            drop(spaces);
-            found.push(((id, space), own, state));
+            found.push(OwnSpace {
+                key: (id, space),
+                own,
+                computers: spaces.computers(id, space),
+                state,
+            });
         }
         found
     }
@@ -122,15 +139,20 @@ impl Manager {
             let named = || new(connection, name(connection));
             all.entry(connection).or_insert_with(named);
         }
-        for (_, own, state) in self.own_spaces() {
+        for space in self.own_spaces() {
+            let Some(state) = space.state else {
+                continue;
+            };
             if let Some(this) = all.get_mut(&here) {
                 this.spaces += 1;
             }
             for device in state.devices {
-                let Some(connection) = device.connection.map(ConnectionKey) else {
+                let key = DeviceKey(device.device);
+                let said = device.connection.map(ConnectionKey);
+                let Some(connection) = said.or_else(|| space.computers.get(&key).copied()) else {
                     continue;
                 };
-                if !own.contains(&DeviceKey(device.device)) || connection == here {
+                if !space.own.contains(&key) || connection == here {
                     continue;
                 }
                 let one = all
@@ -170,12 +192,20 @@ impl Manager {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
         }
         let person = self.person().key();
-        // It could still come with an invitation that it has not used.
-        self.directory.lock().withdraw_own_invitations();
+        if self.paired_with() == Some(connection) {
+            self.stop_pairing();
+        }
+        // It could still come with an invitation, or wait for the home of a space.
+        (self.directory.lock()).withdraw_own_invitations(connection);
         self.keep_spaces()?;
         let mut done = Removed::default();
-        for (key, own, state) in self.own_spaces() {
-            let (lost, unknown) = lost_in(&state, &own, connection);
+        for space in self.own_spaces() {
+            let key = space.key;
+            let Some(state) = &space.state else {
+                done.kept.push((key, Kept::Failed));
+                continue;
+            };
+            let (lost, unknown) = lost_in(state, &space.own, &space.computers, connection);
             if unknown {
                 done.kept.push((key, Kept::Failed));
             }
@@ -194,29 +224,43 @@ impl Manager {
                 }
             }
         }
-        if done.kept.is_empty() {
+        let joining = self.directory.lock().joining();
+        (done.kept).extend(joining.into_iter().map(|key| (key, Kept::NotHere)));
+        done.offered = self.spaces_offered().len() as u32;
+        // Whoever can still be somewhere stays in the list.
+        if done.kept.is_empty() && done.offered == 0 {
             self.name_device(connection, None)?;
         }
         Ok(done)
     }
 }
 
-/// The devices of the user in a space that are on this computer. The second value is true if there is none,
-/// but one of which nobody knows yet where it is. It could be this one, so the user has to hear of it.
+/// The devices of the user in a space that are on this computer, also those that only wait for the home.
+/// The second value is true if there is none, but one of which nobody knows yet where it is. It could be
+/// this one, so the user has to hear of it.
 fn lost_in(
     state: &SpaceStateRecord,
     own: &[DeviceKey],
+    computers: &BTreeMap<DeviceKey, ConnectionKey>,
     connection: ConnectionKey,
 ) -> (Vec<DeviceKey>, bool) {
     let devices = state.devices.iter();
-    let devices: Vec<_> = devices
-        .filter(|device| own.contains(&DeviceKey(device.device)))
-        .collect();
-    let lost = devices
+    let devices = devices.map(|one| (DeviceKey(one.device), one.connection.map(ConnectionKey)));
+    let devices = devices.filter(|(device, _)| own.contains(device));
+    let joining = state
+        .joining
         .iter()
-        .filter(|device| device.connection == Some(connection.0));
-    let lost: Vec<_> = lost.map(|device| DeviceKey(device.device)).collect();
-    let is_unknown = lost.is_empty() && devices.iter().any(|device| device.connection.is_none());
+        .map(|&device| (DeviceKey(device), None));
+    let (mut lost, mut is_unknown) = (Vec::new(), false);
+    for (device, said) in devices.chain(joining) {
+        // What the device says about itself does not hide it.
+        let given = computers.get(&device).copied();
+        if said == Some(connection) || given == Some(connection) {
+            lost.push(device);
+        }
+        is_unknown |= said.or(given).is_none();
+    }
+    let is_unknown = is_unknown && lost.is_empty();
     (lost, is_unknown)
 }
 
@@ -243,11 +287,12 @@ mod tests {
             arrived_through: 0,
             refused: vec![],
             stopped: None,
+            joining: vec![],
             devices,
         };
         let own = [1, 2, 3].map(|number| DeviceKey([number; 32]));
         let lost = ConnectionKey([20; 32]);
-        let found = |devices| lost_in(&state(devices), &own, lost);
+        let found = |devices| lost_in(&state(devices), &own, &BTreeMap::new(), lost);
         let two = DeviceKey([2; 32]);
         let here = device(2, Some(20));
         assert_eq!(found(vec![here.clone()]), (vec![two], false));
@@ -260,5 +305,39 @@ mod tests {
             found(vec![device(4, Some(20)), device(5, None)]),
             (vec![], false)
         );
+    }
+
+    #[test]
+    fn a_computer_that_waits_for_the_home_is_found_by_its_invitation() {
+        let (two, three) = (DeviceKey([2; 32]), DeviceKey([3; 32]));
+        let (lost, other) = (ConnectionKey([20; 32]), ConnectionKey([21; 32]));
+        let state = SpaceStateRecord {
+            name: None,
+            blocked: vec![],
+            removed_by: None,
+            home: [1; 32],
+            own_last: 0,
+            confirmed_through: 0,
+            arrived_through: 0,
+            refused: vec![],
+            stopped: None,
+            joining: vec![two.0],
+            devices: vec![DeviceRecord {
+                device: three.0,
+                connection: Some(other.0),
+                connected: false,
+                last_contact_ms: None,
+            }],
+        };
+        let found = |given: &[(DeviceKey, ConnectionKey)]| {
+            let given = given.iter().copied().collect();
+            lost_in(&state, &[three], &given, lost)
+        };
+        assert_eq!(found(&[(two, lost)]), (vec![two], false));
+        assert_eq!(found(&[(two, other)]), (vec![], false));
+        // Without the invitation, nobody knows where it is.
+        assert_eq!(found(&[]), (vec![], true));
+        // It was invited on the lost computer, and now it says something else.
+        assert_eq!(found(&[(two, other), (three, lost)]), (vec![three], false));
     }
 }

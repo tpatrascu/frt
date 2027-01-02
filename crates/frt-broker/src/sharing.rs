@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use frt_store::outside::Stage;
 use frt_store::own::Role;
 use frt_store::sync::{Decision, Member};
-use frt_sync::crypto::{DeviceSecret, PersonKey};
+use frt_sync::crypto::{ConnectionKey, DeviceSecret, PersonKey};
 use frt_sync::decide::Wish;
 use frt_sync::identity::{INVITATION_SECS, Invitation};
 use frt_sync::names::{Name, PersonCard};
@@ -138,7 +138,7 @@ impl Broker {
         // Not on the worker, which has to start the service.
         let addresses = self.event_loop.control().addresses(ADDRESSES)?;
         let name = name.to_owned();
-        self.manage(move |m| m.invite(id, space, name, Some(role), addresses))
+        self.manage(move |m| m.invite(id, space, name, Some(role), None, addresses))
     }
 
     /// Ask what an invitation is for. This uses up nothing. It waits at most this long for the computer
@@ -420,13 +420,14 @@ impl Manager {
         Ok(())
     }
 
-    /// Without a role, it is for another device of the user.
+    /// Without a role, it is for another device of the user, on `computer`.
     pub(crate) fn invite(
         &mut self,
         id: DatabaseId,
         space: u64,
         name: String,
         role: Option<Role>,
+        computer: Option<ConnectionKey>,
         addresses: Vec<String>,
     ) -> io::Result<InvitationText> {
         let run = self.need_store(id)?;
@@ -462,6 +463,8 @@ impl Manager {
             role,
             expires,
             used_by: None,
+            computer,
+            is_withdrawn: false,
         };
         // Before anybody can have it, so that the service also waits for them after a crash.
         self.directory.lock().invited(id, new, now);
