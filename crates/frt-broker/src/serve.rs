@@ -11,6 +11,7 @@
 //! - Suspends and freezes hidden apps. Nothing here waits for an app, so messages to a frozen one stay
 //!   in its socket.
 
+mod lists;
 mod sync;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};

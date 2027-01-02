@@ -5,10 +5,11 @@ use std::collections::HashSet;
 
 use frt_store::outside::Stage;
 
+use super::lists::Lists;
 use super::*;
 use crate::life::{SyncAction, SyncLife};
+use crate::proto::NetworkRecord;
 use crate::proto::store_control::Event as StoreEvent;
-use crate::proto::{MemberRecord, NetworkRecord};
 use crate::sharing::{WantedList, WantedSigners};
 use crate::space_sync;
 use crate::spaces::{self, Contacted, Directory, Space, SpaceEvent};
@@ -21,8 +22,7 @@ const MAX_GREETINGS: usize = 4;
 const MAX_FAILURES: u32 = 8;
 /// Between two channels to the same store, if the service has lost one while the store runs.
 const CHANNEL_PAUSE: Duration = Duration::from_secs(1);
-/// More members of a space are not kept.
-const MAX_MEMBERS: usize = 65_536;
+
 /// So long can two devices take to become a pair. Without an end, a code that the user has forgotten
 /// would keep the service running.
 const PAIRING: Duration = Duration::from_secs(15 * 60);
@@ -118,7 +118,7 @@ pub(super) struct Sync {
     /// When the next invitation ends.
     recheck: Option<Instant>,
     /// Lists of members of which more is to come.
-    partial: HashMap<(DatabaseId, u64), Vec<MemberRecord>>,
+    partial: HashMap<DatabaseId, Lists>,
     pair: Option<Pair>,
     /// What each running store knows about whether somebody sees its apps.
     visible: HashMap<u64, bool>,
@@ -724,7 +724,7 @@ impl Loop {
         let is_lost = self.lives.get(&db).is_some_and(StoreLife::is_lost);
         if let Some(sync) = &mut self.sync {
             sync.visible.remove(&run);
-            sync.partial.retain(|(of, _), _| *of != db);
+            sync.partial.remove(&db);
             for space in sync.directory.lock().forget_looks(db) {
                 let changed = SpaceEvent::StageChanged {
                     database: db,
@@ -772,23 +772,10 @@ impl Loop {
                 server: has_server,
                 removed,
             } => {
-                let list = sync.partial.entry((db, space)).or_default();
-                if first {
-                    list.clear();
-                }
-                for member in members {
-                    match list.last_mut() {
-                        Some(before) if before.person == member.person => {
-                            before.devices.extend(member.devices);
-                        }
-                        _ => list.push(member),
-                    }
-                }
-                list.truncate(MAX_MEMBERS);
-                if !last {
+                let lists = sync.partial.entry(db).or_default();
+                let Some(list) = lists.add(space, members, first, last) else {
                     return;
-                }
-                let list = sync.partial.remove(&(db, space)).unwrap_or_default();
+                };
                 let known = Space {
                     name: spaces::name(name.as_deref()),
                     members: list.iter().filter_map(spaces::member).collect(),

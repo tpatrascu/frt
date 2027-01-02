@@ -46,6 +46,11 @@ const FORMAT: u16 = 1;
 const NAME: &str = "spaces";
 /// Enough for a million devices.
 const MAX_FILE_BYTES: u64 = 64 << 20;
+/// So many members and devices of a database are kept, all its spaces together. The store names them,
+/// and one that was taken over could name new ones without an end.
+pub(crate) const MAX_LISTED: usize = 1 << 18;
+/// So many spaces that are not here, or not anymore, are kept of a database.
+const MAX_AWAY: usize = 10_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Space {
@@ -56,6 +61,14 @@ pub(crate) struct Space {
     pub has_server: bool,
     /// Then the members are the ones from before, and the store deletes its copy.
     pub removed: bool,
+}
+
+impl Space {
+    /// How much of [`MAX_LISTED`] it takes.
+    fn size(&self) -> usize {
+        let members = self.members.iter();
+        1 + members.map(|it| 1 + it.devices.len()).sum::<usize>()
+    }
 }
 
 /// Why a space that is not here is in the list.
@@ -102,7 +115,10 @@ pub(crate) struct Seen {
 struct Database {
     /// The own device. `None` if the broker does not have this database.
     own: Option<DeviceKey>,
+    /// Changed only by [`Database::put`] and [`Database::take`].
     spaces: BTreeMap<u64, Space>,
+    /// The size of all `spaces`.
+    listed: usize,
     away: BTreeMap<u64, Away>,
     invited: Vec<Invited>,
     /// What the user has seen of what went wrong in a space.
@@ -111,6 +127,25 @@ struct Database {
     servers: BTreeMap<u64, Contacted>,
     /// Nothing is known until the store has opened.
     is_unknown: bool,
+}
+
+impl Database {
+    /// Returns the last state of the space. An error if too much is listed then, and nothing changes.
+    fn put(&mut self, number: u64, space: Space) -> Result<Option<Space>, ()> {
+        let before = self.spaces.get(&number).map_or(0, Space::size);
+        let listed = self.listed - before + space.size();
+        if listed > MAX_LISTED {
+            return Err(());
+        }
+        self.listed = listed;
+        Ok(self.spaces.insert(number, space))
+    }
+
+    fn take(&mut self, number: u64) -> Option<Space> {
+        let space = self.spaces.remove(&number)?;
+        self.listed -= space.size();
+        Some(space)
+    }
 }
 
 /// What is known of the server of a space.
@@ -196,7 +231,9 @@ impl Spaces {
             .spaces
             .get(&space)
             .is_some_and(|space| space.removed);
-        let before = database.spaces.insert(space, now);
+        let Ok(before) = database.put(space, now) else {
+            return false;
+        };
         before.as_ref() != database.spaces.get(&space)
     }
 
@@ -336,10 +373,13 @@ impl Spaces {
     pub fn set_stage(&mut self, id: DatabaseId, space: u64, stage: Stage) -> bool {
         let database = self.databases.entry(id).or_default();
         let before = database.away.get(&space).copied();
+        if before.is_none() && database.away.len() >= MAX_AWAY {
+            return false;
+        }
         let why = match stage {
             Stage::Leaving { .. } | Stage::Deleting => {
                 if stage != Stage::Deleting {
-                    database.spaces.remove(&space);
+                    database.take(space);
                 } else if let Some(known) = database.spaces.get_mut(&space) {
                     // Somebody else has removed this device. It stays in the list until the user has
                     // seen that.
@@ -465,7 +505,7 @@ impl Spaces {
         if !is_removed || !is_going {
             return false;
         }
-        database.spaces.remove(&space);
+        database.take(space);
         true
     }
 
@@ -567,7 +607,7 @@ impl Spaces {
             };
             // Not for databases that are gone.
             if let Some(database) = self.databases.get_mut(&record.database) {
-                database.spaces.insert(record.space, space);
+                let _ = database.put(record.space, space);
             }
         }
         for record in list.away {
@@ -862,6 +902,34 @@ mod tests {
             has_server: false,
             removed: false,
         }
+    }
+
+    #[test]
+    fn a_store_cannot_fill_the_memory_with_invented_spaces() {
+        let mut spaces = Spaces::default();
+        spaces.add_database(DB, OWN);
+        let many = vec![OWN; 1_000];
+        for number in 0..1_000 {
+            spaces.set(DB, number, space(&many, None));
+            spaces.set_stage(DB, 1_000_000 + number, Stage::Asking);
+        }
+        let kept = spaces.databases[&DB].spaces.len();
+        assert_eq!(kept, MAX_LISTED / 1_002);
+        // What is known can still change, and another space can take the place of one that is gone.
+        assert!(!spaces.set(DB, 5_000, space(&many, None)));
+        assert!(spaces.set(DB, 0, space(&many[1..], None)));
+        assert!(!spaces.set(DB, 5_000, space(&many, None)));
+        spaces.set_stage(DB, 1, Stage::Leaving { is_deleted: false });
+        assert!(spaces.set(DB, 5_000, space(&many, None)));
+        let database = &spaces.databases[&DB];
+        let sizes = database.spaces.values().map(Space::size);
+        assert_eq!(database.listed, sizes.sum::<usize>());
+
+        for number in 0..2 * MAX_AWAY as u64 {
+            spaces.set_stage(DB, 2_000_000 + number, Stage::Asking);
+        }
+        assert_eq!(spaces.databases[&DB].away.len(), MAX_AWAY);
+        assert!(spaces.set_stage(DB, 1_000_000, Stage::WaitingForHome));
     }
 
     #[test]
