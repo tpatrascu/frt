@@ -349,8 +349,11 @@ impl FairUse {
         })
     }
 
-    /// Acquire open-connection slots for all accounts authorizing a connected device, or one
+    /// Acquire an open-connection slot in each account that lists the device and has room, or one
     /// unregistered slot if the device is not yet on any space list.
+    ///
+    /// One account with room is enough. Nobody is asked before an account lists a device, so a full
+    /// one could otherwise lock out the devices of others.
     pub fn try_acquire_account_conns(
         &self,
         accounts: &[(AccountKey, AccountOrigin)],
@@ -370,23 +373,16 @@ impl FairUse {
             });
         }
 
-        // Verify capacity on every account atomically before incrementing.
+        let mut held = Vec::new();
         for &(acct, origin) in accounts {
-            let max_conns = self.max_open_connections_for(origin);
-            let cur = inner.accounts.get(&acct).map_or(0, |b| b.open_connections);
-            if cur >= max_conns {
-                return None;
+            let b = self.account_buckets_mut(&mut inner, acct, origin, now);
+            if b.open_connections < self.max_open_connections_for(origin) {
+                b.open_connections += 1;
+                held.push(acct);
             }
         }
 
-        let mut held = Vec::with_capacity(accounts.len());
-        for &(acct, origin) in accounts {
-            let b = self.account_buckets_mut(&mut inner, acct, origin, now);
-            b.open_connections += 1;
-            held.push(acct);
-        }
-
-        Some(AccountConnGuard {
+        (!held.is_empty()).then(|| AccountConnGuard {
             fair: self.clone(),
             accounts: held,
             unregistered: false,
@@ -671,6 +667,28 @@ mod tests {
             fair.try_take_account_request(b, AccountOrigin::Admin, 500)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_full_account_does_not_lock_out_the_devices_of_others() {
+        const ADMIN: AccountOrigin = AccountOrigin::Admin;
+        let fair = FairUse::new(FairUseConfig {
+            max_open_connections: 2,
+            ..FairUseConfig::default()
+        });
+        let [full, team] = [1, 2].map(|n| (AccountKey([n; 32]), ADMIN));
+        let take = |accounts: &[_]| fair.try_acquire_account_conns(accounts);
+        let first = take(&[full]).unwrap();
+        let _second = take(&[full]).unwrap();
+        assert!(take(&[full]).is_none());
+        // A device of both accounts counts only where there is room.
+        let both = take(&[full, team]).unwrap();
+        let _last = take(&[team, full]).unwrap();
+        assert!(take(&[full, team]).is_none());
+        drop(both);
+        assert!(take(&[full]).is_none());
+        drop((first, take(&[team]).unwrap()));
+        assert!(take(&[full]).is_some() && take(&[team]).is_some());
     }
 
     #[tokio::test]

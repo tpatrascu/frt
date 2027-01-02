@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use frt_box::{
-    AccountLimits, AccountSecret, ConnectionSecret, GetOutcome, PutOutcome, RegisterOutcome,
-    SpaceList, SpaceTag, StreamId, StreamRef,
+    AccountLimits, AccountSecret, ConnectionSecret, GetOutcome, HelloOutcome, PutOutcome,
+    RegisterOutcome, SpaceList, SpaceTag, StreamId, StreamRef,
 };
 use frt_server::RunningServer;
 use frt_server::client::MailboxClient;
@@ -122,13 +122,62 @@ async fn open_connections_bucket_caps_account_a_without_affecting_account_b() {
         .unwrap();
     assert!(matches!(
         cb1.hello(tag_b).await.unwrap(),
-        frt_box::HelloOutcome::Welcome { .. }
+        HelloOutcome::Welcome { .. }
     ));
 
     ca1.close().await;
     ca2.close().await;
     ca3.close().await;
     cb1.close().await;
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Any account can list any key. That must not keep the device from its own team.
+#[tokio::test]
+async fn a_full_account_does_not_lock_out_a_device_of_another_team() {
+    let dir = fresh_dir("foreign");
+    let mut cfg = ServerConfig {
+        data_dir: dir.clone(),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        ..ServerConfig::default()
+    };
+    cfg.fair_use.max_open_connections = 2;
+    let server = RunningServer::start_in_process(&cfg).await.unwrap();
+    let [eve, mallory, bob] = [1, 2, 3].map(|n| ConnectionSecret::from_seed([n; 32]));
+    let connect = async |device: &ConnectionSecret| {
+        let client = MailboxClient::connect(device, server.server_key, server.bound_addr);
+        client.await.unwrap()
+    };
+    let first = connect(&eve).await;
+    for (seed, tag, keys) in [
+        (
+            10,
+            TAG_A,
+            vec![eve.public(), mallory.public(), bob.public()],
+        ),
+        (20, TAG_B, vec![bob.public()]),
+    ] {
+        let account = AccountSecret::from_seed([seed; 32]);
+        let limits = AccountLimits::default();
+        let added = server.engine.add_account(account.public(), None, limits);
+        added.await.unwrap();
+        let list = SpaceList::sign(&account, tag, 1, keys, None).unwrap();
+        assert_eq!(first.register(list).await.unwrap(), RegisterOutcome::Ok);
+    }
+    first.close().await;
+    let others = [connect(&eve).await, connect(&mallory).await];
+    for other in &others {
+        other.hello(TAG_A).await.unwrap();
+    }
+    let bob = connect(&bob).await;
+    let hello = bob.hello(TAG_B).await.expect("Bob is locked out");
+    assert!(matches!(hello, HelloOutcome::Welcome { .. }));
+    bob.close().await;
+    for other in others {
+        other.close().await;
+    }
     server.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
 }
