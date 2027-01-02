@@ -6,8 +6,8 @@
 
 use std::fmt;
 
-use frt_box::message::{MAX_WIRE_REQUEST_BYTES, MAX_WIRE_RESPONSE_BYTES};
-use frt_box::{Malformed, Request, Response, SpaceTag};
+use frt_box::message::{Head, MAX_WIRE_REQUEST_BYTES, MAX_WIRE_RESPONSE_BYTES};
+use frt_box::{Malformed, Request, Response};
 use iroh::endpoint::{RecvStream, SendStream};
 
 #[derive(Debug)]
@@ -80,22 +80,24 @@ impl Begun {
         (4 + self.length) as u64
     }
 
-    pub fn tag(&self) -> Option<SpaceTag> {
-        Request::tag_of(&self.head)
+    /// For whom it is.
+    pub fn head(&self) -> Option<Head> {
+        Request::head(&self.head)
     }
 
-    /// The answer if the device may not use the space, without reading the rest.
-    pub fn unknown(&self) -> Option<Response> {
-        Request::unknown(&self.head)
-    }
-
-    /// Read the rest, and check all of it.
-    pub async fn finish(self, recv: &mut RecvStream) -> Result<Request, FrameError> {
+    /// Read the rest, and check all of it. `came` hears of all bytes as they come.
+    pub async fn finish(
+        self,
+        recv: &mut RecvStream,
+        came: impl Fn(u64),
+    ) -> Result<Request, FrameError> {
         let mut bytes = self.head;
+        came(4 + bytes.len() as u64);
         while bytes.len() < self.length {
             let at = bytes.len();
             bytes.resize(self.length.min(at + 64 * 1024), 0);
             read_exact(recv, &mut bytes[at..]).await?;
+            came((bytes.len() - at) as u64);
         }
         Request::decode(&bytes).map_err(FrameError::Malformed)
     }
@@ -109,11 +111,8 @@ pub async fn write_request(send: &mut SendStream, req: &Request) -> Result<(), F
     Ok(())
 }
 
-/// Write one canonical [`Response`] onto a bidirectional stream and finish the send side.
-pub async fn write_response(send: &mut SendStream, resp: Response) -> Result<(), FrameError> {
-    let encoded = resp.encode();
-    // Writing can take long, and it is there twice until then.
-    drop(resp);
+/// Write one encoded [`Response`] onto a bidirectional stream and finish the send side.
+pub async fn write_response(send: &mut SendStream, encoded: Vec<u8>) -> Result<(), FrameError> {
     write_framed(send, &encoded).await?;
     send.finish().map_err(|e| FrameError::Io(e.to_string()))?;
     Ok(())

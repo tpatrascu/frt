@@ -251,6 +251,27 @@ With 4 KB, nothing can be faster: 1.2 GB for all devices take 60 s at 20 MB per 
 - **The checks of B2 still pass:** 100,000 random runs, 200 kills, and two full runs of `tests/large_team.rs`, without a fetch or a refused call.
 - **The disk of this computer** sometimes stands still for up to 1.3 s. `tests/many_leftovers.rs` failed once because of that, and no longer depends on a single slow save.
 
+### What a single device can use up
+
+**Built** on 2027-01-02, as [F-005 to F-008 of the audit](../reviews/bc42a75/AUDIT_REPORT.md) propose. A device that did not read its answers stopped its whole team, a stranger could take 150 MB of memory with each connection, and downloads were not limited at all.
+
+| What | Limit |
+| --- | --- |
+| Calls at the same time | 16 per connection, and each ends after two minutes, which is as long as devices wait |
+| Requests that have not come completely | One of the largest size per device, a quarter of 128 MB per account (a sixteenth with open registration) |
+| Answers that are not sent yet | One of the largest size per device, a quarter of 256 MB per account (a sixteenth with open registration) |
+| Requests that belong to no account | 256 KB. Larger ones are answered without being read |
+| Connections | One account with room is enough, if several list the device |
+
+- **The first 42 bytes of a request** say for which space it is. So the server knows who pays before it reserves memory.
+- **Traffic is paid as it comes,** also if the request turns out to be damaged. An account can get into debt with that, and then everything else waits.
+- **Contents of answers wait for traffic,** in turn with the news, and leave the same quarter for calls. Calls other than `Put` wait too, and are no longer cut off.
+- **What is refused is paid by the address.** Whoever sends it waits until that is done.
+- **A connection takes twice as much as all of its calls may send ahead.** With less, large pieces that waited for memory stopped the one that had it.
+- **Not limited:** a member can use up the traffic of its own account with uploads. Then downloads and news of this team wait until an owner has removed the member. Other teams do not notice it.
+
+`tests/hostile.rs` and `tests/fair_use.rs` check it with devices that read nothing, finish nothing and send what is refused. Each limit for memory, time, connections and traffic was left out once, and then a test failed.
+
 ## C — Devices use the mailbox
 
 **Built** on 2027-01-01 with fdb `de80f0f`. An owner enters a server for a space, and from then on the devices no longer have to be on at the same time. It works with real brokers, stores and sync services in their sandboxes, and a real server.

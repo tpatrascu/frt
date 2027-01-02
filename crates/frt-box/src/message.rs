@@ -412,25 +412,32 @@ fn wrap_union(case: u16, body: &[u8]) -> Vec<u8> {
     out.0
 }
 
+/// The beginning of a [`Request`], which says whom it is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Head {
+    /// `CreateAccount` and `Register`. Nobody has checked yet whether the account agrees.
+    Account(AccountKey),
+    List(SpaceTag),
+    Put(SpaceTag),
+    /// All other calls for a space. They are never large.
+    Small(SpaceTag),
+}
+
 impl Request {
-    /// So many bytes at the beginning say for which space a request is.
+    /// So many bytes at the beginning are enough for [`Request::head`].
     pub const HEAD: usize = CASE + LENGTH + KEY_LEN;
 
-    /// The space that the request is for, if it is one for a space.
-    pub fn tag_of(head: &[u8]) -> Option<SpaceTag> {
-        let mut input = Reader(head);
+    /// What is known of a request before the rest of it has come.
+    pub fn head(bytes: &[u8]) -> Option<Head> {
+        let mut input = Reader(bytes);
         let case = input.u16().ok()?;
         input.length().ok()?;
-        let tag = SpaceTag(input.array().ok()?);
-        (2..=6).contains(&case).then_some(tag)
-    }
-
-    /// The answer to a large request for a space that this device may not use. It is the same as if
-    /// the whole request had been read.
-    pub fn unknown(head: &[u8]) -> Option<Response> {
-        match Reader(head).u16().ok()? {
-            3 => Some(Response::List(ListOutcome::Unknown)),
-            4 => Some(Response::Put(PutOutcome::Unknown)),
+        let key = input.array().ok()?;
+        match case {
+            0 | 1 => Some(Head::Account(AccountKey(key))),
+            3 => Some(Head::List(SpaceTag(key))),
+            4 => Some(Head::Put(SpaceTag(key))),
+            2 | 5 | 6 => Some(Head::Small(SpaceTag(key))),
             _ => None,
         }
     }

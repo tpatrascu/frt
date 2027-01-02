@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use frt_box::feed::{Batch, Feed, Told};
-use frt_box::message::{MAX_WIRE_REQUEST_BYTES, MAX_WIRE_RESPONSE_BYTES};
+use frt_box::message::{Head, MAX_WIRE_REQUEST_BYTES, MAX_WIRE_RESPONSE_BYTES};
 use frt_box::{
     ALPN, AccountKey, AccountOrigin, ConnectionKey, CutOff, ListOutcome, MAX_LIST_STREAMS, News,
     NewsNotice, NewsPiece, PutOutcome, Request, Response, ServerSecret, StreamRange,
@@ -31,7 +31,7 @@ use crate::fair::{FairUse, IpAcceptError, IpConnGuard, Room, Rooms, take_memory}
 use crate::watch::{Refusal, Refusals};
 use crate::wire::{self, FrameError};
 
-/// Maximum time a non-`Put` call will pace on its own async task when an account hits its bucket.
+/// So long does a call that belongs to no account wait if its address has made too many.
 const MAX_FAIR_PACE_WAIT: Duration = Duration::from_millis(250);
 
 /// The largest request that belongs to no account yet. The list of the largest space fits.
@@ -436,12 +436,12 @@ async fn run_news_sender(
                 let next = queue.feed.lock().unwrap().next(&without_traffic);
                 if let Some((tag, bytes)) = next {
                     if let Some((account, origin)) = authorized(tag)
-                        && !fair.try_take_news_bytes(account, origin, bytes)
+                        && !fair.try_take_traffic(account, origin, bytes as u64)
                     {
                         let fair = fair.clone();
                         without_traffic.insert(tag);
                         waiting.spawn(async move {
-                            fair.take_news_bytes(account, origin, bytes).await;
+                            fair.take_traffic(account, origin, bytes as u64).await;
                             (tag, bytes)
                         });
                         continue;
@@ -524,6 +524,41 @@ impl Calls {
         !bindings.accounts_for_key(self.device).is_empty()
     }
 
+    /// Answer a request without reading it.
+    async fn answer_unread(
+        &self,
+        send: &mut SendStream,
+        answer: Response,
+        from: SocketAddr,
+        bytes: u64,
+    ) {
+        if let Some(refusal) = Refusal::of(&answer) {
+            self.refusals.count(refusal);
+        }
+        self.pay_unread(from, bytes).await;
+        let _ = wire::write_response(send, answer.encode()).await;
+    }
+
+    async fn refuse_damaged(&self, send: &mut SendStream, err: FrameError, from: SocketAddr) {
+        match err {
+            // A connection that ended in the middle of a message is not refused.
+            FrameError::Io(_) => {}
+            FrameError::Malformed(_) => self.refusals.count(Refusal::Malformed),
+            FrameError::Empty | FrameError::TooLarge(_) => {
+                self.refusals.count(Refusal::Malformed);
+                self.pay_unread(from, u64::MAX).await;
+            }
+        }
+        let _ = send.reset(VarInt::from_u32(1));
+    }
+
+    /// Some of it has come anyway. Nobody has allowed that, so the address pays for it, and waits until
+    /// it has.
+    async fn pay_unread(&self, from: SocketAddr, bytes: u64) {
+        let came = bytes.min(u64::from(STREAM_WINDOW));
+        tokio::time::sleep(self.fair.charge_address(from.ip(), came)).await;
+    }
+
     async fn room_for_answer(
         &self,
         account: AccountKey,
@@ -549,110 +584,95 @@ impl Calls {
             memory,
         } = self;
         let caller = *caller;
-        let malformed = |err, send: &mut SendStream| {
-            // A connection that ended in the middle of a message is not refused.
-            if !matches!(err, FrameError::Io(_)) {
-                refusals.count(Refusal::Malformed);
-            }
-            let _ = send.reset(VarInt::from_u32(1));
-        };
         let begun = match wire::Begun::read(recv).await {
             Ok(begun) => begun,
-            Err(err) => return malformed(err, send),
+            Err(err) => return self.refuse_damaged(send, err, peer_addr).await,
         };
         let wire_in_bytes = begun.size();
-        let of_space = begun.tag().and_then(|tag| {
+        let head = begun.head();
+        // Who is not on the list learns nothing about a space, so it is the same as an unknown one.
+        let payer = {
             let bindings = engine.bindings().read().unwrap();
-            bindings.authorized_account(caller, tag)
-        });
-        let request_room = match of_space {
+            match head {
+                Some(Head::List(tag) | Head::Put(tag) | Head::Small(tag)) => {
+                    bindings.authorized_account(caller, tag)
+                }
+                // Anybody can name an account, so only its own devices use up its share.
+                Some(Head::Account(account)) => {
+                    let mut accounts = bindings.accounts_for_key(caller).into_iter();
+                    accounts.find(|(listed, _)| *listed == account)
+                }
+                None => None,
+            }
+        };
+        let request_room = match payer {
             Some((account, origin)) => {
                 let of_account = fair.rooms_of(account, origin).requests;
                 let rooms = [&memory.rooms.requests, &of_account, &fair.rooms.requests];
-                take_memory(rooms, wire_in_bytes).await
+                let room = take_memory(rooms, wire_in_bytes).await;
+                if !matches!(head, Some(Head::Put(_))) {
+                    fair.take_request(account, origin, wire_in_bytes).await;
+                } else if let Err(wait) = fair.try_take_request(account, origin, wire_in_bytes) {
+                    drop(room);
+                    engine.record_rate_limited(account);
+                    // So that somebody who tries again at once does not keep the processor busy.
+                    tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
+                    let answer = Response::Put(PutOutcome::RateLimited);
+                    return self
+                        .answer_unread(send, answer, peer_addr, wire_in_bytes)
+                        .await;
+                }
+                room
             }
             None if wire_in_bytes <= MOST_OF_STRANGER as u64 => {
-                vec![memory.stranger.take(wire_in_bytes).await]
-            }
-            None => {
-                let Some(answer) = begun.unknown() else {
-                    return malformed(FrameError::TooLarge(wire_in_bytes as usize), send);
+                // A connection has no room for several large ones, so they cannot wait for each other.
+                let room = memory.stranger.try_take(wire_in_bytes);
+                let take = || fair.try_take_anon_request(peer_addr.ip(), wire_in_bytes);
+                let mut may = take();
+                if let Err(wait) = may {
+                    tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
+                    may = take();
+                }
+                let (Some(room), Ok(())) = (room, may) else {
+                    refusals.count(Refusal::RateLimited);
+                    self.pay_unread(peer_addr, wire_in_bytes).await;
+                    let _ = send.reset(VarInt::from_u32(5));
+                    return;
                 };
-                refusals.count(Refusal::Unknown);
-                let _ = wire::write_response(send, answer).await;
-                return;
-            }
-        };
-        let request = match begun.finish(recv).await {
-            Ok(request) => request,
-            Err(err) => return malformed(err, send),
-        };
-
-        // Determine fair-use account attribution using the engine's read-only authorized bindings
-        // (never leaks tag existence: unauthorized or foreign tags map to `None`, identical to missing).
-        let fair_acct: Option<(AccountKey, AccountOrigin)> = {
-            let guard = engine.bindings().read().unwrap();
-            match &request {
-                Request::CreateAccount(_) => None,
-                Request::Register(list) => guard
-                    .account_origin(list.account)
-                    .map(|o| (list.account, o)),
-                Request::Hello(r) => guard.authorized_account(caller, r.tag),
-                Request::List(r) => guard.authorized_account(caller, r.tag),
-                Request::Put(r) => guard.authorized_account(caller, r.tag),
-                Request::Get(r) => guard.authorized_account(caller, r.tag),
-                Request::Done(r) => guard.authorized_account(caller, r.tag),
-            }
-        };
-
-        let is_put = matches!(request, Request::Put(_));
-
-        // Enforce per-account request + inbound traffic buckets BEFORE touching the writer thread!
-        match fair_acct {
-            Some((acct, origin)) => {
-                if let Err(wait) = fair.try_take_account_request(acct, origin, wire_in_bytes) {
-                    engine.record_rate_limited(acct);
-                    if is_put {
-                        refusals.count(Refusal::RateLimited);
-                        // Gently pace abusive Put flooders before replying RateLimited so a tight
-                        // retry loop cannot burn QUIC/TLS CPU on other accounts' cores.
-                        tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
-                        let _ = wire::write_response(send, Response::Put(PutOutcome::RateLimited))
-                            .await;
-                        return;
-                    }
-                    // Non-Put calls pace gently in their own async task without touching the writer.
-                    tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
-                    if fair
-                        .try_take_account_request(acct, origin, wire_in_bytes)
-                        .is_err()
-                    {
-                        refusals.count(Refusal::RateLimited);
-                        let _ = send.reset(VarInt::from_u32(5));
-                        return;
-                    }
-                }
+                vec![room]
             }
             None => {
-                if let Err(wait) = fair.try_take_anon_request(peer_addr.ip()) {
-                    tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
-                    if fair.try_take_anon_request(peer_addr.ip()).is_err() {
-                        refusals.count(Refusal::RateLimited);
-                        let _ = send.reset(VarInt::from_u32(5));
-                        return;
+                let answer = match head {
+                    Some(Head::List(_)) => Response::List(ListOutcome::Unknown),
+                    Some(Head::Put(_)) => Response::Put(PutOutcome::Unknown),
+                    _ => {
+                        let err = FrameError::TooLarge(wire_in_bytes as usize);
+                        return self.refuse_damaged(send, err, peer_addr).await;
                     }
-                }
+                };
+                return self
+                    .answer_unread(send, answer, peer_addr, wire_in_bytes)
+                    .await;
             }
-        }
+        };
+        // Also if it turns out to be damaged or is never finished.
+        let came = |bytes| match payer {
+            Some((account, origin)) => fair.charge_account(account, origin, bytes),
+            None => drop(fair.charge_address(peer_addr.ip(), bytes)),
+        };
+        let request = match begun.finish(recv, came).await {
+            Ok(request) => request,
+            Err(err) => return self.refuse_damaged(send, err, peer_addr).await,
+        };
 
         let mut room = None;
-        if let (Request::List(_), Some((account, origin))) = (&request, fair_acct) {
+        if let (Request::List(_), Some((account, origin))) = (&request, payer) {
             room = Some(self.room_for_answer(account, origin, LIST_BYTES).await);
         }
 
         // Acquire per-account in-flight writer permit so no account can flood the writer queue while
         // still allowing legitimate in-quota concurrent Puts to pipeline and share a group commit.
-        let in_flight = fair.acquire_in_flight(fair_acct).await;
+        let in_flight = fair.acquire_in_flight(payer).await;
 
         // Pieces that are saved from here on wait, until it is known whether the answer contains them.
         let asked = match &request {
@@ -666,7 +686,7 @@ impl Calls {
                 peer_addr,
                 request,
                 wire_in_bytes,
-                fair_acct.map(|(a, _)| a),
+                payer.map(|(account, _)| account),
             )
             .await
         {
@@ -680,6 +700,7 @@ impl Calls {
         drop((in_flight, request_room));
         if let Some((account, origin, bytes)) = answer.contents() {
             room = Some(self.room_for_answer(account, origin, bytes).await);
+            fair.take_traffic(account, origin, bytes).await;
         }
         let Ok(output) = engine.read(answer) else {
             let _ = send.reset(VarInt::from_u32(6));
@@ -699,14 +720,15 @@ impl Calls {
             refusals.count(refusal);
         }
 
-        // Debit outbound traffic bytes (e.g. `Get` pieces) against the owning account's traffic bucket.
-        if output.outbound_bytes > 0
-            && let Some((acct, origin)) = output.account
-        {
-            fair.debit_account_outbound_bytes(acct, origin, output.outbound_bytes);
+        let encoded = output.response.encode();
+        // Writing can take long, and it would be there twice until then.
+        drop(output.response);
+        if let Some((account, origin)) = payer {
+            // The contents are paid already.
+            let more = (encoded.len() as u64).saturating_sub(output.outbound_bytes);
+            fair.charge_account(account, origin, more);
         }
-
-        let _ = wire::write_response(send, output.response).await;
+        let _ = wire::write_response(send, encoded).await;
         drop(room);
     }
 }

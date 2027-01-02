@@ -5,14 +5,16 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use frt_box::{
-    AccountKey, AccountSecret, ConnectionKey, ConnectionSecret, CreateAccountRequest, GetOutcome,
-    GetRequest, HelloRequest, MAX_GET_BYTES, PutOutcome, PutRequest, RegisterOutcome, Request,
-    ServerKey, SpaceList, SpaceTag, StreamId, StreamRef,
+    AccountKey, AccountLimits, AccountSecret, ConnectionKey, ConnectionSecret,
+    CreateAccountRequest, GetOutcome, GetRequest, HelloRequest, MAX_GET_BYTES, PutOutcome,
+    PutRequest, RegisterOutcome, Request, ServerKey, SpaceList, SpaceTag, StreamId, StreamRef,
 };
+use frt_server::RunningServer;
 use frt_server::client::MailboxClient;
+use frt_server::config::ServerConfig;
 use frt_server::wire;
 use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey};
@@ -319,4 +321,152 @@ async fn large_pieces_of_one_device_do_not_stop_each_other() {
     };
     timeout(SOON, all).await.expect("they wait for each other");
     place.server.stop();
+}
+
+/// Each account may move so much per second, and so much at once. It is far less than what a server
+/// can do that was built without optimizations.
+const TRAFFIC: u64 = MB;
+const AT_ONCE: u64 = 5 * MB;
+const MB: u64 = 1_000_000;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_keep_to_the_traffic_of_the_account() {
+    let traffic = format!("fair_use_bytes_per_sec = {TRAFFIC}\nfair_use_bytes_burst = {AT_ONCE}\n");
+    let place = Place::with("downloads", &traffic);
+    let ana = Arc::new(place.connect(1).await);
+    let bob = place.connect(2).await;
+    let registered = bob.register(place.list(1, TAG, &[1, 2], None)).await;
+    assert_eq!(registered.unwrap(), RegisterOutcome::Ok);
+    let put = bob.put(TAG, stream(), 1, vec![1; MB as usize]).await;
+    assert_eq!(put.unwrap(), PutOutcome::Ok);
+
+    let begin = Instant::now();
+    let end = begin + Duration::from_secs(5);
+    let mut tasks = JoinSet::new();
+    for _ in 0..8 {
+        let ana = Arc::clone(&ana);
+        tasks.spawn(async move {
+            let mut got = 0;
+            loop {
+                let get = ana.get(TAG, stream(), 1, MAX_GET_BYTES as u32);
+                let Ok(answer) = tokio::time::timeout_at(end.into(), get).await else {
+                    return got;
+                };
+                let GetOutcome::Pieces(pieces) = answer.expect("Ana is cut off") else {
+                    panic!("nothing");
+                };
+                got += pieces.iter().map(|it| it.bytes.len() as u64).sum::<u64>();
+            }
+        });
+    }
+    // A part of the traffic stays for what the others bring.
+    for number in 1..=40 {
+        let small = StreamRef::numbered(StreamId::derive(TAG, "small", &[]));
+        let put = bob.put(TAG, small, number, vec![2; 4_000]).await;
+        assert_eq!(put.unwrap(), PutOutcome::Ok, "{number}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut got = 0;
+    while let Some(part) = tasks.join_next().await {
+        got += part.unwrap();
+    }
+    println!("{got} bytes in {:?}", begin.elapsed());
+    // A quarter of what is there at once is not for downloads.
+    assert!(got <= AT_ONCE * 3 / 4 + 5 * TRAFFIC, "{got} bytes");
+    assert!(got >= 5 * MB, "only {got} bytes");
+    place.server.stop();
+}
+
+/// What the server refuses needs its line too.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_uploads_keep_to_the_traffic() {
+    const SECONDS: u64 = 4;
+    let put = |tag| {
+        let bytes = vec![1; 4_400_000];
+        let (stream, number) = (stream(), 1);
+        #[rustfmt::skip]
+        let put = Request::Put(PutRequest { tag, stream, number, bytes });
+        put.encode()
+    };
+    let damaged = |mut bytes: Vec<u8>| {
+        *bytes.last_mut().unwrap() = 2;
+        bytes.push(0);
+        bytes
+    };
+    let create = Request::CreateAccount(CreateAccountRequest {
+        account_key: AccountSecret::from_seed([50; 32]).public(),
+        contact: None,
+    });
+    let mut large = create.encode();
+    large.resize(4_400_000, 0);
+    let mut small = create.encode();
+    small.resize(200_000, 0);
+    // It says itself that it is larger than any request.
+    let huge = [&u32::MAX.to_le_bytes()[..], &[1; 500_000]].concat();
+    // Whatever the account or the address pays for, and nothing of both.
+    let kinds = [
+        ("too much for the account", put(TAG), 2),
+        ("damaged", damaged(put(TAG)), 2),
+        ("unknown space", put(SpaceTag([7; 32])), 1),
+        ("no such request", large, 1),
+        ("no such small request", small, 1),
+        ("huge", huge, 1),
+    ];
+    let mut tests = JoinSet::new();
+    for (at, (name, mut bytes, payers)) in kinds.into_iter().enumerate() {
+        if name != "huge" {
+            bytes = [&(bytes.len() as u32).to_le_bytes()[..], &bytes].concat();
+        }
+        tests.spawn(async move {
+            let folder = Folder::new(&format!("refused-{at}"));
+            let mut config = ServerConfig {
+                data_dir: folder.join("data"),
+                bind_ip: [127, 0, 0, 1].into(),
+                port: 0,
+                ..ServerConfig::default()
+            };
+            config.fair_use.bytes_per_sec = TRAFFIC;
+            config.fair_use.bytes_burst = AT_ONCE;
+            config.fair_use.open_bytes_per_sec = TRAFFIC;
+            config.fair_use.open_bytes_burst = AT_ONCE;
+            let server = RunningServer::start_in_process(&config).await.unwrap();
+            let account = AccountSecret::from_seed([9; 32]);
+            let limits = AccountLimits::default();
+            let added = server.engine.add_account(account.public(), None, limits);
+            added.await.unwrap();
+            let secret = secret(1);
+            let mallory = MailboxClient::connect(&secret, server.server_key, server.bound_addr);
+            let mallory = mallory.await.unwrap();
+            let list = SpaceList::sign(&account, TAG, 1, vec![key(1)], None).unwrap();
+            assert_eq!(mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+            let end = Instant::now() + Duration::from_secs(SECONDS);
+            let bytes = Arc::new(bytes);
+            let mut tasks = JoinSet::new();
+            for _ in 0..16 {
+                let (bytes, connection) = (Arc::clone(&bytes), mallory.connection().clone());
+                let flood = async move {
+                    loop {
+                        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+                        let _ = send.write_all(&bytes).await;
+                        let _ = send.finish();
+                        let _ = wire::read_response(&mut recv).await;
+                    }
+                };
+                tasks.spawn(tokio::time::timeout_at(end.into(), flood));
+            }
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap().unwrap_err();
+            }
+            let sent = mallory.connection().stats().udp_tx.bytes;
+            println!("{name}: {sent} bytes");
+            // At once, in this time, and what is on its way. QUIC adds a little.
+            let most = payers * (AT_ONCE + SECONDS * TRAFFIC) + CALLS as u64 * 512 * 1024 + MB;
+            assert!(sent <= most, "{name}: {sent} bytes, and not {most}");
+            mallory.close().await;
+            server.shutdown().await;
+        });
+    }
+    while let Some(test) = tests.join_next().await {
+        test.unwrap();
+    }
 }

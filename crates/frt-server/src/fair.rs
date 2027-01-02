@@ -44,17 +44,18 @@ impl From<IpAddr> for IpBucketKey {
 /// Exact integer token bucket measured in nanoseconds (`tokens_ns = tokens * 1_000_000_000`).
 #[derive(Debug, Clone)]
 struct RateBucket {
-    scaled_tokens: u128,
+    /// Less than nothing after something that could not be refused anymore.
+    scaled_tokens: i128,
     rate_per_sec: u64,
     burst: u64,
     last: Instant,
 }
 
-const NS_PER_SEC: u128 = 1_000_000_000;
+const NS_PER_SEC: i128 = 1_000_000_000;
 
 impl RateBucket {
     fn new(rate_per_sec: u64, burst: u64, now: Instant) -> Self {
-        let cap = u128::from(burst.max(1)) * NS_PER_SEC;
+        let cap = i128::from(burst.max(1)) * NS_PER_SEC;
         Self {
             scaled_tokens: cap,
             rate_per_sec: rate_per_sec.max(1),
@@ -63,8 +64,8 @@ impl RateBucket {
         }
     }
 
-    fn capacity(&self) -> u128 {
-        u128::from(self.burst) * NS_PER_SEC
+    fn capacity(&self) -> i128 {
+        i128::from(self.burst) * NS_PER_SEC
     }
 
     fn refill(&mut self, rate_per_sec: u64, burst: u64, now: Instant) {
@@ -75,14 +76,40 @@ impl RateBucket {
             self.scaled_tokens = cap;
         }
         if now > self.last {
-            let elapsed_ns = now.duration_since(self.last).as_nanos();
-            let added = elapsed_ns.saturating_mul(u128::from(self.rate_per_sec));
+            let elapsed_ns = now.duration_since(self.last).as_nanos() as i128;
+            let added = elapsed_ns.saturating_mul(i128::from(self.rate_per_sec));
             self.scaled_tokens = self.scaled_tokens.saturating_add(added).min(cap);
             self.last = now;
         }
     }
 
-    /// Try to consume `amount` immediately; returns `Ok(())` or `Err(wait_duration)`.
+    /// Whether `amount` is there and `leave` stays, or how long that takes.
+    fn has(
+        &mut self,
+        amount: u64,
+        leave: u64,
+        (rate_per_sec, burst): (u64, u64),
+        now: Instant,
+    ) -> Result<(), Duration> {
+        self.refill(rate_per_sec, burst, now);
+        // A piece that is larger than everything that can ever be there only needs a full bucket.
+        let needed = i128::from(amount.saturating_add(leave).min(self.burst)) * NS_PER_SEC;
+        if self.scaled_tokens >= needed {
+            return Ok(());
+        }
+        let missing = (needed - self.scaled_tokens) as u128;
+        let wait_ns = missing.div_ceil(u128::from(self.rate_per_sec));
+        let wait_ms = (wait_ns.min(u128::from(u64::MAX)) as u64).div_ceil(1_000_000);
+        Err(Duration::from_millis(wait_ms.max(1)))
+    }
+
+    /// Consume `amount`, also if it is more than there is.
+    fn debit(&mut self, amount: u64) {
+        let cost = i128::from(amount).saturating_mul(NS_PER_SEC);
+        self.scaled_tokens = self.scaled_tokens.saturating_sub(cost);
+    }
+
+    /// Consume `amount` if it is there, or say how long that takes.
     fn try_take(
         &mut self,
         amount: u64,
@@ -90,50 +117,9 @@ impl RateBucket {
         burst: u64,
         now: Instant,
     ) -> Result<(), Duration> {
-        self.refill(rate_per_sec, burst, now);
-        // Clamp a single huge piece to `burst` so one legitimate 4.5 MB piece is never permanently
-        // impossible when `burst >= piece`, while still draining the bucket to zero.
-        let effective = amount.min(self.burst);
-        let cost = u128::from(effective).saturating_mul(NS_PER_SEC);
-        if self.scaled_tokens >= cost {
-            self.scaled_tokens -= cost;
-            Ok(())
-        } else {
-            let deficit = cost - self.scaled_tokens;
-            let wait_ns = deficit.div_ceil(u128::from(self.rate_per_sec));
-            let wait_ms = (wait_ns.min(u128::from(u64::MAX)) as u64).div_ceil(1_000_000);
-            Err(Duration::from_millis(wait_ms.max(1)))
-        }
-    }
-
-    /// Consume `amount` only if at least `leave` stays, and say how long that takes otherwise.
-    fn try_take_leaving(
-        &mut self,
-        amount: u64,
-        leave: u64,
-        rate_per_sec: u64,
-        burst: u64,
-        now: Instant,
-    ) -> Result<(), Duration> {
-        self.refill(rate_per_sec, burst, now);
-        let scale = |n: u64| u128::from(n).saturating_mul(NS_PER_SEC);
-        // With a very small limit, a message could otherwise wait forever.
-        let amount = amount.min(self.burst.saturating_sub(leave));
-        let needed = scale(amount).saturating_add(scale(leave));
-        if self.scaled_tokens < needed {
-            let wait_ns = (needed - self.scaled_tokens).div_ceil(u128::from(self.rate_per_sec));
-            let wait_ms = (wait_ns.min(u128::from(u64::MAX)) as u64).div_ceil(1_000_000);
-            return Err(Duration::from_millis(wait_ms.max(1)));
-        }
-        self.scaled_tokens -= scale(amount);
+        self.has(amount, 0, (rate_per_sec, burst), now)?;
+        self.debit(amount);
         Ok(())
-    }
-
-    /// Consume `amount` post-hoc (e.g. outbound response bytes), clamping at 0 without failing.
-    fn debit_saturating(&mut self, amount: u64, rate_per_sec: u64, burst: u64, now: Instant) {
-        self.refill(rate_per_sec, burst, now);
-        let cost = u128::from(amount).saturating_mul(NS_PER_SEC);
-        self.scaled_tokens = self.scaled_tokens.saturating_sub(cost);
     }
 
     fn is_idle_full(&mut self, now: Instant) -> bool {
@@ -162,6 +148,12 @@ impl Room {
         let permit = Arc::clone(&self.free).acquire_many_owned(kb.min(self.kb));
         permit.await.expect("never closed")
     }
+
+    /// Without waiting.
+    pub fn try_take(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
+        let kb = u32::try_from(bytes.div_ceil(1024)).ok()?;
+        Arc::clone(&self.free).try_acquire_many_owned(kb).ok()
+    }
 }
 
 /// Memory for the requests to the server and for its answers.
@@ -187,8 +179,16 @@ struct AccountBuckets {
     open_connections: u32,
     in_flight: Arc<Semaphore>,
     rooms: Rooms,
-    /// Whoever holds it is the next one that gets traffic for its news.
-    news_turn: Arc<TurnMutex<()>>,
+    /// Whoever holds it is the next one that gets traffic for what the server sends.
+    traffic_turn: Arc<TurnMutex<()>>,
+    /// Whoever holds it is the next one whose call is served.
+    call_turn: Arc<TurnMutex<()>>,
+}
+
+/// What an address uses that belongs to no account.
+struct AddressBuckets {
+    requests: RateBucket,
+    bytes: RateBucket,
 }
 
 struct IpState {
@@ -201,7 +201,7 @@ struct IpState {
 struct FairUseInner {
     accounts: HashMap<AccountKey, AccountBuckets>,
     ips: BTreeMap<IpBucketKey, IpState>,
-    anon_requests: HashMap<IpBucketKey, RateBucket>,
+    addresses: HashMap<IpBucketKey, AddressBuckets>,
     total_connections: u32,
     unregistered_connections: u32,
     anon_in_flight: Arc<Semaphore>,
@@ -284,7 +284,7 @@ impl FairUse {
             inner: Arc::new(Mutex::new(FairUseInner {
                 accounts: HashMap::new(),
                 ips: BTreeMap::new(),
-                anon_requests: HashMap::new(),
+                addresses: HashMap::new(),
                 total_connections: 0,
                 unregistered_connections: 0,
                 anon_in_flight: Arc::new(Semaphore::new(cfg.max_in_flight_per_account.max(2))),
@@ -389,130 +389,173 @@ impl FairUse {
         })
     }
 
-    /// Check and consume an account's request bucket + inbound traffic byte bucket.
-    ///
-    /// Returns `Ok(())` immediately if allowed, or `Err(wait)` indicating how long the caller
-    /// should wait (or reject as `RateLimited`) before this account has tokens again.
-    pub fn try_take_account_request(
+    /// Take one request of an account if there is also traffic for `bytes`, or say how long that takes.
+    /// The traffic itself is taken with [`FairUse::charge_account`], as the bytes come.
+    pub fn try_take_request(
         &self,
         account: AccountKey,
         origin: AccountOrigin,
-        inbound_bytes: u64,
+        bytes: u64,
     ) -> Result<(), Duration> {
         let now = Instant::now();
         let (req_rate, req_burst, byte_rate, byte_burst) = self.rates_for(origin);
         let mut inner = self.inner.lock().unwrap();
         let b = self.account_buckets_mut(&mut inner, account, origin, now);
-
-        // Check both buckets before mutating either so failed attempts don't drain the other.
-        let mut req_copy = b.requests.clone();
-        let mut byte_copy = b.bytes.clone();
-        let req_res = req_copy.try_take(1, req_rate, req_burst, now);
-        let byte_res = if inbound_bytes > 0 {
-            byte_copy.try_take(inbound_bytes, byte_rate, byte_burst, now)
-        } else {
-            Ok(())
-        };
-
-        match (req_res, byte_res) {
-            (Ok(()), Ok(())) => {
-                b.requests = req_copy;
-                b.bytes = byte_copy;
+        let requests = b.requests.has(1, 0, (req_rate, req_burst), now);
+        let traffic = b.bytes.has(bytes, 0, (byte_rate, byte_burst), now);
+        // The longer wait of both.
+        let wait = requests.err().max(traffic.err());
+        match wait {
+            Some(wait) => Err(wait),
+            None => {
+                b.requests.debit(1);
                 Ok(())
             }
-            (Err(w1), Err(w2)) => Err(w1.max(w2)),
-            (Err(w), Ok(())) | (Ok(()), Err(w)) => Err(w),
         }
     }
 
-    /// Debit outbound traffic bytes (e.g. `Get` response payload) against an account's traffic
-    /// bucket so heavy readers are also rate-limited by their traffic share.
-    pub fn debit_account_outbound_bytes(
-        &self,
-        account: AccountKey,
-        origin: AccountOrigin,
-        outbound_bytes: u64,
-    ) {
-        if outbound_bytes == 0 {
-            return;
-        }
-        let now = Instant::now();
-        let (_, _, byte_rate, byte_burst) = self.rates_for(origin);
-        let mut inner = self.inner.lock().unwrap();
-        let b = self.account_buckets_mut(&mut inner, account, origin, now);
-        b.bytes
-            .debit_saturating(outbound_bytes, byte_rate, byte_burst, now);
-    }
-
-    /// Take the traffic for news with so many bytes of contents, if nobody else waits for it and
-    /// there is enough. Otherwise, [`FairUse::take_news_bytes`] waits.
-    pub fn try_take_news_bytes(
-        &self,
-        account: AccountKey,
-        origin: AccountOrigin,
-        bytes: usize,
-    ) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        let turn = self.news_turn(account, origin);
-        let Ok(_turn) = turn.try_lock() else {
-            return false;
-        };
-        self.news_bytes(account, origin, bytes).is_ok()
-    }
-
-    /// Wait until the account has traffic for news with so many bytes of contents, and take it.
-    ///
-    /// Who waits first is first. So all devices of a busy team get their news equally late.
-    pub async fn take_news_bytes(&self, account: AccountKey, origin: AccountOrigin, bytes: usize) {
-        let turn = self.news_turn(account, origin);
+    /// Wait for that. Who waits first is first, so one device with many calls does not keep the
+    /// others waiting.
+    pub async fn take_request(&self, account: AccountKey, origin: AccountOrigin, bytes: u64) {
+        let turn = self.turn(account, origin, |b| &b.call_turn);
         let _turn = turn.lock().await;
-        while let Err(wait) = self.news_bytes(account, origin, bytes) {
+        while let Err(wait) = self.try_take_request(account, origin, bytes) {
             tokio::time::sleep(wait).await;
         }
     }
 
-    fn news_turn(&self, account: AccountKey, origin: AccountOrigin) -> Arc<TurnMutex<()>> {
+    /// Take traffic of an account for what has come, or for what nobody has asked about before it was
+    /// known. There may not be enough. Then everything else waits until it is paid.
+    pub fn charge_account(&self, account: AccountKey, origin: AccountOrigin, bytes: u64) {
+        let now = Instant::now();
+        let (_, _, rate, burst) = self.rates_for(origin);
         let mut inner = self.inner.lock().unwrap();
-        let b = self.account_buckets_mut(&mut inner, account, origin, Instant::now());
-        Arc::clone(&b.news_turn)
+        let b = self.account_buckets_mut(&mut inner, account, origin, now);
+        b.bytes.refill(rate, burst, now);
+        b.bytes.debit(bytes);
     }
 
-    /// A quarter stays for calls. Otherwise the news would take all of it, and the devices could
-    /// not bring anything new.
-    fn news_bytes(
+    /// Take the traffic for so many bytes of contents that the server sends, if nobody else waits for
+    /// it and there is enough. Otherwise, [`FairUse::take_traffic`] waits.
+    pub fn try_take_traffic(&self, account: AccountKey, origin: AccountOrigin, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let turn = self.turn(account, origin, |b| &b.traffic_turn);
+        let Ok(_turn) = turn.try_lock() else {
+            return false;
+        };
+        bytes <= self.most_at_once(origin) && self.take_part(account, origin, bytes).is_ok()
+    }
+
+    /// Wait until the account has traffic for so many bytes of contents, and take it.
+    ///
+    /// Who waits first is first. So all devices of a busy team get their news equally late.
+    pub async fn take_traffic(&self, account: AccountKey, origin: AccountOrigin, bytes: u64) {
+        let turn = self.turn(account, origin, |b| &b.traffic_turn);
+        let _turn = turn.lock().await;
+        let mut left = bytes;
+        while left > 0 {
+            let part = left.min(self.most_at_once(origin));
+            match self.take_part(account, origin, part) {
+                Ok(()) => left -= part,
+                Err(wait) => tokio::time::sleep(wait).await,
+            }
+        }
+    }
+
+    fn turn(
         &self,
         account: AccountKey,
         origin: AccountOrigin,
-        bytes: usize,
-    ) -> Result<(), Duration> {
-        let now = Instant::now();
-        let (_, _, byte_rate, byte_burst) = self.rates_for(origin);
+        which: fn(&AccountBuckets) -> &Arc<TurnMutex<()>>,
+    ) -> Arc<TurnMutex<()>> {
         let mut inner = self.inner.lock().unwrap();
-        let b = self.account_buckets_mut(&mut inner, account, origin, now);
-        b.bytes
-            .try_take_leaving(bytes as u64, byte_burst / 4, byte_rate, byte_burst, now)
+        let b = self.account_buckets_mut(&mut inner, account, origin, Instant::now());
+        Arc::clone(which(b))
     }
 
-    /// Check anonymous/unregistered request rate per IP (protects against tag guessing or
-    /// unauthenticated `Register`/`CreateAccount` floods).
-    pub fn try_take_anon_request(&self, ip: IpAddr) -> Result<(), Duration> {
+    /// A quarter stays for calls. Otherwise what the server sends would take all of it, and the
+    /// devices could not bring anything new.
+    fn most_at_once(&self, origin: AccountOrigin) -> u64 {
+        let (_, _, _, burst) = self.rates_for(origin);
+        (burst - burst / 4).max(1)
+    }
+
+    fn take_part(
+        &self,
+        account: AccountKey,
+        origin: AccountOrigin,
+        bytes: u64,
+    ) -> Result<(), Duration> {
         let now = Instant::now();
-        let ip_key = IpBucketKey::from(ip);
+        let (_, _, rate, burst) = self.rates_for(origin);
+        let mut inner = self.inner.lock().unwrap();
+        let b = self.account_buckets_mut(&mut inner, account, origin, now);
+        b.bytes.has(bytes, burst / 4, (rate, burst), now)?;
+        b.bytes.debit(bytes);
+        Ok(())
+    }
+
+    /// Take one request that belongs to no account (this protects against guessing tags, and against
+    /// floods of `Register` and `CreateAccount`), if there is also traffic for `bytes`.
+    pub fn try_take_anon_request(&self, ip: IpAddr, bytes: u64) -> Result<(), Duration> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let [requests, traffic] = self.anon_rates();
+        let b = self.address_buckets_mut(&mut inner, ip, now);
+        let wait = (b.requests.has(1, 0, requests, now).err())
+            .max(b.bytes.has(bytes, 0, traffic, now).err());
+        match wait {
+            Some(wait) => Err(wait),
+            None => {
+                b.requests.debit(1);
+                Ok(())
+            }
+        }
+    }
+
+    /// Take traffic of an address for what has come and belongs to no account. Returns how long it
+    /// takes until that is paid.
+    pub fn charge_address(&self, ip: IpAddr, bytes: u64) -> Duration {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let [_, traffic] = self.anon_rates();
+        let b = self.address_buckets_mut(&mut inner, ip, now);
+        b.bytes.refill(traffic.0, traffic.1, now);
+        b.bytes.debit(bytes);
+        b.bytes.has(0, 0, traffic, now).err().unwrap_or_default()
+    }
+
+    /// Rate and burst of the requests and of the bytes that belong to no account.
+    fn anon_rates(&self) -> [(u64, u64); 2] {
         let rate = u64::from(self.cfg.open_requests_per_sec.clamp(5, 50));
         let burst = u64::from(self.cfg.open_requests_burst.clamp(5, 30));
-        let mut inner = self.inner.lock().unwrap();
-        if inner.anon_requests.len() >= MAX_IP_TRACKERS
-            && !inner.anon_requests.contains_key(&ip_key)
-        {
-            inner.anon_requests.retain(|_, b| !b.is_idle_full(now));
+        [
+            (rate, burst),
+            (self.cfg.open_bytes_per_sec, self.cfg.open_bytes_burst),
+        ]
+    }
+
+    fn address_buckets_mut<'a>(
+        &self,
+        inner: &'a mut FairUseInner,
+        ip: IpAddr,
+        now: Instant,
+    ) -> &'a mut AddressBuckets {
+        let key = IpBucketKey::from(ip);
+        if inner.addresses.len() >= MAX_IP_TRACKERS && !inner.addresses.contains_key(&key) {
+            (inner.addresses)
+                .retain(|_, b| !b.requests.is_idle_full(now) || !b.bytes.is_idle_full(now));
         }
-        let b = inner
-            .anon_requests
-            .entry(ip_key)
-            .or_insert_with(|| RateBucket::new(rate, burst, now));
-        b.try_take(1, rate, burst, now)
+        let [requests, bytes] = self.anon_rates();
+        inner
+            .addresses
+            .entry(key)
+            .or_insert_with(|| AddressBuckets {
+                requests: RateBucket::new(requests.0, requests.1, now),
+                bytes: RateBucket::new(bytes.0, bytes.1, now),
+            })
     }
 
     /// Acquire a per-account in-flight writer permit so no single account can saturate the writer
@@ -605,7 +648,8 @@ impl FairUse {
                     requests: Room::new(self.cfg.memory_for_requests / share),
                     answers: Room::new(self.cfg.memory_for_answers / share),
                 },
-                news_turn: Arc::default(),
+                traffic_turn: Arc::default(),
+                call_turn: Arc::default(),
             })
     }
 }
@@ -653,20 +697,11 @@ mod tests {
 
         // Account A exhausts its request burst (5).
         for _ in 0..5 {
-            assert!(
-                fair.try_take_account_request(a, AccountOrigin::Admin, 10)
-                    .is_ok()
-            );
+            assert!(fair.try_take_request(a, AccountOrigin::Admin, 10).is_ok());
         }
-        assert!(
-            fair.try_take_account_request(a, AccountOrigin::Admin, 10)
-                .is_err()
-        );
+        assert!(fair.try_take_request(a, AccountOrigin::Admin, 10).is_err());
         // Account B still has its full request and byte burst!
-        assert!(
-            fair.try_take_account_request(b, AccountOrigin::Admin, 500)
-                .is_ok()
-        );
+        assert!(fair.try_take_request(b, AccountOrigin::Admin, 500).is_ok());
     }
 
     #[test]
@@ -702,32 +737,63 @@ mod tests {
         let fair = FairUse::new(cfg);
         let (a, b) = (AccountKey([1; 32]), AccountKey([2; 32]));
         let begin = Instant::now();
-        assert!(fair.try_take_news_bytes(a, ADMIN, 30_000));
+        assert!(fair.try_take_traffic(a, ADMIN, 30_000));
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut waiting = tokio::task::JoinSet::new();
         for n in 0..10 {
             let (fair, order) = (fair.clone(), Arc::clone(&order));
             waiting.spawn(async move {
-                fair.take_news_bytes(a, ADMIN, 2_000).await;
+                fair.take_traffic(a, ADMIN, 2_000).await;
                 order.lock().unwrap().push(n);
             });
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
         // Nobody gets ahead of them, but nothing to pay for has nothing to wait for.
-        assert!(!fair.try_take_news_bytes(a, ADMIN, 1));
-        assert!(fair.try_take_news_bytes(a, ADMIN, 0));
+        assert!(!fair.try_take_traffic(a, ADMIN, 1));
+        assert!(fair.try_take_traffic(a, ADMIN, 0));
         // Calls are still served, and so is another account.
-        assert!(fair.try_take_account_request(a, ADMIN, 5_000).is_ok());
-        assert!(fair.try_take_news_bytes(b, ADMIN, 30_000));
+        assert!(fair.try_take_request(a, ADMIN, 5_000).is_ok());
+        fair.charge_account(a, ADMIN, 5_000);
+        assert!(fair.try_take_traffic(b, ADMIN, 30_000));
         while waiting.join_next().await.is_some() {}
         assert_eq!(*order.lock().unwrap(), (0..10).collect::<Vec<_>>());
         // 20,000 bytes of news and 5,000 of the call.
         assert!(begin.elapsed() >= Duration::from_millis(250));
-        // More than there can ever be.
-        let all = fair.take_news_bytes(a, ADMIN, 1_000_000);
-        tokio::time::timeout(Duration::from_secs(10), all)
-            .await
-            .unwrap();
+        // More than there can ever be at once. It costs all of it.
+        let begin = Instant::now();
+        fair.take_traffic(a, ADMIN, 90_000).await;
+        assert!(begin.elapsed() >= Duration::from_millis(600));
+    }
+
+    #[test]
+    fn what_was_not_there_is_paid_later() {
+        const ADMIN: AccountOrigin = AccountOrigin::Admin;
+        let fair = FairUse::new(FairUseConfig {
+            bytes_per_sec: 1_000,
+            bytes_burst: 2_000,
+            open_bytes_per_sec: 1_000,
+            open_bytes_burst: 2_000,
+            ..FairUseConfig::default()
+        });
+        let about = |wait: Duration, secs: u64| {
+            let secs = Duration::from_secs(secs);
+            assert!(
+                wait <= secs && wait + Duration::from_millis(500) > secs,
+                "{wait:?}"
+            );
+        };
+        let account = AccountKey([1; 32]);
+        // Larger than everything that can be there.
+        assert!(fair.try_take_request(account, ADMIN, 9_000).is_ok());
+        fair.charge_account(account, ADMIN, 9_000);
+        about(fair.try_take_request(account, ADMIN, 0).unwrap_err(), 7);
+        assert!(!fair.try_take_traffic(account, ADMIN, 1));
+
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(fair.try_take_anon_request(ip, 9_000).is_ok());
+        assert_eq!(fair.charge_address(ip, 1_500), Duration::ZERO);
+        about(fair.charge_address(ip, 4_500), 4);
+        about(fair.try_take_anon_request(ip, 1_000).unwrap_err(), 5);
     }
 
     #[test]
