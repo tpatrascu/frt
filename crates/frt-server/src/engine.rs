@@ -18,9 +18,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use frt_box::{
     AccountError, AccountKey, AccountLimits, AccountOrigin, AccountRecord, AccountSummary,
-    ConnectionKey, DiskOp, DoneRecord, GetOutcome, HelloOutcome, ListOutcome, MAX_RETENTION_MS,
-    NewsNotice, PieceRecord, PutOutcome, RegistrationPolicy, Request, Response, Shelf, SpaceLimits,
-    SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
+    ConnectionKey, CutOff, DiskOp, DoneRecord, GetOutcome, HelloOutcome, ListOutcome,
+    MAX_RETENTION_MS, NewsNotice, PieceRecord, PutOutcome, RegistrationPolicy, Request, Response,
+    Shelf, SpaceLimits, SpaceRecord, SpaceTag, StreamKind, StreamRange, StreamRef,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -389,10 +389,10 @@ impl AuthBindings {
     }
 }
 
-/// Callback sink for post-commit side effects (`News` delivery and key eviction).
+/// Callback sink for post-commit side effects: news, and devices that were taken off a list.
 pub trait SideEffectSink: Send + Sync + 'static {
     fn on_news(&self, notice: NewsNotice);
-    fn on_disconnect_keys(&self, keys: &[ConnectionKey]);
+    fn on_cut_off(&self, cut_off: &CutOff);
     /// The shelf was read from disk again, so positions that devices know may be used twice. All
     /// have to connect again and begin with a `List`.
     fn on_disconnect_all(&self);
@@ -403,7 +403,7 @@ pub struct NoopSink;
 
 impl SideEffectSink for NoopSink {
     fn on_news(&self, _notice: NewsNotice) {}
-    fn on_disconnect_keys(&self, _keys: &[ConnectionKey]) {}
+    fn on_cut_off(&self, _cut_off: &CutOff) {}
     fn on_disconnect_all(&self) {}
 }
 
@@ -933,7 +933,7 @@ fn run_writer_loop(
 
         let ts = now_ms();
         let mut batch_disk_ops: Vec<DiskOp> = Vec::new();
-        let mut batch_disconnected: Vec<ConnectionKey> = Vec::new();
+        let mut batch_cut_off = CutOff::default();
         let mut batch_news: Vec<NewsNotice> = Vec::new();
         let mut replies: Vec<PendingBatchReply> = Vec::with_capacity(ordered.len());
         let mut error_senders: Vec<Box<dyn FnOnce(String) + Send>> = Vec::new();
@@ -949,10 +949,10 @@ fn run_writer_loop(
                     fair_key: _,
                     reply,
                 } => {
-                    let (out, ops, discon, news, event_opt, acct_delta) =
+                    let (out, ops, cut_off, news, event_opt, acct_delta) =
                         exec_protocol(&mut shelf, caller, peer_addr, request, wire_in_bytes, ts);
                     batch_disk_ops.extend(ops);
-                    batch_disconnected.extend(discon);
+                    batch_cut_off.add(cut_off);
                     if let Some(n) = news {
                         batch_news.push(n);
                     }
@@ -1030,7 +1030,7 @@ fn run_writer_loop(
                     match shelf.set_account_limits(key, limits, ts) {
                         Ok(res) => {
                             batch_disk_ops.extend(res.disk_ops);
-                            batch_disconnected.extend(res.disconnected_keys);
+                            batch_cut_off.add(res.cut_off);
                             let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
                             let slot_err = Arc::clone(&slot);
                             replies.push(PendingBatchReply {
@@ -1058,7 +1058,7 @@ fn run_writer_loop(
                 EngineCmd::RemoveAccount { key, reply } => match shelf.remove_account(key) {
                     Ok(res) => {
                         batch_disk_ops.extend(res.disk_ops);
-                        batch_disconnected.extend(res.disconnected_keys);
+                        batch_cut_off.add(res.cut_off);
                         let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
                         let slot_err = Arc::clone(&slot);
                         replies.push(PendingBatchReply {
@@ -1105,7 +1105,7 @@ fn run_writer_loop(
                     let effective_now = now_ms_override.unwrap_or(ts);
                     let exp = shelf.expire(effective_now);
                     batch_disk_ops.extend(exp.disk_ops);
-                    batch_disconnected.extend(exp.disconnected_keys);
+                    batch_cut_off.add(exp.cut_off);
                     let prune_res = connlog
                         .prune(effective_now)
                         .map_err(|e| format!("connlog prune failed: {e}"));
@@ -1162,14 +1162,14 @@ fn run_writer_loop(
                     (r.send)();
                 }
 
-                // Emit News and disconnect removed keys AFTER durable commit.
+                // Everything that others notice comes AFTER the durable commit. Who was cut off comes
+                // before the news: a device can be back on the list already, and would take a piece
+                // behind a gap for the next one.
+                if !batch_cut_off.is_empty() {
+                    sink.on_cut_off(&batch_cut_off);
+                }
                 for notice in batch_news {
                     sink.on_news(notice);
-                }
-                if !batch_disconnected.is_empty() {
-                    batch_disconnected.sort_unstable();
-                    batch_disconnected.dedup();
-                    sink.on_disconnect_keys(&batch_disconnected);
                 }
 
                 // Periodically checkpoint fdb to bound WAL recovery time.
@@ -1259,7 +1259,7 @@ fn exec_protocol(
 ) -> (
     CallOutput,
     Vec<DiskOp>,
-    Vec<ConnectionKey>,
+    CutOff,
     Option<NewsNotice>,
     Option<ConnEvent>,
     Option<(AccountKey, DailyAccountCounters)>,
@@ -1281,7 +1281,7 @@ fn exec_protocol(
                 account: None,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.disconnected_keys, None, event, None)
+            (out, res.disk_ops, res.cut_off, None, event, None)
         }
         Request::Register(list) => {
             let acct_key = list.account;
@@ -1311,7 +1311,7 @@ fn exec_protocol(
                 account: origin.map(|o| (acct_key, o)),
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.disconnected_keys, None, event, delta)
+            (out, res.disk_ops, res.cut_off, None, event, delta)
         }
         Request::Hello(req) => {
             let auth = shelf
@@ -1333,7 +1333,7 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+            (out, res.disk_ops, res.cut_off, None, None, delta)
         }
         Request::List(req) => {
             let auth = shelf
@@ -1355,7 +1355,7 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+            (out, res.disk_ops, res.cut_off, None, None, delta)
         }
         Request::Put(req) => {
             let auth = shelf
@@ -1381,14 +1381,7 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (
-                out,
-                res.disk_ops,
-                res.disconnected_keys,
-                res.notify,
-                None,
-                delta,
-            )
+            (out, res.disk_ops, res.cut_off, res.notify, None, delta)
         }
         Request::Get(req) => {
             let auth = shelf
@@ -1418,7 +1411,7 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes,
             };
-            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+            (out, res.disk_ops, res.cut_off, None, None, delta)
         }
         Request::Done(req) => {
             let auth = shelf
@@ -1440,7 +1433,7 @@ fn exec_protocol(
                 account: auth,
                 outbound_bytes: 0,
             };
-            (out, res.disk_ops, res.disconnected_keys, None, None, delta)
+            (out, res.disk_ops, res.cut_off, None, None, delta)
         }
     }
 }

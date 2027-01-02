@@ -163,7 +163,7 @@ What a flood costs on a real server, with the clients on other computers, remain
 | Decision | Reason |
 | --- | --- |
 | **The newest position is not saved** | After a start, it is as high as the pieces and confirmations that are left. All connections are gone then, and each begins with `List`, so no device knows a higher one. Saving it would mean another row per `Put` |
-| **Whoever is taken off a list is disconnected, even if they are in another space** | Otherwise the device could come back to the list on the same connection. It would not know that it had missed news in between, and would confirm them |
+| **Whoever is taken off a list gets `Behind` for its tag** | Otherwise the device could come back to the list on the same connection. It would not know that it had missed news in between, and would confirm them. Its connection only ends if it is in no space any more. At first, it always ended. Then every account could disconnect the devices of others, by putting them on a list of its own and taking them off again |
 | **If a commit fails, all connections end** | The server then reads its state from disk again, and could give out positions a second time |
 | **The author confirms too,** as everybody else | A rule for the author alone would have to know which pieces of others they already have. That is exactly what the position says |
 | **A quarter of the traffic stays for calls** | Otherwise the news could take all of it, and the devices could not bring anything new |
@@ -204,7 +204,7 @@ What a flood costs on a real server, with the clients on other computers, remain
 - **Before teams share a server: a team that sends too much for minutes.** About 50 s of twice the allowed traffic fit into what may wait. After that, the devices are behind and begin again with `List` and `Get`. How they spread these calls is up to C. The same holds for pieces of more than 16 KB, which 1,000 devices always fetch one by one.
 - **Open:** the long random runs of `frt-sim`. The user decides when they run.
 - **C: `first_confirm_ms` and `CONFIRM_EVERY_MS`** say when a device confirms. It never saves a position, and begins each connection with `List`. After `Behind`, it asks with `List` again.
-- **C: a device that takes itself off a list,** or removes its space, is disconnected at once, see the notes of E.
+- **C: a device that takes itself off its last list,** or removes its only space, is disconnected at once, see the notes of E.
 - **G:** everything here was measured over loopback, on a computer with 14 processors. Measure the other account on the small computer, while a team of 1,000 is busy.
 
 ### Deleting in portions

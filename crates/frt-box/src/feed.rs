@@ -60,9 +60,10 @@ enum State {
     /// The answer to `List` is not known yet. Everything waits.
     Asked,
     Running,
-    /// Too much was waiting, and the device has not been told yet.
+    /// Something is missing, because too much was waiting or the device was not on the list for a
+    /// while. It has not been told yet.
     Lost,
-    /// Too much was waiting, and the device knows.
+    /// Something is missing, and the device knows.
     Ended,
 }
 
@@ -188,6 +189,15 @@ impl Feed {
         }
     }
 
+    /// The device was taken off the list of this tag. It may have come back since, so it has to ask with
+    /// `List` again.
+    pub fn cut_off(&mut self, tag: SpaceTag) {
+        let state = self.tags.get(&tag).map(|feed| feed.state);
+        if matches!(state, Some(State::Asked | State::Running)) {
+            self.lose(tag);
+        }
+    }
+
     fn lose(&mut self, tag: SpaceTag) {
         if let Some(feed) = self.tags.get_mut(&tag) {
             self.waiting_bytes -= feed.bytes();
@@ -306,6 +316,33 @@ mod tests {
         feed.start(TAG, again, None);
         assert!(take_any(&mut feed).is_none(), "the device was removed");
         assert_eq!(feed.waiting_bytes, 0);
+    }
+
+    #[test]
+    fn a_device_that_was_off_the_list_is_told_and_begins_again_with_a_list() {
+        let mut feed = Feed::new(BOB);
+        // Somebody else can take it off a list that it has never asked for.
+        feed.cut_off(TAG);
+        assert!(take_any(&mut feed).is_none());
+        for is_answered in [true, false] {
+            let round = feed.ask(TAG);
+            if is_answered {
+                feed.start(TAG, round, Some(0));
+                feed.push(&item(1, ANA, 10));
+            }
+            feed.cut_off(TAG);
+            // It is on the list again. Position 2 was in between.
+            feed.push(&item(3, ANA, 10));
+            feed.start(TAG, round, Some(1));
+            assert_eq!(take_any(&mut feed), Some(Batch::Behind(TAG)));
+            feed.cut_off(TAG);
+            assert!(take_any(&mut feed).is_none());
+            assert_eq!(feed.waiting_bytes, 0);
+        }
+        let round = feed.ask(TAG);
+        feed.start(TAG, round, Some(3));
+        feed.push(&item(4, ANA, 10));
+        assert!(matches!(take_any(&mut feed), Some(Batch::Pieces(p)) if p.len() == 1));
     }
 
     #[test]

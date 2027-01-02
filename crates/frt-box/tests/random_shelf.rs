@@ -18,7 +18,7 @@ use frt_box::message::{
     DoneOutcome, DoneRequest, GetOutcome, GetRequest, HelloOutcome, HelloRequest, ListOutcome,
     ListRequest, PutOutcome, PutRequest, RegisterOutcome, StreamRange,
 };
-use frt_box::shelf::{DiskOp, DoneRecord, NewsNotice, PieceRecord, Shelf, SpaceRecord};
+use frt_box::shelf::{CutOff, DiskOp, DoneRecord, NewsNotice, PieceRecord, Shelf, SpaceRecord};
 use frt_box::{
     AccountKey, ConnectionKey, HOUR_MS, MAX_MESSAGE_BYTES, MAX_RETENTION_MS,
     MAX_VARIANTS_PER_NUMBER, SpaceTag, StreamId, StreamKind, StreamRef,
@@ -203,8 +203,13 @@ impl Devices {
         }
     }
 
-    fn disconnect(&mut self, devices: &[ConnectionKey]) {
-        for device in devices {
+    fn cut_off(&mut self, cut_off: &CutOff) {
+        for (device, tag) in &cut_off.news {
+            if let Some(conn) = self.connections.get_mut(device) {
+                conn.feed.cut_off(*tag);
+            }
+        }
+        for device in &cut_off.devices {
             self.connections.remove(device);
         }
     }
@@ -635,7 +640,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                 let res = shelf.put(caller, req.clone(), now_ms);
                 mirror.apply(&res.disk_ops);
                 check_mirror_sync(seed, &shelf, &mirror);
-                devices.disconnect(&res.disconnected_keys);
+                devices.cut_off(&res.cut_off);
                 if let Some(notice) = &res.notify {
                     devices.tell(notice);
                 }
@@ -811,7 +816,7 @@ fn run_one_seed(seed: u64, pool: &KeyPool) {
                     let res = shelf.register(list.clone(), now_ms);
                     mirror.apply(&res.disk_ops);
                     check_mirror_sync(seed, &shelf, &mirror);
-                    devices.disconnect(&res.disconnected_keys);
+                    devices.cut_off(&res.cut_off);
                     // Before new devices come, what was left over has to go.
                     for (key, piece) in before.gone(&mirror, now_ms) {
                         assert!(before.is_leftover(piece), "seed {seed}: {key:?} is needed");
@@ -1036,7 +1041,7 @@ fn device_step(
                 };
                 let got = shelf.get(device, request, now_ms);
                 mirror.apply(&got.disk_ops);
-                devices.disconnect(&got.disconnected_keys);
+                devices.cut_off(&got.cut_off);
                 let GetOutcome::Pieces(pieces) = got.outcome else {
                     return;
                 };
@@ -1067,7 +1072,7 @@ fn device_step(
             let round = conn.feed.ask(tag);
             let listed = shelf.list(device, ListRequest { tag, have: vec![] }, now_ms);
             mirror.apply(&listed.disk_ops);
-            devices.disconnect(&listed.disconnected_keys);
+            devices.cut_off(&listed.cut_off);
             match listed.outcome {
                 ListOutcome::Streams { position, streams } => {
                     conn.answer = Some((tag, round, position, streams));
@@ -1082,7 +1087,10 @@ fn device_step(
             .and_then(|(tag, bytes)| conn.feed.take(tag, bytes))
         {
             None => {}
-            Some(Batch::Behind(_)) => unreachable!("so many pieces never wait here"),
+            // It was off the list for a while, because so many pieces never wait here.
+            Some(Batch::Behind(tag)) => {
+                conn.has.remove(&tag);
+            }
             Some(Batch::Pieces(pieces)) => {
                 let last = pieces.last().unwrap().0.position;
                 let tag = pieces[0].0.tag;
@@ -1108,7 +1116,7 @@ fn device_step(
                     };
                     let got = shelf.get(device, request, now_ms);
                     mirror.apply(&got.disk_ops);
-                    devices.disconnect(&got.disconnected_keys);
+                    devices.cut_off(&got.cut_off);
                     let GetOutcome::Pieces(pieces) = got.outcome else {
                         return;
                     };
@@ -1129,7 +1137,7 @@ fn device_step(
             let request = DoneRequest { tag, position };
             let done = shelf.done(device, request, now_ms);
             mirror.apply(&done.disk_ops);
-            devices.disconnect(&done.disconnected_keys);
+            devices.cut_off(&done.cut_off);
             assert_ne!(
                 done.outcome,
                 DoneOutcome::Refused,
@@ -1429,7 +1437,7 @@ fn multi_rotation_chain_and_stream_id_hides_author_key() {
     let l2 = SpaceList::sign(&account, tag2, 2, vec![ana, carol, eva], Some(tag1)).unwrap();
     let r2 = shelf.register(l2, 20);
     assert_eq!(r2.outcome, RegisterOutcome::Ok);
-    assert_eq!(r2.disconnected_keys, vec![bob]);
+    assert_eq!(r2.cut_off.devices, vec![bob]);
 
     // Wrap epoch 3 key for eva under tag2 before removing carol.
     let wrap2_eva = StreamRef::for_device(StreamId::derive(tag2, "wrap", &eva.0), eva);
@@ -1454,7 +1462,7 @@ fn multi_rotation_chain_and_stream_id_hides_author_key() {
     let l3 = SpaceList::sign(&account, tag3, 3, vec![ana, eva], Some(tag2)).unwrap();
     let r3 = shelf.register(l3, 30);
     assert_eq!(r3.outcome, RegisterOutcome::Ok);
-    assert_eq!(r3.disconnected_keys, vec![carol]);
+    assert_eq!(r3.cut_off.devices, vec![carol]);
     for tag in [tag1, tag2, tag3] {
         assert_eq!(
             shelf
@@ -1596,7 +1604,7 @@ fn remove_account_and_delete_space_prevent_replay_and_isolate_others() {
     let del1 = SpaceList::sign(&acct1, tag1, 2, vec![], None).unwrap();
     let reg = shelf.register(del1, 5);
     assert_eq!(reg.outcome, RegisterOutcome::Ok);
-    assert_eq!(reg.disconnected_keys, vec![ana.min(bob), ana.max(bob)]);
+    assert_eq!(reg.cut_off.devices, vec![ana.min(bob), ana.max(bob)]);
     mirror.apply(&reg.disk_ops);
 
     let mut rebuilt = mirror.rebuild(RegistrationPolicy::default());

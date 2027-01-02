@@ -260,7 +260,7 @@ pub use message::{
     PutOutcome, PutRequest, RegisterOutcome, Request, Response, StreamRange,
 };
 pub use shelf::{
-    AccountSummary, CallResult, DiskOp, DoneRecord, NewsNotice, PieceRecord, PutResult,
+    AccountSummary, CallResult, CutOff, DiskOp, DoneRecord, NewsNotice, PieceRecord, PutResult,
     RegisterResult, Shelf, ShelfLoadError, SpaceRecord,
 };
 

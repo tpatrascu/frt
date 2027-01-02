@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use frt_box::feed::{Batch, Feed, Told};
 use frt_box::{
-    ALPN, AccountKey, AccountOrigin, ConnectionKey, ListOutcome, News, NewsNotice, NewsPiece,
-    PutOutcome, Request, Response, ServerSecret,
+    ALPN, AccountKey, AccountOrigin, ConnectionKey, CutOff, ListOutcome, News, NewsNotice,
+    NewsPiece, PutOutcome, Request, Response, ServerSecret,
 };
 use iroh::endpoint::{Connection, IncomingAddr, QuicTransportConfig, VarInt, presets};
 use iroh::{Endpoint, RelayMode, SecretKey};
@@ -129,11 +129,17 @@ impl SideEffectSink for ConnectionRegistry {
         }
     }
 
-    fn on_disconnect_keys(&self, keys: &[ConnectionKey]) {
+    fn on_cut_off(&self, cut_off: &CutOff) {
         let mut to_close = Vec::new();
         {
             let mut guard = self.by_key.lock().unwrap();
-            for key in keys {
+            for (key, tag) in &cut_off.news {
+                for active in guard.get(key).into_iter().flatten() {
+                    active.news.feed.lock().unwrap().cut_off(*tag);
+                    active.news.notify.notify_one();
+                }
+            }
+            for key in &cut_off.devices {
                 if let Some(list) = guard.remove(key) {
                     to_close.extend(list);
                 }

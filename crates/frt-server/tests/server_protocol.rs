@@ -1,6 +1,6 @@
 //! End-to-end integration tests for `frt-server` (Phase B):
 //! - First-start setup code + QR, `Register`, `Hello`, `Put`, `News`, `List`, `Get`, `Done`
-//! - Single authorization gate + immediate kick on `disconnected_keys`
+//! - Single authorization gate, and whoever is in no space any more is disconnected at once
 //! - Group-commit batching of concurrent `Put`s into shared `fdb` transactions
 //! - Invite-only default vs. open self-registration with tight limits, per-IP rate limit, and global cap
 //! - Live & offline `frt-server account new|list|limit|remove` (including interactive confirmation)
@@ -221,7 +221,7 @@ async fn end_to_end_protocol_news_auth_and_removal_disconnect() {
 }
 
 /// Large pieces are only announced, and come in order with the small ones. A device that was taken
-/// off the list and comes back has to ask again.
+/// off the list and comes back has to ask again, on the same connection.
 #[tokio::test]
 async fn news_of_large_pieces_and_after_coming_back() {
     let dir = fresh_dir("news");
@@ -273,15 +273,93 @@ async fn news_of_large_pieces_and_after_coming_back() {
     assert_eq!(with_bytes, [(1, true), (2, false), (3, false), (4, true)]);
     assert_eq!(told[1].size as usize, MAX_NEWS_PIECE_BYTES + 1);
 
-    // Bob is still in the other space. He would not notice that he misses a piece.
-    register(tag, 2, &[&ana]).await;
-    tokio::time::timeout(Duration::from_secs(3), c_bob.connection().closed())
-        .await
-        .expect("the connection has to end");
-    register(tag, 3, &[&ana, &bob]).await;
+    // Bob is still in the other space, so he stays connected. He has to notice that he misses a piece.
+    let eva = ConnectionSecret::from_seed([3; 32]);
+    register(tag, 2, &[&ana, &eva]).await;
+    put(5, 10).await;
+    register(tag, 3, &[&ana, &bob, &eva]).await;
+    put(6, 10).await;
+    let behind = tokio::time::timeout(Duration::from_secs(3), news.next()).await;
+    assert_eq!(behind.unwrap().unwrap(), News::Behind { tag });
+    let ListOutcome::Streams { position, .. } = c_bob.list(tag, vec![]).await.unwrap() else {
+        panic!("he is on the list");
+    };
+    assert_eq!(position, 6);
+    put(7, 10).await;
+    let News::Pieces { pieces, .. } = news.next().await.unwrap() else {
+        panic!("behind again");
+    };
+    assert_eq!(pieces.iter().map(|p| p.number).collect::<Vec<_>>(), [7]);
 
     c_ana.close().await;
     c_bob.close().await;
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Everybody can put any device on a list of their own, and take it off again.
+#[tokio::test]
+async fn another_account_cannot_end_the_connections_of_a_team() {
+    let dir = fresh_dir("foreign");
+    let cfg = local_config(&dir);
+    let server = RunningServer::start_in_process(&cfg).await.unwrap();
+    let code = &server.first_start.as_ref().unwrap().setup_code;
+    let team = code.account_secret().unwrap();
+    let foreign = AccountSecret::from_seed([9; 32]);
+    (server.engine)
+        .add_account(foreign.public(), None, AccountLimits::default())
+        .await
+        .unwrap();
+    let [ana, bob, mallory] = [1, 2, 3].map(|n| ConnectionSecret::from_seed([n; 32]));
+    let connect = async |secret| {
+        MailboxClient::connect(secret, server.server_key, server.bound_addr)
+            .await
+            .unwrap()
+    };
+    let (c_ana, c_bob) = (connect(&ana).await, connect(&bob).await);
+    let c_mallory = connect(&mallory).await;
+    let [tag, theirs] = [0xd1, 0xd2].map(|n| SpaceTag([n; 32]));
+    let list = SpaceList::sign(&team, tag, 1, vec![ana.public(), bob.public()], None).unwrap();
+    assert_eq!(c_ana.register(list).await.unwrap(), RegisterOutcome::Ok);
+    assert!(matches!(
+        c_bob.list(tag, vec![]).await.unwrap(),
+        ListOutcome::Streams { position: 0, .. }
+    ));
+
+    // Otherwise the server would end her own connection with her last space.
+    let own = SpaceTag([0xd3; 32]);
+    let list = SpaceList::sign(&foreign, own, 1, vec![mallory.public()], None).unwrap();
+    assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+    for round in 0..3 {
+        for devices in [vec![mallory.public(), bob.public()], vec![mallory.public()]] {
+            let number = 2 * round + 3 - devices.len() as u64;
+            let list = SpaceList::sign(&foreign, theirs, number, devices, None).unwrap();
+            assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+        }
+    }
+    // Also if she gives up the whole space.
+    let list = SpaceList::sign(&foreign, theirs, 9, vec![bob.public()], None).unwrap();
+    assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+    let list = SpaceList::sign(&foreign, theirs, 10, vec![], None).unwrap();
+    assert_eq!(c_mallory.register(list).await.unwrap(), RegisterOutcome::Ok);
+
+    let stream = StreamRef::numbered(StreamId::derive(tag, "env", &[1]));
+    let put = c_ana.put(tag, stream, 1, vec![1; 10]).await;
+    assert_eq!(put.unwrap(), PutOutcome::Ok);
+    let mut news = c_bob.accept_news_stream().await.unwrap();
+    let told = tokio::time::timeout(Duration::from_secs(3), news.next()).await;
+    let News::Pieces {
+        tag: of, pieces, ..
+    } = told.unwrap().unwrap()
+    else {
+        panic!("behind");
+    };
+    assert_eq!((of, pieces.len()), (tag, 1));
+    assert!(c_bob.connection().close_reason().is_none());
+
+    for client in [c_ana, c_bob, c_mallory] {
+        client.close().await;
+    }
     server.shutdown().await;
     let _ = fs::remove_dir_all(&dir);
 }

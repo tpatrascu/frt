@@ -2,7 +2,7 @@
 //!
 //! Every operation takes explicit inputs (caller identity, request, and `now_ms`) and returns an
 //! answer together with the exact [`DiskOp`] mutations to persist before replying, plus any
-//! keys to disconnect or a piece to tell the other devices about.
+//! devices that were cut off or a piece to tell the others about.
 //!
 //! Each stored piece has a position in its tag. A device confirms with one number that it has
 //! everything up to there, and a piece goes when everybody who needs it has confirmed.
@@ -88,13 +88,37 @@ pub enum DiskOp {
     },
 }
 
+/// Who has lost something, and has to notice it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CutOff {
+    /// Devices that are in no space any more. Their connections have to end.
+    pub devices: Vec<ConnectionKey>,
+    /// Devices that were taken off the newest list of a space and are still in another one. If such a
+    /// device comes back to this list later, nobody has told it about the pieces in between. So its
+    /// news of this tag have to end, and it begins with a `List` again.
+    ///
+    /// Its connection stays. Any account can put any device on a list of its own, and take it off
+    /// again, which must not disturb the spaces of others.
+    pub news: Vec<(ConnectionKey, SpaceTag)>,
+}
+
+impl CutOff {
+    pub fn is_empty(&self) -> bool {
+        self.devices.is_empty() && self.news.is_empty()
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.devices.extend(other.devices);
+        self.news.extend(other.news);
+    }
+}
+
 /// Standard return value for shelf calls that may expire data or transition superseded tags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallResult<T> {
     pub outcome: T,
     pub disk_ops: Vec<DiskOp>,
-    /// Whose connections have to end, see [`RegisterResult::disconnected_keys`].
-    pub disconnected_keys: Vec<ConnectionKey>,
+    pub cut_off: CutOff,
 }
 
 /// Return value for [`Shelf::register`].
@@ -102,10 +126,7 @@ pub struct CallResult<T> {
 pub struct RegisterResult {
     pub outcome: RegisterOutcome,
     pub disk_ops: Vec<DiskOp>,
-    /// Whose connections have to end: devices that are in no space any more, and those that were
-    /// taken off this list. If one of them comes back to the list later, it must begin with a
-    /// `List` again, because nobody told it about the pieces in between.
-    pub disconnected_keys: Vec<ConnectionKey>,
+    pub cut_off: CutOff,
 }
 
 /// A new piece, and who has to be told once it is saved.
@@ -121,7 +142,7 @@ pub struct NewsNotice {
 pub struct PutResult {
     pub outcome: PutOutcome,
     pub disk_ops: Vec<DiskOp>,
-    pub disconnected_keys: Vec<ConnectionKey>,
+    pub cut_off: CutOff,
     pub notify: Option<NewsNotice>,
 }
 
@@ -731,8 +752,8 @@ impl Shelf {
             return Err(AccountError::NotFound);
         }
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         let record = {
             let acct = self.accounts.get_mut(&key).unwrap();
@@ -771,7 +792,7 @@ impl Shelf {
         Ok(CallResult {
             outcome: (),
             disk_ops,
-            disconnected_keys,
+            cut_off,
         })
     }
 
@@ -784,7 +805,7 @@ impl Shelf {
             self.open_account_count -= 1;
         }
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
+        let mut cut_off = CutOff::default();
 
         let tags_to_delete: Vec<SpaceTag> = self
             .tags
@@ -807,9 +828,9 @@ impl Shelf {
                     }
                     let is_head = tag_entry.replaced_by.is_none();
                     for k in tag_entry.keys {
-                        self.dec_key_ref(k, &mut disconnected_keys);
+                        self.dec_key_ref(k, &mut cut_off);
                         if is_head {
-                            disconnect(k, &mut disconnected_keys);
+                            self.end_news(k, tag, &mut cut_off);
                         }
                     }
                 }
@@ -822,7 +843,7 @@ impl Shelf {
         Ok(CallResult {
             outcome: (),
             disk_ops,
-            disconnected_keys,
+            cut_off,
         })
     }
 
@@ -921,12 +942,12 @@ impl Shelf {
     /// Explicitly expire pieces and superseded tags older than 30 days at `now_ms`.
     pub fn expire(&mut self, now_ms: u64) -> CallResult<()> {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
         CallResult {
             outcome: (),
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
@@ -942,14 +963,14 @@ impl Shelf {
         now_ms: u64,
     ) -> CallResult<CreateAccountOutcome> {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         if !self.policy.open_registration {
             return CallResult {
                 outcome: CreateAccountOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         if validate_ed25519_public(&req.account_key.0).is_err()
@@ -960,14 +981,14 @@ impl Shelf {
             return CallResult {
                 outcome: CreateAccountOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         if self.open_account_count >= self.policy.max_open_accounts {
             return CallResult {
                 outcome: CreateAccountOutcome::LimitReached,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
 
@@ -976,7 +997,7 @@ impl Shelf {
             return CallResult {
                 outcome: CreateAccountOutcome::LimitReached,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         let ip_key = IpBucketKey::from(client_ip);
@@ -999,7 +1020,7 @@ impl Shelf {
             return CallResult {
                 outcome: CreateAccountOutcome::LimitReached,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         bucket.take(1, ip_limit, now_ms);
@@ -1026,28 +1047,28 @@ impl Shelf {
         CallResult {
             outcome: CreateAccountOutcome::Ok,
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
     /// Handle `Register(list)`, verifying the account's signature, monotonic number, and limits.
     pub fn register(&mut self, list: SpaceList, now_ms: u64) -> RegisterResult {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         if list.verify().is_err() {
             return RegisterResult {
                 outcome: RegisterOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         let Some(acct) = self.accounts.get(&list.account) else {
             return RegisterResult {
                 outcome: RegisterOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         };
         let limits = acct.record.limits;
@@ -1055,27 +1076,21 @@ impl Shelf {
             return RegisterResult {
                 outcome: RegisterOutcome::LimitReached,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
 
         let outcome = match list.replaces {
-            None => {
-                self.register_without_replace(list, limits, &mut disk_ops, &mut disconnected_keys)
+            None => self.register_without_replace(list, limits, &mut disk_ops, &mut cut_off),
+            Some(old_tag) => {
+                self.register_with_replace(list, old_tag, now_ms, &mut disk_ops, &mut cut_off)
             }
-            Some(old_tag) => self.register_with_replace(
-                list,
-                old_tag,
-                now_ms,
-                &mut disk_ops,
-                &mut disconnected_keys,
-            ),
         };
 
         RegisterResult {
             outcome,
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
@@ -1088,17 +1103,17 @@ impl Shelf {
         now_ms: u64,
     ) -> CallResult<HelloOutcome> {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         let Some(account) = self.authorize(caller, req.tag) else {
             return CallResult {
                 outcome: HelloOutcome::Unknown,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         };
-        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut cut_off);
         let limits = self.accounts[&account].record.limits.space_limits();
         CallResult {
             outcome: HelloOutcome::Welcome {
@@ -1106,7 +1121,7 @@ impl Shelf {
                 limits,
             },
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
@@ -1118,17 +1133,17 @@ impl Shelf {
         now_ms: u64,
     ) -> CallResult<ListOutcome> {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         if self.authorize(caller, req.tag).is_none() {
             return CallResult {
                 outcome: ListOutcome::Unknown,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
-        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut cut_off);
 
         let have_map: BTreeMap<StreamRef, u64> = req.have.into_iter().collect();
         let tag_entry = &self.tags[&req.tag];
@@ -1158,25 +1173,25 @@ impl Shelf {
                 streams: ranges,
             },
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
     /// Handle `Put(tag, stream, number, bytes)` from an authenticated device `caller`.
     pub fn put(&mut self, caller: ConnectionKey, req: PutRequest, now_ms: u64) -> PutResult {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         let Some(account) = self.authorize(caller, req.tag) else {
             return PutResult {
                 outcome: PutOutcome::Unknown,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         };
-        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut cut_off);
 
         let space_id = self.tags[&req.tag].space_id;
         // Superseded tags are read-only while surviving devices collect their new key.
@@ -1184,7 +1199,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1193,7 +1208,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1201,7 +1216,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::TooLarge,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1214,7 +1229,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::TooLarge,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1225,7 +1240,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1245,7 +1260,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Ok,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1271,7 +1286,7 @@ impl Shelf {
                             return PutResult {
                                 outcome: PutOutcome::Refused,
                                 disk_ops,
-                                disconnected_keys,
+                                cut_off,
                                 notify: None,
                             };
                         }
@@ -1280,7 +1295,7 @@ impl Shelf {
                         return PutResult {
                             outcome: PutOutcome::Refused,
                             disk_ops,
-                            disconnected_keys,
+                            cut_off,
                             notify: None,
                         };
                     }
@@ -1293,7 +1308,7 @@ impl Shelf {
                         return PutResult {
                             outcome: PutOutcome::Refused,
                             disk_ops,
-                            disconnected_keys,
+                            cut_off,
                             notify: None,
                         };
                     }
@@ -1303,7 +1318,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1319,7 +1334,7 @@ impl Shelf {
                 return PutResult {
                     outcome: PutOutcome::RateLimited,
                     disk_ops,
-                    disconnected_keys,
+                    cut_off,
                     notify: None,
                 };
             }
@@ -1355,7 +1370,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Ok,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1372,7 +1387,7 @@ impl Shelf {
             return PutResult {
                 outcome: PutOutcome::Full,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
                 notify: None,
             };
         }
@@ -1456,7 +1471,7 @@ impl Shelf {
         PutResult {
             outcome: PutOutcome::Ok,
             disk_ops,
-            disconnected_keys,
+            cut_off,
             notify: Some(NewsNotice { item, recipients }),
         }
     }
@@ -1469,23 +1484,23 @@ impl Shelf {
         now_ms: u64,
     ) -> CallResult<GetOutcome> {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         if self.authorize(caller, req.tag).is_none() {
             return CallResult {
                 outcome: GetOutcome::Unknown,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
-        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut cut_off);
 
         if req.from == 0 || req.from == u64::MAX || req.max_bytes == 0 {
             return CallResult {
                 outcome: GetOutcome::Pieces(Vec::new()),
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         if let StreamKind::ForDevice(target) = req.stream.kind
@@ -1494,7 +1509,7 @@ impl Shelf {
             return CallResult {
                 outcome: GetOutcome::Pieces(Vec::new()),
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
 
@@ -1522,7 +1537,7 @@ impl Shelf {
         CallResult {
             outcome: GetOutcome::Pieces(pieces),
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
@@ -1535,24 +1550,24 @@ impl Shelf {
         now_ms: u64,
     ) -> CallResult<DoneOutcome> {
         let mut disk_ops = Vec::new();
-        let mut disconnected_keys = Vec::new();
-        self.expire_inner(now_ms, &mut disk_ops, &mut disconnected_keys);
+        let mut cut_off = CutOff::default();
+        self.expire_inner(now_ms, &mut disk_ops, &mut cut_off);
 
         if self.authorize(caller, req.tag).is_none() {
             return CallResult {
                 outcome: DoneOutcome::Unknown,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
-        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut disconnected_keys);
+        self.transition_ancestors(caller, req.tag, &mut disk_ops, &mut cut_off);
 
         let tag_entry = self.tags.get_mut(&req.tag).unwrap();
         if req.position > tag_entry.newest {
             return CallResult {
                 outcome: DoneOutcome::Refused,
                 disk_ops,
-                disconnected_keys,
+                cut_off,
             };
         }
         // An older confirmation may arrive after a newer one.
@@ -1569,7 +1584,7 @@ impl Shelf {
         CallResult {
             outcome: DoneOutcome::Ok,
             disk_ops,
-            disconnected_keys,
+            cut_off,
         }
     }
 
@@ -1595,7 +1610,7 @@ impl Shelf {
         list: SpaceList,
         limits: AccountLimits,
         disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
+        cut_off: &mut CutOff,
     ) -> RegisterOutcome {
         if let Some(existing) = self.tags.get(&list.tag) {
             if existing.account != list.account {
@@ -1631,7 +1646,7 @@ impl Shelf {
                         tag,
                         if is_head { Some(list.number) } else { None },
                         disk_ops,
-                        disconnected_keys,
+                        cut_off,
                     );
                 }
                 let space = self.spaces.get_mut(&space_id).unwrap();
@@ -1666,19 +1681,13 @@ impl Shelf {
 
             // Updating an active space tag in place (same tag, higher list_number, non-empty keys).
             let new_keys: BTreeSet<ConnectionKey> = list.keys.into_iter().collect();
-            self.update_tag_keys(
-                list.tag,
-                list.number,
-                &new_keys,
-                disk_ops,
-                disconnected_keys,
-            );
+            self.update_tag_keys(list.tag, list.number, &new_keys, disk_ops, cut_off);
 
             // Intersect all superseded predecessor tags of this space with `new_keys` so removed
             // devices lose access to predecessor tags immediately too.
             let predecessors = self.spaces[&space_id].superseded_tags.clone();
             for pred_tag in predecessors {
-                self.intersect_superseded_tag(pred_tag, &new_keys, disk_ops, disconnected_keys);
+                self.intersect_superseded_tag(pred_tag, &new_keys, disk_ops, cut_off);
             }
             // Drop rate-limit buckets for devices no longer on the active head.
             self.spaces
@@ -1745,7 +1754,7 @@ impl Shelf {
         old_tag: SpaceTag,
         now_ms: u64,
         disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
+        cut_off: &mut CutOff,
     ) -> RegisterOutcome {
         if list.keys.is_empty() {
             return RegisterOutcome::Refused;
@@ -1813,7 +1822,7 @@ impl Shelf {
         // Intersect every superseded tag (including `old_tag`) with `new_keys`.
         let predecessors = self.spaces[&space_id].superseded_tags.clone();
         for pred_tag in predecessors {
-            self.intersect_superseded_tag(pred_tag, &new_keys, disk_ops, disconnected_keys);
+            self.intersect_superseded_tag(pred_tag, &new_keys, disk_ops, cut_off);
         }
 
         self.spaces
@@ -1831,7 +1840,7 @@ impl Shelf {
         new_number: u64,
         new_keys: &BTreeSet<ConnectionKey>,
         disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
+        cut_off: &mut CutOff,
     ) {
         let old_keys = self.tags[&tag].keys.clone();
         let added: Vec<ConnectionKey> = new_keys.difference(&old_keys).copied().collect();
@@ -1850,8 +1859,8 @@ impl Shelf {
             entry.to_record()
         };
         for &k in &removed {
-            self.dec_key_ref(k, disconnected_keys);
-            disconnect(k, disconnected_keys);
+            self.dec_key_ref(k, cut_off);
+            self.end_news(k, tag, cut_off);
         }
         disk_ops.push(DiskOp::PutSpace(record));
 
@@ -1865,7 +1874,7 @@ impl Shelf {
         tag: SpaceTag,
         allowed: &BTreeSet<ConnectionKey>,
         disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
+        cut_off: &mut CutOff,
     ) {
         let old_keys = self.tags[&tag].keys.clone();
         let kept: BTreeSet<ConnectionKey> = old_keys.intersection(allowed).copied().collect();
@@ -1873,7 +1882,7 @@ impl Shelf {
 
         if kept.is_empty() {
             let space_id = self.tags[&tag].space_id;
-            self.retire_tag(tag, None, disk_ops, disconnected_keys);
+            self.retire_tag(tag, None, disk_ops, cut_off);
             self.spaces
                 .get_mut(&space_id)
                 .unwrap()
@@ -1888,7 +1897,7 @@ impl Shelf {
             entry.to_record()
         };
         for &k in &removed {
-            self.dec_key_ref(k, disconnected_keys);
+            self.dec_key_ref(k, cut_off);
         }
         disk_ops.push(DiskOp::PutSpace(record));
 
@@ -1904,7 +1913,7 @@ impl Shelf {
         caller: ConnectionKey,
         target_tag: SpaceTag,
         disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
+        cut_off: &mut CutOff,
     ) {
         let space_id = self.tags[&target_tag].space_id;
         let ancestors: Vec<SpaceTag> = {
@@ -1927,10 +1936,10 @@ impl Shelf {
                 entry.keys.remove(&caller);
                 entry.keys.is_empty()
             };
-            self.dec_key_ref(caller, disconnected_keys);
+            self.dec_key_ref(caller, cut_off);
 
             if remaining_empty {
-                self.retire_tag(anc, None, disk_ops, disconnected_keys);
+                self.retire_tag(anc, None, disk_ops, cut_off);
                 self.spaces
                     .get_mut(&space_id)
                     .unwrap()
@@ -2090,7 +2099,7 @@ impl Shelf {
         tag: SpaceTag,
         new_list_number: Option<u64>,
         disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
+        cut_off: &mut CutOff,
     ) {
         let (old_keys, old_exp, record) = {
             let entry = self.tags.get_mut(&tag).unwrap();
@@ -2110,10 +2119,10 @@ impl Shelf {
             self.tag_expiry_index.remove(&(exp, tag));
         }
         for k in old_keys {
-            self.dec_key_ref(k, disconnected_keys);
+            self.dec_key_ref(k, cut_off);
             // Only the newest tag of a space can get keys again.
             if record.replaced_by.is_none() {
-                disconnect(k, disconnected_keys);
+                self.end_news(k, tag, cut_off);
             }
         }
         disk_ops.push(DiskOp::PutSpace(record));
@@ -2121,12 +2130,7 @@ impl Shelf {
         self.note_leftovers(tag, targets);
     }
 
-    fn expire_inner(
-        &mut self,
-        now_ms: u64,
-        disk_ops: &mut Vec<DiskOp>,
-        disconnected_keys: &mut Vec<ConnectionKey>,
-    ) {
+    fn expire_inner(&mut self, now_ms: u64, disk_ops: &mut Vec<DiskOp>, cut_off: &mut CutOff) {
         // Expire pieces whose 30-day retention window has elapsed.
         while let Some(&(stored_at_ms, insert_seq, pid)) = self.expiry_index.first() {
             if now_ms < stored_at_ms.saturating_add(MAX_RETENTION_MS) {
@@ -2146,7 +2150,7 @@ impl Shelf {
                 && !entry.retired
             {
                 let space_id = entry.space_id;
-                self.retire_tag(tag, None, disk_ops, disconnected_keys);
+                self.retire_tag(tag, None, disk_ops, cut_off);
                 self.spaces
                     .get_mut(&space_id)
                     .unwrap()
@@ -2334,13 +2338,20 @@ impl Shelf {
         *self.key_refcounts.entry(key).or_insert(0) += 1;
     }
 
-    fn dec_key_ref(&mut self, key: ConnectionKey, disconnected_keys: &mut Vec<ConnectionKey>) {
+    fn dec_key_ref(&mut self, key: ConnectionKey, cut_off: &mut CutOff) {
         if let Some(count) = self.key_refcounts.get_mut(&key) {
             *count -= 1;
             if *count == 0 {
                 self.key_refcounts.remove(&key);
-                disconnected_keys.push(key);
+                cut_off.devices.push(key);
             }
+        }
+    }
+
+    /// A device was taken off the list of a tag. Without a connection, it gets no news anyway.
+    fn end_news(&self, key: ConnectionKey, tag: SpaceTag, cut_off: &mut CutOff) {
+        if self.is_key_registered(key) {
+            cut_off.news.push((key, tag));
         }
     }
 
@@ -2461,12 +2472,6 @@ impl Shelf {
         assert_eq!(self.key_refcounts, expected_refcounts);
         assert_eq!(self.expiry_index, expected_expiry);
         assert_eq!(self.tag_expiry_index, expected_tag_expiry);
-    }
-}
-
-fn disconnect(key: ConnectionKey, disconnected_keys: &mut Vec<ConnectionKey>) {
-    if !disconnected_keys.contains(&key) {
-        disconnected_keys.push(key);
     }
 }
 
@@ -2618,7 +2623,9 @@ mod tests {
 
         let without_bob = SpaceList::sign(&account, tag, 2, vec![ana, eva], None).unwrap();
         let removed = shelf.register(without_bob, 3);
-        assert_eq!(removed.disconnected_keys, vec![bob]);
+        let news = vec![(bob, tag)];
+        let devices = vec![];
+        assert_eq!(removed.cut_off, CutOff { devices, news });
         assert_eq!(shelf.put(ana, put(2), 4).outcome, PutOutcome::Ok);
         let with_bob = SpaceList::sign(&account, tag, 3, vec![ana, bob], None).unwrap();
         assert_eq!(shelf.register(with_bob, 5).outcome, RegisterOutcome::Ok);
@@ -2949,7 +2956,7 @@ mod tests {
         let list2 = SpaceList::sign(&account, tag2, 2, vec![ana, eva], Some(tag1)).unwrap();
         let reg = shelf.register(list2, 20);
         assert_eq!(reg.outcome, RegisterOutcome::Ok);
-        assert_eq!(reg.disconnected_keys, vec![bob]);
+        assert_eq!(reg.cut_off.devices, vec![bob]);
         assert!(!shelf.is_key_registered(bob));
 
         // Nobody waits for piece 1 (only waiting on Bob) and wrap_bob; wrap_eva remains.
