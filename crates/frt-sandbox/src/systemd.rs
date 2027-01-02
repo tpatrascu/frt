@@ -482,6 +482,26 @@ pub fn set_scope_weight(unit_name: &str, weight: u32) -> io::Result<()> {
     }
 }
 
+/// What `systemctl --user` prints. An error if it fails, for example because the bus of the user
+/// cannot be reached. It then prints nothing, which must not look like a scope that is gone.
+fn systemctl(args: &[&str]) -> io::Result<String> {
+    let out = Command::new("systemctl")
+        .arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+    }
+    let text = String::from_utf8_lossy(&out.stderr);
+    Err(io::Error::other(format!(
+        "systemctl --user {}: {} ({})",
+        args.join(" "),
+        text.trim(),
+        out.status
+    )))
+}
+
 /// Resolve the `/sys/fs/cgroup/...` path for a scope unit.
 pub fn scope_cgroup_dir(unit_name: &str, pid: Option<u32>) -> io::Result<PathBuf> {
     let scope = format!("{unit_name}.scope");
@@ -489,10 +509,7 @@ pub fn scope_cgroup_dir(unit_name: &str, pid: Option<u32>) -> io::Result<PathBuf
         return Ok(path);
     }
 
-    let out = Command::new("systemctl")
-        .args(["--user", "show", &scope, "-p", "ControlGroup", "--value"])
-        .output()?;
-    let rel = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let rel = systemctl(&["show", &scope, "-p", "ControlGroup", "--value"])?;
     if rel.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -532,11 +549,8 @@ fn ensure_scope_gone_with_hint(
     let deadline = Instant::now() + timeout;
     loop {
         let cg_exists = cg_hint.is_some_and(Path::exists);
-        let state = Command::new("systemctl")
-            .args(["--user", "show", &scope, "-p", "ActiveState", "--value"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
+        // `show` also succeeds for a scope that systemd does not know, and says `inactive`.
+        let state = systemctl(&["show", &scope, "-p", "ActiveState", "--value"])?;
 
         if state == "failed" {
             let _ = Command::new("systemctl")
@@ -547,7 +561,7 @@ fn ensure_scope_gone_with_hint(
                 .status();
         }
 
-        if !cg_exists && (state.is_empty() || state == "inactive" || state == "failed") {
+        if !cg_exists && (state == "inactive" || state == "failed") {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -562,17 +576,13 @@ fn ensure_scope_gone_with_hint(
 
 /// List all `frt-*.scope` units currently known to `systemd --user`.
 pub fn list_active_frt_scopes() -> io::Result<Vec<String>> {
-    let out = Command::new("systemctl")
-        .args([
-            "--user",
-            "list-units",
-            "frt-*.scope",
-            "--no-legend",
-            "--plain",
-            "--all",
-        ])
-        .output()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = systemctl(&[
+        "list-units",
+        "frt-*.scope",
+        "--no-legend",
+        "--plain",
+        "--all",
+    ])?;
     let mut units = Vec::new();
     for line in text.lines() {
         if let Some(unit) = line.split_whitespace().next()
@@ -592,6 +602,27 @@ mod tests {
     fn systemd_user_and_frt_slice_work() {
         let state = check_systemd().expect("systemd --user must be running");
         assert!(state == "running" || state == "degraded");
+    }
+
+    #[test]
+    fn without_the_bus_of_the_user_nothing_counts_as_stopped() {
+        const CHILD: &str = "FRT_TEST_WITHOUT_BUS";
+        if std::env::var_os(CHILD).is_some() {
+            // No such scope exists, but systemd cannot be asked.
+            assert!(stop_scope("frt-never-started").is_err());
+            assert!(list_active_frt_scopes().is_err());
+            return;
+        }
+        assert!(stop_scope("frt-never-started").is_ok());
+        let name = "systemd::tests::without_the_bus_of_the_user_nothing_counts_as_stopped";
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", "/nonexistent")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]
