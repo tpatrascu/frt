@@ -25,6 +25,11 @@ use crate::scope::Scope;
 /// Slice holding every transient FRT app and service scope.
 pub const FRT_SLICE: &str = "frt.slice";
 
+/// By default, `systemd-run` replaces `$NAME` and `$$` in the command, with the variables of the
+/// broker. A path of the user can contain such a text. Needs systemd 254, which the check at the
+/// start notices.
+const NO_EXPANSION: &str = "--expand-environment=no";
+
 static UNIT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Generate a unique transient unit base name (without `.scope`) under `frt-`.
@@ -111,6 +116,7 @@ pub fn check_systemd() -> Result<String, SystemdError> {
             "--user",
             "--scope",
             "--quiet",
+            NO_EXPANSION,
             "--slice",
             FRT_SLICE,
             "--unit",
@@ -392,6 +398,7 @@ pub fn spawn_in_scope(
         "--user",
         "--scope",
         "--quiet",
+        NO_EXPANSION,
         "--slice",
         FRT_SLICE,
         "--unit",
@@ -585,5 +592,31 @@ mod tests {
     fn systemd_user_and_frt_slice_work() {
         let state = check_systemd().expect("systemd --user must be running");
         assert!(state == "running" || state == "degraded");
+    }
+
+    #[test]
+    fn a_program_gets_its_arguments_unchanged() {
+        let args = ["$HOME", "${HOME}", "a$$b", "$FRT_NOT_SET", "last"];
+        let mut command = vec![OsString::from("%s\\n")];
+        command.extend(args.map(OsString::from));
+        let limits = Limits {
+            memory_max_bytes: 64 << 20,
+            tasks_max: 8,
+            cpu_weight: 100,
+        };
+        let mut child = spawn_in_scope(
+            &unique_unit_name("arguments"),
+            limits,
+            Path::new("/usr/bin/printf"),
+            &command,
+            &[],
+            StdioMode::Piped,
+        )
+        .unwrap();
+        let mut out = String::new();
+        let mut stdout = child.child_mut().stdout.take().unwrap();
+        io::Read::read_to_string(&mut stdout, &mut out).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(out.lines().collect::<Vec<_>>(), args);
     }
 }
