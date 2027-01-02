@@ -1184,7 +1184,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1225,7 +1225,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 [[package]]
 name = "fdb"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#de80f0f6cf089b4c76d4e118e13972aaddafd481"
+source = "git+file:///home/gigid/dev/fdb?branch=main#f25365ac6990aceb2c949f3c2fde8021dff994d6"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -1241,7 +1241,7 @@ dependencies = [
 [[package]]
 name = "fdb-query"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#de80f0f6cf089b4c76d4e118e13972aaddafd481"
+source = "git+file:///home/gigid/dev/fdb?branch=main#f25365ac6990aceb2c949f3c2fde8021dff994d6"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -1259,12 +1259,12 @@ dependencies = [
 [[package]]
 name = "fdb-udf"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#de80f0f6cf089b4c76d4e118e13972aaddafd481"
+source = "git+file:///home/gigid/dev/fdb?branch=main#f25365ac6990aceb2c949f3c2fde8021dff994d6"
 
 [[package]]
 name = "fdb-udf-worker"
 version = "0.1.0"
-source = "git+file:///home/gigid/dev/fdb?branch=main#de80f0f6cf089b4c76d4e118e13972aaddafd481"
+source = "git+file:///home/gigid/dev/fdb?branch=main#f25365ac6990aceb2c949f3c2fde8021dff994d6"
 dependencies = [
  "fdb-udf",
  "libc",
@@ -4069,7 +4069,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4598,7 +4598,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5469,7 +5469,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

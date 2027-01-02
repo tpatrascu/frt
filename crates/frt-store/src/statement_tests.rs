@@ -384,13 +384,13 @@ fn an_update_becomes_what_it_changes_and_what_it_used() {
         ..update(3)
     }];
     assert_eq!(last_steps(&test), sum);
-    // Nothing changes, because fdb cuts off the fraction.
+    // Nothing changes, because fdb rounds 10.5 to the even number.
     let before = content(&test.store);
     saved(&mut test, vec![sql(5, &[])]);
     assert_eq!(content(&test.store), before);
     saved(&mut test, vec![sql(6, &[])]);
     let fraction = [Step {
-        set: vec![(DUE, Value::Timestamp(0)), (PRICE, number(11))],
+        set: vec![(DUE, Value::Timestamp(0)), (PRICE, number(12))],
         expect: vec![(PRICE, number(10))],
         ..update(3)
     }];
@@ -403,7 +403,7 @@ fn an_update_becomes_what_it_changes_and_what_it_used() {
     assert_eq!(last_steps(&test), minus);
     // Another device could have another price, and the double of it is something else there.
     saved(&mut test, vec![sql(9, &[])]);
-    assert_eq!(last_steps(&test), by_hand(5, 10));
+    assert_eq!(last_steps(&test), by_hand(6, 12));
     let answer = submit(&mut test, vec![sql(7, &[])]);
     let reject = Reject::NullNotAllowed {
         step: 0,
