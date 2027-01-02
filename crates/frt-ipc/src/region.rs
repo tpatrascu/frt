@@ -244,6 +244,14 @@ impl PoolRegion {
             .saturating_sub(align_up(self.cursor, REGION_ALIGN))
     }
 
+    /// Pages that count as soon as so many bytes are written behind `from`, because nobody has written
+    /// them yet.
+    fn uncounted(&self, from: usize, needed: usize) -> usize {
+        let end = align_up(from, REGION_ALIGN) + needed;
+        let end = align_up(end, page_size()).min(self.size);
+        end.saturating_sub(self.counted)
+    }
+
     fn clone_region_fd(&self) -> Result<RegionFd, RegionError> {
         let dup = self.fd.try_clone()?;
         Ok(RegionFd::from_received(dup)?)
@@ -463,13 +471,19 @@ impl RegionPool {
         Ok(self.writer(region_id, needed))
     }
 
+    /// Whether so many bytes can be written behind `from` without exceeding the limit. A region that
+    /// had to be kept counts only what was ever written there, and grows when it is used again.
+    fn can_grow(&self, region: &PoolRegion, from: usize, needed: usize) -> bool {
+        let more = region.uncounted(from, needed);
+        more == 0 || self.total_bytes + more <= self.max_total_bytes
+    }
+
+    /// Whoever calls this has asked [`Self::can_grow`], or the region is new and counts completely.
     fn writer(&mut self, region_id: RegionId, needed: usize) -> BatchWriter<'_> {
         let region = self.regions.get_mut(&region_id).unwrap();
         let start = align_up(region.cursor, REGION_ALIGN);
         let limit = start + needed;
-        // Memory that was not counted because nobody had written it.
-        let counted = align_up(limit, page_size()).min(region.size);
-        let more = counted.saturating_sub(region.counted);
+        let more = region.uncounted(start, needed);
         region.counted += more;
         self.total_bytes += more;
         BatchWriter {
@@ -499,7 +513,7 @@ impl RegionPool {
     fn take_kept(&mut self, needed: usize) -> Option<RegionId> {
         let kept = (self.regions.values()).filter(|r| r.kept && r.is_reusable());
         let id = kept
-            .filter(|r| r.size >= needed)
+            .filter(|r| r.size >= needed && self.can_grow(r, 0, needed))
             .min_by_key(|r| (r.size, r.id))?
             .id;
         let region = self.regions.get_mut(&id)?;
@@ -545,7 +559,9 @@ impl RegionPool {
         if needed > self.max_total_bytes || (needed as u64) > MAX_REGION_BYTES {
             return Err(RegionError::TooLarge);
         }
-        let fits = |r: &&PoolRegion| !r.retired && r.available_from_cursor() >= needed;
+        let fits = |r: &&PoolRegion| {
+            !r.retired && r.available_from_cursor() >= needed && self.can_grow(r, r.cursor, needed)
+        };
         let current = lane.region.and_then(|id| self.regions.get(&id));
         if let Some(region) = current.filter(fits) {
             let id = region.id;
@@ -679,6 +695,7 @@ impl RegionPool {
             && !r.retired
             && !r.dedicated
             && r.available_from_cursor() >= needed
+            && self.can_grow(r, r.cursor, needed)
         {
             return Ok(active_id);
         }
@@ -688,6 +705,7 @@ impl RegionPool {
             .regions
             .values()
             .filter(|r| r.is_reusable() && r.announced && r.size >= needed)
+            .filter(|r| self.can_grow(r, 0, needed))
             .map(|r| r.id)
             .min()
         {
@@ -1450,6 +1468,53 @@ mod tests {
             "{all} bytes in regions"
         );
         assert!(gone > 0);
+    }
+
+    /// A kept region counts only what was written there, and its rest must not go around the limit.
+    #[test]
+    fn kept_regions_cannot_grow_beyond_the_limit() {
+        const MIB: usize = 1 << 20;
+        for in_lanes in [true, false] {
+            let mut pool = RegionPool::new().sharing(Arc::new(GivenUp::with_limit(0)));
+            let mut small = Vec::new();
+            for _ in 0..40 {
+                let mut lane = Lane::default();
+                small.push(put(&mut pool, Some(&mut lane), 1000).unwrap().0);
+                pool.close_lane(&mut lane);
+            }
+            assert!(pool.release(&small).is_empty());
+            assert_eq!(pool.total_bytes(), 40 * page_size());
+
+            // Nothing of it is released.
+            let (mut lanes, mut large) = (Vec::new(), Vec::new());
+            let full = loop {
+                assert!(large.len() < 1000, "{} bytes", pool.total_bytes());
+                let mut lane = Lane::default();
+                // The second one goes into the same region.
+                for _ in 0..2 {
+                    match put(&mut pool, in_lanes.then_some(&mut lane), MIB) {
+                        Ok((batch, _)) => large.push(batch),
+                        Err(error) => lanes.push(Err(error)),
+                    }
+                    assert!(pool.total_bytes() <= MAX_POOL_BYTES);
+                }
+                if let Some(Err(error)) = lanes.pop() {
+                    break error;
+                }
+                lanes.push(Ok(lane));
+            };
+            assert!(matches!(full, RegionError::RegionFull), "{full}");
+            // All that the limit allows was there.
+            assert!(large.len() >= 50, "{} batches", large.len());
+            let counted = pool.regions.values().map(|r| r.counted).sum::<usize>();
+            assert_eq!(pool.total_bytes(), counted);
+
+            for lane in lanes.iter_mut().flatten() {
+                pool.close_lane(lane);
+            }
+            pool.release(&large);
+            assert!(put(&mut pool, None, MIB).is_ok());
+        }
     }
 
     #[test]
