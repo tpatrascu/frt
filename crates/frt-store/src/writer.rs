@@ -24,8 +24,9 @@ use frt_sync::value::{Key, Row, row_bytes};
 use crate::answer::{Answer, answer, answer_to_preparing_again};
 use crate::app::{Checker, Failure, Inner};
 use crate::batch::{
-    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Previewed,
-    Reject, RowStep, Submitted, Tell, Teller, column_name, first_space, rejected, translate,
+    BatchStep, ChangeBatch, ChangedRow, Conflict, ConflictKind, CurrentRow, MAX_ROWS, Part,
+    Previewed, Reject, RowStep, Submitted, Tell, Teller, column_name, first_space, rejected,
+    translate,
 };
 use crate::follow::Follower;
 use crate::grant::Rights;
@@ -536,7 +537,7 @@ impl Writer {
                     let before = if steps.is_empty() {
                         Vec::new()
                     } else {
-                        let ready = self.apply(call, &steps);
+                        let ready = self.apply(call, &steps, Part::BeforeSql);
                         ready
                             .map_err(|err| err.count_from(&origins))?
                             .computed
@@ -562,7 +563,7 @@ impl Writer {
         if steps.is_empty() && !batch.steps.is_empty() {
             return Ok(None);
         }
-        let ready = self.apply(call, &steps);
+        let ready = self.apply(call, &steps, Part::Whole);
         let mut ready = ready.map_err(|err| err.count_from(&origins))?;
 
         let used = ready.tx.used_bytes(call.app.id)?;
@@ -586,9 +587,14 @@ impl Writer {
     }
 
     /// What these steps do, if the app and the person may do it.
-    fn apply(&self, call: &mut Call<'_>, steps: &[RowStep]) -> Result<Ready<'_>, Refusal> {
+    fn apply(
+        &self,
+        call: &mut Call<'_>,
+        steps: &[RowStep],
+        part: Part,
+    ) -> Result<Ready<'_>, Refusal> {
         let (app, rights) = (call.app, call.rights);
-        let change = translate(steps, self.own.schema(), rights)?;
+        let change = translate(steps, part, self.own.schema(), rights)?;
         let tx = self.own.begin(first_space(steps).unwrap_or(0));
         if tx.role()?.is_none_or(|role| role < Role::Writer) {
             return Err(Reject::Denied.into());

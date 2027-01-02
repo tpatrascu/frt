@@ -274,6 +274,40 @@ fn last_steps(test: &Test) -> Vec<Step> {
         .to_vec()
 }
 
+/// A command reads a row, runs SQL and then deletes the row. The conditions of the deletion go before the
+/// statement, as a step of their own.
+#[test]
+fn a_check_before_a_statement_needs_no_right_to_update() {
+    let mut grant = all();
+    grant.tables[0].update.clear();
+    let mut test = Test::new(&grant);
+    let new = "INSERT INTO tasks (space, id, title) VALUES (7, $1, 'History')";
+    let nothing = "DELETE FROM tasks WHERE space = 7 AND id = $1 AND title = 'nobody'";
+    let statements = [new, nothing].map(|sql| Query::new(sql, &[ID]));
+    with_statements(&mut test, &statements);
+    let check = |id, done| {
+        let mut step = update(id, &[]);
+        step.expect = vec![("done".into(), Value::Bool(done))];
+        BatchStep::Row(step)
+    };
+    let id = |id| [Value::UInt64(id)];
+
+    let wrong = vec![check(1, true), sql(0, &id(50)), BatchStep::Row(delete(1))];
+    let answer = submit(&mut test, wrong);
+    assert!(matches!(&answer, Ok(Submitted::Conflict(_))), "{answer:?}");
+    // Without any change, the log would only get the check.
+    let only_checks = vec![check(1, false), sql(1, &id(1))];
+    let answer = submit(&mut test, only_checks);
+    assert!(
+        matches!(&answer, Ok(Submitted::Rejected(Reject::Denied))),
+        "{answer:?}"
+    );
+    let all = vec![check(1, false), sql(0, &id(50)), BatchStep::Row(delete(1))];
+    saved(&mut test, all);
+    let ops: Vec<_> = last_steps(&test).iter().map(|step| step.op).collect();
+    assert_eq!(ops, [Op::Update, Op::Insert, Op::Delete]);
+}
+
 const DONE: ColumnNo = ColumnNo(3);
 const DUE: ColumnNo = ColumnNo(4);
 const ARCHIVED: ColumnNo = ColumnNo(5);

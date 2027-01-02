@@ -315,10 +315,20 @@ pub(crate) fn first_space(steps: &[RowStep]) -> Option<u64> {
     }
 }
 
+/// How much of a batch these steps are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// All of it, and the log gets them.
+    Whole,
+    /// Those before a statement, which has to see what they do. Nobody else ever gets them.
+    BeforeSql,
+}
+
 /// Replace names by numbers, fill in defaults, and check that the app may do what each step says.
 /// Whether the rows are within its rights is not known yet.
 pub(crate) fn translate(
     from: &[RowStep],
+    part: Part,
     schema: &StoreSchema,
     rights: &Rights,
 ) -> Result<Change, Reject> {
@@ -361,7 +371,7 @@ pub(crate) fn translate(
         let allowed = rights.table(step.table);
         allowed.is_some_and(|allowed| !allowed.update.is_empty())
     };
-    if steps.iter().all(only_checks) && !steps.iter().all(may_update) {
+    if part == Part::Whole && steps.iter().all(only_checks) && !steps.iter().all(may_update) {
         return Err(Reject::Denied);
     }
     Change::new(schema.tables(), steps).map_err(|err| match err {
