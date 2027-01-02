@@ -302,6 +302,8 @@ async fn a_device_that_was_removed_hears_it_for_large_pieces_too() {
 }
 
 /// They wait for each other, but what waits must not take the line of what is read.
+///
+/// A busy computer may need long for 88 MB, but one that hangs needs two minutes, until the calls end.
 #[tokio::test(flavor = "multi_thread")]
 async fn large_pieces_of_one_device_do_not_stop_each_other() {
     let traffic = "fair_use_bytes_per_sec = 400000000\nfair_use_bytes_burst = 400000000\n";
@@ -319,7 +321,9 @@ async fn large_pieces_of_one_device_do_not_stop_each_other() {
             assert_eq!(put.unwrap().unwrap(), PutOutcome::Ok);
         }
     };
-    timeout(SOON, all).await.expect("they wait for each other");
+    timeout(6 * SOON, all)
+        .await
+        .expect("they wait for each other");
     place.server.stop();
 }
 
