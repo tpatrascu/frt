@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use frt_box::account::{DEFAULT_MAX_KEYS_PER_SPACE, OPEN_MAX_KEYS_PER_SPACE};
 use frt_box::{AccountLimits, RegistrationPolicy, validate_contact};
@@ -64,6 +65,10 @@ pub struct FairUseConfig {
     pub max_unregistered_connections: u32,
     /// Maximum concurrent QUIC bidirectional streams per connection.
     pub max_concurrent_bidi_streams: u32,
+    /// Whoever does not take the answer within this time does not get it. Devices do not wait longer.
+    pub longest_call: Duration,
+    /// Memory for answers that are not sent yet. A single account gets only a part of it.
+    pub memory_for_answers: usize,
 }
 
 impl Default for FairUseConfig {
@@ -89,6 +94,8 @@ impl Default for FairUseConfig {
             max_total_connections: 16_384,
             max_unregistered_connections: 256,
             max_concurrent_bidi_streams: 32,
+            longest_call: Duration::from_secs(120),
+            memory_for_answers: 256_000_000,
         }
     }
 }

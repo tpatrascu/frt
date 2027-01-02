@@ -430,7 +430,7 @@ enum EngineCmd {
         request: Box<Request>,
         wire_in_bytes: u64,
         fair_key: Option<AccountKey>,
-        reply: oneshot::Sender<Result<CallOutput, String>>,
+        reply: oneshot::Sender<Result<Answer, String>>,
     },
     AddAccount {
         key: AccountKey,
@@ -612,6 +612,19 @@ impl ShelfEngine {
         wire_in_bytes: u64,
         fair_key: Option<AccountKey>,
     ) -> Result<CallOutput, String> {
+        let asked = self.ask(caller, peer_addr, request, wire_in_bytes, fair_key);
+        self.read(asked.await?)
+    }
+
+    /// Like [`ShelfEngine::call`], but the contents that the answer has are still on disk.
+    pub async fn ask(
+        &self,
+        caller: ConnectionKey,
+        peer_addr: SocketAddr,
+        request: Request,
+        wire_in_bytes: u64,
+        fair_key: Option<AccountKey>,
+    ) -> Result<Answer, String> {
         if let Some(reason) = self.failure() {
             return Err(reason.to_owned());
         }
@@ -634,6 +647,23 @@ impl ShelfEngine {
             .map_err(|_| "mailbox engine dropped reply".to_owned())?
     }
 
+    /// Read the contents. What was deleted since [`ShelfEngine::ask`] is left out.
+    pub fn read(&self, answer: Answer) -> Result<CallOutput, String> {
+        let (found, account) = match answer {
+            Answer::Ready(output) => return Ok(output),
+            Answer::Get { found, account } => (found, account),
+        };
+        let outbound_bytes = found.size();
+        let outcome = found
+            .read(|piece| self.reader.read_piece(piece))
+            .map_err(|e| format!("get failed: {e}"))?;
+        Ok(CallOutput {
+            response: Response::Get(outcome),
+            account,
+            outbound_bytes,
+        })
+    }
+
     /// Serve read-only `Hello`, `List`, and `Get` calls directly from committed `AuthBindings` +
     /// `fdb` MVCC snapshots without waiting on the writer thread's `fdatasync`.
     ///
@@ -644,7 +674,7 @@ impl ShelfEngine {
         caller: ConnectionKey,
         request: &Request,
         wire_in_bytes: u64,
-    ) -> Result<Option<CallOutput>, String> {
+    ) -> Result<Option<Answer>, String> {
         let ts = now_ms();
         match request {
             Request::Hello(req) => {
@@ -653,11 +683,11 @@ impl ShelfEngine {
                     // Only the shelf knows how much is stored.
                     return Ok(None);
                 }
-                Ok(Some(CallOutput {
+                Ok(Some(Answer::Ready(CallOutput {
                     response: Response::Hello(HelloOutcome::Unknown),
                     account: None,
                     outbound_bytes: 0,
-                }))
+                })))
             }
             Request::List(req) => {
                 let guard = self.bindings.read().unwrap();
@@ -665,19 +695,19 @@ impl ShelfEngine {
                     return Ok(None);
                 }
                 let Some((acct, origin)) = guard.authorized_account(caller, req.tag) else {
-                    return Ok(Some(CallOutput {
+                    return Ok(Some(Answer::Ready(CallOutput {
                         response: Response::List(ListOutcome::Unknown),
                         account: None,
                         outbound_bytes: 0,
-                    }));
+                    })));
                 };
                 let Some((position, streams)) = guard.list_ranges(caller, req.tag, &req.have)
                 else {
-                    return Ok(Some(CallOutput {
+                    return Ok(Some(Answer::Ready(CallOutput {
                         response: Response::List(ListOutcome::Unknown),
                         account: None,
                         outbound_bytes: 0,
-                    }));
+                    })));
                 };
                 drop(guard);
                 let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
@@ -688,11 +718,11 @@ impl ShelfEngine {
                         ..Default::default()
                     },
                 });
-                Ok(Some(CallOutput {
+                Ok(Some(Answer::Ready(CallOutput {
                     response: Response::List(ListOutcome::Streams { position, streams }),
                     account: Some((acct, origin)),
                     outbound_bytes: 0,
-                }))
+                })))
             }
             Request::Get(req) => {
                 let auth = {
@@ -703,11 +733,11 @@ impl ShelfEngine {
                     guard.authorized_account(caller, req.tag)
                 };
                 let Some((acct, origin)) = auth else {
-                    return Ok(Some(CallOutput {
+                    return Ok(Some(Answer::Ready(CallOutput {
                         response: Response::Get(GetOutcome::Unknown),
                         account: None,
                         outbound_bytes: 0,
-                    }));
+                    })));
                 };
                 if let StreamKind::ForDevice(target) = req.stream.kind
                     && target != caller
@@ -721,21 +751,21 @@ impl ShelfEngine {
                             ..Default::default()
                         },
                     });
-                    return Ok(Some(CallOutput {
+                    return Ok(Some(Answer::Ready(CallOutput {
                         response: Response::Get(GetOutcome::Pieces(Vec::new())),
                         account: Some((acct, origin)),
                         outbound_bytes: 0,
-                    }));
+                    })));
                 }
-                let pieces = match self
+                let found = match self
                     .reader
-                    .get_pieces_mvcc(req.tag, req.stream, req.from, req.max_bytes, ts)
+                    .find_pieces(req.tag, req.stream, req.from, req.max_bytes, ts)
                     .map_err(|e| format!("mvcc get failed: {e}"))?
                 {
-                    Some(p) => p,
+                    Some(pieces) => Found::Pieces(pieces),
                     None => return Ok(None),
                 };
-                let outbound_bytes: u64 = pieces.iter().map(|p| p.bytes.len() as u64).sum();
+                let outbound_bytes = found.size();
                 let _ = self.tx.try_send(EngineCmd::RecordAccountDelta {
                     account: acct,
                     delta: DailyAccountCounters {
@@ -746,10 +776,9 @@ impl ShelfEngine {
                         ..Default::default()
                     },
                 });
-                Ok(Some(CallOutput {
-                    response: Response::Get(GetOutcome::Pieces(pieces)),
+                Ok(Some(Answer::Get {
+                    found,
                     account: Some((acct, origin)),
-                    outbound_bytes,
                 }))
             }
             Request::CreateAccount(_)
@@ -884,7 +913,6 @@ fn run_writer_loop(
     notice: &FailureNotice,
 ) {
     let mut deferred: VecDeque<EngineCmd> = VecDeque::new();
-    let reader = disk.reader();
 
     loop {
         let first = match deferred.pop_front() {
@@ -972,11 +1000,10 @@ fn run_writer_loop(
                     // or handle cleanly via a small enum.
                     let slot = Arc::new(std::sync::Mutex::new(Some(reply)));
                     let slot_err = Arc::clone(&slot);
-                    let reader = reader.clone();
                     replies.push(PendingBatchReply {
                         send: Box::new(move || {
                             if let Some(tx) = slot.lock().unwrap().take() {
-                                let _ = tx.send(out.finish(&reader));
+                                let _ = tx.send(Ok(out));
                             }
                         }),
                     });
@@ -1274,9 +1301,10 @@ fn interleave_fair(batch: Vec<EngineCmd>) -> Vec<EngineCmd> {
 }
 
 /// What a call gets once the batch is committed.
-enum Answer {
+pub enum Answer {
     Ready(CallOutput),
-    /// The contents are still on disk. A piece of the same batch is there only after the commit.
+    /// The contents are still on disk, so that nobody has to hold them in memory before it is known
+    /// how large they are.
     Get {
         found: Found,
         account: Option<(AccountKey, AccountOrigin)>,
@@ -1284,20 +1312,15 @@ enum Answer {
 }
 
 impl Answer {
-    fn finish(self, reader: &MailboxReader) -> Result<CallOutput, String> {
-        let (found, account) = match self {
-            Self::Ready(out) => return Ok(out),
-            Self::Get { found, account } => (found, account),
-        };
-        let outbound_bytes = found.size();
-        let outcome = found
-            .read(|piece| reader.read_piece(piece))
-            .map_err(|e| format!("get failed: {e}"))?;
-        Ok(CallOutput {
-            response: Response::Get(outcome),
-            account,
-            outbound_bytes,
-        })
+    /// Whose contents this has, and how many bytes.
+    pub fn contents(&self) -> Option<(AccountKey, AccountOrigin, u64)> {
+        match self {
+            Self::Get {
+                found,
+                account: Some((account, origin)),
+            } if found.size() > 0 => Some((*account, *origin, found.size())),
+            _ => None,
+        }
     }
 }
 

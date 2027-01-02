@@ -133,6 +133,34 @@ async fn open_connections_bucket_caps_account_a_without_affecting_account_b() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Devices do not wait longer either.
+#[tokio::test]
+async fn a_call_ends_after_its_time() {
+    let dir = fresh_dir("time");
+    let mut cfg = ServerConfig {
+        data_dir: dir.clone(),
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 0,
+        ..ServerConfig::default()
+    };
+    cfg.fair_use.longest_call = Duration::from_millis(300);
+    let server = RunningServer::start_in_process(&cfg).await.unwrap();
+    let device = ConnectionSecret::from_seed([1; 32]);
+    let client = MailboxClient::connect(&device, server.server_key, server.bound_addr).await;
+    let client = client.unwrap();
+    let (mut send, mut recv) = client.connection().open_bi().await.unwrap();
+    // 1,000 bytes are announced, and only 10 come.
+    send.write_all(&1_000u32.to_le_bytes()).await.unwrap();
+    send.write_all(&[1; 10]).await.unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), recv.read(&mut [0; 10])).await;
+    assert!(ended.expect("the server waits for more").is_err());
+    // The connection is still good.
+    assert!(client.hello(TAG_A).await.is_ok());
+    client.close().await;
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A server with the two accounts A and B, each with one space and one connected device.
 struct Shared {
     dir: PathBuf,

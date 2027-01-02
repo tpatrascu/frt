@@ -11,24 +11,31 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use frt_box::feed::{Batch, Feed, Told};
+use frt_box::message::MAX_WIRE_RESPONSE_BYTES;
 use frt_box::{
-    ALPN, AccountKey, AccountOrigin, ConnectionKey, CutOff, ListOutcome, News, NewsNotice,
-    NewsPiece, PutOutcome, Request, Response, ServerSecret,
+    ALPN, AccountKey, AccountOrigin, ConnectionKey, CutOff, ListOutcome, MAX_LIST_STREAMS, News,
+    NewsNotice, NewsPiece, PutOutcome, Request, Response, ServerSecret, StreamRange,
 };
-use iroh::endpoint::{Connection, IncomingAddr, QuicTransportConfig, VarInt, presets};
+use iroh::endpoint::{
+    Connection, IncomingAddr, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
+};
 use iroh::{Endpoint, RelayMode, SecretKey};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::config::ServerConfig;
 use crate::connlog::{ConnEvent, ConnEventKind};
 use crate::engine::{ShelfEngine, SideEffectSink, now_ms};
-use crate::fair::{FairUse, IpAcceptError, IpConnGuard};
+use crate::fair::{FairUse, IpAcceptError, IpConnGuard, Room};
 use crate::watch::{Refusal, Refusals};
 use crate::wire::{self, FrameError};
 
 /// Maximum time a non-`Put` call will pace on its own async task when an account hits its bucket.
 const MAX_FAIR_PACE_WAIT: Duration = Duration::from_millis(250);
+
+/// The largest answer to a `List`.
+const LIST_BYTES: u64 = (MAX_LIST_STREAMS * size_of::<StreamRange>()) as u64;
 
 /// What one connection still has to be told.
 struct NewsQueue {
@@ -49,6 +56,8 @@ struct ActiveConn {
     id: u64,
     conn: Connection,
     news: Arc<NewsQueue>,
+    /// For one large answer at a time, on all connections of the device together.
+    answers: Room,
 }
 
 /// Active connection registry implementing [`SideEffectSink`] for post-commit `News` and evictions.
@@ -63,11 +72,15 @@ impl ConnectionRegistry {
         Arc::new(Self::default())
     }
 
-    fn insert(&self, key: ConnectionKey, conn: Connection) -> (u64, Arc<NewsQueue>) {
+    fn insert(&self, key: ConnectionKey, conn: Connection) -> (u64, Arc<NewsQueue>, Room) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let news = Arc::new(NewsQueue::new(key));
         let mut guard = self.by_key.lock().unwrap();
         let list = guard.entry(key).or_default();
+        let answers = match list.first() {
+            Some(other) => other.answers.clone(),
+            None => Room::new(MAX_WIRE_RESPONSE_BYTES),
+        };
         // Bound simultaneous connections from the same device key to at most 4 (evict oldest).
         if list.len() >= 4 {
             let oldest = list.remove(0);
@@ -77,8 +90,9 @@ impl ConnectionRegistry {
             id,
             conn,
             news: Arc::clone(&news),
+            answers: answers.clone(),
         });
-        (id, news)
+        (id, news, answers)
     }
 
     fn remove(&self, key: ConnectionKey, id: u64) {
@@ -302,7 +316,7 @@ async fn handle_connection(
         detail: "connected".into(),
     });
 
-    let (reg_id, news_queue) = registry.insert(conn_key, conn.clone());
+    let (reg_id, news_queue, answers) = registry.insert(conn_key, conn.clone());
 
     let news_task = tokio::spawn(run_news_sender(
         conn.clone(),
@@ -312,6 +326,14 @@ async fn handle_connection(
         fair.clone(),
     ));
 
+    let calls = Calls {
+        device: conn_key,
+        engine: engine.clone(),
+        fair,
+        refusals,
+        news: news_queue,
+        answers,
+    };
     loop {
         tokio::select! {
             _ = shutdown.changed() => {
@@ -321,20 +343,17 @@ async fn handle_connection(
                 }
             }
             bi = conn.accept_bi() => {
-                let Ok((send, recv)) = bi else {
+                let Ok((mut send, mut recv)) = bi else {
                     break;
                 };
-                let conn_c = conn.clone();
-                let engine_c = engine.clone();
-                let fair_c = fair.clone();
-                let refusals_c = Arc::clone(&refusals);
-                let news_c = Arc::clone(&news_queue);
+                let addr = current_peer_addr(&conn, peer_addr);
+                let calls = calls.clone();
                 tokio::spawn(async move {
-                    let addr = current_peer_addr(&conn_c, peer_addr);
-                    handle_stream(
-                        send, recv, conn_key, addr, engine_c, fair_c, refusals_c, news_c,
-                    )
-                    .await;
+                    let longest = calls.fair.config().longest_call;
+                    let answer = calls.answer(&mut send, &mut recv, addr);
+                    if timeout(longest, answer).await.is_err() {
+                        let _ = send.reset(VarInt::from_u32(7));
+                    }
                 });
             }
         }
@@ -360,7 +379,7 @@ async fn run_news_sender(
     engine: ShelfEngine,
     fair: FairUse,
 ) {
-    let mut uni: Option<iroh::endpoint::SendStream> = None;
+    let mut uni: Option<SendStream> = None;
     // Tags whose account has no traffic left. The others go on meanwhile.
     let mut without_traffic = BTreeSet::new();
     let mut waiting = JoinSet::new();
@@ -445,135 +464,164 @@ async fn run_news_sender(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_stream(
-    mut send: iroh::endpoint::SendStream,
-    mut recv: iroh::endpoint::RecvStream,
-    caller: ConnectionKey,
-    peer_addr: SocketAddr,
+/// What the calls of a connection need.
+#[derive(Clone)]
+struct Calls {
+    device: ConnectionKey,
     engine: ShelfEngine,
     fair: FairUse,
     refusals: Arc<Refusals>,
     news: Arc<NewsQueue>,
-) {
-    let (request, wire_in_bytes) = match wire::read_request(&mut recv).await {
-        Ok(v) => v,
-        Err(e) => {
-            // A connection that ended in the middle of a message is not refused.
-            if !matches!(e, FrameError::Io(_)) {
-                refusals.count(Refusal::Malformed);
+    answers: Room,
+}
+
+impl Calls {
+    async fn answer(&self, send: &mut SendStream, recv: &mut RecvStream, peer_addr: SocketAddr) {
+        let Self {
+            device: caller,
+            engine,
+            fair,
+            refusals,
+            news,
+            answers,
+        } = self;
+        let caller = *caller;
+        let (request, wire_in_bytes) = match wire::read_request(recv).await {
+            Ok(v) => v,
+            Err(e) => {
+                // A connection that ended in the middle of a message is not refused.
+                if !matches!(e, FrameError::Io(_)) {
+                    refusals.count(Refusal::Malformed);
+                }
+                let _ = send.reset(VarInt::from_u32(1));
+                return;
             }
-            let _ = send.reset(VarInt::from_u32(1));
-            return;
-        }
-    };
+        };
 
-    // Determine fair-use account attribution using the engine's read-only authorized bindings
-    // (never leaks tag existence: unauthorized or foreign tags map to `None`, identical to missing).
-    let fair_acct: Option<(AccountKey, AccountOrigin)> = {
-        let guard = engine.bindings().read().unwrap();
-        match &request {
-            Request::CreateAccount(_) => None,
-            Request::Register(list) => guard
-                .account_origin(list.account)
-                .map(|o| (list.account, o)),
-            Request::Hello(r) => guard.authorized_account(caller, r.tag),
-            Request::List(r) => guard.authorized_account(caller, r.tag),
-            Request::Put(r) => guard.authorized_account(caller, r.tag),
-            Request::Get(r) => guard.authorized_account(caller, r.tag),
-            Request::Done(r) => guard.authorized_account(caller, r.tag),
-        }
-    };
+        // Determine fair-use account attribution using the engine's read-only authorized bindings
+        // (never leaks tag existence: unauthorized or foreign tags map to `None`, identical to missing).
+        let fair_acct: Option<(AccountKey, AccountOrigin)> = {
+            let guard = engine.bindings().read().unwrap();
+            match &request {
+                Request::CreateAccount(_) => None,
+                Request::Register(list) => guard
+                    .account_origin(list.account)
+                    .map(|o| (list.account, o)),
+                Request::Hello(r) => guard.authorized_account(caller, r.tag),
+                Request::List(r) => guard.authorized_account(caller, r.tag),
+                Request::Put(r) => guard.authorized_account(caller, r.tag),
+                Request::Get(r) => guard.authorized_account(caller, r.tag),
+                Request::Done(r) => guard.authorized_account(caller, r.tag),
+            }
+        };
 
-    let is_put = matches!(request, Request::Put(_));
+        let is_put = matches!(request, Request::Put(_));
 
-    // Enforce per-account request + inbound traffic buckets BEFORE touching the writer thread!
-    match fair_acct {
-        Some((acct, origin)) => {
-            if let Err(wait) = fair.try_take_account_request(acct, origin, wire_in_bytes) {
-                engine.record_rate_limited(acct);
-                if is_put {
-                    refusals.count(Refusal::RateLimited);
-                    // Gently pace abusive Put flooders before replying RateLimited so a tight
-                    // retry loop cannot burn QUIC/TLS CPU on other accounts' cores.
-                    tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
-                    let _ =
-                        wire::write_response(&mut send, &Response::Put(PutOutcome::RateLimited))
+        // Enforce per-account request + inbound traffic buckets BEFORE touching the writer thread!
+        match fair_acct {
+            Some((acct, origin)) => {
+                if let Err(wait) = fair.try_take_account_request(acct, origin, wire_in_bytes) {
+                    engine.record_rate_limited(acct);
+                    if is_put {
+                        refusals.count(Refusal::RateLimited);
+                        // Gently pace abusive Put flooders before replying RateLimited so a tight
+                        // retry loop cannot burn QUIC/TLS CPU on other accounts' cores.
+                        tokio::time::sleep(wait.min(Duration::from_millis(25))).await;
+                        let _ = wire::write_response(send, Response::Put(PutOutcome::RateLimited))
                             .await;
-                    return;
+                        return;
+                    }
+                    // Non-Put calls pace gently in their own async task without touching the writer.
+                    tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
+                    if fair
+                        .try_take_account_request(acct, origin, wire_in_bytes)
+                        .is_err()
+                    {
+                        refusals.count(Refusal::RateLimited);
+                        let _ = send.reset(VarInt::from_u32(5));
+                        return;
+                    }
                 }
-                // Non-Put calls pace gently in their own async task without touching the writer.
-                tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
-                if fair
-                    .try_take_account_request(acct, origin, wire_in_bytes)
-                    .is_err()
-                {
-                    refusals.count(Refusal::RateLimited);
-                    let _ = send.reset(VarInt::from_u32(5));
-                    return;
+            }
+            None => {
+                if let Err(wait) = fair.try_take_anon_request(peer_addr.ip()) {
+                    tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
+                    if fair.try_take_anon_request(peer_addr.ip()).is_err() {
+                        refusals.count(Refusal::RateLimited);
+                        let _ = send.reset(VarInt::from_u32(5));
+                        return;
+                    }
                 }
             }
         }
-        None => {
-            if let Err(wait) = fair.try_take_anon_request(peer_addr.ip()) {
-                tokio::time::sleep(wait.min(MAX_FAIR_PACE_WAIT)).await;
-                if fair.try_take_anon_request(peer_addr.ip()).is_err() {
-                    refusals.count(Refusal::RateLimited);
-                    let _ = send.reset(VarInt::from_u32(5));
-                    return;
-                }
-            }
+
+        let mut room = None;
+        if let (Request::List(_), Some((account, origin))) = (&request, fair_acct) {
+            room = Some(
+                fair.room_for_answer(answers, account, origin, LIST_BYTES)
+                    .await,
+            );
         }
-    }
 
-    // Acquire per-account in-flight writer permit so no account can flood the writer queue while
-    // still allowing legitimate in-quota concurrent Puts to pipeline and share a group commit.
-    let _in_flight = fair.acquire_in_flight(fair_acct).await;
+        // Acquire per-account in-flight writer permit so no account can flood the writer queue while
+        // still allowing legitimate in-quota concurrent Puts to pipeline and share a group commit.
+        let in_flight = fair.acquire_in_flight(fair_acct).await;
 
-    // Pieces that are saved from here on wait, until it is known whether the answer contains them.
-    let asked = match &request {
-        Request::List(r) => Some((r.tag, news.feed.lock().unwrap().ask(r.tag))),
-        _ => None,
-    };
+        // Pieces that are saved from here on wait, until it is known whether the answer contains them.
+        let asked = match &request {
+            Request::List(r) => Some((r.tag, news.feed.lock().unwrap().ask(r.tag))),
+            _ => None,
+        };
 
-    let output = match engine
-        .call(
-            caller,
-            peer_addr,
-            request,
-            wire_in_bytes,
-            fair_acct.map(|(a, _)| a),
-        )
-        .await
-    {
-        Ok(out) => out,
-        Err(_) => {
+        let answer = match engine
+            .ask(
+                caller,
+                peer_addr,
+                request,
+                wire_in_bytes,
+                fair_acct.map(|(a, _)| a),
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            Err(_) => {
+                let _ = send.reset(VarInt::from_u32(6));
+                return;
+            }
+        };
+        // Others of the account may go on, however long this device takes to read its answer.
+        drop(in_flight);
+        if let Some((account, origin, bytes)) = answer.contents() {
+            room = Some(fair.room_for_answer(answers, account, origin, bytes).await);
+        }
+        let Ok(output) = engine.read(answer) else {
             let _ = send.reset(VarInt::from_u32(6));
             return;
-        }
-    };
-
-    if let (Some((tag, round)), Response::List(answer)) = (asked, &output.response) {
-        let position = match answer {
-            ListOutcome::Streams { position, .. } => Some(*position),
-            ListOutcome::Unknown => None,
         };
-        news.feed.lock().unwrap().start(tag, round, position);
-        news.notify.notify_one();
-    }
 
-    if let Some(refusal) = Refusal::of(&output.response) {
-        refusals.count(refusal);
-    }
+        if let (Some((tag, round)), Response::List(answer)) = (asked, &output.response) {
+            let position = match answer {
+                ListOutcome::Streams { position, .. } => Some(*position),
+                ListOutcome::Unknown => None,
+            };
+            news.feed.lock().unwrap().start(tag, round, position);
+            news.notify.notify_one();
+        }
 
-    // Debit outbound traffic bytes (e.g. `Get` pieces) against the owning account's traffic bucket.
-    if output.outbound_bytes > 0
-        && let Some((acct, origin)) = output.account
-    {
-        fair.debit_account_outbound_bytes(acct, origin, output.outbound_bytes);
-    }
+        if let Some(refusal) = Refusal::of(&output.response) {
+            refusals.count(refusal);
+        }
 
-    let _ = wire::write_response(&mut send, &output.response).await;
+        // Debit outbound traffic bytes (e.g. `Get` pieces) against the owning account's traffic bucket.
+        if output.outbound_bytes > 0
+            && let Some((acct, origin)) = output.account
+        {
+            fair.debit_account_outbound_bytes(acct, origin, output.outbound_bytes);
+        }
+
+        let _ = wire::write_response(send, output.response).await;
+        drop(room);
+    }
 }
 
 fn current_peer_addr(conn: &Connection, fallback: SocketAddr) -> SocketAddr {

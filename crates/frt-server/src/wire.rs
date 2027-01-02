@@ -79,8 +79,10 @@ pub async fn write_request(send: &mut SendStream, req: &Request) -> Result<(), F
 }
 
 /// Write one canonical [`Response`] onto a bidirectional stream and finish the send side.
-pub async fn write_response(send: &mut SendStream, resp: &Response) -> Result<(), FrameError> {
+pub async fn write_response(send: &mut SendStream, resp: Response) -> Result<(), FrameError> {
     let encoded = resp.encode();
+    // Writing can take long, and it is there twice until then.
+    drop(resp);
     write_framed(send, &encoded).await?;
     send.finish().map_err(|e| FrameError::Io(e.to_string()))?;
     Ok(())

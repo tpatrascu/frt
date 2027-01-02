@@ -26,9 +26,8 @@ use fdb::{
 };
 use frt_box::{
     AccountKey, AccountLimits, AccountOrigin, AccountRecord, ConnectionKey, CurrentSigner, DiskOp,
-    DoneRecord, MAX_GET_BYTES, MAX_GET_PIECES, MAX_RETENTION_MS, Piece, PieceRecord,
-    RegistrationPolicy, Shelf, ShelfLoadError, SpaceRecord, SpaceTag, StreamId, StreamKind,
-    StreamRef,
+    DoneRecord, MAX_GET_BYTES, MAX_GET_PIECES, MAX_RETENTION_MS, PieceRecord, RegistrationPolicy,
+    Shelf, ShelfLoadError, SpaceRecord, SpaceTag, StreamId, StreamKind, StreamRef,
 };
 
 const TABLE_ACCOUNTS: &str = "box_accounts";
@@ -97,18 +96,19 @@ pub struct MailboxReader {
 }
 
 impl MailboxReader {
-    /// Fetch committed pieces in `(tag, stream)` starting at `from` up to `max_bytes`.
+    /// Find the committed pieces in `(tag, stream)` from `from` on, up to `max_bytes`.
+    /// [`MailboxReader::read_piece`] reads the contents.
     ///
     /// Returns `Ok(None)` if any encountered piece has expired at `now_ms`, signaling the caller
     /// to fall back to the mutable writer path so expiry can be committed.
-    pub fn get_pieces_mvcc(
+    pub fn find_pieces(
         &self,
         tag: SpaceTag,
         stream: StreamRef,
         from: u64,
         max_bytes: u32,
         now_ms: u64,
-    ) -> Result<Option<Vec<Piece>>, DiskError> {
+    ) -> Result<Option<Vec<PieceRecord>>, DiskError> {
         if from == 0 || from == u64::MAX || max_bytes == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -122,8 +122,7 @@ impl MailboxReader {
             .expect("piece prefix and from are non-null");
 
         let txn = self.db.begin_owned_txn();
-        // Which pieces fit is known before the contents of any are read.
-        let mut by_number: BTreeMap<u64, Vec<(PieceRecord, RowId)>> = BTreeMap::new();
+        let mut by_number: BTreeMap<u64, Vec<PieceRecord>> = BTreeMap::new();
         let (mut count, mut bytes) = (0, 0);
         let mut saw_expired = false;
         let mut damaged = None;
@@ -149,8 +148,7 @@ impl MailboxReader {
             }
             count += 1;
             bytes += u64::from(piece.size);
-            let variants = by_number.entry(piece.number).or_default();
-            variants.push((piece, row_id));
+            by_number.entry(piece.number).or_default().push(piece);
             // The number that no longer fits is left out as a whole below.
             Ok(bytes <= budget && count <= MAX_GET_PIECES)
         })?;
@@ -163,16 +161,13 @@ impl MailboxReader {
 
         let mut pieces = Vec::new();
         let mut used = 0;
-        for (number, mut variants) in by_number {
-            variants.sort_by_key(|(piece, _)| piece.sender);
-            let size: u64 = variants.iter().map(|(p, _)| u64::from(p.size)).sum();
+        for mut variants in by_number.into_values() {
+            variants.sort_by_key(|piece| piece.sender);
+            let size: u64 = variants.iter().map(|piece| u64::from(piece.size)).sum();
             if used + size > budget || pieces.len() + variants.len() > MAX_GET_PIECES {
                 break;
             }
-            for (_, row_id) in variants {
-                let bytes = self.contents(&txn, row_id)?;
-                pieces.extend(bytes.map(|bytes| Piece { number, bytes }));
-            }
+            pieces.extend(variants);
             used += size;
         }
         let _ = txn.finish_readonly();
@@ -1098,7 +1093,7 @@ mod tests {
     use super::*;
     use frt_box::{
         AccountSecret, ConnectionSecret, DoneOutcome, DoneRequest, GetOutcome, GetRequest,
-        ListOutcome, ListRequest, MAX_MESSAGE_BYTES, NextSigner, PutOutcome, PutRequest,
+        ListOutcome, ListRequest, MAX_MESSAGE_BYTES, NextSigner, Piece, PutOutcome, PutRequest,
         RegisterOutcome, SpaceList,
     };
     use std::fs;

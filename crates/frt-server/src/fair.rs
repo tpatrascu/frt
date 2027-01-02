@@ -142,11 +142,34 @@ impl RateBucket {
     }
 }
 
+/// Memory for what is on its way. Who waits first is first.
+#[derive(Clone)]
+pub struct Room {
+    kb: u32,
+    free: Arc<Semaphore>,
+}
+
+impl Room {
+    pub fn new(bytes: usize) -> Self {
+        let kb = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        let free = Arc::new(Semaphore::new(kb as usize));
+        Self { kb, free }
+    }
+
+    /// What is larger than all of it waits until nothing else is there.
+    async fn take(&self, bytes: u64) -> OwnedSemaphorePermit {
+        let kb = u32::try_from(bytes.div_ceil(1024)).unwrap_or(u32::MAX);
+        let permit = Arc::clone(&self.free).acquire_many_owned(kb.min(self.kb));
+        permit.await.expect("never closed")
+    }
+}
+
 struct AccountBuckets {
     requests: RateBucket,
     bytes: RateBucket,
     open_connections: u32,
     in_flight: Arc<Semaphore>,
+    answers: Room,
     /// Whoever holds it is the next one that gets traffic for its news.
     news_turn: Arc<TurnMutex<()>>,
 }
@@ -165,6 +188,7 @@ struct FairUseInner {
     total_connections: u32,
     unregistered_connections: u32,
     anon_in_flight: Arc<Semaphore>,
+    answers: Room,
 }
 
 /// Shared fair-use controller enforcing per-IP and per-account buckets.
@@ -246,6 +270,7 @@ impl FairUse {
                 total_connections: 0,
                 unregistered_connections: 0,
                 anon_in_flight: Arc::new(Semaphore::new(cfg.max_in_flight_per_account.max(2))),
+                answers: Room::new(cfg.memory_for_answers),
             })),
         }
     }
@@ -496,6 +521,28 @@ impl FairUse {
             .expect("fair-use semaphore is never closed")
     }
 
+    /// Wait until there is memory for an answer. Whoever does not read its answers uses up the room
+    /// of its device first, then that of its account, and never that of all.
+    pub async fn room_for_answer(
+        &self,
+        device: &Room,
+        account: AccountKey,
+        origin: AccountOrigin,
+        bytes: u64,
+    ) -> [OwnedSemaphorePermit; 3] {
+        let (of_account, of_all) = {
+            let mut inner = self.inner.lock().unwrap();
+            let of_all = inner.answers.clone();
+            let b = self.account_buckets_mut(&mut inner, account, origin, Instant::now());
+            (b.answers.clone(), of_all)
+        };
+        [
+            device.take(bytes).await,
+            of_account.take(bytes).await,
+            of_all.take(bytes).await,
+        ]
+    }
+
     /// Remove per-account state after `RemoveAccount`.
     pub fn remove_account(&self, account: AccountKey) {
         let mut inner = self.inner.lock().unwrap();
@@ -540,6 +587,10 @@ impl FairUse {
     ) -> &'a mut AccountBuckets {
         let (req_rate, req_burst, byte_rate, byte_burst) = self.rates_for(origin);
         let max_in_flight = self.cfg.max_in_flight_per_account;
+        let share = match origin {
+            AccountOrigin::Admin => 4,
+            AccountOrigin::OpenRegistration => 16,
+        };
         inner
             .accounts
             .entry(account)
@@ -548,6 +599,7 @@ impl FairUse {
                 bytes: RateBucket::new(byte_rate, byte_burst, now),
                 open_connections: 0,
                 in_flight: Arc::new(Semaphore::new(max_in_flight)),
+                answers: Room::new(self.cfg.memory_for_answers / share),
                 news_turn: Arc::default(),
             })
     }
