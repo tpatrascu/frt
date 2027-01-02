@@ -70,7 +70,7 @@ To the devices, it is one more partner in the [exchange](frt_sync.md#51-one-rule
 | **Who may use it** | An account is a public key plus a contact address. The owner of a space registers it with a signature. Members need no account |
 | **Separation** | Every request names a space and is signed by a device on its list. The server has no function that lists spaces, and answers "unknown" for foreign ones |
 | **Fair use** | Limits per account for storage, traffic and connections, so that one team cannot slow down the others. Large objects count separately |
-| **Relaying** | Only between devices of a registered space, so that the server is no open relay for strangers |
+| **Relaying** | Only between devices of a registered space, so that the server is no open relay for strangers. A device with an invitation gets in with a pass until it has joined |
 | **Operation** | Updates without losing messages, monitoring without contents, a rule for how long connection data is kept |
 
 It is never entered in advance: a team chooses it by its address, and the runtime contacts no server that nobody has chosen. If it disappears, the devices continue without it or move to another one ([section 8](#8-changing-and-leaving)). Payment is not part of V1.

@@ -204,6 +204,7 @@ What a flood costs on a real server, with the clients on other computers, remain
 - **Before teams share a server: a team that sends too much for minutes.** About 50 s of twice the allowed traffic fit into what may wait. After that, the devices are behind and begin again with `List` and `Get`. How they spread these calls is up to C. The same holds for pieces of more than 16 KB, which 1,000 devices always fetch one by one.
 - **Open:** the long random runs of `frt-sim`. The user decides when they run.
 - **C: `first_confirm_ms` and `CONFIRM_EVERY_MS`** say when a device confirms. It never saves a position, and begins each connection with `List`. After `Behind`, it asks with `List` again.
+- **C: each piece is encrypted as a whole, and its stream gets its name from a key** ([D11](server_o1_plan.md#4-decisions)). `StreamId::derive` takes the tag, which the server knows too. That is enough for the test client, but not for real devices.
 - **C: a device that takes itself off its last list,** or removes its only space, is disconnected at once, see the notes of E.
 - **G:** everything here was measured over loopback, on a computer with 14 processors. Measure the other account on the small computer, while a team of 1,000 is busy.
 

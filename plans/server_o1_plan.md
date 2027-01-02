@@ -5,8 +5,8 @@
 - **Overlaps:** phases C and D change `frt-net`, `frt-sync` and the sandbox of the sync service, so not at the same time as Y4
 - **Database:** the latest `main` of `fdb`, on the server too
 - **Results:** record them in `server_o1_results.md` in this directory
-- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes, and D10 on 2027-01-01. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says
-- **Waiting on you:** for phase G a rented computer with a public address. `sudo` for the test network is allowed, as in Y3
+- **Decisions:** [D1 to D9](#4-decisions) were accepted on 2026-12-29, D5, D8 and D9 with changes, and D10 on 2027-01-01. D1, D2, D3, D5, D8 and D9 change or clarify what the spec says. **D11 and D12 are new since the audit of 2027-01-02, and not accepted yet.** Both only concern phases C and D
+- **Waiting on you:** D11 and D12 before phase C, and for phase G a rented computer with a public address. `sudo` for the test network is allowed, as in Y3
 
 ## 1. Goal
 
@@ -16,8 +16,8 @@ Two people work together although their computers are never switched on at the s
 
 - Ana sends a change and switches off, then Bob switches on and has it. What exactly he has then depends on the home, see below,
 - two devices behind different routers find each other, directly if possible, otherwise through the relay,
-- a copy of the server's disk contains no readable text and no key of a person or name of a space,
-- a device of one team can neither find a space of another team nor open one, and nobody without a registered space can use the server at all,
+- a copy of the server's disk contains no readable text, no key of a person and no name of a person or space,
+- a device of one team can neither find a space of another team nor open one, and nobody without a registered space can use the server at all, except that somebody with an invitation can reach the device that wrote it ([D12](#4-decisions)),
 - the server can be switched off, lose everything, or lie, and no device ends up with wrong or missing data once it meets another device,
 - all other tests pass without any server,
 - every planted mistake of [phase F](#10-f--prove-that-it-holds) is found.
@@ -59,7 +59,7 @@ I read `iroh` and `iroh-relay` 1.7.0 and ran two small programs with a relay and
 
 | Fact | Consequence |
 | --- | --- |
-| `iroh-relay` can be used as a library. It asks a function of ours for each device that connects | Only devices of registered spaces get in |
+| `iroh-relay` can be used as a library. It asks a function of ours for each device that connects | Only devices of registered spaces get in, and those with a pass ([D12](#4-decisions)). The function also sees one token that the device sends along |
 | Two devices on the list: connected after 3.9 ms, 16 MB in 0.3 s. A device that is not on the list reached nobody in 6 s, and nobody reached it | Works |
 | A device that is taken off the list keeps its connection. `clients().disconnect(key)` ends it at once, and it could not return | Do both when somebody is removed |
 | **The relay does not separate teams.** A device of another team that was on the list too got a connection in 3.7 ms, because it knew the key | The spec asks for more than that. Three ways, see below |
@@ -87,6 +87,7 @@ I read `iroh` and `iroh-relay` 1.7.0 and ran two small programs with a relay and
 | Fact | Consequence |
 | --- | --- |
 | `Envelope`s are encrypted and signed, `OrderBatch`es are signed by the home. Any member may pass both on | The server needs to understand neither. It keeps numbered pieces of bytes |
+| The headers of both can be read. Contacts, receipts and name cards are only signed, so names, keys of persons and addresses are readable | Each piece is encrypted once more as a whole, before `Put` ([D11](#4-decisions)) |
 | The hidden name of a space (`space_tag`) changes with each epoch | The list has to be registered again whenever somebody leaves |
 | A device that was off during such a change knows only the old name | The message with the new key must be found under the old one |
 | `Have` says what a device lacks, but Y4 changes its contents | The mailbox gets calls of its own that do not depend on `Have` ([D1](#4-decisions)) |
@@ -104,6 +105,7 @@ I read `iroh` and `iroh-relay` 1.7.0 and ran two small programs with a relay and
 frt/crates/
   frt-box/                 new: the calls between device and server, and the rules
     src/message.rs         List, Put, Get, Done, ... Checked like every message
+    src/seal.rs            encrypts a piece as a whole, and names its stream (phase C)
     src/shelf.rs           what is kept for whom, and when it goes. Pure, no clock, no disk
     src/account.rs         signed lists, limits. Pure
   frt-server/              new: the program
@@ -157,20 +159,23 @@ List(tag, have: [(stream, number)])  -> position, [(stream, first, last)]
 Put(tag, stream, number, bytes)      -> Ok | Full | TooLarge
 Get(tag, stream, from, max bytes)    -> [(number, bytes)]
 Done(tag, position)                  -> Ok | Refused | Unknown
+Pass(tag, hash, ends)                -> Ok | LimitReached | Unknown
+  // For the relay, phase D. A device on the list lets in one that it has invited
 event News(tag, position, [(stream, number, size, bytes?)])
 event Behind(tag)                    // no more news of this tag until the next List
 ```
 
 - **A position** counts the pieces that arrived under one tag. It says nothing about other teams. `Done` with it means: I have everything up to here, in all streams ([D10](#4-decisions)).
 
-- **A stream is a random-looking name of 32 bytes,** computed from the tag and what it contains: the envelopes of one author, the log of one term, or the contacts and keys. The server cannot tell which it is.
+- **A stream is a random-looking name of 32 bytes,** computed from a key that only members have, and what it contains: the envelopes of one author, the log of one term, or the contacts and keys. The tag would not be enough as a key, because the server knows it and could try the names. So the server sees only which of the three kinds of keeping below it is.
+- **Each piece is encrypted as a whole** before `Put`, also its header ([D11](#4-decisions)). What the server sees of it: tag, stream, number, size, time, and who brought it.
 - **Three kinds of keeping:** numbered pieces (envelopes, log), only the newest (contacts, receipts, name cards), and pieces for one device (its new key after a change of members).
 - **`Unknown`** is the answer for a wrong tag, a tag of another team, and one of which the device was removed.
 - **Two different contents for the same number:** both are kept, at most three, each with the key of who brought it. The server cannot know which one is right. The devices can, because of the signature. So a hostile member cannot block a number.
 
 ## 4. Decisions
 
-**All accepted on 2026-12-29.** Three were changed: D5 adds configurable open self-registration with tight limits, D8 evicts oldest numbered pieces instead of refusing new writes when full, and D9 logs connection metadata and IP addresses to disk with a 30-day default retention.
+**D1 to D9 were accepted on 2026-12-29,** D10 on 2027-01-01. D11 and D12 are proposals. Three were changed: D5 adds configurable open self-registration with tight limits, D8 evicts oldest numbered pieces instead of refusing new writes when full, and D9 logs connection metadata and IP addresses to disk with a 30-day default retention.
 
 | # | Decision | Why | Otherwise |
 | --- | --- | --- | --- |
@@ -183,8 +188,9 @@ event Behind(tag)                    // no more news of this tag until the next 
 | **D7** | **Mailbox first, then directly.** A device puts its messages there at once, and still connects to its partners | A change should not be lost because the lid is closed two seconds later | Only if somebody is offline. Saves traffic, and fails exactly when it matters |
 | **D8** | **Kept for at most 30 days and 1 GB per space. At the 1 GB limit, evict the oldest numbered pieces (envelopes and log) first** while protecting latest-only metadata (contacts, receipts, name cards) and epoch-key wraps; per-device upload rate limits stop a hostile member from flushing the shelf. Devices that fall behind recover via [Y4](sync_y4_plan.md) | New edits keep flowing instead of wedging the mailbox when an offline device falls far behind; critical membership/key metadata stays intact | Return `Full` and refuse new pieces, or strict FIFO across all streams |
 | **D9** | **Connection metadata and IP addresses are logged to disk for abuse handling and debugging,** stored separately from the mailbox database and auto-pruned after **30 days by default (configurable)**. Per-account daily counters are kept for 30 days | Enables abuse investigation and operational debugging while bounding retention and keeping connection logs out of mailbox storage | Keep addresses only in memory, or keep logs indefinitely |
-
 | **D10** | **The server sends small pieces along with the news, and a device confirms all streams at once with a position,** at most every 30 s. Accepted on 2027-01-01 | With `Get` and `Done` for each change and device, 1,000 devices make 2,000 calls for one change. An account may make 500 per second, so that is one change every 4 s | Higher limits. Then the calls of one large team slow down all others |
+| **D11** | **A device encrypts each piece as a whole before `Put`,** with a key made from the epoch key that belongs to the tag. Tag, stream and number are checked with it. The same piece always becomes the same bytes: the nonce is a keyed hash of stream, number and contents. Proposed on 2027-01-02 | Otherwise the disk would hold names, keys of persons and addresses of devices, and the headers of changes. Any member may bring a piece, so with a random nonce the server would keep two copies of the same one as two different contents. And it cannot pass off a piece as another one | Encrypt only contacts, receipts and name cards. Less work per change, but the headers still say who writes how much, and each new kind of message is one more that can be forgotten |
+| **D12** | **An invitation lets one new device into the relay.** The pass is computed from the secret of the invitation, and the inviting device gives the server only its hash, with `Pass`. It counts for the first connection key that shows it, and ends when that key is on a list, when the invitation ends or is withdrawn, or after 7 days. Proposed on 2027-01-02 | The key of the new device is on no list before it has joined, and nobody can know it earlier. Without a pass, joining would only work in one local network, or with an open port. From the pass, nobody can compute the secret, so the server cannot join with it | The new device shows its key first, and the inviting person enters it. That is a second message between two people for each invitation |
 
 ## 5. A — Mailbox without a network
 
@@ -251,24 +257,33 @@ Before C, because C builds on these calls. It changes `frt-box` and `frt-server`
 
 1. **`SetServer`** in the log, and the calls `SetServer(space, code)`, `RemoveServer(space)` and `ServerState(space)` in the broker for [U2](ui_u2_plan.md). `ServerState`: reachable, used storage, last contact.
 2. **`links.rs`** gets the server as a partner that does not count as one of the six. One connection for all spaces on the same server. It ends after 5 minutes without news if the computer is running on its battery, and then every 15 minutes a short one.
-3. **`mailbox.rs`** puts own envelopes, carried ones, and the log if this device is the home. Everything else only if `List` shows that it is missing, after a random pause. So 1,000 devices do not all bring the same piece. It keeps to the rules of [B2](#61-b2--a-space-with-1000-devices) for `List`, `News` and `Done`: a position is confirmed only after everything up to it is saved, or was refused for good.
+3. **`mailbox.rs`** puts own envelopes, carried ones, and the log if this device is the home. Everything else only if `List` shows that it is missing, after a random pause. So 1,000 devices do not all bring the same piece. There is only one way to `Put`, and it encrypts ([D11](#4-decisions)). After `Get` or `News`, a piece that cannot be decrypted is dropped like one with a wrong signature. It keeps to the rules of [B2](#61-b2--a-space-with-1000-devices) for `List`, `News` and `Done`: a position is confirmed only after everything up to it is saved, or was refused for good.
 4. **What comes from the mailbox** goes through the same checks as from a member that passes something on. The server is nobody: it has no role, and a wrong piece counts against no member.
-5. **A new epoch:** the owner's device puts the sealed keys under the old tag, registers the new list, and only then uses the new tag.
-6. **Invitations** contain the server. The new device can reach the inviting one through the relay. Joining still needs a member's device that is online, because the server has no copy of the whole space ([O2](../specs/frt_server.md#10-order-of-work)).
+5. **A new epoch:** the owner's device puts the sealed keys under the old tag, encrypted as a whole with the old epoch key like everything there, registers the new list, and only then uses the new tag.
+6. **Invitations** contain the server: its key and addresses. The new device can reach the inviting one through the relay with the pass of [D12](#4-decisions), as soon as phase D is there. Joining still needs a member's device that is online, because the server has no copy of the whole space ([O2](../specs/frt_server.md#10-order-of-work)).
 7. **Removing the server:** the owner's entry reaches everybody directly or through it, then its data is deleted. If it cannot be reached, it deletes everything by itself after 30 days.
 
 **Exit check.** The three rows of the table in [section 1](#1-goal), each with real stores. Bob is removed while he is off: he gets nothing more. Eva was off at the same time: she gets the new key from the mailbox and everything after it. A space without a server never contacts one, which a test checks by counting packets.
 
+The text search of phase B again, now with real devices that have names, contacts, receipts and name cards, and share spaces with a name: in a copy of the mailbox folder there is no name of a person or space, no title, no key of a person or device and no address. Only connection keys are there, because the server needs them. Both as raw bytes and as text. To see that the search works, it must find names, keys and addresses if `mailbox.rs` leaves out the encryption. Two devices that bring the same piece make the same bytes, and the server keeps one.
+
 ## 8. D — Relay and public addresses
 
 1. **Begin with the open question** ([section 2](#2-what-was-checked-beforehand)): two devices behind two routers in network namespaces, one server outside. Is the address from `Welcome` enough for a direct connection? If not, iroh's own way with port 7842.
-2. **Who gets in:** connection keys on any registered list. A changed list also ends open connections.
+2. **Who gets in:** connection keys on any registered list, and a device with a pass ([D12](#4-decisions)). A changed list also ends open connections, and so does the end of a pass if the key is on no list.
+   - The new device sends the pass as the token that iroh has for each relay. So it can only use one pass per server at a time. A second invitation from the same server waits until the first one is done, and then needs no pass any more, because the key is on a list.
+   - The relay cannot limit whom the new device talks to, just as between teams ([D2](#4-decisions)). But it only knows the connection key from its invitation, and all other devices would refuse it, because it has no certificate for their spaces.
+   - It can use nothing but the relay. The calls for the mailbox still answer `Unknown`, so it does not learn its public address and stays on the relay until it has joined.
+   - Its traffic counts for the account of the inviting device. At most 100 passes are open per account. They are saved, so an invitation also works after a restart of the server.
+   - Pairing a second computer of the same person goes without the relay, as today, because that computer does not know any server yet. It then joins with invitations, and these have a pass.
 3. **Limits** per device from `iroh-relay`, plus our own per account, and 50 new connections per second and address, so that 1,000 devices behind one router are back within 30 s.
 4. **Sandbox of the sync service:** TCP only to ports that the broker has named for the servers of this user. Names are looked up by the broker, which hands over addresses. `frt-escape --sync` gets the new cases.
 5. **iroh's own servers** are never used. The test of Y3 that searches for `presets::N0` stays, and one more counts all addresses that are contacted.
 6. **Without UDP,** everything goes through the relay, also the mailbox, because the server is a device of its own relay.
 
 **Exit check.** In the test network: both behind a simple router, connected directly. Both behind a router that gives out a new port each time: through the relay. UDP blocked: through the relay. The server switched off: existing direct connections remain. A device that is on no list: nothing.
+
+Eva joins with an invitation while both are behind a router that gives out a new port each time, and her key is on no list. Then she is on the list, and the pass is gone. Without a pass, with a wrong one, with one that has ended or was withdrawn, and with one that another key has used: nothing.
 
 ## 9. E — Operation
 
@@ -298,6 +313,8 @@ Before C, because C builds on these calls. It changes `frt-box` and `frt-server`
    | Fills the storage of its space | Evicts only the oldest numbered pieces of this space; protected metadata and epoch-key wraps remain; per-device upload rate limits stop rapid flushing; other accounts unaffected |
    | Floods open self-registration (`CreateAccount`) | Blocked by per-IP signup rate limit and global cap; returns `Refused` when invite-only |
    | 10,000 connections | Limit per address and account |
+   | Passes on the pass of an invitation, or uses it again after joining | Only the first connection key gets in, and only until it is on a list |
+   | Registers passes for strangers, to give them a relay | At most 100 are open per account, each for one device and at most 7 days. The traffic counts for this account |
    | Uses the relay as a tunnel to a device of another account | Possible if both want it. Counts for both accounts |
    | Registers a list with foreign keys | They notice nothing. It only costs the account |
    | An old list with a smaller number | `Refused` |
