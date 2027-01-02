@@ -832,7 +832,8 @@ impl StoreService {
         self.versions.remove(&app);
         let ids = self.channels.of_app(app);
         for &id in &ids {
-            ctx.close_channel(id);
+            // Rows that still wait for the app would reach it after it has lost its rights.
+            ctx.cut_channel(id);
             self.closed(id, ctx);
         }
         result.map(|()| ids.len() as u32).map_err(|e| e.to_string())

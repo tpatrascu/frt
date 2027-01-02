@@ -586,6 +586,18 @@ impl<'a> ServiceContext<'a> {
         }
     }
 
+    /// Like [`ServiceContext::close_channel`], but what still waits is never sent, with its handles.
+    /// For an app that may not have it anymore. What the socket has already taken cannot come back.
+    pub fn cut_channel(&mut self, channel: ChannelId) {
+        let Some(mut entry) = self.channels.remove(&channel) else {
+            return;
+        };
+        self.shared.open_channels.fetch_sub(1, Ordering::Relaxed);
+        self.closed_queue.push(channel);
+        self.poller.remove(entry.socket.as_raw_fd());
+        entry.state.close(CloseReason::LocalClose);
+    }
+
     fn flush_or_mark_closed(&mut self, channel: ChannelId) {
         let should_close = if let Some(entry) = self.channels.get_mut(&channel) {
             if entry.state.is_closed() {
@@ -2627,7 +2639,9 @@ mod tests {
 
     #[test]
     fn replies_right_before_a_close_reach_a_slow_app() {
-        struct ReplyAndClose;
+        struct ReplyAndClose {
+            cut: bool,
+        }
         impl ServiceHandler for ReplyAndClose {
             fn on_call(
                 &mut self,
@@ -2639,13 +2653,15 @@ mod tests {
                 let payload = vec![call.call_id as u8; 60_000];
                 let sent = ctx.reply_final(channel, call.call_id, &payload, HandleSet::new());
                 assert_eq!(sent, Ok(true));
-                if call.call_id == 12 {
-                    ctx.close_channel(channel);
+                match self.cut {
+                    _ if call.call_id != 12 => {}
+                    true => ctx.cut_channel(channel),
+                    false => ctx.close_channel(channel),
                 }
             }
         }
-        let service = ServiceLoop::spawn(ServiceConfig::new(1), ReplyAndClose).unwrap();
-        let open = |calls: u32| {
+        let spawn = |cut| ServiceLoop::spawn(ServiceConfig::new(1), ReplyAndClose { cut }).unwrap();
+        let open = |service: &ServiceLoop, calls: u32| {
             let (srv, peer) = ChannelPair::service_to_app().unwrap();
             service.add_channel(srv, ChannelMode::ServiceToApp);
             say_hello(&peer);
@@ -2672,11 +2688,14 @@ mod tests {
                 assert!(Instant::now() < until, "the socket stays open");
             }
         };
-        assert_eq!(read(&open(12)), 12);
+        let service = spawn(false);
+        assert_eq!(read(&open(&service, 12)), 12);
         // Who takes nothing does not hold the channel for long.
-        let frozen = open(12);
+        let frozen = open(&service, 12);
         thread::sleep(MAX_TIME_AFTER_CLOSE + Duration::from_millis(200));
         assert!(read(&frozen) < 12);
+        // Who has lost their rights only gets what the socket has already taken.
+        assert!(read(&open(&spawn(true), 12)) < 12);
     }
 
     #[test]
