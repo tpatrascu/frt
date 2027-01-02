@@ -595,6 +595,7 @@ impl World {
                 let state = self.state(at, space);
                 assert_eq!(state.stopped, None, "device {at}");
                 assert_eq!(state.confirmed_through, state.own_last, "device {at}");
+                assert_eq!(state.arrived_through, state.own_last, "device {at}");
                 assert_eq!(state.blocked, [], "device {at}");
                 let members = |at| self.store(at).members(space).unwrap();
                 assert_eq!(members(at), members(0), "device {at}");

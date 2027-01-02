@@ -129,6 +129,41 @@ fn entries_come_through_a_third_device() {
     world.assert_equal();
 }
 
+/// The home gives its changes their place at once, but that is no copy of them.
+#[test]
+fn the_home_knows_which_changes_nobody_else_has() {
+    let mut world = World::new(&[Role::Writer, Role::Reader]);
+    let here = |world: &World| {
+        let state = world.state(0, SPACE);
+        assert_eq!(state.confirmed_through, state.own_last);
+        (state.own_last, state.arrived_through)
+    };
+    for id in 1..=3 {
+        world.commit(0, vec![insert(SPACE, id, "Home")]);
+    }
+    assert_eq!(here(&world), (3, 0));
+    world.link(0, 1);
+    world.settle();
+    assert_eq!(here(&world), (3, 3));
+    world.cut(0, 1);
+    world.commit(0, vec![insert(SPACE, 4, "Home")]);
+    // Somebody who was away has less than the other one, which changes nothing.
+    world.link(0, 2);
+    world.cut(0, 2);
+    assert_eq!(here(&world), (4, 3));
+    // Whoever comes next has to wake the store. It could be somebody who has got them elsewhere.
+    assert!(world.store(0).last_haves().unwrap().is_empty());
+    // Nobody is there to say it again.
+    world.open_again(0);
+    assert_eq!(here(&world), (4, 3));
+    world.link(0, 2);
+    world.settle();
+    assert_eq!(here(&world), (4, 4));
+    assert_eq!(world.store(0).last_haves().unwrap().len(), 1);
+    world.open_again(0);
+    assert_eq!(here(&world), (4, 4));
+}
+
 /// Ana never meets the home. Eva meets her, then the home, then her again. The stores of everybody end
 /// in between, and nobody is there at the same time as the two others.
 #[test]
@@ -840,12 +875,14 @@ fn a_store_that_ends_leaves_what_others_ask_for() {
     assert!(world.store(0).last_haves().unwrap().is_empty());
     world.store(0).hurry();
     world.wait(0);
+    // Now they have heard of it, but nobody has said yet that it is there.
+    assert!(world.store(0).last_haves().unwrap().is_empty());
+    world.settle();
     let haves = world.store(0).last_haves().unwrap();
     let Message::Have(after) = &haves[&SPACE].message else {
         panic!("{haves:?}");
     };
     assert_eq!(after.log_number, before.log_number + 2);
-    world.settle();
     world.assert_equal();
 
     // Somebody else has the connections now.

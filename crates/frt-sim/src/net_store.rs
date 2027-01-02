@@ -164,7 +164,8 @@ pub struct Done {
 /// All that a store knows about a space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Content {
-    pub have: Have,
+    /// `None` on the home while nobody else has its last changes.
+    pub have: Option<Have>,
     pub rows: BTreeSet<String>,
     /// Of the tasks.
     pub ids: BTreeSet<u64>,
@@ -619,9 +620,11 @@ impl Database for Real {
             return Ok(None);
         };
         let have = self.haves()?.remove(&space);
-        let Some(have) = have else {
+        let is_only_here =
+            state.home == self.identity.device() && state.arrived_through < state.own_last;
+        if have.is_none() && !is_only_here {
             return Err(format!("something still waits in space {space}: {state:?}"));
-        };
+        }
         let tasks = format!("SELECT id, title, n FROM tasks WHERE space = {space}");
         let tasks = self.sql(&tasks)?;
         let notes = format!("SELECT id, text FROM notes WHERE space = {space}");

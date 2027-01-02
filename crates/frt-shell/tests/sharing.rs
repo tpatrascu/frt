@@ -49,6 +49,7 @@ fn space(way: SpaceWay) -> SpaceInfo {
         home: Some(person(1, "Ana", NamedBy::User)),
         is_home: true,
         status: Some(SpaceStatus {
+            is_alone: false,
             waiting: 0,
             refused: 0,
             stopped: None,
@@ -179,6 +180,7 @@ fn the_title_says_what_is_wrong_until_the_user_has_read_it() {
     let status = |waiting, refused, stopped: Option<&str>| {
         let mut it = space(SpaceWay::Here);
         it.status = Some(SpaceStatus {
+            is_alone: false,
             waiting,
             refused,
             stopped: stopped.map(Into::into),

@@ -139,6 +139,9 @@ pub fn long(space: &SpaceInfo, now_ms: u64) -> Vec<String> {
         ));
     }
     all.push(match status.waiting {
+        _ if status.is_alone => {
+            "Nobody else has this space yet, so everything in it is only on this computer.".into()
+        }
         0 => "Everything of yours has arrived.".into(),
         1 => "1 change is only on this computer.".into(),
         waiting => format!("{waiting} changes are only on this computer."),
@@ -246,6 +249,7 @@ mod tests {
     #[test]
     fn a_space_says_what_matters_most() {
         let fine = SpaceStatus {
+            is_alone: false,
             waiting: 0,
             refused: 0,
             stopped: None,
@@ -285,6 +289,15 @@ mod tests {
             assert_eq!((short(&all).as_str(), is_bad(&all)), (expected, bad));
             assert!(long(&all, 0).join(" ").contains("3 changes are only on"));
         }
+        // A new space says nothing in the title, but on its page.
+        all.status = Some(SpaceStatus {
+            is_alone: true,
+            contact: None,
+            ..fine
+        });
+        assert_eq!((short(&all).as_str(), is_bad(&all)), ("5 members", false));
+        let text = long(&all, 0).join(" ");
+        assert!(text.contains("only on this computer") && !text.contains("arrived"));
         // Nobody claims that everything has arrived without knowing it.
         let text = long(&space(None), 0).join(" ");
         assert!(!text.contains("arrived"), "{text}");

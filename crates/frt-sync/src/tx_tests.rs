@@ -131,6 +131,7 @@ fn meta(next_number: u64) -> Meta {
                 .map(|n| (DeviceKey([n; 32]), Claim { said_ms: 9, end: 3 }))
                 .into(),
         }),
+        arrived: next_number / 2,
     }
 }
 

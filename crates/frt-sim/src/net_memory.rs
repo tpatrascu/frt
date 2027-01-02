@@ -466,6 +466,19 @@ impl Memory {
         self.disk.spaces.keys().copied().collect()
     }
 
+    /// Whether this is the home, and nobody else has said yet that they have its last changes. Like a
+    /// store, it gives no last word then, so the next contact has to start it.
+    fn is_only_here(&self, space: u64) -> bool {
+        let Some(tx) = self.disk.spaces.get(&space) else {
+            return false;
+        };
+        let (Ok(Some(meta)), Ok(devices)) = (tx.meta(), tx.devices()) else {
+            return false;
+        };
+        let has_others = (devices.values()).any(|one| one.active && one.device != self.me());
+        meta.home == self.me() && meta.arrived < meta.next_number - 1 && has_others
+    }
+
     fn reached(&mut self, device: DeviceKey, turn: Option<u64>) {
         let is_new = self.run().connected.insert(device);
         for space in self.run().away.keys().copied().collect::<Vec<_>>() {
@@ -1340,6 +1353,9 @@ impl Database for Memory {
     fn haves(&mut self) -> Result<BTreeMap<u64, Have>> {
         let mut haves = BTreeMap::new();
         for space in self.here() {
+            if self.is_only_here(space) {
+                continue;
+            }
             let have = self.step(space, |session, tx| session.last_have(tx));
             if let Ok(WireMessage {
                 message: Message::Have(have),
@@ -1356,7 +1372,10 @@ impl Database for Memory {
         let Some(tx) = self.disk.spaces.get(&space).cloned() else {
             return Ok(None);
         };
-        let have = self.haves()?.remove(&space).ok_or("it has stopped")?;
+        let have = self.haves()?.remove(&space);
+        if have.is_none() && !self.is_only_here(space) {
+            return Err("it has stopped".into());
+        }
         let tables = tx.rows().values().flatten();
         let ids = tx.rows()[&TASKS].keys().filter_map(|key| match key.0[1] {
             Value::UInt64(id) => Some(id),

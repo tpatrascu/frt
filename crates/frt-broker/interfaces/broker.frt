@@ -275,6 +275,7 @@ record SpaceStateRecord {
     name: text?,
     own_last: u64,
     confirmed_through: u64,
+    arrived_through: u64,
     blocked: [u64],
     refused: [u64],
     stopped: text?,

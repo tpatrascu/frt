@@ -24,7 +24,7 @@ use frt_sync::exchange::{Handled, Outgoing, Session, Work};
 use frt_sync::identity::{INVITATION_SECS, Invitation, JoinRequest};
 use frt_sync::join::{NewInvitation, create_invitation};
 use frt_sync::message::{
-    JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
+    Have, JoinResponse, LeaveRequest, MESSAGE_LIMIT, Message, RemovedNotice, WireMessage,
 };
 use frt_sync::names::{Name, PersonCard};
 use frt_sync::ordered::MIN_PORTION;
@@ -159,6 +159,9 @@ pub struct SpaceState {
     pub own_last: u64,
     /// The own changes up to this number have their final place.
     pub confirmed_through: u64,
+    /// At least one other device has the own changes up to this number. Everywhere but on the home, that
+    /// is the same, because the home has them.
+    pub arrived_through: u64,
     /// Own changes that do not apply at the moment. Only the home can say whether they will.
     pub blocked: Vec<u64>,
     /// Own changes that did not apply at their final place. This also happens to decisions about
@@ -464,7 +467,15 @@ impl Exchange {
             let working = &mut *lock(&sync.working);
             let mut busy: BTreeSet<u64> = {
                 let shared = lock(&sync.shared);
-                shared.waiting.iter().map(|(space, ..)| *space).collect()
+                let waiting = shared.waiting.iter().map(|(space, ..)| *space);
+                let me = sync.own.identity().device();
+                // Somebody may have them already, and only a store that runs can hear of it.
+                let only_here = shared.spaces.iter().filter(|(_, known)| {
+                    known.is_home
+                        && known.state.arrived_through < known.state.own_last
+                        && known.devices().any(|device| device != me)
+                });
+                waiting.chain(only_here.map(|(space, _)| *space)).collect()
             };
             busy.extend(working.current.iter().map(|(space, _)| *space));
             let mut haves = BTreeMap::new();
@@ -1256,13 +1267,27 @@ impl Exchange {
             Handled::More(work) => Some(work),
             Handled::Done(messages) => {
                 self.send(space, messages);
-                // These change nothing that others can see.
-                if !matches!(wire.message, Message::Have(_)) {
+                // Most of these change nothing that others can see.
+                let says_nothing = match &wire.message {
+                    Message::Have(have) => !self.is_first_copy(space, have),
+                    _ => false,
+                };
+                if !says_nothing {
                     self.has_changed(working, space);
                 }
                 None
             }
         }
+    }
+
+    /// Whether this is the home, and somebody else has more of its changes than it knew before.
+    fn is_first_copy(&self, space: u64, have: &Have) -> bool {
+        let theirs = have.seen.get(&self.own.identity().device()).copied();
+        let shared = lock(&self.shared);
+        let known = shared.spaces.get(&space).filter(|known| known.is_home);
+        known.is_some_and(|known| {
+            theirs.unwrap_or(0).min(known.state.own_last) > known.state.arrived_through
+        })
     }
 
     fn remember_ignored(&self, working: &mut Working, number: u64) {
@@ -1649,12 +1674,17 @@ impl Exchange {
         let me = self.own.identity().device();
         let tx = self.own.exchange(space);
         let meta = tx.meta()?.ok_or_else(|| no_space(space))?;
+        let confirmed_through = tx.seen()?.get(&me).copied().unwrap_or(0);
         let blocked = tx.outbox()?.into_iter();
         let blocked = blocked.filter(|own| own.state == OutboxState::Blocked);
         let state = SpaceState {
             name: meta.name,
             own_last: meta.next_number - 1,
-            confirmed_through: tx.seen()?.get(&me).copied().unwrap_or(0),
+            confirmed_through,
+            arrived_through: match meta.home == me {
+                true => meta.arrived,
+                false => confirmed_through,
+            },
             blocked: blocked.map(|own| own.number).collect(),
             refused: tx.refused()?.into_keys().collect(),
             stopped: meta.stopped,

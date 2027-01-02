@@ -82,6 +82,9 @@ pub struct Meta {
     pub stopped: Option<Stop>,
     /// Only on the home: entries that it gave out and does not have anymore.
     pub lost: Option<LostEntries>,
+    /// Only on the home: another device has said that it has its own changes up to this number. Giving
+    /// them a place in the log does not mean that anybody else has them.
+    pub arrived: u64,
 }
 
 /// Who has shown with a checkpoint of the home that its log was longer before. It is stored, so that

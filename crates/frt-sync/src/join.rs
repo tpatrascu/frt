@@ -827,6 +827,7 @@ fn build_installed_records(
         row_lthash,
         stopped: None,
         lost: None,
+        arrived: 0,
     };
     Records {
         origin: Origin::Others,

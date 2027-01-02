@@ -28,7 +28,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::{sleep, timeout};
 
 use crate::net_store::{
-    Answer, BEGIN_MS, Call, Database, INVITED_SECS, Real, Result, Shared, Write, identity,
+    Answer, BEGIN_MS, Call, Content, Database, INVITED_SECS, Real, Result, Shared, Write, identity,
 };
 use crate::rng::Rng;
 
@@ -974,7 +974,11 @@ fn taken_over(seed: u64) -> Result {
         ensure(content.waiting == 0, || {
             format!("changes of {n} still wait")
         })?;
-        let (one, other) = (&content.have, &all[0].have);
+        let have = |content: &Content| {
+            let have = content.have.clone();
+            have.ok_or_else(|| format!("nobody else has the changes of the home: {content:?}"))
+        };
+        let (one, other) = (have(content)?, have(&all[0])?);
         let is_equal = content.rows == all[0].rows
             && (one.log_number, one.log_hash, one.row_hash)
                 == (other.log_number, other.log_hash, other.row_hash);

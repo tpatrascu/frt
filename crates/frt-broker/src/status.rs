@@ -126,11 +126,16 @@ impl SpaceStatus {
         let refused = state.refused.iter().filter(|&&one| one > seen.refused);
         let refused_count = refused.count() as u32;
         // A change that was refused waits for nobody.
-        let last = state.own_last.saturating_sub(state.confirmed_through);
+        let last = state.own_last.saturating_sub(state.arrived_through);
         let gone = state.refused.iter();
-        let gone = gone.filter(|&&one| one > state.confirmed_through).count() as u64;
+        let gone = gone.filter(|&&one| one > state.arrived_through).count() as u64;
+        let is_alone = state.devices.is_empty();
         Self {
-            waiting: last.saturating_sub(gone),
+            is_alone,
+            waiting: match is_alone {
+                true => 0,
+                false => last.saturating_sub(gone),
+            },
             refused: refused_count,
             stopped: state.stopped.clone().filter(|_| !seen.stopped),
             contact,
@@ -567,6 +572,7 @@ mod tests {
 
     use super::*;
     use crate::flow::{Access, Audience};
+    use crate::proto::DeviceRecord;
 
     const DB: DatabaseId = [1; 32];
 
@@ -621,16 +627,23 @@ mod tests {
 
     #[test]
     fn a_refused_change_waits_for_nobody_and_is_shown_once() {
-        let state = SpaceStateRecord {
+        let other = DeviceRecord {
+            device: [2; 32],
+            connection: None,
+            connected: false,
+            last_contact_ms: None,
+        };
+        let mut state = SpaceStateRecord {
             name: None,
             own_last: 10,
             confirmed_through: 6,
+            arrived_through: 6,
             blocked: vec![],
             refused: vec![3, 8],
             stopped: Some("the disk is full".into()),
             home: [1; 32],
             removed_by: None,
-            devices: vec![],
+            devices: vec![other],
         };
         let status = |refused, stopped| SpaceStatus::of(&state, Seen { refused, stopped }, None);
         let new = status(0, false);
@@ -640,5 +653,14 @@ mod tests {
         let read = status(3, true);
         assert_eq!((read.refused, read.stopped), (1, None));
         assert_eq!(status(8, true).refused, 0);
+        // On the home, everything has its place at once, but nobody else has it yet.
+        (state.confirmed_through, state.refused) = (10, vec![]);
+        let status = |state: &_| SpaceStatus::of(state, Seen::default(), None);
+        assert_eq!(
+            (status(&state).waiting, status(&state).is_alone),
+            (4, false)
+        );
+        state.devices.clear();
+        assert_eq!((status(&state).waiting, status(&state).is_alone), (0, true));
     }
 }

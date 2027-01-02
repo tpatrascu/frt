@@ -219,6 +219,7 @@ impl Member<'_> {
             row_lthash: LtHash16::new(),
             stopped: None,
             lost: None,
+            arrived: 0,
         };
         let records = Records {
             meta: Some(meta),

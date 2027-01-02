@@ -240,6 +240,7 @@ mod tests {
             home: [1; 32],
             own_last: 0,
             confirmed_through: 0,
+            arrived_through: 0,
             refused: vec![],
             stopped: None,
             devices,

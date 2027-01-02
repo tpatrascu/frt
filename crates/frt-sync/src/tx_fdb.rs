@@ -189,6 +189,7 @@ impl FdbStore {
                     ("row_lthash", DataType::VarBytes),
                     ("stopped", DataType::VarBytes),
                     ("lost", DataType::VarBytes),
+                    ("arrived", DataType::UInt64),
                 ],
                 1,
             )?,
@@ -1274,6 +1275,7 @@ impl<'a> FdbTx<'a> {
                 VarBytes(meta.row_lthash.to_bytes().into()),
                 (meta.stopped).map_or(Null, |stop| VarBytes(encode_stop(stop))),
                 (meta.lost.as_ref()).map_or(Null, |lost| VarBytes(encode_lost(lost))),
+                UInt64(meta.arrived),
             ];
             self.put(own.space, &[self.space], others)?;
         }
@@ -1730,6 +1732,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
         VarBytes(row_lthash),
         stopped,
         lost,
+        UInt64(arrived),
     ] = row
     else {
         return Err(damaged("frt_space"));
@@ -1770,6 +1773,7 @@ pub(crate) fn decode_meta_row(row: &[fdb::Value]) -> Result<Meta> {
             VarBytes(lost) => Some(decode_lost(lost).ok_or_else(|| damaged("frt_space"))?),
             _ => return Err(damaged("frt_space")),
         },
+        arrived: *arrived,
     })
 }
 

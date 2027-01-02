@@ -174,6 +174,7 @@ impl Kept {
             row_lthash: LtHash16::new(),
             stopped: None,
             lost: None,
+            arrived: 0,
         });
         let (device, number) = (DeviceKey::from_u64_id(rng.next()), rng.next());
         meta.stopped = *rng.pick(&[

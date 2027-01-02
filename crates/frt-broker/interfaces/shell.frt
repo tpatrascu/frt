@@ -148,7 +148,9 @@ record Contact {
 }
 
 record SpaceStatus {
-    // Changes that are only on this computer.
+    // No other computer is in the space, so everything is only on this one.
+    is_alone: bool,
+    // Changes that are only on this computer. None if it is the only one.
     waiting: u64,
     // Changes that were refused, and that the user has not seen yet.
     refused: u32,

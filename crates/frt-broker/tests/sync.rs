@@ -683,6 +683,7 @@ fn a_store_that_has_ended_starts_for_a_message_and_ends_again() {
 
     let state = brokers[0].space_state(sides[0].db, SPACE).unwrap();
     assert_eq!((state.own_last, state.confirmed_through), (10, 10));
+    assert_eq!(state.arrived_through, 10);
     assert!(state.stopped.is_none() && state.removed_by.is_none());
     assert_eq!(state.devices.len(), 1);
     until(|| {

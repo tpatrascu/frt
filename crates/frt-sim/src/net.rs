@@ -104,16 +104,19 @@ counts! {
     left: "members that left",
     rests: "connections that rested to save energy",
     connected_pairs: "pairs that were connected in the end",
+    unheard: "homes that do not know yet that somebody has their last changes",
     apart: "pairs that could not reach each other in the end",
 }
 
 impl Counts {
     /// Without the changes of stranded members, which about one in 100,000 runs has and nobody wants,
-    /// and without members that do not know who has removed them, which one in 14,000 has.
+    /// without members that do not know who has removed them, which one in 14,000 has, and without homes
+    /// that crash just when they hear that somebody has their changes, which one in 3,000 has.
     pub fn too_rare(&self) -> Vec<&'static str> {
         let wanted = Self {
             stranded: 1,
             unbelieved: 1,
+            unheard: 1,
             ..self.clone()
         };
         let all = wanted.all().into_iter();
@@ -1926,10 +1929,20 @@ impl<D: Database> World<D> {
                 return Err(format!("{a} or {b} does not have space {space}"));
             };
             let log = |have: &Have| (have.log_number, have.log_hash, have.row_hash, have.epoch);
-            if log(&one.have) != log(&other.have) || one.have.contacts != other.have.contacts {
+            if let (Some(one_has), Some(other_has)) = (&one.have, &other.have) {
+                if log(one_has) != log(other_has) || one_has.contacts != other_has.contacts {
+                    return Err(format!(
+                        "{a} and {b} differ in {space}:\n{one_has:?}\n{other_has:?}"
+                    ));
+                }
+            } else if self.counts.store_crashes + self.counts.crashes_inside > 0 {
+                // Its store has crashed before it could save what it has heard. Nobody says it again
+                // before the next contact or the next change.
+                self.counts.unheard += 1;
+            } else {
                 return Err(format!(
-                    "{a} and {b} differ in {space}:\n{:?}\n{:?}",
-                    one.have, other.have
+                    "{a} and {b} are connected, but the home does not know that somebody has its \
+                     changes in {space}: {one:?} and {other:?}"
                 ));
             }
             let home = self.home(space);

@@ -715,6 +715,23 @@ impl Session {
         Ok(meta)
     }
 
+    /// Remember on the home which of its own changes somebody else has too. This is stored, because
+    /// nobody may be there to say it again after the next start.
+    fn arrived<T: Tx>(&self, tx: &mut T, meta: Meta, have: &Have) -> Result<Meta> {
+        let theirs = have.seen.get(&self.device).copied().unwrap_or(0);
+        let arrived = theirs.min(meta.next_number - 1);
+        if arrived <= meta.arrived {
+            return Ok(meta);
+        }
+        let meta = Meta { arrived, ..meta };
+        let records = Records {
+            meta: Some(meta.clone()),
+            ..Records::default()
+        };
+        tx.write(&[], &records)?;
+        Ok(meta)
+    }
+
     fn sign_outgoing(&self, to: DeviceKey, message: Message) -> Outgoing {
         Outgoing {
             to,
@@ -884,7 +901,8 @@ impl Session {
                 said_ms: have.said_ms,
                 end: verified_cp.map_or(0, |cp| cp.log_number),
             };
-            claimed = self.claim(tx, meta, from, claim)?;
+            let meta = self.claim(tx, meta, from, claim)?;
+            claimed = self.arrived(tx, meta, have)?;
             &claimed
         } else {
             meta

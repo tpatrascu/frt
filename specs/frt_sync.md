@@ -196,7 +196,7 @@ The idea is in the [runtime design](frt_design_v1.md#115-ordered-changes). Here 
 ### 6.1 Tables
 
 ```sql
-frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped, lost)
+frt_space   (space, home, term, space_name, epoch, epoch_tag, schema_version, next_number, log_number, log_hash, checkpoint_sig, row_lthash, stopped, lost, arrived)
 frt_outbox  (space, number, payload, effect, state)                 -- own unconfirmed data & governance changes
 frt_log     (space, number, term, epoch, device, device_number, payload, applied, hash, order_sig)
 frt_seen    (space, device, number)                                 -- newest message applied, per author
@@ -225,6 +225,8 @@ on envelope from device d:
     sign { space, term, first number, hash of the envelopes }
     send to all
 ```
+
+**A place in the log is not a copy.** The home gives its own changes their place at once, also when nobody else is there. So it remembers in `arrived` up to which number another device has said with its `Have` that it has them. The user sees all later ones as "only here", as on every other device before the home has confirmed them. If its store crashes before it has saved that, it hears it again with the next contact or the next change. Until then it says too little, never too much.
 
 The home does not check whether a change makes sense. It could not agree with devices that see it differently, and a [server](frt_server.md) as home cannot even read it.
 

@@ -185,6 +185,7 @@ impl<'a> Model<'a> {
                 row_lthash: LtHash16::of(confirmed),
                 stopped: None,
                 lost: None,
+                arrived: 0,
             }),
             outbox,
             log: self.log.clone(),

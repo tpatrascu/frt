@@ -456,6 +456,7 @@ fn state_record(state: SpaceState) -> SpaceStateRecord {
         name: state.name.map(|name| name.to_string()),
         own_last: state.own_last,
         confirmed_through: state.confirmed_through,
+        arrived_through: state.arrived_through,
         blocked: last(state.blocked),
         refused: last(state.refused),
         stopped: state.stopped.map(|stop| format!("{stop:?}")),
