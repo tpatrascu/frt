@@ -7,9 +7,9 @@ Kept by the remediation itself, and not part of its commits. Order: severity, th
 | Severity | PENDING | IN_PROGRESS | IMPLEMENTED | TARGET_VERIFIED | VERIFIED | ALREADY_RESOLVED | INVALID | BLOCKED | DEFERRED |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Critical | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 0 | 0 |
-| High | 9 | 0 | 0 | 11 | 47 | 43 | 0 | 0 | 0 |
+| High | 0 | 0 | 0 | 20 | 47 | 43 | 0 | 0 | 0 |
 | Medium | 342 | 0 | 0 | 1 | 14 | 93 | 0 | 0 | 0 |
-| Low | 364 | 0 | 0 | 0 | 4 | 62 | 0 | 0 | 0 |
+| Low | 363 | 0 | 0 | 1 | 4 | 62 | 0 | 0 | 0 |
 
 ## Batches
 
@@ -18,9 +18,18 @@ Kept by the remediation itself, and not part of its commits. Order: severity, th
 | 1 | 12 fixes of the specification, and the home that has lost entries. Begun oldest first, before the order changed to severity | passed | yes |
 | 2, 3, 4 | High findings of IPC, broker, sync, UI, shell and simulator | passed | yes |
 | 5 | 8 High findings: ded3cbc F-003, fea2391 F-001, 883bbad F-002, 1b85cdf F-001 and F-002 (F-002 is open again), 67ab1ae F-001, c55e9b7 F-001, 321f4fd F-001 | passed | yes |
-| 6 | 11 High rows for 10 problems: 64e2a74 F-011, 82c692c F-001 to F-003, 1b85cdf F-002 with 0a2328e F-001, 4a9e226 F-001, 479229b F-001, 98fda43 F-001, 0aede16 F-002 and F-003 (only the plan). With them 5ac76a0 F-001 (Medium), and `b553f19`: a space that has its yes does not ask out of turn | not complete yet | yes, `27e53f3` |
+| 6 | 11 High rows for 10 problems: 64e2a74 F-011, 82c692c F-001 to F-003, 1b85cdf F-002 with 0a2328e F-001, 4a9e226 F-001, 479229b F-001, 98fda43 F-001, 0aede16 F-002 and F-003 (only the plan). With them 5ac76a0 F-001 (Medium), and `b553f19`: a space that has its yes does not ask out of turn | only targeted tests | yes, `27e53f3` |
+| 7 | The rest of the server, 9 High rows for 8 problems: bc42a75 F-001 and F-003 to F-008, d54b1a4 F-001 and F-002. 16f2a78 F-002 was the fdb part of bc42a75 F-001 and is done with `5f1e536`. Before them `70375cf` (the test tool accepts that a removed device deletes its copy) and `5d23857` (an outdated test of the server) | only targeted tests | yes, `b59a7ac` |
 
-**Batch 6** is on `main` since 2027-01-02 on the wish of the user, before its suite was complete. The first run on `27e53f3` stopped after 37 of the 108 programs of its first part: 36 passed, and `frt-app-macros` only runs through cargo. So its rows stay `TARGET_VERIFIED` until a whole run has passed.
+**Batches 6 and 7** have no complete run of the suite. On 2027-01-02 the user decided: no full tests, only targeted ones. So their rows stay `TARGET_VERIFIED`: each fix has tests of its own, and most of them were shown to fail without it.
+
+What is known beyond that: a run on `b59a7ac`, with both batches, was stopped after 103 of the 112 programs of its first part, and 99 had passed.
+
+- `frt-server` `hostile`: one test was too slow next to others. It is corrected in `194d2c3`, and passes alone and with six copies at once.
+- `frt-cli` `random` and `broken` failed next to each other. They share a folder, and have failed like that before and then passed alone. Neither batch changes `frt-cli`. They did not run again.
+- `frt-app-macros` only runs through cargo, and passes there.
+
+Not run on this state: `frt-store` (library, `hostile`, `memory`), the libraries of `frt-net` (only its mailbox tests) and `frt-sync`, `frt-sim`, `frt-ui`, `frt-test` `two_devices`, `mistakes` and `shuffling`, `frt-broker` `sync`, clippy for the whole workspace, and the short random runs.
 
 **Batches 1 to 5:** the suite ran on `343a8d3`, which is `main` since 2027-01-02: 115 test programs, clippy, fmt, and 3,000 random runs of `--test net` in memory (seed 8150203). Three programs failed while several ran at once and passed alone: `frt-store` `hostile` (measures time), `frt-cli` `broken` and `random` (they share a folder). `frt-app-macros` ran through cargo.
 
@@ -32,18 +41,9 @@ Scope, from the user on 2027-01-01: finish all Critical and High findings. Mediu
 
 On 2027-01-02, 66 commits from `82c692c` to `dfeb65f` were audited (`8e0a83c`), among them all corrections of batches 1 to 5. This list has their 86 findings, and the old rows are corrected after them. A row that is `VERIFIED` and says **Left** is corrected, but not completely. The named finding describes the rest.
 
-Still open, all High, and all in the server. These are 9 rows for 8 problems, for batch 7:
+No Critical or High finding is open any more.
 
-| Findings | Problem |
-| --- | --- |
-| bc42a75 F-003 with d54b1a4 F-002 | All stored payloads are in memory |
-| d54b1a4 F-001 | One member can wedge a space with protected pieces |
-| bc42a75 F-001 | Deleted pieces never free disk space |
-| bc42a75 F-004 | A failed commit is silent |
-| bc42a75 F-005, F-006, F-008 | Limits for answers that nobody reads, unfinished requests, and traffic |
-| bc42a75 F-007 | One account at its limit for connections locks out devices of others. `fd2b7c6` does not correct this: a connection still needs room in every account that lists its key |
-
-**Waits for the user:** D11 and D12 of `plans/server_o1_plan.md` are proposals. They have to be accepted before phase C. 0aede16 F-002 and F-003 are corrected only in the plan until phases C and D are built.
+**Waits for the user:** D12 of `plans/server_o1_plan.md` is a proposal and has to be accepted before phase D. D11 was accepted on 2027-01-02 and is built (`b5ddf28`), and with it 0aede16 F-002. 0aede16 F-003 is corrected only in the plan until phase D is built.
 
 ### Found during batch 6, in no audit yet
 
@@ -135,22 +135,22 @@ These have no ID, and are not in the numbers above.
 | 80a0a79:F-001 | High | VERIFIED | A flooding app can hold the loop and avoid being frozen | crates/frt-broker/src/serve.rs, crates/frt-broker/src/serve/sync.rs, crates/frt-broker/tests/state_and_grants.rs | `3288941`: test an_app_that_floods_its_channel_holds_up_nobody |
 | 275c362:F-002 | High | ALREADY_RESOLVED | Unfinished live jobs keep the database locked after closing |  | The audit says so under "At HEAD", not checked again |
 | 0aede16:F-001 | High | ALREADY_RESOLVED | A returning device believes the copy of any partner |  | `0322483`, after the audit: the plan asks for the signed state |
-| 0aede16:F-002 | High | TARGET_VERIFIED | The mailbox server could read names, person keys and addresses | plans/server_o1_plan.md, plans/server_o1_results.md, specs/frt_server.md | `27e53f3`: plan only: read against iroh-relay 1.7.0 (AccessControl, auth_token) and frt-sync, all links checked. Phases C and D are not built, D11 and D12 wait for the user |
-| 0aede16:F-003 | High | TARGET_VERIFIED | An invited device cannot use the relay it needs to join | plans/server_o1_plan.md, plans/server_o1_results.md, specs/frt_server.md | `27e53f3`: plan only: read against iroh-relay 1.7.0 (AccessControl, auth_token) and frt-sync, all links checked. Phases C and D are not built, D11 and D12 wait for the user |
+| 0aede16:F-002 | High | TARGET_VERIFIED | The mailbox server could read names, person keys and addresses | plans/server_o1_plan.md, plans/server_o1_results.md, specs/frt_server.md | `27e53f3`: the plan, read against iroh-relay 1.7.0 (AccessControl, auth_token) and frt-sync, all links checked. Built with phase C since D11 was accepted: `b5ddf28`, whose test in crates/frt-broker/tests/mailbox.rs searches the files of a real server for names, titles, keys and addresses |
+| 0aede16:F-003 | High | TARGET_VERIFIED | An invited device cannot use the relay it needs to join | plans/server_o1_plan.md, plans/server_o1_results.md, specs/frt_server.md | `27e53f3`: plan only: read against iroh-relay 1.7.0 (AccessControl, auth_token) and frt-sync, all links checked. Phase D is not built, and D12 waits for the user |
 | 5a9e716:F-001 | High | VERIFIED | Every extra database channel gives an app another 16 MiB | crates/frt-broker/interfaces/broker.frt, crates/frt-broker/src/serve.rs, crates/frt-broker/src/store_host.rs, crates/frt-broker/tests/store_host.rs, crates/frt-ipc/src/lib.rs, crates/frt-ipc/src/region.rs, crates/frt-store/src/client.rs, crates/frt-store/src/regions.rs, crates/frt-store/src/serve.rs, crates/frt-store/src/serve_tests.rs, specs/frt_ipc.md, specs/frt_store.md | `4a9e226`: frt-ipc region tests 7, frt-store serve_tests 14, frt-broker store_host 2. **Left:** 4a9e226:F-001 (High), 4a9e226:F-002 |
 | 1b85cdf:F-001 | High | VERIFIED | `NewX::new` stores the wrong value for a column named `value` | crates/frt-app-macros/src/schema.rs, crates/frt-app/tests/names.sql, crates/frt-app/tests/queries.rs | `4ac12f7`: frt-app queries 11 pass, frt-app-macros 14 pass |
 | 1b85cdf:F-002 | High | TARGET_VERIFIED | Read, SQL, then delete needs an update right nobody lists | crates/frt-store/src/batch.rs, crates/frt-store/src/statement_tests.rs, crates/frt-store/src/writer.rs | `bebdb9d`: statement_tests a_check_before_a_statement_needs_no_right_to_update, which fails without the fix, 78 tests of writing, statements and regions pass |
 | 67ab1ae:F-001 | High | VERIFIED | A resent batch answered with Busy can be saved twice | crates/frt-app/src/remote.rs, crates/frt-app/tests/remote.rs | `6b983c7`: frt-app remote 13, in_process 17 pass |
-| d54b1a4:F-001 | High | PENDING | One member can wedge a space with protected pieces or streams |  |  |
-| d54b1a4:F-002 | High | PENDING | Shelf holds every stored payload in memory |  |  |
-| bc42a75:F-001 | High | PENDING | Deleted pieces never free disk space |  |  |
+| d54b1a4:F-001 | High | TARGET_VERIFIED | One member can wedge a space with protected pieces or streams | crates/frt-box/src/shelf.rs, crates/frt-box/src/message.rs, plans/server_o1_plan.md | `0b2aae6`: shelf tests one_member_cannot_take_the_room_of_the_others and the_last_streams_are_for_keys (both fail without the limits), random_shelf with spaces of 80 to 400 bytes, the mailbox tests of frt-net |
+| d54b1a4:F-002 | High | TARGET_VERIFIED | Shelf holds every stored payload in memory | crates/frt-box/src/shelf.rs, crates/frt-server/src/disk.rs, crates/frt-server/src/engine.rs, crates/frt-server/tests/memory.rs | `364dd52`: the same as bc42a75 F-003 |
+| bc42a75:F-001 | High | TARGET_VERIFIED | Deleted pieces never free disk space | crates/frt-server/src/disk.rs, crates/frt-server/src/engine.rs, crates/frt-server/tests/disk_space.rs | `deba86d`: disk_space deleted_pieces_make_room_for_new_ones (at most 106 MB with 480 MB stored and deleted, 460 MB without the fix), disk::tests::cleaning_comes_to_an_end |
 | bc42a75:F-002 | High | ALREADY_RESOLVED | Each Done rewrites the whole piece on disk |  | `98fda43`: a `Done` writes one record into `box_done`, and only `Put` writes a piece. `b9ff542` deletes in portions |
-| bc42a75:F-003 | High | PENDING | The server keeps every stored payload in memory |  |  |
-| bc42a75:F-004 | High | PENDING | A failed commit is silent and can later become Ok |  |  |
-| bc42a75:F-005 | High | PENDING | Unread responses hold in-flight permits forever and block an account |  |  |
-| bc42a75:F-006 | High | PENDING | Unfinished requests exhaust server memory without any authorization |  |  |
-| bc42a75:F-007 | High | PENDING | One account at its connection cap locks out other accounts' devices |  |  |
-| bc42a75:F-008 | High | PENDING | Traffic bucket does not limit downloads or rejected uploads |  |  |
+| bc42a75:F-003 | High | TARGET_VERIFIED | The server keeps every stored payload in memory | crates/frt-box/src/shelf.rs, crates/frt-server/src/disk.rs, crates/frt-server/src/engine.rs, crates/frt-server/tests/memory.rs | `364dd52`: memory stored_pieces_take_no_memory (29 to 33 MB with 240 MB stored, 269 MB without the fix), all tests of frt-box and frt-server but large_team, random_shelf, the mailbox tests of frt-net and frt-sim |
+| bc42a75:F-004 | High | TARGET_VERIFIED | A failed commit is silent and can later become Ok | crates/frt-server/src/engine.rs, crates/frt-server/src/disk.rs, crates/frt-server/src/main.rs, crates/frt-server/server.service, crates/frt-server/tests/operation.rs | `20cab24`: operation a_server_that_cannot_write_any_more_ends_and_comes_back (the real program, every write fails) and engine::tests a_server_that_cannot_read_or_write_any_more_ends both fail without the fix, a_piece_that_was_not_saved_gets_no_ok, crash_200_kills |
+| bc42a75:F-005 | High | TARGET_VERIFIED | Unread responses hold in-flight permits forever and block an account | crates/frt-server/src/node.rs, crates/frt-server/src/fair.rs, crates/frt-server/src/engine.rs, crates/frt-server/src/disk.rs, crates/frt-server/tests/hostile.rs | `4fe235a`: hostile answers_that_nobody_reads_block_nobody and answers_that_nobody_reads_take_little_memory, fair_use a_call_ends_after_its_time; each fails without its part of the fix (the server took 1.6 GB more without the limit of memory) |
+| bc42a75:F-006 | High | TARGET_VERIFIED | Unfinished requests exhaust server memory without any authorization | crates/frt-server/src/wire.rs, crates/frt-server/src/node.rs, crates/frt-server/src/fair.rs, crates/frt-box/src/message.rs, crates/frt-net/src/mail_line.rs, crates/frt-server/tests/hostile.rs | `9340a25`: hostile unfinished_requests_take_little_memory (24 MB for 180 requests of 4.5 MB) fails without each of the three limits, a_device_that_was_removed_hears_it_for_large_pieces_too, mail_line an_answer_counts_before_everything_is_sent; stalled requests end as in fair_use a_call_ends_after_its_time. `7f8c161` corrects a hang that this brought: hostile large_pieces_of_one_device_do_not_stop_each_other |
+| bc42a75:F-007 | High | TARGET_VERIFIED | One account at its connection cap locks out other accounts' devices | crates/frt-server/src/fair.rs, crates/frt-server/tests/fair_use.rs | `fcff1c9`: fair_use a_full_account_does_not_lock_out_a_device_of_another_team and fair::tests a_full_account_does_not_lock_out_the_devices_of_others, both fail without the fix |
+| bc42a75:F-008 | High | TARGET_VERIFIED | Traffic bucket does not limit downloads or rejected uploads | crates/frt-server/src/fair.rs, crates/frt-server/src/node.rs, crates/frt-server/src/wire.rs, crates/frt-box/src/message.rs, crates/frt-server/tests/hostile.rs | `b59a7ac`: hostile downloads_keep_to_the_traffic_of_the_account (7 MB, 54 MB without the fix) and refused_uploads_keep_to_the_traffic (21 MB, 73 MB without the fix), fair::tests what_was_not_there_is_paid_later. This also corrects F-017 (Medium) |
 | f92446a:F-001 | High | ALREADY_RESOLVED | A member who gives a copy can make itself owner in it |  | `3a85af3`, after the audit: the same |
 | f92446a:F-002 | High | ALREADY_RESOLVED | A copy can write rows into other spaces of the joiner |  | `8f078cd`, after the audit: each row is checked before it is written. Has a test |
 | cf395c1:F-001 | High | ALREADY_RESOLVED | An app that keeps writing prevents every membership decision |  | The audit says so under "At HEAD", not checked again |
@@ -944,7 +944,7 @@ These have no ID, and are not in the numbers above.
 | c55e9b7:F-012 | Low | PENDING | Refusing buttons leave the page in narrow windows |  |  |
 | c55e9b7:F-013 | Low | PENDING | A double click revokes a right without real confirmation |  |  |
 | 16f2a78:F-001 | Low | PENDING | The commit alone uses an fdb without the new planning |  |  |
-| 16f2a78:F-002 | Low | PENDING | Recursive queries keep old plans while somebody writes constantly |  |  |
+| 16f2a78:F-002 | Low | TARGET_VERIFIED | Recursive queries keep old plans while somebody writes constantly | crates/frt-store/src/own.rs, crates/frt-store/src/app.rs, crates/frt-store/src/housekeeping.rs, crates/frt-sim/tests/fdb_facts.rs | fdb plans recursive queries again by itself since `4dbc924`, and the store no longer does it: see `specs/improvements_for_fdb3.md`. fdb_facts prepared_queries_follow_tables_that_grow has a recursive query, all tests of frt-store and frt-sim pass (some with a time limit only alone) |
 | 0c38abc:F-002 | Low | PENDING | The wheel over a menu still scrolls what is behind it |  |  |
 | 0c38abc:F-003 | Low | PENDING | No test shows that the pane stops drawing the menu |  |  |
 | 47f7c99:F-007 | Low | PENDING | A lost connection to the reader is not replaced |  |  |
