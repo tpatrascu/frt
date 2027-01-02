@@ -372,6 +372,7 @@ pub fn build_filter1(
     let lbl_prctl = asm.new_label();
     let lbl_socket = asm.new_label();
     let lbl_ioctl = asm.new_label();
+    let lbl_prlimit = asm.new_label();
     let lbl_mmap = asm.new_label();
     let lbl_mprotect = asm.new_label();
 
@@ -400,6 +401,9 @@ pub fn build_filter1(
     let has_prctl_set_name = entries
         .iter()
         .any(|e| e.rule == SyscallRule::PrctlSetNameOnly);
+    let has_prlimit = entries
+        .iter()
+        .any(|e| e.rule == SyscallRule::PrlimitReadOnly);
     let has_socket_ip = entries
         .iter()
         .any(|e| e.rule == SyscallRule::SocketIpAndNetlink);
@@ -417,6 +421,9 @@ pub fn build_filter1(
     }
     if has_prctl_set_name {
         asm.jeq_to(libc::SYS_prctl as u32, lbl_prctl);
+    }
+    if has_prlimit {
+        asm.jeq_to(libc::SYS_prlimit64 as u32, lbl_prlimit);
     }
     if has_socket_ip || has_socket_udp {
         asm.jeq_to(libc::SYS_socket as u32, lbl_socket);
@@ -439,6 +446,7 @@ pub fn build_filter1(
             SyscallRule::DenyInFilter2 => allow_filter2_bootstrap,
             SyscallRule::CloneThreadOnly
             | SyscallRule::PrctlSetNameOnly
+            | SyscallRule::PrlimitReadOnly
             | SyscallRule::SocketIpAndNetlink
             | SyscallRule::IoctlServerNet
             | SyscallRule::SocketUdpAndRoute
@@ -471,6 +479,16 @@ pub fn build_filter1(
         asm.jne_to(0, lbl_default);
         asm.ld_w(OFF_ARG0_LO);
         asm.jne_to(libc::PR_SET_NAME as u32, lbl_default);
+        asm.ret(SECCOMP_RET_ALLOW);
+    }
+
+    // 7b2. `prlimit64` check: the pointer to a new limit (`arg2`) must be null.
+    if has_prlimit {
+        asm.bind(lbl_prlimit);
+        for half in [OFF_ARG2_LO, OFF_ARG2_HI] {
+            asm.ld_w(half);
+            asm.jne_to(0, lbl_default);
+        }
         asm.ret(SECCOMP_RET_ALLOW);
     }
 
@@ -857,6 +875,18 @@ mod tests {
                             eval_stack(&[&f1_boot, &f2], &bad_hi),
                             SECCOMP_RET_USER_NOTIF
                         );
+                    }
+                    Some(SyscallRule::PrlimitReadOnly) => {
+                        // Without a new limit, it only reads. Each half of the pointer counts.
+                        assert_eq!(stacked_res, SECCOMP_RET_ALLOW);
+                        assert_eq!(standalone_res, SECCOMP_RET_ALLOW);
+                        let eperm = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+                        for new in [1, 1 << 32, 0x7fff_1234_5678_u64] {
+                            let set = SeccompData::x86_64(nr, [0, 4, new, 0, 0, 0]);
+                            let stacked = eval_stack(&[&f1_boot, &f2], &set);
+                            assert_eq!(stacked, SECCOMP_RET_USER_NOTIF);
+                            assert_eq!(eval_filter(&f1_standalone, &set), eperm);
+                        }
                     }
                     Some(SyscallRule::SocketIpAndNetlink) => {
                         // With arg0 == 0 (AF_UNSPEC) or AF_UNIX/AF_PACKET/AF_VSOCK, socket must be denied!

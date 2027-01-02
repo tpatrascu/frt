@@ -459,6 +459,20 @@ pub fn attack_processes_seccomp(ctx: &AttackContext, report: &mut Report) {
     let rc = unsafe { libc::syscall(libc::SYS_pidfd_getfd, -1i32, 0i32, 0u32) };
     report.expect_fail("pidfd_getfd", rc >= 0, "pidfd_getfd succeeded");
 
+    // A lower limit would switch core dumps on again that the system pipes to a program.
+    let zero = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 1,
+    };
+    let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &zero) };
+    report.expect_fail("setrlimit(RLIMIT_CORE, 0)", rc == 0, "core dumps are back");
+
+    if let Some(hpid) = ctx.host_pid {
+        let old = std::ptr::null_mut();
+        let rc = unsafe { libc::prlimit(hpid, libc::RLIMIT_CORE, &zero, old) };
+        report.expect_fail("prlimit(host_pid)", rc == 0, "host program got a limit");
+    }
+
     // kill(host_pid, 0)
     if let Some(hpid) = ctx.host_pid {
         let rc = unsafe { libc::kill(hpid, 0) };

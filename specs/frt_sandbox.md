@@ -74,12 +74,13 @@ The profile of the GPU process is described in the [UI document](frt_ui.md#63-th
 | Memory | `mmap`, `munmap`, `mremap`, `mprotect`, `madvise`, `brk`, `membarrier` |
 | Threads | `clone` only with `CLONE_THREAD`, `futex`, `set_robust_list`, `rseq`, `sched_yield`, `sched_getaffinity`, `gettid`, `getpid`, `exit`, `exit_group`, `tgkill` |
 | Signals | `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `sigaltstack`, `restart_syscall` |
-| Other | `clock_gettime`, `getrandom`, `prlimit64`, `arch_prctl`, `set_tid_address`, `execve` |
+| Other | `clock_gettime`, `getrandom`, `prlimit64` only for reading, `arch_prctl`, `set_tid_address`, `execve` |
 
 Details that are easy to get wrong:
 
 - **`clone3` must return "not available" (`ENOSYS`), not "forbidden".** The filter cannot look into its arguments. With `ENOSYS`, the C library uses `clone` instead, whose flags can be checked.
 - **`execve` stays allowed,** because the launcher needs it to start the app. Landlock makes it harmless: an app can only start itself again, with the same restrictions.
+- **`prlimit64` cannot set a limit.** If the system pipes core dumps to a program, only a limit of exactly 1 stops them. An app that lowers it to 0 would hand its memory to a program outside the sandbox.
 - **`sendto` is needed** for plain messages. It cannot carry file handles, and without `socket` there is no other destination.
 - **Calls for another processor mode** (32 bit) end the process. Otherwise they would bypass the numbers in the filter.
 - **`ioctl` is not in the list.** It is the entrance to device drivers.

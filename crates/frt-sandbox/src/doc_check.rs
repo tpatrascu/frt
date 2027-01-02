@@ -46,9 +46,9 @@ fn all_profiles_have_unique_syscalls_and_non_empty_reasons() {
 }
 
 #[test]
-fn app_profile_matches_exact_54_unconditional_syscalls() {
-    assert_eq!(unconditional_allow_count(Profile::App), 54);
-    assert_eq!(unconditional_allow_count(Profile::AppJit), 54);
+fn app_profile_matches_exact_53_unconditional_syscalls() {
+    assert_eq!(unconditional_allow_count(Profile::App), 53);
+    assert_eq!(unconditional_allow_count(Profile::AppJit), 53);
 
     // Dangerous syscalls that must NEVER appear as Allow in App, AppJit, or Store.
     let never_allow_in_any = [

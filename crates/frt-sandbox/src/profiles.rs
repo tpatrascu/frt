@@ -16,7 +16,8 @@ pub const MAX_TESTED_SYSCALL_NR: u32 = 470;
 /// Sandbox profile applied to a launched process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Profile {
-    /// Standard untrusted application: 54-call allowlist + thread-only `clone`, `PR_SET_MDWE` on,
+    /// Standard untrusted application: 53-call allowlist + thread-only `clone` and `prlimit64` that
+    /// only reads, `PR_SET_MDWE` on,
     /// no `sendmsg`, read-only package mounts.
     App,
     /// Application explicitly granted the `jit` right: identical syscall, filesystem, namespace,
@@ -130,6 +131,10 @@ pub enum SyscallRule {
     /// Allowed only for `prctl(PR_SET_NAME, ...)` (`arg0 == 15`); all other `prctl` operations
     /// are rejected. Used by all services for the names of their threads.
     PrctlSetNameOnly,
+    /// Allowed only for `prlimit64(pid, resource, NULL, old)`, which reads a limit. An app that
+    /// lowers its `RLIMIT_CORE` from 1 to 0 gets its core dumps back if the system pipes them to a
+    /// program, and a service without a PID namespace could limit other programs of the user.
+    PrlimitReadOnly,
     /// Allowed only for `socket(domain, ...)` where `domain` is `AF_INET`, `AF_INET6`, or
     /// `AF_NETLINK` (high 32 bits zero). Blocks `AF_UNIX`, `AF_PACKET`, `AF_VSOCK`, etc.
     SocketIpAndNetlink,
@@ -176,7 +181,7 @@ const fn entry(
     }
 }
 
-/// Base table for [`Profile::App`] and [`Profile::AppJit`]: the exact 54 unconditional system
+/// Base table for [`Profile::App`] and [`Profile::AppJit`]: the exact 53 unconditional system
 /// calls from `specs/frt_sandbox.md#5`, plus thread-only `clone`, `clone3 -> ENOSYS`, and the two
 /// launcher bootstrap calls (`sendmsg`, `seccomp`) that Filter 2 blocks before `execve`.
 pub const APP_ENTRIES: &[SyscallEntry] = &[
@@ -556,7 +561,7 @@ pub const APP_ENTRIES: &[SyscallEntry] = &[
         libc::SYS_prlimit64,
         "prlimit64",
         SyscallGroup::Other,
-        SyscallRule::Allow,
+        SyscallRule::PrlimitReadOnly,
         "Query stack size limit during Rust and glibc initialization",
     ),
     entry(
@@ -1054,8 +1059,10 @@ pub fn disallowed_syscalls(profile: Profile) -> Vec<u32> {
     let entries = profile_entries(profile);
     let mut allowed = [false; (MAX_TESTED_SYSCALL_NR as usize) + 1];
     for e in entries {
-        if matches!(e.rule, SyscallRule::Allow | SyscallRule::CloneThreadOnly)
-            && (e.nr as usize) < allowed.len()
+        if matches!(
+            e.rule,
+            SyscallRule::Allow | SyscallRule::CloneThreadOnly | SyscallRule::PrlimitReadOnly
+        ) && (e.nr as usize) < allowed.len()
         {
             allowed[e.nr as usize] = true;
         }
@@ -1171,6 +1178,7 @@ pub fn render_profile_markdown(profile: Profile) -> String {
             SyscallRule::Allow => "Allow".to_owned(),
             SyscallRule::CloneThreadOnly => "Allow (CLONE_THREAD only)".to_owned(),
             SyscallRule::PrctlSetNameOnly => "Allow (PR_SET_NAME only)".to_owned(),
+            SyscallRule::PrlimitReadOnly => "Allow (without a new limit)".to_owned(),
             SyscallRule::SocketIpAndNetlink => {
                 "Allow (AF_INET/AF_INET6/AF_NETLINK only)".to_owned()
             }
